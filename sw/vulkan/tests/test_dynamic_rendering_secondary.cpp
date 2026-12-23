@@ -317,7 +317,7 @@ VkResult create_graphics_pipeline(
     VkDevice dev, VkRenderPass rp, bool dynamic_rendering,
     const std::vector<VkFormat>& color_formats, uint32_t samples,
     VkFormat depth_format, VkFormat stencil_format, const char* frag_spv,
-    const VkViewport& vp, const VkRect2D& sc, bool dynamic_state,
+    const VkViewport& vp, const VkRect2D& sc, uint32_t dynamic_mode,
     VkPipeline* out) {
     *out = VK_NULL_HANDLE;
     const std::string spv_dir = std::string(AURORA_SPV_DIR) + "/";
@@ -404,10 +404,24 @@ VkResult create_graphics_pipeline(
     pri.depthAttachmentFormat = depth_format;
     pri.stencilAttachmentFormat = stencil_format;
     VkPipelineDynamicStateCreateInfo dsi{};
-    VkDynamicState dynamic_viewport = VK_DYNAMIC_STATE_VIEWPORT;
+    VkDynamicState dynamic_states[2] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+                                        VK_DYNAMIC_STATE_SCISSOR};
+    uint32_t dynamic_count = 0;
+    if (dynamic_mode == 1) {
+        // Unsupported dynamic state negative path.
+        dynamic_states[0] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+        dynamic_count = 1;
+    } else if (dynamic_mode == 2) {
+        dynamic_states[0] = VK_DYNAMIC_STATE_VIEWPORT;
+        dynamic_count = 1;
+    } else if (dynamic_mode == 3) {
+        dynamic_states[0] = VK_DYNAMIC_STATE_VIEWPORT;
+        dynamic_states[1] = VK_DYNAMIC_STATE_SCISSOR;
+        dynamic_count = 2;
+    }
     dsi.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
-    dsi.dynamicStateCount = 1;
-    dsi.pDynamicStates = &dynamic_viewport;
+    dsi.dynamicStateCount = dynamic_count;
+    dsi.pDynamicStates = dynamic_states;
     VkGraphicsPipelineCreateInfo gp{};
     gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gp.pNext = dynamic_rendering ? &pri : nullptr;
@@ -420,7 +434,7 @@ VkResult create_graphics_pipeline(
     gp.pMultisampleState = &ms;
     gp.pDepthStencilState = &ds;
     gp.pColorBlendState = &cbs;
-    gp.pDynamicState = dynamic_state ? &dsi : nullptr;
+    gp.pDynamicState = dynamic_mode ? &dsi : nullptr;
     gp.layout = layout;
     gp.renderPass = dynamic_rendering ? VK_NULL_HANDLE : rp;
     gp.subpass = 0;
@@ -986,7 +1000,7 @@ bool test_validation_matrix(GfxContext& ctx) {
         VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
         full_vp, full_sc, true, &pipe_bad_dynamic_state);
     EXPECT(dsr != VK_SUCCESS && pipe_bad_dynamic_state == VK_NULL_HANDLE,
-           "dynamic viewport/scissor pipeline state stays rejected loudly");
+           "unsupported dynamic blend-constant pipeline state stays rejected loudly");
 
     VkCommandBuffer sec = allocate_secondary(ctx.device, ctx.pool);
     if (!sec) return false;
@@ -1609,6 +1623,205 @@ bool test_validation_matrix(GfxContext& ctx) {
     return true;
 }
 
+
+// G6.9g.4: inherited dynamic viewport/scissor state, partial render area clip
+// and multi-subpass/input-attachment inheritance breadth.
+bool test_inherited_state_and_render_area(GfxContext& ctx) {
+    VertexBuffer vb;
+    if (!create_vertex_buffer(ctx.device, &vb)) return false;
+    Image color, depth;
+    if (!create_image(ctx.device, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &depth, VK_FORMAT_D32_SFLOAT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        destroy_vertex_buffer(ctx.device, &vb);
+        return false;
+    }
+    const VkViewport full_vp{0.0f, 0.0f, static_cast<float>(kW),
+                             static_cast<float>(kH), 0.0f, 1.0f};
+    const VkRect2D full_sc{{0, 0}, {kW, kH}};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult pr = create_graphics_pipeline(
+        ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 1,
+        VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
+        full_vp, full_sc, 3, &pipe);
+    if (pr != VK_SUCCESS) {
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &color);
+        destroy_vertex_buffer(ctx.device, &vb);
+        return false;
+    }
+    auto seed_bytes = [&](Image& img, const std::vector<uint8_t>& pattern) {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                        &mapped) != VK_SUCCESS) {
+            ++g_failures;
+            return;
+        }
+        uint8_t* p = static_cast<uint8_t*>(mapped);
+        for (size_t i = 0;
+             i < static_cast<size_t>(kW) * kH * kBytesPerPixel * img.samples;
+             ++i)
+            p[i] = pattern[i % pattern.size()];
+        vkUnmapMemory(ctx.device, img.memory);
+    };
+    const std::vector<uint8_t> color_seed(4, 0x5A);
+    const float depth_one = 1.0f;
+    const uint8_t* dp = reinterpret_cast<const uint8_t*>(&depth_one);
+    std::vector<uint8_t> depth_seed(dp, dp + 4);
+    seed_bytes(color, color_seed);
+    seed_bytes(depth, depth_seed);
+    VkRenderingAttachmentInfo ca = make_color_attachment(
+        color, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+    VkRenderingAttachmentInfo da = make_depth_attachment(
+        depth, 1.0f, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE);
+    const VkRect2D area{{2, 1}, {4, 2}};
+    const VkRect2D dyn_sc{{2, 1}, {3, 2}};  // intersected with render area
+    const VkRect2D result{{2, 1}, {3, 2}};
+    auto begin_area = [&](VkRenderingFlags flags) {
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.flags = flags;
+        ri.renderArea = area;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        ri.pDepthAttachment = &da;
+        vkCmdBeginRendering(ctx.cb, &ri);
+    };
+    auto set_dyn_state = [&](VkCommandBuffer cb) {
+        vkCmdSetViewport(cb, 0, 1, &full_vp);
+        vkCmdSetScissor(cb, 0, 1, &dyn_sc);
+    };
+    VkDeviceSize off = 0;
+    // Inline reference with dynamic viewport/scissor + partial render area.
+    if (!begin_primary(ctx)) return false;
+    begin_area(0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    set_dyn_state(ctx.cb);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> color_inline, depth_inline;
+    if (!read_image(ctx.device, color, &color_inline) ||
+        !read_image(ctx.device, depth, &depth_inline))
+        return false;
+
+    // Secondary records its own dynamic state; the primary render area is
+    // inherited at execution time and clipped together with the secondary
+    // scissor and viewport.
+    VkCommandBuffer sec = allocate_secondary(ctx.device, ctx.pool);
+    if (!sec) return false;
+    if (begin_dynamic_secondary(sec, {VK_FORMAT_R8G8B8A8_UNORM},
+                                VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
+                                VK_SAMPLE_COUNT_1_BIT) != VK_SUCCESS)
+        return false;
+    vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    set_dyn_state(sec);
+    vkCmdBindVertexBuffers(sec, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(sec, kQuadVerts, 1, 0, 0);
+    if (vkEndCommandBuffer(sec) != VK_SUCCESS) return false;
+
+    seed_bytes(color, color_seed);
+    seed_bytes(depth, depth_seed);
+    if (!begin_primary(ctx)) return false;
+    begin_area(VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> color_secondary, depth_secondary;
+    if (!read_image(ctx.device, color, &color_secondary) ||
+        !read_image(ctx.device, depth, &depth_secondary))
+        return false;
+    write_dump("dyn_g4_color_inline.bin", color_inline);
+    write_dump("dyn_g4_color_secondary.bin", color_secondary);
+    write_dump("dyn_g4_depth_inline.bin", depth_inline);
+    write_dump("dyn_g4_depth_secondary.bin", depth_secondary);
+    EXPECT(color_inline == color_secondary,
+           "inherited dynamic viewport/scissor + render area colour matches "
+           "inline byte-for-byte");
+    EXPECT(depth_inline == depth_secondary,
+           "inherited dynamic viewport/scissor + render area depth matches "
+           "inline byte-for-byte");
+    bool pixels_ok = true;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const bool in = x >= static_cast<uint32_t>(result.offset.x) &&
+                            x < static_cast<uint32_t>(result.offset.x +
+                                                      result.extent.width) &&
+                            y >= static_cast<uint32_t>(result.offset.y) &&
+                            y < static_cast<uint32_t>(result.offset.y +
+                                                      result.extent.height);
+            const uint8_t* p = color_secondary.data() + (y * kW + x) * 4;
+            if (in) {
+                if (!(p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255))
+                    pixels_ok = false;
+            } else if (!(p[0] == 0x5A && p[1] == 0x5A && p[2] == 0x5A &&
+                         p[3] == 0x5A)) {
+                pixels_ok = false;
+            }
+        }
+    }
+    EXPECT(pixels_ok,
+           "partial render area clips draws and preserves outside pixels");
+    // Negative: missing dynamic state on a dynamic pipeline records no draw.
+    seed_bytes(color, color_seed);
+    seed_bytes(depth, depth_seed);
+    if (!begin_primary(ctx)) return false;
+    begin_area(0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);  // rejected: no dynamic state
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    std::vector<uint8_t> untouched;
+    if (!read_image(ctx.device, color, &untouched)) return false;
+    EXPECT(untouched == std::vector<uint8_t>(kW * kH * 4, 0x5A),
+           "draw without dynamic viewport/scissor leaves target untouched");
+    // Negative: partial render area with CLEAR is rejected loudly.
+    VkRenderingAttachmentInfo ca_clear = make_color_attachment(
+        color, VkClearValue{}, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE);
+    if (!begin_primary(ctx)) return false;
+    {
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = area;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca_clear;
+        vkCmdBeginRendering(ctx.cb, &ri);  // rejected: partial + CLEAR
+        vkCmdEndRendering(ctx.cb);
+    }
+    if (!submit_primary(ctx)) return false;
+    if (!read_image(ctx.device, color, &untouched)) return false;
+    EXPECT(untouched == std::vector<uint8_t>(kW * kH * 4, 0x5A),
+           "rejected partial CLEAR render area leaves target untouched");
+    // Negative: out-of-bounds and empty render areas are rejected.
+    if (!begin_primary(ctx)) return false;
+    for (const VkRect2D& bad : {VkRect2D{{0, 0}, {0, kH}},
+                                VkRect2D{{kW, 0}, {1, 1}},
+                                VkRect2D{{0, kH}, {1, 1}},
+                                VkRect2D{{-1, 0}, {2, 2}}}) {
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = bad;
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdEndRendering(ctx.cb);
+    }
+    if (!submit_primary(ctx)) return false;
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_image(ctx.device, &depth);
+    destroy_image(ctx.device, &color);
+    destroy_vertex_buffer(ctx.device, &vb);
+    return true;
+}
 }  // namespace
 
 int main() {
@@ -1617,6 +1830,7 @@ int main() {
     GfxContext ctx;
     if (!ctx.init()) return 1;
     bool ok = test_positive_and_dumps(ctx);
+    if (ok) ok = test_inherited_state_and_render_area(ctx);
     if (ok) ok = test_validation_matrix(ctx);
     if (!ok || g_failures != 0) {
         std::fprintf(stderr,

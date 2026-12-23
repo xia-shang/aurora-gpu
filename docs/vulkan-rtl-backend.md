@@ -1306,10 +1306,15 @@ base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
 stride 0 or a multiple of 4, `minLod <= maxLod`, arrayed layer count 1..64
 with flag bit 7 and exactly 0 without it, cube face count 6 or 6*N up to 60
 with bit 27, volume depth 1..256 with bit 28 (and no array/cube; compressed volumes only
-2D-slice ASTC standard 2D footprints 16..43 without bit 31),
-W address bits 29..30 zero without bit 28, bit 31 ASTC HDR-profile selector
-(not on volumes) and border colour 0..2); a bad descriptor or
-unsupported/illegal ASTC block faults
+2D-slice ASTC standard 2D footprints 16..43 without bit 31, or the additive
+HDR RGBA16F volume IDs 78..91), W address bits 29..30 zero without bit 28,
+bit 31 ASTC HDR-profile selector (not on volumes, and not on RGBA16F IDs
+64..91) and border colour 0..2); the G6.9g/rptmux additive HDR RGBA16F
+descriptor IDs 64..77 (2D) / 78..91 (2D-slice volume) require nearest
+filtering, one mip level, no sRGB/trilinear/compare/anisotropy/array/cube
+flags and 2D/volume TEX/TLD only, returning exact half->float32 channel words;
+reserved 60..63, BC6H/BC7 92..95 and true 3D ASTC blocks reject loudly. A bad
+descriptor or unsupported/illegal ASTC block faults
 with code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
 Integer CLAMP_TO_BORDER yields integer words (0/0/0/0, 0/0/0/1 or 1/1/1/1),
 matching the emulator and RefBackend.

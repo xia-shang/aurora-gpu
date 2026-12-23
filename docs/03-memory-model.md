@@ -2090,6 +2090,59 @@ peer reservations `0x20e0..0x21ff`, free reservation `0x2750..0x277f`) is touche
 dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
 and dynamic-rendering secondary execution remain loudly rejected.
 
+### 3.21 Batch-13 rptmux: render-pass, ASTC HDR RGBA16F and TMU/cache scale-out
+
+The Batch-13 extensions keep the same memory layouts and add no MMIO window:
+the free range `0x2a40..0x2a7f` is untouched, and no existing window changes
+layout. **S3.1/S3.2** (`sw/vulkan/src/icd/icd.cpp`) add bounded core dynamic
+`VIEWPORT`/`SCISSOR` state, partial render areas clipped for draws (CLEAR and
+resolve phases with a partial render area are loud-rejected), inherited
+render-area/viewport/scissor state in secondary command buffers, 1..8
+subpasses, 1..16 non-overlapping partial 2D colour resolve rectangles, and
+loud framebuffer/dynamic-rendering attachment and resolve image aliasing
+rejection. Partial RTL resolves run the existing ROP resolve job into a scratch
+destination and copy back only the requested destination rectangles, so pixels
+outside the region stay untouched and exact-format host averages match the RTL
+result. These are host/ICD command-recording and copyback changes only; the
+same linear image memory, ROP job encoding and draw path are used.
+
+**S3.3** adds additive internal texture descriptor IDs `64..77` (14 standard
+2D ASTC footprints as nearest RGBA16F surfaces) and `78..91` (the same
+footprints as bounded 2D-slice RGBA16F volumes) across the Python emulator,
+RefBackend, Scala/Chisel TMU and RTL ASTC decoder. The decode rounds through an
+exact integer LNS conversion to IEEE binary16 (`unorm16_to_half` /
+`half_to_f32`), with nearest-only sampling, one mip level, 2D or volume
+`TEX`/`TLD` and no sRGB/trilinear/compare/anisotropy/array/cube/profile flags.
+Reserved IDs `60..63`, the out-of-subset BC6H/BC7 IDs `92..95` and true 3D
+ASTC block footprints are loud rejections (no vendor tables or decoders are
+included). `TEXTURE_FORMAT_MAX` is 91; the default RGBA8/BC/ASTC-LDR contract
+and descriptor layout are unchanged.
+
+**S3.4** (`AuroraConfig.physicalTmus`/`AURORA_PHYS_TMU=4`) instantiates four
+independent `TextureUnit` samplers with private 4 KiB caches and four requester
+contexts, arbitrating their line reads through one deterministic round-robin,
+single-outstanding memory port (`TmuPhysicalUnit`, `hw/src/main/scala/aurora/
+TmuPhysical.scala`). The existing four-slot `TMU_SLICE_*` counters (`0x2160..
+0x21bf`) expose exact per-TMU request/response/texel/fault and stall counts
+(slot `i` == physical TMU `i`); no new host window is allocated. Per-TMU
+arbiter grants/wait/contention/grant/starvation/max-wait-age evidence is an
+optional CU output (`physTmuStats`) used by the standalone bench. The default
+`physicalTmus=1` profile is unchanged, and `physicalTmus=4` requires
+`tmuSlices=4` and rejects shared-cache/texture-MMU combinations.
+
+**S3.5** adds `AuroraConfig.sharedHier`/`AURORA_SHARED_HIER=1` to elaborate the
+combined shared L0T/L1T texture hierarchy and shared L0I instruction hierarchy
+in one build (default separate profiles still reject cross-combination). The
+8-requester `SharedTextureCache8`/`SharedL0TextureCache8`/
+`SharedL0InstructionCache8` wrappers preserve the default 4-port module names
+and contracts. Multi-requester capacity/backpressure/FIFO ordering,
+cross-port same-line merges, host/device/global invalidation, in-flight fill
+poisoning and exact cache/requester counter sums are covered by the 8-port
+standalone L1T bench and the 8/16-requester Python transaction models. Default
+profile (`sharedHier=false`, 4-port caches, single TMU, 64 B L2, cycle
+contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410/L1I 306/
+L2 1,064) is unchanged.
+
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
 

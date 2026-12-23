@@ -686,6 +686,9 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   /** G6.6s opt-in multi-slice texture requester evidence. */
   val tmuSliceStats =
     if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None
+  /** G6.9g/rptmux physical 4-TMU/SM memory-arbitration evidence. */
+  val physTmuStats =
+    if (c.physicalTmus > 1) Some(Output(new TmuPhysicalArbStats)) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())

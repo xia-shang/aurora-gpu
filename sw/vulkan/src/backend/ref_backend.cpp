@@ -1695,12 +1695,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "wrap 0..3, rowPitch >= the row size)");
     }
     if (format > abi::TEXTURE_FORMAT_MAX ||
-        (format >= 60 && format <= 63)) {
+        (format >= 60u && format <= 63u)) {
+        const char* extra =
+            (format >= 92u && format <= 95u)
+                ? " (BC6H/BC7 IDs 92..95 are outside the bounded subset)"
+                : "";
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX format " + std::to_string(format) +
-                         " is not supported (RGBA8_UNORM/SRGB, RGBA8 "
-                         "UINT/SINT, BC1..BC5, R8/R16/D16/D32, ASTC 16..59, "
-                         "ASTC HDR RGBA16F 64..77)");
+                         " is not supported" + extra +
+                         " (RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, "
+                         "R8/R16/D16/D32, ASTC LDR 16..59, ASTC HDR RGBA16F "
+                         "2D 64..77, ASTC HDR RGBA16F 2D-slice volumes "
+                         "78..91; 60..63 reserved)");
     }
     if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1761,22 +1767,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "TEX ASTC HDR RGBA16F is not supported for volumes");
         }
         if (compressed) {
-            if (!astc_fmt) {
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX 3D BC compressed formats are not supported "
-                             "(only bounded 2D-slice ASTC volumes)");
-            }
-            if (!tex::is_astc_volume_format(format)) {
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX ASTC volume footprint " +
-                                 std::to_string(format) +
-                                 " is not a standard 2D footprint "
-                                 "(16..43 UNORM/sRGB)");
-            }
-            if (astc_hdr_profile) {
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX ASTC HDR profile is not supported for "
-                             "volumes");
+            if (astc_hdr_f16) {
+                if (!tex::is_astc_hdr_f16_volume_format(format)) {
+                    return fault(
+                        ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                        "TEX ASTC HDR RGBA16F volumes require additive "
+                        "volume IDs 78..91");
+                }
+            } else {
+                if (!astc_fmt) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX 3D BC compressed formats are not "
+                                 "supported (only bounded 2D-slice ASTC "
+                                 "volumes)");
+                }
+                if (!tex::is_astc_volume_format(format)) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX ASTC volume footprint " +
+                                     std::to_string(format) +
+                                     " is not a standard 2D footprint "
+                                     "(16..43 UNORM/sRGB)");
+                }
+                if (astc_hdr_profile) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX ASTC HDR profile is not supported for "
+                                 "volumes");
+                }
             }
         }
         if (layer_count_raw < 1 ||
@@ -1790,6 +1806,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     } else if (wrap_w != 0) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX W address mode requires the volume flag");
+    }
+    if (astc_hdr_f16 && volume &&
+        !tex::is_astc_hdr_f16_volume_format(format)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ASTC HDR RGBA16F volume IDs 78..91 are required "
+                     "with the volume flag");
+    }
+    if (astc_hdr_f16 && !volume &&
+        tex::is_astc_hdr_f16_volume_format(format)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ASTC HDR RGBA16F volume IDs 78..91 require the "
+                     "volume flag");
+    }
+    if (astc_hdr_f16) {
+        const uint32_t bad_flags =
+            abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
+            abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
+            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
+        if (filter != 0 || (flags & bad_flags) != 0 ||
+            (mip_count_raw > 1) || op == aisa::tex::TXL || grad_op ||
+            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX ASTC HDR RGBA16F needs nearest filtering, one "
+                         "mip level, 2D/volume TEX/TLD only and no sRGB/"
+                         "trilinear/compare/aniso/array/cube/profile flags");
+        }
     }
     if (cube) {
         if (width != height) {
@@ -2025,7 +2067,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint64_t addr =
             level_base(level, layer) + zoff +
             static_cast<uint64_t>(y / block_h) * level_pitch(level) +
-            static_cast<uint64_t>(x / block_w) * 16u;
+            static_cast<uint64_t>(x / block_w) * block_bytes;
         uint8_t block[16] = {0};
         std::string err;
         if (!ctx.memory->read(addr, block, 16, &err)) {
@@ -2035,7 +2077,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         tex::AstcF16 c{};
         if (!tex::decode_astc_hdr_f16(format, block, x % block_w,
-                                      y % block_h, &c)) {
+                                      y % block_h, &c, volume)) {
             fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
                   "TEX ASTC HDR RGBA16F block at mip " +
                       std::to_string(level) + " (" +
@@ -2562,23 +2604,25 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 continue;
             }
             if (astc_hdr_f16) {
-                const uint32_t qu = q16_coord(raw_u, wrap_u);
-                const uint32_t qv = q16_coord(raw_v, wrap_v);
-                auto clamp_idx = [](int64_t idx, uint32_t n) -> uint32_t {
-                    if (idx < 0) idx = 0;
-                    if (static_cast<uint64_t>(idx) >= n) idx = n - 1;
-                    return static_cast<uint32_t>(idx);
+                const uint32_t qx = q16_coord(raw_u, wrap_u);
+                const uint32_t qy = q16_coord(raw_v, wrap_v);
+                const uint32_t qz =
+                    volume ? q16_coord(raw_w, wrap_w) : 0u;
+                auto clamp_idx = [](uint64_t v, uint32_t n) -> uint32_t {
+                    const uint32_t i = static_cast<uint32_t>(v);
+                    return i >= n ? n - 1u : i;
                 };
-                const uint32_t xh =
-                    clamp_idx(static_cast<int64_t>(
-                                  (static_cast<uint64_t>(qu) * width) >> 16),
-                              width);
-                const uint32_t yh =
-                    clamp_idx(static_cast<int64_t>(
-                                  (static_cast<uint64_t>(qv) * height) >> 16),
-                              height);
+                const uint32_t xh = clamp_idx(
+                    (static_cast<uint64_t>(qx) * width) >> 16, width);
+                const uint32_t yh = clamp_idx(
+                    (static_cast<uint64_t>(qy) * height) >> 16, height);
+                const uint32_t zh = volume
+                    ? clamp_idx((static_cast<uint64_t>(qz) * depth) >> 16,
+                                depth)
+                    : 0u;
                 uint32_t f[4] = {0, 0, 0, 0};
-                if (!load_texel_f32(0, xh, yh, lane, layer, f)) return false;
+                if (!load_texel_f32(0, xh, yh, lane, layer, f, zh))
+                    return false;
                 for (int n = 0; n < 4; ++n)
                     w.r[(i.rd + n) & 31][lane] = f[n];
                 continue;

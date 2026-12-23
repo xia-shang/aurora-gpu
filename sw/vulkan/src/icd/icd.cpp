@@ -438,6 +438,11 @@ struct GraphicsPipelineState {
     bool primitive_restart = false;
     VkViewport viewport{};
     VkRect2D scissor{};
+    // G6.9g.4: bounded dynamic viewport/scissor state. Only these two core
+    // dynamic states are accepted; all other pipeline dynamic state remains
+    // loudly rejected.
+    bool dynamic_viewport = false;
+    bool dynamic_scissor = false;
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
@@ -538,6 +543,15 @@ struct ImageBlitRegion {
     VkOffset3D dst_offsets[2]{};
 };
 
+struct ImageResolveRegion {
+    int32_t src_x = 0;
+    int32_t src_y = 0;
+    int32_t dst_x = 0;
+    int32_t dst_y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 struct Cmd {
     enum class Kind {
         Dispatch,
@@ -597,6 +611,8 @@ struct Cmd {
     VkFilter blit_filter = VK_FILTER_NEAREST;
     VkImage_T* resolve_src = nullptr;
     VkImage_T* resolve_dst = nullptr;
+    // G6.9g.4 partial colour resolve regions (source/destination pixel rects).
+    std::vector<ImageResolveRegion> resolve_regions;
 
     // Render pass / dynamic rendering / draw.
     VkRenderPass_T* render_pass = nullptr;
@@ -644,6 +660,12 @@ struct Cmd {
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     uint32_t vertex_count = 0;
     uint32_t first_vertex = 0;
+    // G6.9g.4 captured effective viewport/scissor state and optional render
+    // area clip (partial render area) at record time.
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    bool has_render_area = false;
+    VkRect2D render_area{};
     // G6.10 instancing: the draw covers instance indices
     // [first_instance, first_instance + instance_count). A zero count is a
     // recorded no-op and is never submitted to the backend.
@@ -721,6 +743,13 @@ struct VkCommandBuffer_T {
     VkBuffer_T* index_buffer = nullptr;
     VkDeviceSize index_offset = 0;
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+    // G6.9g.4 dynamic viewport/scissor state persists per command buffer.
+    bool has_dynamic_viewport = false;
+    VkViewport dynamic_viewport{};
+    bool has_dynamic_scissor = false;
+    VkRect2D dynamic_scissor{};
+    bool active_render_area_valid = false;
+    VkRect2D active_render_area{};
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
     uint32_t active_subpass = 0;
@@ -2262,6 +2291,10 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     const VkDeviceSize*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(VkCommandBuffer, VkBuffer,
                                                 VkDeviceSize, VkIndexType);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer, uint32_t,
+                                            uint32_t, const VkViewport*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer, uint32_t, uint32_t,
+                                           const VkRect2D*);
 VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer, uint32_t, uint32_t,
                                      uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t,
@@ -2436,6 +2469,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBindDescriptorSets),
     AURORA_FN(vkCmdBindVertexBuffers),
     AURORA_FN(vkCmdBindIndexBuffer),
+    AURORA_FN(vkCmdSetViewport),
+    AURORA_FN(vkCmdSetScissor),
     AURORA_FN(vkCmdPushConstants),
     AURORA_FN(vkCmdDispatch),
     AURORA_FN(vkCmdDispatchIndirect),
@@ -4058,6 +4093,29 @@ VkResult resolve_indirect_dispatch(VkDevice_T* device, const Cmd& cmd,
 // Graphics execution: staging, shader stages, rasterizer and ROP
 // ---------------------------------------------------------------------------
 
+VkViewport effective_viewport(const Cmd& cmd) {
+    return cmd.viewport;
+}
+
+VkRect2D effective_scissor(const Cmd& cmd) {
+    VkRect2D sc = cmd.scissor;
+    if (!cmd.has_render_area) return sc;
+    const int64_t x0 = std::max<int64_t>(sc.offset.x, cmd.render_area.offset.x);
+    const int64_t y0 = std::max<int64_t>(sc.offset.y, cmd.render_area.offset.y);
+    const int64_t x1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.x) + sc.extent.width,
+        static_cast<int64_t>(cmd.render_area.offset.x) +
+            cmd.render_area.extent.width);
+    const int64_t y1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.y) + sc.extent.height,
+        static_cast<int64_t>(cmd.render_area.offset.y) +
+            cmd.render_area.extent.height);
+    if (x1 <= x0 || y1 <= y0) return VkRect2D{{0, 0}, {0, 0}};
+    return VkRect2D{
+        {static_cast<int32_t>(x0), static_cast<int32_t>(y0)},
+        {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+}
+
 struct ScratchAllocation {
     aurora::Memory* memory = nullptr;
     uint64_t base = 0;
@@ -4178,8 +4236,9 @@ VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
 // channel byte (sRGB stays encoded), RGB10A2 averages its 10:10:10:2 fields,
 // and RGBA16 averages its four 16-bit fields.  Uncovered samples keep the
 // clear/load value, so edges blend with the background without bleeding.
-VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
-                               VkImage_T* dst, std::string* error) {
+VkResult execute_resolve_color_regions(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst,
+    const std::vector<ImageResolveRegion>& regions, std::string* error) {
     if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
         !is_obj(&dst->h, ObjType::Image)) {
         *error = "resolve: invalid source/destination image";
@@ -4201,11 +4260,23 @@ VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
                  "supported";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (src->info.extent.width != dst->info.extent.width ||
-        src->info.extent.height != dst->info.extent.height) {
-        *error = "resolve: source and destination extents differ";
-        return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t src_width = src->info.extent.width;
+    const uint32_t src_height = src->info.extent.height;
+    const uint32_t dst_width = dst->info.extent.width;
+    const uint32_t dst_height = dst->info.extent.height;
+    for (const ImageResolveRegion& rr : regions) {
+        if (rr.src_x < 0 || rr.src_y < 0 || rr.dst_x < 0 || rr.dst_y < 0 ||
+            rr.width == 0 || rr.height == 0 ||
+            static_cast<uint64_t>(rr.src_x) + rr.width > src_width ||
+            static_cast<uint64_t>(rr.src_y) + rr.height > src_height ||
+            static_cast<uint64_t>(rr.dst_x) + rr.width > dst_width ||
+            static_cast<uint64_t>(rr.dst_y) + rr.height > dst_height) {
+            *error = "resolve: region is empty or outside the source/"
+                     "destination image";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
+    if (regions.empty()) return VK_SUCCESS;
     std::string err;
     uint8_t* sp = image_pixels(device, src, &err);
     if (!sp) {
@@ -4217,68 +4288,85 @@ VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
         *error = "resolve destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const uint32_t width = src->info.extent.width;
-    const uint32_t height = src->info.extent.height;
     const VkFormat fmt = src->info.format;
     const uint32_t bpp = format_bytes_per_pixel(fmt);
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint8_t* srow =
-            sp + static_cast<uint64_t>(y) * src->row_pitch;
-        uint8_t* drow = dp + static_cast<uint64_t>(y) * dst->row_pitch;
-        for (uint32_t x = 0; x < width; ++x) {
-            if (fmt == VK_FORMAT_R16G16B16A16_UNORM) {
-                uint32_t out[4] = {0, 0, 0, 0};
-                for (int ch = 0; ch < 4; ++ch) {
-                    uint32_t sum = 0;
-                    for (uint32_t s = 0; s < src_samples; ++s) {
-                        const uint8_t* p =
-                            srow + (static_cast<uint64_t>(src_samples * x + s)) * 8;
-                        uint32_t lo = 0, hi = 0;
-                        std::memcpy(&lo, p, 4);
-                        std::memcpy(&hi, p + 4, 4);
-                        const uint32_t v = ch < 2 ? lo : hi;
-                        sum += (v >> (16 * (ch & 1))) & 0xFFFFu;
+    for (const ImageResolveRegion& rr : regions) {
+        for (uint32_t y = 0; y < rr.height; ++y) {
+            const uint8_t* srow =
+                sp + static_cast<uint64_t>(rr.src_y + y) * src->row_pitch;
+            uint8_t* drow =
+                dp + static_cast<uint64_t>(rr.dst_y + y) * dst->row_pitch;
+            for (uint32_t x = 0; x < rr.width; ++x) {
+                const uint32_t sx = static_cast<uint32_t>(rr.src_x) + x;
+                const uint32_t dx = static_cast<uint32_t>(rr.dst_x) + x;
+                if (fmt == VK_FORMAT_R16G16B16A16_UNORM) {
+                    uint32_t out[4] = {0, 0, 0, 0};
+                    for (int ch = 0; ch < 4; ++ch) {
+                        uint32_t sum = 0;
+                        for (uint32_t s = 0; s < src_samples; ++s) {
+                            const uint8_t* p =
+                                srow + (static_cast<uint64_t>(src_samples * sx + s)) * 8;
+                            uint32_t lo = 0, hi = 0;
+                            std::memcpy(&lo, p, 4);
+                            std::memcpy(&hi, p + 4, 4);
+                            const uint32_t v = ch < 2 ? lo : hi;
+                            sum += (v >> (16 * (ch & 1))) & 0xFFFFu;
+                        }
+                        out[ch] =
+                            ((sum + src_samples / 2) / src_samples) & 0xFFFFu;
                     }
-                    out[ch] = ((sum + src_samples / 2) / src_samples) & 0xFFFFu;
+                    uint32_t lo = out[0] | (out[1] << 16);
+                    uint32_t hi = out[2] | (out[3] << 16);
+                    std::memcpy(drow + 8ull * dx, &lo, 4);
+                    std::memcpy(drow + 8ull * dx + 4, &hi, 4);
+                    continue;
                 }
-                uint32_t lo = out[0] | (out[1] << 16);
-                uint32_t hi = out[2] | (out[3] << 16);
-                std::memcpy(drow + 8ull * x, &lo, 4);
-                std::memcpy(drow + 8ull * x + 4, &hi, 4);
-                continue;
-            }
-            if (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
-                uint32_t out = 0;
-                for (int f = 0; f < 4; ++f) {
-                    const int off = f == 3 ? 30 : f * 10;
-                    const uint32_t mask = f == 3 ? 0x3u : 0x3FFu;
-                    uint32_t sum = 0;
-                    for (uint32_t s = 0; s < src_samples; ++s) {
-                        const uint8_t* p =
-                            srow + (static_cast<uint64_t>(src_samples * x + s)) * bpp;
-                        uint32_t w = 0;
-                        std::memcpy(&w, p, 4);
-                        sum += (w >> off) & mask;
+                if (fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+                    uint32_t out = 0;
+                    for (int f = 0; f < 4; ++f) {
+                        const int off = f == 3 ? 30 : f * 10;
+                        const uint32_t mask = f == 3 ? 0x3u : 0x3FFu;
+                        uint32_t sum = 0;
+                        for (uint32_t s = 0; s < src_samples; ++s) {
+                            const uint8_t* p =
+                                srow +
+                                (static_cast<uint64_t>(src_samples * sx + s)) *
+                                    bpp;
+                            uint32_t w = 0;
+                            std::memcpy(&w, p, 4);
+                            sum += (w >> off) & mask;
+                        }
+                        out |= (((sum + src_samples / 2) / src_samples) & mask)
+                               << off;
                     }
-                    out |= (((sum + src_samples / 2) / src_samples) & mask)
-                           << off;
+                    std::memcpy(drow + 4ull * dx, &out, 4);
+                    continue;
                 }
-                std::memcpy(drow + 4ull * x, &out, 4);
-                continue;
-            }
-            for (int c = 0; c < 4; ++c) {
-                uint32_t sum = 0;
-                for (uint32_t s = 0; s < src_samples; ++s)
-                    sum += static_cast<uint32_t>(
-                        srow[static_cast<uint64_t>(src_samples * x + s) * 4 +
-                             c]);
-                drow[4ull * x + c] =
-                    static_cast<uint8_t>((sum + src_samples / 2) /
-                                         src_samples);
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t sum = 0;
+                    for (uint32_t s = 0; s < src_samples; ++s)
+                        sum += static_cast<uint32_t>(
+                            srow[static_cast<uint64_t>(src_samples * sx + s) *
+                                     4 +
+                                 c]);
+                    drow[4ull * dx + c] =
+                        static_cast<uint8_t>((sum + src_samples / 2) /
+                                             src_samples);
+                }
             }
         }
     }
     return VK_SUCCESS;
+}
+
+VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
+                               VkImage_T* dst, std::string* error) {
+    std::vector<ImageResolveRegion> regions;
+    if (src && dst) {
+        regions.push_back(ImageResolveRegion{
+            0, 0, 0, 0, src->info.extent.width, src->info.extent.height});
+    }
+    return execute_resolve_color_regions(device, src, dst, regions, error);
 }
 
 // Map a VkResolveModeFlagBits to the bounded ROP mode encoding: 0 NONE,
@@ -4607,6 +4695,130 @@ VkResult execute_rtl_resolve_color_job(
     if (!result.ok) {
         *error = "RTL colour resolve: " + result.fault.message;
         return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+// G6.9g.4 partial/unmatched explicit resolve on the RTL path: full-image
+// regions use the direct ROP resolve job; partial regions resolve the full
+// source into a bounded scratch destination with the same real RTL ROP
+// resolve phase, then copy only the requested destination rectangles back so
+// pixels outside the region remain untouched and match the host contract.
+VkResult execute_rtl_resolve_color_regions(
+    VkDevice_T* device, VkImage_T* src, VkImage_T* dst,
+    const std::vector<ImageResolveRegion>& regions, std::string* error) {
+    if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
+        !is_obj(&dst->h, ObjType::Image) || !src->bound || !dst->bound) {
+        *error = "RTL colour resolve: invalid or unbound source/destination";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t sw = src->info.extent.width;
+    const uint32_t sh = src->info.extent.height;
+    const uint32_t dw = dst->info.extent.width;
+    const uint32_t dh = dst->info.extent.height;
+    const uint32_t samples = image_sample_count(src);
+    if ((samples != 4 && samples != 8) || image_sample_count(dst) != 1 ||
+        !is_color_attachment_format(src->info.format) ||
+        src->info.format != dst->info.format) {
+        *error = "RTL colour resolve: unsupported sample/format combination";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (regions.empty()) return VK_SUCCESS;
+    const bool full_direct =
+        regions.size() == 1 && regions[0].src_x == 0 &&
+        regions[0].src_y == 0 && regions[0].dst_x == 0 &&
+        regions[0].dst_y == 0 && regions[0].width == sw &&
+        regions[0].height == sh && sw == dw && sh == dh;
+    if (full_direct) {
+        std::vector<VkImage_T*> srcs{src};
+        std::vector<VkImage_T*> dsts{dst};
+        return execute_rtl_resolve_color_job(device, srcs, dsts, samples,
+                                              error);
+    }
+    for (const ImageResolveRegion& rr : regions) {
+        if (rr.src_x < 0 || rr.src_y < 0 || rr.dst_x < 0 || rr.dst_y < 0 ||
+            rr.width == 0 || rr.height == 0 ||
+            static_cast<uint64_t>(rr.src_x) + rr.width > sw ||
+            static_cast<uint64_t>(rr.src_y) + rr.height > sh ||
+            static_cast<uint64_t>(rr.dst_x) + rr.width > dw ||
+            static_cast<uint64_t>(rr.dst_y) + rr.height > dh) {
+            *error = "RTL colour resolve: region is empty or out of bounds";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    const uint32_t bpp = format_bytes_per_pixel(src->info.format);
+    const size_t scratch_bytes =
+        static_cast<size_t>(sw) * sh * bpp;
+    std::string err;
+    ScratchAllocation scratch;
+    if (!scratch.alloc(&device->memory, scratch_bytes, &err, 64)) {
+        *error = "RTL colour resolve staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    std::vector<uint8_t> zeros(scratch_bytes, 0);
+    if (!device->memory.write(scratch.base, zeros.data(), zeros.size(), &err)) {
+        *error = "RTL colour resolve staging clear: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    aurora::RopJob job;
+    job.width = sw;
+    job.height = sh;
+    job.samples = samples;
+    job.sample_mask = samples == 8 ? 0xFFu : 0xFu;
+    job.color_count = 1;
+    uint32_t fmt = 0;
+    if (!rtl_color_format(src->info.format, &fmt)) {
+        *error = "RTL colour resolve: unsupported format";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    job.color_base = src->device_address;
+    job.color_format = fmt;
+    job.resolve_base = scratch.base;
+    job.resolve_enable = true;
+    // The ROP resolve phase requires a fragment/count staging pair even with
+    // zero fragments; present a valid zero count block.
+    ScratchAllocation frag_alloc;
+    if (!frag_alloc.alloc(&device->memory, 192, &err, 64)) {
+        *error = "RTL colour resolve staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    std::vector<uint8_t> fzero(192, 0);
+    if (!device->memory.write(frag_alloc.base, fzero.data(), fzero.size(),
+                              &err)) {
+        *error = "RTL colour resolve fragment staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    job.fragment_base = frag_alloc.base;
+    job.count_addr = frag_alloc.base + 128;
+    const aurora::DispatchResult result =
+        device->backend->rop(job, device->memory);
+    if (!result.ok) {
+        *error = "RTL colour resolve: " + result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    std::vector<uint8_t> resolved(scratch_bytes);
+    if (!device->memory.read(scratch.base, resolved.data(), resolved.size(),
+                             &err)) {
+        *error = "RTL colour resolve readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t* dp = image_pixels(device, dst, &err);
+    if (!dp) {
+        *error = "RTL colour resolve destination: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const uint64_t scratch_pitch = static_cast<uint64_t>(sw) * bpp;
+    for (const ImageResolveRegion& rr : regions) {
+        for (uint32_t y = 0; y < rr.height; ++y) {
+            const uint8_t* srow =
+                resolved.data() +
+                static_cast<uint64_t>(rr.src_y + y) * scratch_pitch +
+                static_cast<uint64_t>(rr.src_x) * bpp;
+            uint8_t* drow =
+                dp + static_cast<uint64_t>(rr.dst_y + y) * dst->row_pitch +
+                static_cast<uint64_t>(rr.dst_x) * bpp;
+            std::memcpy(drow, srow, static_cast<size_t>(rr.width) * bpp);
+        }
     }
     return VK_SUCCESS;
 }
@@ -6307,8 +6519,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // ---- primitive assembly on the RTL: near/far + guard-band clip, ------
     // culling, perspective divide and viewport transform all execute in the
     // PrimitiveAssembler. The host only validates the shader interface here.
-    const VkViewport& vp = p->graphics.viewport;
-    const VkRect2D& sc = p->graphics.scissor;
+    const VkViewport vp = effective_viewport(cmd);
+    const VkRect2D sc = effective_scissor(cmd);
+    if (sc.extent.width == 0 || sc.extent.height == 0) return VK_SUCCESS;
     const bool cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
     const bool cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
     const bool front_ccw =
@@ -8086,8 +8299,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     // ---- software rasterizer ----
-    const VkViewport& vp = p->graphics.viewport;
-    const VkRect2D& sc = p->graphics.scissor;
+    const VkViewport vp = effective_viewport(cmd);
+    const VkRect2D sc = effective_scissor(cmd);
+    if (sc.extent.width == 0 || sc.extent.height == 0) return VK_SUCCESS;
     aurora::RasterConfig cfg;
     cfg.target_width = image->info.extent.width;
     cfg.target_height = image->info.extent.height;
@@ -9381,13 +9595,14 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 if (device->backend->rtl_graphics()) {
                     // Explicit resolve runs the same RTL ROP resolve phase as
                     // the render-pass resolve attachment (exact per-format
-                    // average), not the host implementation.
-                    std::vector<VkImage_T*> srcs{src};
-                    std::vector<VkImage_T*> dsts{dst};
-                    r = execute_rtl_resolve_color_job(
-                        device, srcs, dsts, image_sample_count(src), error);
+                    // average), not the host implementation; partial regions
+                    // resolve through a scratch destination and copy back the
+                    // exact requested rectangles.
+                    r = execute_rtl_resolve_color_regions(
+                        device, src, dst, c.resolve_regions, error);
                 } else {
-                    r = execute_resolve_color(device, src, dst, error);
+                    r = execute_resolve_color_regions(
+                        device, src, dst, c.resolve_regions, error);
                 }
                 if (r != VK_SUCCESS) return r;
                 break;
@@ -9753,6 +9968,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             eff.stencil_view = c.stencil_view;
                             eff.has_stencil = c.has_stencil;
                             eff.depth_format = c.depth_format;
+                            if (c.has_render_area) {
+                                eff.has_render_area = true;
+                                eff.render_area = c.render_area;
+                            }
                             VkResult r = run_draw_cmd(eff);
                             if (r != VK_SUCCESS) return r;
                         }
@@ -9801,6 +10020,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         Cmd eff = sc;
                         if (!eff.framebuffer) eff.framebuffer = exec_framebuffer;
+                        if (c.has_render_area) {
+                            eff.has_render_area = true;
+                            eff.render_area = c.render_area;
+                        }
                         if (eff.render_pass != exec_render_pass ||
                             eff.framebuffer != exec_framebuffer ||
                             eff.subpass != exec_subpass) {
@@ -12607,8 +12830,8 @@ static VkResult create_render_pass_impl(
                   pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 4) {
-        ICD_ERROR("vkCreateRenderPass: 1..4 subpasses are supported (got %u)",
+    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 8) {
+        ICD_ERROR("vkCreateRenderPass: 1..8 subpasses are supported (got %u)",
                   pCreateInfo->subpassCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -13224,8 +13447,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                   "(got %u)", pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 4) {
-        ICD_ERROR("vkCreateRenderPass2: 1..4 subpasses are supported "
+    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 8) {
+        ICD_ERROR("vkCreateRenderPass2: 1..8 subpasses are supported "
                   "(got %u)", pCreateInfo->subpassCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -13671,6 +13894,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
             ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
                       "extent does not match the colour attachment");
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    // G6.9g.4: every attachment slot must refer to a distinct image; using
+    // the same image for two slots (even through distinct views) is rejected
+    // loudly instead of silently corrupting aliased rendering/resolve.
+    {
+        std::vector<VkImageView_T*> slots = color_views;
+        if (depth_view) slots.push_back(depth_view);
+        for (VkImageView_T* rv : resolve_views) slots.push_back(rv);
+        if (ds_resolve_view) slots.push_back(ds_resolve_view);
+        for (size_t a = 0; a < slots.size(); ++a) {
+            for (size_t b = a + 1; b < slots.size(); ++b) {
+                if (slots[a] && slots[b] && slots[a]->image &&
+                    slots[a]->image == slots[b]->image) {
+                    ICD_ERROR("vkCreateFramebuffer: attachment slots %zu and "
+                              "%zu alias the same image (attachment aliasing "
+                              "is rejected)", a, b);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
         }
     }
     if (pCreateInfo->layers != 1) {
@@ -14946,11 +15189,53 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        // G6.9g.4: accept only the two core dynamic states VIEWPORT and
+        // SCISSOR (bounded per-command-buffer state that secondary command
+        // buffers can inherit at execute time). Every other dynamic state
+        // stays loudly rejected.
+        bool dynamic_viewport = false;
+        bool dynamic_scissor = false;
         if (ci.pDynamicState && ci.pDynamicState->dynamicStateCount != 0) {
-            ICD_ERROR("vkCreateGraphicsPipelines: dynamic state is not "
-                      "supported; bake viewport/scissor into the pipeline");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
+            if (!ci.pDynamicState->pDynamicStates) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic state array is "
+                          "null");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            bool dyn_ok = true;
+            for (uint32_t di = 0;
+                 di < ci.pDynamicState->dynamicStateCount; ++di) {
+                const VkDynamicState ds =
+                    ci.pDynamicState->pDynamicStates[di];
+                if (ds == VK_DYNAMIC_STATE_VIEWPORT) {
+                    if (dynamic_viewport) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VK_DYNAMIC_STATE_VIEWPORT");
+                        dyn_ok = false;
+                        break;
+                    }
+                    dynamic_viewport = true;
+                } else if (ds == VK_DYNAMIC_STATE_SCISSOR) {
+                    if (dynamic_scissor) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VK_DYNAMIC_STATE_SCISSOR");
+                        dyn_ok = false;
+                        break;
+                    }
+                    dynamic_scissor = true;
+                } else {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
+                              "is not supported (only VIEWPORT and SCISSOR "
+                              "are accepted)",
+                              static_cast<int>(ds));
+                    dyn_ok = false;
+                    break;
+                }
+            }
+            if (!dyn_ok) {
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
         }
         const VkPipelineVertexInputStateCreateInfo& vis =
             *ci.pVertexInputState;
@@ -15147,23 +15432,31 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineViewportStateCreateInfo& vps = *ci.pViewportState;
         if (vps.viewportCount != 1 || vps.scissorCount != 1 ||
-            !vps.pViewports || !vps.pScissors) {
-            ICD_ERROR("vkCreateGraphicsPipelines: exactly one static viewport "
-                      "and scissor are required");
+            (!dynamic_viewport && !vps.pViewports) ||
+            (!dynamic_scissor && !vps.pScissors)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: exactly one viewport and "
+                      "scissor are required (static or bound through "
+                      "VK_DYNAMIC_STATE_VIEWPORT/SCISSOR)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        const VkViewport& vp = vps.pViewports[0];
-        const VkRect2D& sc = vps.pScissors[0];
-        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y)) {
+        VkViewport vp{};
+        if (vps.pViewports) vp = vps.pViewports[0];
+        VkRect2D sc{};
+        if (vps.pScissors) sc = vps.pScissors[0];
+        if ((vps.pViewports || !dynamic_viewport) &&
+            (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+             !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+             !std::isfinite(vp.width) || !std::isfinite(vp.height) ||
+             !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))) {
             ICD_ERROR("vkCreateGraphicsPipelines: viewport must have a "
-                      "positive, finite extent");
+                      "positive, finite extent and finite depth range");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-            sc.extent.height == 0) {
+        if ((vps.pScissors || !dynamic_scissor) &&
+            (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+             sc.extent.height == 0)) {
             ICD_ERROR("vkCreateGraphicsPipelines: scissor must be a non-empty "
                       "rectangle inside the framebuffer");
             overall = VK_ERROR_INITIALIZATION_FAILED;
@@ -15562,6 +15855,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ias.primitiveRestartEnable != VK_FALSE;
         p->graphics.viewport = vp;
         p->graphics.scissor = sc;
+        p->graphics.dynamic_viewport = dynamic_viewport;
+        p->graphics.dynamic_scissor = dynamic_scissor;
         p->graphics.cull_mode = cull;
         p->graphics.front_face = rs.frontFace;
         p->graphics.line_width_fixed = line_width_fixed;
@@ -16105,6 +16400,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
     cb->active_rendering_flags = 0;
+    cb->has_dynamic_viewport = false;
+    cb->has_dynamic_scissor = false;
+    cb->active_render_area_valid = false;
+    cb->active_render_area = VkRect2D{};
     cb->inherited_render_pass = inherited_rp;
     cb->inherited_subpass = inherited_subpass;
     cb->inherited_framebuffer = inherited_fb;
@@ -16199,6 +16498,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_secondary_contents = false;
     cb->active_dynamic_rendering = false;
     cb->active_rendering_flags = 0;
+    cb->has_dynamic_viewport = false;
+    cb->has_dynamic_scissor = false;
+    cb->active_render_area_valid = false;
+    cb->active_render_area = VkRect2D{};
     cb->inherited_render_pass = nullptr;
     cb->inherited_subpass = 0;
     cb->inherited_framebuffer = nullptr;
@@ -16441,6 +16744,42 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
     return true;
 }
 
+// Captures the bounded dynamic viewport/scissor state and any active primary
+// render area into a draw command. Inherited secondary state resolves its
+// render area at vkCmdExecuteCommands time instead.
+bool capture_draw_state(VkCommandBuffer_T* cb, Cmd* c, const char* what) {
+    VkPipeline_T* p = cb->pipeline;
+    if (!p) {
+        ICD_ERROR("%s: no bound pipeline for state capture", what);
+        return false;
+    }
+    if (p->graphics.dynamic_viewport) {
+        if (!cb->has_dynamic_viewport) {
+            ICD_ERROR("%s: the bound pipeline uses VK_DYNAMIC_STATE_VIEWPORT "
+                      "but vkCmdSetViewport was not recorded", what);
+            return false;
+        }
+        c->viewport = cb->dynamic_viewport;
+    } else {
+        c->viewport = p->graphics.viewport;
+    }
+    if (p->graphics.dynamic_scissor) {
+        if (!cb->has_dynamic_scissor) {
+            ICD_ERROR("%s: the bound pipeline uses VK_DYNAMIC_STATE_SCISSOR "
+                      "but vkCmdSetScissor was not recorded", what);
+            return false;
+        }
+        c->scissor = cb->dynamic_scissor;
+    } else {
+        c->scissor = p->graphics.scissor;
+    }
+    if (cb->active_render_area_valid) {
+        c->has_render_area = true;
+        c->render_area = cb->active_render_area;
+    }
+    return true;
+}
+
 // Copies the active render-pass or dynamic-rendering target into a draw
 // command.  The execution path resolves it again through
 // resolve_render_target().
@@ -16457,6 +16796,8 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->color_resolve_views = cb->active_color_resolve_views;
     c->color_resolve_layouts = cb->active_color_resolve_layouts;
     c->depth_view = cb->active_depth_view;
+    c->has_render_area = cb->active_render_area_valid;
+    c->render_area = cb->active_render_area;
     c->has_depth = cb->active_has_depth;
     c->stencil_view = cb->active_stencil_view;
     c->has_stencil = cb->active_has_stencil;
@@ -16559,6 +16900,7 @@ bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
     if (!check_pipeline_matches_target(cb, cb->pipeline, what)) return false;
     c->kind = Cmd::Kind::Draw;
     c->pipeline = cb->pipeline;
+    if (!capture_draw_state(cb, c, what)) return false;
     capture_draw_target(cb, c);
     c->sets = cb->bound_sets;
     std::memcpy(c->push, cb->push, sizeof c->push);
@@ -17451,6 +17793,10 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
         ICD_ERROR("%s: invalid or unbound source/destination image", what);
         return false;
     }
+    if (src == dst) {
+        ICD_ERROR("%s: source and destination images must be distinct", what);
+        return false;
+    }
     if (image_array_layers(src) != 1 || image_array_layers(dst) != 1) {
         ICD_ERROR("%s: array images cannot be multisampled resolve sources or "
                   "destinations", what);
@@ -17488,18 +17834,17 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
         ICD_ERROR("%s: null or empty region list", what);
         return false;
     }
-    const uint32_t width = src->info.extent.width;
-    const uint32_t height = src->info.extent.height;
-    if (dst->info.extent.width != width ||
-        dst->info.extent.height != height) {
-        ICD_ERROR("%s: source and destination extents differ", what);
+    if (regions.size() > 16) {
+        ICD_ERROR("%s: at most 16 resolve regions are supported (got %zu)",
+                  what, regions.size());
         return false;
     }
-    if (regions.size() > 1) {
-        ICD_ERROR("%s: only one full-image resolve region is supported "
-                  "(multiple full-image regions overlap)", what);
-        return false;
-    }
+    const uint32_t sw = src->info.extent.width;
+    const uint32_t sh = src->info.extent.height;
+    const uint32_t dw = dst->info.extent.width;
+    const uint32_t dh = dst->info.extent.height;
+    std::vector<ImageResolveRegion> out_regions;
+    out_regions.reserve(regions.size());
     for (uint32_t i = 0; i < regions.size(); ++i) {
         const VkImageResolve& r = regions[i];
         const bool sub_ok =
@@ -17511,26 +17856,69 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
             r.dstSubresource.mipLevel == 0 &&
             r.dstSubresource.baseArrayLayer == 0 &&
             r.dstSubresource.layerCount == 1;
-        const bool full_image =
-            r.srcOffset.x == 0 && r.srcOffset.y == 0 && r.srcOffset.z == 0 &&
-            r.dstOffset.x == 0 && r.dstOffset.y == 0 && r.dstOffset.z == 0 &&
-            r.extent.width == width && r.extent.height == height &&
-            r.extent.depth == 1;
-        if (!sub_ok || !full_image) {
-            ICD_ERROR("%s: only a full-image 2D colour resolve (mip 0, layer "
-                      "0, zero offsets, depth 1) is supported", what);
+        if (!sub_ok) {
+            ICD_ERROR("%s: region %u must use colour aspect, mip 0, layer 0 "
+                      "with layerCount 1", what, i);
             return false;
         }
+        if (r.srcOffset.z != 0 || r.dstOffset.z != 0 ||
+            r.srcOffset.x < 0 || r.srcOffset.y < 0 ||
+            r.dstOffset.x < 0 || r.dstOffset.y < 0 ||
+            r.extent.depth != 1 || r.extent.width == 0 ||
+            r.extent.height == 0) {
+            ICD_ERROR("%s: region %u requires a non-empty 2D resolve rectangle "
+                      "(zero/non-negative offsets, depth 1)", what, i);
+            return false;
+        }
+        if (static_cast<uint64_t>(r.srcOffset.x) + r.extent.width > sw ||
+            static_cast<uint64_t>(r.srcOffset.y) + r.extent.height > sh ||
+            static_cast<uint64_t>(r.dstOffset.x) + r.extent.width > dw ||
+            static_cast<uint64_t>(r.dstOffset.y) + r.extent.height > dh) {
+            ICD_ERROR("%s: region %u extent %ux%u at src (%d,%d) / dst "
+                      "(%d,%d) is outside the source %ux%u or destination "
+                      "%ux%u image", what, i, r.extent.width, r.extent.height,
+                      r.srcOffset.x, r.srcOffset.y, r.dstOffset.x,
+                      r.dstOffset.y, sw, sh, dw, dh);
+            return false;
+        }
+        ImageResolveRegion rr;
+        rr.src_x = r.srcOffset.x;
+        rr.src_y = r.srcOffset.y;
+        rr.dst_x = r.dstOffset.x;
+        rr.dst_y = r.dstOffset.y;
+        rr.width = r.extent.width;
+        rr.height = r.extent.height;
+        for (const ImageResolveRegion& prev : out_regions) {
+            const bool src_overlap =
+                rr.src_x < prev.src_x + static_cast<int32_t>(prev.width) &&
+                prev.src_x < rr.src_x + static_cast<int32_t>(rr.width) &&
+                rr.src_y < prev.src_y + static_cast<int32_t>(prev.height) &&
+                prev.src_y < rr.src_y + static_cast<int32_t>(rr.height);
+            const bool dst_overlap =
+                rr.dst_x < prev.dst_x + static_cast<int32_t>(prev.width) &&
+                prev.dst_x < rr.dst_x + static_cast<int32_t>(rr.width) &&
+                rr.dst_y < prev.dst_y + static_cast<int32_t>(prev.height) &&
+                prev.dst_y < rr.dst_y + static_cast<int32_t>(rr.height);
+            if (src_overlap || dst_overlap) {
+                ICD_ERROR("%s: region %u overlaps an earlier %s resolve "
+                          "rectangle", what, i,
+                          src_overlap ? "source" : "destination");
+                return false;
+            }
+        }
+        out_regions.push_back(rr);
     }
     Cmd c;
     c.kind = Cmd::Kind::ResolveImage;
     c.resolve_src = src;
     c.resolve_dst = dst;
+    c.resolve_regions = std::move(out_regions);
     cb->cmds.push_back(std::move(c));
     src->layout = src_layout;
     dst->layout = dst_layout;
     return true;
 }
+
 }  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
@@ -17978,10 +18366,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   static_cast<int>(contents));
         return;
     }
+    const VkRect2D rp_area = pBeginInfo->renderArea;
+    const bool rp_area_partial =
+        rp_area.offset.x != 0 || rp_area.offset.y != 0 ||
+        rp_area.extent.width != fb->width ||
+        rp_area.extent.height != fb->height;
+    if (rp_area.offset.x < 0 || rp_area.offset.y < 0 ||
+        rp_area.extent.width == 0 || rp_area.extent.height == 0 ||
+        static_cast<uint64_t>(rp_area.offset.x) + rp_area.extent.width >
+            fb->width ||
+        static_cast<uint64_t>(rp_area.offset.y) + rp_area.extent.height >
+            fb->height) {
+        ICD_ERROR("vkCmdBeginRenderPass: renderArea %dx%d+%d+%d must be a "
+                  "non-empty rectangle inside the %ux%u framebuffer",
+                  rp_area.extent.width, rp_area.extent.height,
+                  rp_area.offset.x, rp_area.offset.y, fb->width, fb->height);
+        return;
+    }
     Cmd c;
     c.kind = Cmd::Kind::BeginRenderPass;
     c.render_pass = rp;
     c.framebuffer = fb;
+    c.has_render_area = true;
+    c.render_area = rp_area;
     const uint32_t color_count =
         static_cast<uint32_t>(rp->color_formats.size());
     const uint32_t needed_clears = color_count + (rp->has_depth ? 1u : 0u);
@@ -17998,6 +18405,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   needed_clears, pBeginInfo->clearValueCount);
         return;
     }
+    if (rp_area_partial && (needs_clear || rp->has_resolve ||
+                            rp->has_ds_resolve)) {
+        ICD_ERROR("vkCmdBeginRenderPass: partial renderArea is unsupported "
+                  "with attachment CLEAR or resolve phases (the bounded "
+                  "clear/resolve paths cover the whole framebuffer)");
+        return;
+    }
     if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues) {
         for (uint32_t i = 0; i < pBeginInfo->clearValueCount; ++i)
             c.clear_values.push_back(pBeginInfo->pClearValues[i]);
@@ -18010,6 +18424,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     commandBuffer->active_framebuffer = fb;
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
+    commandBuffer->active_render_area_valid = true;
+    commandBuffer->active_render_area = rp_area;
     commandBuffer->active_secondary_contents =
         contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
     commandBuffer->active_clear = c.clear_value;
@@ -18054,6 +18470,8 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_secondary_contents = false;
+    commandBuffer->active_render_area_valid = false;
+    commandBuffer->active_render_area = VkRect2D{};
 }
 
 // G6.9g.2 bounded multi-subpass transitions (core + render-pass 2 forms).
@@ -18342,6 +18760,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
     }
     Cmd c;
     c.kind = Cmd::Kind::ExecuteCommands;
+    c.has_render_area = cb->active_render_area_valid;
+    c.render_area = cb->active_render_area;
     if (cb->active_dynamic_rendering) {
         c.dynamic_rendering = true;
         c.color_views = cb->active_color_views;
@@ -18558,6 +18978,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         color_store_ops.push_back(ca.storeOp);
         color_clears.push_back(ca.clearValue);
     }
+    for (size_t a = 0; a < color_images.size(); ++a) {
+        for (size_t b = a + 1; b < color_images.size(); ++b) {
+            if (color_images[a] == color_images[b]) {
+                ICD_ERROR("vkCmdBeginRendering: colour attachment slots %zu "
+                          "and %zu alias the same image", a, b);
+                return;
+            }
+        }
+    }
     // G6.9f dynamic colour resolve: all-or-none per pass, exact per-field
     // average only (matching render-pass resolve attachments and the ROP's
     // bounded resolve phase). Every colour attachment must carry a valid 1x
@@ -18659,6 +19088,14 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                     return;
                 }
             }
+            for (uint32_t s = 0; s < i; ++s) {
+                if (rimg == color_resolve_views[s]->image) {
+                    ICD_ERROR("vkCmdBeginRendering: colour attachment %u "
+                              "resolve image aliases resolve attachment %u",
+                              i, s);
+                    return;
+                }
+            }
             if (ca.resolveImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
                 !is_supported_color_layout(ca.resolveImageLayout)) {
                 ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
@@ -18670,19 +19107,27 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             color_resolve_layouts.push_back(ca.resolveImageLayout);
         }
     }
-    if (pRenderingInfo->renderArea.offset.x != 0 ||
-        pRenderingInfo->renderArea.offset.y != 0 ||
-        pRenderingInfo->renderArea.extent.width !=
+    // G6.9g.4: bounded partial render area. The rectangle must be non-empty
+    // and inside the attachment; draws are clipped to it. CLEAR and resolve
+    // phases currently cover the whole attachment, so a partial render area
+    // is rejected loudly when either is requested.
+    const VkRect2D render_area = pRenderingInfo->renderArea;
+    const bool render_area_partial =
+        render_area.offset.x != 0 || render_area.offset.y != 0 ||
+        render_area.extent.width != color_images[0]->info.extent.width ||
+        render_area.extent.height != color_images[0]->info.extent.height;
+    if (render_area.offset.x < 0 || render_area.offset.y < 0 ||
+        render_area.extent.width == 0 || render_area.extent.height == 0 ||
+        static_cast<uint64_t>(render_area.offset.x) +
+                render_area.extent.width >
             color_images[0]->info.extent.width ||
-        pRenderingInfo->renderArea.extent.height !=
+        static_cast<uint64_t>(render_area.offset.y) +
+                render_area.extent.height >
             color_images[0]->info.extent.height) {
-        ICD_ERROR("vkCmdBeginRendering: renderArea %dx%d+%d+%d must cover the "
-                  "whole %ux%u attachment (the backend renders the framebuffer "
-                  "extent)",
-                  pRenderingInfo->renderArea.extent.width,
-                  pRenderingInfo->renderArea.extent.height,
-                  pRenderingInfo->renderArea.offset.x,
-                  pRenderingInfo->renderArea.offset.y,
+        ICD_ERROR("vkCmdBeginRendering: renderArea %dx%d+%d+%d must be a "
+                  "non-empty rectangle inside the %ux%u attachment",
+                  render_area.extent.width, render_area.extent.height,
+                  render_area.offset.x, render_area.offset.y,
                   color_images[0]->info.extent.width,
                   color_images[0]->info.extent.height);
         return;
@@ -18717,6 +19162,20 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         depth_image = depth_view->image;
+        for (uint32_t s = 0; s < color_images.size(); ++s) {
+            if (depth_image == color_images[s]) {
+                ICD_ERROR("vkCmdBeginRendering: depth attachment aliases "
+                          "colour attachment %u", s);
+                return;
+            }
+        }
+        for (uint32_t s = 0; s < color_resolve_views.size(); ++s) {
+            if (depth_image == color_resolve_views[s]->image) {
+                ICD_ERROR("vkCmdBeginRendering: depth attachment aliases "
+                          "colour resolve attachment %u", s);
+                return;
+            }
+        }
         if (depth_view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
             depth_image->info.arrayLayers != 1) {
             ICD_ERROR("vkCmdBeginRendering: depth attachment must be a "
@@ -18825,6 +19284,25 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "%d is outside the supported depth layouts",
                           static_cast<int>(da.resolveImageLayout));
                 return;
+            }
+            if (rimg == depth_image) {
+                ICD_ERROR("vkCmdBeginRendering: depth resolve image aliases "
+                          "the depth attachment");
+                return;
+            }
+            for (uint32_t s = 0; s < color_images.size(); ++s) {
+                if (rimg == color_images[s]) {
+                    ICD_ERROR("vkCmdBeginRendering: depth resolve image "
+                              "aliases colour attachment %u", s);
+                    return;
+                }
+            }
+            for (uint32_t s = 0; s < color_resolve_views.size(); ++s) {
+                if (rimg == color_resolve_views[s]->image) {
+                    ICD_ERROR("vkCmdBeginRendering: depth resolve image "
+                              "aliases colour resolve attachment %u", s);
+                    return;
+                }
             }
             depth_resolve_view = drv;
             depth_resolve_layout = da.resolveImageLayout;
@@ -19029,6 +19507,17 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "resolve must share one resolveImageView and layout");
                 return;
             }
+            if (rimg == depth_image) {
+                ICD_ERROR("vkCmdBeginRendering: stencil resolve image aliases "
+                          "the depth/stencil attachment");
+                return;
+            }
+            if (depth_resolve_view && rimg == depth_resolve_view->image &&
+                srv != depth_resolve_view) {
+                ICD_ERROR("vkCmdBeginRendering: stencil resolve image aliases "
+                          "a distinct depth resolve view of the same image");
+                return;
+            }
             stencil_resolve_view = srv;
             stencil_resolve_layout = sa.resolveImageLayout;
         }
@@ -19048,9 +19537,29 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   "requires pStencilAttachment with the same image view");
         return;
     }
+    if (render_area_partial) {
+        bool any_clear_or_resolve = !color_resolve_views.empty() ||
+                                    depth_resolve_mode != 0 ||
+                                    stencil_resolve_mode != 0;
+        for (VkAttachmentLoadOp op : color_load_ops)
+            any_clear_or_resolve =
+                any_clear_or_resolve || op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        any_clear_or_resolve =
+            any_clear_or_resolve ||
+            depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+            stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        if (any_clear_or_resolve) {
+            ICD_ERROR("vkCmdBeginRendering: partial renderArea is unsupported "
+                      "with attachment CLEAR or resolve phases (the bounded "
+                      "clear/resolve paths cover the whole attachment)");
+            return;
+        }
+    }
     Cmd c;
     c.kind = Cmd::Kind::BeginRendering;
     c.dynamic_rendering = true;
+    c.has_render_area = true;
+    c.render_area = render_area;
     c.color_views = color_views;
     c.color_resolve_views = color_resolve_views;
     c.color_resolve_layouts = color_resolve_layouts;
@@ -19079,6 +19588,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.stencil_resolve_mode = stencil_resolve_mode;
     commandBuffer->active_dynamic_rendering = true;
     commandBuffer->active_rendering_flags = pRenderingInfo->flags;
+    commandBuffer->active_render_area_valid = true;
+    commandBuffer->active_render_area = render_area;
     commandBuffer->active_secondary_contents =
         (pRenderingInfo->flags &
          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
@@ -19142,6 +19653,8 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     commandBuffer->active_dynamic_rendering = false;
     commandBuffer->active_secondary_contents = false;
     commandBuffer->active_rendering_flags = 0;
+    commandBuffer->active_render_area_valid = false;
+    commandBuffer->active_render_area = VkRect2D{};
     commandBuffer->active_color_views.clear();
     commandBuffer->active_color_formats.clear();
     commandBuffer->active_color_resolve_views.clear();
@@ -19231,6 +19744,53 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
     commandBuffer->index_type = indexType;
 }
 
+// G6.9g.4: bounded core dynamic viewport/scissor state. Both commands are
+// legal in primary and secondary command buffers; the captured state is
+// snapshotted into each draw so inline/secondary execution and render-area
+// clipping stay exact.
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
+    VkCommandBuffer commandBuffer, uint32_t firstViewport,
+    uint32_t viewportCount, const VkViewport* pViewports) {
+    if (!check_recording(commandBuffer, "vkCmdSetViewport")) return;
+    if (firstViewport != 0 || viewportCount != 1 || !pViewports) {
+        ICD_ERROR("vkCmdSetViewport: exactly one viewport at index 0 is "
+                  "supported (first=%u count=%u)",
+                  firstViewport, viewportCount);
+        return;
+    }
+    const VkViewport& vp = pViewports[0];
+    if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+        !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+        !std::isfinite(vp.width) || !std::isfinite(vp.height) ||
+        !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
+        ICD_ERROR("vkCmdSetViewport: viewport must have a positive, finite "
+                  "extent and finite depth range");
+        return;
+    }
+    commandBuffer->dynamic_viewport = vp;
+    commandBuffer->has_dynamic_viewport = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
+    VkCommandBuffer commandBuffer, uint32_t firstScissor,
+    uint32_t scissorCount, const VkRect2D* pScissors) {
+    if (!check_recording(commandBuffer, "vkCmdSetScissor")) return;
+    if (firstScissor != 0 || scissorCount != 1 || !pScissors) {
+        ICD_ERROR("vkCmdSetScissor: exactly one scissor at index 0 is "
+                  "supported (first=%u count=%u)", firstScissor,
+                  scissorCount);
+        return;
+    }
+    const VkRect2D& sc = pScissors[0];
+    if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+        sc.extent.height == 0) {
+        ICD_ERROR("vkCmdSetScissor: scissor must be a non-empty rectangle");
+        return;
+    }
+    commandBuffer->dynamic_scissor = sc;
+    commandBuffer->has_dynamic_scissor = true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     VkCommandBuffer commandBuffer, uint32_t vertexCount,
     uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
@@ -19278,6 +19838,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     Cmd c;
     c.kind = Cmd::Kind::Draw;
     c.pipeline = commandBuffer->pipeline;
+    if (!capture_draw_state(commandBuffer, &c, "vkCmdDraw")) return;
     capture_draw_target(commandBuffer, &c);
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
@@ -19354,6 +19915,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     Cmd c;
     c.kind = Cmd::Kind::Draw;
     c.pipeline = commandBuffer->pipeline;
+    if (!capture_draw_state(commandBuffer, &c, "vkCmdDrawIndexed")) return;
     capture_draw_target(commandBuffer, &c);
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);

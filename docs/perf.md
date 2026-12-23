@@ -798,6 +798,29 @@ cycles, early-Z on with 980 ez cycles and 1 Hi-Z tile; subpass 1 input
 attachment: raster 1,943 / FS 2,025 / ROP 917 cycles, early-Z off), plus
 917-cycle clear ROP jobs.
 
+Batch-13 rptmux S3.1–S3.5 keeps the MMIO map unchanged (no new window; free
+`0x2a40..0x2a7f` untouched). Dynamic viewport/scissor, partial render areas,
+1..8 subpasses, inherited secondary render area/viewport/scissor, partial
+multi-rectangle resolves and aliasing checks (S3.1/S3.2) add no ROP/CP draw
+command or register; partial RTL resolves use the existing ROP resolve job
+into a scratch destination plus exact rectangle copyback. S3.3 adds additive
+internal ASTC HDR RGBA16F descriptor IDs `64..77` (2D) and `78..91` (2D-slice
+volumes) with exact integer-LNS→binary16 conversion in the shared
+Python/RefBackend/RTL decoder; nearest-only 2D/volume `TEX`/`TLD` restrictions
+apply and BC6H/BC7 IDs `92..95` plus true 3D ASTC blocks remain loud
+rejections. S3.4 (`AURORA_PHYS_TMU=4`) adds four independent physical
+`TextureUnit` samplers with private caches and a deterministic round-robin
+single-outstanding memory arbiter; it reuses the existing `TMU_SLICE_*`
+window (`0x2160..0x21bf`) for per-TMU request/response/texel/fault/stall
+counters (slot `i` == physical TMU `i`) and exposes arbiter
+grant/wait/contention/starvation/max-wait-age evidence through the optional
+`physTmuStats` CU output used by the standalone bench rather than a new host
+window. S3.5 adds `AURORA_SHARED_HIER=1` for the combined shared L0T/L1T +
+L0I hierarchy and 8-requester cache wrappers with the default 4-port modules
+unchanged. Exact measured standalone/physical/scale-out numbers and default
+contract proofs are in docs/06 §9; these opt-in profiles are isolated from the
+default build directories and default smoke/G3/L1/L2/timing contracts.
+
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
 The ROP's test-only early-Z pass has its own control/counter window. It sits at

@@ -166,7 +166,31 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   } else {
     arb.io.in(1) <> l1iOpt.get.io.mem
   }
-  if (c.tmuSlices == 1) {
+  if (c.physicalTmus > 1) {
+    // G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication: each
+    // requester slot drives an independent TextureUnit sampler/private cache
+    // and the four cache line reads arbitrate through one round-robin memory
+    // port. The existing TMU_SLICE_* per-slot counters expose exact per-TMU
+    // request/response/texel/fault totals.
+    val unit = Module(new TmuPhysicalUnit(c))
+    for (s <- 0 until c.tmuSlices) {
+      core.io.tmuReqVec.get(s) <> unit.io.req(s)
+      core.io.tmuRespVec.get(s) <> unit.io.resp(s)
+    }
+    core.io.treq.ready := false.B
+    core.io.tresp.valid := false.B
+    core.io.tresp.bits := 0.U.asTypeOf(new TexResp(c))
+    arb.io.in(2) <> unit.io.mem
+    val unitFlushNow =
+      if (c.textureMmu) cuMmuCfg.get.flush || cuMmuCfg.get.flushAsid
+      else false.B
+    unit.io.invalidate := io.launch.fire || io.tmuInvalidate || cohInv ||
+      unitFlushNow
+    unit.io.perfClear := io.perfClear
+    tmuStats := unit.io.stats
+    io.tmuSliceStats.get := unit.io.sliceStats
+    io.physTmuStats.get := unit.io.arbStats
+  } else if (c.tmuSlices == 1) {
     if (c.rfWave64) {
       // Bounded wave64 profile: SIMTCore rejects texture instructions with
       // fault code 1, so omit the 64-lane sampler from this opt-in CU. Default
@@ -178,6 +202,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
       arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
       arb.io.in(2).resp.ready := false.B
     } else {
+
     val tmu = Module(new TextureUnit(c))
     core.io.treq <> tmu.io.req
     core.io.tresp <> tmu.io.resp

@@ -246,6 +246,11 @@ case class AuroraConfig(
       * with the downstream L1T. The default false keeps the single shared L1T
       * hierarchy and every checked-in cycle contract unchanged. */
     sharedL0t: Boolean = false,
+    /** G6.9g/rptmux opt-in combined shared L0T/L1T + shared L0I hierarchy
+      * (`AURORA_SHARED_HIER=1`). When true the shared instruction hierarchy
+      * and the shared texture hierarchy coexist in one build (the default
+      * separate opt-in profiles keep them mutually exclusive). */
+    sharedHier: Boolean = false,
     /** Shared L0T capacity per top-level instance in bytes (default 2 KiB). */
     sharedL0tBytes: Int = 2 * 1024,
     /** Shared L0T associativity per set (1, 2 or 4). */
@@ -289,6 +294,14 @@ case class AuroraConfig(
       * 2-warp fast CU as well as 4-warp configurations (a 2-warp CU can have
       * two concurrently outstanding requests and rotates through all slots). */
     tmuSlices: Int = 1,
+    /** G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication
+      * (`AURORA_PHYS_TMU=4`). `1` (the default) keeps the single shared
+      * sampler path and every checked-in cycle/ABI contract. `4` requires
+      * `tmuSlices = 4` requester slots and instantiates four independent
+      * [[TextureUnit]] samplers with private caches and a deterministic
+      * round-robin downstream memory arbiter. Unsupported with the shared
+      * L0/L1T or texture-MMU profiles (separate opt-in builds). */
+    physicalTmus: Int = 1,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
@@ -508,14 +521,17 @@ case class AuroraConfig(
     "sharedL0i does not support useMmu=true (instruction-fetch translation is a separate path)")
   require(!sharedL0i || !sharedMmu,
     "sharedL0i does not support sharedMmu")
-  require(!sharedL0i || !sharedL1t,
-    "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t")
+  require(!sharedHier || (sharedL1t && sharedL0t && sharedL0i),
+    "sharedHier requires sharedL1t, sharedL0t and sharedL0i together")
+  require(sharedHier || !sharedL0i || !sharedL1t,
+    "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t (use sharedHier)")
   require(!sharedL0i || (rfBanks == 1 && operandCollectorEntries == 0),
     "sharedL0i does not support banked RF or operand collector state")
   require(!sharedL0i || !scalarExport,
     "sharedL0i is a separate opt-in profile; unsupported with scalarExport")
-  require(!sharedL0i || (tmuSlices == 1 && !ropWide && !tlbInvalidation),
-    "sharedL0i is a separate opt-in profile; unsupported with tmuSlices/ropWide/tlbInvalidation")
+  require(!sharedL0i || sharedHier ||
+    (tmuSlices == 1 && !ropWide && !tlbInvalidation),
+    "sharedL0i is a separate opt-in profile; unsupported with tmuSlices/ropWide/tlbInvalidation (use sharedHier)")
   require(!sharedL0i ||
     (l2LineBytes == 64 && !l2CompBacking && !l2PolicySideband &&
       l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
@@ -532,6 +548,13 @@ case class AuroraConfig(
     "sharedL0iHier requires private L1I MSHR entries between 2 and 8")
   require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
     "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
+  require(physicalTmus == 1 || physicalTmus == 4,
+    "physicalTmus must be 1 or 4 (bounded physical 4-TMU/SM replication)")
+  require(physicalTmus == 1 ||
+    (tmuSlices == 4 && !sharedL1t && !sharedL0t && !sharedL0i &&
+      !textureMmu),
+    "physicalTmus=4 requires tmuSlices=4 and is unsupported with " +
+      "sharedL1t/sharedL0t/sharedL0i/textureMmu (separate opt-in profiles)")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")
