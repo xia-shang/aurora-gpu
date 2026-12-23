@@ -778,6 +778,225 @@ int main(void) {
         CHECK(aurora_shim_ctx_destroy(s, cb.context_id) == AURORA_IOCTL_OK);
     }
 
+    /* ---- Batch-15 residual S2: real-RTL CP-VM permission/unmapped fault
+     * containment, context reset, unbind/rebind stale-mapping rejection and
+     * isolation of an independent process context. ---- */
+    {
+        const uint64_t RING_A_VA = 0x62000000ull;
+        const uint64_t RING_B_VA = 0x64000000ull;
+        const uint64_t RO_VA = 0x61000000ull;
+        const uint64_t TS_B_VA = 0x65000000ull;
+        const uint64_t DESC_VA = 0x63000000ull;
+
+        struct aurora_ioctl_ctx_create ca, cb;
+        CHECK(aurora_shim_ctx_create(s, 0u, &ca) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_create(s, 0u, &cb) == AURORA_IOCTL_OK);
+        struct aurora_ioctl_proc_create pa, pb;
+        memset(&pa, 0, sizeof(pa));
+        pa.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pa.hdr.size = (uint32_t)sizeof(pa);
+        pa.context_id = ca.context_id;
+        pa.owner_key = 0x31u;
+        pa.queue_mask = 0x03u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, &pa) ==
+              AURORA_IOCTL_OK);
+        pb = pa;
+        pb.context_id = cb.context_id;
+        pb.owner_key = 0x52u;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, &pb) ==
+              AURORA_IOCTL_OK);
+
+        struct aurora_ioctl_bo_alloc boa_ring, boa_ro, boa_desc, boa_new,
+            bob_ring, bob_ts;
+        CHECK(aurora_shim_bo_alloc(s, ca.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &boa_ring) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_alloc(s, ca.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &boa_ro) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_alloc(s, ca.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &boa_desc) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_alloc(s, ca.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &boa_new) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_alloc(s, cb.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &bob_ring) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_bo_alloc(s, cb.context_id, 0x1000u,
+                                   AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                                   &bob_ts) == AURORA_IOCTL_OK);
+        uint64_t ro_sentinel = 0x1122334455667788ull;
+        CHECK(aurora_shim_mem_write(s, boa_ro.gpu_addr, &ro_sentinel, 8u) ==
+              AURORA_IOCTL_OK);
+        uint8_t fault_desc[64];
+        build_dispatch_desc(fault_desc, 0u, 1u, 32u);
+        CHECK(aurora_shim_mem_write(s, boa_desc.gpu_addr, fault_desc,
+                                    sizeof(fault_desc)) == AURORA_IOCTL_OK);
+
+        struct aurora_ioctl_vm_bind vb;
+        CHECK(aurora_shim_vm_bind(s, ca.context_id, boa_ring.handle,
+                                  RING_A_VA, 0u, 0x1000u,
+                                  AURORA_IOCTL_VM_F_READ |
+                                      AURORA_IOCTL_VM_F_WRITE,
+                                  0u, 0u, 0u, 0u, &vb) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_bind(s, ca.context_id, boa_ro.handle, RO_VA,
+                                  0u, 0x1000u, AURORA_IOCTL_VM_F_READ, 0u, 0u,
+                                  0u, 0u, &vb) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_bind(s, ca.context_id, boa_desc.handle,
+                                  DESC_VA, 0u, 0x1000u,
+                                  AURORA_IOCTL_VM_F_READ |
+                                      AURORA_IOCTL_VM_F_WRITE,
+                                  0u, 0u, 0u, 0u, &vb) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_bind(s, cb.context_id, bob_ring.handle,
+                                  RING_B_VA, 0u, 0x1000u,
+                                  AURORA_IOCTL_VM_F_READ |
+                                      AURORA_IOCTL_VM_F_WRITE,
+                                  0u, 0u, 0u, 0u, &vb) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_bind(s, cb.context_id, bob_ts.handle, TS_B_VA,
+                                  0u, 0x1000u,
+                                  AURORA_IOCTL_VM_F_READ |
+                                      AURORA_IOCTL_VM_F_WRITE,
+                                  0u, 0u, 0u, 0u, &vb) == AURORA_IOCTL_OK);
+
+        struct aurora_ioctl_queue_create qa, qb;
+        CHECK(aurora_shim_queue_create(s, ca.context_id, 0x100u, RING_A_VA,
+                                       1u, 2u, 0u, 0u, &qa) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_queue_create(s, cb.context_id, 0x100u, RING_B_VA,
+                                       1u, 2u, 0u, 0u, &qb) ==
+              AURORA_IOCTL_OK);
+
+        /* A read-only timestamp target must fault 0x4b without ring mutation. */
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, RO_VA, &sub) ==
+                      AURORA_IOCTL_ERR_FAULT,
+                  "RO timestamp did not reject: %s",
+                  aurora_shim_last_error_string(s));
+        struct aurora_ioctl_ctx_query cq;
+        CHECK(aurora_shim_ctx_query(s, ca.context_id, &cq) ==
+              AURORA_IOCTL_OK);
+        CHECK((cq.state_flags & AURORA_IOCTL_CTX_F_FAULTED) != 0u);
+        CHECK(cq.fault_code == 0x4bu && cq.fault_addr == RO_VA);
+        CHECK(aurora_shim_queue_query(s, ca.context_id, qa.queue_id, &qq) ==
+              AURORA_IOCTL_OK);
+        CHECK(qq.ring_tail == 0u && qq.ring_head == 0u &&
+              (qq.state_flags & AURORA_IOCTL_QUEUE_F_FAULTED) != 0u);
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, RO_VA, &sub) ==
+                      AURORA_IOCTL_ERR_BUSY,
+                  "faulted context accepted new work");
+        /* B remains healthy while A is faulted. */
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, cb.context_id, qb.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, TS_B_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "healthy B submit failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        uint64_t ts_b = 0u;
+        CHECK(aurora_shim_mem_read(s, bob_ts.gpu_addr, &ts_b, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK(ts_b != 0u);
+
+        /* Context reset clears only A's fault; VM maps remain intact. */
+        CHECK(aurora_shim_ctx_reset(s, ca.context_id) == AURORA_IOCTL_OK);
+        struct aurora_ioctl_vm_query vq;
+        CHECK(aurora_shim_vm_query(s, ca.context_id, &vq) ==
+              AURORA_IOCTL_OK);
+        CHECK(vq.mapping_count == 3u);
+        struct aurora_ioctl_vm_unbind vu;
+        CHECK(aurora_shim_vm_unbind(s, ca.context_id, RO_VA, 0x1000u, &vu) ==
+              AURORA_IOCTL_OK);
+        CHECK(vu.mapping_count == 2u);
+        /* Rebind the same VA to a fresh BO: the old page must not be used. */
+        CHECK(aurora_shim_vm_bind(s, ca.context_id, boa_new.handle, RO_VA,
+                                  0u, 0x1000u,
+                                  AURORA_IOCTL_VM_F_READ |
+                                      AURORA_IOCTL_VM_F_WRITE,
+                                  0u, 0u, 0u, 0u, &vb) == AURORA_IOCTL_OK);
+        CHECK(vb.pt_root == vq.pt_root && vb.mapping_count == 3u);
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_TIMESTAMP,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, RO_VA, &sub) ==
+                      AURORA_IOCTL_OK,
+                  "rebound timestamp failed: %s (%d)",
+                  aurora_shim_last_error_string(s), aurora_shim_last_error(s));
+        uint64_t ts_new = 0u, ts_old = 0u;
+        CHECK(aurora_shim_mem_read(s, boa_new.gpu_addr, &ts_new, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_mem_read(s, boa_ro.gpu_addr, &ts_old, 8u) ==
+              AURORA_IOCTL_OK);
+        CHECK_MSG(ts_new != 0u, "rebound mapping did not write new BO");
+        CHECK_MSG(ts_old == ro_sentinel,
+                  "stale mapping wrote old BO: 0x%llx",
+                  (unsigned long long)ts_old);
+
+        /* Unmapped descriptor must fault 0x4a before ring mutation. */
+        CHECK(aurora_shim_vm_unbind(s, ca.context_id, DESC_VA, 0x1000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        CHECK_MSG(aurora_shim_queue_submit(
+                      s, ca.context_id, qa.queue_id,
+                      AURORA_IOCTL_WORK_DISPATCH,
+                      AURORA_IOCTL_WORK_F_FENCE_AFTER, DESC_VA, &sub) ==
+                      AURORA_IOCTL_ERR_FAULT,
+                  "unmapped descriptor did not fault");
+        CHECK(aurora_shim_ctx_query(s, ca.context_id, &cq) ==
+              AURORA_IOCTL_OK);
+        CHECK(cq.fault_code == 0x4au && cq.fault_addr == DESC_VA);
+        CHECK(aurora_shim_queue_query(s, ca.context_id, qa.queue_id, &qq) ==
+              AURORA_IOCTL_OK);
+        CHECK(qq.ring_tail == 16u && qq.ring_head == 16u);
+        CHECK(aurora_shim_ctx_reset(s, ca.context_id) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_query(s, ca.context_id, &vq) ==
+              AURORA_IOCTL_OK);
+        CHECK(vq.mapping_count == 2u);
+
+        /* Process B still executes after A's faults/reset/rebind. */
+        CHECK(aurora_shim_queue_submit(s, cb.context_id, qb.queue_id,
+                                       AURORA_IOCTL_WORK_TIMESTAMP,
+                                       AURORA_IOCTL_WORK_F_FENCE_AFTER,
+                                       TS_B_VA, &sub) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_queue_query(s, cb.context_id, qb.queue_id, &qq) ==
+              AURORA_IOCTL_OK);
+        CHECK(qq.ring_tail == 32u && qq.ring_head == 32u);
+
+        CHECK(aurora_shim_queue_destroy(s, ca.context_id, qa.queue_id) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_queue_destroy(s, cb.context_id, qb.queue_id) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_unbind(s, ca.context_id, RING_A_VA, 0x1000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_unbind(s, ca.context_id, RO_VA, 0x1000u, &vu) ==
+              AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_unbind(s, cb.context_id, RING_B_VA, 0x1000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_vm_unbind(s, cb.context_id, TS_B_VA, 0x1000u,
+                                    &vu) == AURORA_IOCTL_OK);
+        struct aurora_ioctl_proc_destroy pd;
+        memset(&pd, 0, sizeof(pd));
+        pd.hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+        pd.hdr.size = (uint32_t)sizeof(pd);
+        pd.process_id = pa.process_id;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pd) ==
+              AURORA_IOCTL_OK);
+        pd.process_id = pb.process_id;
+        CHECK(aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &pd) ==
+              AURORA_IOCTL_OK);
+        struct aurora_ioctl_bo_alloc *all_bo[] = {
+            &boa_ring, &boa_ro, &boa_desc, &boa_new, &bob_ring, &bob_ts};
+        for (unsigned i = 0; i < sizeof(all_bo) / sizeof(all_bo[0]); i++)
+            CHECK(aurora_shim_bo_free(s, all_bo[i]->handle) ==
+                  AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_destroy(s, ca.context_id) == AURORA_IOCTL_OK);
+        CHECK(aurora_shim_ctx_destroy(s, cb.context_id) == AURORA_IOCTL_OK);
+    }
+
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 
     free(vecadd);
