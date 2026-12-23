@@ -39,7 +39,7 @@ command-level form of the G8.1 row. On every run it:
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
    dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
    the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `1018` tests
+5. checks a fixed **count contract** per row (for example Python `1071` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -245,7 +245,11 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1018 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1071 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator (full discover 1100 minus 29 legacy methods) |
+| `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
+| `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
+| `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
+| `coverage-matrix` | `PASS coverage matrix (14 features, ...)` (positive/negative/combo inventory + gaps) |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -299,7 +303,10 @@ summary/hash, not the bulky log tree).
 | `g0` | G0 manifest path, verdict, summary, reuse/error state |
 | `steps` | per row: levels, kind (`core`/`optional`/`meta`/`legacy`), status, `observed_status`, command, requires, counts, `count_check`, log, reason, copied artifacts |
 | `levels` | per V-level: `status`, scored rows, informational rows, scope, `closure: open`, missing evidence |
-| `summary` | PASS/FAIL/SKIP counts, legacy-row count, in-suite skips, level statuses |
+| `summary` | PASS/FAIL/SKIP counts, legacy-row count, in-suite skips, `skip_categories`, `skipped_rows_detail` (id/category/reason), level statuses |
+| `skip_category` | per SKIP row: `not_selected`, `meta_open`, `legacy_excluded`, `artifact_missing`, `artifact_stale`, `external_artifact`, `missing_tool`, `slow_opt_in`, `opt_in`, `g0_not_included`, `count_contract`, `strict_policy` or `other` |
+| `clean_tree_proof` | HEAD/branch/dirty files/submodules and strict-policy clean-tree enforcement |
+| `manifest_reproducibility` | deterministic source/document/licence bundle manifest digest built twice (`manifest_sha256`, files/bytes, `reproducible`, policy issues, `clean_tree`); non-reproducible bundle fails the gate |
 | `gaps` | human-readable list: failures, non-legacy skips, stale/external artifacts, unchecked submodules, dirty tree, unstarted levels |
 
 ### 4.1 Release-bundle manifest (separate schema)
@@ -329,7 +336,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1018-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1071-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -351,11 +358,15 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `soc-ring` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `soc-mmu` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `gem5-arch-gate` | V3 | core | 32/32 golden vectors; external `gem5.opt` tool, SHA-256 recorded, build revision not provable here |
+| `timing-v7-trace` | V3 | core | PASS: offline gem5-style event-queue trace/replay + 16/16 adapter checks (no gem5 binary run) |
+| `calibration-v7` | V3 | core | PASS: CPU/CU/L2/DRAM/ROP/TMU fitted/exact bounds + structural CU/DMA/MCU annotations + 5-seed stability |
+| `soc-portable-matrix` | V2 | core | PASS: 5 host-side portable/board/fault/24h-plan/FPGA-lint rows (not board/FPGA/soak execution) |
+| `coverage-matrix` | V0/V5 | core | PASS: 14 features / 1,074 matched entries / 20 explicit gaps (name-derived inventory, not structural coverage) |
 | `module-tbs` | V1 | optional | SharedMem/MMU/ROP/CP/CP-context TBs rebuild RTL; pass `--module-tbs` |
 | `python-suite-legacy-mma` | V0 | legacy | excluded MMA model/coopmat suite; not scored |
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
-| `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
+| `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5/v6/v7 recorded-table timing evidence exists (v7 adds gem5-style trace/replay and cross-engine annotations); full gem5 binary/cache-event integration, coherence/DRAM protocol, fitted engine-stage bounds and generalization remain open |
 | `fpga-emulation` | V4 | meta | no synthesis/FPGA/board evidence |
 | `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); SKIP without a user-supplied `DEQP_VK_BIN` |
 | `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); SKIP without `DEQP_VK_BIN` or `aurora_sim` |
@@ -367,7 +378,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
 | V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP/TMU rows are SKIPs without an in-tree simulator; no RTL memory-model claim |
 | V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL/graphics rows need a rebuild at this revision |
-| V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table v1–v5 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
+| V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table v1–v7 timing evidence exists (v7 trace/replay + calibration annotations), but full gem5 event-queue/cache-hierarchy integration and fitted engine-stage bounds remain open |
 | V4 | SKIP | no FPGA/emulation work |
 | V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; the dEQP-VK harness exists and SKIPs without `DEQP_VK_BIN`; RTL CTest, texture/MSAA coverage and a real Vulkan 1.3 graphics + general-compute CTS result are SKIPs |
 
