@@ -27,6 +27,7 @@ import re
 import struct
 import subprocess
 import sys
+from dataclasses import replace
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "tests"))
@@ -61,6 +62,14 @@ WIDE_REGS = [
     ("passed_frags4", 0x2738), ("rejected_frags4", 0x273C),
     ("fallback_frags4", 0x2740), ("hazard_groups4", 0x2744),
     ("collisions4", 0x2748), ("hiz_skips4", 0x274C),
+    ("full_cfg", 0x2A00), ("full_ctl", 0x2A04),
+    ("full_blend0", 0x2A08), ("full_blend1", 0x2A0C),
+    ("full_blend2", 0x2A10), ("full_blend3", 0x2A14),
+    ("full_const", 0x2A18), ("full_partial", 0x2A1C),
+    ("full_resolve", 0x2A20), ("full_jobs", 0x2A24),
+    ("full_groups", 0x2A28), ("full_fast_frags", 0x2A2C),
+    ("full_fallback_frags", 0x2A30), ("full_hazards", 0x2A34),
+    ("full_collisions", 0x2A38), ("full_rejects", 0x2A3C),
 ]
 # ROP_CYCLES at 0x0434 is shadowed by the per-CU perf aperture on this
 # host-read path; deterministic cycle deltas are measured by the standalone
@@ -92,19 +101,29 @@ def o_line(case: wide.Case) -> str:
         case.count_out, int(case.depth_bounds_enable), case.depth_bounds_min,
         case.depth_bounds_max, case.depth_bias & 0xFFFFFFFF,
         int(case.hiz_enable), case.color_count,
-        # Secondary MRT targets stay disabled (writeMask 0) so wide fallback
-        # jobs match the independent single-target model byte-for-byte.
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, case.query_addr,
+        case.color_base1, case.color_format1, case.blend_mode1,
+        case.write_mask1, case.color_base2, case.color_format2,
+        case.blend_mode2, case.write_mask2, case.color_base3,
+        case.color_format3, case.blend_mode3, case.write_mask3,
+        case.resolve_base1, case.resolve_base2, case.resolve_base3,
+        case.clear_color0_1, case.clear_color0_2, case.clear_color0_3,
+        case.query_addr,
         case.resolve_depth_mode, case.resolve_stencil_mode,
         case.resolve_depth_base, case.resolve_stencil_base,
-        0, 0, case.wide_mode, case.wide_group, case.wide3_mode,
+        int(case.alpha_to_coverage), int(case.alpha_to_one),
+        case.wide_mode, case.wide_group, case.wide3_mode,
         case.wide4_mode,
         0, 0,  # tokens 68/69: ROP_ATOM_CTL/OP unused by wide benches
         case.wide4_normal_mode,
         case.wide4_reserved_bits,
+        wide.full_ctl_value(cfg),
+        *[wide.full_blend_raw(e) for e in cfg.ext_blend],
+        cfg.ext_const_color,
+        cfg.partial_rect,
+        ((cfg.resolve_sample_mask & 0xFF) |
+         (0x100 if cfg.skip_zero_resolve_base else 0)),
     ]
-    assert len(vals) == 72, len(vals)
+    assert len(vals) == 80, len(vals)
     return "O " + " ".join(str(int(v)) for v in vals)
 
 
@@ -130,7 +149,7 @@ def parse_regs(text: str, n: int) -> list[int | None]:
 
 
 def is_negative(case: wide.Case) -> bool:
-    return (case.wide_mode in (2, 3) or
+    if (case.wide_mode in (2, 3) or
             (case.wide_mode == 1 and case.wide_group in (2, 3)) or
             (case.wide_mode == 1 and case.wide3_mode > 2) or
             (case.wide_mode == 1 and case.wide4_mode > 2) or
@@ -138,9 +157,42 @@ def is_negative(case: wide.Case) -> bool:
             (case.wide_mode == 1 and case.wide4_reserved_bits != 0) or
             (case.wide_mode == 1 and case.wide4_mode != 0 and
              case.wide4_normal_mode != 0) or
-            (case.early_z and case.query_addr != 0) or
-            any(f.x >= case.width or f.y >= case.height
-                for f in case.fragments))
+            (case.early_z and case.query_addr != 0)):
+        return True
+    if case.full_reserved or case.full_group_lanes not in (0, 1, 2):
+        return True
+    if case.full_group_lanes != 0 and case.wide_mode != 1:
+        return True
+    if case.ext_blend_enable:
+        for t in range(case.color_count):
+            sf, df, op, logic, _en = case.ext_blend[t]
+            if sf > 14 or df > 14 or op > 4 or logic > 15:
+                return True
+    if case.partial_enable:
+        raw = case.partial_rect & 0xFFFFFFFF
+        x = raw & 0xFF; y = (raw >> 8) & 0xFF
+        w = (raw >> 16) & 0xFF; h = (raw >> 24) & 0xFF
+        if not (w == 0 and h == 0):
+            if w == 0 or h == 0 or x != 0 or w != case.width or y + h > case.height:
+                return True
+        if case.resolve_sample_mask:
+            full = (1 << case.samples) - 1 if case.samples >= 4 else 0xFF
+            if case.samples < 4 or (case.resolve_sample_mask & ~full):
+                return True
+    if case.stencil_shadow and case.early_z and case.stencil_enable:
+        noop = (case.stencil_write_mask == 0 or
+                (case.stencil_sfail == 0 and case.stencil_zfail == 0 and
+                 case.stencil_zpass == 0))
+        if not noop and case.hiz_enable and (
+                case.stencil_sfail != 0 or case.stencil_zfail != 0):
+            return True
+    if case.alias_check:
+        # Conservative: rely on the model fault for alias rejection.
+        cfg = case.config()
+        if run_rop(bytearray(build_base(case)), cfg).fault == FAULT_UNSUPPORTED:
+            return True
+    return any(f.x >= case.width or f.y >= case.height
+               for f in case.fragments)
 
 
 def main() -> int:
@@ -194,7 +246,9 @@ def main() -> int:
                         "w8_mode0_ignores_normal",
                         "w8_mode0_ignores_reserved",
                         "w8_indep_pair_serial",
-                        "w8_collision_quad_serial")]
+                        "w8_collision_quad_serial",
+                        "w8_mrt2_pair_serial", "oct_normal_serial",
+                        "shadow_d24s8_serial")]
         for idx, case in enumerate(defaults):
             img = build_base(case)
             exp = bytearray(img)
@@ -225,7 +279,8 @@ def main() -> int:
             if ok and (any(v != 0 for v in vals[2:10]) or
                        any(v != 0 for v in vals[12:18]) or
                        any(v != 0 for v in vals[20:28]) or
-                       any(v != 0 for v in vals[30:40])):
+                       any(v != 0 for v in vals[30:40]) or
+                       any(v != 0 for v in vals[40:56])):
                 print(f"[rop-wide-raw] default {case.label}: counters nonzero {vals}")
                 failures += 1
             if ok:
@@ -247,6 +302,45 @@ def main() -> int:
                     print(f"[rop-wide-raw] default {case.label}: ctl4={ctl4} "
                           f"want={want_ctl4}")
                     failures += 1
+        # Default build ROP_FULL writes are ignored: a job arming extended
+        # blend / shadow / partial controls still runs legacy serial ROP and
+        # leaves the ROP_FULL window zero.
+        inert = wide.Case(
+            "default_full_inert",
+            [wide.Fragment(0, 0, color=wide.rgba(50, 100, 150, 64))],
+            wide_mode=0, ext_blend_enable=True,
+            ext_blend=((6, 1, 0, 0, False),) * 4,
+            ext_const_color=0x11223344, partial_enable=True,
+            partial_rect=0, stencil_shadow=True, width=4, height=2)
+        img = build_base(inert)
+        cfg_model = replace(inert.config(), ext_blend_enable=False,
+                            stencil_shadow=False, partial_enable=False,
+                            alias_check=False, full_group_lanes=0,
+                            full_reserved=False)
+        exp = bytearray(img)
+        run_rop(exp, cfg_model)
+        ipath = os.path.join(args.out, "inert.img")
+        spath = os.path.join(args.out, "inert.sim")
+        dpath = os.path.join(args.out, "inert.bin")
+        open(ipath, "wb").write(img)
+        script = "\n".join([
+            o_line(inert),
+            *[f"RG 0x{a:x}" for _n, a in WIDE_REGS],
+            f"D 0x0 0x{MEM_DUMP_BYTES:x} {dpath}",
+            f"L 0x{EXIT_CODE:x} 1 1 0x1000 0",
+        ]) + "\n"
+        open(spath, "w").write(script)
+        proc = run_sim(args.sim, ipath, spath)
+        vals = parse_regs(proc.stdout + proc.stderr, len(WIDE_REGS))
+        got = open(dpath, "rb").read() if os.path.exists(dpath) else b""
+        ok = (proc.returncode == 0 and got == bytes(exp) and
+              len(vals) == len(WIDE_REGS) and
+              all(v is not None for v in vals) and
+              all(v == 0 for v in vals[40:56]))
+        print(f"[rop-wide-raw] default full-window inert: "
+              f"{'PASS' if ok else 'FAIL'}")
+        if not ok:
+            failures += 1
         # Mode 1, 2 and 3 (and reserved group/wide3/wide4 controls under
         # mode 1) on the default build must fault 3. The raw host window must
         # never enable an instead-of-opt-in path.
@@ -351,6 +445,23 @@ def main() -> int:
         wide3_tuple = tuple(vals[20:28]) if len(vals) >= 28 and all(v is not None for v in vals[20:28]) else None
         ctl4_ok = (vals[29] == wide4_ctl_value(case)
                    if len(vals) > 29 and vals[29] is not None else False)
+        full_cfg_ok = (len(vals) > 40 and vals[40] == 0x00FF0181)
+        full_ctl_ok = (len(vals) > 41 and
+                       vals[41] == wide.full_ctl_value(case.config()))
+        full_cfg_regs_ok = (len(vals) >= 56 and
+            vals[42] == wide.full_blend_raw(case.config().ext_blend[0]) and
+            vals[43] == wide.full_blend_raw(case.config().ext_blend[1]) and
+            vals[44] == wide.full_blend_raw(case.config().ext_blend[2]) and
+            vals[45] == wide.full_blend_raw(case.config().ext_blend[3]) and
+            vals[46] == (case.ext_const_color & 0xFFFFFFFF) and
+            vals[47] == (case.partial_rect & 0xFFFFFFFF) and
+            vals[48] == ((case.resolve_sample_mask & 0xFF) |
+                         (0x100 if case.skip_zero_resolve_base else 0)))
+        full_tuple = tuple(vals[49:56]) if len(vals) >= 56 and all(
+            v is not None for v in vals[49:56]) else None
+        want_full = (case.expect_full if case.expect_full is not None
+                     else (0,) * 7)
+        full_exp_ok = full_tuple == want_full
         cfg4 = vals[28] if len(vals) > 28 and vals[28] is not None else None
         cfg4_ok = (cfg4 is not None and
                    (cfg4 & 1, (cfg4 >> 1) & 0x7, (cfg4 >> 4) & 0xF,
@@ -372,7 +483,8 @@ def main() -> int:
                                 wide4_tuple == (0,) * 10))
         ok = (result_ok and mem_ok and ctl_ok and ctl2_ok and ctl3_ok and
               ctl4_ok and cfg2_ok and cfg3_ok and cfg4_ok and exp_ok and
-              exp2_ok and exp3_ok and exp4_ok and default_counters_ok)
+              exp2_ok and exp3_ok and exp4_ok and default_counters_ok and
+              full_cfg_ok and full_ctl_ok and full_cfg_regs_ok and full_exp_ok)
         if not ok:
             detail = []
             if not result_ok:
@@ -401,6 +513,14 @@ def main() -> int:
                 detail.append(f"wide3={wide3_tuple} want={want3}")
             if not exp4_ok:
                 detail.append(f"wide4={wide4_tuple} want={want4}")
+            if not full_cfg_ok:
+                detail.append(f"full_cfg={vals[40] if len(vals)>40 else None}")
+            if not full_ctl_ok:
+                detail.append(f"full_ctl={vals[41] if len(vals)>41 else None}")
+            if not full_cfg_regs_ok:
+                detail.append(f"full_regs={vals[42:49] if len(vals)>=49 else None}")
+            if not full_exp_ok:
+                detail.append(f"full={full_tuple} want={want_full}")
             if not default_counters_ok:
                 detail.append(f"default counters={wide_tuple}/{wide2_tuple}/{wide3_tuple}/{wide4_tuple}")
             print(f"[rop-wide-raw] {case.label}: FAIL {' '.join(detail)}")

@@ -760,11 +760,12 @@ object HostRegs {
   // [15:8] max fragments/group=4, [23:16] op mask low 8 bits (all 8 ops).
   // `ROP_ATOM_CTL` bits[1:0] select 0 off/serial default, 1 atomic RMW, 2/3
   // reserved (fault 3); upper bits are reserved and fault 3 when mode != 0.
-  // `ROP_ATOM_OP` selects format bits[1:0] (0 RGBA8_UINT, 1 R32_UINT, 2/3
+  // `ROP_ATOM_OP` selects format bits[2:0] (0 RGBA8_UINT, 1 R32_UINT,
+  // 2 R16_UINT, 3 R32_SINT, 4 R16_SINT, 5 bounded RGBA16F EXCH/CAS; 6/7
   // reserved) and op bits[7:4] (0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR, 5 XOR,
-  // 6 EXCH, 7 CAS; 8..15 reserved); bits[3:2] and [31:8] are reserved. All
-  // atom counters are per-job, reset at each ROP start and read zero on a
-  // default build or mode 0.
+  // 6 EXCH, 7 CAS; 8..15 reserved); bit3 and [31:8] are reserved. All atom
+  // counters are per-job, reset at each ROP start and read zero on a default
+  // build or mode 0.
   val ROP_ATOM_BASE = 0x2540
   val ROP_ATOM_CFG = 0x2540          // RO capability/geometry
   val ROP_ATOM_CTL = 0x2544          // RW [1:0] mode, reserved bits fault 3
@@ -787,6 +788,34 @@ object HostRegs {
   val ROP_ATOM_CAS_FAIL = 0x2588     // RO CAS compares mismatching
   val ROP_ATOM_REJECTS = 0x258c      // RO invalid/reserved atom rejects (0/1)
   val ROP_ATOM_END = 0x2590
+  // Batch 13 G6 full-width ROP breadth window in the assigned disjoint
+  // `0x2a00..0x2a3f` free range (16 registers, END 0x2a40; disjoint from all
+  // earlier windows and from the next batch-13 reservation at 0x2a40).
+  // Gated by the opt-in AURORA_ROP_WIDE profile: default builds read zero and
+  // ignore writes. CFG bit0 supported, [7:4] max lanes=8, [11:8] version=1,
+  // [23:16] feature mask; CTL bit0 ext blend, bit1 stencil shadow, bit2
+  // partial attachment, bit3 alias check, bits[5:4] oct-lane selector;
+  // BLEND0..3 per-target extended blend config; CONST RGBA8 constant;
+  // PARTIAL row-band rect; RESOLVE sample mask/skip-zero; seven per-job
+  // counters.
+  val ROP_FULL_BASE = 0x2a00
+  val ROP_FULL_CFG = 0x2a00
+  val ROP_FULL_CTL = 0x2a04
+  val ROP_FULL_BLEND0 = 0x2a08
+  val ROP_FULL_BLEND1 = 0x2a0c
+  val ROP_FULL_BLEND2 = 0x2a10
+  val ROP_FULL_BLEND3 = 0x2a14
+  val ROP_FULL_CONST = 0x2a18
+  val ROP_FULL_PARTIAL = 0x2a1c
+  val ROP_FULL_RESOLVE = 0x2a20
+  val ROP_FULL_JOBS = 0x2a24
+  val ROP_FULL_GROUPS = 0x2a28
+  val ROP_FULL_FAST_FRAGS = 0x2a2c
+  val ROP_FULL_FALLBACK_FRAGS = 0x2a30
+  val ROP_FULL_HAZARDS = 0x2a34
+  val ROP_FULL_COLLISIONS = 0x2a38
+  val ROP_FULL_REJECTS = 0x2a3c
+  val ROP_FULL_END = 0x2a40
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /
@@ -1999,6 +2028,30 @@ object HostRegs {
   val ATSPRI_END = 0x2900
   val ATSPRI_CAP_VALUE = 0x014004ff
 
+  // G4.4.4d opt-in 48-bit/four-level VA, hardware A/D, nested two-stage and
+  // scanout translation window (free disjoint 0x2a80..0x2abf, 16 words).
+  // Default builds elaborate no Vaiommu service: reads return zero and
+  // writes are ignored.
+  val VAIOMMU_BASE = 0x2a80
+  val VAIOMMU_CAP = 0x2a80
+  val VAIOMMU_CTL = 0x2a84
+  val VAIOMMU_CMD = 0x2a88
+  val VAIOMMU_DESC = 0x2a8c
+  val VAIOMMU_VA_LO = 0x2a90
+  val VAIOMMU_VA_HI = 0x2a94
+  val VAIOMMU_SATP1_LO = 0x2a98
+  val VAIOMMU_SATP1_HI = 0x2a9c
+  val VAIOMMU_SATP2_LO = 0x2aa0
+  val VAIOMMU_SATP2_HI = 0x2aa4
+  val VAIOMMU_CFG = 0x2aa8
+  val VAIOMMU_RANGE = 0x2aac
+  val VAIOMMU_STATUS = 0x2ab0
+  val VAIOMMU_RESULT_LO = 0x2ab4
+  val VAIOMMU_GPA_LO = 0x2ab8
+  val VAIOMMU_DIAG = 0x2abc
+  val VAIOMMU_END = 0x2ac0
+  val VAIOMMU_CAP_VALUE = 0x014040ff
+
   // G4.4.4a opt-in bounded cross-engine coherent I/O invalidation and fence
   // broadcast coordinator window (0x25a0..0x25ff, 24 registers). Disjoint
   // from the A2h doorbell/MSI window (ends 0x2540), the G6.6q.3 shared L0T
@@ -2047,6 +2100,40 @@ object HostRegs {
   val COH_IO_IRQ = 0x25fc            // RW [1:0] mask, W1C [9:8] clear pending
   val COH_IO_END = 0x2600
   val COH_IO_CAP_VALUE = 0x010f04ff
+
+  // S5.x coarse memory/coherence/DRAM fabric combined evidence/control
+  // window (0x2ac0..0x2aff, 16 32-bit words). This is the disjoint free
+  // reservation assigned to the memfabric task; every earlier window ends at
+  // or below 0x2ac0 (batch 13 windows: 0x2ac0..0x2aff). Default builds read
+  // zero and ignore writes. Writes are validated loudly: reserved bits/fields
+  // latch a sticky fault, fault count and last raw word while the previous
+  // controls stay unchanged.
+  val FABRIC_BASE = 0x2ac0
+  val FABRIC_CAP = 0x2ac0            // RO [4:0] slice flags, [11:8] version 1
+  val FABRIC_CTL = 0x2ac4            // RW bit0 fabric snoop mode, bit1 general
+                                     //    compression enable, bit2 clear fault
+  val FABRIC_STATUS = 0x2ac8         // RO [0] memctl busy, [1] refresh active,
+                                     //    [7:4] open-row mask, [8] snoop active,
+                                     //    [9] l1 write-back built, [10] fabric
+                                     //    mode, bit16 sticky fault
+  val FABRIC_FAULTS = 0x2acc         // RO rejected writes + fabric faults
+  val FABRIC_LAST = 0x2ad0           // RO last rejected raw control word
+  val FABRIC_SNOOP_ADDR_LO = 0x2ad4  // RW snoop line address [31:0]
+  val FABRIC_SNOOP_ADDR_HI = 0x2ad8  // RW snoop line address [39:32], [31:8]
+                                     //    reserved (rejected loudly)
+  val FABRIC_MEMCTL_PACK = 0x2adc    // RO [7:0] peak outstanding, [15:8] max
+                                     //    queue, [23:16] reordered grants low8,
+                                     //    [31:24] fairness picks low8
+  val FABRIC_MEMCTL_BANK_WAIT = 0x2ae0 // RO cycles requests waited on busy bank
+  val FABRIC_SNOOPS = 0x2ae4         // RO completed fabric SNOOP commands
+  val FABRIC_POLICY_EMITS = 0x2ae8   // RO shader in-instruction policy emits
+  val FABRIC_L1_WRITEBACKS = 0x2aec  // RO L1D write-back operations issued
+  val FABRIC_L1_EVICTIONS = 0x2af0   // RO dirty L1D evictions/writebacks
+  val FABRIC_COMP_GENERAL = 0x2af4   // RO general compressed backing writes
+  val FABRIC_COMP_FAULTS = 0x2af8    // RO compressed backing metadata faults
+  val FABRIC_COMP_ADDR = 0x2afc      // RW metadata-inject target address low32
+  val FABRIC_END = 0x2b00
+  val FABRIC_CAP_VALUE = 0x0000011f
   val A2F_VERSION_VALUE = 0x00010000L
   // A3b pipelined L2/fabric evidence window (0x16c0..0x16df), in the free tail
   // after the conditional-rendering and firmware scheduler windows. The
@@ -2182,6 +2269,39 @@ object HostRegs {
   val G74_SEC_RESERVED = 0x27dc       // RO reserved zero
   val G74_END = 0x27e0
   val G74_CAP_VALUE = 0x0008A201L
+
+  // G7.4b bounded scatter-gather multi-ring hardware completion-queue
+  // writer/DMA window (0x2b40..0x2b7f, 16 registers). The engine shares the
+  // existing ProtectedDoorbell line master and is disabled at reset, so the
+  // default profile and every checked-in cycle contract are unchanged. Four
+  // independent power-of-two rings accept DMA records described by a
+  // contiguous array of 32-byte scatter-gather entries in device memory.
+  val CQ_BASE = 0x2b40
+  val CQ_CAP = 0x2b40                // RO version/rings/max words/max entries
+  val CQ_CTL = 0x2b44                // RW bit0 enable, bit1 irq enable;
+                                     //    W1P bit2 clear fault, bit3 clear irq,
+                                     //    bit4 abort, bit5 wipe selected ring,
+                                     //    bit6 wipe all rings, bit7 reset engine
+  val CQ_STATUS = 0x2b48             // RO enable/busy/fault/irq/done/aborted,
+                                     //    ring irq/full masks, last ring
+  val CQ_FAULTS = 0x2b4c             // RO cumulative control/config/SG faults
+  val CQ_LAST_FAULT = 0x2b50         // RO [7:0] code, [15:8] source,
+                                     //    [23:16] ring/sel, [31:24] detail
+  val CQ_FAULT_ADDR_LO = 0x2b54      // RO offending guest/physical address low
+  val CQ_FAULT_ADDR_HI = 0x2b58      // RO offending address high
+  val CQ_FAULT_DATA = 0x2b5c         // RO offending value/word/length
+  val CQ_RING_SEL = 0x2b60           // RW selected ring 0..3
+  val CQ_RING_BASE_LO = 0x2b64       // RW selected ring base low
+  val CQ_RING_BASE_HI = 0x2b68       // RW selected ring base high (must be 0)
+  val CQ_RING_CFG = 0x2b6c           // RW selected ring size bytes (pow2 64..64K)
+  val CQ_RING_STATE = 0x2b70         // RO selected ring: tail bytes[15:0],
+                                     //    record count[31:16]
+  val CQ_SG_ADDR_LO = 0x2b74         // RW SG list base low (32-byte aligned)
+  val CQ_SG_ADDR_HI = 0x2b78         // RW SG list base high (must be 0)
+  val CQ_SG_CTL = 0x2b7c             // W count[4:0] 1..16 submit; read
+                                     //    submitted[15:0] | last latency[31:16]
+  val CQ_END = 0x2b80
+  val CQ_CAP_VALUE = 0x00108401L
 
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000

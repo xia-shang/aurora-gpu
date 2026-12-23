@@ -73,6 +73,7 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.entry_pc = {0};
     r.smem_bytes = fe.smem_bytes;
     r.num_gprs = 32;
+    r.num_lanes = options.wave64 ? 64 : 32;
     r.local_size[0] = fe.local_size[0];
     r.local_size[1] = fe.local_size[1];
     r.local_size[2] = fe.local_size[2];

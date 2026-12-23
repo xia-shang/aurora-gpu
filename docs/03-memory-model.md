@@ -163,7 +163,7 @@ decoded only by the bounded opt-in weak-memory profile (§3.4b).
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl` / `AURORA_MEMCTL=1`, default false) between the L2 external port (or the pre-L2 bypass stream) and `io.mem`, with deterministic open-row bank timing, refresh and aging/priority arbitration and a disjoint host window (`MEMCTL_*` at `0x19b0..0x19ff`). On the default controller the 64 B line ABI is unchanged and controller 128 B line mode/reserved control encodings are rejected loudly; **G4.2g.2** adds an opt-in L2-internal 128 B line mode over two 64 B external beats (four 32 B sectors, coherent ECC/compression/atomic/coherence; slices/pipe/banked/QoS/sector-fill/memCtl combinations rejected loudly), an 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate; reserved values loud fault), with `L2X_*` `0x2420..0x247f` evidence; **G4.2g.3** adds opt-in bounded request cache-policy hint emission from the CP COPY/FILL line adapter and the asynchronous DMA COPY/FILL data-line engine through that sideband, selected per-direction in the disjoint `MEMHINT_*` `0x28a0..0x28c3` window (default builds read zero/ignore writes, all control/ring/descriptor/page-walk/CQ traffic stays 0, shader/compiler instruction emission remains open). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, framebuffer/DCC and lossy compression, a full multi-bank/refresh DRAM protocol with per-request outstanding reordering, shader/compiler in-instruction policy sideband |
-| Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.4b (`gprs=64`, `rfWave64=false|true`, `lanes=32|64`, banked RF; `AURORA_RF_GPRS=64`, `AURORA_RF_WAVE64=1`, rejected with `useMmu`/`useMMA`/`scalarExport`) adds 64 physical GPRs per lane, 128-bit v2-L fetch/decode for `R0..R63` and `V0..V15` scalar/vector register ops, 64-lane wave64 masks/metadata/barriers, 6-bit banked collector roles and deterministic per-bank four-word vector write-port commits; optional top debug-port evidence is emitted in `register_file` perf JSON with no new MMIO window. Opt-in A3.2 branch slice (`scalarExport=true`/`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) adds a bounded dedicated scalar/uniform ALU executing eight class-4 uniform ops once per warp and a 16-record ordered scalar export bus with exact `SCALAR_*` evidence at `0x2480..0x24dc`. Evidence in `0x20a0..0x20d4` (`RF_*`, extended `RF_CFG` bits 9/10) and `register_file` perf JSON | full production 256 KiB/SM banked RF timing/area, v2-L memory/texture/MMA and compiler lowering, independent scalar/uniform scheduler and 64-register file, four physical SIMD32 datapaths |
+| Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`, `uniformScheduler=false`, `schedulerSimd=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.4b/A3.4c (`gprs=64|128`, `rfWave64=false|true`, `lanes=32|64`, banked RF; `AURORA_RF_GPRS=64|128`, `AURORA_RF_WAVE64=1`, rejected with `useMmu`/`useMMA` (wave64/128)/`scalarExport`) adds 64 or 128 physical GPRs per lane, 128-bit v2-L fetch/decode for `R0..R127` (8-bit fields; `V0..V15` for 64 GPRs, `V0..V31` for 128), v2-L scalar/vector **and memory (`VLD.128`/`VST.128`)** execution plus an opt-in v2-L UNIFORM class (`UMOV/UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR/UCOPY`), 64-lane wave64 masks/metadata/barriers, 6/7-bit banked collector roles and deterministic per-bank four-word vector write-port commits. Opt-in A3.4c `schedulerSimd=true` (`AURORA_SCHED_SIMD=1`, `schedulers=2|4`, `warpsPerCU==schedulers`) elaborates one physical `SIMTCore` execution slice per scheduler (per-slice fetch/decode/issue/scoreboard/RF/collector/SIMD), with a top-level wrapper arbitrating shared I-cache/D-cache/LDS/TEX ports (round-robin owner queues), broadcasting launches, coordinating cross-slice barriers and propagating global fault abort; no new MMIO window. Opt-in A3.4c `uniformScheduler=true` (`AURORA_UNIFORM_SCHED=1`, `uregs=64|128`, separate from legacy `scalarExport`) adds a shared per-CU `UniformScheduler` (one dedicated scalar/uniform port, RR/GTO across requesting slices, per-request conflict tracking, 64/128-entry per-warp uniform file addressed by UR0..UR127, export-bus handshake with hold/disabled fault-8/malformed fault-1 rules) and may combine with banked RF/collector, wave64 and `schedulerSimd`. Legacy A3.2 `scalarExport=true` (`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) retains its bounded local scalar ALU executing eight class-4 uniform ops once per warp and 16-record ordered export bus. Evidence stays inside existing `RF_*` `0x20a0..0x20d4` (`RF_CFG` bits 9/10) and `SCALAR_*` `0x2480..0x24dc`, plus opt-in top debug ports / `register_file`, `scheduler_shell` and `scale_out` perf JSON objects; no new MMIO window. Independent models live in `tests/rf/rfwave_model.py` and `tests/scaleout_model.py`. | full production 256 KiB/SM banked RF timing/area, v2-L texture/MMA/compiler lowering, full independent scalar scheduler across cells, 64-bit ballot/lanemask destinations, four physical SIMD32 datapaths claim beyond the bounded `schedulerSimd` slice wrapper |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): default profile CTA drains the per-CU LSU/TEX + scoreboard and conservatively takes the GPU handshake, GPU/SYS drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault. **G5.xd** opt-in `AURORA_WEAK_MEM=1` (§3.4b) decodes class-7 scoped `LDG`/`STG` (32-bit) and `ATOM`/`RED`/`ATOMS` (32/64-bit), adds a bounded two-entry per-warp FIFO store buffer + visibility window with release drain/acquire L1D invalidate and real per-order fence bits/local CTA vs top-level GPU/SYS fence points; atomics remain device-scope SC; default profile unchanged | Full production weak/TSO visibility, non-multi-copy-atomic IRIW behavior, scoped 64-bit load/store and sub-word/128-bit atomics, cache operators and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback. **G4.4.4a** adds the opt-in `CohIoCoordinator` (`AURORA_COH_IO=1`, `COH_IO_*` `0x25a0..0x25ff`) for explicit domain/epoch INVALIDATE/FLUSH/FENCE broadcasts with ordered CP/CU/MCU/DMA acks and L2 writeback before local invalidation; default builds read zero and add no traffic | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -1083,8 +1083,21 @@ all v1 atomics are unchanged.
 
 **Model and bounded gaps.** The independent operational store-buffer model
 `tests/litmus/weak_model.py` exhaustively enumerates permitted outcomes for
-MP/SB/IRIW and seeded random programs, and `tests/litmus/weak_cases.py`
-emits matching AISA programs. This slice is **not** a production weak/TSO
+MP/SB/IRIW, the added LB/WRC cases, canonical seq_cst MP/SB, and seeded
+random programs, and `tests/litmus/weak_cases.py` emits matching AISA
+programs. The model exposes three semantics: `sc` (one global memory),
+`tso` (bounded FIFO per-thread store buffer with same-address forwarding,
+release flush and acquire/fence ordering), and `weak` (the conservative
+bounded store-buffer slice). In this bounded single-CU slice `tso` and `weak`
+coincide (the model treats the weak store buffer conservatively as FIFO
+store-store ordered), and a relaxed SB weak outcome `(0,0)` is permitted while
+seq_cst MP/SB forbid the same outcomes as `sc`. `seq_cst` is explicitly
+lowered to release-on-store/acquire-on-load/full-fence semantics in the
+operational model and through the AISA `ACQ_REL`/`ACQ`/`REL` tokens in
+`weak_cases.py`; the class-7 ISA has no separate `seq_cst` token, so this is
+the documented bounded stand-in. Scope/order/field validation rejects
+non-relaxed unscoped v1 loads/stores, invalid field combinations and unknown
+models/scopes. This slice is **not** a production weak/TSO
 model: it is single-CU with a single shared write-through L1 and one L2 point
 of coherence, so the classical IRIW disagreement (`r1=1,r2=0,r3=1,r4=0`) is
 forbidden even in relaxed mode (the narrower multi-copy-atomic behavior is an
@@ -1094,7 +1107,9 @@ ordered per warp (TSO-like store-store order), so MP's relaxed weak outcome
 `(0,0)` with relaxed stores. Scoped 64-bit load/store, sub-word/128-bit
 widths, `.S64` scoped atomics, and multi-CU/multi-slice visibility are
 rejected/out of scope. `SYS` equals `GPU` in this single-device domain.
-Evidence is in [`06-verification.md`](06-verification.md) §9.
+Evidence is in [`06-verification.md`](06-verification.md) §9; the bounded
+weak RTL differential re-run in batch 13 passed 95 checks with 3 weak-only
+canonical outcomes on the existing opt-in weak simulator (no RTL change).
 
 ### 3.4a Bounded coherent I/O invalidation and fence broadcast (G4.4.4a)
 
@@ -1804,6 +1819,99 @@ with `useMmu`, `rfBanks>1` or `operandCollectorEntries>0`) adds:
   not a separate scheduler, 64-register uniform file, per-lane fragment export
   bus or full weak-memory system.
 
+### 3.7c A3.4c scale-out completion (64/128-GPR RF, wave64 memory/uniform, physical multi-scheduler SIMD, dedicated scalar/uniform scheduler)
+
+A3.4c completes the bounded scale-out profile started by A3.4a/A3.4b without
+changing the default 32-GPR x 2-warp wave32 profile, its ABI, MMIO windows or
+checked-in cycle contracts. It uses only the existing `RF_*` and `SCALAR_*`
+windows (no new MMIO; free `0x29c0..0x29ff` remains untouched).
+
+* **64/128-entry physical RF.** `gprs` accepts 32/64/128 with banked RF
+  (`rfBanks>1`, collector entries optional). The 8-bit v2-L register fields
+  address `R0..R127` (`R0` hardwired zero); vector bases are 4-register aligned
+  and cover `V0..V31` at 128 GPRs. `RfWaveCollectorUnit`/`RfCollectorUnit`
+  parameterize 64/128-entry by 64/32-lane storage; `RfGen`/`RfWaveGen`
+  elaborate the opt-in unit benches (`AURORA_RF_GPRS=128`). Bank-conflict
+  policy remains deterministic `addr % banks` lowest-role-first with per-bank
+  writes; 64-bit pair writes commit even/odd words in one cycle for banked RF
+  and vector groups commit one word per bank per cycle. Invalid register/vector
+  indices (`>= gprs`, unaligned bases) fault code 1 before any write; 128-GPR
+  + `useMMA`/`useMmu` reject loudly.
+* **Wave64/v2-L execution datapath.** v2-L `VLD.128`/`VST.128` (`MEM` class 0/1,
+  `.RELAXED/.ACQ/.REL` + scope validation) execute on the real 128-bit global
+  memory path (64-bit base pair + signed imm32, 16-byte alignment fault 2,
+  page bounds fault 3, four-register vector window), and an opt-in v2-L
+  `UNIFORM` class covers `UR0..UR127` (`UMOV.S32`, `UADD.S32`, `USUB.S32`,
+  `UAND.S32`, `UOR.S32`, `UXOR.S32`, `USHL.S32`, `USHR.S32`, `USAR.S32`,
+  `UCOPY.S32`; `UR0` zero). Unsupported v2-L classes (FP/TEX/MMA/CTRL/MISC/
+  SYSTEM/reserved ops/fields) fault code 1; wave64 TEX/MMA/checkpoint remain
+  loud rejects. The Python emulator is parameterized by `lanes` (32/64),
+  `gprs` (32/64/128) and `uniform_regs` (16/64/128) and executes the same
+  memory/uniform semantics. RefBackend accepts `Kernel.lanes=64` with 64-bit
+  lane/predicate masks and 32/64/128 GPR storage for compiled v1 AISA wave64
+  kernels (including `%laneid`/`%warpgid`/`%tid.x`/`%warps_per_cta` and
+  subgroup shuffle/redux), and loudly rejects v2-L long words (documented
+  backend gap). The compiler gains an opt-in `CompileOptions.wave64` target
+  that lowers `local_invocation_index`/`num_subgroups` with 64-lane warp size
+  and rejects wide 64-bit-mask subgroup primitives (ballot/elect/broadcast-
+  first/all-equal/reductions/scans) loudly; `Kernel.lanes`/`CompileResult.
+  num_lanes` propagate through the ICD.
+* **Physical multi-scheduler SIMD issue.** `schedulerSimd=true` (separate
+  `AURORA_SCHED_SIMD=1`, `schedulers=2|4`, `warpsPerCU==schedulers`) builds
+  `MultiSimtCore`: one real `SIMTCore` slice per scheduler context, each with
+  its own fetch/decode/issue/scoreboard/banked RF/operand collector/SIMD
+  datapath (one resident warp per slice). A `CorePortRouter` per shared port
+  (I-cache, D-cache, LDS, TEX) provides round-robin arbitration with
+  in-order owner tagging and back-pressure; launch is broadcast; barrier
+  arrival is coordinated across live slices (inactive/finished slices do not
+  block); a fault aborts all slices; per-scheduler eligible/grant/issue/stall
+  counters and aggregated CU/RF perf counters appear in `aurora.perf.v1`.
+  Unsupported combinations (non-2/4 schedulers, warps != schedulers, MMU,
+  weak-memory, scalarExport, multi-slice texture) reject loudly. Since this
+  bounded profile gives each physical slice one resident warp, its collector
+  entries are elaborated but there is no second ready warp to prefetch during
+  execute; it uses the documented bypass path (`collector_bypass`) and the
+  separately tested banked pair/vector writes still apply. The independent
+  model is `SimdSchedulerModel` in `tests/scaleout_model.py` (per-slice fetch/
+  decode/issue/scoreboard/collector, shared-port hazards, RR/GTO ages).
+* **Dedicated scalar/uniform scheduler + 64/128-entry uniform file.**
+  `uniformScheduler=true` (`AURORA_UNIFORM_SCHED=1`, `uregs=64|128`, separate
+  from legacy `scalarExport`) builds one `UniformScheduler` per CU serving up
+  to four physical slices (`N=schedulers`). Each slice stalls only its own
+  warp in `sUniformWait` while the dedicated scheduler executes once-per-warp
+  scalar/uniform ops on its own port (RR or GTO arbitration; one outstanding
+  request per slice; export requests hold until the existing `ScalarExportBus`
+  accepts; disabled bus faults code 8; malformed opcode/rd/export fields fault
+  code 1; second request while busy is back-pressured and counted as a
+  conflict). The uniform file is `64/128` entries per warp (UR0..UR63/127) with
+  `UR0` hardwired zero; class-4 U-ops address UR0..UR15 and v2-L UNIFORM ops
+  address the full 64/128 file. `SCALAR_CAP/CFG` report `uregs` (CFG bit1 flags
+  the dedicated scheduler); the scheduler emits the same ordered export ring
+  and `SCALAR_*` evidence. Existing `scalarExport` remains unchanged and
+  mutually exclusive. `UniformSchedulerModel` in `tests/scaleout_model.py`
+  models arbitration/op semantics/export/conflict rules independently.
+* **Integration/characterization/default proof.** Build profiles are separate
+  directories (`-DAURORA_SCALE_OUT=1`, optional `-DAURORA_UNIFORM_SCHED=1`,
+  `-DAURORA_SCHED_SHELL=1`, `-DAURORA_RF_WAVE=1`); default `build_sim.sh`
+  exports defaults 0/16 and elaborates none of the wrapper/scheduler/128-bit
+  long state. New CTest rows are `scaleout_config` (`ScaleOutSpec`),
+  `scaleout_model` (`tests.test_scaleout`) and `scaleout_sim_rtl`
+  (`tests/run_scaleout_sim.py`, skips 77 if the opt-in simulator is absent).
+  `tests/run_scaleout_sim.py` checks the existing corpus word-exact vs the
+  emulator, per-scheduler counter sums/geometry, shared-port stalls, RF/
+  collector evidence, the uniform 64+ export corpus and wave64/v2-L corpus
+  when that profile is built; default builds loudly reject the opt-in kernels.
+  Honest gaps: no synthesis/area/timing/FPGA claim (only cycle/throughput
+  counters and build wall/elaboration evidence); the 4-slice wrapper is a
+  bounded physical-address profile (no MMU/texture-TEX for wave64), checkpoint
+  is slice-0 only and not supported for scale-out claims; wave64 compiler
+  lowering covers v1 register instructions/metadata only (wide ballot/elect/
+  reduction subgroup ops reject), RefBackend rejects v2-L long words and has
+  no long-memory/uniform execution; 64-bit `%lanemask`/ballot destination
+  width remains 32 bits; per-scheduler fetch queues are the existing per-slice
+  `SIMTCore` fetch state machines over dedicated port routers, not a new
+  out-of-order super-scheduler.
+
 **G6.6r bounded 3D volume surface and ASTC LDR footprint breadth.** The 48-byte
 TEX descriptor ABI and memory bounds are unchanged; the format word now spans
 16..43 for all 14 standard 2D ASTC LDR footprints (even UNORM/odd sRGB, 16-byte
@@ -1846,8 +1954,10 @@ the footprint or ending at the mip edge, optional block-aligned
 `bufferRowLength`/`bufferImageHeight` padding, edge blocks copied padded, and
 block-aligned image-to-image subrects); G6.6r.5 below extends the same
 block-aligned partial contract to BC1..BC5. Non-aligned/misaligned/overlapping/
-out-of-range copies are rejected loudly, and compressed 3D volumes remain
-rejected (including all BC 3D volumes). Unsupported hooks: no new host MMIO
+out-of-range copies are rejected loudly; compressed 3D volumes were rejected
+at G6.6r.2/r.4 and **Batch 14 X1** now supports BC1..BC5 + standard-footprint
+ASTC 2D-slice volumes while BC6H/BC7, non-standard/HDR ASTC volumes and
+arrayed/cube compressed volumes remain loud rejects. Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
 
@@ -1862,9 +1972,10 @@ depth-halving mips. Each mip packs `depth_i` z-slices at
 `mip_base + z*slice_size_i` and keep every block-row/column fetch inside the
 validated descriptor extent. Non-standard volume footprints 44..59, reserved
 IDs 60..63, HDR-profile volumes/HDR blocks, dual-plane volume blocks, BC
-volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly;
-G6.6r.5 below adds bounded BC1..BC5 partial copies for 2D/array images while
-BC compressed 3D volumes remain rejected.
+volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly at
+G6.6r.4; **Batch 14 X1** extends the 2D-slice volume contract to BC1..BC5
+(4x4 blocks, 8/16-byte blocks, block grid per slice) and keeps non-standard/HDR
+ASTC, BC6H/BC7 and arrayed/cube compressed volumes loud.
 
 **G6.6r.5 bounded BC1..BC5 block-aligned partial copies.** No new TEX
 descriptor/flag/MMIO word or perf counter is added; the compressed-copy
@@ -1884,7 +1995,8 @@ conversion). Full-mip BC copies keep the existing zero-offset/unpadded
 behavior when requested; non-block-aligned/misaligned offsets, extents or
 strides, buffer-offset misalignment, out-of-range regions, overlaps and
 compressed array layer mismatches reject loudly with no partial mutation. BC
-3D compressed volumes and BC atomics remain unsupported/loud.
+3D compressed volumes were loud at G6.6r.5; **Batch 14 X1** adds supported
+BC1..BC5 2D-slice volumes (BC6H/BC7 and BC atomics remain loud).
 
 **G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
 (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4
@@ -1919,15 +2031,17 @@ converts binary16 to binary32 bit-for-bit (signed zero, subnormals, Inf, NaN
 payloads); the TMU/emulator/RefBackend nearest TEX/TLD output for these formats
 is the resulting F32 bit pattern. The bounded slice accepts only 2D
 single-layer descriptors with nearest filtering, one mip, no sRGB/trilinear/
-compare/anisotropy/array/cube/volume flags and TEX/TLD only; dual-plane blocks,
+compare/anisotropy/array/cube/volume flags and TEX/TEX.GRAD/TLD only; dual-plane blocks,
 bit31 HDR-profile flag on additive IDs, reserved/non-standard formats and
 mip/LOD/aniso/array/cube/volume combinations reject or fault descriptor/block
 code 1 loudly. The RTL widens the internal format register to 8 bits and adds
 `texAstcF16` plus 16-bit per-tap half capture; existing UNORM/sRGB/RGBA8 and
 bit31 HDR-profile-to-UNORM8 paths, default cycle contracts and all TMU/cache
-counters are unchanged. Additive IDs are internal descriptor/test formats, not
-Vulkan `VkFormat` tokens; Vulkan ASTC HDR `*_SFLOAT_BLOCK`, RGBA16F render
-targets and 3D ASTC block footprints remain out of scope.
+counters are unchanged. Additive IDs are internal descriptor IDs; **Batch 14 X1**
+maps the 14 Vulkan ASTC HDR `*_SFLOAT_BLOCK` `VkFormat` tokens 1:1 onto them
+(bounded 2D single-layer/single-mip nearest sampled/transfer; format queries
+and invalid use rejected loudly). RGBA16F render targets and 3D ASTC block
+footprints remain out of scope.
 
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 
@@ -1997,7 +2111,180 @@ peer reservations `0x20e0..0x21ff`, free reservation `0x2750..0x277f`) is touche
 dependency/attachment forms, >4 subpasses, MSAA/non-RGBA8 input attachments
 and dynamic-rendering secondary execution remain loudly rejected.
 
-### 3.4c Batch 14 memory/cache/coherence race closure (H3-H5)
+### 3.21 Batch-13 rptmux: render-pass, ASTC HDR RGBA16F and TMU/cache scale-out
+
+The Batch-13 extensions keep the same memory layouts and add no MMIO window:
+the free range `0x2a40..0x2a7f` is untouched, and no existing window changes
+layout. **S3.1/S3.2** (`sw/vulkan/src/icd/icd.cpp`) add bounded core dynamic
+`VIEWPORT`/`SCISSOR` state, partial render areas clipped for draws (CLEAR and
+resolve phases with a partial render area are loud-rejected), inherited
+render-area/viewport/scissor state in secondary command buffers, 1..8
+subpasses, 1..16 non-overlapping partial 2D colour resolve rectangles, and
+loud framebuffer/dynamic-rendering attachment and resolve image aliasing
+rejection. Partial RTL resolves run the existing ROP resolve job into a scratch
+destination and copy back only the requested destination rectangles, so pixels
+outside the region stay untouched and exact-format host averages match the RTL
+result. These are host/ICD command-recording and copyback changes only; the
+same linear image memory, ROP job encoding and draw path are used.
+
+**S3.3** adds additive internal texture descriptor IDs `64..77` (14 standard
+2D ASTC footprints as nearest RGBA16F surfaces) and `78..91` (the same
+footprints as bounded 2D-slice RGBA16F volumes) across the Python emulator,
+RefBackend, Scala/Chisel TMU and RTL ASTC decoder. The decode rounds through an
+exact integer LNS conversion to IEEE binary16 (`unorm16_to_half` /
+`half_to_f32`), with nearest-only sampling, one mip level, 2D or volume
+`TEX`/`TLD` and no sRGB/trilinear/compare/anisotropy/array/cube/profile flags.
+Reserved IDs `60..63`, the out-of-subset BC6H/BC7 IDs `92..95` and true 3D
+ASTC block footprints are loud rejections (no vendor tables or decoders are
+included). `TEXTURE_FORMAT_MAX` is 91; the default RGBA8/BC/ASTC-LDR contract
+and descriptor layout are unchanged.
+
+**S3.4** (`AuroraConfig.physicalTmus`/`AURORA_PHYS_TMU=4`) instantiates four
+independent `TextureUnit` samplers with private 4 KiB caches and four requester
+contexts, arbitrating their line reads through one deterministic round-robin,
+single-outstanding memory port (`TmuPhysicalUnit`, `hw/src/main/scala/aurora/
+TmuPhysical.scala`). The existing four-slot `TMU_SLICE_*` counters (`0x2160..
+0x21bf`) expose exact per-TMU request/response/texel/fault and stall counts
+(slot `i` == physical TMU `i`); no new host window is allocated. Per-TMU
+arbiter grants/wait/contention/grant/starvation/max-wait-age evidence is an
+optional CU output (`physTmuStats`) used by the standalone bench. The default
+`physicalTmus=1` profile is unchanged, and `physicalTmus=4` requires
+`tmuSlices=4` and rejects shared-cache/texture-MMU combinations.
+
+**S3.5** adds `AuroraConfig.sharedHier`/`AURORA_SHARED_HIER=1` to elaborate the
+combined shared L0T/L1T texture hierarchy and shared L0I instruction hierarchy
+in one build (default separate profiles still reject cross-combination). The
+8-requester `SharedTextureCache8`/`SharedL0TextureCache8`/
+`SharedL0InstructionCache8` wrappers preserve the default 4-port module names
+and contracts. Multi-requester capacity/backpressure/FIFO ordering,
+cross-port same-line merges, host/device/global invalidation, in-flight fill
+poisoning and exact cache/requester counter sums are covered by the 8-port
+standalone L1T bench and the 8/16-requester Python transaction models. Default
+profile (`sharedHier=false`, 4-port caches, single TMU, 64 B L2, cycle
+contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410/L1I 306/
+L2 1,064) is unchanged.
+### 3.22 Coarse memory/coherence/DRAM fabric slices (S5.1–S5.5, opt-in)
+
+The coarse `memfabric` profile (`AuroraConfig.memFabric` /
+`AURORA_MEMFABRIC=1`, separate `build/rtl-memfabric`, `rtl-blocks-memfabric`,
+`obj_dir_memfabric/aurora_sim_memfabric` directories) enables five bounded
+slices together while leaving every default profile, default block ABI and
+cycle contract unchanged. The disjoint evidence/control window `FABRIC_*`
+(`0x2ac0..0x2aff`, 16 words, end `0x2b00`) is the only new MMIO range; it is
+inert/zero when not built and is disjoint from L2X (`0x2420..0x247f`), MEMCTL
+(`0x19b0..0x19ff`), MEMHINT (`0x28a0..0x28c3`) and COH_IO
+(`0x25a0..0x25ff`). `FABRIC_CAP=0x0000011f`, and `FABRIC_CTL` accepts only
+bit0 (fabric snoop mode), bit1 (general class-2 compression), bit2 (clear
+sticky fault/meta fault W1P) and bit3 (inject metadata parity fault at
+`FABRIC_COMP_ADDR` W1P); all other bits and reserved `FABRIC_SNOOP_ADDR_HI`
+bits reject loudly with sticky `FABRIC_FAULTS`/`FABRIC_LAST`.
+
+* **S5.1 multi-outstanding bank-aware controller** —
+  `MemControllerMulti.scala`, selected by `memCtlMulti=true` under
+  `memCtl=true`. Same MEMCTL window/64 B ABI and an 8-entry request table,
+  four banks with one open row each, four outbound transaction slots,
+  deterministic row-hit 2-cycle / row-miss 6-cycle bank timing, aged-first
+  then row-hit/class(atomic>read>write)/round-robin fairness scheduling,
+  refresh every 64 cycles (new grants blocked, in-flight drained, all rows
+  closed for 4 cycles, bounded deferral counted), `ready` backpressure and
+  original-id response restoration under out-of-order completion. MEMCTL
+  capability bits `[27:24]=4` advertise the four slots; the default
+  single-outstanding `MemController` and all old MEMCTL checks/cycles stay
+  unchanged. The standalone RTL bench (`tests/memctl/run.sh --multi`) and
+  independent cycle model (`tests/memctl/memctl_multi_model.py`) cover
+  multi-bank peak/out-of-order/reorder/fairness/refresh/backpressure and
+  seeded random traffic. Limit: full-top L2 serial external port still issues
+  at most one external request at a time, so the integrated top exercises the
+  controller's single-request path; multi-outstanding is proven at the
+  standalone RTL controller boundary and not claimed as a full DRAM/PHY
+  protocol (no DDR command bus, write-recovery/timing corners or silicon
+  calibration).
+* **S5.2 coherent I/O fabric extension** — `CohIoCoordinator` gains
+  `fabricMode`/`snoopReq`/`snoopAck`/`snoopAddr` (and `cohFabric=true`,
+  requires `cohIo=true`). With `FABRIC_CTL.bit0=1`, `COH_IO_DESC.cmd=3` is a
+  line SNOOP (when bit0 is clear cmd 3 remains the loud unsupported-command
+  fault): the line address comes from the 64 B-aligned `FABRIC_SNOOP_ADDR`
+  registers (misaligned rejects loudly code 9), the coordinator cleans/writes
+  back and invalidates that L2 line through the host-coherence aperture
+  (including the compressed backing sidecar), then dispatches ordered
+  per-device shootdowns according to the existing CP/CU/MCU/DMA master mask,
+  acks/counters, epoch/stale suppression, timeout/retry and precise fault
+  fields unchanged. `FABRIC_SNOOPS` counts clean snoops. The default
+  coordinator encoding, CAP value and model/bench contract are unchanged.
+  Limit: participant shootdown is whole-local-cache (with write-back L1D
+  flushing dirty lines first), not a directory/MESI per-line shared state;
+  the snoop address is one queued descriptor field (captured at enqueue).
+* **S5.3 in-instruction shader/compiler cache-policy sideband** —
+  `shaderCachePolicy=true` (requires `l2PolicySideband=true`) decodes a 3-bit
+  policy sideband carried in class-2 non-atomic global `LDG/STG/LD/ST` in
+  `rc[2:0]` (rc[4:3] reserved zero) and class-5
+  `TEX/TLD/TXL/TEX.GRAD/TEX.CUBE` in `{sat,absA,negA}` (`{absB,negB}`
+  reserved zero). Encoding is the existing sideband encoding: 0 inherit,
+  1 default, 2 evict-first, 3 no-allocate; 4..7 or non-zero reserved fields
+  fault loudly code 1 in SIMT before issue (and L2 reserved sideband values
+  remain loud-faulted). The policy flows through `L1Req`/LSU/L1D and
+  `TexReq`/TMU/TextureCache into `AuroraMemReq.cachePolicy`; shared/constant
+  and all control/walk/descriptor traffic stay 0. The LLVM front-end accepts
+  clean-room SPIR-V `OpSourceExtension "AURORA.cache_policy=<inherit|default|
+  evict_first|no_allocate|0..3>"` (malformed, reserved 4..7 and conflicting
+  declarations reject loudly), emits a module-level `@aurora.cache_policy`
+  marker, and the AISA backend writes the policy into the instruction
+  sideband (default shaders remain rc=0). Compiler/reserved tests are in
+  `test_llvm_compiler`; full-RTL checks are in `tests/run_memfabric_sim.py`.
+  Limit: module-level metadata only (no per-instruction/opcode-level SPIR-V
+  decoration); no vendor cache-operator encodings.
+* **S5.4 write-back L1D option and 128 B/sector coherence** —
+  `l1WriteBack=true` adds per-sector dirty tracking to the existing 64 B or
+  128 B-line/32 B-sector L1D, write-hit byte merges with no external write,
+  write-back/no-write-allocate on misses, dirty-victim writeback before fill
+  allocation, writeback-before-atomic/store-forward on a dirty line, flush
+  FSM that drains in-flight work, writes back all dirty sectors and clears
+  valid/dirty, and per-64 B-beat writeback for 128 B lines (only dirty
+  sectors' byte strobes are written). CU coordination flushes dirty L1D at
+  kernel completion before reporting `WgDone`, before forwarding a GPU-scope
+  fence to the L2 flush, and for coherence invalidates before `cohAck`;
+  launch is held during a dirty flush. New opt-in `L1WbStats` counters and
+  `FABRIC_L1_WRITEBACKS`/`FABRIC_L1_EVICTIONS` expose evidence. Default
+  write-through behavior, ports (absent when disabled) and L1D 410-cycle
+  contract are unchanged. Limits: write-back remains a private non-coherent
+  L1D (no directory/MESI per-line sharing); invalidation/shootdown is
+  whole-cache or flush-before-invalidate; no write-allocate on miss; direct
+  `io.l1Invalidate` submission pulses are superseded by kernel-end/fence/
+  coherence flushes in this opt-in profile.
+* **S5.5 general compressed backing and interaction matrix** —
+  `l2CompGeneral=true` (under `l2CompBacking`) adds class-2 alternating
+  word-pair compression (even words = v1, odd words = v2) to the existing
+  zero/constant classes, with cached `generalWrites/generalReads` evidence,
+  per-request/global policy eligibility (no-allocate forwards/expands instead
+  of allocating; evict-first sets the oldest age so the entry is the next
+  victim; reserved sideband encodings are loud-faulted at SIMT/L2 and the
+  standalone sidecar treats unknown reserved fields as inherited/global
+  fallback), metadata parity over tag/class/values, and loud sticky metadata
+  corruption fault (code 1, count, address, drop entry and forward to
+  backing) on reads/writes/eviction/drain/coherence. L2 internal zero/
+  constant sector compression and its SECDED ECC/scrub interaction stays
+  orthogonal and unchanged (compressed sectors have no data codewords; ECC
+  faults on compressed lines are covered by the L2 bench/model); the backing
+  sidecar's metadata parity is the added integrity gate at the external beat
+  boundary. Readers may observe `FABRIC_COMP_GENERAL`/`FABRIC_COMP_FAULTS`
+  and the existing L2X compressed-backing counters. Limits: bounded 8-entry
+  fully-associative sidecar and three lossless line classes only; no lossy/
+  framebuffer delta color compression, no ECC in the sidecar metadata beyond
+  parity, no per-surface compression policy descriptor.
+
+Fallback/unupported matrix: `memFabric` requires `memCtl+memCtlMulti+cohIo+
+cohFabric+shaderCachePolicy+l1WriteBack+l2PolicySideband+l2CompBacking+
+l2CompGeneral+l1LineBytes=128+useL2` with 1 CU / 1-CU cluster / 2 warps / 2 LSU
+slots / 64 B serial L2, and rejects slices/pipe/banked/QoS/sector-fill, ATS/PRI,
+shared L0/L1T/L0T, texture MMU, weak memory, scalar export, RF/wave64,
+scheduler/TMU slices and other geometry overrides loudly at Config/build time
+(`tests/test_memfabric_model.py`); `build_sim.sh` rejects combining
+`AURORA_MEMFABRIC=1` with other opt-in profile switches. Default builds
+instantiate none of the opt-in additions, keep the FABRIC window zero/ignored,
+and preserve smoke 1,018/6,138/3,066, G3 297/max_pending=2, L1D 410/L1I 306/L2
+1,064 and all default block ABIs.
+
+### 3.23 Batch 14 memory/cache/coherence race closure (H3-H5)
 
 This batch is a bounded verification/hardening closure over the existing
 clean-room RTL contracts; it adds no MMIO window, ISA word, block port or
@@ -2057,6 +2344,7 @@ contract and negative matrix `8/8` unsupported combinations rc=2 with explicit
 diagnostics. Evidence details and exact per-slice results are recorded in
 [`06-verification.md`](06-verification.md) §12; the bounded controller
 calibration table is also summarized in [`perf.md`](perf.md) §6.7.2.
+
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
@@ -2301,68 +2589,112 @@ ABI, cycles and pixels are unchanged; opt-in `AURORA_ROP_WIDE=1` builds grow
 the ROP block port list by two inputs while misleading host writes on default
 builds remain inert/zero.
 
-**G6.5j.4b opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
+**G6.5j.4b/batch-13 opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
 `AURORA_ROP_ATOM=1`).** A separate opt-in profile (`AuroraConfig.ropAtom`,
 default false, own `build/rtl-rop-atom*`/`build/rtl-blocks-rop-atom*`/
 `build/obj_dir_rop_atom` directories) adds a bounded hardware ROP colour-atomic
-primitive for integer targets; it is not a Vulkan fragment-shader attachment
-atomic API and makes no such claim. The default build omits the atom config
-inputs and evidence outputs from the ROP block ABI, keeps `ROP_ATOM_CFG.bit0=0`,
-all counters zero, the host window inert (reads zero/ignores writes), and every
-checked-in cycle/ABI/pixel contract unchanged. The disjoint `ROP_ATOM_*` window
-is at `0x2540..0x258c` (`END 0x2590`, inside the reserved `0x2540..0x259f`
-range): `ROP_ATOM_CFG` (RO: supported, format mask, ver=1, max frags/group=4,
-op mask 0xff), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1
-atomic RMW, 2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format
-bits[1:0] 0 `RGBA8_UINT` / 1 `R32_UINT`, 2/3 reserved; op bits[7:4] 0 ADD, 1
-MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bits[3:2] and
+primitive; it is not a Vulkan fragment-shader attachment atomic API and makes
+no such claim. The default build omits the atom config inputs and evidence
+outputs from the ROP block ABI, keeps `ROP_ATOM_CFG.bit0=0`, all counters zero,
+the host window inert (reads zero/ignores writes), and every checked-in
+cycle/ABI/pixel contract unchanged. The disjoint `ROP_ATOM_*` window is at
+`0x2540..0x258c` (`END 0x2590`, inside the reserved `0x2540..0x259f` range):
+`ROP_ATOM_CFG` (RO: supported, format-field sentinel 7, ver=1, max
+frags/group=4, op mask 0xff, extended format mask bits[31:24]=0x3f, value
+`0x3fff041f`), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1 atomic RMW,
+2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format bits[2:0] 0
+`RGBA8_UINT`, 1 `R32_UINT`, 2 `R16_UINT`, 3 `R32_SINT`, 4 `R16_SINT`, 5
+bounded `RGBA16F` raw 64-bit EXCH/CAS, 6/7 reserved; op bits[7:4] 0 ADD, 1
+MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bit 3 and
 [31:8] reserved), plus 17 per-job counters reset at each `ROP_START` (jobs,
 fast jobs, groups, fast fragments, serial atomic fragments, fallback
 jobs/fragments, line loads/hits/writes, hazard groups, same-pixel collisions,
 RMW updates, mask skips, CAS ok/fail and atom rejects 0/1).
 
 The exact format contract uses the existing 64-byte fragment record with the
-legacy `colorFormat=0` (RGBA8 storage layout, 4 bytes/pixel, 4-byte-aligned
-`colorBase`, single target) reinterpreted as either `RGBA8_UINT` or
-`R32_UINT`. Fragment word 6 is the operation source (`src`); word 4 (the
-otherwise-ignored vertex colour) is the full 32-bit compare value for CAS and
-is ignored by all other ops. `RGBA8_UINT` applies unsigned 8-bit operations
-independently to each byte with wrapping ADD (mod 256); `R32_UINT` applies one
-unsigned 32-bit operation with wrapping ADD (mod 2^32). MIN/MAX are unsigned;
-AND/OR/XOR are bitwise; EXCH writes `src`; CAS compares the full 32-bit
-destination word to the compare value and replaces it with `src` only on
-equality. The job's 4-bit `writeMask` selects enabled bytes (bit i = byte i,
-R/G/B/A order in a packed pixel word) for every format/op; disabled bytes keep
-the destination value; `writeMask=0` performs no colour read/RMW and counts a
-mask skip.
+legacy `colorFormat=0` (RGBA8 marker, single target) and an atom format that
+determines the attachment element stride: `RGBA8_UINT`/`R32_UINT`/`R32_SINT`
+4 bytes/pixel (4-byte aligned), `R16_UINT`/`R16_SINT` 2 bytes/pixel (2-byte
+aligned), and `RGBA16F` 8 bytes/pixel (8-byte aligned). Fragment word 6 is the
+32-bit operation source (low 16 bits for R16 formats); word 4 is the compare
+value (low 16 bits for R16, full 32-bit word for 32-bit formats). `RGBA16F`
+uses words 7/8 as the 64-bit source payload and `{word5, word4}` as the 64-bit
+compare value, and supports only EXCH and CAS on the raw 64-bit payload (no
+float arithmetic, rounding, NaN or canonicalisation is performed). `RGBA8_UINT`
+applies unsigned 8-bit ops per byte with wrapping ADD; `R32_UINT`/`R16_UINT`
+apply unsigned word ops; `R32_SINT`/`R16_SINT` use signed MIN/MAX and wrapping
+ADD (AND/OR/XOR/CAS are bitwise/full-width). `writeMask` selects enabled bytes
+(bits 0..3 for 4-byte formats, bits 0..1 for 2-byte formats) or 16-bit lanes
+(bits 0..3 for RGBA16F); disabled bytes/lanes keep destination bits;
+`writeMask=0` performs no colour read/RMW and counts a mask skip. CAS compares
+the full element and replaces with source only on equality.
 
-An atomic job is eligible when `atomMode=1`, the format/op/reserved validation
+An atomic job is accepted when `atomMode=1`, format/op/reserved validation
 passes, `colorFormat=0`, `colorCount=1`, `samples=1`, and clear, early-Z/Hi-Z,
 colour/depth/stencil resolve and alpha-to-coverage/one are all disabled.
-Eligible jobs with depth/stencil disabled and at least four fragments process
-full 4-fragment groups over four lane-local 64-byte colour-line buffers: each
-group loads its four records, prechecks all four lanes in range before any
-write, loads each unique colour line once, applies the four atomic RMWs in
-strict stream order with forwarding for same-line and same-pixel lanes (later
-lanes observe earlier updates), and writes each touched unique line once with
-the union of lane byte strobes. Out-of-range groups fall back to the serial
-atomic path at the same index preserving earlier partial effects and fault 2;
-1..3 trailing records and depth/stencil-enabled eligible jobs use the strict
-serial per-fragment atomic path (one read/modify/write per passing fragment,
-exact existing depth/stencil test/write ordering). Jobs with unsupported
-non-integer formats (`RGB10A2`/`sRGB8_ALPHA8`/`RGBA16`), MSAA 4×/8×, clear,
-early-Z/Hi-Z, resolve, MRT (`colorCount>1`) or alpha flags use the exact
-existing serial ROP path with normal semantics and report
-`fallback_jobs`/`fallback_fragments` (declared fragment count). Reserved modes
-2/3, format 2/3, ops 8..15 or reserved CTL/OP bits in mode 1 fault code 3
-before touching memory and set `atom_rejects=1`; mode 0 ignores the
-format/op/reserved selectors and stays the unchanged serial default. Occlusion
-query accumulation uses the same passed-fragment rule after the atomic writes
-(and is not applied on a faulted job). All memory traffic remains
-single-outstanding 64-byte lines with byte strobes; the ROP-atomic primitive is
-bounded to 1× single-target integer colour and is not wired to any Vulkan
-attachment-atomic API. Evidence is in `docs/06-verification.md` §9 and
-`docs/perf.md` §3.19.
+Unsupported attachment/job combinations (non-RGBA8 marker, MSAA, MRT, clear,
+early-Z/Hi-Z, resolve, alpha) are rejected loudly with fault 3 and no memory
+writes instead of silently falling back. Eligible jobs with depth/stencil
+disabled and at least four fragments process full 4-fragment groups over four
+lane-local 64-byte colour-line buffers: each group loads its four records,
+prechecks all four lanes in range before any write, loads each unique colour
+line once, applies the four atomic RMWs in strict stream order with forwarding
+for same-line and same-pixel lanes (later lanes observe earlier updates), and
+writes each touched unique line once with the union of lane byte strobes.
+Out-of-range groups fall back to the serial atomic path at the same index
+preserving earlier partial effects and fault 2; 1..3 trailing records and
+depth/stencil-enabled accepted jobs use the strict serial per-fragment atomic
+path (one read/modify/write per passing fragment, exact existing depth/stencil
+test/write ordering). Reserved modes 2/3, formats 6/7, ops 8..15, RGBA16F
+ADD/MIN/MAX/AND/OR/XOR, or reserved CTL/OP bits in mode 1 fault code 3 before
+touching memory and set `atom_rejects=1`; mode 0 ignores the format/op/reserved
+selectors and stays the unchanged serial default. Occlusion query accumulation
+uses the same passed-fragment rule after the atomic writes (not on a faulted
+job). All memory traffic remains single-outstanding 64-byte lines with byte
+strobes.
+
+**Batch 13 G6 full-width ROP breadth (`ROP_FULL_*`, opt-in `AURORA_ROP_WIDE`).**
+The disjoint 16-register `ROP_FULL_*` window at `0x2a00..0x2a3c`
+(`ROP_FULL_END=0x2a40`, inside the assigned free `0x2a00..0x2a3f` range) is
+gated by the opt-in `AURORA_ROP_WIDE` profile; default builds read zero and
+ignore writes and keep the ROP block ABI at 134 ports. `ROP_FULL_CFG` is
+`0x00ff0181` on opt-in builds (supported, max lanes 8, ver 1, feature mask
+0xff). `ROP_FULL_CTL`: bit0 extended per-target blend/logic matrix, bit1
+stencil-shadow early-Z/Hi-Z write-through, bit2 row-band partial clear/resolve
+with resolve sample mask and zero-base skip, bit3 attachment alias check,
+bits[5:4] oct-lane (8-fragment) 1x selector (0 legacy, 1 normal, 2
+early-Z/Hi-Z, 3 reserved); bits[31:6] reserved fault 3. `ROP_FULL_BLEND0..3`
+carry per-target `{logicEnable bit15, logicOp bits14:11, blendOp bits10:8,
+dstFactor bits7:4, srcFactor bits3:0}` (factors 0..14: ZERO/ONE/SRC_COLOR/
+ONE_MINUS_SRC_COLOR/DST_COLOR/ONE_MINUS_DST_COLOR/SRC_ALPHA/
+ONE_MINUS_SRC_ALPHA/DST_ALPHA/ONE_MINUS_DST_ALPHA/CONSTANT_COLOR/
+ONE_MINUS_CONSTANT_COLOR/CONSTANT_ALPHA/ONE_MINUS_CONSTANT_ALPHA/
+SRC_ALPHA_SATURATE; blend ops 0 ADD, 1 SUBTRACT, 2 REVERSE_SUBTRACT, 3 MIN,
+4 MAX; logic ops 0..15 standard raw-bit ops; factor 15, op 5..7 or reserved
+bits fault 3). `ROP_FULL_CONST` is the RGBA8 constant expanded exactly to the
+target channel maximum; logic ops bypass sRGB decode/encode and operate on
+stored raw bits. `ROP_FULL_PARTIAL` packs `{h[31:24],w[23:16],y[15:8],x[7:0]}`
+and supports full-width row bands only (`x=0`, `w=width`, `y+h<=height`; any
+other non-zero rect faults 3). `ROP_FULL_RESOLVE` carries the 8-bit partial
+resolve sample mask (0 = all samples; bits outside the active sample count
+fault 3) and bit8 skip-zero-resolve-base. `ROP_FULL_JOBS/GROUPS/FAST_FRAGS/
+FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS` report per-job evidence. Alias
+checking rejects overlapping colour targets, depth/stencil source arrays,
+resolve outputs and source attachments with fault 3 before memory.
+
+The 8x MSAA normal wide path (`ROP_WIDE4_CTL` bits[3:2]) now supports 1..4
+MRT colour targets with per-target bases/formats/blends/masks and per-sample
+line-buffered RMW/forwarding (secondary RGBA16 targets remain loud-faulted).
+Oct-lane 1x grouping loads 8 consecutive records, prechecks bounds, uses
+per-owner line buffers with exact lane-order forwarding and union strobes for
+normal jobs, and compacts survivors in stream order for early-Z/Hi-Z jobs;
+unsupported oct jobs, tails and out-of-range groups fall back to the exact
+serial path with fallback evidence. Stencil-shadow early-Z writes stencil
+mutations through in stream order while leaving depth/colour untouched and
+compacting survivors; shadow Hi-Z requires sfail/zfail KEEP (only zpass may
+mutate) and disables stencil tile rejection so depth-only skips lose no
+mutation. Partial clear/resolve apply the row-band rectangle and sample mask
+with exact rounding; resolve/clear output outside the band is preserved.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
@@ -2487,3 +2819,17 @@ Wide (8/16-byte) accesses *are* checked and fault at decode.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.
+
+
+**Batch 14 X1/X2 note.**  The 48-byte TEX descriptor encoding is unchanged.
+Vulkan ASTC HDR `*_SFLOAT_BLOCK` tokens lower to the existing internal RGBA16F
+format IDs 64..77 (2D single-layer/single-mip nearest TEX/TEX.GRAD/TLD) and BC1..BC5
+formats now accept the same 2D-slice compressed-volume layout as standard ASTC
+LDR volumes (per-slice 4x4 block grids, block bytes 8 for BC1/BC4 and 16 for
+BC2/BC3/BC5, depth-halving mips, padded edge blocks, block-aligned partial
+z-slice transfers).  BC6H/BC7/ETC2, HDR-profile/HDR-SFLOAT volumes, non-standard
+ASTC volume footprints, reserved IDs and arrayed/cube compressed volumes remain
+loud rejects.  The X2 matrix closure and X5 cache bandwidth/format-limit
+conformance rows are verification/scoping additions over the same fixed-point
+Q16.16 filter/tap/LOD/compare contract; no MMIO window or block-ABI port was
+added.

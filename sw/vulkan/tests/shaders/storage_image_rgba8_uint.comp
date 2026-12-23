@@ -1,0 +1,46 @@
+// S6.1 bounded RGBA8_UINT storage-image component unpack/pack kernel.
+//
+// One warp (32x1) addresses an 8x4 RGBA8_UINT image: each lane loads one
+// uvec4 texel, exercises imageSize and the out-of-range guard, and writes a
+// saturated/truncated component vector back.  Only the 32-bit word is stored
+// in memory; each component is an 8-bit unsigned integer widened to uint.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba8ui, set = 0, binding = 0) uniform readonly uimage2D srcImage;
+layout(rgba8ui, set = 0, binding = 1) uniform writeonly uimage2D dstImage;
+
+layout(std430, set = 0, binding = 2) buffer Out {
+    uint loadv[128];      // 32 lanes * uvec4 load
+    uint oobv[128];       // 32 lanes * uvec4 out-of-range load
+    uint sizev[64];       // 32 lanes * imageSize
+} outb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3u);
+    ivec2 p = ivec2(x, y);
+    ivec2 oob = ivec2(100, 100);
+
+    uvec4 v = imageLoad(srcImage, p);
+    outb.loadv[i * 4u + 0u] = v.x;
+    outb.loadv[i * 4u + 1u] = v.y;
+    outb.loadv[i * 4u + 2u] = v.z;
+    outb.loadv[i * 4u + 3u] = v.w;
+
+    uvec4 ov = imageLoad(srcImage, oob);
+    outb.oobv[i * 4u + 0u] = ov.x;
+    outb.oobv[i * 4u + 1u] = ov.y;
+    outb.oobv[i * 4u + 2u] = ov.z;
+    outb.oobv[i * 4u + 3u] = ov.w;
+
+    uvec2 sz = imageSize(srcImage);
+    outb.sizev[i * 2u + 0u] = sz.x;
+    outb.sizev[i * 2u + 1u] = sz.y;
+
+    // Saturating unsigned component conversion, including out-of-range values.
+    imageStore(dstImage, p, uvec4(v.x + i, v.y ^ 0xFFu, 300u + i, 0xFFFFFFF0u));
+    imageStore(dstImage, oob, uvec4(1u, 2u, 3u, 4u));
+}

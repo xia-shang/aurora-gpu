@@ -21,7 +21,7 @@ BUILD := build
 LIB := $(BUILD)/libaurora_driver.a
 SIM ?= ../../build/obj_dir/aurora_sim
 
-OBJS := $(BUILD)/aurora_shim.o $(BUILD)/aurora_shim_sim.o
+OBJS := $(BUILD)/aurora_shim.o $(BUILD)/aurora_shim_sim.o $(BUILD)/aurora_shim_v3.o $(BUILD)/aurora_uapi.o
 TEST_UNIT := $(BUILD)/test_aurora_ioctl
 TEST_RTL := $(BUILD)/test_aurora_ioctl_rtl
 VECADD_IMG := $(BUILD)/vecadd.img
@@ -39,7 +39,7 @@ $(BUILD):
 	mkdir -p $(BUILD)
 
 $(BUILD)/%.o: src/%.c include/aurora_ioctl.h include/aurora_shim.h \
-              src/aurora_shim_internal.h | $(BUILD)
+              include/aurora_uapi.h src/aurora_shim_internal.h | $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
 $(LIB): $(OBJS)

@@ -1,0 +1,45 @@
+// S6.1 bounded RGBA8_SINT storage-image signed component unpack/pack kernel.
+//
+// One warp (32x1) addresses an 8x4 RGBA8_SINT image: each lane loads one
+// ivec4 texel (sign-extending each byte), exercises imageSize and the
+// out-of-range guard, and writes a clamped signed component vector back.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba8i, set = 0, binding = 0) uniform readonly iimage2D srcImage;
+layout(rgba8i, set = 0, binding = 1) uniform writeonly iimage2D dstImage;
+
+layout(std430, set = 0, binding = 2) buffer Out {
+    int loadv[128];       // 32 lanes * ivec4 load
+    int oobv[128];        // 32 lanes * ivec4 out-of-range load
+    int sizev[64];        // 32 lanes * imageSize
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int x = i & 7;
+    int y = i >> 3;
+    ivec2 p = ivec2(x, y);
+    ivec2 oob = ivec2(100, 100);
+
+    ivec4 v = imageLoad(srcImage, p);
+    outb.loadv[i * 4 + 0] = v.x;
+    outb.loadv[i * 4 + 1] = v.y;
+    outb.loadv[i * 4 + 2] = v.z;
+    outb.loadv[i * 4 + 3] = v.w;
+
+    ivec4 ov = imageLoad(srcImage, oob);
+    outb.oobv[i * 4 + 0] = ov.x;
+    outb.oobv[i * 4 + 1] = ov.y;
+    outb.oobv[i * 4 + 2] = ov.z;
+    outb.oobv[i * 4 + 3] = ov.w;
+
+    ivec2 sz = imageSize(srcImage);
+    outb.sizev[i * 2 + 0] = sz.x;
+    outb.sizev[i * 2 + 1] = sz.y;
+
+    // Saturating signed component conversion, including out-of-range values.
+    imageStore(dstImage, p, ivec4(v.x - i, -v.y, 300 - i, -300 - i));
+    imageStore(dstImage, oob, ivec4(1, 2, 3, 4));
+}

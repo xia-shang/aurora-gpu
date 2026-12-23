@@ -610,6 +610,33 @@
 #define MCU_CMD_SVC_UPDATE_COMMIT   0x66u /* arg = 0; atomic commit record */
 #define MCU_CMD_SVC_UPDATE_ACTIVATE 0x67u /* arg = 0; activate committed slot */
 
+/* G7.5c/G7.4c bounded NVM/root-of-trust and extended service split:
+ * signed manifest magic/header at 128-byte payload offset, NVM erase/info and
+ * telemetry query over new service ids 2 (NVM) and 3 (TELEM). The legacy
+ * 0x80..0x84 PM/SEC control commands and G74 window remain unchanged. */
+#define MCU_UPD_MAGIC_SIGNED       0x47505553u /* "GPUS" */
+#define MCU_UPD_SIGNED_HDR_WORDS   32u
+#define MCU_UPD_SIGNED_PAYLOAD_OFFSET 128u
+#define MCU_UPD_HDR_FLOOR          5u
+#define MCU_UPD_SIGNED_KEY         16u
+#define MCU_UPD_SIGNED_SIG         18u
+#define MCU_ROT_KEY0               0x4155524Fu
+#define MCU_ROT_KEY1               0x524F4F54u
+#define MCU_ROT_SIG_BYTES          72u
+#define MCU_BOOT_F_SIGNED          0x80000000u
+#define MCU_CMD_SVC_NVM_ERASE      0x90u
+#define MCU_CMD_SVC_NVM_INFO       0x91u
+#define MCU_CMD_SVC_TELEM_QUERY    0xa0u
+#define MCU_CMD_SVC_EXT_CLAIM      0x85u
+#define MCU_CMD_SVC_EXT_AUTH       0x86u
+#define MCU_CMD_SVC_EXT_RELEASE    0x87u
+#define MCU_CMD_SVC_EXT_QUERY      0x88u
+#define MCU_CMD_SVC_EXT_CLEAR      0x89u
+#define MCU_CMD_SVC_EXT_CAP        0x8au
+#define MCU_SVC_NVM                2u
+#define MCU_SVC_TELEM              3u
+#define MCU_SVC_EXT_CAP_VALUE      0x00000301u
+
 /* G7.4 service-split access control and isolated evidence mailbox space
  * (0x80..0x84). The MCU mailbox front-end enforces per-service ownership,
  * one-shot authorization and isolated fault/status evidence around the

@@ -2539,3 +2539,84 @@ JOBS=2 scripts/build_sim.sh
 python3 tests/run_gpu_mcu_sim.py
 PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
+
+## 12. G7.4 completion additions: NVM/root-of-trust model, extended services/telemetry and multi-ring CQ DMA
+
+**Bounded NVM/live-flash/root-of-trust persistence model (S7.3).**
+`tests/nvm_flash_model.py` models two persistent flash slots at word
+granularity with explicit torn-write injection (partial last word/masked byte
+writes), chip power-cut injection at any metadata word, a signed manifest
+format (`GPUS` magic, payload at +128 bytes, SHA-256 payload digest at words
+8..15, 72-byte header prefix signature at words 18..25 with fixed root anchor
+words 16..17, floor_min < version and anti-rollback floor), and boot recovery:
+committed candidates activate/raise the floor, prepared/payload/verified
+incomplete candidates are discarded with deterministic statuses, and valid
+signed candidates are re-verified against payload/hash/floor before boot.
+`tests/run_g73_nvm_sim.py` drives the real MCU firmware full-RTL update path
+with a committed slot followed by a warm firmware reload (power loss before
+activation: boot RECOVERED, active slot B version 0x75, floor 0x75), then a
+downgrade manifest rejected BAD_VERSION with exact counters/evidence. Honest
+limits: the RTL persistent state is MCU-surviving slot/floor registers, not a
+real flash cell array; torn-write and asymmetric-style signature verification
+are bounded model gates (firmware performs SHA-256 digest verification and
+slot/floor persistence; no secure-boot ROM, key store or flash DMA engine).
+
+**Extended service split (NVM/TELEM), hardware NVM erase/info and telemetry
+query (S7.5).** `GpuMcu.scala` extends the front-end service table to four
+logical channels without changing the legacy G74 window or capability value
+(`0x0008a201`). Extended control opcodes `0x85..0x8a` manage services 2 (NVM)
+and 3 (TELEM) with the same ownership, one-shot auth, query/clear and isolated
+counters/fault evidence contract; `0x8a` reports extended capability
+`0x00000301`. Service-space opcodes `0x90` NVM_ERASE / `0x91` NVM_INFO and
+`0xa0` TELEM_QUERY are served at the front-end without waking firmware:
+NVM_ERASE clears only the inactive slot (active/out-of-range rejects 13),
+NVM_INFO returns active slot/version/floor/status, slot flags/versions/lengths/
+addresses; TELEM_QUERY returns deterministic boot/update/rollback and power
+fields (field 0 bootInfo/bootCount, 1 rollback/update counters, 2 downgrade/
+last status/version/fault, 3 `PWR_CTL` low 16). Unauthorized calls are
+rejected with code 5 and recorded on that service only; reset clears sessions.
+Honest limits: logical channels share one MCU/flat-MMIO front-end, counters
+wrap at 8 bits, no per-service hardware protection domain/MPU/cryptographic
+credentials; telemetry is deterministic hardware register evidence, not a
+general tracing/perf transport.
+
+**Scatter-gather multi-ring hardware CQ writer/DMA (S7.4).** The top-only
+`ProtectedDoorbell` engine adds the disjoint `CQ_*` window
+`0x2b40..0x2b7f` (16 registers; cap `0x00108401`: v1, 4 rings, max 8 dwords,
+max 16 SG entries) sharing the existing 64-byte-line master (priority legacy
+A2H > multi-vector > CQ, CQ only starts while the other engines are idle; a
+disabled CQ leaves every default cycle contract unchanged). Four independent
+power-of-two rings (64 B..64 KiB, base 64-byte aligned < 0x10000000) consume
+contiguous 32-byte SG entries in device memory (`w0`: ring[1:0], words[15:8]
+1..8, IRQ bit16, ABORT bit17, reserved bits zero; `w1,w4..w7` reserved zero;
+`w2/w3` 64-bit source address, 4-byte aligned < 0x10000000). Strict SG order
+is preserved; each entry DMA-copies source dwords to the selected ring tail
+with real 64-byte line reads/writes, updates per-ring tail/record count,
+per-ring sticky IRQ pending and last-ring/latency evidence. Faults (reserved,
+ring config, SG address, entry, source, overflow/backpressure, busy, disabled,
+fault-latched) latch exact code/source/ring/detail/address/data and stop at
+the entry boundary leaving the committed prefix; overflow sets per-ring full;
+W1P selected/all wipe and reset isolate rings/config/evidence; abort/ABORT flag
+stops after the current entry with aborted status. `tests/multi_ring_cq.py`
+is the independent model; `tests/test_multi_ring_cq.py` covers defaults,
+fault/control matrix, independent ring ordering, IRQ/abort/overflow, isolation
+and reset; `tests/run_cq_sg_sim.py` is the exact model/RTL differential
+(register reads + byte-exact L2-flushed dumps; latency field separately
+bounded/nonzero). Honest limits: four rings with no consumer-head freeing
+(tail is a bounded producer buffer; overflow faults loudly), 32-byte SG
+entries limited to 8 dwords, 16-bit submitted/latency fields, fixed priority
+sharing with A2H/MSI-X, no write-combining/atomic record tagging/IOMMU
+translation on the CQ master (physical addresses only).
+
+**Scoped mid-DRAW graphics checkpoint boundary (S7.5).** `DrawEngine` exposes
+`preemptReq`/`gfxBoundary`; when a preempt is requested while a DRAW is before
+the fragment stage, the engine stops at the raster-complete boundary (or
+after the optional early-Z pass) before launching FS, returning the saved
+fragment-stage cursor (`phase=pFs`, launchCount, fragCount). `CommandProcessor`
+latches the saved descriptor/cursor, sets `CP_CTX_PREEMPT_STATUS` bit5 (graphics
+checkpoint) and pauses the context; clearing via `CP_CTX_RESUME` resumes
+directly at the fragment stage and retires the original DRAW/FENCE. No state
+is saved mid-vertex-raster or mid-ROP; preempt during FS/ROP keeps the existing
+command-boundary deferred/unsupported behavior, loudly reported. Full-RTL
+`tests/run_preempt_gfx_sim.py` compares uninterrupted and preempt/resume 16x16
+triangle colour byte-exact and checks status bit5/drain/head/fence evidence.

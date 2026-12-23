@@ -293,7 +293,7 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(isa.parse_register("UR3"), ("ur", 3))
         self.assertEqual(isa.parse_register("P2"), ("pred", 2))
         self.assertEqual(isa.parse_register("V4"), ("vreg", 16))
-        for bad in ("R64", "V16", "UR16", "P8", "foo", "R-1"):
+        for bad in ("R64", "V32", "UR16", "P8", "foo", "R-1"):
             with self.assertRaises(ValueError):
                 isa.parse_register(bad)
         self.assertEqual(isa.parse_special_register("%laneid"), 0)

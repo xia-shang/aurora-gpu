@@ -140,6 +140,36 @@ class Case:
     depth_bias: int = 0
     alpha_to_coverage: bool = False
     alpha_to_one: bool = False
+    color_base1: int = 0
+    color_base2: int = 0
+    color_base3: int = 0
+    color_format1: int = 0
+    color_format2: int = 0
+    color_format3: int = 0
+    blend_mode1: int = 0
+    blend_mode2: int = 0
+    blend_mode3: int = 0
+    write_mask1: int = 0xF
+    write_mask2: int = 0xF
+    write_mask3: int = 0xF
+    clear_color0_1: int = 0
+    clear_color0_2: int = 0
+    clear_color0_3: int = 0
+    resolve_base1: int = 0
+    resolve_base2: int = 0
+    resolve_base3: int = 0
+    ext_blend_enable: bool = False
+    ext_blend: tuple = ((0, 0, 0, 0, False),) * 4
+    ext_const_color: int = 0xFFFFFFFF
+    full_group_lanes: int = 0
+    full_reserved: bool = False
+    stencil_shadow: bool = False
+    partial_enable: bool = False
+    alias_check: bool = False
+    partial_rect: int = 0
+    resolve_sample_mask: int = 0
+    skip_zero_resolve_base: bool = False
+    expect_full: tuple | None = None
 
     def config(self) -> RopConfig:
         return RopConfig(
@@ -177,6 +207,32 @@ class Case:
             wide4_mode=self.wide4_mode,
             wide4_normal_mode=self.wide4_normal_mode,
             wide4_reserved_bits=self.wide4_reserved_bits,
+            color_base1=self.color_base1, color_base2=self.color_base2,
+            color_base3=self.color_base3,
+            color_format1=self.color_format1,
+            color_format2=self.color_format2,
+            color_format3=self.color_format3,
+            blend_mode1=self.blend_mode1, blend_mode2=self.blend_mode2,
+            blend_mode3=self.blend_mode3,
+            write_mask1=self.write_mask1, write_mask2=self.write_mask2,
+            write_mask3=self.write_mask3,
+            clear_color0_1=self.clear_color0_1,
+            clear_color0_2=self.clear_color0_2,
+            clear_color0_3=self.clear_color0_3,
+            resolve_base1=self.resolve_base1,
+            resolve_base2=self.resolve_base2,
+            resolve_base3=self.resolve_base3,
+            ext_blend_enable=self.ext_blend_enable,
+            ext_blend=(tuple(self.ext_blend) +
+                       ((0, 0, 0, 0, False),) * 4)[:4],
+            ext_const_color=self.ext_const_color,
+            full_group_lanes=self.full_group_lanes,
+            full_reserved=self.full_reserved,
+            stencil_shadow=self.stencil_shadow,
+            partial_enable=self.partial_enable,
+            alias_check=self.alias_check, partial_rect=self.partial_rect,
+            resolve_sample_mask=self.resolve_sample_mask,
+            skip_zero_resolve_base=self.skip_zero_resolve_base,
         )
 
 
@@ -1347,6 +1403,7 @@ def make_cases() -> list[Case]:
                       expect_wide4=(1, 0, 0, 0, 0, 0, 2, 0, 0, 0),
                       **m8_alpha_kw))
     m8_mrt_kw = dict(m8kw, color_count=2, write_mask=0x0,
+                     write_mask1=0x0,
                      depth_enable=False, depth_write=False, width=8,
                      height=4)
     cases.append(Case("w8_mrt_fallback", m8_indep[:2], wide_mode=1,
@@ -1560,6 +1617,233 @@ def make_cases() -> list[Case]:
             wide3_mode=w3, auto_wide3=True,
             expect_wide=(1, 0, 0, 0, 0, 0, 0, 0), **kw))
 
+    # ---- Batch 13: wide 8x MSAA MRT pairing (2/4 lanes, 1..3 targets) ----
+    def m8_frags(n, seed=0):
+        out = []
+        for k in range(n):
+            depths = tuple(0x700 - ((k + seed) % 5) * 0x20 - s * 2
+                           for s in range(8))
+            out.append(Fragment(
+                (k * 2 + seed) % 8, (k // 3 + seed) % 4,
+                depth=depths[0],
+                color=rgba(10 + 20 * k, 30 + 5 * k, 50 + 7 * k, 0x80 + k),
+                color1=rgb10a2(100 + 50 * k, 200 + 20 * k, 300 + 10 * k, 2),
+                color2=rgba(70 + k * 9, 80 + k * 7, 90 + k * 5, 0xA0),
+                color64=rgba16(0x1000 + 0x111 * k, 0x2000 + k,
+                               0x3000 + 3 * k, 0x8000 + 0x101 * k),
+                coverage=0xFF, sample_depths=depths))
+        return out
+
+    mrt2 = m8_frags(4)
+    mrtkw = dict(samples=8, sample_mask=0xFF, depth_enable=True,
+                 depth_write=True, depth_func=DEPTH_LESS,
+                 blend_mode=BLEND_SRC_ALPHA, blend_mode1=BLEND_ADDITIVE,
+                 blend_mode2=BLEND_ADDITIVE, write_mask=0xF,
+                 write_mask1=0xF, write_mask2=0xF, width=8, height=4,
+                 color_count=2, color_base1=0x6000, color_format1=1,
+                 wide4_normal_mode=2)
+    cases.append(Case("w8_mrt2_pair_serial", mrt2, wide_mode=0, **mrtkw))
+    cases.append(Case("w8_mrt2_quad_wide", mrt2, wide_mode=1,
+                                            expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide4=(1, 1, 1, 4, 4, 0, 0, 0, 0, 0),
+                      expect_full=(0,) * 7, **mrtkw))
+    mrt3 = m8_frags(4, seed=1)
+    mrt3kw = dict(mrtkw, color_count=3, color_base2=0x8000,
+                  color_format2=0, wide4_normal_mode=1)
+    cases.append(Case("w8_mrt3_pair_serial", mrt3, wide_mode=0, **mrt3kw))
+    cases.append(Case("w8_mrt3_pair_wide", mrt3, wide_mode=1,
+                                            expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide4=(1, 1, 2, 4, 4, 0, 0, 0, 0, 0),
+                      expect_full=(0,) * 7, **mrt3kw))
+    # Same-pixel collision chain on two MRT targets.
+    coll2 = [Fragment(1, 1, depth=0x700 - k * 0x40,
+                      color=rgba(20 + 30 * k, 40 + k, 60, 0x80),
+                      color1=rgb10a2(100 + 100 * k, 200 + 20 * k,
+                                     300 + 10 * k, 2),
+                      coverage=0xFF,
+                      sample_depths=tuple(0x700 - k * 0x40 - s * 2
+                                          for s in range(8)))
+             for k in range(4)]
+    ckw = dict(mrtkw, depth_func=DEPTH_LESS, blend_mode=BLEND_ADDITIVE,
+               blend_mode1=BLEND_SRC_ALPHA)
+    cases.append(Case("w8_mrt_collision_serial", coll2, wide_mode=0, **ckw))
+    cases.append(Case("w8_mrt_collision_wide", coll2, wide_mode=1,
+                                            expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide4=(1, 1, 1, 4, 4, 0, 0, 1, 1, 0),
+                      expect_full=(0,) * 7, **ckw))
+    # RGBA16 target-0 plus 32-bit target-1.
+    rg16 = m8_frags(4, seed=2)
+    rg16kw = dict(mrtkw, color_format=COLOR_RGBA16,
+                  color_format1=COLOR_RGBA8, blend_mode=BLEND_ADDITIVE,
+                  blend_mode1=BLEND_SRC_ALPHA, color_base1=0x8000)
+    cases.append(Case("w8_mrt_rgba16_serial", rg16, wide_mode=0, **rg16kw))
+    cases.append(Case("w8_mrt_rgba16_wide", rg16, wide_mode=1,
+                                            expect_wide=(1, 0, 0, 0, 0, 0, 0, 0),
+                      expect_wide4=(1, 1, 1, 4, 4, 0, 0, 0, 0, 0),
+                      expect_full=(0,) * 7, **rg16kw))
+    # MRT tail: 6 fragments = one quad + two serial fallback fragments.
+    tail6 = m8_frags(6, seed=3)
+    cases.append(Case("w8_mrt_tail_serial", tail6, wide_mode=0, **mrtkw))
+    cases.append(Case("w8_mrt_tail_wide", tail6, wide_mode=1,
+                      expect_wide=(1, 0, 0, 0, 2, 0, 0, 0),
+                      expect_wide4=(1, 1, 1, 4, 4, 0, 2, 0, 0, 0),
+                      expect_full=(0,) * 7, **mrtkw))
+
+    # ---- Batch 13: oct-lane 1x normal / early-Z / Hi-Z ----
+    octfrags = [Fragment(i % 4, i // 4, depth=0x100 + i * 3,
+                         color=rgba(10 + i, 20 + i, 30 + i, 0x80))
+                for i in range(10)]
+    octkw = dict(depth_enable=True, depth_write=True,
+                 depth_func=DEPTH_LESS, blend_mode=BLEND_SRC_ALPHA,
+                 write_mask=0xF, width=4, height=4)
+    cases.append(Case("oct_normal_serial", octfrags, wide_mode=0, **octkw))
+    cases.append(Case("oct_normal_wide", octfrags, wide_mode=1,
+                      full_group_lanes=1,
+                      expect_wide=(1, 0, 0, 0, 2, 0, 0, 0),
+                      expect_full=(1, 1, 8, 2, 1, 0, 0), **octkw))
+    # Oct group ineligible (4x MSAA) falls back to serial with evidence.
+    oct4 = [Fragment(0, 0, depth=0x100, color=rgba(1, 2, 3, 4),
+                     coverage=0xF, sample_depths=(1, 2, 3, 4)),
+            Fragment(1, 0, depth=0x100, color=rgba(5, 6, 7, 8),
+                     coverage=0xF, sample_depths=(1, 2, 3, 4))]
+    cases.append(Case("oct_fallback_msaa", oct4, wide_mode=1,
+                      full_group_lanes=1, samples=4, sample_mask=0xF,
+                      width=4, height=2, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS,
+                      expect_full=(1, 0, 0, 2, 0, 0, 0)))
+    # Oct early-Z and Hi-Z.
+    ez8 = [Fragment(i % 4, i // 4, depth=0x100 + ((i * 37) % 0x200))
+           for i in range(8)]
+    ezkw = dict(depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+                early_z=True, count_out=0x1F300, width=4, height=2,
+                init_depth_word=0x180)
+    cases.append(Case("oct_earlyz_serial", ez8, wide_mode=0, **ezkw))
+    cases.append(Case("oct_earlyz_wide", ez8, wide_mode=1,
+                      full_group_lanes=2,
+                      expect_full=(1, 1, 8, 0, 1, 0, 0), **ezkw))
+    hiz8 = [Fragment(i % 4, i // 4, depth=0x400 + i)
+            for i in range(8)]
+    hizkw = dict(ezkw, hiz_enable=True, width=8, height=8,
+                 init_depth_word=0x100)
+    cases.append(Case("oct_hiz_serial", hiz8, wide_mode=0, **hizkw))
+    cases.append(Case("oct_hiz_wide", hiz8, wide_mode=1,
+                      full_group_lanes=2,
+                      expect_full=(1, 1, 8, 0, 1, 0, 0), **hizkw))
+
+    # ---- Batch 13: extended blend/logic matrix ----
+    ebf = [Fragment(0, 0, color=rgba(50, 100, 150, 64)),
+           Fragment(1, 0, color=rgba(200, 30, 90, 180)),
+           Fragment(0, 0, color=rgba(15, 25, 35, 45))]
+    for tag, fmt, entries, const, extra in (
+        ("rgba8_factors", COLOR_RGBA8,
+         ((6, 1, 0, 0, False), (1, 7, 1, 0, False)), 0xFFFFFFFF, {}),
+        ("rgba8_logic", COLOR_RGBA8,
+         ((0, 0, 0, 6, True), (0, 0, 0, 7, True)), 0xFFFFFFFF, {}),
+        ("srgb_ops", COLOR_SRGB8A8,
+         ((2, 5, 0, 0, False), (10, 11, 2, 0, False)), 0x336699CC, {}),
+        ("rgb10a2_ops", COLOR_RGB10A2,
+         ((4, 9, 0, 0, False), (14, 1, 3, 0, False)), 0x11223344, {}),
+        ("rgba16_const", COLOR_RGBA16,
+         ((10, 13, 0, 0, False), (2, 4, 4, 0, False)), 0x80FF4020,
+         dict(blend_mode=BLEND_SRC_ALPHA)),
+    ):
+        kw = dict(color_format=fmt, width=4, height=2,
+                  ext_blend_enable=True, ext_blend=entries,
+                  ext_const_color=const, write_mask=0xF, **extra)
+        if fmt == COLOR_RGBA16:
+            f = [Fragment(x.x, x.y, color64=rgba16(
+                0x8000 + x.x * 0x100, 0x4000, 0x2000, 0xC000))
+                 for x in ebf]
+        else:
+            f = ebf
+        cases.append(Case(f"eb_{tag}_serial", f, wide_mode=0,
+                          expect_full=(1, 0, 0, len(f), 0, 0, 0), **kw))
+        cases.append(Case(f"eb_{tag}_wide", f, wide_mode=1,
+                          expect_full=(1, 0, 0, len(f), 0, 0, 0), **kw))
+    # MRT extended blend on two targets.
+    ebmrt = [Fragment(0, 0, color=rgba(50, 100, 150, 64),
+                      color1=rgba(200, 30, 90, 180))]
+    ebkw = dict(color_count=2, color_base1=0x6000, width=4, height=2,
+                ext_blend_enable=True,
+                ext_blend=((6, 1, 0, 0, False), (2, 5, 2, 0, False)),
+                ext_const_color=0xFFFFFFFF, write_mask=0xF,
+                write_mask1=0xF)
+    cases.append(Case("eb_mrt_serial", ebmrt, wide_mode=0,
+                      expect_full=(1, 0, 0, 1, 0, 0, 0), **ebkw))
+    cases.append(Case("eb_mrt_wide", ebmrt, wide_mode=1,
+                      expect_full=(1, 0, 0, 1, 0, 0, 0), **ebkw))
+    # Negative ext blend encodings reject loudly.
+    for tag, bad in (("factor", ((15, 0, 0, 0, False),) * 4),
+                     ("op", ((0, 0, 5, 0, False),) * 4)):
+        cases.append(Case(f"eb_neg_{tag}", ebmrt[:1], wide_mode=1,
+                          ext_blend_enable=True, ext_blend=bad,
+                          width=4, height=2,
+                          expect_full=(0, 0, 0, 0, 0, 0, 1)))
+
+    # ---- Batch 13: stencil-shadow early-Z/Hi-Z ----
+    shf = [Fragment(0, 0, depth=0x200), Fragment(0, 0, depth=0x100),
+           Fragment(1, 0, depth=0x300)]
+    for tag, dfmt, sbase in (("d24s8", DEPTH_D24S8, 0x14000),
+                             ("d32", DEPTH_D32, 0x14000)):
+        shkw = dict(depth_enable=True, depth_write=True,
+                    depth_func=DEPTH_LESS, depth_format=dfmt,
+                    stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                    stencil_ref=0x5A, stencil_write_mask=0xFF,
+                    stencil_sfail=STENCIL_INCR_SAT,
+                    stencil_zfail=STENCIL_INCR_SAT,
+                    stencil_zpass=STENCIL_REPLACE,
+                    width=4, height=2)
+        cases.append(Case(f"shadow_{tag}_serial", shf, wide_mode=0, **shkw))
+        cases.append(Case(f"shadow_{tag}_wide", shf, wide_mode=1,
+                          early_z=True, stencil_shadow=True,
+                          expect_full=(1, 0, 0, 3, 0, 0, 0), **shkw))
+    # Shadow Hi-Z with zpass mutating only.
+    shhz = dict(depth_enable=True, depth_write=False,
+                depth_func=DEPTH_LESS, depth_format=DEPTH_D24S8,
+                stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                stencil_ref=0x5A, stencil_write_mask=0xFF,
+                stencil_sfail=STENCIL_KEEP, stencil_zfail=STENCIL_KEEP,
+                stencil_zpass=STENCIL_REPLACE,
+                early_z=True, hiz_enable=True, stencil_shadow=True,
+                width=8, height=8)
+    cases.append(Case("shadow_hiz_wide", [Fragment(0, 0, depth=1)],
+                      wide_mode=1, init_depth_word=0x100,
+                      expect_full=(1, 0, 0, 1, 0, 0, 0), **shhz))
+    # Mutating zfail with Hi-Z shadow rejects loudly.
+    cases.append(Case("shadow_hiz_neg", [Fragment(0, 0, depth=1)],
+                      wide_mode=1, init_depth_word=0x100,
+                      **{**shhz, "stencil_zfail": STENCIL_INCR_SAT}))
+
+    # ---- Batch 13: partial resolve/clear + alias rejection ----
+    pclr = dict(width=4, height=4, clear_mask=0x1,
+                clear_color0=0x11223344, partial_enable=True,
+                partial_rect=(0 | (1 << 8) | (4 << 16) | (2 << 24)))
+    cases.append(Case("partial_clear_serial", [], wide_mode=0,
+                      expect_full=(1, 0, 0, 0, 0, 0, 0), **pclr))
+    cases.append(Case("partial_clear_wide", [], wide_mode=1,
+                      expect_full=(1, 0, 0, 0, 0, 0, 0), **pclr))
+    pres = dict(width=4, height=4, samples=4, sample_mask=0xF,
+                resolve_enable=True, resolve_base=0x18000,
+                partial_enable=True,
+                partial_rect=(0 | (1 << 8) | (4 << 16) | (2 << 24)),
+                resolve_sample_mask=0x5)
+    cases.append(Case("partial_resolve_serial", [], wide_mode=0,
+                      expect_full=(1, 0, 0, 0, 0, 0, 0), **pres))
+    cases.append(Case("partial_resolve_wide", [], wide_mode=1,
+                      expect_full=(1, 0, 0, 0, 0, 0, 0), **pres))
+    alias = dict(width=4, height=4, samples=4, sample_mask=0xF,
+                 resolve_enable=True, resolve_base=0x4000,
+                 alias_check=True)
+    cases.append(Case("alias_resolve_neg", [], wide_mode=1,
+                      expect_full=(0, 0, 0, 0, 0, 0, 1), **alias))
+    # Reserved oct group selector / group selector without wide mode.
+    cases.append(Case("oct_neg_group3", octfrags[:1], wide_mode=1,
+                      full_group_lanes=3, width=4, height=4,
+                      expect_full=(0, 0, 0, 0, 0, 0, 1)))
+    cases.append(Case("oct_neg_mode0", octfrags[:1], wide_mode=0,
+                      full_group_lanes=1, width=4, height=4,
+                      expect_full=(0, 0, 0, 0, 0, 0, 1)))
+
     return cases
 
 
@@ -1602,7 +1886,9 @@ def scenario_line(cfg: RopConfig) -> str:
         int(cfg.resolve_enable), int(cfg.early_z), cfg.count_out,
         int(cfg.depth_bounds_enable), cfg.depth_bounds_min,
         cfg.depth_bounds_max, cfg.depth_bias, int(cfg.hiz_enable),
-        0, 0, 0, 0, 0, 0, int(cfg.query_addr),
+        cfg.resolve_base1, cfg.resolve_base2, cfg.resolve_base3,
+        cfg.clear_color0_1, cfg.clear_color0_2, cfg.clear_color0_3,
+        int(cfg.query_addr),
         cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
         int(cfg.alpha_to_coverage), int(cfg.alpha_to_one),
@@ -1612,11 +1898,36 @@ def scenario_line(cfg: RopConfig) -> str:
         int(getattr(cfg, "atom_format", 0)),
         int(getattr(cfg, "atom_op", 0)),
         int(getattr(cfg, "atom_reserved", False)),
-        0, 0,  # color_base1, write_mask1 (unused by wide jobs)
+        cfg.color_base1, cfg.write_mask1,
         int(getattr(cfg, "wide4_normal_mode", 0)),
         int(getattr(cfg, "wide4_reserved_bits", 0)),
+        cfg.color_base2, cfg.color_base3,
+        cfg.color_format1, cfg.color_format2, cfg.color_format3,
+        cfg.blend_mode1, cfg.blend_mode2, cfg.blend_mode3,
+        cfg.write_mask2, cfg.write_mask3,
+        full_ctl_value(cfg),
+        *[full_blend_raw(e) for e in cfg.ext_blend],
+        cfg.ext_const_color, cfg.partial_rect,
+        ((cfg.resolve_sample_mask & 0xFF) |
+         (0x100 if cfg.skip_zero_resolve_base else 0)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
+
+
+def full_ctl_value(cfg: RopConfig) -> int:
+    v = ((1 if cfg.ext_blend_enable else 0) |
+         (2 if cfg.stencil_shadow else 0) |
+         (4 if cfg.partial_enable else 0) |
+         (8 if cfg.alias_check else 0) |
+         ((cfg.full_group_lanes & 3) << 4) |
+         (0x40 if cfg.full_reserved else 0))
+    return v
+
+
+def full_blend_raw(entry) -> int:
+    sf, df, op, logic, logic_en = entry
+    return ((sf & 0xF) | ((df & 0xF) << 4) | ((op & 7) << 8) |
+            ((logic & 0xF) << 11) | ((1 if logic_en else 0) << 15))
 
 
 JOB_RE = re.compile(
@@ -1626,7 +1937,8 @@ JOB_RE = re.compile(
     r"wide=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
     r"wide2=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
     r"wide3=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
-    r"wide4=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
+    r"wide4=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+) "
+    r"full=(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)/(\d+)")
 
 
 def initial_for_case(case: "Case") -> bytearray:
@@ -1928,6 +2240,7 @@ def main() -> int:
         wide2 = tuple(vals[26:32])
         wide3 = tuple(vals[32:40])
         wide4 = tuple(vals[40:50])
+        full = tuple(vals[50:57])
         res, exp_mem = expected[idx]
         cycles[case.label] = cyc
         wcounters[case.label] = (wide, wide2, wide3, wide4)
@@ -1998,8 +2311,11 @@ def main() -> int:
         want4 = (case.expect_wide4 if case.expect_wide4 is not None
                  else expected_wide4(case, bases[idx], res))
         exp_wide4_ok = wide4 == want4
+        want_full = (case.expect_full if case.expect_full is not None
+                     else (0,) * 7)
+        exp_full_ok = full == want_full
         if not (ok and mem_ok and exp_wide_ok and exp_wide2_ok and
-                exp_wide3_ok and exp_wide4_ok):
+                exp_wide3_ok and exp_wide4_ok and exp_full_ok):
             detail = ""
             if not ok:
                 detail += f" result got={(passed, fault, cleared, lines)} want={(res.passed, res.fault, res.cleared, res.clear_lines)}"
@@ -2011,6 +2327,8 @@ def main() -> int:
                 detail += f" wide3={wide3} want={want3}"
             if not exp_wide4_ok:
                 detail += f" wide4={wide4} want={want4}"
+            if not exp_full_ok:
+                detail += f" full={full} want={want_full}"
             if not mem_ok:
                 for off, (a, e) in enumerate(zip(got_mem, exp_mem)):
                     if a != e:
@@ -2020,7 +2338,8 @@ def main() -> int:
             failures += 1
         else:
             print(f"[rop-wide] {case.label}: PASS cycles={cyc} "
-                  f"wide={wide} wide2={wide2} wide3={wide3} wide4={wide4}")
+                  f"wide={wide} wide2={wide2} wide3={wide3} wide4={wide4} "
+                  f"full={full}")
 
     # Deterministic cycle comparisons: matching mode-0/mode-1 jobs differ only
     # in the profile selector; the wide plan must beat serial cycles and be

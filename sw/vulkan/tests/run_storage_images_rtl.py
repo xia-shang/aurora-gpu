@@ -24,9 +24,11 @@ import sys
 
 TIMEOUT = 3600
 # R32_UINT (8x5 dst image + 8x5 atom image + 640-word output) = 2880 bytes;
-# R32_SINT (8x4 dst image + 320-word output) = 1408 bytes;
+# R32_SINT load/store (8x4 dst image + 320-word output) = 1408 bytes;
+# R32_SINT atomics (two 8x4 images + 608-word output) = 2688 bytes;
+# RGBA8_UINT/SINT (8x4 dst image + 320-word output each) = 1408 bytes each;
 # RGBA16F (8x4 dst image + 320-word output) = 1536 bytes.
-DUMP_BYTES = 2880 + 1408 + 1536
+DUMP_BYTES = 2880 + 1408 + 2688 + 1408 + 1408 + 1536
 
 
 def skip(message: str) -> "None":
@@ -103,6 +105,11 @@ def main() -> int:
         for marker in (
             "R32 storage images: load/store + 8 atomics x 32 lanes exact",
             "R32_SINT storage images: load/store + imageSize x 32 lanes exact",
+            "R32_SINT storage images: signed atomics x 32 lanes exact",
+            "RGBA8_UINT storage images: packed component load/store x 32 "
+            "lanes exact",
+            "RGBA8_SINT storage images: packed component load/store x 32 "
+            "lanes exact",
             "RGBA16F storage images: load/store conversions + imageSize "
             "x 32 lanes exact",
             "compute pipeline for 'main' rejected",
@@ -113,14 +120,22 @@ def main() -> int:
     if "aurora-sim: kernel" not in rtl_log:
         failures.append("RTL run did not dispatch a kernel")
 
-    cycles = re.findall(
-        r"aurora-sim: kernel '[^']*': 1 workgroup\(s\) x 32 thread\(s\), "
-        r"cycles=(\d+)", rtl_log)
-    if len(cycles) < 3:
+    # One 64x1 RGBA8 baseline plus six 32x1 bounded-format kernels
+    # (R32_UINT, R32_SINT load/store, R32_SINT atomics, RGBA8_UINT,
+    # RGBA8_SINT, RGBA16F).
+    kernels = re.findall(
+        r"aurora-sim: kernel '[^']*': 1 workgroup\(s\) x (\d+) "
+        r"thread\(s\), cycles=(\d+)", rtl_log)
+    cycles32 = [cyc for threads, cyc in kernels if threads == "32"]
+    cycles64 = [cyc for threads, cyc in kernels if threads == "64"]
+    if len(cycles32) < 6 or not cycles64:
         failures.append(
-            "RTL run did not execute all three 32x1 storage-image kernels")
+            "RTL run did not execute every storage-image kernel")
     else:
-        print("info: RTL 32x1 kernel cycles: " + ", ".join(cycles))
+        print("info: RTL 64x1 RGBA8 baseline cycles: " +
+              ", ".join(cycles64))
+        print("info: RTL 32x1 storage-format kernel cycles: " +
+              ", ".join(cycles32))
 
     ref = open(ref_out, "rb").read() if os.path.exists(ref_out) else b""
     rtl = open(rtl_out, "rb").read() if os.path.exists(rtl_out) else b""

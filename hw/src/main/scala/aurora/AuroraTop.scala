@@ -132,7 +132,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // A3.2 opt-in scalar/uniform export bus and host control registers. None of
   // the bus/ports are elaborated in the default profile.
   val scalarExportBusOpt: Option[ScalarExportBus] =
-    if (c.scalarExport) Some(Module(new ScalarExportBus(c))) else None
+    if (c.scalarOn) Some(Module(new ScalarExportBus(c))) else None
   val scalarEnableReg = RegInit(true.B)
   val scalarSelReg = RegInit(0.U(4.W))
   val scalarClearPulse = RegInit(false.B)
@@ -143,7 +143,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val scalarHostFaults = RegInit(0.U(32.W))
   val scalarHostLastFaultCode = RegInit(0.U(8.W))
   val scalarHostLastReject = RegInit(0.U(32.W))
-  if (c.scalarExport) {
+  if (c.scalarOn) {
     val eb = scalarExportBusOpt.get
     eb.io.enable := scalarEnableReg
     eb.io.mode := 0.U
@@ -267,7 +267,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val pdm = Module(new ProtectedDoorbell(c))
   val pdmArbSlot = dmaArbSlot + 1
   val sharedL0iArbSlot = pdmArbSlot + 1
-  val arb = Module(new MemArbiter(c, sharedL0iArbSlot + 1))
+  // G4.4.4d opt-in Vaiommu service master (only when c.vaiommu, so the default
+  // arbiter port count and round-robin cycle contracts are unchanged).
+  val vaiommuArbSlot = sharedL0iArbSlot + 1
+  val vaiOpt: Option[Vaiommu] =
+    if (c.vaiommu) Some(Module(new Vaiommu(c))) else None
+  val arbPorts = sharedL0iArbSlot + 1 + (if (c.vaiommu) 1 else 0)
+  val arb = Module(new MemArbiter(c, arbPorts))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -311,6 +317,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       arb.io.in(sharedL0iArbSlot).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
       arb.io.in(sharedL0iArbSlot).resp.ready := false.B
   }
+  if (c.vaiommu) {
+    arb.io.in(vaiommuArbSlot) <> vaiOpt.get.io.mem
+  }
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -332,8 +341,31 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val memCtlFault = RegInit(false.B)
   val memCtlFaults = RegInit(0.U(32.W))
   val memCtlLastReject = RegInit(0.U(32.W))
-  val memCtlOpt: Option[MemController] =
-    if (c.memCtl) Some(Module(new MemController(c))) else None
+  val memCtlOpt: Option[MemControllerBase] =
+    if (!c.memCtl) None
+    else if (c.memCtlMulti) Some(Module(new MemControllerMulti(c)))
+    else Some(Module(new MemController(c)))
+  // S5.2 fabric snoop request from the opt-in CohIoCoordinator. Declared
+  // before the L2 wiring below and driven later after the coordinator exists.
+  val fabricSnoopReqW = WireDefault(false.B)
+  val fabricSnoopAddrW = WireDefault(0.U(c.addrBits.W))
+  val fabricSnoopOwnsW = WireDefault(false.B)
+  // S5.x combined memfabric profile controls/evidence registers (0x2ac0..).
+  val fabricBuilt = c.memFabric.B
+  val fabricModeReg = RegInit(false.B)
+  val fabricCompGeneralEn = RegInit(c.l2CompGeneral.B)
+  val fabricSnoopAddrLo = RegInit(0.U(32.W))
+  val fabricSnoopAddrHi = RegInit(0.U(8.W))
+  val fabricCompAddrLo = RegInit(0.U(32.W))
+  val fabricFault = RegInit(false.B)
+  val fabricFaults = RegInit(0.U(32.W))
+  val fabricLastReject = RegInit(0.U(32.W))
+  val fabricMetaInjectPulse = WireDefault(false.B)
+  val fabricMetaFaultClear = WireDefault(false.B)
+  val fabricInWindow = fabricBuilt &&
+    io.host.addr >= HostRegs.FABRIC_BASE.U &&
+    io.host.addr < HostRegs.FABRIC_END.U
+  val fabricSnoopAddr64 = Cat(fabricSnoopAddrHi, fabricSnoopAddrLo)
   // G4.2b ECC injection controls (`L2_ECC_CTL`/`L2_ECC_ADDR`). The target bit
   // is a 9-bit index into the 64-byte line, addressed by the low 32 bits of a
   // line address. `l2EccClearFault` is a one-cycle host pulse.
@@ -473,8 +505,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
       arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
     }
-    m.io.coh.valid := io.coh.valid && l2En
-    m.io.coh.addr := io.coh.addr
+    m.io.coh.valid := Mux(fabricSnoopOwnsW, l2En, io.coh.valid && l2En)
+    m.io.coh.addr := Mux(fabricSnoopOwnsW, fabricSnoopAddrW, io.coh.addr)
     m.io.eccInject.valid := l2EccInjectValid && l2En
     m.io.eccInject.double := l2EccInjectDouble
     m.io.eccInject.addr := l2EccInjectAddr
@@ -491,10 +523,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   compBackingOpt.foreach { cb =>
     cb.io.enable := l2xCompEnable && l2En
     cb.io.drainStart := cbDrainStartPulse
-    cb.io.cohValid := io.coh.valid && l2En
-    cb.io.cohAddr := io.coh.addr
+    cb.io.cohValid := Mux(fabricSnoopOwnsW, l2En, io.coh.valid && l2En)
+    cb.io.cohAddr := Mux(fabricSnoopOwnsW, fabricSnoopAddrW, io.coh.addr)
     cb.io.l2CohDone := l2.map(_.io.coh.done).getOrElse(false.B)
     cb.io.clearCounters := l2xClearCounters
+    cb.io.generalEnable := fabricCompGeneralEn && c.l2CompGeneral.B
+    cb.io.policy := l2Policy
+    cb.io.metaInject := fabricMetaInjectPulse
+    cb.io.metaInjectAddr := Cat(0.U((c.addrBits - 32).W), fabricCompAddrLo)
+    cb.io.metaFaultClear := fabricMetaFaultClear
   }
   if (!c.useL2) {
     extMem <> arb.io.out
@@ -516,7 +553,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   if (c.useL2) {
     val l2CohDone = l2.get.io.coh.done
     val cbCohDone = compBackingOpt.map(_.io.cohDone).getOrElse(true.B)
-    io.coh.done := Mux(l2En, l2CohDone && cbCohDone, true.B)
+    io.coh.done := Mux(l2En, l2CohDone && cbCohDone && !fabricSnoopOwnsW, true.B)
     io.dbgCohState := Mux(l2En, l2.get.io.dbgCohState, 0.U)
   } else {
     io.coh.done := true.B
@@ -802,6 +839,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // always readable; only wired into the opt-in AURORA_ROP_ATOM ROP profile).
   val ropAtomCtlRaw = RegInit(0.U(32.W))
   val ropAtomOpRaw = RegInit(0.U(32.W))
+  // Batch 13 G6 full-width ROP breadth raw window registers (host always
+  // readable; wired only into the opt-in AURORA_ROP_WIDE ROP profile).
+  val ropFullCtlRaw = RegInit(0.U(32.W))
+  val ropFullBlend0Raw = RegInit(0.U(32.W))
+  val ropFullBlend1Raw = RegInit(0.U(32.W))
+  val ropFullBlend2Raw = RegInit(0.U(32.W))
+  val ropFullBlend3Raw = RegInit(0.U(32.W))
+  val ropFullConstRaw = RegInit(0.U(32.W))
+  val ropFullPartialRaw = RegInit(0.U(32.W))
+  val ropFullResolveRaw = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -1047,8 +1094,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val atsPriHostWr = io.host.valid && io.host.write && atsPriWindowSel
   val atsPriOff = io.host.addr - HostRegs.ATSPRI_BASE.U(16.W)
   val atsPriHostAddr = atsPriOff(6, 2)
-  val atsPriOpt: Option[AtsPri] =
-    if (c.atsPri) Some(Module(new AtsPri(c))) else None
+  val atsPriOpt: Option[AtsPriIoProvider] =
+    if (c.vaiommu) Some(Module(new AtsPriVai(c)))
+    else if (c.atsPri) Some(Module(new AtsPri(c))) else None
+  // G4.4.4d opt-in Vaiommu host window (free disjoint 0x2a80..0x2abf).
+  val vaiWindowSel = io.host.addr >= HostRegs.VAIOMMU_BASE.U(16.W) &&
+    io.host.addr < HostRegs.VAIOMMU_END.U(16.W)
+  val vaiHostWr = io.host.valid && io.host.write && vaiWindowSel
+  val vaiOff = io.host.addr - HostRegs.VAIOMMU_BASE.U(16.W)
+  val vaiHostAddr = vaiOff(5, 2)
+  vaiOpt.foreach { v =>
+    v.io.hostWr := vaiHostWr
+    v.io.hostAddr := vaiHostAddr
+    v.io.hostWdata := io.host.wdata
+  }
   val priInvAll = atsPriOpt.map(_.io.invAll).getOrElse(false.B)
   val priInvAsid = atsPriOpt.map(_.io.invAsid).getOrElse(false.B)
   val priInvAsidVal = atsPriOpt.map(_.io.invAsidVal)
@@ -1421,6 +1480,19 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cohIoHostAddr = cohIoOff(6, 2)
   val cohIoOpt: Option[CohIoCoordinator] =
     if (c.cohIo) Some(Module(new CohIoCoordinator(c))) else None
+  val cohSnoopReq = cohIoOpt.map(_.io.snoopReq).getOrElse(false.B)
+  val cohSnoopAddrOut = cohIoOpt.map(_.io.snoopAddrOut).getOrElse(0.U(c.addrBits.W))
+  val fabricSnoopReqLive = c.cohFabric.B && cohSnoopReq
+  val fabricSnoopOwns = fabricSnoopReqLive && !io.coh.valid
+  fabricSnoopReqW := fabricSnoopReqLive
+  fabricSnoopAddrW := cohSnoopAddrOut
+  fabricSnoopOwnsW := fabricSnoopOwns
+  val fabricSnoopDone = if (c.useL2) {
+    val l2CohDone = l2.map(_.io.coh.done).getOrElse(true.B)
+    val cbCohDone = compBackingOpt.map(_.io.cohDone).getOrElse(true.B)
+    Mux(l2En, l2CohDone && cbCohDone, true.B)
+  } else true.B
+  val cohSnoopAck = c.cohFabric.B && fabricSnoopOwns && fabricSnoopDone
   val cohMstStart = cohIoOpt.map(_.io.mstStart).getOrElse(false.B)
   val cohMstBusy = cohIoOpt.map(_.io.mstBusy).getOrElse(false.B)
   val cohMstSel = cohIoOpt.map(_.io.mstSel).getOrElse(0.U(2.W))
@@ -1520,9 +1592,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     coh.io.mstAck := cohMstAck
     coh.io.l2Active := l2Active
     coh.io.l2FlushAck := cohL2FlushDonePulse
+    coh.io.fabricMode := fabricModeReg && c.cohFabric.B
+    coh.io.snoopAddr := (if (c.addrBits > 40)
+      Cat(0.U((c.addrBits - 40).W), fabricSnoopAddr64)
+    else fabricSnoopAddr64)
+    coh.io.snoopAck := cohSnoopAck
   }
   val cohIoIrq = cohIoOpt.map(_.io.irq).getOrElse(false.B)
   val atsPriIrq = atsPriOpt.map(_.io.irq).getOrElse(false.B)
+  val vaiIrq = vaiOpt.map(_.io.irq).getOrElse(false.B)
 
   val l2InFlight = RegInit(false.B)
   val l2FlushMask = RegInit(0.U(6.W))
@@ -1676,7 +1754,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (io.host.addr >= HostRegs.A2H_BASE.U(16.W) &&
       io.host.addr < HostRegs.A2H_END.U(16.W)) ||
     (io.host.addr >= HostRegs.A2H_MV_BASE.U(16.W) &&
-      io.host.addr < HostRegs.A2H_MV_END.U(16.W))
+      io.host.addr < HostRegs.A2H_MV_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.CQ_BASE.U(16.W) &&
+      io.host.addr < HostRegs.CQ_END.U(16.W))
   pdm.io.host.valid := io.host.valid && pdmInGlobal
   pdm.io.host.write := io.host.write
   pdm.io.host.addr := io.host.addr
@@ -2164,11 +2244,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_WIDE4_CTL.U(16.W) -> ropWide4CtlRaw,
       // G6.5j.4b opt-in atomic colour RMW window (0x2540..0x258c).
       HostRegs.ROP_ATOM_CFG.U(16.W) ->
-        Mux(c.ropAtom.B, "h00ff0417".U(32.W), 0.U(32.W)),
+        Mux(c.ropAtom.B, "h3fff041f".U(32.W), 0.U(32.W)),
       HostRegs.ROP_ATOM_CTL.U(16.W) ->
         Mux(c.ropAtom.B, ropAtomCtlRaw, 0.U(32.W)),
       HostRegs.ROP_ATOM_OP.U(16.W) ->
         Mux(c.ropAtom.B, ropAtomOpRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_CFG.U(16.W) ->
+        Mux(c.ropWide.B, "h00ff0181".U(32.W), 0.U(32.W)),
+      HostRegs.ROP_FULL_CTL.U(16.W) ->
+        Mux(c.ropWide.B, ropFullCtlRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND0.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend0Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND1.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend1Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND2.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend2Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_BLEND3.U(16.W) ->
+        Mux(c.ropWide.B, ropFullBlend3Raw, 0.U(32.W)),
+      HostRegs.ROP_FULL_CONST.U(16.W) ->
+        Mux(c.ropWide.B, ropFullConstRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_PARTIAL.U(16.W) ->
+        Mux(c.ropWide.B, ropFullPartialRaw, 0.U(32.W)),
+      HostRegs.ROP_FULL_RESOLVE.U(16.W) ->
+        Mux(c.ropWide.B, ropFullResolveRaw, 0.U(32.W)),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -2605,6 +2703,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_ATOM_CAS_OK.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_ATOM_CAS_FAIL.U(16.W) -> 0.U(32.W),
       HostRegs.ROP_ATOM_REJECTS.U(16.W) -> 0.U(32.W)
+    )) ++ (if (c.ropWide) Seq(
+      HostRegs.ROP_FULL_JOBS.U(16.W) -> rop.io.fullJobs.get,
+      HostRegs.ROP_FULL_GROUPS.U(16.W) -> rop.io.fullGroups.get,
+      HostRegs.ROP_FULL_FAST_FRAGS.U(16.W) -> rop.io.fullFastFrags.get,
+      HostRegs.ROP_FULL_FALLBACK_FRAGS.U(16.W) ->
+        rop.io.fullFallbackFrags.get,
+      HostRegs.ROP_FULL_HAZARDS.U(16.W) -> rop.io.fullHazards.get,
+      HostRegs.ROP_FULL_COLLISIONS.U(16.W) -> rop.io.fullCollisions.get,
+      HostRegs.ROP_FULL_REJECTS.U(16.W) -> rop.io.fullRejects.get
+    ) else Seq(
+      HostRegs.ROP_FULL_JOBS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_GROUPS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_FAST_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_FALLBACK_FRAGS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_HAZARDS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_COLLISIONS.U(16.W) -> 0.U(32.W),
+      HostRegs.ROP_FULL_REJECTS.U(16.W) -> 0.U(32.W)
     ))
   )
     rdata
@@ -2653,7 +2768,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         when(io.host.wdata(1)) { rfClearPulse := true.B }
       }
       is(HostRegs.SCALAR_CTL.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           val bad = io.host.wdata(31, 4) =/= 0.U ||
             io.host.wdata(2, 1) =/= 0.U
           when(bad) {
@@ -2674,7 +2789,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
       }
       is(HostRegs.SCALAR_REC_SEL.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           when(io.host.wdata(31, 4) =/= 0.U) {
             scalarHostFault := true.B
             scalarHostFaults := scalarHostFaults + 1.U
@@ -2686,7 +2801,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
       }
       is(HostRegs.SCALAR_POP.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           when(io.host.wdata(31, 1) =/= 0.U) {
             scalarHostFault := true.B
             scalarHostFaults := scalarHostFaults + 1.U
@@ -2858,6 +2973,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.ROP_ATOM_OP.U(16.W)) {
         when(c.ropAtom.B) { ropAtomOpRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_CTL.U(16.W)) {
+        when(c.ropWide.B) { ropFullCtlRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND0.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend0Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND1.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend1Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND2.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend2Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_BLEND3.U(16.W)) {
+        when(c.ropWide.B) { ropFullBlend3Raw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_CONST.U(16.W)) {
+        when(c.ropWide.B) { ropFullConstRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_PARTIAL.U(16.W)) {
+        when(c.ropWide.B) { ropFullPartialRaw := io.host.wdata }
+      }
+      is(HostRegs.ROP_FULL_RESOLVE.U(16.W)) {
+        when(c.ropWide.B) { ropFullResolveRaw := io.host.wdata }
       }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
@@ -3202,6 +3341,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           }.otherwise {
             l2ScrubCtlFault := true.B
             l2ScrubCtlFaults := l2ScrubCtlFaults + 1.U
+          }
+        }
+      }
+      is(HostRegs.FABRIC_CTL.U(16.W)) {
+        if (c.memFabric) {
+          val w = io.host.wdata
+          val valid = !w(31, 4).orR
+          when(valid) {
+            fabricModeReg := w(0)
+            fabricCompGeneralEn := w(1)
+            when(w(2)) {
+              fabricFault := false.B
+              fabricMetaFaultClear := true.B
+            }
+            when(w(3)) { fabricMetaInjectPulse := true.B }
+          }.otherwise {
+            fabricFault := true.B
+            fabricFaults := fabricFaults + 1.U
+            fabricLastReject := w
+          }
+        }
+      }
+      is(HostRegs.FABRIC_COMP_ADDR.U(16.W)) {
+        if (c.memFabric) { fabricCompAddrLo := io.host.wdata }
+      }
+      is(HostRegs.FABRIC_SNOOP_ADDR_LO.U(16.W)) {
+        if (c.memFabric) { fabricSnoopAddrLo := io.host.wdata }
+      }
+      is(HostRegs.FABRIC_SNOOP_ADDR_HI.U(16.W)) {
+        if (c.memFabric) {
+          when(io.host.wdata(31, 8) =/= 0.U) {
+            fabricFault := true.B
+            fabricFaults := fabricFaults + 1.U
+            fabricLastReject := io.host.wdata
+          }.otherwise {
+            fabricSnoopAddrHi := io.host.wdata(7, 0)
           }
         }
       }
@@ -3582,12 +3757,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(cpEnableSrc, 0.U, ropWide4NormalMode)
     rop.io.cfg.wide4Reserved :=
       Mux(cpEnableSrc, false.B, ropWide4Reserved)
+    rop.io.cfg.fullCtl := Mux(cpEnableSrc, 0.U, ropFullCtlRaw)
+    rop.io.cfg.fullBlend0 := Mux(cpEnableSrc, 0.U, ropFullBlend0Raw)
+    rop.io.cfg.fullBlend1 := Mux(cpEnableSrc, 0.U, ropFullBlend1Raw)
+    rop.io.cfg.fullBlend2 := Mux(cpEnableSrc, 0.U, ropFullBlend2Raw)
+    rop.io.cfg.fullBlend3 := Mux(cpEnableSrc, 0.U, ropFullBlend3Raw)
+    rop.io.cfg.fullConst := Mux(cpEnableSrc, 0.U, ropFullConstRaw)
+    rop.io.cfg.fullPartial := Mux(cpEnableSrc, 0.U, ropFullPartialRaw)
+    rop.io.cfg.fullResolve := Mux(cpEnableSrc, 0.U, ropFullResolveRaw)
   }
   if (c.ropAtom) {
     val atomReservedBits = ropAtomCtlRaw(31, 2).orR ||
-      ropAtomOpRaw(3, 2).orR || ropAtomOpRaw(31, 8).orR
+      ropAtomOpRaw(3) || ropAtomOpRaw(31, 8).orR
     rop.io.cfg.atomMode := Mux(cpEnableSrc, 0.U, ropAtomCtlRaw(1, 0))
-    rop.io.cfg.atomFormat := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(1, 0))
+    rop.io.cfg.atomFormat := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(2, 0))
     rop.io.cfg.atomOp := Mux(cpEnableSrc, 0.U, ropAtomOpRaw(7, 4))
     rop.io.cfg.atomReserved := Mux(cpEnableSrc, false.B, atomReservedBits)
   }
@@ -4239,7 +4422,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     val st = mc.io.stats
     when(memCtlInGlobal) {
       switch(io.host.addr(7, 0)) {
-        is(0xb0.U) { memCtlRdata := MemCtlConfig.Capability.U(32.W) }
+        is(0xb0.U) {
+          memCtlRdata := Mux(c.memCtlMulti.B,
+            MemCtlMultiConfig.Capability.U(32.W),
+            MemCtlConfig.Capability.U(32.W))
+        }
         is(0xb4.U) {
           memCtlRdata := Cat(0.U(29.W), memCtlAgingEnable,
             memCtlRefreshEnable, memCtlEnable)
@@ -4542,14 +4729,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val scalarWindowSel = io.host.addr >= HostRegs.SCALAR_BASE.U &&
     io.host.addr < HostRegs.SCALAR_END.U
   val scalarRdata = WireDefault(0.U(32.W))
-  if (c.scalarExport) {
+  if (c.scalarOn) {
     val bs = scalarExportBusOpt.get.io.stats
     when(scalarWindowSel) {
       switch(io.host.addr(7, 0)) {
         is(0x80.U) { scalarRdata := Cat(c.numCU.U(8.W), 2.U(8.W),
-          16.U(8.W), 1.U(8.W)) }
+          c.uregs.U(8.W), 1.U(8.W)) }
         is(0x84.U) { scalarRdata := Cat(c.numCU.U(8.W), 8.U(8.W),
-          16.U(8.W), 0.U(7.W), 1.U(1.W)) }
+          c.uregs.U(8.W), 0.U(6.W), c.uniformScheduler.B, 1.U(1.W)) }
         is(0x88.U) { scalarRdata := Cat(0.U(29.W), 0.U(2.W),
           scalarEnableReg) }
         is(0x8c.U) { scalarRdata := Cat(0.U(16.W), bs.occupancy,
@@ -4627,6 +4814,55 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
   }
+  val fabricRdata = WireDefault(0.U(32.W))
+  if (c.memFabric) {
+    val mcSt = memCtlOpt.map(_.io.stats)
+    val snoopCntW = cohIoOpt.map(_.io.snoopCnt).getOrElse(0.U(32.W))
+    val cbSt = compBackingOpt.map(_.io.stats)
+    when(fabricInWindow) {
+      switch(io.host.addr(7, 0)) {
+        is(0xc0.U) { fabricRdata := HostRegs.FABRIC_CAP_VALUE.U(32.W) }
+        is(0xc4.U) { fabricRdata := Cat(0.U(29.W), fabricFault,
+          fabricCompGeneralEn, fabricModeReg) }
+        is(0xc8.U) {
+          val mcBusy = mcSt.map(_.busy).getOrElse(false.B)
+          val mcRef = mcSt.map(_.refreshActive).getOrElse(false.B)
+          val mcRows = mcSt.map(_.openRowMask).getOrElse(0.U(4.W))
+          fabricRdata := Cat(0.U(15.W), fabricFault, 0.U(5.W), fabricModeReg,
+            c.l1WriteBack.B, cohSnoopReq, mcRows, 0.U(2.W), mcRef, mcBusy)
+        }
+        is(0xcc.U) {
+          val cbF = cbSt.map(_.metaFaults).getOrElse(0.U(32.W))
+          fabricRdata := fabricFaults + cbF
+        }
+        is(0xd0.U) { fabricRdata := fabricLastReject }
+        is(0xd4.U) { fabricRdata := fabricSnoopAddrLo }
+        is(0xd8.U) { fabricRdata := Cat(0.U(24.W), fabricSnoopAddrHi) }
+        is(0xdc.U) {
+          fabricRdata := Cat(mcSt.map(_.fairnessPicks(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.reorderedGrants(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.maxQueue(7, 0)).getOrElse(0.U(8.W)),
+            mcSt.map(_.peakOutstanding(7, 0)).getOrElse(0.U(8.W)))
+        }
+        is(0xe0.U) { fabricRdata :=
+          mcSt.map(_.bankReadyWait).getOrElse(0.U(32.W)) }
+        is(0xe4.U) { fabricRdata := snoopCntW }
+        is(0xe8.U) { fabricRdata :=
+          l2.map(_.io.stats.policySidebandReqs).getOrElse(0.U(32.W)) }
+        is(0xec.U) { fabricRdata :=
+          (0 until c.numCU).map(i => cus(i).io.l1WbStats.get.writebackReqs)
+            .reduce((a, b) => (a +& b)(31, 0)) }
+        is(0xf0.U) { fabricRdata :=
+          (0 until c.numCU).map(i => cus(i).io.l1WbStats.get.evictionWritebacks)
+            .reduce((a, b) => (a +& b)(31, 0)) }
+        is(0xf4.U) { fabricRdata :=
+          cbSt.map(_.generalWrites).getOrElse(0.U(32.W)) }
+        is(0xf8.U) { fabricRdata :=
+          cbSt.map(_.metaFaults).getOrElse(0.U(32.W)) }
+        is(0xfc.U) { fabricRdata := fabricCompAddrLo }
+      }
+    }
+  }
   // Kept in helper method so the giant host CSR toplevel mux does not
   // exceed the JVM 64 KiB constructor bytecode limit.
   private def hostRdataMux(): UInt = {
@@ -4657,10 +4893,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val atsPriRdata = atsPriOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
+  val vaiRdata = vaiOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
-    Mux(atsPriWindowSel, atsPriRdata,
-      Mux(cohIoWindowSel, cohIoRdata,
-        Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))
+    Mux(vaiWindowSel, vaiRdata,
+      Mux(atsPriWindowSel, atsPriRdata,
+        Mux(cohIoWindowSel, cohIoRdata,
+          Mux(fabricInWindow, fabricRdata,
+          Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.
@@ -4670,6 +4909,6 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     (doneReg || faultReg || rasterDone || ropDone)) ||
     cp.io.irq.asUInt.orR || mcu.io.irq || dma.io.irq
   pdm.io.extIrq := deviceIrqLine
-  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq || cohIoIrq ||
-    atsPriIrq
+  io.irq := deviceIrqLine || pdm.io.irq || pdm.io.mvIrq ||
+    pdm.io.cqIrq || cohIoIrq || atsPriIrq || vaiIrq
 }

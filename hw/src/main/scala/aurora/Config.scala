@@ -140,6 +140,52 @@ case class AuroraConfig(
       * bypass it quiescently. The external ABI stays one 64-byte line; 128 B
       * line requests are rejected loudly by the validated host control. */
     memCtl: Boolean = false,
+    /** S5.1 opt-in multi-outstanding mode of the bounded memory controller
+      * (requires `memCtl = true`).  Same `MEMCTL_*` window and 64 B line ABI,
+      * but an 8-entry request table, four outbound slots across four banks
+      * with one open row per bank, row-hit/miss bank timing, refresh
+      * drain/deferral, aging/priority/round-robin fairness and deterministic
+      * out-of-order response return.  Default false keeps the existing
+      * single-outstanding controller and every checked-in cycle contract. */
+    memCtlMulti: Boolean = false,
+    /** S5.2 extension of the opt-in [[CohIoCoordinator]] (`cohFabric = true`,
+      * requires `cohIo = true`): adds line-address snoop/writeback commands
+      * (`COH_IO_DESC.cmd = 3` when `FABRIC_CTL` fabric mode is enabled),
+      * per-device shootdown through the existing master mask, and ordered
+      * L2 line writeback-before-invalidate through the host-coherence
+      * aperture.  Default false preserves the original coordinator encoding
+      * and exact model/bench contract. */
+    cohFabric: Boolean = false,
+    /** S5.3 opt-in shader/compiler in-instruction cache-policy sideband
+      * (`shaderCachePolicy = true`, requires `l2PolicySideband = true`):
+      * class-2 non-atomic global LDG/STG/LD/ST carry the 3-bit policy in
+      * `rc[2:0]` and class-5 TEX/TLD/TXL/TEX.GRAD/TEX.CUBE carry it in
+      * `{sat, absA, negA}`; SIMT validates reserved values loudly (fault 1)
+      * and forwards the policy through the LSU/L1D and TMU/texture-cache
+      * request paths into `AuroraMemReq.cachePolicy`.  Default false keeps
+      * those fields ignored/reserved exactly as before. */
+    shaderCachePolicy: Boolean = false,
+    /** S5.4 opt-in write-back L1D (`l1WriteBack = true`).  Dirty sector
+      * tracking, write-hit byte merges without a memory write, dirty-victim
+      * writeback, writeback-before-invalidate on flush/coherence, and
+      * per-64-byte-beat writeback for the 128 B L1D line mode.  Serialises
+      * atomics and flushes against dirty data and exposes exact counters.
+      * Default false keeps the write-through L1D and every checked-in cycle
+      * contract. */
+    l1WriteBack: Boolean = false,
+    /** S5.5 opt-in general compressed backing format beyond zero/constant:
+      * adds paired-word (alternating word pair) compression, metadata
+      * checksum/corruption fault, policy eligibility and ECC interaction
+      * fault matrix to [[CompressedBacking]].  Requires `l2CompBacking`. */
+    l2CompGeneral: Boolean = false,
+    /** S5.x unified coarse `memFabric` opt-in profile build switch.  Enables
+      * the five bounded memory/coherence/DRAM slices together in one separate
+      * profile without changing the default build: memCtlMulti + cohFabric +
+      * shaderCachePolicy + l1WriteBack + l2CompGeneral (with their base
+      * flags), using the existing L2X/MEMCTL/MEMHINT/COH_IO windows plus the
+      * reserved disjoint FABRIC_* window at 0x2ac0..0x2aff for combined
+      * evidence/control. */
+    memFabric: Boolean = false,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -188,6 +234,14 @@ case class AuroraConfig(
       * `useMmu`; default false instantiates nothing, reads zero in the window
       * and leaves every checked-in cycle/ABI contract unchanged. */
     atsPri: Boolean = false,
+    /** G4.4.4d coarse batch: opt-in 48-bit/four-level virtual-address/IOMMU
+      * service (`VAIOMMU_*`, `0x2a80..0x2abf`) with hardware A/D updates,
+      * nested two-stage translation and scanout fetch translation. It is a
+      * separate opt-in profile (requires the existing shared-MMU, TLB
+      * invalidation and ATS/PRI scaffolding); the default false elaborates no
+      * service, leaves all default ABIs/cycle contracts and the new window
+      * reading zero. */
+    vaiommu: Boolean = false,
     /** G4.4.4a: opt-in bounded cross-engine coherent I/O invalidation and
       * fence broadcast coordinator (`AURORA_COH_IO=1`). When true
       * [[CohIoCoordinator]] and its host window (`COH_IO_*`,
@@ -246,6 +300,11 @@ case class AuroraConfig(
       * with the downstream L1T. The default false keeps the single shared L1T
       * hierarchy and every checked-in cycle contract unchanged. */
     sharedL0t: Boolean = false,
+    /** G6.9g/rptmux opt-in combined shared L0T/L1T + shared L0I hierarchy
+      * (`AURORA_SHARED_HIER=1`). When true the shared instruction hierarchy
+      * and the shared texture hierarchy coexist in one build (the default
+      * separate opt-in profiles keep them mutually exclusive). */
+    sharedHier: Boolean = false,
     /** Shared L0T capacity per top-level instance in bytes (default 2 KiB). */
     sharedL0tBytes: Int = 2 * 1024,
     /** Shared L0T associativity per set (1, 2 or 4). */
@@ -289,6 +348,14 @@ case class AuroraConfig(
       * 2-warp fast CU as well as 4-warp configurations (a 2-warp CU can have
       * two concurrently outstanding requests and rotates through all slots). */
     tmuSlices: Int = 1,
+    /** G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication
+      * (`AURORA_PHYS_TMU=4`). `1` (the default) keeps the single shared
+      * sampler path and every checked-in cycle/ABI contract. `4` requires
+      * `tmuSlices = 4` requester slots and instantiates four independent
+      * [[TextureUnit]] samplers with private caches and a deterministic
+      * round-robin downstream memory arbiter. Unsupported with the shared
+      * L0/L1T or texture-MMU profiles (separate opt-in builds). */
+    physicalTmus: Int = 1,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
@@ -338,6 +405,29 @@ case class AuroraConfig(
       combinations (useMmu, scalarExport, MMA fragment unit, 32-lane-only
       paths) are rejected loudly at configuration/elaboration time. */
     rfWave64: Boolean = false,
+    /** A3.4c opt-in dedicated scalar/uniform scheduler and 64+ uniform
+      * register profile (`AURORA_UNIFORM_SCHED=1`, separate build profile).
+      * When true the per-warp uniform file may have `uregs=64` or 128 entries
+      * (addressed by the v2-L UNIFORM class and UR0..UR63/UR127 scope), and
+      * class-4/v2-L uniform/export instructions are routed to one dedicated
+      * scalar/uniform scheduler per CU with its own round-robin/GTO issue
+      * port, conflict tracking and export-bus handshake. It may be combined
+      * with banked RF/operand collector, wave64 and the physical multi-
+      * scheduler profile; it is a separate profile from legacy scalarExport
+      * and is unsupported with useMmu. Default false preserves every
+      * checked-in cycle/ABI contract and the 16-entry uniform file. */
+    uniformScheduler: Boolean = false,
+    /** A3.4c opt-in physical 4-scheduler SIMD issue profile
+      * (`AURORA_SCHED_SIMD=1`, separate build profile). When true the CU
+      * elaborates one physical [[SIMTCore]] execution slice per scheduler
+      * context (`schedulers` in {2,4}; `warpsPerCU == schedulers`, one
+      * resident warp per slice), each with its own fetch/decode/issue state,
+      * scoreboard, banked-RF/operand collector and SIMD datapath. A wrapper
+      * arbitrates the shared instruction/data/shared/tex ports and coordinates
+      * cross-scheduler barriers and faults. Unsupported combinations reject
+      * loudly; default false keeps the legacy single shared issue slot and
+      * every cycle contract unchanged. */
+    schedulerSimd: Boolean = false,
     /** A3.2 opt-in scalar/uniform datapath and scalar export bus
       * (`AURORA_SCALAR_EXPORT=1`, separate profile/build directories). Default
       * false leaves the legacy core, host map and every checked-in cycle
@@ -394,7 +484,10 @@ case class AuroraConfig(
   require(numCU % clusterCUs == 0, "numCU must be a multiple of clusterCUs")
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes == 32 || lanes == 64, "lanes must be 32 or 64 (wave32 default or opt-in wave64)")
-  require(gprs == 32 || gprs == 64, "gprs must be 32 or 64 (32 default or opt-in 64-GPR physical RF)")
+  require(gprs == 32 || gprs == 64 || gprs == 128,
+    "gprs must be 32, 64 or 128 (32 default or opt-in 64/128-GPR physical RF)")
+  require(uregs == 16 || uregs == 64 || uregs == 128,
+    "uregs must be 16, 64 or 128 (16 default or opt-in 64+ uniform file)")
   require(lanes % sublanes == 0)
   require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
@@ -441,6 +534,23 @@ case class AuroraConfig(
     "atsPri is a separate opt-in profile; unsupported with mcuSharedMmu")
   require(!atsPri || !scalarExport,
     "atsPri is a separate opt-in profile; unsupported with scalarExport")
+  require(!vaiommu || useMmu, "vaiommu requires useMmu=true")
+  require(!vaiommu || sharedMmu,
+    "vaiommu requires sharedMmu=true (shared translation hierarchy)")
+  require(!vaiommu || tlbInvalidation,
+    "vaiommu requires tlbInvalidation=true (device-TLB invalidation)")
+  require(!vaiommu || atsPri,
+    "vaiommu requires atsPri=true (ATS/PRI page-request/transport)")
+  require(!vaiommu || !textureMmu,
+    "vaiommu is a separate opt-in profile; unsupported with textureMmu")
+  require(!vaiommu || !cohIo,
+    "vaiommu is a separate opt-in profile; unsupported with cohIo")
+  require(!vaiommu || !mcuSharedMmu,
+    "vaiommu is a separate opt-in profile; unsupported with mcuSharedMmu")
+  require(!vaiommu || !scalarExport,
+    "vaiommu is a separate opt-in profile; unsupported with scalarExport")
+  require(!vaiommu || (!ropWide && !ropAtom),
+    "vaiommu is a separate opt-in profile; unsupported with wide/atomic ROP")
   require(sharedL1tWays == 1 || sharedL1tWays == 2 || sharedL1tWays == 4,
     "sharedL1tWays must be 1, 2 or 4")
   require(sharedL1tMshrEntries >= 2 && sharedL1tMshrEntries <= 8,
@@ -482,14 +592,17 @@ case class AuroraConfig(
     "sharedL0i does not support useMmu=true (instruction-fetch translation is a separate path)")
   require(!sharedL0i || !sharedMmu,
     "sharedL0i does not support sharedMmu")
-  require(!sharedL0i || !sharedL1t,
-    "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t")
+  require(!sharedHier || (sharedL1t && sharedL0t && sharedL0i),
+    "sharedHier requires sharedL1t, sharedL0t and sharedL0i together")
+  require(sharedHier || !sharedL0i || !sharedL1t,
+    "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t (use sharedHier)")
   require(!sharedL0i || (rfBanks == 1 && operandCollectorEntries == 0),
     "sharedL0i does not support banked RF or operand collector state")
   require(!sharedL0i || !scalarExport,
     "sharedL0i is a separate opt-in profile; unsupported with scalarExport")
-  require(!sharedL0i || (tmuSlices == 1 && !ropWide && !tlbInvalidation),
-    "sharedL0i is a separate opt-in profile; unsupported with tmuSlices/ropWide/tlbInvalidation")
+  require(!sharedL0i || sharedHier ||
+    (tmuSlices == 1 && !ropWide && !tlbInvalidation),
+    "sharedL0i is a separate opt-in profile; unsupported with tmuSlices/ropWide/tlbInvalidation (use sharedHier)")
   require(!sharedL0i ||
     (l2LineBytes == 64 && !l2CompBacking && !l2PolicySideband &&
       l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
@@ -506,6 +619,13 @@ case class AuroraConfig(
     "sharedL0iHier requires private L1I MSHR entries between 2 and 8")
   require(tmuSlices == 1 || tmuSlices == 2 || tmuSlices == 4,
     "tmuSlices must be 1, 2 or 4 (bounded four texture request contexts per CU)")
+  require(physicalTmus == 1 || physicalTmus == 4,
+    "physicalTmus must be 1 or 4 (bounded physical 4-TMU/SM replication)")
+  require(physicalTmus == 1 ||
+    (tmuSlices == 4 && !sharedL1t && !sharedL0t && !sharedL0i &&
+      !textureMmu),
+    "physicalTmus=4 requires tmuSlices=4 and is unsupported with " +
+      "sharedL1t/sharedL0t/sharedL0i/textureMmu (separate opt-in profiles)")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")
@@ -518,10 +638,11 @@ case class AuroraConfig(
     "sectorFill requires l2LineBytes=64 (unsupported 128 B sector-fill mode)")
   require(l2LineBytes == 64 ||
     (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
-      !sectorFill && !memCtl),
+      !sectorFill && (!memCtl || memFabric)),
     "128 B L2 line mode is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
   require(l1LineBytes == 64 ||
-    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !memCtl),
+    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
+      (!memCtl || memFabric)),
     "128 B L1D line mode requires the serial single-slice L2 path (unsupported with useL2=false/slices/pipe/banked/QoS/memCtl)")
   require(!(l1LineBytes == 128 && l2LineBytes == 128 && sectorFill),
     "128 B L1D line mode with 128 B L2 lines is unsupported with sectorFill")
@@ -530,8 +651,34 @@ case class AuroraConfig(
   require(!l2CompBacking || useL2,
     "l2CompBacking requires useL2=true")
   require(!l2CompBacking ||
-    (l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
+    (l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill &&
+      (!memCtl || memFabric)),
     "l2CompBacking is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
+  require(!memCtlMulti || memCtl,
+    "memCtlMulti requires memCtl=true")
+  require(!cohFabric || cohIo,
+    "cohFabric requires cohIo=true (bounded coherent IO coordinator)")
+  require(!shaderCachePolicy || l2PolicySideband,
+    "shaderCachePolicy requires l2PolicySideband=true (policy sideband path)")
+  require(!l1WriteBack || useL2,
+    "l1WriteBack requires useL2=true (writeback traffic targets the shared L2)")
+  require(!l2CompGeneral || l2CompBacking,
+    "l2CompGeneral requires l2CompBacking=true")
+  require(!shaderCachePolicy || (!sharedL1t && !sharedL0t && !sharedL0i),
+    "shaderCachePolicy does not support shared L1T/L0T/L0I cache profiles")
+  require(!memFabric ||
+    (memCtl && memCtlMulti && cohIo && cohFabric && shaderCachePolicy &&
+      l1WriteBack && l2PolicySideband && l2CompBacking && l2CompGeneral &&
+      l1LineBytes == 128 && useL2),
+    "memFabric requires memCtl+memCtlMulti+cohIo+cohFabric+shaderCachePolicy+l1WriteBack+l2PolicySideband+l2CompBacking+l2CompGeneral+l1LineBytes=128+useL2")
+  require(!memFabric ||
+    (!atsPri && !sharedL0i && !weakMemory && !scalarExport && !rfWave64 &&
+      schedulers == 1 && tmuSlices == 1 && rfBanks == 1 &&
+      operandCollectorEntries == 0 && l2Slices == 1 && !l2Pipe &&
+      !l2Banked && !l2Qos && !sectorFill && !sharedL1t && !sharedL0t &&
+      !textureMmu && !useMmu && !sharedMmu && numCU == 1 && clusterCUs == 1 &&
+      warpsPerCU == 2 && lsuSlots == 2 && l2LineBytes == 64),
+    "memFabric is a separate coarse opt-in profile; unsupported with ATS-PRI/sharedL0i/weakMemory/scalar/RF-wave64/schedulers/TMU-slices/L2-slices/pipe/banked/QoS/sectorFill/shared-TMU/MMU-or-other-CU-geometry/128B-L2")
   require(l2PipeDepth == 2 || l2PipeDepth == 4,
     "l2PipeDepth must be 2 or 4")
   require(!l2Banked || l2Pipe, "l2Banked requires l2Pipe=true")
@@ -550,13 +697,39 @@ case class AuroraConfig(
   require(rfWave64 == (lanes == 64),
     "rfWave64 selects 64-lane wave64 execution and requires lanes=64 (and vice versa)")
   require(gprs == 32 || rfBanks > 1,
-    "64-GPR physical RF (gprs=64) requires banked RF (rfBanks > 1)")
-  require(!rfWave64 || (gprs == 64 && rfBanks > 1),
-    "rfWave64 requires gprs=64 and banked RF (rfBanks > 1)")
+    "64/128-GPR physical RF requires banked RF (rfBanks > 1)")
+  require(!rfWave64 || ((gprs == 64 || gprs == 128) && rfBanks > 1),
+    "rfWave64 requires gprs=64/128 and banked RF (rfBanks > 1)")
   require(gprs == 32 || !useMmu,
-    "64-GPR/wave64 RF profile does not support useMmu (classic MMU fetch path is incompatible)")
+    "64/128-GPR/wave64 RF profile does not support useMmu (classic MMU fetch path is incompatible)")
   require(!rfWave64 || !useMMA,
     "rfWave64 does not support useMMA (32-lane MMA fragment unit is incompatible)")
+  require(gprs < 128 || !useMMA,
+    "128-GPR physical RF does not support useMMA (32-lane fragment unit is incompatible)")
+  require(!schedulerSimd || (schedulers == 2 || schedulers == 4),
+    "schedulerSimd requires schedulers=2 or 4 (physical SIMD issue slices)")
+  require(!schedulerSimd || warpsPerCU == schedulers,
+    "schedulerSimd requires warpsPerCU == schedulers (one resident warp per physical slice)")
+  require(!schedulerSimd || !useMmu,
+    "schedulerSimd does not support useMmu (bounded physical-address profile)")
+  require(!schedulerSimd || tmuSlices == 1,
+    "schedulerSimd requires tmuSlices=1 (single shared texture requester port)")
+  require(!uniformScheduler || !useMmu,
+    "uniformScheduler does not support useMmu")
+  require(!uniformScheduler || tmuSlices == 1,
+    "uniformScheduler requires tmuSlices=1 (single shared texture requester port)")
+  require(!uniformScheduler || !scalarExport,
+    "uniformScheduler and legacy scalarExport are separate opt-in profiles")
+  require(uregs == 16 || uniformScheduler,
+    "64/128-entry uniform file requires uniformScheduler=true")
+  require(!uniformScheduler || uregs >= 64,
+    "uniformScheduler requires a 64/128-entry uniform file (uregs=64 or 128)")
+  require(!uniformScheduler || schedulers == 1 || schedulerSimd,
+    "uniformScheduler requires schedulers=1 or schedulerSimd for multiple scheduler contexts")
+  require(!schedulerSimd || !weakMemory,
+    "schedulerSimd is a separate profile; unsupported with weakMemory")
+  require(!uniformScheduler || !weakMemory,
+    "uniformScheduler is a separate profile; unsupported with weakMemory")
   require(operandCollectorEntries == 0 || rfBanks > 1,
     "operandCollectorEntries requires rfBanks > 1")
   require(operandCollectorEntries == 0 || !useMmu,
@@ -581,6 +754,10 @@ case class AuroraConfig(
     * and/or 64-lane wave64). Default builds return false and elaborate no
     * optional RF-wave evidence ports or 128-bit fetch state. */
   def rfExtended: Boolean = gprs > 32 || rfWave64
+  /** A3.4c: combined scalar/uniform datapath is enabled by either profile. */
+  def scalarOn: Boolean = scalarExport || uniformScheduler
+  /** A3.4c: physical multi-scheduler SIMD or dedicated uniform wrapper. */
+  def scaleOutWrapper: Boolean = schedulerSimd || uniformScheduler
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

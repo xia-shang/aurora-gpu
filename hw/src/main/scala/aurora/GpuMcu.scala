@@ -434,22 +434,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   // update/security (0x60..0x6f) firmware service spaces, and services the
   // 0x80..0x84 service-control commands itself without waking the firmware.
   // All state is reset by MCU_CTL.reset (no chip-power-loss persistence).
-  val svcLocked = RegInit(VecInit(Seq.fill(2)(false.B)))
-  val svcOwner = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcAuthPending = RegInit(VecInit(Seq.fill(2)(false.B)))
-  val svcFaultLatched = RegInit(VecInit(Seq.fill(2)(false.B)))
-  val svcAccepts = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcRejects = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcFaults = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcAuths = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcLastOp = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcLastErr = RegInit(VecInit(Seq.fill(2)(0.U(8.W))))
-  val svcLastAccept = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
-  val svcLastAcceptArg = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
-  val svcLastReject = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
-  val svcLastRejectArg = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
-  val svcLastFault = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
-  val svcLastAuth = RegInit(VecInit(Seq.fill(2)(0.U(32.W))))
+  val svcLocked = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val svcOwner = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcAuthPending = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val svcFaultLatched = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val svcAccepts = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcRejects = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcFaults = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcAuths = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcLastOp = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcLastErr = RegInit(VecInit(Seq.fill(4)(0.U(8.W))))
+  val svcLastAccept = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val svcLastAcceptArg = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val svcLastReject = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val svcLastRejectArg = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val svcLastFault = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val svcLastAuth = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
   val svcInFlight = RegInit(false.B)
   val svcInFlightId = RegInit(0.U(2.W))
   val svcInFlightOp = RegInit(0.U(8.W))
@@ -862,6 +862,120 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val ctlReplyStatus = Mux(ctlOk, 0.U(8.W), 1.U(8.W))
   val ctlReplyError = !ctlOk
 
+  // G7.4c extended service split for NVM (svc 2) and telemetry (svc 3),
+  // controlled by new opcodes 0x85..0x8a without changing the legacy G74
+  // window or 0x80..0x84 semantics. NVM erase/info and telemetry queries are
+  // served at the front-end without waking the firmware.
+  val hIsExtSvcCtl = hSvcOp >= 0x85.U && hSvcOp <= 0x8a.U
+  val hExtSvcCtlCommand = hostMboxCtlWr && hIsExtSvcCtl
+  val hIsExtSpace = (hSvcOp >= 0x90.U && hSvcOp <= 0x9f.U) ||
+    (hSvcOp >= 0xa0.U && hSvcOp <= 0xaf.U)
+  val hExtSvcId = Mux(hSvcOp >= 0xa0.U, 3.U(2.W), 2.U(2.W))
+  val hExtLocked = Mux(hSvcOp >= 0xa0.U, svcLocked(3), svcLocked(2))
+  val hExtAuth = Mux(hSvcOp >= 0xa0.U, svcAuthPending(3),
+    svcAuthPending(2))
+  val hExtGateReject = hostMboxCtlWr && hIsExtSpace && hExtLocked &&
+    !hExtAuth
+  val hExtOpCommand = hostMboxCtlWr && hIsExtSpace
+  val extCtlSvcValid = ctlSvc === 2.U(8.W) || ctlSvc === 3.U(8.W)
+  val extCtlIsTelem = ctlSvc === 3.U(8.W)
+  val extCtlArgOk = extCtlSvcValid && ctlOwner =/= 0.U(8.W) &&
+    ctlResv === 0.U(16.W)
+  val extCtlLocked = Mux(extCtlIsTelem, svcLocked(3), svcLocked(2))
+  val extCtlStoredOwner = Mux(extCtlIsTelem, svcOwner(3), svcOwner(2))
+  val extClaimErr = Mux(!extCtlArgOk, 1.U(8.W),
+    Mux(extCtlLocked, 2.U(8.W), 0.U(8.W)))
+  val extAuthErr = Mux(!extCtlArgOk, 1.U(8.W),
+    Mux(!extCtlLocked, 3.U(8.W),
+      Mux(ctlOwner =/= extCtlStoredOwner, 4.U(8.W), 0.U(8.W))))
+  val extClearErr = Mux(!(extCtlSvcValid && ctlResv === 0.U(16.W)),
+    1.U(8.W), Mux(extCtlLocked && ctlOwner =/= extCtlStoredOwner,
+      4.U(8.W), 0.U(8.W)))
+  val extQueryOk = extCtlSvcValid && ctlResv === 0.U(16.W) &&
+    qField <= 8.U(8.W)
+  val extQueryErr = Mux(extQueryOk, 0.U(8.W), 1.U(8.W))
+  val extOpClaim = hSvcOp === 0x85.U
+  val extOpAuth = hSvcOp === 0x86.U
+  val extOpRelease = hSvcOp === 0x87.U
+  val extOpQuery = hSvcOp === 0x88.U
+  val extOpClear = hSvcOp === 0x89.U
+  val extOpCap = hSvcOp === 0x8a.U
+  val extCtlErr = Mux(extOpCap, 0.U(8.W),
+    Mux(extOpClaim, extClaimErr,
+      Mux(extOpAuth || extOpRelease, extAuthErr,
+        Mux(extOpQuery, extQueryErr, extClearErr))))
+  val extCtlOk = extCtlErr === 0.U(8.W)
+  val extStateSel = Mux(extCtlIsTelem, svcStateWord(3), svcStateWord(2))
+  val extCountersSel = Mux(extCtlIsTelem, svcCountersWord(3),
+    svcCountersWord(2))
+  val extLastAcceptSel = Mux(extCtlIsTelem, svcLastAccept(3),
+    svcLastAccept(2))
+  val extLastAcceptArgSel = Mux(extCtlIsTelem, svcLastAcceptArg(3),
+    svcLastAcceptArg(2))
+  val extLastRejectSel = Mux(extCtlIsTelem, svcLastReject(3),
+    svcLastReject(2))
+  val extLastRejectArgSel = Mux(extCtlIsTelem, svcLastRejectArg(3),
+    svcLastRejectArg(2))
+  val extLastFaultSel = Mux(extCtlIsTelem, svcLastFault(3),
+    svcLastFault(2))
+  val extLastAuthSel = Mux(extCtlIsTelem, svcLastAuth(3),
+    svcLastAuth(2))
+  val extDomainSel = Mux(extCtlIsTelem, Cat(0.U(16.W), pwrCtl(15, 0)),
+    svcSecDomain)
+  val extQVal = MuxLookup(qField, 0.U(32.W))(Seq(
+    0.U(8.W) -> extStateSel,
+    1.U(8.W) -> extCountersSel,
+    2.U(8.W) -> extLastAcceptSel,
+    3.U(8.W) -> extLastAcceptArgSel,
+    4.U(8.W) -> extLastRejectSel,
+    5.U(8.W) -> extLastRejectArgSel,
+    6.U(8.W) -> extLastFaultSel,
+    7.U(8.W) -> extDomainSel,
+    8.U(8.W) -> extLastAuthSel
+  ))
+  val extCtlReplyData = Mux(extOpCap, 0x00000301.U(32.W),
+    Mux(extCtlOk, Mux(extOpQuery, extQVal, 0.U(32.W)),
+      Cat(0.U(24.W), extCtlErr)))
+  val extCtlReplyStatus = Mux(extCtlOk, 0.U(8.W), 1.U(8.W))
+  val extCtlReplyError = !extCtlOk
+
+  val extActiveSlot = Mux(bootSlotFlags(1)(1), 1.U(32.W), 0.U(32.W))
+  val extNvmEraseBad = hSvcArg > 1.U || hSvcArg(0) === extActiveSlot(0)
+  val extNvmInfoOk = hSvcArg <= 5.U
+  val extNvmInfoData = Mux(hSvcArg === 0.U, svcSecDomain,
+    Mux(hSvcArg === 1.U, bootSlotFlags(0),
+      Mux(hSvcArg === 2.U, bootSlotFlags(1),
+        Mux(hSvcArg === 3.U,
+          Cat(bootSlotVer(1)(15, 0), bootSlotVer(0)(15, 0)),
+          Mux(hSvcArg === 4.U,
+            Cat(bootSlotLen(1)(15, 0), bootSlotLen(0)(15, 0)),
+            Mux(hSvcArg === 5.U,
+              Cat(bootSlotAddr(1)(15, 0), bootSlotAddr(0)(15, 0)),
+              0.U(32.W)))))))
+  val extTelemOk = hSvcArg <= 3.U
+  val extTelemData = Mux(hSvcArg === 0.U,
+    Cat(bootCount(15, 0), bootInfo(15, 0)),
+    Mux(hSvcArg === 1.U,
+      Cat(bootRollbackCtr(7, 0), bootRollbackCount(7, 0),
+        bootUpdateAccepted(7, 0), bootUpdateRejected(7, 0)),
+      Mux(hSvcArg === 2.U,
+        Cat(bootDowngradeRejected(7, 0), bootLastVersion(7, 0),
+          bootLastStatus(7, 0), bootLastFault(7, 0)),
+        Cat(0.U(16.W), pwrCtl(15, 0)))))
+  val extOpKnown = hSvcOp === 0x90.U || hSvcOp === 0x91.U ||
+    hSvcOp === 0xa0.U
+  val extOpOk = Mux(hSvcOp === 0x90.U, !extNvmEraseBad,
+    Mux(hSvcOp === 0x91.U, extNvmInfoOk,
+      Mux(hSvcOp === 0xa0.U, extTelemOk, false.B)))
+  val extOpData = Mux(hSvcOp === 0x90.U,
+    Mux(extNvmEraseBad, 13.U(32.W), hSvcArg),
+    Mux(hSvcOp === 0x91.U, extNvmInfoData,
+      Mux(hSvcOp === 0xa0.U, extTelemData,
+        (0xdead0000L.U(32.W) | hSvcOp))))
+  val extOpStatus = Mux(extOpOk, 0.U(8.W), 1.U(8.W))
+  val extOpErrCode = Mux(hSvcOp === 0x90.U && extNvmEraseBad,
+    13.U(8.W), 1.U(8.W))
+
   val hostRdata = WireDefault(0.U(32.W))
   when(hostSel) {
     hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
@@ -1151,10 +1265,28 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
             mboxOutStatus := ctlReplyStatus
             mboxOutValid := true.B
             irqToHost := true.B
+          }.elsewhen(hExtSvcCtlCommand) {
+            mboxOutData := extCtlReplyData
+            mboxOutError := extCtlReplyError
+            mboxOutStatus := extCtlReplyStatus
+            mboxOutValid := true.B
+            irqToHost := true.B
           }.elsewhen(svcGateReject) {
             mboxOutData := 5.U(32.W)
             mboxOutError := true.B
             mboxOutStatus := 1.U(8.W)
+            mboxOutValid := true.B
+            irqToHost := true.B
+          }.elsewhen(hExtGateReject) {
+            mboxOutData := 5.U(32.W)
+            mboxOutError := true.B
+            mboxOutStatus := 1.U(8.W)
+            mboxOutValid := true.B
+            irqToHost := true.B
+          }.elsewhen(hExtOpCommand) {
+            mboxOutData := extOpData
+            mboxOutError := !extOpOk
+            mboxOutStatus := extOpStatus
             mboxOutValid := true.B
             irqToHost := true.B
           }.otherwise {
@@ -1743,7 +1875,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   // never reach the firmware and therefore never touch the service domain
   // registers (PWR_CTL / boot slot metadata) or the other service's evidence.
   when(mcuResetPulse) {
-    for (i <- 0 until 2) {
+    for (i <- 0 until 4) {
       svcLocked(i) := false.B
       svcOwner(i) := 0.U
       svcAuthPending(i) := false.B
@@ -1870,11 +2002,115 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
             }
           }
         }
+      }.elsewhen(hExtSvcCtlCommand) {
+        when(extCtlSvcValid) {
+          for (i <- 2 until 4) {
+            when(ctlSvc === i.U(8.W)) {
+              when(extOpCap) {
+                // capability query mutates no state
+              }.elsewhen(extOpClaim) {
+                when(extCtlOk) {
+                  svcLocked(i) := true.B
+                  svcOwner(i) := ctlOwner
+                  svcAuthPending(i) := false.B
+                  svcLastOp(i) := hSvcOp
+                  svcLastErr(i) := 0.U
+                }.otherwise {
+                  svcRecordReject(i, hSvcOp, hSvcArg, extCtlErr, 0.U(8.W))
+                }
+              }.elsewhen(extOpAuth) {
+                when(extCtlOk) {
+                  svcAuthPending(i) := true.B
+                  svcAuths(i) := svcAuths(i) + 1.U
+                  svcLastAuth(i) := Cat(0.U(6.W), ctlSvc(1, 0),
+                    0.U(8.W), ctlOwner, 0.U(8.W))
+                  svcLastOp(i) := hSvcOp
+                  svcLastErr(i) := 0.U
+                }.otherwise {
+                  svcLastAuth(i) := Cat(0.U(6.W), ctlSvc(1, 0),
+                    0.U(8.W), ctlOwner, extCtlErr)
+                  svcRecordReject(i, hSvcOp, hSvcArg, extCtlErr, 0.U(8.W))
+                }
+              }.elsewhen(extOpRelease) {
+                when(extCtlOk) {
+                  svcLocked(i) := false.B
+                  svcOwner(i) := 0.U
+                  svcAuthPending(i) := false.B
+                  svcLastOp(i) := hSvcOp
+                  svcLastErr(i) := 0.U
+                }.otherwise {
+                  svcRecordReject(i, hSvcOp, hSvcArg, extCtlErr, 0.U(8.W))
+                }
+              }.elsewhen(extOpQuery) {
+                when(!extQueryOk) {
+                  svcRecordReject(i, hSvcOp, hSvcArg, extCtlErr, 0.U(8.W))
+                }
+              }.otherwise { // clear
+                when(extCtlOk) {
+                  svcFaultLatched(i) := false.B
+                  svcAccepts(i) := 0.U
+                  svcRejects(i) := 0.U
+                  svcFaults(i) := 0.U
+                  svcAuths(i) := 0.U
+                  svcLastOp(i) := 0.U
+                  svcLastErr(i) := 0.U
+                  svcLastAccept(i) := 0.U
+                  svcLastAcceptArg(i) := 0.U
+                  svcLastReject(i) := 0.U
+                  svcLastRejectArg(i) := 0.U
+                  svcLastFault(i) := 0.U
+                  svcLastAuth(i) := 0.U
+                }.otherwise {
+                  svcRecordReject(i, hSvcOp, hSvcArg, extCtlErr, 0.U(8.W))
+                }
+              }
+            }
+          }
+        }.otherwise {
+          // Invalid service id for an extended control command: reject on
+          // service 0 only for deterministic evidence like legacy invalid IDs
+          // (no service arrays are touched when svc is not 2/3).
+        }
       }.elsewhen(svcGateReject) {
         svcInFlight := false.B
         for (i <- 0 until 2) {
           when(hSvcId === i.U(2.W)) {
             svcRecordReject(i, hSvcOp, hSvcArg, 5.U(8.W), 0.U(8.W))
+          }
+        }
+      }.elsewhen(hExtGateReject) {
+        svcInFlight := false.B
+        for (i <- 2 until 4) {
+          when(hExtSvcId === i.U(2.W)) {
+            svcRecordReject(i, hSvcOp, hSvcArg, 5.U(8.W), 0.U(8.W))
+          }
+        }
+      }.elsewhen(hExtOpCommand) {
+        for (i <- 2 until 4) {
+          when(hExtSvcId === i.U(2.W)) {
+            when(svcLocked(i) && svcAuthPending(i)) {
+              svcAuthPending(i) := false.B
+            }
+            when(extOpOk) {
+              svcRecordAccept(i, hSvcOp, hSvcArg)
+            }.otherwise {
+              svcRecordReject(i, hSvcOp, hSvcArg, extOpErrCode, 1.U(8.W))
+            }
+          }
+        }
+        when(extOpOk && hSvcOp === 0x90.U) {
+          when(hSvcArg(0)) {
+            bootSlotFlags(1) := 0.U
+            bootSlotVer(1) := 0.U
+            bootSlotLen(1) := 0.U
+            bootSlotAddr(1) := 0.U
+            for (i <- 0 until 8) { bootSlotHash(8 + i) := 0.U }
+          }.otherwise {
+            bootSlotFlags(0) := 0.U
+            bootSlotVer(0) := 0.U
+            bootSlotLen(0) := 0.U
+            bootSlotAddr(0) := 0.U
+            for (i <- 0 until 8) { bootSlotHash(i) := 0.U }
           }
         }
       }.elsewhen(svcGateAccept) {

@@ -75,7 +75,7 @@ struct Ctx {
     VkCommandBuffer cb = VK_NULL_HANDLE;
     bool sim = false;
 
-    bool init() {
+    bool init(bool enable_robust2 = false) {
         EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
         const char* backend = std::getenv("AURORA_VK_BACKEND");
         sim = backend && std::strcmp(backend, "sim") == 0;
@@ -111,6 +111,10 @@ struct Ctx {
         rob2.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
         rob2.nullDescriptor = VK_TRUE;
+        if (enable_robust2) {
+            rob2.robustBufferAccess2 = VK_TRUE;
+            rob2.robustImageAccess2 = VK_TRUE;
+        }
         f2.pNext = &di;
         di.pNext = &rob2;
 
@@ -1676,6 +1680,238 @@ bool test_dynamic_offset_range_rejection(Ctx& ctx) {
 
 }  // namespace
 
+
+// S6.4 robustBufferAccess2: per-component partial 128-bit vector guards.
+// The vec descriptor range is 24 bytes, so q[1] at byte offset 16 has R,G
+// in range (bytes 16..23) and B,A out of range (bytes 24..31).
+bool test_robust2_partial(Ctx& ctx) {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/robust_descriptor.spv";
+    VkDescriptorSetLayoutBinding binds[3]{};
+    binds[0].binding = 0;
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[0].descriptorCount = 2;
+    binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[1].binding = 1;
+    binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[1].descriptorCount = 1;
+    binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[2].binding = 2;
+    binds[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[2].descriptorCount = 1;
+    binds[2].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorBindingFlags flags[3] = {
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+        0, 0};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo fi{};
+    fi.sType =
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    fi.bindingCount = 3;
+    fi.pBindingFlags = flags;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 3;
+    sli.pBindings = binds;
+    sli.pNext = &fi;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
+                                      spv);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    ok = ok && create_pool(ctx, &pool);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (ok) {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &set_layout;
+        ok = vkAllocateDescriptorSets(ctx.device, &ai, &set) == VK_SUCCESS;
+    }
+    Buffer b0{}, vec{}, out{};
+    ok = ok && make_buffer(ctx, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &b0);
+    ok = ok && make_buffer(ctx, 32, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &vec);
+    ok = ok && make_buffer(ctx, 48, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out);
+    if (!ok) {
+        destroy_buffer(ctx, &b0);
+        destroy_buffer(ctx, &vec);
+        destroy_buffer(ctx, &out);
+        if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+        if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+        return false;
+    }
+    uint32_t* bwords = static_cast<uint32_t*>(b0.mapped);
+    for (uint32_t i = 0; i < 8; ++i) bwords[i] = 10 + i;
+    uint32_t* vwords = static_cast<uint32_t*>(vec.mapped);
+    for (uint32_t i = 0; i < 8; ++i) vwords[i] = 100 + i;
+    std::memset(out.mapped, 0, 48);
+    VkDescriptorBufferInfo bi0{b0.buffer, 0, VK_WHOLE_SIZE};
+    VkDescriptorBufferInfo bi1{vec.buffer, 0, 24};  // partial 24-byte range
+    VkDescriptorBufferInfo bi2{out.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet w[3]{};
+    for (int i = 0; i < 3; ++i) {
+        w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w[i].dstSet = set;
+        w[i].dstBinding = static_cast<uint32_t>(i);
+        w[i].descriptorCount = 1;
+        w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    }
+    w[0].pBufferInfo = &bi0;
+    w[1].pBufferInfo = &bi1;
+    w[2].pBufferInfo = &bi2;
+    vkUpdateDescriptorSets(ctx.device, 3, w, 0, nullptr);
+    ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+    VkCommandBufferBeginInfo begin{};
+    begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    ok = ok && vkBeginCommandBuffer(ctx.cb, &begin) == VK_SUCCESS;
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
+                            1, &set, 0, nullptr);
+    uint32_t push[3] = {0, 1, 5};
+    vkCmdPushConstants(ctx.cb, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       sizeof push, push);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    ok = ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS && submit(ctx);
+    const uint32_t want[9] = {11, 104, 105, 0, 0, 11, 5, 6, 0};
+    if (ok) {
+        const uint32_t* o = static_cast<const uint32_t*>(out.mapped);
+        for (int i = 0; i < 9; ++i)
+            if (o[i] != want[i]) {
+                std::fprintf(stderr,
+                             "  robust2 partial out[%d]=%u expected=%u\n",
+                             i, o[i], want[i]);
+                ok = false;
+            }
+        // Component-wise store: x,y of q[1] written; z,w untouched.
+        ok = ok && vwords[4] == 6 && vwords[5] == 7 &&
+             vwords[6] == 106 && vwords[7] == 107;
+        EXPECT(ok, "robustBufferAccess2 partial 128-bit vector guard exact");
+        if (ok) {
+            dump_words(out.mapped, 12);
+            dump_words(vec.mapped, 8);
+            std::printf("robustBufferAccess2: partial 128-bit vector exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        }
+    }
+    destroy_buffer(ctx, &b0);
+    destroy_buffer(ctx, &vec);
+    destroy_buffer(ctx, &out);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    return ok;
+}
+
+// S6.4 robustImageAccess2: out-of-range storage-image read returns zero and
+// out-of-range write is discarded under the enabled feature.
+bool test_robust_image_access2(Ctx& ctx) {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/storage_image_robust.spv";
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VkDescriptorSetLayoutBinding binds[2]{};
+    for (int i = 0; i < 2; ++i) {
+        binds[i].binding = static_cast<uint32_t>(i);
+        binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        binds[i].descriptorCount = 1;
+        binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = binds;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
+                                      spv);
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    ok = ok && create_pool(ctx, &pool);
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (ok) {
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &set_layout;
+        ok = vkAllocateDescriptorSets(ctx.device, &ai, &set) == VK_SUCCESS;
+    }
+    Image src{}, dst{};
+    ok = ok &&
+         create_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UNORM, usage, &src) ==
+             VK_SUCCESS;
+    ok = ok &&
+         create_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UNORM, usage, &dst) ==
+             VK_SUCCESS;
+    const std::vector<uint8_t> pat = pattern(9);
+    ok = ok && upload_image(ctx, &src, pat);
+    std::vector<uint8_t> dpat(8 * 8 * 4, 0x5a);
+    ok = ok && upload_image(ctx, &dst, dpat);
+    if (ok) {
+        VkDescriptorImageInfo si1{};
+        si1.imageView = src.view;
+        si1.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkDescriptorImageInfo si2{};
+        si2.imageView = dst.view;
+        si2.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkWriteDescriptorSet w[2]{};
+        for (int i = 0; i < 2; ++i) {
+            w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[i].dstSet = set;
+            w[i].dstBinding = static_cast<uint32_t>(i);
+            w[i].descriptorCount = 1;
+            w[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        }
+        w[0].pImageInfo = &si1;
+        w[1].pImageInfo = &si2;
+        vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+        ok = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS;
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        ok = ok && vkBeginCommandBuffer(ctx.cb, &begin) == VK_SUCCESS;
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                layout, 0, 1, &set, 0, nullptr);
+        vkCmdDispatch(ctx.cb, 1, 1, 1);
+        ok = ok && vkEndCommandBuffer(ctx.cb) == VK_SUCCESS && submit(ctx);
+    }
+    std::vector<uint8_t> got(8 * 8 * 4);
+    ok = ok && readback_image(ctx, &dst, &got);
+    if (ok) {
+        // Out-of-range write discarded (all other dst texels stay 0x5a) and
+        // out-of-range read returns zero so texel (0,0) becomes zero.
+        bool match = true;
+        for (size_t i = 0; i < 4; ++i) match = match && got[i] == 0;
+        for (size_t i = 4; i < got.size(); ++i)
+            match = match && got[i] == 0x5a;
+        EXPECT(match, "robustImageAccess2 OOB zero/discard exact");
+        if (match) {
+            dump_bytes(got);
+            std::printf("robustImageAccess2: OOB zero/discard exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_image(ctx, &src);
+    destroy_image(ctx, &dst);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    return ok;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) {
@@ -1697,6 +1933,14 @@ int main() {
     }
     ok = test_dynamic_offset_range_rejection(neg) && ok;
     neg.destroy();
+    Ctx r2;
+    if (!r2.init(true)) {
+        std::fprintf(stderr, "test_robust_descriptor: robust2 setup failed\n");
+        return 1;
+    }
+    ok = test_robust2_partial(r2) && ok;
+    ok = test_robust_image_access2(r2) && ok;
+    r2.destroy();
     if (const char* dump = std::getenv("AURORA_ROBUST_DUMP")) {
         std::ofstream f(dump, std::ios::binary);
         if (f) {

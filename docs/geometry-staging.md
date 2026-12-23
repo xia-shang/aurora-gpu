@@ -235,10 +235,10 @@ number below; the direct path's clear and draw cycles are identical):
 |---|---:|---:|
 | Compute dispatch (`geometry_stage`, 1 wg x 16 threads) | 11,241 | 32 B control read + 2,048 B vertex write + 384 B index write = 2,464 B logical writes; simulator kernel image extent 2,110,272 B |
 | Barrier (`COMPUTE_SHADER` -> `VERTEX_INPUT`, buffer barriers) | 0 RTL cycles | 0 device bytes; host `seq_cst` fence / recorded barrier (no extra simulator launch) |
-| Staged draw (`vkCmdDrawIndexed`) | 53,012 = VS 5,097 + raster 11,169 + FS 20,457 + ROP 16,289 | 2,432 B (read staged vertex/index into vertex-input/assembler); simulator image extent 2,114,368 B |
-| **Dispatch + barrier + staged draw** | **64,253** | 4,896 B logical device traffic (2,464 staged + 2,432 draw read) |
-| Equivalent direct draw (no dispatch/barrier) | 53,012 = VS 5,097 + raster 11,169 + FS 20,457 + ROP 16,289 | 2,432 B read; simulator image extent 2,114,368 B |
-| **Staging overhead** | **+11,241 cycles (17.49% of staged total)** | +2,464 B staged writes |
+| Staged draw (`vkCmdDrawIndexed`) | 53,990 = VS 5,097 + raster 11,159 + FS 20,457 + ROP 17,277 | 2,432 B (read staged vertex/index into vertex-input/assembler); simulator image extent 2,114,368 B |
+| **Dispatch + barrier + staged draw** | **65,231** | 4,896 B logical device traffic (2,464 staged + 2,432 draw read) |
+| Equivalent direct draw (no dispatch/barrier) | 53,990 = VS 5,097 + raster 11,159 + FS 20,457 + ROP 17,277 | 2,432 B read; simulator image extent 2,114,368 B |
+| **Staging overhead** | **+11,241 cycles (17.23% of staged total)** | +2,464 B staged writes |
 
 Per-launch simulator overhead is the model's full-image write/readback:
 `aurora_sim --save` writes the 256 MiB device image on every launch, and the
@@ -289,7 +289,7 @@ the features.
    and device bytes as in §5, plus logical bytes and simulator-launch count;
    compare with the direct draw over a matrix of primitive counts and
    amplification factors.  The current 32-triangle case measures +11,241
-   cycles (17.49% of staged total) on RTL.  A proposed threshold for revisiting
+   cycles (17.23% of staged total) on RTL.  A proposed threshold for revisiting
    hardware: on a representative scene the compute staging path remains above
    ~20% of total frame cycles (or adds a full CP dispatch/barrier round-trip
    whose latency exceeds the HUD/frame budget) after kernel occupancy and buffer
@@ -349,3 +349,55 @@ the features.
 
 None of these units is implemented in this increment; the supported G6.7
 answer is the compute-staging contract in §§1-5.
+
+
+## 7. Batch 14 X3 explicit geometry/tessellation decision (deferred)
+
+**Decision (batch 14, X3): defer bounded hardware geometry and tessellation
+stages; keep the verified compute-based staging path and the loud
+`geometryShader`/`tessellationShader` = `VK_FALSE` contract.**  No hardware
+GS/TS RTL, ISA opcode, MMIO window, block-ABI port or Vulkan feature claim is
+added by this slice.  This is an explicit decision record, not a silent
+"implemented" claim.
+
+Measured evidence on the default 1-CU/two-warp Verilator model
+(`geometry_staging_host` and `geometry_staging_rtl`; the RTL row dumps
+`build/vulkan/geometry_staging_rtl/geometry_staging_metrics.json`).  These
+values are from the fresh Batch 14 default build (RTL row PASS in 836.17 s,
+0 byte differences), and supersede the earlier pre-revision snapshot in §5
+(same compute dispatch; draw cycles moved with the current RTL revision):
+
+| Path | Cycles | Device bytes (logical) |
+|---|---:|---:|
+| Compute dispatch (`geometry_stage`, 1x16 threads) | 11,241 | 2,464 B (32 B read + 2,432 B vertex/index write) |
+| Barrier (`COMPUTE_SHADER` -> `VERTEX_INPUT`) | 0 RTL cycles | 0 (recorded host barrier; no simulator launch) |
+| Staged indexed draw (32x32, 32 triangles) | 53,990 (VS 5,097 + raster 11,159 + FS 20,457 + ROP 17,277) | 2,432 B read |
+| **Staged total** | **65,231** | **4,896 B** |
+| Equivalent direct draw | 53,990 | 2,432 B |
+| **Staging overhead** | **+11,241 cycles (+17.23%)** | **+2,464 B** |
+
+Cost analysis of a hardware GS/TS alternative (bounded estimate, not an
+implementation): a useful geometry/tessellation stage needs at least
+(a) adjacency-aware input fetch and primitive topology expansion into
+points/lines/triangles with per-primitive provoking metadata, (b) an
+output-vertex FIFO and stream-out path with buffer-range validation, (c)
+tessellation-level / outer-inner edge evaluation and primitive generation
+deterministic fixed-point rules, (d) interpolation/varying patch metadata
+through the primitive assembler, (e) new ISA/ABI staging fields and a new
+loud-rejection matrix for every unsupported topology/state combination, and
+(f) RTL differentials plus cycle-cost evidence.  The existing compute staging
+cost is dominated by one 16-thread workgroup launch and is already within
+~17% of the equivalent draw in this smallest microbenchmark; no engine or
+application workload in the tracked suite demonstrates a benefit that
+justifies that fixed-function surface and its verification burden.  The
+compute path also has no hidden host staging (the RTL log proves the compute
+kernel and both draws execute on `aurora_sim`).
+
+Revisit triggers (explicit): a real graphics workload whose compute-staged
+geometry cost is measured above the direct-draw budget; a requirement from a
+tracked conformance/engine target that cannot be expressed by compute
+staging; or availability of a bounded fixed-point tessellation specification
+that fits the documented RTL/ABI and test budget.  Until then, the decision is
+deferred and `geometry_staging_host`/`geometry_staging_rtl` continue to assert
+that geometry/tessellation stages and `pTessellationState` are rejected
+loudly, while plain adjacency topologies remain accepted without a stage.

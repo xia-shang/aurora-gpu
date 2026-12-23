@@ -74,6 +74,7 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertEqual(report["verdict"], "PASS")
         self.assertEqual(report["counts"]["passed"], 2)
         self.assertEqual(report["counts"]["unexpected_failures"], 0)
+        self.assertFalse(report["conformance_claim"])
         self.assertIn("CTS: PASS", proc.stdout)
 
     def test_fail_is_an_unexpected_failure(self) -> None:
@@ -129,6 +130,13 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertEqual(report["verdict"], "SKIP")
         self.assertIn("CTS: SKIP", proc.stdout)
         self.assertNotIn("CTS: PASS", proc.stdout)
+        self.assertFalse(report["conformance_claim"])
+        self.assertEqual(report["external_blocker"]["dependency"],
+                         "DEQP_VK_BIN")
+        self.assertEqual(report["external_blocker"]["status"],
+                         "external-blocked")
+        self.assertFalse(report["external_blocker"]["conformance_claim"])
+        self.assertIn("conformance_claim=false", proc.stdout)
 
     def test_case_that_does_not_run_is_a_failure(self) -> None:
         proc, report = self._run("[host]\ndEQP-VK.fake.unknown\n")

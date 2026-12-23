@@ -225,6 +225,24 @@ static constexpr uint16_t REG_ROP_ATOM_CAS_OK = 0x2584;
 static constexpr uint16_t REG_ROP_ATOM_CAS_FAIL = 0x2588;
 static constexpr uint16_t REG_ROP_ATOM_REJECTS = 0x258c;
 static constexpr uint16_t REG_ROP_ATOM_END = 0x2590;
+static constexpr uint16_t REG_ROP_FULL_BASE = 0x2a00;
+static constexpr uint16_t REG_ROP_FULL_CFG = 0x2a00;
+static constexpr uint16_t REG_ROP_FULL_CTL = 0x2a04;
+static constexpr uint16_t REG_ROP_FULL_BLEND0 = 0x2a08;
+static constexpr uint16_t REG_ROP_FULL_BLEND1 = 0x2a0c;
+static constexpr uint16_t REG_ROP_FULL_BLEND2 = 0x2a10;
+static constexpr uint16_t REG_ROP_FULL_BLEND3 = 0x2a14;
+static constexpr uint16_t REG_ROP_FULL_CONST = 0x2a18;
+static constexpr uint16_t REG_ROP_FULL_PARTIAL = 0x2a1c;
+static constexpr uint16_t REG_ROP_FULL_RESOLVE = 0x2a20;
+static constexpr uint16_t REG_ROP_FULL_JOBS = 0x2a24;
+static constexpr uint16_t REG_ROP_FULL_GROUPS = 0x2a28;
+static constexpr uint16_t REG_ROP_FULL_FAST_FRAGS = 0x2a2c;
+static constexpr uint16_t REG_ROP_FULL_FALLBACK_FRAGS = 0x2a30;
+static constexpr uint16_t REG_ROP_FULL_HAZARDS = 0x2a34;
+static constexpr uint16_t REG_ROP_FULL_COLLISIONS = 0x2a38;
+static constexpr uint16_t REG_ROP_FULL_REJECTS = 0x2a3c;
+static constexpr uint16_t REG_ROP_FULL_END = 0x2a40;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -529,6 +547,28 @@ static constexpr uint16_t REG_ATSPRI_LAST_FAULT = 0x28f8;
 static constexpr uint16_t REG_ATSPRI_IRQ = 0x28fc;
 static constexpr uint16_t REG_ATSPRI_END = 0x2900;
 static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;
+
+// G4.4.4d opt-in Vaiommu window (0x2a80..0x2abf, 16 words); mirrors
+// HostRegs.VAIOMMU_*.
+static constexpr uint16_t REG_VAIOMMU_BASE = 0x2a80;
+static constexpr uint16_t REG_VAIOMMU_CAP = 0x2a80;
+static constexpr uint16_t REG_VAIOMMU_CTL = 0x2a84;
+static constexpr uint16_t REG_VAIOMMU_CMD = 0x2a88;
+static constexpr uint16_t REG_VAIOMMU_DESC = 0x2a8c;
+static constexpr uint16_t REG_VAIOMMU_VA_LO = 0x2a90;
+static constexpr uint16_t REG_VAIOMMU_VA_HI = 0x2a94;
+static constexpr uint16_t REG_VAIOMMU_SATP1_LO = 0x2a98;
+static constexpr uint16_t REG_VAIOMMU_SATP1_HI = 0x2a9c;
+static constexpr uint16_t REG_VAIOMMU_SATP2_LO = 0x2aa0;
+static constexpr uint16_t REG_VAIOMMU_SATP2_HI = 0x2aa4;
+static constexpr uint16_t REG_VAIOMMU_CFG = 0x2aa8;
+static constexpr uint16_t REG_VAIOMMU_RANGE = 0x2aac;
+static constexpr uint16_t REG_VAIOMMU_STATUS = 0x2ab0;
+static constexpr uint16_t REG_VAIOMMU_RESULT_LO = 0x2ab4;
+static constexpr uint16_t REG_VAIOMMU_GPA_LO = 0x2ab8;
+static constexpr uint16_t REG_VAIOMMU_DIAG = 0x2abc;
+static constexpr uint16_t REG_VAIOMMU_END = 0x2ac0;
+static constexpr uint32_t REG_VAIOMMU_CAP_VALUE = 0x014040ff;
 // G6.6q.4a opt-in shared read-only L0 instruction-cache window (0x2840..0x289f).
 static constexpr uint16_t REG_L0I_SHARED_BASE = 0x2840;
 static constexpr uint16_t REG_L0I_SHARED_CTL = 0x2840;
@@ -5494,6 +5534,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // G6.5j.4b optional tokens 68/69: raw ROP_ATOM_CTL and ROP_ATOM_OP.
       host_write(REG_ROP_ATOM_CTL, (uint32_t)num(68, 0));
       host_write(REG_ROP_ATOM_OP, (uint32_t)num(69, 0));
+      // Batch 13 G6 full-width ROP breadth optional tokens 72..79:
+      // fullCtl, fullBlend0..3, fullConst, fullPartial, fullResolve.
+      host_write(REG_ROP_FULL_CTL, (uint32_t)num(72, 0));
+      host_write(REG_ROP_FULL_BLEND0, (uint32_t)num(73, 0));
+      host_write(REG_ROP_FULL_BLEND1, (uint32_t)num(74, 0));
+      host_write(REG_ROP_FULL_BLEND2, (uint32_t)num(75, 0));
+      host_write(REG_ROP_FULL_BLEND3, (uint32_t)num(76, 0));
+      host_write(REG_ROP_FULL_CONST, (uint32_t)num(77, 0));
+      host_write(REG_ROP_FULL_PARTIAL, (uint32_t)num(78, 0));
+      host_write(REG_ROP_FULL_RESOLVE, (uint32_t)num(79, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -6086,6 +6136,22 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_rf_discards = host_read(REG_RF_COLLECTOR_DISCARDS);
   const uint32_t g_rf_banked_writes = host_read(REG_RF_BANKED_WRITES);
   const uint32_t g_rf_last_info = host_read(REG_RF_LAST_INFO);
+#ifdef AURORA_SCALE_OUT
+  const uint32_t g_scale_cap = host_read(REG_SCALAR_CAP);
+  const uint32_t g_scale_cfg = host_read(REG_SCALAR_CFG);
+  const uint32_t g_scale_ctl = host_read(REG_SCALAR_CTL);
+  const uint32_t g_scale_status = host_read(REG_SCALAR_STATUS);
+  const uint32_t g_scale_insts = host_read(REG_SCALAR_INSTS);
+  const uint32_t g_scale_reads = host_read(REG_SCALAR_READS);
+  const uint32_t g_scale_exports = host_read(REG_SCALAR_EXPORTS);
+  const uint32_t g_scale_export_stalls = host_read(REG_SCALAR_EXPORT_STALLS);
+  const uint32_t g_scale_rejects = host_read(REG_SCALAR_REJECTS);
+  const uint32_t g_scale_inst_rejects = host_read(REG_SCALAR_INST_REJECTS);
+  const uint32_t g_scale_last_info = host_read(REG_SCALAR_LAST_INFO);
+  const uint32_t g_scale_accepted = host_read(REG_SCALAR_ACCEPTED);
+  const uint32_t g_scale_popped = host_read(REG_SCALAR_POPPED);
+  const uint32_t g_scale_occupancy = host_read(REG_SCALAR_OCCUPANCY);
+#endif
   SchedShellPerf sched_shell;
 #ifdef AURORA_SCHED_SHELL
   // A3.4a opt-in multi-scheduler shell evidence comes from the optional
@@ -6496,6 +6562,29 @@ static bool capture_perf(const std::string &path, bool print) {
     o << "]" << (k == 3 ? "\n" : ",\n");
   }
   o << "  },\n";
+#ifdef AURORA_SCALE_OUT
+  o << "  \"scale_out\": {\n";
+#ifdef AURORA_UNIFORM_SCHED
+  o << "    \"uniform_scheduler\": true,\n";
+#else
+  o << "    \"uniform_scheduler\": false,\n";
+#endif
+  o << "    \"scalar_cap\": " << g_scale_cap << ",\n";
+  o << "    \"scalar_cfg\": " << g_scale_cfg << ",\n";
+  o << "    \"scalar_ctl\": " << g_scale_ctl << ",\n";
+  o << "    \"scalar_status\": " << g_scale_status << ",\n";
+  o << "    \"insts\": " << g_scale_insts << ",\n";
+  o << "    \"reads\": " << g_scale_reads << ",\n";
+  o << "    \"exports\": " << g_scale_exports << ",\n";
+  o << "    \"export_stalls\": " << g_scale_export_stalls << ",\n";
+  o << "    \"rejects\": " << g_scale_rejects << ",\n";
+  o << "    \"inst_rejects\": " << g_scale_inst_rejects << ",\n";
+  o << "    \"last_info\": " << g_scale_last_info << ",\n";
+  o << "    \"accepted\": " << g_scale_accepted << ",\n";
+  o << "    \"popped\": " << g_scale_popped << ",\n";
+  o << "    \"occupancy\": " << g_scale_occupancy << "\n";
+  o << "  },\n";
+#endif
   o << "  \"workgroups\": [\n";
   for (size_t i = 0; i < wgs.size(); i++) {
     PerfWg &w = wgs[i];

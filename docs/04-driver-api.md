@@ -415,3 +415,19 @@ from `libaurora`. A major mismatch fails loudly instead of probing.
 
 See [`docs/05-vulkan.md`](05-vulkan.md) and
 [`docs/09-host-integration.md`](09-host-integration.md).
+
+## 8. ABI v3 completion note (G7.4)
+
+`AURORA_IOCTL_ABI_VERSION` is **3**. Version 3 is additive: every v1/v2
+request layout and ioctl number is unchanged and accepted by the dispatcher.
+New families cover bounded per-process domain policy (`PROC_*`), the
+multi-vector A2H_MV interrupt table (`MSIX_*`), bounded NVM/root-of-trust
+operations (`NVM`), scatter-gather multi-ring completion-queue DMA (`CQ`) and
+extended PM/SEC/NVM/TELEM service ownership/query (`SVC`), with a clean-room
+open/ioctl/close userspace transport boundary in `sw/driver/include/
+aurora_uapi.h`. See [`docs/driver-ioctl.md`](driver-ioctl.md) §8 for the
+request matrix, capability/version rules, backend capability split and honest
+hardware limits. Legacy v1/v2 compatibility, unsupported-request loud
+rejection and the v3 mock semantics are covered by `tests/driver/
+test_aurora_ioctl.c`; real hardware behavior is covered by directed full-RTL
+differentials referenced from `docs/06-verification.md`.

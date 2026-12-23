@@ -572,18 +572,24 @@ class _MaskEntry:
 class _Warp:
     __slots__ = ("wg", "warp_id", "lane_base", "nlanes", "gpr", "pred", "ur",
                  "mask", "pc", "done", "waiting", "vmcnt", "mask_stack",
-                 "exited")
+                 "exited", "lanes", "gprs", "uniform_regs")
 
-    def __init__(self, wg: int, warp_id: int, lane_base: int, nlanes: int):
+    def __init__(self, wg: int, warp_id: int, lane_base: int, nlanes: int,
+                 lanes: int = 32, gprs: int = isa.MAX_GPR,
+                 uniform_regs: int = 16):
         self.wg = wg
         self.warp_id = warp_id
         self.lane_base = lane_base
         self.nlanes = nlanes
-        # AISA v2 implements 64 GPRs; v1 64-bit words cannot name R32..R63
-        # (5-bit fields), so this is a strict superset of the v1 file.
-        self.gpr = [[0] * isa.MAX_GPR for _ in range(32)]
-        self.pred = [0xFF] * 32  # all predicates start true
-        self.ur = [0] * 16
+        self.lanes = lanes
+        self.gprs = gprs
+        self.uniform_regs = uniform_regs
+        # AISA v2 implements 64 GPRs; the opt-in A3.4c profile extends the
+        # physical file to 128 entries and 64 lanes.  v1 64-bit words cannot
+        # name R32+ (5-bit fields), so the smaller file is a strict subset.
+        self.gpr = [[0] * gprs for _ in range(lanes)]
+        self.pred = [(1 << lanes) - 1] * lanes  # per-lane predicate bits
+        self.ur = [0] * uniform_regs
         self.mask = (1 << nlanes) - 1
         self.pc = 0
         self.done = False
@@ -597,7 +603,9 @@ class _Sim:
     def __init__(self, words: Sequence[int], *, grid: tuple[int, int, int],
                  block: tuple[int, int, int], memory: bytearray,
                  const_bank: bytearray, smem_bytes: int, max_steps: int,
-                 special: dict[int, int] | None, entry: int):
+                 special: dict[int, int] | None, entry: int,
+                 lanes: int = 32, gprs: int = isa.MAX_GPR,
+                 uniform_regs: int = 16):
         self.words = list(words)
         self.code_bytes = len(self.words) * 8
         self.grid = grid
@@ -608,6 +616,9 @@ class _Sim:
         self.max_steps = max_steps
         self.special = dict(special or {})
         self.entry = entry
+        self.lanes = lanes
+        self.gprs = gprs
+        self.uniform_regs = uniform_regs
 
         self.cycles = 0
         self.instructions = 0
@@ -652,12 +663,14 @@ class _Sim:
 
     def _run_workgroup(self, wg: int) -> None:
         nthreads = self.threads_per_wg
-        nwarps = (nthreads + 31) // 32
+        lanes = self.lanes
+        nwarps = (nthreads + lanes - 1) // lanes
         self.warps = []
         for warp_id in range(nwarps):
-            lane_base = warp_id * 32
-            nlanes = min(32, nthreads - lane_base)
-            warp = _Warp(wg, warp_id, lane_base, nlanes)
+            lane_base = warp_id * lanes
+            nlanes = min(lanes, nthreads - lane_base)
+            warp = _Warp(wg, warp_id, lane_base, nlanes, lanes=lanes,
+                         gprs=self.gprs, uniform_regs=self.uniform_regs)
             warp.pc = self.entry
             self.warps.append(warp)
         self.shared = bytearray(self.smem_bytes)
@@ -778,7 +791,7 @@ class _Sim:
 
     def _step_long(self, warp: _Warp, inst: isa.LongInstruction) -> None:
         """Decode/execute one v2-L 128-bit instruction."""
-        self._check_long_reserved(inst)
+        self._check_long_reserved(warp, inst)
         mask = self._exec_mask(warp, inst, False)
         warp.vmcnt += 1
         self.current_pc = warp.pc
@@ -816,14 +829,16 @@ class _Sim:
     def _read_reg(self, warp: _Warp, lane: int, index: int,
                   uniform: bool) -> int:
         if uniform:
-            if index > 15:
+            if index >= warp.uniform_regs:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"uniform register UR{index} does not exist", lane)
+            if index == 0:
+                return 0
             return warp.ur[index]
-        if index >= isa.MAX_GPR:
+        if index >= warp.gprs:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"GPR R{index} does not exist (v2.0 has R0..R63)",
-                         lane)
+                         f"GPR R{index} does not exist (profile has "
+                         f"R0..R{warp.gprs - 1})", lane)
         if index == 0:
             return 0
         return warp.gpr[lane][index]
@@ -832,16 +847,16 @@ class _Sim:
                    uniform: bool = False) -> None:
         value &= MASK32
         if uniform:
-            if index > 15:
+            if index >= warp.uniform_regs:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"uniform register UR{index} does not exist", lane)
             if index != 0:
                 warp.ur[index] = value
             return
-        if index >= isa.MAX_GPR:
+        if index >= warp.gprs:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"GPR R{index} does not exist (v2.0 has R0..R63)",
-                         lane)
+                         f"GPR R{index} does not exist (profile has "
+                         f"R0..R{warp.gprs - 1})", lane)
         if index == 0:
             return
         warp.gpr[lane][index] = value
@@ -851,7 +866,7 @@ class _Sim:
         if index & 1:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"register pair base R{index} is not even", lane)
-        if index + 1 >= isa.MAX_GPR:
+        if index + 1 >= warp.gprs:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"register pair R{index}:R{index + 1} is out of range",
                          lane)
@@ -861,7 +876,7 @@ class _Sim:
 
     def _write_pair(self, warp: _Warp, lane: int, index: int, value: int,
                     uniform: bool = False) -> None:
-        if index & 1 or index + 1 >= isa.MAX_GPR:
+        if index & 1 or index + 1 >= warp.gprs:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"invalid register pair base R{index}", lane)
         value &= MASK64
@@ -884,7 +899,7 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"{what} uniform pair UR{index}:UR{index + 1} "
                              f"is out of range", lane)
-        elif index + 1 >= isa.MAX_GPR:
+        elif index + 1 >= warp.gprs:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"{what} register pair R{index}:R{index + 1} is "
                          f"out of range", lane)
@@ -1704,8 +1719,10 @@ class _Sim:
         if op in (6, 7, 8, 9):  # SHFL.IDX/UP/DOWN/XOR
             for lane in _lanes(mask):
                 own = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
-                amount = (inst.simm18 & 31 if inst.imm_form
-                          else self._read_reg(warp, lane, inst.rb, inst.rb_uni) & 31)
+                lane_mask = warp.lanes - 1
+                amount = ((inst.simm18 & lane_mask) if inst.imm_form
+                          else (self._read_reg(warp, lane, inst.rb,
+                                               inst.rb_uni) & lane_mask))
                 if op == 6:
                     src = amount
                 elif op == 7:
@@ -1714,7 +1731,7 @@ class _Sim:
                     src = lane + amount
                 else:
                     src = lane ^ amount
-                if 0 <= src < 32 and ((warp.mask >> src) & 1):
+                if 0 <= src < warp.lanes and ((warp.mask >> src) & 1):
                     value = self._read_reg(warp, src, inst.ra, inst.ra_uni)
                 else:
                     value = own
@@ -2010,13 +2027,15 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 77 or 60 <= fmt <= 63:
+        if fmt > 91 or 60 <= fmt <= 63:
+            extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
+                     if 92 <= fmt <= 95 else "")
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
-                         "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
-                         "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
-                         "ASTC 2D footprints=16..59; 60..63 reserved; ASTC "
-                         "HDR RGBA16F=64..77)")
+                         f"TEX format {fmt} is not supported{extra} "
+                         "(RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, R8/R16/D16/"
+                         "D32, ASTC LDR 16..59, ASTC HDR RGBA16F 2D 64..77, "
+                         "ASTC HDR RGBA16F 2D-slice volumes 78..91; "
+                         "60..63 reserved)")
         if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR-profile flag requires an even (UNORM) "
@@ -2024,9 +2043,15 @@ class _Sim:
         if volume and hdr_profile:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR profile is not supported for volumes")
-        if volume and astc_hdr_f16:
-            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX ASTC HDR RGBA16F is not supported for volumes")
+        if astc_hdr_f16:
+            if volume and not astc.is_astc_hdr_f16_volume(fmt):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F volumes require additive "
+                             "volume IDs 78..91")
+            if not volume and astc.is_astc_hdr_f16_volume(fmt):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F volume IDs 78..91 require "
+                             "the volume flag")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -2074,16 +2099,26 @@ class _Sim:
             if (filt != 0 or (flags & ((1 << 0) | (1 << 1) |
                                        (1 << 6) | (1 << 7) | (1 << 27) |
                                        (1 << 31))) != 0 or
-                    mips > 1 or txl or grad or aniso_code != 0 or
+                    mips > 1 or txl or aniso_code != 0 or
                     layer_count_raw != 0):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D TEX/TLD only and no "
+                             "one mip level, 2D TEX/TEX.GRAD/TLD only and no "
                              "sRGB/compare/aniso/profile/array/cube flags")
         if mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
+        if astc_hdr_f16:
+            if (filt != 0 or mips > 1 or txl or grad or aniso_code != 0 or
+                    (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
+                              (1 << 27) | (1 << 31))) != 0 or
+                    (not volume and layer_count_raw != 0)):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F needs nearest filtering, "
+                             "one mip level, 2D/volume TEX/TLD only and no "
+                             "sRGB/trilinear/compare/aniso/array/cube/profile "
+                             "flags")
         # Bits 28..30 (volume flag + W address mode) are valid only for
         # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
         # validated above.  Older descriptors keep the strict 0..27 contract.
@@ -2102,15 +2137,19 @@ class _Sim:
                              "TEX volume descriptors cannot be arrayed or "
                              "cube")
             if compressed:
-                if not astc_fmt:
-                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                 "TEX 3D BC compressed formats are not "
-                                 "supported (only bounded 2D-slice ASTC "
-                                 "volumes)")
-                if not astc.is_volume_format(fmt):
+                if astc_hdr_f16:
+                    if not astc.is_astc_hdr_f16_volume(fmt):
+                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                     "TEX ASTC HDR RGBA16F volumes require "
+                                     "IDs 78..91")
+                elif astc_fmt and not astc.is_volume_format(fmt):
                     raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                                  f"TEX ASTC volume footprint {fmt} is not a "
                                  "standard 2D footprint (16..43 UNORM/sRGB)")
+                if not astc_fmt and not bc.is_compressed(fmt):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"TEX volume compressed format {fmt} is not "
+                                 "supported")
             if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX 3D depth {layer_count_raw} is outside "
@@ -2275,6 +2314,15 @@ class _Sim:
                         f"TEX mip {i} block ({x // bw},{y // bh}) is outside "
                         "memory", lane)
                 rawblk = bytes(self.memory[addr:addr + bs])
+                if astc_hdr_f16:
+                    try:
+                        return astc.decode_hdr_f16(
+                            fmt, rawblk, x % bw, y % bh, volume=volume)
+                    except astc.AstcError as exc:
+                        raise _Fault(
+                            FaultCode.ILLEGAL_INSTRUCTION,
+                            f"ASTC HDR RGBA16F block at mip {i} "
+                            f"({x // bw},{y // bh}): {exc}", lane)
                 if astc_fmt:
                     try:
                         return astc.decode(fmt, rawblk, x % bw, y % bh,
@@ -2954,7 +3002,10 @@ class _Sim:
                         c = aniso_level(mip, qu, qv, lane, layer,
                                         ellipse_en, aniso_cos, aniso_sin,
                                         aniso_uv, aniso_w, qw)
-                    out = [encode(v) for v in c]
+                    if astc_hdr_f16:
+                        out = [astc.half_to_f32_bits(v) for v in c]
+                    else:
+                        out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])
 
@@ -3067,25 +3118,30 @@ class _Sim:
         self._exec_mem(warp, inst.replace(op=mapped_op), mask)
 
     # -- v2-L 128-bit reference slice -------------------------------------
-    def _check_long_reserved(self, inst: isa.LongInstruction) -> None:
+    def _check_long_reserved(self, warp: _Warp, inst: isa.LongInstruction) -> None:
         """Reject the v2-L fields reserved by the reference slice (§7.4)."""
         if inst.round or inst.cacheop or inst.aux or inst.absneg:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "reserved v2-L field is non-zero (round/cacheop/aux/"
                          "absneg)")
-        for name, index in (("rd", inst.rd), ("ra", inst.ra),
-                            ("rb", inst.rb), ("rc", inst.rc)):
-            if index >= isa.MAX_GPR:
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             f"v2-L {name} field R{index} is outside R0..R63")
-        if inst.vcls not in (isa.V2L_CLASS_ALU, isa.V2L_CLASS_MEM,
-                             isa.V2L_CLASS_VECTOR):
+        allowed = (isa.V2L_CLASS_ALU, isa.V2L_CLASS_MEM,
+                   isa.V2L_CLASS_VECTOR)
+        if warp.uniform_regs >= 64:
+            allowed = allowed + (isa.V2L_CLASS_UNIFORM,)
+        if inst.vcls not in allowed:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"v2-L class {inst.vcls} is not implemented")
+        if inst.vcls != isa.V2L_CLASS_UNIFORM:
+            for name, index in (("rd", inst.rd), ("ra", inst.ra),
+                                ("rb", inst.rb), ("rc", inst.rc)):
+                if index >= warp.gprs:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"v2-L {name} field R{index} is outside "
+                                 f"R0..R{warp.gprs - 1}")
 
     def _read_vreg(self, warp: _Warp, lane: int, index: int) -> int:
         """Read the 128-bit vector view ``V(index/4)`` as a little-endian int."""
-        if index & 3 or index > isa.MAX_GPR - 4:
+        if index & 3 or index > warp.gprs - 4:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"vector base R{index} is not an aligned 4-register "
                          f"group (V0..V15)", lane)
@@ -3096,7 +3152,7 @@ class _Sim:
 
     def _write_vreg(self, warp: _Warp, lane: int, index: int,
                     value: int) -> None:
-        if index & 3 or index > isa.MAX_GPR - 4:
+        if index & 3 or index > warp.gprs - 4:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"vector base R{index} is not an aligned 4-register "
                          f"group (V0..V15)", lane)
@@ -3126,6 +3182,9 @@ class _Sim:
             return
         if inst.vcls == isa.V2L_CLASS_MEM:
             self._exec_long_mem(warp, inst, mask)
+            return
+        if inst.vcls == isa.V2L_CLASS_UNIFORM:
+            self._exec_long_uniform(warp, inst)
             return
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                      f"v2-L class {inst.vcls} is not implemented")
@@ -3212,6 +3271,73 @@ class _Sim:
             return
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                      f"v2-L vector opcode {op} is not defined")
+
+    def _exec_long_uniform(self, warp: _Warp,
+                           inst: isa.LongInstruction) -> None:
+        """Execute one v2-L UNIFORM class instruction on the per-warp UR file.
+
+        The opt-in 64+ uniform profile exposes MOV immediate and the eight
+        scalar uniform ALU ops once per warp (not per lane).  UR0 stays
+        hardwired zero; all other fields are validated loudly.
+        """
+        if warp.uniform_regs < 64:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "v2-L UNIFORM class requires a 64+ uniform register profile")
+        if inst.pe or inst.pi or inst.pred:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "v2-L UNIFORM is not predicable")
+        if inst.round or inst.cacheop or inst.aux or inst.absneg:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L UNIFORM field is non-zero")
+        for name, index in (("rd", inst.rd), ("ra", inst.ra),
+                            ("rb", inst.rb), ("rc", inst.rc)):
+            if index >= warp.uniform_regs:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"v2-L UNIFORM {name} UR{index} is out of range")
+        if inst.scope or inst.flags or inst.typ != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "bad v2-L UNIFORM scope/flags/type field")
+        op = inst.vop
+        if op == 0:  # UMOV.S32 URd, imm32
+            if inst.ra or inst.rb or inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved UMOV.S32 field is non-zero")
+            if inst.rd != 0:
+                warp.ur[inst.rd] = inst.imm32 & MASK32
+            return
+        if op > 9:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"v2-L UNIFORM opcode {op} is not defined")
+        if inst.rc != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L UNIFORM rc field is non-zero")
+        if op == 9:
+            if inst.rb != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved UCOPY.S32 rb field is non-zero")
+            if inst.rd != 0:
+                warp.ur[inst.rd] = 0 if inst.ra == 0 else warp.ur[inst.ra]
+            return
+        a = 0 if inst.ra == 0 else warp.ur[inst.ra]
+        b = 0 if inst.rb == 0 else warp.ur[inst.rb]
+        if op == 1:
+            result = (a + b) & MASK32
+        elif op == 2:
+            result = (a - b) & MASK32
+        elif op == 3:
+            result = a & b
+        elif op == 4:
+            result = a | b
+        elif op == 5:
+            result = a ^ b
+        elif op == 6:
+            result = (a << (b & 31)) & MASK32
+        elif op == 7:
+            result = (a & MASK32) >> (b & 31)
+        else:
+            result = (isa.sign_extend(a, 32) >> (b & 31)) & MASK32
+        if inst.rd != 0:
+            warp.ur[inst.rd] = result
 
     def _exec_long_mem(self, warp: _Warp, inst: isa.LongInstruction,
                        mask: int) -> None:
@@ -3631,7 +3757,7 @@ class _Sim:
         gx, gy, gz = self.grid
         tid = warp.lane_base + lane
         if sr == 0:
-            return tid & 31
+            return tid & (warp.lanes - 1)
         if sr == 1:
             return warp.warp_id
         if sr == 2:
@@ -3669,7 +3795,7 @@ class _Sim:
         if sr == 23:  # EXITCODE while running
             return 0
         if sr == 24:
-            return warp.mask
+            return warp.mask & MASK32
         if sr == 25:
             return warp.vmcnt & MASK32
         if sr == 26:  # %isa_version
@@ -3677,7 +3803,7 @@ class _Sim:
         if sr == 27:  # %isa_features
             return isa.ISA_FEATURES
         if sr == 28:  # %warps_per_cta
-            return (bx * by * bz + 31) // 32
+            return (bx * by * bz + warp.lanes - 1) // warp.lanes
         if 17 <= sr <= 22:
             return 0
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -3692,7 +3818,7 @@ def _lanes(mask: int) -> Iterable[int]:
 
 
 def _popcount(mask: int) -> int:
-    return bin(mask & MASK32).count("1")
+    return int(mask).bit_count()
 
 
 # ---------------------------------------------------------------------------
@@ -3840,7 +3966,9 @@ def run(program_words: Any = None, grid: Sequence[int] | int = (1, 1, 1),
         special: dict[int, int] | None = None,
         smem_bytes: int = DEFAULT_SMEM_BYTES,
         entry: int | None = None,
-        load_image: bool = True) -> Result:
+        load_image: bool = True,
+        lanes: int = 32, gprs: int = isa.MAX_GPR,
+        uniform_regs: int = 16) -> Result:
     """Run one AISA kernel.
 
     Parameters
@@ -3884,6 +4012,12 @@ def run(program_words: Any = None, grid: Sequence[int] | int = (1, 1, 1),
     nthreads = block[0] * block[1] * block[2]
     if nthreads > 128:
         raise ValueError(f"block has {nthreads} threads; AISA v1 supports <= 128")
+    if lanes not in (32, 64):
+        raise ValueError("lanes must be 32 or 64 (wave32 or opt-in wave64)")
+    if gprs not in (32, 64, 128):
+        raise ValueError("gprs must be 32, 64 or 128")
+    if uniform_regs not in (16, 64, 128):
+        raise ValueError("uniform_regs must be 16, 64 or 128")
     if max_steps <= 0:
         raise ValueError("max_steps must be positive")
 
@@ -3919,7 +4053,8 @@ def run(program_words: Any = None, grid: Sequence[int] | int = (1, 1, 1),
 
     sim = _Sim(words, grid=grid, block=block, memory=memory,
                const_bank=const_bank, smem_bytes=smem_bytes,
-               max_steps=max_steps, special=special, entry=entry)
+               max_steps=max_steps, special=special, entry=entry,
+               lanes=lanes, gprs=gprs, uniform_regs=uniform_regs)
     return sim.execute()
 
 

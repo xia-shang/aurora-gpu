@@ -73,6 +73,10 @@ FAULT_MCU_ELF := $(BUILD)/soc_fault_mcu.elf
 FAULT_MCU_BIN := $(BUILD)/soc_fault_mcu.bin
 FAULT_DMA_ELF := $(BUILD)/soc_fault_dma.elf
 FAULT_DMA_BIN := $(BUILD)/soc_fault_dma.bin
+FAULT_IOMMU_ELF := $(BUILD)/soc_fault_iommu.elf
+FAULT_IOMMU_BIN := $(BUILD)/soc_fault_iommu.bin
+BOARD_SOAK_ELF := $(BUILD)/soc_board_soak.elf
+BOARD_SOAK_BIN := $(BUILD)/soc_board_soak.bin
 GPU_FW_BIN := $(ROOT)/build/gpu-fw/gpu_fw.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
@@ -85,7 +89,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_MULTI_BIN) \
      $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN) $(RING_PREEMPT_BIN) \
      $(BOOT_MCU_BIN) $(FAULT_MEM_BIN) $(FAULT_CP_BIN) $(FAULT_MCU_BIN) \
-     $(FAULT_DMA_BIN)
+     $(FAULT_DMA_BIN) $(FAULT_IOMMU_BIN) $(BOARD_SOAK_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -220,6 +224,18 @@ $(FAULT_DMA_ELF): start.S link.ld $(KERNEL_HDR) \
 	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
 	    $(FIXTURE_DIR)/soc_fault_dma.c
 
+$(FAULT_IOMMU_ELF): start.S link.ld $(KERNEL_HDR) \
+                    $(FIXTURE_DIR)/soc_fault_iommu.c \
+                    $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_fault_iommu.c
+
+$(BOARD_SOAK_ELF): start.S link.ld $(UMA_KERNEL_HDR) \
+                   $(FIXTURE_DIR)/soc_board_soak.c \
+                   $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_board_soak.c
+
 $(GPU_FW_BIN): $(ROOT)/scripts/build_gpu_fw.sh $(wildcard $(ROOT)/sw/gpu-fw/*)
 	$(ROOT)/scripts/build_gpu_fw.sh
 
@@ -296,6 +312,16 @@ $(FAULT_MCU_BIN): $(FAULT_MCU_ELF)
 $(FAULT_DMA_BIN): $(FAULT_DMA_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_dma.lst
+	@ls -l $@
+
+$(FAULT_IOMMU_BIN): $(FAULT_IOMMU_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_iommu.lst
+	@ls -l $@
+
+$(BOARD_SOAK_BIN): $(BOARD_SOAK_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_board_soak.lst
 	@ls -l $@
 
 clean:

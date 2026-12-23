@@ -33,7 +33,8 @@ object RfWaveGen extends App {
   val entries = sys.env.get("AURORA_OP_COLLECTOR_ENTRIES")
     .map(_.toInt).getOrElse(2)
   val gprs = sys.env.get("AURORA_RF_GPRS").map(_.toInt).getOrElse(64)
-  require(gprs == 64, "RfWaveCollectorUnit requires AURORA_RF_GPRS=64")
+  require(gprs == 64 || gprs == 128,
+    "RfWaveCollectorUnit requires AURORA_RF_GPRS=64 or 128")
   println(s"[aurora] elaborating RfWaveCollectorUnit -> $out (banks=$banks, " +
     s"entries=$entries, gprs=$gprs, lanes=64)")
   ChiselStage.emitSystemVerilogFile(

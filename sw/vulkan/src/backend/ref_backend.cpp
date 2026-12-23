@@ -137,17 +137,22 @@ bool mem_signed(uint8_t typ) {
 
 struct MaskEntry {
     int reconv = 0;                 // instruction index of the closing BSYNC
-    uint32_t saved = 0;             // active mask at BSSY
-    uint32_t wait = 0;              // lanes parked at the region boundary
-    std::vector<std::pair<uint32_t, int>> pending;  // (mask, resume pc)
+    uint64_t saved = 0;             // active mask at BSSY
+    uint64_t wait = 0;              // lanes parked at the region boundary
+    std::vector<std::pair<uint64_t, int>> pending;  // (mask, resume pc)
 };
 
+constexpr uint32_t kMaxLanes = 64;
+constexpr uint32_t kMaxGprs = 128;
+
 struct Warp {
-    uint32_t r[aisa::NUM_GPRS][aisa::NUM_LANES];
+    uint32_t r[kMaxGprs][kMaxLanes];
     uint32_t ur[aisa::NUM_UNIFORM_REGS];
-    uint32_t p[aisa::NUM_PREDICATES];
-    uint32_t active = 0;
-    uint32_t exited = 0;
+    uint64_t p[aisa::NUM_PREDICATES];
+    uint64_t active = 0;
+    uint64_t exited = 0;
+    uint32_t lanes = 32;
+    uint32_t gprs = 32;
     int pc = 0;
     uint32_t warp_index = 0;
     bool at_barrier = false;
@@ -172,6 +177,8 @@ private:
         uint32_t grid[3] = {1, 1, 1};
         uint32_t block[3] = {1, 1, 1};
         uint32_t total_threads = 0;
+        uint32_t lanes = 32;
+        uint32_t gprs = 32;
         uint32_t workgroup = 0;
         uint32_t num_warps = 0;
         uint64_t instructions = 0;
@@ -180,23 +187,23 @@ private:
 
     bool run_workgroup(Ctx& ctx, uint32_t wg_index);
     bool execute(Ctx& ctx, Warp& w);
-    bool step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                   uint32_t pc);
-    bool step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                  uint32_t pc);
-    bool step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                   uint32_t pc);
-    bool step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                   uint32_t pc);
-    bool step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                   uint32_t pc);
-    bool step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                    uint32_t pc);
-    bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                    uint32_t pc);
-    bool step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+    bool step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i, uint64_t mask,
                   uint32_t pc);
-    bool add_waiters(Ctx& ctx, Warp& w, uint32_t lanes, uint32_t pc);
+    bool add_waiters(Ctx& ctx, Warp& w, uint64_t lanes, uint32_t pc);
     bool path_done(Ctx& ctx, Warp& w);
     uint32_t special_reg(const Ctx& ctx, const Warp& w, uint32_t sr,
                          uint32_t lane) const;
@@ -468,7 +475,7 @@ bool RefBackendImpl::fault(Ctx& ctx, const Warp& w, uint32_t pc,
 
 uint32_t RefBackendImpl::special_reg(const Ctx& ctx, const Warp& w,
                                      uint32_t sr, uint32_t lane) const {
-    const uint32_t tid = w.warp_index * 32 + lane;
+    const uint32_t tid = w.warp_index * w.lanes + lane;
     const uint32_t bx = ctx.block[0] ? ctx.block[0] : 1;
     const uint32_t by = ctx.block[1] ? ctx.block[1] : 1;
     switch (sr) {
@@ -577,7 +584,11 @@ bool RefBackendImpl::write_mem(Ctx& ctx, const Warp& w, uint32_t pc,
 
 bool RefBackendImpl::run_workgroup(Ctx& ctx, uint32_t wg_index) {
     ctx.workgroup = wg_index;
-    ctx.num_warps = (ctx.total_threads + 31) / 32;
+    ctx.lanes = ctx.kernel->lanes == 64 ? 64u : 32u;
+    const uint32_t full_gprs = ctx.kernel->num_gprs <= 32 ? 32u :
+        (ctx.kernel->num_gprs <= 64 ? 64u : 128u);
+    ctx.gprs = full_gprs;
+    ctx.num_warps = (ctx.total_threads + ctx.lanes - 1) / ctx.lanes;
     ctx.smem.assign(ctx.kernel->smem_bytes ? ctx.kernel->smem_bytes : 32768, 0);
 
     std::vector<Warp> warps(ctx.num_warps);
@@ -585,12 +596,15 @@ bool RefBackendImpl::run_workgroup(Ctx& ctx, uint32_t wg_index) {
     for (uint32_t wi = 0; wi < ctx.num_warps; ++wi) {
         Warp& w = warps[wi];
         w.warp_index = wi;
+        w.lanes = ctx.lanes;
+        w.gprs = ctx.gprs;
         w.pc = static_cast<int>(ctx.kernel->entry_pc / 8);
+        const uint64_t fullmask = w.lanes >= 64 ? ~0ull : 0xFFFFFFFFull;
         for (uint32_t p = 0; p < aisa::NUM_PREDICATES; ++p)
-            w.p[p] = 0xFFFFFFFFu;  // all predicates start true
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            const uint32_t tid = wi * 32 + lane;
-            if (tid < ctx.total_threads) w.active |= (1u << lane);
+            w.p[p] = fullmask;  // all predicates start true
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            const uint32_t tid = wi * w.lanes + lane;
+            if (tid < ctx.total_threads) w.active |= (1ull << lane);
         }
         if (w.active) ++live;
     }
@@ -647,10 +661,16 @@ bool RefBackendImpl::run_workgroup(Ctx& ctx, uint32_t wg_index) {
 bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
     const uint32_t index = static_cast<uint32_t>(w.pc);
     const uint32_t pc = index * 8;
-    const aisa::Instr instr = aisa::Instr::decode(ctx.kernel->code[index]);
-    uint32_t mask = w.active;
+    const uint64_t raw_word = ctx.kernel->code[index];
+    if (((raw_word >> 60) & 0xF) == 7 && ((raw_word >> 54) & 0x3F) == 0x3F) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "v2-L 128-bit instruction is unsupported by RefBackend");
+    }
+    const aisa::Instr instr = aisa::Instr::decode(raw_word);
+    uint64_t mask = w.active;
     if (instr.pe) {
-        const uint32_t pm = w.p[instr.pred] ^ (instr.pi ? 0xFFFFFFFFu : 0u);
+        const uint64_t fullmask = w.lanes >= 64 ? ~0ull : 0xFFFFFFFFull;
+        const uint64_t pm = w.p[instr.pred] ^ (instr.pi ? fullmask : 0ull);
         mask &= pm;
     }
     w.pc += 1;
@@ -685,7 +705,7 @@ bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                              uint32_t mask, uint32_t pc) {
+                              uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     const bool imm = i.imm_form();
     const bool uns = (i.typ & 1) != 0;
@@ -695,9 +715,9 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
     auto src_a = [&](uint32_t lane) -> uint32_t { return w.r[i.ra][lane]; };
 
     if (op >= aisa::alu::SETP_EQ && op <= aisa::alu::SETP_GE) {
-        uint32_t result = 0;
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(w.active & (1u << lane))) continue;
+        uint64_t result = 0;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(w.active & (1ull << lane))) continue;
             const uint32_t a = src_a(lane), b = src_b(lane);
             bool c = false;
             switch (op) {
@@ -728,9 +748,9 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                static_cast<int32_t>(b));
                     break;
             }
-            if (c) result |= (1u << lane);
+            if (c) result |= (1ull << lane);
         }
-        const uint32_t keep = w.p[i.rd] & ~w.active;
+        const uint64_t keep = w.p[i.rd] & ~w.active;
         w.p[i.rd] = keep | (result & w.active);
         return true;
     }
@@ -739,8 +759,8 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if ((i.rd & 1) || (i.rc & 1))
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "IMAD.WIDE requires even register pairs");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const int64_t a = static_cast<int32_t>(src_a(lane));
             const int64_t b = static_cast<int32_t>(src_b(lane));
             const uint64_t c =
@@ -757,8 +777,8 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if ((i.rd & 1) || (i.ra & 1) || (i.rb & 1))
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "64-bit ALU requires even register pairs");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t a =
                 (static_cast<uint64_t>(w.r[i.ra + 1][lane]) << 32) |
                 w.r[i.ra][lane];
@@ -776,19 +796,19 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if ((i.ra & 1) || (i.rb & 1))
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "SETP.EQ64 requires even register pairs");
-        uint32_t result = 0;
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(w.active & (1u << lane))) continue;
+        uint64_t result = 0;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(w.active & (1ull << lane))) continue;
             const bool eq = w.r[i.ra][lane] == w.r[i.rb][lane] &&
                             w.r[i.ra + 1][lane] == w.r[i.rb + 1][lane];
-            if (eq) result |= (1u << lane);
+            if (eq) result |= (1ull << lane);
         }
         w.p[i.rd] = (w.p[i.rd] & ~w.active) | (result & w.active);
         return true;
     }
 
-    for (uint32_t lane = 0; lane < 32; ++lane) {
-        if (!(mask & (1u << lane))) continue;
+    for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+        if (!(mask & (1ull << lane))) continue;
         const uint32_t a = src_a(lane), b = src_b(lane);
         uint32_t res = 0;
         switch (op) {
@@ -878,7 +898,7 @@ bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                             uint32_t mask, uint32_t pc) {
+                             uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     const bool predicate_writer =
         op >= aisa::fp::FSETP_LT && op <= aisa::fp::FSETP_GE;
@@ -892,9 +912,9 @@ bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
     };
 
     if (predicate_writer) {
-        uint32_t result = 0;
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(w.active & (1u << lane))) continue;
+        uint64_t result = 0;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(w.active & (1ull << lane))) continue;
             const float a = as_float(a_bits(lane));
             const float b = as_float(b_bits(lane));
             bool c = false;
@@ -918,23 +938,23 @@ bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     c = a >= b;
                     break;
             }
-            if (c) result |= (1u << lane);
+            if (c) result |= (1ull << lane);
         }
         w.p[i.rd] = (w.p[i.rd] & ~w.active) | (result & w.active);
         return true;
     }
 
     if (sel) {
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const bool take_a = ((w.p[i.pred] >> lane) & 1) != 0;
             w.r[i.rd][lane] = take_a ? w.r[i.ra][lane] : w.r[i.rb][lane];
         }
         return true;
     }
 
-    for (uint32_t lane = 0; lane < 32; ++lane) {
-        if (!(mask & (1u << lane))) continue;
+    for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+        if (!(mask & (1ull << lane))) continue;
         const float a = as_float(a_bits(lane));
         const float b = as_float(b_bits(lane));
         uint32_t res = 0;
@@ -1040,7 +1060,7 @@ bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                              uint32_t mask, uint32_t pc) {
+                              uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     uint32_t a_regs = 0, b_regs = 0;
     if (op == aisa::mma::M16N8K16) {
@@ -1057,7 +1077,8 @@ bool RefBackendImpl::step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i,
     }
     // The fragments are warp-wide; the whole warp must be live even though
     // the predicate mask only selects which lanes write their D registers.
-    if (w.active != 0xFFFFFFFFu)
+    const uint64_t fullmask = w.lanes >= 64 ? ~0ull : 0xFFFFFFFFull;
+    if (w.active != fullmask || w.lanes != 32)
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "MMA needs a full 32-lane warp");
     if (i.ra_uni || i.rb_uni || i.rd_uni)
@@ -1107,7 +1128,7 @@ bool RefBackendImpl::step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 result = as_bits(acc);
             }
-            if (mask & (1u << lane)) w.r[i.rd + wj][lane] = result;
+            if (mask & (1ull << lane)) w.r[i.rd + wj][lane] = result;
         }
     }
     return true;
@@ -1118,7 +1139,7 @@ bool RefBackendImpl::step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                              uint32_t mask, uint32_t pc) {
+                              uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     const size_t width = mem_width(i.typ);
     if (width == 0)
@@ -1129,7 +1150,7 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (uni)
             return (idx >= 0 && idx < aisa::NUM_UNIFORM_REGS) ? w.ur[idx]
                                                                : 0u;
-        if (idx < 0 || idx >= aisa::NUM_GPRS) return 0u;
+        if (idx < 0 || idx >= static_cast<int>(w.gprs)) return 0u;
         return idx == 0 ? 0u : w.r[idx][lane];
     };
     auto reg_set = [&](uint32_t lane, int idx, bool uni, uint32_t v) {
@@ -1137,7 +1158,7 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (idx > 0 && idx < aisa::NUM_UNIFORM_REGS) w.ur[idx] = v;
             return;
         }
-        if (idx > 0 && idx < aisa::NUM_GPRS) w.r[idx][lane] = v;
+        if (idx > 0 && idx < static_cast<int>(w.gprs)) w.r[idx][lane] = v;
     };
     auto pair_base_ok = [&](int idx, bool uni) {
         if ((idx & 1) != 0) return false;
@@ -1167,8 +1188,8 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
          op == aisa::mem::STG || op == aisa::mem::ST) &&
         width >= 8) {
         const bool store = op == aisa::mem::STG || op == aisa::mem::ST;
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             if (!pair_base_ok(i.ra, i.ra_uni))
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
                              "global address pair must be an aligned even "
@@ -1191,8 +1212,8 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
     }
 
-    for (uint32_t lane = 0; lane < 32; ++lane) {
-        if (!(mask & (1u << lane))) continue;
+    for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+        if (!(mask & (1ull << lane))) continue;
         switch (op) {
             case aisa::mem::LDG:
             case aisa::mem::LD: {
@@ -1568,7 +1589,7 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // The lookup itself is the "texture unit": the fragment stage only supplies
 // perspective-corrected (u,v), exactly like a hardware TMU.
 bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                              uint32_t mask, uint32_t pc) {
+                              uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     if (op != aisa::tex::TEX && op != aisa::tex::TXL &&
         op != aisa::tex::TLD && op != aisa::tex::TEX_GRAD &&
@@ -1592,8 +1613,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     // is not representable in the AISA v1 TEX operand.
     uint32_t desc_off = 0;
     bool have_desc = false;
-    for (uint32_t lane = 0; lane < 32; ++lane) {
-        if (!(w.active & (1u << lane))) continue;
+    for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+        if (!(w.active & (1ull << lane))) continue;
         const uint32_t off = w.r[i.rb][lane];
         if (!have_desc) {
             desc_off = off;
@@ -1674,12 +1695,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "wrap 0..3, rowPitch >= the row size)");
     }
     if (format > abi::TEXTURE_FORMAT_MAX ||
-        (format >= 60 && format <= 63)) {
+        (format >= 60u && format <= 63u)) {
+        const char* extra =
+            (format >= 92u && format <= 95u)
+                ? " (BC6H/BC7 IDs 92..95 are outside the bounded subset)"
+                : "";
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX format " + std::to_string(format) +
-                         " is not supported (RGBA8_UNORM/SRGB, RGBA8 "
-                         "UINT/SINT, BC1..BC5, R8/R16/D16/D32, ASTC 16..59, "
-                         "ASTC HDR RGBA16F 64..77)");
+                         " is not supported" + extra +
+                         " (RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, "
+                         "R8/R16/D16/D32, ASTC LDR 16..59, ASTC HDR RGBA16F "
+                         "2D 64..77, ASTC HDR RGBA16F 2D-slice volumes "
+                         "78..91; 60..63 reserved)");
     }
     if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1735,27 +1762,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX volume descriptors cannot be arrayed or cube");
         }
-        if (astc_hdr_f16) {
-            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX ASTC HDR RGBA16F is not supported for volumes");
-        }
         if (compressed) {
-            if (!astc_fmt) {
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX 3D BC compressed formats are not supported "
-                             "(only bounded 2D-slice ASTC volumes)");
+            if (astc_hdr_f16) {
+                if (!tex::is_astc_hdr_f16_volume_format(format)) {
+                    return fault(
+                        ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                        "TEX ASTC HDR RGBA16F volumes require additive "
+                        "volume IDs 78..91");
+                }
+            } else {
+                if (astc_fmt && !tex::is_astc_volume_format(format)) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX ASTC volume footprint " +
+                                     std::to_string(format) +
+                                     " is not a standard 2D footprint "
+                                     "(16..43 UNORM/sRGB)");
+                }
+                if (astc_hdr_profile) {
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX ASTC HDR profile is not supported for "
+                                 "volumes");
+                }
             }
-            if (!tex::is_astc_volume_format(format)) {
+            if (!astc_fmt && !tex::is_bc_format(format)) {
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX ASTC volume footprint " +
-                                 std::to_string(format) +
-                                 " is not a standard 2D footprint "
-                                 "(16..43 UNORM/sRGB)");
-            }
-            if (astc_hdr_profile) {
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "TEX ASTC HDR profile is not supported for "
-                             "volumes");
+                             "TEX volume compressed format " +
+                                 std::to_string(format) + " is not supported");
             }
         }
         if (layer_count_raw < 1 ||
@@ -1769,6 +1801,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     } else if (wrap_w != 0) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX W address mode requires the volume flag");
+    }
+    if (astc_hdr_f16 && volume &&
+        !tex::is_astc_hdr_f16_volume_format(format)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ASTC HDR RGBA16F volume IDs 78..91 are required "
+                     "with the volume flag");
+    }
+    if (astc_hdr_f16 && !volume &&
+        tex::is_astc_hdr_f16_volume_format(format)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX ASTC HDR RGBA16F volume IDs 78..91 require the "
+                     "volume flag");
+    }
+    if (astc_hdr_f16) {
+        const uint32_t bad_flags =
+            abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
+            abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
+            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
+        if (filter != 0 || (flags & bad_flags) != 0 ||
+            (mip_count_raw > 1) || op == aisa::tex::TXL || grad_op ||
+            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX ASTC HDR RGBA16F needs nearest filtering, one "
+                         "mip level, 2D/volume TEX/TLD only and no sRGB/"
+                         "trilinear/compare/aniso/array/cube/profile flags");
+        }
     }
     if (cube) {
         if (width != height) {
@@ -1832,12 +1890,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             abi::TEXTURE_FLAG_ASTC_HDR;
         if (arrayed || cube || volume || filter != 0 ||
             (flags & bad_flags) != 0 || mips > 1 ||
-            op == aisa::tex::TXL || grad_op || aniso_code != 0 ||
+            op == aisa::tex::TXL || aniso_code != 0 ||
             layer_count_raw != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D TEX/TLD only and no sRGB/compare/"
-                         "aniso/profile/array/cube flags");
+                         "mip level, 2D TEX/TEX.GRAD/TLD only and no "
+                         "sRGB/compare/aniso/profile/array/cube flags");
         }
     }
     if (mip_stride != 0 && (mip_stride % 4) != 0) {
@@ -2004,7 +2062,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint64_t addr =
             level_base(level, layer) + zoff +
             static_cast<uint64_t>(y / block_h) * level_pitch(level) +
-            static_cast<uint64_t>(x / block_w) * 16u;
+            static_cast<uint64_t>(x / block_w) * block_bytes;
         uint8_t block[16] = {0};
         std::string err;
         if (!ctx.memory->read(addr, block, 16, &err)) {
@@ -2014,7 +2072,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         tex::AstcF16 c{};
         if (!tex::decode_astc_hdr_f16(format, block, x % block_w,
-                                      y % block_h, &c)) {
+                                      y % block_h, &c, volume)) {
             fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
                   "TEX ASTC HDR RGBA16F block at mip " +
                       std::to_string(level) + " (" +
@@ -2415,8 +2473,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return as_bits(0.0f);
     };
 
-    for (uint32_t lane = 0; lane < 32; ++lane) {
-        if (!(mask & (1u << lane))) continue;
+    for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+        if (!(mask & (1ull << lane))) continue;
         uint32_t r[4] = {0, 0, 0, 0};
         uint32_t layer = 0;
         if (op == aisa::tex::TLD) {
@@ -2541,23 +2599,25 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 continue;
             }
             if (astc_hdr_f16) {
-                const uint32_t qu = q16_coord(raw_u, wrap_u);
-                const uint32_t qv = q16_coord(raw_v, wrap_v);
-                auto clamp_idx = [](int64_t idx, uint32_t n) -> uint32_t {
-                    if (idx < 0) idx = 0;
-                    if (static_cast<uint64_t>(idx) >= n) idx = n - 1;
-                    return static_cast<uint32_t>(idx);
+                const uint32_t qx = q16_coord(raw_u, wrap_u);
+                const uint32_t qy = q16_coord(raw_v, wrap_v);
+                const uint32_t qz =
+                    volume ? q16_coord(raw_w, wrap_w) : 0u;
+                auto clamp_idx = [](uint64_t v, uint32_t n) -> uint32_t {
+                    const uint32_t i = static_cast<uint32_t>(v);
+                    return i >= n ? n - 1u : i;
                 };
-                const uint32_t xh =
-                    clamp_idx(static_cast<int64_t>(
-                                  (static_cast<uint64_t>(qu) * width) >> 16),
-                              width);
-                const uint32_t yh =
-                    clamp_idx(static_cast<int64_t>(
-                                  (static_cast<uint64_t>(qv) * height) >> 16),
-                              height);
+                const uint32_t xh = clamp_idx(
+                    (static_cast<uint64_t>(qx) * width) >> 16, width);
+                const uint32_t yh = clamp_idx(
+                    (static_cast<uint64_t>(qy) * height) >> 16, height);
+                const uint32_t zh = volume
+                    ? clamp_idx((static_cast<uint64_t>(qz) * depth) >> 16,
+                                depth)
+                    : 0u;
                 uint32_t f[4] = {0, 0, 0, 0};
-                if (!load_texel_f32(0, xh, yh, lane, layer, f)) return false;
+                if (!load_texel_f32(0, xh, yh, lane, layer, f, zh))
+                    return false;
                 for (int n = 0; n < 4; ++n)
                     w.r[(i.rd + n) & 31][lane] = f[n];
                 continue;
@@ -2707,7 +2767,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // CTRL
 // ---------------------------------------------------------------------------
 
-bool RefBackendImpl::add_waiters(Ctx& ctx, Warp& w, uint32_t lanes,
+bool RefBackendImpl::add_waiters(Ctx& ctx, Warp& w, uint64_t lanes,
                                  uint32_t pc) {
     if (w.mask_stack.empty())
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -2737,7 +2797,7 @@ bool RefBackendImpl::path_done(Ctx& ctx, Warp& w) {
                 return true;
             }
         }
-        const uint32_t reconv = entry.saved & ~w.exited;
+        const uint64_t reconv = entry.saved & ~w.exited;
         if (reconv & ~entry.wait)
             return fault(ctx, w, static_cast<uint32_t>(entry.reconv * 8),
                          FaultCode::IllegalInstruction, 0,
@@ -2758,7 +2818,7 @@ bool RefBackendImpl::path_done(Ctx& ctx, Warp& w) {
 }
 
 bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                               uint32_t mask, uint32_t pc) {
+                               uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     switch (op) {
         case aisa::ctrl::BRA:
@@ -2766,10 +2826,10 @@ bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
             // Honour PE: a BRA.P word with PE=0 (legacy/raw encoding) is an
             // unconditional branch, matching the reference emulator.  Builder-
             // emitted BRA.P always sets PE=1; ignore PI in the PE=0 case.
-            const uint32_t take =
+            const uint64_t take =
                 (op == aisa::ctrl::BRA || !i.pe)
                     ? (mask & w.active)
-                    : ((w.p[i.pred] ^ (i.pi ? 0xFFFFFFFFu : 0u)) & w.active);
+                    : ((w.p[i.pred] ^ (i.pi ? (w.lanes >= 64 ? ~0ull : 0xFFFFFFFFull) : 0ull)) & w.active);
             if (take == w.active) {
                 const int32_t target = w.pc + i.simm18();
                 if (target < 0 ||
@@ -2798,8 +2858,8 @@ bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
         case aisa::ctrl::EXIT:
         case aisa::ctrl::KILL: {
             if (op == aisa::ctrl::EXIT) {
-                for (uint32_t lane = 0; lane < 32; ++lane) {
-                    if (!(mask & (1u << lane))) continue;
+                for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                    if (!(mask & (1ull << lane))) continue;
                     const uint32_t code = i.rd ? w.r[i.rd][lane] : 0;
                     if (w.exit_code == 0) w.exit_code = code;
                 }
@@ -2886,18 +2946,18 @@ bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                               uint32_t mask, uint32_t pc) {
+                               uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     switch (op) {
         case aisa::misc::MOV: {
             if (i.imm_form()) {
-                for (uint32_t lane = 0; lane < 32; ++lane) {
-                    if (!(mask & (1u << lane))) continue;
+                for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                    if (!(mask & (1ull << lane))) continue;
                     w.r[i.rd][lane] = static_cast<uint32_t>(i.simm18());
                 }
             } else {
-                for (uint32_t lane = 0; lane < 32; ++lane) {
-                    if (!(mask & (1u << lane))) continue;
+                for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                    if (!(mask & (1ull << lane))) continue;
                     w.r[i.rd][lane] =
                         i.ra_uni ? w.ur[i.ra] : w.r[i.ra][lane];
                 }
@@ -2909,18 +2969,18 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                       : w.ur[i.ra];
             return true;
         case aisa::misc::R2P: {
-            const uint32_t keep = ~mask;
-            uint32_t bits = w.p[i.rd] & keep;
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
-                if (w.r[i.ra][lane] & 1u) bits |= (1u << lane);
+            const uint64_t keep = ~mask;
+            uint64_t bits = w.p[i.rd] & keep;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
+                if (w.r[i.ra][lane] & 1u) bits |= (1ull << lane);
             }
             w.p[i.rd] = bits;
             return true;
         }
         case aisa::misc::P2R:
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
                 w.r[i.rd][lane] =
                     (w.p[i.pred] >> lane) & 1u;
             }
@@ -2935,8 +2995,8 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 if ((i.rd & 1) != 0)
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                                  "S2R.64 destination must be an even pair");
-                for (uint32_t lane = 0; lane < 32; ++lane) {
-                    if (!(mask & (1u << lane))) continue;
+                for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                    if (!(mask & (1ull << lane))) continue;
                     const uint64_t v = sr == aisa::SR_CLOCK_LO
                                            ? ctx.instructions
                                            : special_reg(ctx, w, sr, lane);
@@ -2945,8 +3005,8 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 return true;
             }
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
                 w.r[i.rd][lane] = special_reg(ctx, w, sr, lane);
             }
             return true;
@@ -2957,13 +3017,13 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
             // Warp-wide votes operate on the current active/path mask.  VOTE
             // writes predicate/register results for active lanes and leaves
             // inactive lanes untouched (matching the reference emulator).
-            uint32_t ballot = 0;
+            uint64_t ballot = 0;
             bool all_true = true, any_true = false;
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(w.active & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(w.active & (1ull << lane))) continue;
                 const bool bit = ((w.p[i.pred] >> lane) & 1u) != 0;
                 if (bit) {
-                    ballot |= (1u << lane);
+                    ballot |= (1ull << lane);
                     any_true = true;
                 } else {
                     all_true = false;
@@ -2971,15 +3031,15 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             if (op == aisa::misc::VOTE_BALLOT) {
                 if (i.rd != 0) {
-                    for (uint32_t lane = 0; lane < 32; ++lane)
-                        if (w.active & (1u << lane))
+                    for (uint32_t lane = 0; lane < w.lanes; ++lane)
+                        if (w.active & (1ull << lane))
                             w.r[i.rd][lane] = ballot;
                 }
             } else {
                 const bool res = op == aisa::misc::VOTE_ALL ? all_true
                                                             : any_true;
-                const uint32_t keep = w.p[i.rd] & ~w.active;
-                w.p[i.rd] = keep | (res ? w.active : 0u);
+                const uint64_t keep = w.p[i.rd] & ~w.active;
+                w.p[i.rd] = keep | (res ? w.active : 0ull);
             }
             return true;
         }
@@ -2993,15 +3053,15 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (!i.imm_form() && i.rb_uni && i.rb > 15)
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                              "SHFL uniform register out of range");
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
                 const uint32_t own = i.ra_uni ? w.ur[i.ra]
                                               : w.r[i.ra][lane];
                 const uint32_t amount =
                     (i.imm_form()
                          ? static_cast<uint32_t>(i.simm18())
                          : (i.rb_uni ? w.ur[i.rb] : w.r[i.rb][lane])) &
-                    31u;
+                    (w.lanes - 1u);
                 int src = static_cast<int>(lane);
                 if (op == aisa::misc::SHFL_IDX)
                     src = static_cast<int>(amount);
@@ -3012,8 +3072,8 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 else
                     src = static_cast<int>(lane ^ amount);
                 uint32_t value = own;
-                if (src >= 0 && src < 32 &&
-                    (w.active & (1u << static_cast<uint32_t>(src)))) {
+                if (src >= 0 && src < static_cast<int>(w.lanes) &&
+                    (w.active & (1ull << static_cast<uint32_t>(src)))) {
                     value = i.ra_uni ? w.ur[i.ra]
                                      : w.r[i.ra][static_cast<uint32_t>(src)];
                 }
@@ -3033,14 +3093,14 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  "BALLOT.SYNC requires convergent execution; "
                                  "the warp is diverged (reconverge at BSYNC "
                                  "first)");
-            uint32_t ballot = 0;
-            for (uint32_t lane = 0; lane < 32; ++lane)
-                if ((w.active & (1u << lane)) &&
+            uint64_t ballot = 0;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane)
+                if ((w.active & (1ull << lane)) &&
                     ((w.p[i.pred] >> lane) & 1u))
-                    ballot |= (1u << lane);
+                    ballot |= (1ull << lane);
             if (i.rd != 0)
-                for (uint32_t lane = 0; lane < 32; ++lane)
-                    if (w.active & (1u << lane))
+                for (uint32_t lane = 0; lane < w.lanes; ++lane)
+                    if (w.active & (1ull << lane))
                         w.r[i.rd][lane] = ballot;
             return true;
         }
@@ -3051,17 +3111,17 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                              "MATCH.ANY reserved field or operand is "
                              "non-zero");
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(w.active & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(w.active & (1ull << lane))) continue;
                 const uint32_t mine = i.ra_uni ? w.ur[i.ra]
                                                : w.r[i.ra][lane];
-                uint32_t group = 0;
-                for (uint32_t other = 0; other < 32; ++other) {
-                    if (!(w.active & (1u << other))) continue;
+                uint64_t group = 0;
+                for (uint32_t other = 0; other < w.lanes; ++other) {
+                    if (!(w.active & (1ull << other))) continue;
                     const uint32_t theirs = i.ra_uni
                                                 ? w.ur[i.ra]
                                                 : w.r[i.ra][other];
-                    if (theirs == mine) group |= (1u << other);
+                    if (theirs == mine) group |= (1ull << other);
                 }
                 if (i.rd != 0) w.r[i.rd][lane] = group;
             }
@@ -3076,8 +3136,8 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                              "REDUX reserved field or selector is invalid");
             const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7u);
             std::vector<uint32_t> values;
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(w.active & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(w.active & (1ull << lane))) continue;
                 values.push_back(i.ra_uni ? w.ur[i.ra] : w.r[i.ra][lane]);
             }
             uint32_t result = 0;
@@ -3120,7 +3180,7 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // ---------------------------------------------------------------------------
 
 bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                              uint32_t mask, uint32_t pc) {
+                              uint64_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     auto illegal = [&](const char* what) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0, what);
@@ -3129,7 +3189,7 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (uni) return (idx >= 0 && idx < aisa::NUM_UNIFORM_REGS)
                             ? w.ur[idx]
                             : 0u;
-        if (idx < 0 || idx >= aisa::NUM_GPRS) return 0u;
+        if (idx < 0 || idx >= static_cast<int>(w.gprs)) return 0u;
         return idx == 0 ? 0u : w.r[idx][lane];
     };
     auto write_reg = [&](uint32_t lane, int idx, bool uni, uint32_t v) {
@@ -3137,7 +3197,7 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (idx > 0 && idx < aisa::NUM_UNIFORM_REGS) w.ur[idx] = v;
             return;
         }
-        if (idx > 0 && idx < aisa::NUM_GPRS) w.r[idx][lane] = v;
+        if (idx > 0 && idx < static_cast<int>(w.gprs)) w.r[idx][lane] = v;
     };
     auto read_pair = [&](uint32_t lane, int idx, bool uni) -> uint64_t {
         const uint32_t lo = read_reg(lane, idx, uni);
@@ -3194,8 +3254,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
             i.abs_b || i.neg_b || !pair_ok(i.rd, false) ||
             !pair_ok(i.ra, i.ra_uni) || !scalar_ok(i.rb, i.rb_uni))
             return illegal("reserved LEA.64 field or register pair");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t base = read_pair(lane, i.ra, i.ra_uni);
             const uint32_t index = read_reg(lane, i.rb, i.rb_uni);
             write_pair(lane, i.rd, base + index);
@@ -3227,8 +3287,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const bool uns = (i.typ & 1) != 0;
         const uint64_t imm_b =
             static_cast<uint64_t>(static_cast<int64_t>(i.simm18()));
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
             const uint64_t b =
                 imm_sel ? imm_b : read_pair(lane, i.rb, i.rb_uni);
@@ -3280,9 +3340,9 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (!pair_ok(i.ra, i.ra_uni) || !pair_ok(i.rb, i.rb_uni))
             return illegal("SETP64 requires aligned even register pairs");
         const bool uns = (i.typ & 1) != 0;
-        uint32_t result = 0;
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        uint64_t result = 0;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
             const uint64_t b = read_pair(lane, i.rb, i.rb_uni);
             bool c = false;
@@ -3298,7 +3358,7 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
                   : sel == aisa::sys::CMP_LE ? sa <= sb
                   : sel == aisa::sys::CMP_GT ? sa > sb : sa >= sb;
             }
-            if (c) result |= (1u << lane);
+            if (c) result |= (1ull << lane);
         }
         w.p[i.rd] = (w.p[i.rd] & ~mask) | (result & mask);
         return true;
@@ -3315,8 +3375,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (sel <= aisa::sys::EXT_ZEXT) {
             if (!scalar_ok(i.ra, i.ra_uni))
                 return illegal("EXT64 register operand is invalid");
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
                 const uint32_t source = read_reg(lane, i.ra, i.ra_uni);
                 const uint64_t value = sel == aisa::sys::EXT_SEXT
                                            ? static_cast<uint64_t>(static_cast<
@@ -3328,8 +3388,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         } else {
             if (!pair_ok(i.ra, i.ra_uni))
                 return illegal("EXT64 source register pair is invalid");
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(mask & (1u << lane))) continue;
+            for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+                if (!(mask & (1ull << lane))) continue;
                 const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
                 const uint64_t value =
                     sel == aisa::sys::EXT_NEG ? (uint64_t{0} - a) : ~a;
@@ -3344,8 +3404,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return illegal("reserved SYS 64-bit ALU rb field is non-zero");
         if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni))
             return illegal("MOV64 register pair is invalid");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             write_pair(lane, i.rd, read_pair(lane, i.ra, i.ra_uni));
         }
         return true;
@@ -3357,8 +3417,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
             !pair_ok(i.rb, i.rb_uni))
             return illegal("SEL64 register pair is invalid");
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const bool take_a = ((w.p[i.pred] >> lane) & 1) != 0;
             write_pair(lane, i.rd,
                        read_pair(lane, take_a ? i.ra : i.rb,
@@ -3378,8 +3438,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         const uint64_t imm64 =
             static_cast<uint64_t>(static_cast<int64_t>(i.simm18()));
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
             const uint64_t b =
                 imm_form ? imm64 : read_pair(lane, i.rb, i.rb_uni);
@@ -3399,8 +3459,8 @@ bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
         } else if (!scalar_ok(i.rb, i.rb_uni)) {
             return illegal("ALU64 shift register operand is invalid");
         }
-        for (uint32_t lane = 0; lane < 32; ++lane) {
-            if (!(mask & (1u << lane))) continue;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
             const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
             const uint32_t sh =
                 (imm_form ? (i.imm18 & 63u)
@@ -3440,8 +3500,17 @@ DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
         return DispatchResult::failure(f);
     }
     Kernel k = kernel;
-    if (k.num_gprs == 0 || k.num_gprs > aisa::NUM_GPRS)
-        k.num_gprs = aisa::NUM_GPRS;
+    if (k.num_gprs == 0 || k.num_gprs > kMaxGprs)
+        k.num_gprs = 32u;
+    if (k.num_gprs > 32 && k.num_gprs <= 64) k.num_gprs = 64u;
+    else if (k.num_gprs > 64) k.num_gprs = 128u;
+    if (k.lanes != 32 && k.lanes != 64) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "invalid kernel lane count (expected 32 or 64)";
+        return DispatchResult::failure(f);
+    }
+    if (k.lanes == 64 && k.num_gprs < 64) k.num_gprs = 64u;
     if (k.smem_bytes > 32u * 1024u) {
         Fault f;
         f.code = FaultCode::IllegalInstruction;

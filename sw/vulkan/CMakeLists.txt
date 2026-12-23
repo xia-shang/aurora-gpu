@@ -326,7 +326,7 @@ endforeach()
 # SPIR-V subgroup (GroupNonUniform) / wave32 compiler kernels.
 foreach(shader subgroup_vote subgroup_arith subgroup_float subgroup_shuffle
         subgroup_divergent subgroup_workgroup48 subgroup_workgroup128
-        subgroup_clustered subgroup_bad_i64)
+        subgroup_clustered subgroup_bad_i64 subgroup_ext16)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -407,6 +407,30 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_mrt_depth_frag ALL
   DEPENDS "${DEMO_SPV_DIR}/mrt_depth.frag.spv")
+
+# Batch 14 P3 robustness2 per-component vector and graphics fragment guards.
+foreach(shader robust2_vec)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/robust2_graphics.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/robust2_graphics.frag"
+          -o "${DEMO_SPV_DIR}/robust2_graphics.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/robust2_graphics.frag"
+  COMMENT "glslangValidator robust2_graphics.frag (fragment)"
+  VERBATIM)
+add_custom_target(shader_robust2_graphics ALL
+  DEPENDS "${DEMO_SPV_DIR}/robust2_graphics.spv")
 
 # Flat/integer varying breadth shaders.
 foreach(pair "vert:vertex" "frag:fragment")
@@ -825,7 +849,8 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl storage_image_r32 storage_image_r32_bad_format
         storage_image_r32sint storage_image_r32sint_atomic
         storage_image_rgba16f storage_image_rgba16f_float_atomic
-        storage_image_rgba8_float_atomic)
+        storage_image_rgba8_float_atomic storage_image_rgba8_uint
+        storage_image_rgba8_sint)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -849,8 +874,9 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_bda ALL DEPENDS "${DEMO_SPV_DIR}/bda.spv")
 
-# G5.xb bounded RTL/narrow-address BDA breadth and negative atomic shader.
-foreach(shader bda_breadth bda_atomic)
+# G5.xb/S6.3 bounded RTL/narrow-address BDA breadth/pointer graph/atomic
+# shaders.
+foreach(shader bda_breadth bda_atomic bda_graphs bda_atomics)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -862,6 +888,25 @@ foreach(shader bda_breadth bda_atomic)
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
+
+# S6.3 hand-written SPIR-V pointer compare/difference and pointer-arithmetic
+# (OpPtrAccessChain/OpInBoundsPtrAccessChain) differential shader.
+find_program(SPIRV_AS NAMES spirv-as
+  HINTS "${AURORA_TOOLS}/spirv-tools/usr/bin")
+if(SPIRV_AS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/bda_ptr_ops.spv"
+    COMMAND "${SPIRV_AS}" --target-env spv1.5
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda_ptr_ops.spvasm"
+            -o "${DEMO_SPV_DIR}/bda_ptr_ops.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda_ptr_ops.spvasm"
+    COMMENT "spirv-as bda_ptr_ops.spvasm (spv1.5)"
+    VERBATIM)
+  add_custom_target(shader_bda_ptr_ops ALL
+    DEPENDS "${DEMO_SPV_DIR}/bda_ptr_ops.spv")
+else()
+  add_custom_target(shader_bda_ptr_ops)
+endif()
 
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
@@ -975,13 +1020,15 @@ if(SPIRV_OPT)
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_llm_features shader_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graphs shader_bda_atomics shader_bda_ptr_ops
   shader_descriptor_indexing
   shader_robust_descriptor shader_image_arrays shader_runtime_arrays
   shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic)
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1021,7 +1068,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic shader_integer_fetch_u shader_integer_fetch_i
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint shader_integer_fetch_u shader_integer_fetch_i
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
@@ -1042,8 +1090,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
-  shader_bda shader_bda_breadth shader_bda_atomic shader_descriptor_indexing shader_subgroup_vote
-  shader_subgroup_arith shader_subgroup_float shader_subgroup_shuffle
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graphs
+  shader_bda_ptr_ops shader_descriptor_indexing shader_subgroup_vote
+  shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float shader_subgroup_shuffle
   shader_subgroup_divergent shader_subgroup_workgroup48
   shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
   shader_subgroup_graphics)
@@ -1103,6 +1152,9 @@ set_tests_properties(dynamic_rendering_host PROPERTIES
 add_test(NAME queries_host COMMAND test_graphics)
 set_tests_properties(queries_host PROPERTIES
   ENVIRONMENT "AURORA_VK_QUERIES=1")
+add_test(NAME state_breadth_host COMMAND test_graphics)
+set_tests_properties(state_breadth_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_STATE_BREADTH=1")
 
 # G6.8: ROP v2 formats, blend, stencil, fast clear and write masks through
 # vkCmdDraw on the host reference backend.
@@ -1227,6 +1279,12 @@ add_test(NAME indirect_negative_host COMMAND test_indirect negative)
 add_test(NAME indirect_compute_negative_host
   COMMAND test_indirect compute-negative)
 
+# Batch 14 X5: format/limit feature-query conformance matrix (host/ICD).
+add_executable(test_conformance tests/test_conformance.cpp)
+target_include_directories(test_conformance PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_conformance PRIVATE vulkan_aurora)
+add_test(NAME conformance_host COMMAND test_conformance)
+
 add_executable(test_dispatch3d tests/test_dispatch3d.cpp)
 target_include_directories(test_dispatch3d PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_dispatch3d PRIVATE vulkan_aurora)
@@ -1284,6 +1342,48 @@ add_dependencies(test_dynamic_rendering_resolve shader_depth_tri_vert
   shader_centroid_vert shader_msaa_cent_frag)
 add_test(NAME dynamic_rendering_resolve_host
   COMMAND test_dynamic_rendering_resolve)
+
+# Batch 14 P1/P2 render breadth, P3 robustness2, P4 validation matrix and P5
+# dynamic state host rows.
+add_executable(test_render_breadth tests/test_render_breadth.cpp)
+target_include_directories(test_render_breadth PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_render_breadth PRIVATE vulkan_aurora)
+target_compile_definitions(test_render_breadth PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_render_breadth shader_depth_tri_vert
+  shader_depth_tri_frag shader_mrt_depth_frag)
+add_test(NAME render_breadth_host COMMAND test_render_breadth)
+
+add_executable(test_robustness2 tests/test_robustness2.cpp)
+target_include_directories(test_robustness2 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_robustness2 PRIVATE vulkan_aurora)
+target_compile_definitions(test_robustness2 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_robustness2 shader_robust2_vec shader_robust2_graphics
+  shader_storage_image_robust shader_depth_tri_vert)
+add_test(NAME robustness2_host COMMAND test_robustness2)
+
+add_executable(test_dynamic_state tests/test_dynamic_state.cpp)
+target_include_directories(test_dynamic_state PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_state PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_state PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_state shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME dynamic_state_host COMMAND test_dynamic_state)
+
+add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
+target_include_directories(test_validation_matrix PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_validation_matrix PRIVATE vulkan_aurora)
+target_compile_definitions(test_validation_matrix PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_validation_matrix shader_depth_tri_vert
+  shader_depth_tri_frag shader_vecadd)
+add_test(NAME validation_matrix_host COMMAND test_validation_matrix)
 
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
@@ -1380,6 +1480,9 @@ set_tests_properties(texture_anisotropy_host PROPERTIES
 add_test(NAME texture_astc_host COMMAND test_textures)
 set_tests_properties(texture_astc_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ASTC_ONLY=1")
+add_test(NAME texture_astc_hdr_host COMMAND test_textures)
+set_tests_properties(texture_astc_hdr_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ASTC_HDR_ONLY=1")
 # G6.6j: bounded 2D array textures (arrayLayers, 2D_ARRAY views, per-layer
 # transfer copies and mip staging, layer selection, compute fetch, negative
 # matrix).
@@ -1412,7 +1515,8 @@ add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic)
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint)
 add_test(NAME storage_images COMMAND test_storage_images)
 
 add_executable(test_robust_descriptor tests/test_robust_descriptor.cpp)
@@ -1422,7 +1526,7 @@ target_compile_definitions(test_robust_descriptor PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_robust_descriptor shader_robust_descriptor
   shader_image_arrays shader_runtime_arrays shader_dynamic_offsets
-  shader_runtime_bad_image)
+  shader_runtime_bad_image shader_storage_image_robust)
 add_test(NAME robust_descriptor_host COMMAND test_robust_descriptor)
 
 add_executable(test_bda tests/test_bda.cpp)
@@ -1430,7 +1534,8 @@ target_include_directories(test_bda PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_bda PRIVATE vulkan_aurora)
 target_compile_definitions(test_bda PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_bda shader_bda_breadth shader_bda_atomic)
+add_dependencies(test_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graphs shader_bda_atomics shader_bda_ptr_ops)
 add_test(NAME bda_host COMMAND test_bda)
 
 # G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2
@@ -1538,6 +1643,14 @@ endif()
 # A3.2 opt-in scalar/uniform datapath and export-bus sim (separate directory;
 # build with AURORA_SCALAR_EXPORT=1 JOBS=2 scripts/build_sim.sh). The
 # differential row skips 77 when the opt-in model is absent.
+set(AURORA_SCALEOUT_SIM "" CACHE FILEPATH
+    "Path to the A3.4c opt-in scale-out aurora_sim (optional)")
+if(AURORA_SCALEOUT_SIM)
+  set(AURORA_SCALEOUT_SIM_BIN "${AURORA_SCALEOUT_SIM}")
+else()
+  set(AURORA_SCALEOUT_SIM_BIN
+      "${AURORA_ROOT}/build/obj_dir_simd4_u64_rf2e2/aurora_sim_simd4_u64_rf2e2")
+endif()
 set(AURORA_SCALAR_SIM "" CACHE FILEPATH
     "Path to the opt-in scalar-export aurora_sim (optional)")
 if(AURORA_SCALAR_SIM)
@@ -1578,6 +1691,14 @@ if(AURORA_TMU_SLICES_SIM)
   set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_TMU_SLICES_SIM}")
 else()
   set(AURORA_TMU_SLICES_SIM_BIN "${AURORA_ROOT}/build/obj_dir_tmu4/aurora_sim")
+endif()
+# G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication simulator.
+set(AURORA_PHYS_TMU_SIM "" CACHE FILEPATH
+    "Path to the opt-in physical 4-TMU aurora_sim (optional)")
+if(AURORA_PHYS_TMU_SIM)
+  set(AURORA_PHYS_TMU_SIM_BIN "${AURORA_PHYS_TMU_SIM}")
+else()
+  set(AURORA_PHYS_TMU_SIM_BIN "${AURORA_ROOT}/build/obj_dir_phys_tmu/aurora_sim")
 endif()
 # G6.6q.3 opt-in shared read-only L0 texture cache simulator (layered over the
 # shared L1T hierarchy; default build combines it with four requester slices).
@@ -1648,8 +1769,10 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic
-  shader_bda shader_bda_breadth shader_bda_atomic shader_subgroup_vote shader_subgroup_arith
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graphs
+  shader_bda_atomics shader_bda_ptr_ops shader_subgroup_vote shader_subgroup_arith shader_subgroup_ext16
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
@@ -1868,6 +1991,28 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(rfwave_sim_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+  # A3.4c opt-in scale-out completion: physical multi-scheduler SIMD,
+  # 64/128-entry banked RF/collector policy, dedicated scalar/uniform scheduler
+  # + 64+ uniform file and wave64/v2-L corpus. Config/model/unit rows always
+  # run; the full-RTL row skips 77 when the opt-in simulator is absent.
+  add_test(NAME scaleout_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.ScaleOutSpec")
+  set_tests_properties(scaleout_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1800)
+  add_test(NAME scaleout_model
+    COMMAND Python3::Interpreter -m unittest tests.test_scaleout)
+  set_tests_properties(scaleout_model PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    ENVIRONMENT "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}")
+  add_test(NAME scaleout_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_scaleout_sim.py"
+            --sim "${AURORA_SCALEOUT_SIM_BIN}"
+            --default-sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(scaleout_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # A3.2 opt-in scalar/uniform datapath and export bus differential: exact
   # scalar corpus and export ring/evidence vs the emulator, host mode/malformed
   # rejection, disabled-bus fault 8, default-build rejection and two-warp
@@ -2021,6 +2166,41 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(atspr_opt_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4d 48-bit/four-level Vaiommu, hardware A/D, nested two-stage and
+  # scanout directed Verilator/model differential. Skips (77) without Verilator.
+  add_test(NAME vaiommu_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/vaiommu/run_vaiommu.py"
+            --skip-if-missing)
+  set_tests_properties(vaiommu_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4d extended ATS/PRI transport/response queue/abort differential.
+  add_test(NAME atspri_vai_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/vaiommu/run_atspri_vai.py"
+            --skip-if-missing)
+  set_tests_properties(atspri_vai_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4d full-RTL window/integration check (default build verifies the free
+  # window reads zero/ignores writes; opt-in build verifies CAP/Sv48/A-D/
+  # scanout/fence through the top memory arbiter).
+  add_test(NAME vaiommu_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_vaiommu_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(vaiommu_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME vaiommu_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_vaiommu_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_vaiommu/aurora_sim"
+            --skip-if-missing)
+  set_tests_properties(vaiommu_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G4.4.4a bounded cross-engine coherent I/O invalidation/fence coordinator
   # directed Verilator bench (`CohIoCoordinator`): host window, ordered
@@ -2182,6 +2362,44 @@ if(Python3_Interpreter_FOUND)
     COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_a1c_engine_sim.py"
             --sim "${AURORA_SIM_BIN}")
   set_tests_properties(a1c_engines_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.2 protected multi-queue doorbell / multi-vector MSI-X full-RTL
+  # differential (ownership/generation/fault isolation, routing/masking/
+  # coalescing/recovery/negative matrix). Skips (77) without the simulator.
+  add_test(NAME g72_iso_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g72_iso_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(g72_iso_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.3/S7.5 NVM/root-of-trust persistence and extended service /
+  # telemetry front-end full-RTL differential (power-cut boot recovery,
+  # anti-rollback, NVM erase/info, NVM/TELEM ownership/capability/recovery).
+  add_test(NAME g73_nvm_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g73_nvm_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(g73_nvm_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.4 scatter-gather multi-ring hardware CQ writer/DMA exact model/RTL
+  # differential (independent rings, ordering/abort/overflow/IRQ/wipe/reset).
+  add_test(NAME cq_sg_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_cq_sg_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(cq_sg_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.5 scoped mid-DRAW graphics checkpoint full-RTL differential
+  # (raster/early-Z -> fragment stage boundary, resume and pixel-exact colour).
+  add_test(NAME preempt_gfx_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_preempt_gfx_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(preempt_gfx_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
@@ -2491,6 +2709,43 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME memctl_rtl
     COMMAND "${AURORA_ROOT}/tests/memctl/run.sh")
   set_tests_properties(memctl_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.1 opt-in multi-outstanding bank-aware controller standalone RTL bench
+  # (four banks/slots, refresh/aging/fairness, random reference, JSON calib).
+  add_test(NAME memctl_multi_rtl
+    COMMAND "${AURORA_ROOT}/tests/memctl/run.sh" --multi)
+  set_tests_properties(memctl_multi_rtl PROPERTIES
+    TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.4 opt-in write-back L1D standalone benches (64 B and 128 B line
+  # variants: dirty tracking, eviction/atomic/flush writeback, counters).
+  add_test(NAME l1_wb_rtl
+    COMMAND "${AURORA_ROOT}/tests/l1/run_wb.sh" all)
+  set_tests_properties(l1_wb_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
+  # S5.x independent Python/contract model rows.
+  add_test(NAME memfabric_model
+    COMMAND ${CMAKE_COMMAND} -E env
+            "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}:${AURORA_ROOT}/tests"
+            "$<TARGET_FILE:Python3::Interpreter>" -m unittest tests.test_memfabric_model)
+  add_test(NAME coh_io_fabric_model
+    COMMAND ${CMAKE_COMMAND} -E env
+            "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}:${AURORA_ROOT}/tests"
+            "$<TARGET_FILE:Python3::Interpreter>" -m unittest tests.test_coh_io_model)
+  # S5.x coarse memfabric window/functional rows: default probe (windows
+  # absent/read zero) and opt-in AURORA_MEMFABRIC=1 full-RTL differential.
+  add_test(NAME memfabric_probe_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memfabric_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(memfabric_probe_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME memfabric_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_memfabric_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_memfabric/aurora_sim_memfabric"
+            --expect-opt-in --skip-if-missing)
+  set_tests_properties(memfabric_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Host MMIO default (capability bit0=0, window reads zero) and opt-in
   # (validated control + integrated L2/controller kernel differential) rows.
   add_test(NAME memctl_mmio_rtl
@@ -2925,6 +3180,36 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Batch 14 P1/P2 render breadth partial renderArea/load-store/resolve and
+  # P3 robustness2 host/RTL differential rows (skip 77 without AURORA_SIM).
+  add_test(NAME render_breadth_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_render_breadth_rtl.py"
+            "$<TARGET_FILE:test_render_breadth>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/render_breadth")
+  set_tests_properties(render_breadth_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME robustness2_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_robustness2_rtl.py"
+            "$<TARGET_FILE:test_robustness2>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/robustness2")
+  set_tests_properties(robustness2_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME dynamic_state_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}" "$<TARGET_FILE:test_dynamic_state>")
+  set_tests_properties(dynamic_state_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.9g.2 multi-subpass render passes with bounded input-attachment
   # sampling, preserve attachments and per-subpass secondary command buffers:
   # inline-vs-secondary and RefBackend-vs-RTL byte-exact pixels; skips (77)
@@ -2957,7 +3242,7 @@ if(Python3_Interpreter_FOUND)
                        indexed_rtl earlyz_rtl hiz_rtl earlyz_stencil_rtl
                        hiz_multi_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl sample_shading_rtl rop_v2_rtl mrt_rtl
-                       mrt_msaa_rtl indirect_rtl PROPERTIES
+                       mrt_msaa_rtl indirect_rtl dynamic_state_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
@@ -3041,6 +3326,12 @@ if(Python3_Interpreter_FOUND)
   # configuration rejection, standalone directed/randomized slice bench, and
   # the raw full-RTL differential (two warps rotating through all four requester
   # slots; skip 77 when the opt-in simulator is absent).
+  # Batch 14 X5: deterministic TextureCache efficiency/bandwidth stress.
+  add_test(NAME texture_cache_bandwidth_rtl
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_bw.sh")
+  set_tests_properties(texture_cache_bandwidth_rtl PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
   add_test(NAME texture_tmu_slices_config
     COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
             "testOnly aurora.TmuSliceSpec")
@@ -3057,6 +3348,37 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
             --sim "${AURORA_TMU_SLICES_SIM_BIN}")
   set_tests_properties(texture_tmu_slices_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.9g/rptmux 8-requester shared cache scale-out benches: L1T plus the L0
+  # texture and L0 instruction wrappers (wide 2-CU / multi-requester; default
+  # 4-port profile and contracts unchanged).
+  add_test(NAME texture_shared_l1t_scale8_rtl
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_shared8.sh")
+  set_tests_properties(texture_shared_l1t_scale8_rtl PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+
+  # G6.9g/rptmux physical 4-TMU/SM sampler replication: config contract,
+  # standalone four-sampler/arbiter bench and top-level raw differential
+  # against the same emulator output (TMU_SLICE per-slot == per-TMU counters).
+  add_test(NAME texture_tmu_physical_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.TmuPhysicalSpec")
+  set_tests_properties(texture_tmu_physical_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1200)
+  add_test(NAME texture_tmu_physical_unit
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_physical.sh")
+  set_tests_properties(texture_tmu_physical_unit PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
+  add_test(NAME texture_tmu_physical_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_slices_sim.py"
+            --sim "${AURORA_PHYS_TMU_SIM_BIN}")
+  set_tests_properties(texture_tmu_physical_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 
@@ -3157,6 +3479,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/astc_rtl")
   set_tests_properties(texture_astc_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # Batch 14 X1: bounded Vulkan ASTC HDR SFLOAT 2D surface (format queries,
+  # transfer/readback, nearest draw, loud negative matrix) on RefBackend vs RTL.
+  add_test(NAME texture_astc_hdr_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_astc_hdr_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/astc_hdr_rtl")
+  set_tests_properties(texture_astc_hdr_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
@@ -3279,7 +3614,9 @@ if(Python3_Interpreter_FOUND)
   # the existing aurora_sim script interface and skips (77) if absent.
   add_library(aurora_driver_shim STATIC
     "${AURORA_ROOT}/sw/driver/src/aurora_shim.c"
-    "${AURORA_ROOT}/sw/driver/src/aurora_shim_sim.c")
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim_sim.c"
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim_v3.c"
+    "${AURORA_ROOT}/sw/driver/src/aurora_uapi.c")
   target_include_directories(aurora_driver_shim PUBLIC
     "${AURORA_ROOT}/sw/driver/include"
     "${AURORA_ROOT}/sw/driver/src")

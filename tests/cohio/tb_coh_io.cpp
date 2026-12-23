@@ -33,6 +33,15 @@ static bool prevL2Req = false;
 static int l2Requests = 0;
 static std::vector<uint64_t> l2RequestCycles;
 static uint64_t l2AckCycles = 0;
+// S5.2 fabric-snoop extension responder (fabricMode/snoopAddr/snoopReq/ack).
+static bool fabricMode = false;
+static uint64_t snoopAddr = 0;
+static int snoopDelay = 2;
+static bool snoopPending = false;
+static uint64_t snoopAt = 0;
+static bool prevSnoopReq = false;
+static int snoopRequests = 0;
+static std::vector<uint64_t> snoopRequestCycles;
 
 static void check(bool cond, const char *what) {
   checks++;
@@ -55,6 +64,9 @@ static void clearCombinationalInputs() {
   dut->io_mstAck = 0;
   dut->io_l2FlushAck = 0;
   dut->io_l2Active = l2Active ? 1 : 0;
+  dut->io_fabricMode = fabricMode ? 1 : 0;
+  dut->io_snoopAddr = snoopAddr;
+  dut->io_snoopAck = 0;
 }
 
 // One clock: drive acknowledgements, sample combinational dispatch/flush
@@ -63,6 +75,9 @@ static void tick() {
   dut->io_mstAck = 0;
   dut->io_l2FlushAck = 0;
   dut->io_l2Active = l2Active ? 1 : 0;
+  dut->io_fabricMode = fabricMode ? 1 : 0;
+  dut->io_snoopAddr = snoopAddr;
+  dut->io_snoopAck = 0;
   dut->eval();
 
   // Master ack is a one-cycle pulse after the configured delay while the
@@ -91,6 +106,22 @@ static void tick() {
     l2AckCycles = cycles;
     dut->eval();
   }
+  // Fabric line-snoop responder: acknowledge after snoopDelay cycles while
+  // the coordinator holds snoopReq in sSnoop.
+  bool snoopReq = dut->io_snoopReq;
+  if (snoopReq && !prevSnoopReq) {
+    snoopRequests++;
+    snoopRequestCycles.push_back(cycles);
+    if (snoopDelay >= 0) {
+      snoopPending = true;
+      snoopAt = cycles + (uint64_t)snoopDelay;
+    }
+  }
+  bool sendSnoop = snoopReq && snoopPending && cycles >= snoopAt;
+  if (sendSnoop) {
+    dut->io_snoopAck = 1;
+    dut->eval();
+  }
 
   if (dut->io_mstStart) {
     Event e;
@@ -115,6 +146,13 @@ static void tick() {
     l2Pending = false;
   }
   prevL2Req = l2Req;
+  if (sendSnoop) {
+    snoopPending = false;
+  }
+  if (!snoopReq && !sendSnoop) {
+    snoopPending = false;
+  }
+  prevSnoopReq = snoopReq;
 
   dut->clock = 1;
   dut->eval();
@@ -186,6 +224,9 @@ static void resetDut() {
   dut->io_mstAck = 0;
   dut->io_l2FlushAck = 0;
   dut->io_l2Active = 1;
+  dut->io_fabricMode = 0;
+  dut->io_snoopAddr = 0;
+  dut->io_snoopAck = 0;
   for (int i = 0; i < 4; i++) {
     dut->clock = 0;
     dut->eval();
@@ -205,6 +246,13 @@ static void resetDut() {
   for (int i = 0; i < 4; i++) ackEnabled[i] = true;
   l2Active = true;
   l2Delay = 3;
+  fabricMode = false;
+  snoopAddr = 0;
+  snoopDelay = 2;
+  snoopPending = false;
+  prevSnoopReq = false;
+  snoopRequests = 0;
+  snoopRequestCycles.clear();
 }
 
 static void setFaults(int code, int master, int domain, int cmd,
@@ -511,6 +559,74 @@ int main(int argc, char **argv) {
   wr(IRQ, 1 | (1 << 8));
   check(readReg(IRQ) == 1 && dut->io_irq == 0,
         "IRQ W1C clear");
+
+  // 12. S5.2 cohFabric line SNOOP extension: ordered L2 clean request (via
+  // the top aperture, not l2FlushReq) before per-device shootdown, alignment
+  // fault, and cmd 3 still rejected when fabric mode is off.
+  {
+    events.clear();
+    l2RequestCycles.clear();
+    l2Requests = 0;
+    snoopRequests = 0;
+    snoopRequestCycles.clear();
+    fabricMode = true;
+    snoopAddr = 0x00401000ull;
+    snoopDelay = 3;
+    uint32_t comp_pre = readReg(COMPLETED);
+    uint32_t inv_pre = readReg(INV);
+    uint32_t flush_pre = readReg(FLUSH);
+    uint32_t fence_pre = readReg(FENCE);
+    uint32_t ack_cp_pre = readReg(ACK_CP);
+    uint32_t ack_cu_pre = readReg(ACK_CU);
+    uint32_t ack_mcu_pre = readReg(ACK_MCU);
+    uint32_t ack_dma_pre = readReg(ACK_DMA);
+    doorbell(3, 2, 20, 0x5, 0, 64, 0);  // snoop, CP + MCU only
+    check(runUntil([&]() { return readReg(COMPLETED) == comp_pre + 1; }, 400,
+                   "fabric snoop completion"), "fabric snoop completes");
+    check(snoopRequests == 1 && snoopRequestCycles.size() == 1,
+          "fabric snoop pulsed one L2 clean request");
+    check(l2Requests == 0, "fabric snoop uses line aperture not full flush");
+    check(snoopRequestCycles[0] <= events[0].cycle,
+          "fabric snoop L2 clean/ack precedes participant shootdown");
+    check(events.size() == 2 && events[0].sel == 0 && events[0].cmd == 3 &&
+          events[1].sel == 2 && events[1].cmd == 3,
+          "fabric snoop per-device mask CP then MCU");
+    check(readReg(ACK_CP) == ack_cp_pre + 1 &&
+          readReg(ACK_CU) == ack_cu_pre &&
+          readReg(ACK_MCU) == ack_mcu_pre + 1 &&
+          readReg(ACK_DMA) == ack_dma_pre,
+          "fabric snoop per-device ack counters");
+    check(readReg(INV) == inv_pre && readReg(FLUSH) == flush_pre &&
+          readReg(FENCE) == fence_pre,
+          "fabric snoop does not increment invalidate/flush/fence counters");
+    check((readReg(LAST_COMP) >> 8 & 3) == 3,
+          "fabric snoop completion command field");
+    wr(IRQ, 3 | (1 << 8) | (1 << 9));
+
+    // Misaligned snoop line address rejects loudly code 9 with no traffic.
+    snoopAddr = 0x00401004ull;
+    uint32_t tail_pre = readReg(QSEQ) & 0xff;
+    uint32_t faults_pre = readReg(FAULTS);
+    wr(DESC, makeDesc(3, 2, 21, 0xf));
+    wr(DOORBELL, 1);
+    check((readReg(LAST_FAULT) & 0xff) == 9 &&
+          ((readReg(LAST_FAULT) >> 26) & 1) == 1,
+          "misaligned snoop fault code 9 terminal");
+    check(readReg(QCOUNT) == 0 && (readReg(QSEQ) & 0xff) == tail_pre &&
+          readReg(FAULTS) == faults_pre + 1,
+          "misaligned snoop rejects without queue movement");
+    wr(IRQ, 3 | (1 << 8) | (1 << 9));
+
+    // With fabric mode clear cmd 3 is again the unsupported-command fault.
+    fabricMode = false;
+    doorbell(3, 2, 22, 0xf, 0, 64, 0);
+    check((readReg(LAST_FAULT) & 0xff) == 4,
+          "cmd 3 unsupported when fabric mode off");
+    check(readReg(COMPLETED) == comp_pre + 1,
+          "cmd 3 fabric-off reject emits no completion");
+    wr(IRQ, 3 | (1 << 8) | (1 << 9));
+    fabricMode = true;
+  }
 
   check((readReg(STATUS) & 0x04) == 0x04, "final idle status");
   std::printf("%s coh_io_tb: %d checks, %d failures, %llu cycles\n",
