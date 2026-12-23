@@ -1762,10 +1762,6 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX volume descriptors cannot be arrayed or cube");
         }
-        if (astc_hdr_f16) {
-            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX ASTC HDR RGBA16F is not supported for volumes");
-        }
         if (compressed) {
             if (astc_hdr_f16) {
                 if (!tex::is_astc_hdr_f16_volume_format(format)) {

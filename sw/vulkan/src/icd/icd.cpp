@@ -4162,11 +4162,12 @@ VkResult resolve_indirect_dispatch(VkDevice_T* device, const Cmd& cmd,
 // ---------------------------------------------------------------------------
 
 VkViewport effective_viewport(const Cmd& cmd) {
-    return cmd.viewport;
+    return cmd.has_graphics_snapshot ? cmd.graphics.viewport : cmd.viewport;
 }
 
 VkRect2D effective_scissor(const Cmd& cmd) {
-    VkRect2D sc = cmd.scissor;
+    VkRect2D sc = cmd.has_graphics_snapshot ? cmd.graphics.scissor
+                                            : cmd.scissor;
     if (!cmd.has_render_area) return sc;
     const int64_t x0 = std::max<int64_t>(sc.offset.x, cmd.render_area.offset.x);
     const int64_t y0 = std::max<int64_t>(sc.offset.y, cmd.render_area.offset.y);

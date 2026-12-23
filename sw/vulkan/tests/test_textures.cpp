@@ -1942,9 +1942,16 @@ bool test_integer(Ctx& ctx, const char* out_path) {
                    VK_SUCCESS,
                "integer image colour-attachment usage rejected loudly");
         ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        VkImage int_store_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &int_store_img) ==
+                   VK_SUCCESS,
+               "integer image storage usage accepted (S6.1 packed storage)");
+        if (int_store_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, int_store_img, nullptr);
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) !=
                    VK_SUCCESS,
-               "integer image storage usage rejected loudly");
+               "integer image storage+sampled usage rejected loudly");
         ii.usage = usage;
         ii.format = VK_FORMAT_R8_UINT;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==

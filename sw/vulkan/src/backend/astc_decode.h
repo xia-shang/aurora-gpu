@@ -115,6 +115,7 @@ inline uint32_t astc_half_to_f32(uint32_t h) {
 }
 
 inline void astc_block_dims(uint32_t fmt, uint32_t* bw, uint32_t* bh) {
+    if (fmt >= 64u && fmt <= 91u) fmt = astc_hdr_f16_std_format(fmt);
     switch (fmt) {
         case 18: case 19: *bw = 6; *bh = 6; break;
         case 20: case 21: *bw = 8; *bh = 8; break;
