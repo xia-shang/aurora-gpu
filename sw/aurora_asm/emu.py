@@ -2095,30 +2095,20 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip count {mips} exceeds the 4096-level "
                          "ladder (max 13)")
-        if astc_hdr_f16:
-            if (filt != 0 or (flags & ((1 << 0) | (1 << 1) |
-                                       (1 << 6) | (1 << 7) | (1 << 27) |
-                                       (1 << 31))) != 0 or
-                    mips > 1 or txl or aniso_code != 0 or
-                    layer_count_raw != 0):
-                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                             "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D TEX/TEX.GRAD/TLD only and no "
-                             "sRGB/compare/aniso/profile/array/cube flags")
         if mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
         if astc_hdr_f16:
-            if (filt != 0 or mips > 1 or txl or grad or aniso_code != 0 or
+            if (filt != 0 or mips > 1 or txl or
                     (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
                               (1 << 27) | (1 << 31))) != 0 or
-                    (not volume and layer_count_raw != 0)):
+                    aniso_code != 0 or (not volume and layer_count_raw != 0)):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D/volume TEX/TLD only and no "
-                             "sRGB/trilinear/compare/aniso/array/cube/profile "
-                             "flags")
+                             "one mip level, 2D/volume TEX/TEX.GRAD/TLD only "
+                             "and no sRGB/trilinear/compare/aniso/array/cube/"
+                             "profile flags")
         # Bits 28..30 (volume flag + W address mode) are valid only for
         # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
         # validated above.  Older descriptors keep the strict 0..27 contract.

@@ -3782,16 +3782,6 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16F;
                     expect_name = "RGBA16F";
                     break;
-                case aurora::BindingSlot::StorageFormat::Rgba8Uint:
-                    expect_format = VK_FORMAT_R8G8B8A8_UINT;
-                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UINT;
-                    expect_name = "RGBA8_UINT";
-                    break;
-                case aurora::BindingSlot::StorageFormat::Rgba8Sint:
-                    expect_format = VK_FORMAT_R8G8B8A8_SINT;
-                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_SINT;
-                    expect_name = "RGBA8_SINT";
-                    break;
                 case aurora::BindingSlot::StorageFormat::R32Sfloat:
                     expect_format = VK_FORMAT_R32_SFLOAT;
                     fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SFLOAT;
@@ -22204,7 +22194,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             return;
         }
         const bool depth_image = is_depth_image_format(img->info.format);
-        const bool storage_only = is_storage_only_format(img->info.format);
+        const bool storage_only = is_storage_only_format(img->info.format) &&
+            !is_integer_sampled_format(img->info.format);
         const bool layouts_ok = storage_only
             ? (is_storage_image_layout(ib.oldLayout) &&
                is_storage_image_layout(ib.newLayout))
@@ -22324,7 +22315,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
             return;
         }
         const bool depth_image = is_depth_image_format(img->info.format);
-        const bool storage_only = is_storage_only_format(img->info.format);
+        const bool storage_only = is_storage_only_format(img->info.format) &&
+            !is_integer_sampled_format(img->info.format);
         const bool layouts_ok = storage_only
             ? (is_storage_image_layout(ib.oldLayout) &&
                is_storage_image_layout(ib.newLayout))

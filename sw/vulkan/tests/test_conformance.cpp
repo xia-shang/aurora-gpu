@@ -273,8 +273,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
                s8.storagePushConstant8 == VK_FALSE,
            "16/8-bit push-constant features false");
     EXPECT(r2.nullDescriptor == VK_TRUE &&
-               r2.robustBufferAccess2 == VK_FALSE &&
-               r2.robustImageAccess2 == VK_FALSE,
+               r2.robustBufferAccess2 == VK_TRUE &&
+               r2.robustImageAccess2 == VK_TRUE,
            "robustness2 feature consistency");
     EXPECT(v12.shaderSubgroupExtendedTypes == VK_FALSE,
            "subgroup extended types feature false");
@@ -772,7 +772,7 @@ const VkFormat kUnsupported[] = {
     VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK,
     VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
-    VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+    VK_FORMAT_R32G32_SFLOAT,
     VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT,
     VK_FORMAT_R8_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R32G32_SINT,
 };
@@ -1137,8 +1137,9 @@ bool test_create_negative_matrix(Ctx& ctx) {
          8, 8, 2, 1, 1, one, 0, sampled);
     fail("3D numeric colour rejected", VK_IMAGE_TYPE_3D,
          VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 2, 1, 1, one, 0, sampled);
-    fail("storage R32F rejected", VK_IMAGE_TYPE_2D, VK_FORMAT_R32_SFLOAT,
-         8, 8, 1, 1, 1, one, 0, VK_IMAGE_USAGE_STORAGE_BIT);
+    fail("storage RGBA32F rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 1, 1, 1, one, 0,
+         VK_IMAGE_USAGE_STORAGE_BIT);
     fail("storage RGBA8 mip2 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 2, 1, one, 0,
          VK_IMAGE_USAGE_STORAGE_BIT);

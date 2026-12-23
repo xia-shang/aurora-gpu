@@ -1814,20 +1814,6 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX ASTC HDR RGBA16F volume IDs 78..91 require the "
                      "volume flag");
     }
-    if (astc_hdr_f16) {
-        const uint32_t bad_flags =
-            abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
-            abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
-            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
-        if (filter != 0 || (flags & bad_flags) != 0 ||
-            (mip_count_raw > 1) || op == aisa::tex::TXL || grad_op ||
-            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
-            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                         "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D/volume TEX/TLD only and no sRGB/"
-                         "trilinear/compare/aniso/array/cube/profile flags");
-        }
-    }
     if (cube) {
         if (width != height) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1886,16 +1872,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t bad_flags =
             abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
             abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
-            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_VOLUME |
-            abi::TEXTURE_FLAG_ASTC_HDR;
-        if (arrayed || cube || volume || filter != 0 ||
-            (flags & bad_flags) != 0 || mips > 1 ||
-            op == aisa::tex::TXL || aniso_code != 0 ||
-            layer_count_raw != 0) {
+            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
+        if (filter != 0 || (flags & bad_flags) != 0 ||
+            (mip_count_raw > 1) || op == aisa::tex::TXL ||
+            aniso_code != 0 || (!volume && layer_count_raw != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D TEX/TEX.GRAD/TLD only and no "
-                         "sRGB/compare/aniso/profile/array/cube flags");
+                         "mip level, 2D/volume TEX/TEX.GRAD/TLD only and no "
+                         "sRGB/trilinear/compare/aniso/array/cube/profile "
+                         "flags");
         }
     }
     if (mip_stride != 0 && (mip_stride % 4) != 0) {

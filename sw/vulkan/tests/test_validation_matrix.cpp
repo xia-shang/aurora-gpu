@@ -131,7 +131,7 @@ bool test_device_and_queries(Ctx& ctx) {
         EXPECT(f.geometryShader == VK_FALSE &&
                    f.tessellationShader == VK_FALSE &&
                    f.shaderFloat64 == VK_FALSE &&
-                   f.shaderInt16 == VK_FALSE &&
+                   f.shaderInt16 == VK_TRUE &&
                    f.sparseBinding == VK_FALSE &&
                    f.shaderStorageImageExtendedFormats == VK_TRUE,
                "feature query reports implemented/unsupported core features "

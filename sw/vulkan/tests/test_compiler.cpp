@@ -721,12 +721,12 @@ void test_buffer_device_address() {
 
     // Batch-14 K3 breadth: PhysicalStorageBuffer atomics, pointer graphs
     // (pointer phi/select/convert) and barriers compile with explicit words.
-    const std::string aspv = std::string(AURORA_SPV_DIR) + "/bda_atomic.spv";
-    aurora::CompileResult atom = compile_file(aspv, narrow);
-    CHECK(atom.ok, error_text(atom).c_str());
-    if (atom.ok) {
-        CHECK(atom.listing.find("ATOM") != std::string::npos &&
-                  atom.listing.find("CTRL.7") != std::string::npos,
+    const std::string k3_aspv = std::string(AURORA_SPV_DIR) + "/bda_atomic.spv";
+    aurora::CompileResult k3_atom = compile_file(k3_aspv, narrow);
+    CHECK(k3_atom.ok, error_text(k3_atom).c_str());
+    if (k3_atom.ok) {
+        CHECK(k3_atom.listing.find("ATOM") != std::string::npos &&
+                  k3_atom.listing.find("CTRL.7") != std::string::npos,
               "BDA atomic emits ATOM plus the BDA guard TRAP");
     }
     for (const char* name : {"bda_graph.spv", "bda_select.spv",
@@ -735,13 +735,14 @@ void test_buffer_device_address() {
             compile_file(std::string(AURORA_SPV_DIR) + "/" + name, narrow);
         CHECK(br.ok, (std::string(name) + ": " + error_text(br)).c_str());
     }
-    aurora::CompileResult ga =
+    aurora::CompileResult k3_ga =
         compile_file(std::string(AURORA_SPV_DIR) + "/bda_atomics_k3.spv", narrow);
-    if (ga.ok) {
-        CHECK(ga.listing.find("ATOM") != std::string::npos &&
-                  ga.listing.find("MEMBAR") != std::string::npos &&
-                  ga.listing.find("BAR.SYNC") != std::string::npos,
+    if (k3_ga.ok) {
+        CHECK(k3_ga.listing.find("ATOM") != std::string::npos &&
+                  k3_ga.listing.find("MEMBAR") != std::string::npos &&
+                  k3_ga.listing.find("BAR.SYNC") != std::string::npos,
               "BDA atomics/barriers emit ATOM + MEMBAR + BAR.SYNC");
+    }
     // S6.3: PhysicalStorageBuffer atomics, pointer graphs/loops and
     // comparison/difference/pointer-arithmetic ops compile in wide and
     // narrow modes; null/misaligned runtime guards stay active.
@@ -1221,7 +1222,7 @@ void test_storage_image_g5xc() {
         aurora::CompileResult bad =
             aurora::compile_spirv(badblob.data(), badblob.size());
         CHECK(!bad.ok, "unsigned selector on R32_SINT rejected");
-        CHECK(bad.error.find("R32_SINT storage images") != std::string::npos,
+        CHECK(bad.error.find("unsigned image atomic opcode") != std::string::npos,
               "R32_SINT atomic rejection names the signed op matrix");
     }
     // S6.1 packed RGBA8 integer formats: metadata/lowering and negatives.

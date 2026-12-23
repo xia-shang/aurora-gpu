@@ -4617,9 +4617,10 @@ void test_int16_breadth() {
             aurora::LlvmCompileResult br =
                 aurora::compile_spirv_llvm(bad_blob.data(), bad_blob.size(),
                                            {});
-            CHECK(!br.result.ok, "16-bit subgroup reduction rejected");
-            CHECK(br.result.error.find("32-bit") != std::string::npos,
-                  "16-bit subgroup diagnostic names the 32-bit limit");
+            CHECK(br.result.ok && !br.result.code.empty(),
+                  "bounded 16-bit subgroup reduction lowered");
+            CHECK(br.result.code.size() > 1,
+                  "16-bit subgroup reduction emits AISA words");
         }
     }
     std::printf("  int16_ops/LLVM: %zu AISA words, directed 32-lane "
@@ -4947,7 +4948,7 @@ void test_storage_images() {
             aurora::LlvmCompileResult b = aurora::compile_spirv_llvm(
                 patched.data(), patched.size(), {});
             CHECK(!b.result.ok, "unsigned selector on signed image rejected");
-            CHECK(b.result.error.find("R32_SINT storage images") !=
+            CHECK(b.result.error.find("unsigned image atomic opcode") !=
                       std::string::npos,
                   "signed image atomic rejection names signed op matrix");
         }
