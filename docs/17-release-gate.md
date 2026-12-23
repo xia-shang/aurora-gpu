@@ -394,7 +394,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `vulkan-ctest-legacy` | V5 | legacy | `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`; not scored |
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
 | `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5 recorded-table timing evidence exists; offline v5 adds event-queue structural traces, but full gem5 cache-event integration, coherence/DRAM protocol and generalization remain open |
-| `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (74 product files, legacy excluded) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
+| `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (82 product files, legacy excluded) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
 | `release-bundle` | V5 | core | deterministic manifest + archive digests verified twice; SKIP (77) on dirty tree; `--verify-twice --skip-if-dirty` |
 | `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`) |
 | `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN` or `aurora_sim`; no conformance claim |
