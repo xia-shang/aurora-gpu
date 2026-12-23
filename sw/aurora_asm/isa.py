@@ -72,7 +72,7 @@ __all__ = [
     "SHIFT_L_RC", "SHIFT_L_TYP", "SHIFT_L_IMM32", "SHIFT_L_PE", "SHIFT_L_PI",
     "SHIFT_L_PRED", "SHIFT_L_SCOPE", "SHIFT_L_ROUND", "SHIFT_L_CACHEOP",
     "SHIFT_L_FLAGS", "SHIFT_L_ABSNEG", "SHIFT_L_AUX",
-    "LongInstruction", "encode_long", "decode_long", "is_long_word",
+    "parse_gpr8", "parse_ur8", "LongInstruction", "encode_long", "decode_long", "is_long_word",
     "long_words", "LongOpInfo", "ALL_LONG_OP_INFOS", "LONG_MNEMONICS",
     "LONG_OPINFO_BY_KEY", "lookup_long_mnemonic",
     "long_opinfo_for_instruction", "disasm_long",
@@ -639,9 +639,11 @@ def decode_long(lo: int, hi: int) -> LongInstruction:
 # ---------------------------------------------------------------------------
 
 _GPR_RE = re.compile(r"^[Rr]([0-9]|[1-5][0-9]|6[0-3])$")
+_GPR8_RE = re.compile(r"^[Rr](0|[1-9][0-9]?|1[01][0-9]|12[0-7])$")
 _UR_RE = re.compile(r"^[Uu][Rr]([0-9]|1[0-5])$")
+_UR8_RE = re.compile(r"^[Uu][Rr](0|[1-9][0-9]?|1[01][0-9]|12[0-7])$")
 _PRED_RE = re.compile(r"^[Pp]([0-7])$")
-_VREG_RE = re.compile(r"^[Vv]([0-9]|1[0-5])$")
+_VREG_RE = re.compile(r"^[Vv]([0-9]|[12][0-9]|3[01])$")
 
 
 def parse_gpr(text: str) -> int:
@@ -653,12 +655,21 @@ def parse_gpr(text: str) -> int:
     return int(m.group(1))
 
 
+def parse_gpr8(text: str) -> int:
+    """Parse ``R0``..``R127`` for the 8-bit v2-L register fields."""
+    text = text.strip()
+    m = _GPR8_RE.match(text)
+    if not m:
+        raise ValueError(f"expected a GPR R0..R127, got {text!r}")
+    return int(m.group(1))
+
+
 def parse_vreg(text: str) -> int:
-    """Parse ``V0``..``V15`` into the base GPR index ``4n``."""
+    """Parse ``V0``..``V31`` into the base GPR index ``4n``."""
     text = text.strip()
     m = _VREG_RE.match(text)
     if not m:
-        raise ValueError(f"expected a vector register V0..V15, got {text!r}")
+        raise ValueError(f"expected a vector register V0..V31, got {text!r}")
     return int(m.group(1)) * 4
 
 
@@ -668,6 +679,15 @@ def parse_ur(text: str) -> int:
     m = _UR_RE.match(text)
     if not m:
         raise ValueError(f"expected a uniform register UR0..UR15, got {text!r}")
+    return int(m.group(1))
+
+
+def parse_ur8(text: str) -> int:
+    """Parse ``UR0``..``UR127`` into an 8-bit uniform-register index."""
+    text = text.strip()
+    m = _UR8_RE.match(text)
+    if not m:
+        raise ValueError(f"expected a uniform register UR0..UR127, got {text!r}")
     return int(m.group(1))
 
 
@@ -1644,6 +1664,9 @@ G8_RD = _o("gpr8", "rd")
 G8_RA = _o("gpr8", "ra")
 G8_RB = _o("gpr8", "rb")
 G8_RA_PAIR = _o("gpr8_pair", "ra")
+U8_RD = _o("ur8", "rd")
+U8_RA = _o("ur8", "ra")
+U8_RB = _o("ur8", "rb")
 V_RD = _o("vreg", "rd")
 V_RA = _o("vreg", "ra")
 V_RB = _o("vreg", "rb")
@@ -1716,8 +1739,42 @@ for _scope in range(3):
                   "imm32 offset",
         ))
 
+_LONG_UNIFORM_INFOS: list[LongOpInfo] = [
+    LongOpInfo("UMOV.S32", V2L_CLASS_UNIFORM, 0, (U8_RD, IMM32), typ=0,
+               predicable=False,
+               notes="64+ uniform file immediate move (UR0 stays zero)"),
+    LongOpInfo("UADD.S32", V2L_CLASS_UNIFORM, 1, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform 32-bit add once per warp"),
+    LongOpInfo("USUB.S32", V2L_CLASS_UNIFORM, 2, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform 32-bit subtract once per warp"),
+    LongOpInfo("UAND.S32", V2L_CLASS_UNIFORM, 3, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform 32-bit bitwise AND"),
+    LongOpInfo("UOR.S32", V2L_CLASS_UNIFORM, 4, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform 32-bit bitwise OR"),
+    LongOpInfo("UXOR.S32", V2L_CLASS_UNIFORM, 5, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform 32-bit bitwise XOR"),
+    LongOpInfo("USHL.S32", V2L_CLASS_UNIFORM, 6, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform logical left shift (low 5 bits)"),
+    LongOpInfo("USHR.S32", V2L_CLASS_UNIFORM, 7, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform logical right shift (low 5 bits)"),
+    LongOpInfo("USAR.S32", V2L_CLASS_UNIFORM, 8, (U8_RD, U8_RA, U8_RB),
+               typ=0, predicable=False,
+               notes="uniform arithmetic right shift (low 5 bits)"),
+    LongOpInfo("UCOPY.S32", V2L_CLASS_UNIFORM, 9, (U8_RD, U8_RA),
+               typ=0, predicable=False,
+               notes="copy a 64+ uniform register to another uniform register"),
+]
+
 ALL_LONG_OP_INFOS: tuple[LongOpInfo, ...] = tuple(
-    _LONG_ALU_INFOS + _LONG_MEM_INFOS + _LONG_VECTOR_INFOS
+    _LONG_ALU_INFOS + _LONG_MEM_INFOS + _LONG_VECTOR_INFOS +
+    _LONG_UNIFORM_INFOS
 )
 
 LONG_MNEMONICS: dict[str, LongOpInfo] = {}
@@ -2016,6 +2073,8 @@ def _format_long_operand(inst: LongInstruction, opnd: Operand) -> str | None:
         return format_gpr(int(getattr(inst, opnd.role)))
     if kind == "vreg":
         return format_vreg(int(getattr(inst, opnd.role)))
+    if kind == "ur8":
+        return f"UR{int(getattr(inst, opnd.role))}"
     if kind == "mem_g32":
         return _format_mem(inst, format_gpr(inst.ra), inst.simm32)
     if kind == "imm32":

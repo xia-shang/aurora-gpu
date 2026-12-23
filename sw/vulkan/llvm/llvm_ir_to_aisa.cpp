@@ -1595,6 +1595,16 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     };
 
     // ----- subgroup / warp primitives (SPIR-V GroupNonUniform) ------------
+    if (opts_.wave64 &&
+        (name == "@aurora.subgroup_elect" ||
+         name == "@aurora.subgroup_all_equal" ||
+         name == "@aurora.subgroup_ballot" ||
+         name == "@aurora.subgroup_broadcast_first" ||
+         name == "@aurora.subgroup_reduce")) {
+        return fail("LLVM backend: " + name +
+                    " is unsupported in the bounded wave64 target (requires "
+                    "a 64-bit lane mask; use wave32 or vote/shuffle/local_id)");
+    }
     if (name == "@aurora.subgroup_all" || name == "@aurora.subgroup_any") {
         if (args.size() != 1)
             return fail("LLVM backend: subgroup_all/any expects 1 argument");
@@ -1883,9 +1893,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_s2r(kScratchA, aisa::SR_NTID_Z));
         b_.emit(aisa::make_alu(aisa::alu::IMUL, rd, rd, kScratchA,
                                aisa::TYP_U32));
-        b_.emit(aisa::make_alu_imm(aisa::alu::IADD, rd, rd, 31,
+        const int32_t bias = opts_.wave64 ? 63 : 31;
+        const uint8_t shift = opts_.wave64 ? 6 : 5;
+        b_.emit(aisa::make_alu_imm(aisa::alu::IADD, rd, rd, bias,
                                    aisa::TYP_U32));
-        b_.emit(aisa::make_alu_imm(aisa::alu::SHR, rd, rd, 5,
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHR, rd, rd, shift,
                                    aisa::TYP_U32));
         vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
         return true;
@@ -1958,7 +1970,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         int rd = alloc_regs(1);
         if (rd < 0) return false;
         b_.emit(aisa::make_s2r(rd, aisa::SR_WARPGID));
-        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 5));
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd,
+                                   opts_.wave64 ? 6 : 5));
         b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_LANEID));
         b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, kImplScratch0));
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};

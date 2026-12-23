@@ -94,8 +94,11 @@ class RfCollectorUnit(val banks: Int, val entries: Int, val roles: Int = 9,
   require(entries == 1 || entries == 2 || entries == 4,
     "entries must be 1, 2 or 4")
   require(roles >= 1 && roles <= 16)
-  require(gprs == 32 || gprs == 64, "RfCollectorUnit gprs must be 32 or 64")
+  require(gprs == 32 || gprs == 64 || gprs == 128,
+    "RfCollectorUnit gprs must be 32, 64 or 128")
   require(lanes == 32 || lanes == 64, "RfCollectorUnit lanes must be 32 or 64")
+  require(gprs == 32 || banks > 1,
+    "64/128-GPR RfCollectorUnit requires banked RF")
   val gprBits = math.max(1, log2Ceil(gprs))
   val entryBits = log2Ceil(entries)
   val io = IO(new Bundle {
@@ -319,6 +322,8 @@ class RfLongInst extends Bundle {
 
 object RfLongInst {
   val CLS_ALU = 0
+  val CLS_MEM = 2
+  val CLS_UNIFORM = 7
   val CLS_VECTOR = 9
   val ALU_ADD = 0
   val ALU_SUB = 1
@@ -330,6 +335,23 @@ object RfLongInst {
   val VEC_AND = 3
   val VEC_OR = 4
   val VEC_XOR = 5
+  /** v2-L uniform-class opcodes (UR0..UR_{c.uregs-1}). */
+  val UNI_MOV = 0
+  val UNI_ADD = 1
+  val UNI_SUB = 2
+  val UNI_AND = 3
+  val UNI_OR = 4
+  val UNI_XOR = 5
+  val UNI_SHL = 6
+  val UNI_SHR = 7
+  val UNI_SAR = 8
+  val UNI_COPY = 9
+  /** v2-L 128-bit memory ops and scoped order flags. */
+  val MEM_VLD = 0
+  val MEM_VST = 1
+  val MEM_ORDER_RELAXED = 0
+  val MEM_ORDER_ACQ = 1
+  val MEM_ORDER_REL = 2
   /** True when a 64-bit fetch word carries the v2-L escape + 0x3f marker. */
   def isLongWord(word: UInt): Bool =
     word(63, 60) === 7.U && word(59, 54) === "h3f".U
@@ -367,7 +389,8 @@ class RfWaveCollectorUnit(val banks: Int, val entries: Int,
   require(entries == 1 || entries == 2 || entries == 4,
     "entries must be 1, 2 or 4")
   require(roles >= 1 && roles <= 16)
-  require(gprs == 64, "RfWaveCollectorUnit models 64 GPRs/lane")
+  require(gprs == 64 || gprs == 128,
+    "RfWaveCollectorUnit models 64 or 128 GPRs/lane")
   require(lanes == 64, "RfWaveCollectorUnit models 64 lanes/wave")
   val gprBits = log2Ceil(gprs)
   val laneBits = log2Ceil(lanes)

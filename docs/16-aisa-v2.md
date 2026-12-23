@@ -1330,10 +1330,34 @@ generates the expected windows, the standalone C++ interpreter matches all 25
 vectors, and the native gem5 L0 gate runs them with `--strict` (§9.3).  No RTL
 was changed or is claimed.
 
-**Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/UNIFORM/SYSTEM
-classes, `round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
+**Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/SYSTEM classes,
+`round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
 128-bit atomics and a separate vector file are spec-only.  ELF integration,
 per-thread PCs and the remaining misnamed classes remain open G1/G2 items.
+
+**A3.4c opt-in scale-out extension (64/128-GPR RF, wave64 memory/uniform).**
+The frozen v2-L class-2 `VLD.128`/`VST.128` memory forms now execute in the
+opt-in RTL `SIMTCore` path as well as the reference models: 16-byte-aligned
+64-bit base pair + signed imm32, `.RELAXED`/`.ACQ` load and
+`.RELAXED`/`.REL` store orders, CTA/GPU/SYS scope validation, four-register
+aligned vector destination/source on the existing bounded 128-bit global
+memory LSU path, misalignment fault 2 and page-bounds fault 3.  The opt-in
+UNIFORM class (`AURORA_UNIFORM_SCHED=1` with `uregs=64|128`) implements
+`UMOV.S32` (imm32) and uniform ALU `UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR`
+plus `UCOPY.S32` (`UR0..UR127`, `UR0` hardwired zero) once per warp through
+the dedicated `UniformScheduler`; these words remain opt-in and loud fault 1
+in the default profile/71-way emulator configuration.  The 8-bit v2-L
+register fields accept `R0..R127` under the opt-in 128-GPR profile (vector
+view `V0..V31`, base `<= 124`); the default 32/64-GPR profiles retain their
+existing `R0..R31`/`R0..R63` bounds and invalid indices fault code 1.  The
+emulator adds `lanes=32|64`, `gprs=32|64|128`, `uniform_regs=16|64|128`
+parameters; the C++ RefBackend executes compiled v1 wave64 kernels with
+64-bit lane masks and `Kernel.lanes=64` but rejects v2-L long words loudly
+(no long memory/uniform execution in RefBackend).  The `wave64=true`
+`CompileOptions` target emits v1 register instructions with 64-lane
+`local_invocation_index`/`num_subgroups` math and rejects wide subgroup
+primitives that require a 64-bit lane mask; no v2-L compiler lowering is
+claimed.  `%lanemask`/warp ballot destinations remain 32-bit (low 32 lanes).
 
 **Distinct G2.10 128-bit global memory contract.** In addition to the v2-L
 16-byte-instruction `VLD.128`/`VST.128` reference slice above, the AISA v1

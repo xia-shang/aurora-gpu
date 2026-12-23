@@ -159,6 +159,7 @@ CU_SOURCES=(
   "$SCALA/ComputeUnit.scala"
   "$SCALA/RegisterFile.scala"
   "$SCALA/SIMTCore.scala"
+  "$SCALA/MultiSimtCore.scala"
   "$SCALA/Scheduler.scala"
   "$SCALA/ALU.scala"
   "$SCALA/FPU.scala"

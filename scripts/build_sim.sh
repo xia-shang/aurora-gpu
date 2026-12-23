@@ -82,12 +82,20 @@
 # bounded scalar export bus into build/rtl-scalar, build/rtl-blocks-scalar and
 # build/obj_dir_scalar/aurora_sim_scalar (default unchanged; separate profile,
 # rejected with other opt-in profiles).
-# AURORA_RF_GPRS=64 and AURORA_RF_WAVE64=1 build the A3.4b opt-in bounded
-# 64-GPR/lane physical RF and wave64 execution profile (requires a banked RF,
-# e.g. AURORA_RF_BANKS=2 AURORA_OP_COLLECTOR_ENTRIES=2; separate
+# AURORA_RF_GPRS=64|128 and AURORA_RF_WAVE64=1 build the A3.4b/A3.4c opt-in
+# bounded 64/128-GPR/lane physical RF and wave64 execution profile (requires
+# a banked RF, e.g. AURORA_RF_BANKS=2 AURORA_OP_COLLECTOR_ENTRIES=2; separate
 # rtl/obj/block directories, optional combination with AURORA_SCHEDULERS).
-# Unsupported combinations (gprs not 32/64, wave64 without gprs=64, or a
-# 64-GPR/wave64 build without banked RF) reject loudly.
+# AURORA_SCHED_SIMD=1 (with AURORA_SCHEDULERS=2|4 and AURORA_WARPS equal to
+# the scheduler count) builds the A3.4c physical multi-scheduler SIMD wrapper
+# (one SIMTCore slice per scheduler, shared-port routers, cross-slice
+# barriers/abort) and AURORA_UNIFORM_SCHED=1 with AURORA_UNIFORM_REGS=64|128
+# builds the dedicated scalar/uniform scheduler and 64/128-entry uniform file;
+# both use separate scale-out rtl/obj/block directories and may combine with
+# the banked RF/collector/wave64 profile. Unsupported combinations (gprs not
+# 32/64/128, wave64 without gprs=64/128, a 64/128-GPR/wave64 build without
+# banked RF, invalid uniform-register counts, or scale-out profiles combined
+# with unrelated opt-in profiles) reject loudly.
 # AURORA_SCHEDULERS=2|4 builds the A3.4a opt-in bounded multi-scheduler warp
 # shell (with AURORA_WARPS >= schedulers and divisible by it; default 2) into
 # build/rtl-sched<S>, build/rtl-blocks-sched<S> and
@@ -332,21 +340,21 @@ if [[ -z "$RF_GPRS" ]]; then
   if [[ "$RF_WAVE64" == 1 ]]; then RF_GPRS=64; else RF_GPRS=32; fi
 fi
 case "$RF_GPRS" in
-  32|64) ;;
-  *) echo "build_sim.sh: AURORA_RF_GPRS must be 32 or 64" >&2; exit 2 ;;
+  32|64|128) ;;
+  *) echo "build_sim.sh: AURORA_RF_GPRS must be 32, 64 or 128" >&2; exit 2 ;;
 esac
-if [[ "$RF_WAVE64" == 1 && "$RF_GPRS" != "64" ]]; then
-  echo "build_sim.sh: AURORA_RF_WAVE64=1 requires AURORA_RF_GPRS=64" >&2
+if [[ "$RF_WAVE64" == 1 && "$RF_GPRS" != "64" && "$RF_GPRS" != "128" ]]; then
+  echo "build_sim.sh: AURORA_RF_WAVE64=1 requires AURORA_RF_GPRS=64 or 128" >&2
   exit 2
 fi
-if [[ "$RF_GPRS" == "64" && "$RF_BANKS" == "1" ]]; then
-  echo "build_sim.sh: AURORA_RF_GPRS=64 requires banked RF (AURORA_RF_BANKS=2|4|8)" >&2
+if [[ "$RF_GPRS" != "32" && "$RF_BANKS" == "1" ]]; then
+  echo "build_sim.sh: AURORA_RF_GPRS=$RF_GPRS requires banked RF (AURORA_RF_BANKS=2|4|8)" >&2
   exit 2
 fi
-if [[ "$RF_WAVE64" == "1" || "$RF_GPRS" == "64" ]]; then
+if [[ "$RF_WAVE64" == "1" || "$RF_GPRS" == "64" || "$RF_GPRS" == "128" ]]; then
   case "${AURORA_USE_MMU:-0}" in
     1|true|TRUE|yes|YES)
-      echo "build_sim.sh: 64-GPR/wave64 RF profile does not support AURORA_USE_MMU=1 (classic MMU fetch path)" >&2
+      echo "build_sim.sh: 64/128-GPR/wave64 RF profile does not support AURORA_USE_MMU=1 (classic MMU fetch path)" >&2
       exit 2 ;;
   esac
 fi
@@ -388,6 +396,67 @@ case "$L1_LINE" in
   *) echo "build_sim.sh: AURORA_L1_LINE must be 64 or 128 (got '$L1_LINE')" >&2; exit 2 ;;
 esac
 export AURORA_L1_LINE="$L1_LINE"
+# A3.4c opt-in dedicated scalar/uniform scheduler + 64+ uniform file and
+# physical multi-scheduler SIMD issue profiles. Separate opt-in build
+# directories preserve the default profile; they may combine with the banked
+# RF/operand-collector/64-GPR/wave64 profile and with each other, and reject
+# unrelated opt-in profiles loudly.
+UNIFORM_SCHED=0
+case "${AURORA_UNIFORM_SCHED:-0}" in
+  1|true|TRUE|yes|YES) UNIFORM_SCHED=1; export AURORA_UNIFORM_SCHED=1 ;;
+  0|false|FALSE|no|NO|"") UNIFORM_SCHED=0; export AURORA_UNIFORM_SCHED=0 ;;
+  *) echo "build_sim.sh: AURORA_UNIFORM_SCHED must be 0 or 1" >&2; exit 2 ;;
+esac
+UNIFORM_REGS="${AURORA_UNIFORM_REGS:-}"
+if [[ -z "$UNIFORM_REGS" ]]; then
+  if [[ "$UNIFORM_SCHED" == 1 ]]; then UNIFORM_REGS=64; else UNIFORM_REGS=16; fi
+fi
+case "$UNIFORM_REGS" in
+  16|64|128) ;;
+  *) echo "build_sim.sh: AURORA_UNIFORM_REGS must be 16, 64 or 128" >&2; exit 2 ;;
+esac
+if [[ "$UNIFORM_SCHED" == 0 && "$UNIFORM_REGS" != "16" ]]; then
+  echo "build_sim.sh: AURORA_UNIFORM_REGS=$UNIFORM_REGS requires AURORA_UNIFORM_SCHED=1" >&2
+  exit 2
+fi
+if [[ "$UNIFORM_SCHED" == 1 && "$UNIFORM_REGS" == "16" ]]; then
+  echo "build_sim.sh: AURORA_UNIFORM_SCHED=1 requires AURORA_UNIFORM_REGS=64 or 128" >&2
+  exit 2
+fi
+export AURORA_UNIFORM_REGS="$UNIFORM_REGS"
+SCHED_SIMD=0
+case "${AURORA_SCHED_SIMD:-0}" in
+  1|true|TRUE|yes|YES) SCHED_SIMD=1; export AURORA_SCHED_SIMD=1 ;;
+  0|false|FALSE|no|NO|"") SCHED_SIMD=0; export AURORA_SCHED_SIMD=0 ;;
+  *) echo "build_sim.sh: AURORA_SCHED_SIMD must be 0 or 1" >&2; exit 2 ;;
+esac
+SCALE_OUT=0
+if [[ "$UNIFORM_SCHED" == 1 || "$SCHED_SIMD" == 1 ]]; then SCALE_OUT=1; fi
+if [[ "$SCHED_SIMD" == 1 ]]; then
+  if [[ "$SCHEDULERS" != "2" && "$SCHEDULERS" != "4" ]]; then
+    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_SCHEDULERS=2 or 4" >&2
+    exit 2
+  fi
+  if [[ -n "${AURORA_WARPS:-}" && "$SCHED_WARPS" != "$SCHEDULERS" ]]; then
+    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_WARPS == AURORA_SCHEDULERS (one physical warp per slice; got $SCHED_WARPS vs $SCHEDULERS)" >&2
+    exit 2
+  fi
+  if [[ -z "${AURORA_WARPS:-}" ]]; then
+    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_WARPS=$SCHEDULERS (one physical warp per slice)" >&2
+    exit 2
+  fi
+fi
+if [[ "$UNIFORM_SCHED" == 1 && "$SCHED_PROFILE" == 1 && "$SCHED_SIMD" != 1 ]]; then
+  echo "build_sim.sh: AURORA_UNIFORM_SCHED with AURORA_SCHEDULERS>1 requires AURORA_SCHED_SIMD=1 (physical slices)" >&2
+  exit 2
+fi
+case "${AURORA_USE_MMU:-0}" in
+  1|true|TRUE|yes|YES)
+    if [[ "$SCALE_OUT" == 1 ]]; then
+      echo "build_sim.sh: scale-out profiles do not support AURORA_USE_MMU=1" >&2
+      exit 2
+    fi ;;
+esac
 SF_ACTIVE=0
 case "${AURORA_SECTOR_FILL:-0}" in
   1|true|TRUE|yes|YES) SF_ACTIVE=1 ;;
@@ -407,6 +476,14 @@ if [[ "$L2X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_M
 fi
 if [[ "$RF_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$MCU_SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1  || "$TEX_MMU" == 1) ]]; then
   echo "build_sim.sh: the RF bank/collector/64-GPR/wave64 profile is a separate opt-in build; do not combine AURORA_RF_BANKS/AURORA_OP_COLLECTOR_ENTRIES/AURORA_RF_GPRS/AURORA_RF_WAVE64 with WIDE/MMA/SHARED_*/MCU_SHARED_MMU/ROP_WIDE/TLB_INV/COH_IO/TMU_SLICES" >&2
+  exit 2
+fi
+if [[ "$SCALE_OUT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$MCU_SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$SHARED_L0I_HIER" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$ATS_PRI" == 1 || "$SCALAR_EXPORT" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$L1_X_PROFILE" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 || "$WEAK_MEM" == 1 ) ]]; then
+  echo "build_sim.sh: A3.4c scale-out profiles (AURORA_SCHED_SIMD/AURORA_UNIFORM_SCHED) are separate opt-in builds; combine them only with the banked RF/operand-collector/64-GPR/wave64 and scheduler profile" >&2
+  exit 2
+fi
+if [[ "$SCALE_OUT" == 1 && "$SCHED_PROFILE" == 1 && "$SCHED_SIMD" == 0 ]]; then
+  echo "build_sim.sh: AURORA_SCHEDULERS>1 with A3.4c profiles requires AURORA_SCHED_SIMD=1" >&2
   exit 2
 fi
 if [[ "$WIDE_SIM" == 1 && "$MMA_SIM" == 1 ]]; then
@@ -690,6 +767,32 @@ elif [[ "$MMA_SIM" == 1 ]]; then
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
+elif [[ "$SCALE_OUT" == 1 ]]; then
+  # A3.4c opt-in physical multi-scheduler SIMD / dedicated scalar-uniform
+  # profile, optionally combined with the banked RF/collector/wave64 profile.
+  SCALE_TAG="scale"
+  if [[ "$SCHED_SIMD" == 1 ]]; then SCALE_TAG="simd${SCHEDULERS}"; elif [[ "$UNIFORM_SCHED" == 1 ]]; then SCALE_TAG="uniform"; fi
+  if [[ "$UNIFORM_SCHED" == 1 && "$SCHED_SIMD" == 1 ]]; then SCALE_TAG="${SCALE_TAG}-u${UNIFORM_REGS}"; fi
+  if [[ "$RF_PROFILE" == 1 ]]; then
+    if [[ "$RF_WAVE" == 1 ]]; then
+      SCALE_TAG="${SCALE_TAG}-rf-g${RF_GPRS}"
+      if [[ "$RF_WAVE64" == 1 ]]; then SCALE_TAG="${SCALE_TAG}w64"; fi
+      SCALE_TAG="${SCALE_TAG}b${RF_BANKS}e${RF_ENTRIES}"
+    else
+      SCALE_TAG="${SCALE_TAG}-rf${RF_BANKS}e${RF_ENTRIES}"
+    fi
+  fi
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-${SCALE_TAG}}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_${SCALE_TAG//-/_}}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-${SCALE_TAG}}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_${SCALE_TAG//-/_}}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  if [[ "$RF_WAVE64" == 1 ]]; then OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"; fi
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0} -DAURORA_SCALE_OUT=1"
+  if [[ "$SCHED_PROFILE" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_SCHED_SHELL=1"; fi
+  if [[ "$RF_WAVE" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_RF_WAVE=1"; fi
+  if [[ "$UNIFORM_SCHED" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_UNIFORM_SCHED=1"; fi
 elif [[ "$SCHED_PROFILE" == 1 ]]; then
   # A3.4a opt-in bounded multi-scheduler warp shell profile, optionally
   # combined with the banked RF/operand collector (or A3.4b 64-GPR/wave64 RF)
@@ -809,7 +912,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I shared_l0i_hier=$SHARED_L0I_HIER weak_mem=$WEAK_MEM coh_io=$COH_IO ats_pri=$ATS_PRI l1x=$L1_X_PROFILE(line=$L1_LINE sf=$SF_ACTIVE) tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e,gprs=${RF_GPRS},wave64=${RF_WAVE64}) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM sched=$SCHEDULERS(${SCHED_WARPS:-2}w) shared_mmu=$SHARED_MMU mcu_shared_mmu=$MCU_SHARED_MMU tex_mmu=$TEX_MMU shared_l1t=$SHARED_L1T shared_l0t=$SHARED_L0T shared_l0i=$SHARED_L0I shared_l0i_hier=$SHARED_L0I_HIER weak_mem=$WEAK_MEM coh_io=$COH_IO ats_pri=$ATS_PRI l1x=$L1_X_PROFILE(line=$L1_LINE sf=$SF_ACTIVE) tmu_slices=$TMU_SLICES rop_wide=$ROP_WIDE rop_atom=$ROP_ATOM tlb_inv=$TLB_INV scalar=$SCALAR_EXPORT mma=$MMA_SIM rf=$RF_PROFILE(${RF_BANKS}b/${RF_ENTRIES}e,gprs=${RF_GPRS},wave64=${RF_WAVE64}) scale=$SCALE_OUT(simd=$SCHED_SIMD u=$UNIFORM_SCHED/${UNIFORM_REGS}) l2x=$L2X_PROFILE(line=$L2_LINE comp=$L2_COMP side=$L2_SIDE) monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

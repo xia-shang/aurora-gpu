@@ -338,6 +338,29 @@ case class AuroraConfig(
       combinations (useMmu, scalarExport, MMA fragment unit, 32-lane-only
       paths) are rejected loudly at configuration/elaboration time. */
     rfWave64: Boolean = false,
+    /** A3.4c opt-in dedicated scalar/uniform scheduler and 64+ uniform
+      * register profile (`AURORA_UNIFORM_SCHED=1`, separate build profile).
+      * When true the per-warp uniform file may have `uregs=64` or 128 entries
+      * (addressed by the v2-L UNIFORM class and UR0..UR63/UR127 scope), and
+      * class-4/v2-L uniform/export instructions are routed to one dedicated
+      * scalar/uniform scheduler per CU with its own round-robin/GTO issue
+      * port, conflict tracking and export-bus handshake. It may be combined
+      * with banked RF/operand collector, wave64 and the physical multi-
+      * scheduler profile; it is a separate profile from legacy scalarExport
+      * and is unsupported with useMmu. Default false preserves every
+      * checked-in cycle/ABI contract and the 16-entry uniform file. */
+    uniformScheduler: Boolean = false,
+    /** A3.4c opt-in physical 4-scheduler SIMD issue profile
+      * (`AURORA_SCHED_SIMD=1`, separate build profile). When true the CU
+      * elaborates one physical [[SIMTCore]] execution slice per scheduler
+      * context (`schedulers` in {2,4}; `warpsPerCU == schedulers`, one
+      * resident warp per slice), each with its own fetch/decode/issue state,
+      * scoreboard, banked-RF/operand collector and SIMD datapath. A wrapper
+      * arbitrates the shared instruction/data/shared/tex ports and coordinates
+      * cross-scheduler barriers and faults. Unsupported combinations reject
+      * loudly; default false keeps the legacy single shared issue slot and
+      * every cycle contract unchanged. */
+    schedulerSimd: Boolean = false,
     /** A3.2 opt-in scalar/uniform datapath and scalar export bus
       * (`AURORA_SCALAR_EXPORT=1`, separate profile/build directories). Default
       * false leaves the legacy core, host map and every checked-in cycle
@@ -394,7 +417,10 @@ case class AuroraConfig(
   require(numCU % clusterCUs == 0, "numCU must be a multiple of clusterCUs")
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes == 32 || lanes == 64, "lanes must be 32 or 64 (wave32 default or opt-in wave64)")
-  require(gprs == 32 || gprs == 64, "gprs must be 32 or 64 (32 default or opt-in 64-GPR physical RF)")
+  require(gprs == 32 || gprs == 64 || gprs == 128,
+    "gprs must be 32, 64 or 128 (32 default or opt-in 64/128-GPR physical RF)")
+  require(uregs == 16 || uregs == 64 || uregs == 128,
+    "uregs must be 16, 64 or 128 (16 default or opt-in 64+ uniform file)")
   require(lanes % sublanes == 0)
   require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
@@ -550,13 +576,39 @@ case class AuroraConfig(
   require(rfWave64 == (lanes == 64),
     "rfWave64 selects 64-lane wave64 execution and requires lanes=64 (and vice versa)")
   require(gprs == 32 || rfBanks > 1,
-    "64-GPR physical RF (gprs=64) requires banked RF (rfBanks > 1)")
-  require(!rfWave64 || (gprs == 64 && rfBanks > 1),
-    "rfWave64 requires gprs=64 and banked RF (rfBanks > 1)")
+    "64/128-GPR physical RF requires banked RF (rfBanks > 1)")
+  require(!rfWave64 || ((gprs == 64 || gprs == 128) && rfBanks > 1),
+    "rfWave64 requires gprs=64/128 and banked RF (rfBanks > 1)")
   require(gprs == 32 || !useMmu,
-    "64-GPR/wave64 RF profile does not support useMmu (classic MMU fetch path is incompatible)")
+    "64/128-GPR/wave64 RF profile does not support useMmu (classic MMU fetch path is incompatible)")
   require(!rfWave64 || !useMMA,
     "rfWave64 does not support useMMA (32-lane MMA fragment unit is incompatible)")
+  require(gprs < 128 || !useMMA,
+    "128-GPR physical RF does not support useMMA (32-lane fragment unit is incompatible)")
+  require(!schedulerSimd || (schedulers == 2 || schedulers == 4),
+    "schedulerSimd requires schedulers=2 or 4 (physical SIMD issue slices)")
+  require(!schedulerSimd || warpsPerCU == schedulers,
+    "schedulerSimd requires warpsPerCU == schedulers (one resident warp per physical slice)")
+  require(!schedulerSimd || !useMmu,
+    "schedulerSimd does not support useMmu (bounded physical-address profile)")
+  require(!schedulerSimd || tmuSlices == 1,
+    "schedulerSimd requires tmuSlices=1 (single shared texture requester port)")
+  require(!uniformScheduler || !useMmu,
+    "uniformScheduler does not support useMmu")
+  require(!uniformScheduler || tmuSlices == 1,
+    "uniformScheduler requires tmuSlices=1 (single shared texture requester port)")
+  require(!uniformScheduler || !scalarExport,
+    "uniformScheduler and legacy scalarExport are separate opt-in profiles")
+  require(uregs == 16 || uniformScheduler,
+    "64/128-entry uniform file requires uniformScheduler=true")
+  require(!uniformScheduler || uregs >= 64,
+    "uniformScheduler requires a 64/128-entry uniform file (uregs=64 or 128)")
+  require(!uniformScheduler || schedulers == 1 || schedulerSimd,
+    "uniformScheduler requires schedulers=1 or schedulerSimd for multiple scheduler contexts")
+  require(!schedulerSimd || !weakMemory,
+    "schedulerSimd is a separate profile; unsupported with weakMemory")
+  require(!uniformScheduler || !weakMemory,
+    "uniformScheduler is a separate profile; unsupported with weakMemory")
   require(operandCollectorEntries == 0 || rfBanks > 1,
     "operandCollectorEntries requires rfBanks > 1")
   require(operandCollectorEntries == 0 || !useMmu,
@@ -581,6 +633,10 @@ case class AuroraConfig(
     * and/or 64-lane wave64). Default builds return false and elaborate no
     * optional RF-wave evidence ports or 128-bit fetch state. */
   def rfExtended: Boolean = gprs > 32 || rfWave64
+  /** A3.4c: combined scalar/uniform datapath is enabled by either profile. */
+  def scalarOn: Boolean = scalarExport || uniformScheduler
+  /** A3.4c: physical multi-scheduler SIMD or dedicated uniform wrapper. */
+  def scaleOutWrapper: Boolean = schedulerSimd || uniformScheduler
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

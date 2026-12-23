@@ -116,6 +116,14 @@ object SimConfig {
     val simRfGprs = sys.env.get("AURORA_RF_GPRS").map(_.toInt)
       .getOrElse(if (simRfWave64) 64 else 32)
     val simLanes = if (simRfWave64) 64 else 32
+    // A3.4c opt-in dedicated scalar/uniform scheduler + 64+ uniform file.
+    val simUniformScheduler = sys.env.get("AURORA_UNIFORM_SCHED")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUregs = sys.env.get("AURORA_UNIFORM_REGS").map(_.toInt)
+      .getOrElse(if (simUniformScheduler) 64 else 16)
+    // A3.4c opt-in physical 4-scheduler SIMD issue profile.
+    val simSchedulerSimd = sys.env.get("AURORA_SCHED_SIMD")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
     // A3.2 opt-in scalar/uniform datapath and export bus profile
     // (`AURORA_SCALAR_EXPORT=1`, separate rtl/blocks/obj directories).
     val simScalarExport = sys.env.get("AURORA_SCALAR_EXPORT")
@@ -217,6 +225,9 @@ object SimConfig {
       lanes = simLanes, gprs = simRfGprs, rfWave64 = simRfWave64,
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
+      uniformScheduler = simUniformScheduler,
+      uregs = simUregs,
+      schedulerSimd = simSchedulerSimd,
       useMmu = simUseMmu,
       sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri,
       mcuSharedMmu = simMcuSharedMmu,

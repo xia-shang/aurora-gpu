@@ -1538,6 +1538,14 @@ endif()
 # A3.2 opt-in scalar/uniform datapath and export-bus sim (separate directory;
 # build with AURORA_SCALAR_EXPORT=1 JOBS=2 scripts/build_sim.sh). The
 # differential row skips 77 when the opt-in model is absent.
+set(AURORA_SCALEOUT_SIM "" CACHE FILEPATH
+    "Path to the A3.4c opt-in scale-out aurora_sim (optional)")
+if(AURORA_SCALEOUT_SIM)
+  set(AURORA_SCALEOUT_SIM_BIN "${AURORA_SCALEOUT_SIM}")
+else()
+  set(AURORA_SCALEOUT_SIM_BIN
+      "${AURORA_ROOT}/build/obj_dir_simd4_u64_rf2e2/aurora_sim_simd4_u64_rf2e2")
+endif()
 set(AURORA_SCALAR_SIM "" CACHE FILEPATH
     "Path to the opt-in scalar-export aurora_sim (optional)")
 if(AURORA_SCALAR_SIM)
@@ -1866,6 +1874,28 @@ if(Python3_Interpreter_FOUND)
             --sim "${AURORA_RF_WAVE_SIM_BIN}"
             --default-sim "${AURORA_SIM_BIN}" --skip-if-missing)
   set_tests_properties(rfwave_sim_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+  # A3.4c opt-in scale-out completion: physical multi-scheduler SIMD,
+  # 64/128-entry banked RF/collector policy, dedicated scalar/uniform scheduler
+  # + 64+ uniform file and wave64/v2-L corpus. Config/model/unit rows always
+  # run; the full-RTL row skips 77 when the opt-in simulator is absent.
+  add_test(NAME scaleout_config
+    COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
+            "testOnly aurora.ScaleOutSpec")
+  set_tests_properties(scaleout_config PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    TIMEOUT 1800)
+  add_test(NAME scaleout_model
+    COMMAND Python3::Interpreter -m unittest tests.test_scaleout)
+  set_tests_properties(scaleout_model PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    ENVIRONMENT "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}")
+  add_test(NAME scaleout_sim_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_scaleout_sim.py"
+            --sim "${AURORA_SCALEOUT_SIM_BIN}"
+            --default-sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(scaleout_sim_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
   # A3.2 opt-in scalar/uniform datapath and export bus differential: exact

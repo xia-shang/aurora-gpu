@@ -157,11 +157,19 @@ class WarpScoreboard(val warps: Int, val countBits: Int = 2) extends Module {
     stPendingCycles := 0.U
     stMax := 0.U
   }.otherwise {
-    stDispatch := stDispatch + PopCount(io.dispatch)
-    stComplete := stComplete + PopCount(io.complete)
+    val dispatchCount: UInt = if (warps == 1)
+      Mux(io.dispatch(0), 1.U(32.W), 0.U(32.W))
+      else PopCount(io.dispatch).pad(32)
+    val completeCount: UInt = if (warps == 1)
+      Mux(io.complete(0), 1.U(32.W), 0.U(32.W))
+      else PopCount(io.complete).pad(32)
+    stDispatch := stDispatch + dispatchCount
+    stComplete := stComplete + completeCount
     stPendingCycles := stPendingCycles +
       pending.map(_.pad(32)).reduce((a, b) => (a +& b)(31, 0))
-    val pendingWarps = PopCount(pending.map(w => w =/= 0.U))
+    val pendingWarps: UInt = if (warps == 1)
+      Mux(pending(0) =/= 0.U, 1.U(8.W), 0.U(8.W))
+      else PopCount(pending.map(w => w =/= 0.U)).pad(8)
     when(pendingWarps > stMax) { stMax := pendingWarps }
   }
   io.stats.dispatches := stDispatch
@@ -351,9 +359,15 @@ class WarpSchedulerShell(val warps: Int, val schedulers: Int,
     stStallsPS := VecInit(Seq.fill(maxSchedulers)(0.U(32.W)))
   }.otherwise {
     when(io.enable) {
-      stEligible := stEligible + PopCount(io.ready)
+      val readyCount: UInt = if (warps == 1)
+        Mux(io.ready(0), 1.U(32.W), 0.U(32.W))
+        else PopCount(io.ready).pad(32)
+      stEligible := stEligible + readyCount
       for (s <- 0 until schedulers) {
-        stEligiblePS(s) := stEligiblePS(s) + PopCount(localReadyVec(s))
+        val localCount: UInt = if (perSched == 1)
+          Mux(localReadyVec(s)(0), 1.U(32.W), 0.U(32.W))
+          else PopCount(localReadyVec(s)).pad(32)
+        stEligiblePS(s) := stEligiblePS(s) + localCount
         when(localAny(s)) { stGrantsPS(s) := stGrantsPS(s) + 1.U }
         when(localAny(s) && !(io.fire && chosenSched === s.U)) {
           stStallsPS(s) := stStallsPS(s) + 1.U
