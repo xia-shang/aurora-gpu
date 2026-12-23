@@ -328,7 +328,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 1105},
+        expect={"tests": 1117},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "

@@ -52,5 +52,21 @@ class VaiommuSpec extends FunSuite {
       AuroraConfig(useMmu = true, sharedMmu = true, tlbInvalidation = true,
         atsPri = true, vaiommu = true, scalarExport = true)
     }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true, tlbInvalidation = true,
+        atsPri = true, vaiommu = true, l1LineBytes = 128)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true, tlbInvalidation = true,
+        atsPri = true, vaiommu = true, ropAtom = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true, tlbInvalidation = true,
+        atsPri = true, vaiommu = true, schedulers = 2)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true, tlbInvalidation = true,
+        atsPri = true, vaiommu = true, tmuSlices = 2)
+    }
   }
 }

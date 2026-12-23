@@ -87,6 +87,10 @@ class SharedL0ISpec extends FunSuite {
     intercept[IllegalArgumentException] {
       AuroraConfig(sharedL1t = true, sharedL0t = true, sharedHier = true)
     }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(sharedL1t = true, sharedL0t = true, sharedL0i = true,
+        sharedHier = true, sharedL0iHier = true)
+    }
   }
 
   test("negative L0I configurations and unsupported combinations are rejected loudly") {

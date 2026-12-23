@@ -29,5 +29,35 @@ class AtsPriSpec extends FunSuite {
       AuroraConfig(useMmu = true, sharedMmu = true,
         tlbInvalidation = true, atsPri = true, cohIo = true)
     }
+    // Separate-profile conflicts now reject at configuration time as well as
+    // in scripts/build_sim.sh (no silent partial profile combinations).
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, l1LineBytes = 128)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, l2LineBytes = 128)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, l2PolicySideband = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, rfBanks = 2)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, schedulers = 2)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, tmuSlices = 2)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(useMmu = true, sharedMmu = true,
+        tlbInvalidation = true, atsPri = true, ropWide = true)
+    }
   }
 }

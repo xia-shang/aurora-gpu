@@ -43,7 +43,9 @@ class MemFabricSpec extends FunSuite {
       "lsuSlots" -> (() => validMemFabric.copy(lsuSlots = 1)),
       "useMmu" -> (() => validMemFabric.copy(useMmu = true)),
       "sharedL1t" -> (() => validMemFabric.copy(sharedL1t = true)),
-      "l2Pipe" -> (() => validMemFabric.copy(l2Pipe = true)))
+      "l2Pipe" -> (() => validMemFabric.copy(l2Pipe = true)),
+      "uniformScheduler" -> (() => validMemFabric.copy(
+        uniformScheduler = true, uregs = 64)))
     for ((name, bad) <- missing) {
       val err = intercept[IllegalArgumentException] { bad() }
       assert(err.getMessage.nonEmpty, s"missing loud diagnostic for $name")

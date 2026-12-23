@@ -134,14 +134,7 @@ if [[ -z "${AURORA_VMEM_KB:-}" && ( "${AURORA_RF_WAVE64:-0}" == 1 || "${AURORA_R
 else
   ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true
 fi
-# Serialize heavy elaboration/Verilator builds across worktrees. A wide-model
-# cc1plus translation unit can peak around 12 GB RSS; concurrent builds
-# exhaust a 30 GB host and trigger the OOM killer. Wait for the shared lock.
-exec 9>"/tmp/opencode/aurora-build.lock"
-flock 9
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source "$ROOT/scripts/env.sh"
-cd "$ROOT"
 
 usage() {
   sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
@@ -366,6 +359,14 @@ if [[ "$TMU4" == 1 ]]; then export AURORA_TMU4=1; else unset AURORA_TMU4 || true
 # and every checked-in cycle contract are untouched.
 RF_BANKS="${AURORA_RF_BANKS:-1}"
 RF_ENTRIES="${AURORA_OP_COLLECTOR_ENTRIES:-0}"
+case "$RF_BANKS" in
+  1|2|4|8) ;;
+  *) echo "build_sim.sh: AURORA_RF_BANKS must be 1, 2, 4 or 8" >&2; exit 2 ;;
+esac
+case "$RF_ENTRIES" in
+  0|1|2|4) ;;
+  *) echo "build_sim.sh: AURORA_OP_COLLECTOR_ENTRIES must be 0, 1, 2 or 4" >&2; exit 2 ;;
+esac
 RF_WAVE64=0
 case "${AURORA_RF_WAVE64:-0}" in
   1|true|TRUE|yes|YES) RF_WAVE64=1 ;;
@@ -406,7 +407,13 @@ if [[ "$RF_BANKS" != "1" || "$RF_ENTRIES" != "0" || "$RF_WAVE" == 1 ]]; then RF_
 # G4.2g.2 opt-in L2 extension profile (128 B lines, compressed backing and/or
 # per-request cache-policy sideband). Separate rtl/blocks/obj directories keep
 # the default 64 B model and every checked-in cycle contract untouched.
+MEMFABRIC_ORIG_L2_LINE="${AURORA_L2_LINE:-}"
 L2_LINE="${AURORA_L2_LINE:-64}"
+case "$L2_LINE" in
+  64|128) ;;
+  *) echo "build_sim.sh: AURORA_L2_LINE must be 64 or 128 (got '$L2_LINE')" >&2; exit 2 ;;
+esac
+export AURORA_L2_LINE="$L2_LINE"
 L2_COMP=0
 L2_SIDE=0
 case "${AURORA_L2_COMP_BACKING:-0}" in
@@ -500,12 +507,12 @@ case "${AURORA_SECTOR_FILL:-0}" in
   1|true|TRUE|yes|YES) SF_ACTIVE=1 ;;
   *) SF_ACTIVE=0 ;;
 esac
-if [[ "$MEMFABRIC" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$ATS_PRI" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$L1_X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$WEAK_MEM" == 1 || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 || -n "${MEMFABRIC_ORIG_L1_LINE:-}" || -n "${AURORA_L2_LINE:-}" || -n "${AURORA_L2_COMP_BACKING:-}" || -n "${AURORA_L2_SIDEBAND:-}" || -n "${AURORA_WARPS:-}" || -n "${AURORA_NUM_CU:-}" || -n "${AURORA_CLUSTER_CUS:-}" ) ]]; then
+if [[ "$MEMFABRIC" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$PHYS_TMU" == 4 || "$UNIFORM_SCHED" == 1 || "$SCHED_SIMD" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$L1_X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$WEAK_MEM" == 1 || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 || -n "${MEMFABRIC_ORIG_L1_LINE:-}" || -n "${MEMFABRIC_ORIG_L2_LINE:-}" || -n "${AURORA_L2_COMP_BACKING:-}" || -n "${AURORA_L2_SIDEBAND:-}" || "${AURORA_USE_MMU:-0}" == 1 || "${AURORA_USE_MMU:-0}" == true || -n "${AURORA_WARPS:-}" || -n "${AURORA_NUM_CU:-}" || -n "${AURORA_CLUSTER_CUS:-}" ) ]]; then
   echo "build_sim.sh: AURORA_MEMFABRIC=1 is a separate combined coarse profile; do not combine it with other opt-in profile switches/geometry overrides" >&2
   exit 2
 fi
 if [[ "$MEMFABRIC" != 1 ]]; then
-if [[ "$L1_X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 ) ]]; then
+if [[ "$L1_X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$PHYS_TMU" == 4 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 ) ]]; then
   echo "build_sim.sh: AURORA_L1_LINE=128 is a separate opt-in L1D profile; do not combine it with WIDE/MMA/SHARED_*/ROP/TLB_INV/COH_IO/RF/TMU/SCALAR/SCHED/MCUIO/TEXMMU/MEMCTL/L2 pipe/banked/QoS profiles" >&2
   exit 2
 fi
@@ -513,7 +520,11 @@ if [[ "$L1_X_PROFILE" == 1 && "$L2_LINE" == "128" && "$SF_ACTIVE" == 1 ]]; then
   echo "build_sim.sh: AURORA_L1_LINE=128 with AURORA_L2_LINE=128 is unsupported with AURORA_SECTOR_FILL=1" >&2
   exit 2
 fi
-if [[ "$L2X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1  || "$TEX_MMU" == 1) ]]; then
+if [[ "$SF_ACTIVE" == 1 && ( "$L2_LINE" == "128" || "$L2_COMP" == 1 ) ]]; then
+  echo "build_sim.sh: AURORA_SECTOR_FILL=1 is unsupported with AURORA_L2_LINE=128 or AURORA_L2_COMP_BACKING=1 (requires 64 B uncompressed L2 path)" >&2
+  exit 2
+fi
+if [[ "$L2X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$PHYS_TMU" == 4 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$WEAK_MEM" == 1 || "$MEMFABRIC" == 1 || "$SCALE_OUT" == 1 ) ]]; then
   echo "build_sim.sh: the L2 extension profile is a separate opt-in build; do not combine AURORA_L2_LINE/AURORA_L2_COMP_BACKING/AURORA_L2_SIDEBAND with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/RF profiles" >&2
   exit 2
 fi
@@ -521,7 +532,7 @@ if [[ "$RF_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MM
   echo "build_sim.sh: the RF bank/collector/64-GPR/wave64 profile is a separate opt-in build; do not combine AURORA_RF_BANKS/AURORA_OP_COLLECTOR_ENTRIES/AURORA_RF_GPRS/AURORA_RF_WAVE64 with WIDE/MMA/SHARED_*/MCU_SHARED_MMU/ROP_WIDE/TLB_INV/COH_IO/TMU_SLICES" >&2
   exit 2
 fi
-if [[ "$SCALE_OUT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$MCU_SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$SHARED_L0I_HIER" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$ATS_PRI" == 1 || "$SCALAR_EXPORT" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$L1_X_PROFILE" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 || "$WEAK_MEM" == 1 ) ]]; then
+if [[ "$SCALE_OUT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$MCU_SHARED_MMU" == 1 || "$VAI_MMU" == 1 || "$PHYS_TMU" == 4 || "$MEMFABRIC" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$SHARED_L0I_HIER" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$ATS_PRI" == 1 || "$SCALAR_EXPORT" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$L1_X_PROFILE" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1 || "$WEAK_MEM" == 1 ) ]]; then
   echo "build_sim.sh: A3.4c scale-out profiles (AURORA_SCHED_SIMD/AURORA_UNIFORM_SCHED) are separate opt-in builds; combine them only with the banked RF/operand-collector/64-GPR/wave64 and scheduler profile" >&2
   exit 2
 fi
@@ -566,11 +577,11 @@ if [[ "$TLB_INV" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" 
   echo "build_sim.sh: AURORA_TLB_INV is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/COH_IO/RF/TMU/SCALAR profiles" >&2
   exit 2
 fi
-if [[ "$ATS_PRI" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true) ]]; then
+if [[ "$ATS_PRI" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$PHYS_TMU" == 4 || "$L1_X_PROFILE" == 1 || "$VAI_MMU" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true) ]]; then
   echo "build_sim.sh: AURORA_ATS_PRI is a separate opt-in build profile (it implies the shared MMU and TLB invalidation hierarchy); do not combine it with other opt-in profiles" >&2
   exit 2
 fi
-if [[ "$VAI_MMU" == 1 && ( "$ATS_PRI" == 1 || "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$L1_X_PROFILE" == 1 || "$WEAK_MEM" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true) ]]; then
+if [[ "$VAI_MMU" == 1 && ( "$ATS_PRI" == 1 || "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$PHYS_TMU" == 4 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$L1_X_PROFILE" == 1 || "$WEAK_MEM" == 1 || "$MEMFABRIC" == 1 || "$SCALE_OUT" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true) ]]; then
   echo "build_sim.sh: AURORA_VAIOMMU is a separate opt-in build profile (it implies shared MMU, TLB invalidation and ATS/PRI page-request/transport); do not combine it with other opt-in profiles" >&2
   exit 2
 fi
@@ -578,11 +589,15 @@ if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED
   echo "build_sim.sh: AURORA_SCALAR_EXPORT is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TLB_INV/COH_IO/TMU profiles" >&2
   exit 2
 fi
-if [[ "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1  || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1) ]]; then
+if [[ "$SHARED_L0I_HIER" == 1 && "$SHARED_HIER" == 1 ]]; then
+  echo "build_sim.sh: AURORA_SHARED_L0I_HIER=1 (private-L1I + shared-L0I) and AURORA_SHARED_HIER=1 (combined shared texture/instruction hierarchy) are separate opt-in profiles; set only one" >&2
+  exit 2
+fi
+if [[ "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1  || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1) ]]; then
   echo "build_sim.sh: AURORA_SHARED_L0I is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/SCALAR/RF/TMU/L2X/MEMCTL/sectorFill/L2 pipe profiles (or use AURORA_SHARED_HIER=1)" >&2
   exit 2
 fi
-if [[ "$PHYS_TMU" == 4 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$ROP_ATOM" == 1) ]]; then
+if [[ "$PHYS_TMU" == 4 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$L1_X_PROFILE" == 1 || "$WEAK_MEM" == 1 || "$MEMFABRIC" == 1 || "$SCALE_OUT" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$ROP_ATOM" == 1) ]]; then
   echo "build_sim.sh: AURORA_PHYS_TMU=4 is a separate opt-in profile; do not combine it with WIDE/MMA/SHARED_*/ROP_*/TLB_INV/COH_IO/SCALAR/RF/SCHED/L2X/MEMCTL/TEX_MMU profiles" >&2
   exit 2
 fi
@@ -685,15 +700,17 @@ elif [[ "$WEAK_MEM" == 1 ]]; then
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 elif [[ "$SHARED_HIER" == 1 ]]; then
+  TMU_SUFFIX=""
+  if [[ "$TMU_PROFILE" == 1 ]]; then TMU_SUFFIX="-tmu${TMU_SLICES}"; fi
   if [[ "$WIDE_SIM" == 1 ]]; then
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-hier-wide}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_hier_wide}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-hier-wide}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-hier-wide${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_hier_wide${TMU_SUFFIX//-/_}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-hier-wide${TMU_SUFFIX}}"
     JOBS="${JOBS:-1}"
   else
-    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-hier}"
-    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_hier}"
-    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-hier}"
+    RTL_DIR="${AURORA_RTL_DIR:-build/rtl-shared-hier${TMU_SUFFIX}}"
+    OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_shared_hier${TMU_SUFFIX//-/_}}"
+    BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-shared-hier${TMU_SUFFIX}}"
     JOBS="${JOBS:-2}"
   fi
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
@@ -963,6 +980,23 @@ esac
 
 # RTL paths are relative to the repository root; sbt runs from hw/.
 rtl_path() { case "$1" in /*) printf '%s' "$1" ;; *) printf 'hw/%s' "$1" ;; esac; }
+
+# ---- lock / environment ----------------------------------------------------
+# Serialize heavy elaboration/Verilator builds across worktrees. A wide-model
+# cc1plus translation unit can peak around 12 GB RSS; concurrent builds
+# exhaust a 30 GB host and trigger the OOM killer. Wait for the shared lock.
+# `AURORA_PROFILE_CHECK=1` stops after the complete profile validation and
+# directory selection above, before touching `.tools`, the lock or any build
+# tool; negative profile tests use that path to verify loud rejection without
+# blocking behind another build or creating artifacts.
+if [[ "${AURORA_PROFILE_CHECK:-0}" == "1" ]]; then
+  echo "build_sim.sh: profile OK rtl=$RTL_DIR blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" >&2
+  exit 0
+fi
+exec 9>"/tmp/opencode/aurora-build.lock"
+flock 9
+source "$ROOT/scripts/env.sh"
+cd "$ROOT"
 
 # ---- RTL generation --------------------------------------------------------
 BLOCK_ARGS=()
