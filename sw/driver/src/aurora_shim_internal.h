@@ -237,6 +237,116 @@ struct shim_msi_result {
     uint32_t fault_data;
 };
 
+struct shim_process {
+    bool used;
+    uint32_t id;
+    uint32_t context_id;
+    uint32_t owner_key;
+    uint32_t domain;
+    uint32_t generation;
+    uint32_t queue_mask;
+    uint32_t vector_mask;
+    uint32_t state_flags;
+    uint32_t fault_code;
+    uint64_t fault_addr;
+    uint64_t mmio_base;
+    uint32_t mmio_size;
+    uint64_t msi_base;
+    uint32_t msi_size;
+    uint64_t submitted;
+    uint64_t completed;
+    uint32_t mmio_regs[64];
+};
+
+struct shim_msix {
+    bool configured;
+    bool engine_enable;
+    bool fault_latched;
+    uint64_t address[8];
+    uint32_t data[8];
+    uint32_t vec_enable_mask;
+    uint32_t vec_mask;
+    uint32_t vec_pending;
+    uint32_t vec_sent;
+    uint32_t delivered[8];
+    uint32_t delivered_total;
+    uint32_t src_route;
+    uint32_t src_mask;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint64_t fault_addr;
+    uint32_t fault_data;
+    uint32_t status;
+};
+
+struct shim_nvm_slot {
+    uint32_t flags;
+    uint32_t version;
+    uint32_t length;
+    uint32_t addr;
+    uint32_t digest[8];
+    uint32_t signature[8];
+    uint32_t floor_min;
+};
+
+struct shim_nvm {
+    struct shim_nvm_slot slots[2];
+    uint32_t active_slot;
+    uint32_t floor;
+    uint32_t boot_count;
+    uint32_t update_accepted;
+    uint32_t update_rejected;
+    uint32_t downgrade_rejected;
+    uint32_t last_status;
+    uint32_t last_version;
+    uint32_t last_fault;
+    uint32_t power_cut;
+    uint32_t torn_pending;
+    uint32_t torn_slot;
+    uint32_t torn_word;
+    uint32_t torn_value;
+};
+
+struct shim_cq_ring {
+    uint64_t base;
+    uint32_t size;
+    uint32_t tail;
+    uint32_t count;
+    bool full;
+    bool irq;
+};
+
+struct shim_cq {
+    bool enable;
+    bool irq_enable;
+    bool fault_latched;
+    bool done;
+    bool aborted;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint64_t fault_addr;
+    uint32_t fault_data;
+    uint32_t ring_sel;
+    struct shim_cq_ring rings[4];
+    uint64_t sg_addr;
+    uint32_t submitted;
+    uint32_t last_latency;
+    uint32_t last_ring;
+    bool last_ring_valid;
+};
+
+struct shim_svc {
+    bool locked;
+    uint32_t owner;
+    bool auth_pending;
+    bool fault_latched;
+    uint32_t accepts, rejects, faults, auths;
+    uint32_t last_op, last_err;
+    uint32_t last_accept, last_accept_arg;
+    uint32_t last_reject, last_reject_arg;
+    uint32_t last_fault, last_auth;
+};
+
 struct shim_backend_ops {
     const char *name;
     int (*query_version)(aurora_shim *s, struct aurora_ioctl_version *out);
@@ -278,6 +388,13 @@ struct aurora_shim {
     uint32_t next_doorbell_slot;
     uint32_t next_asid;
     struct shim_msi msi;
+    uint32_t active_min_abi;
+    struct shim_process procs[4];
+    uint32_t next_process_id;
+    struct shim_msix msix;
+    struct shim_nvm nvm;
+    struct shim_cq cq;
+    struct shim_svc svc[4];
 
     int last_error;
     char last_error_string[512];
@@ -299,6 +416,15 @@ struct shim_queue *aurora_shim_live_queue(aurora_shim *s, uint32_t ctx_id,
                                           uint32_t queue_id);
 uint32_t aurora_shim_any_doorbell_armed(const aurora_shim *s);
 uint32_t aurora_shim_msi_status(const aurora_shim *s);
+
+/* ABI v3 features (implemented in aurora_shim_v3.c). */
+int aurora_shim_v3_ioctl(aurora_shim *s, uint32_t request, void *arg);
+void aurora_shim_v3_init(aurora_shim *s);
+struct shim_process *aurora_shim_proc_for_context(aurora_shim *s,
+                                                   uint32_t ctx);
+int aurora_shim_proc_check_queue(aurora_shim *s, uint32_t ctx_id,
+                                 uint32_t slot, uint32_t owner);
+void aurora_shim_v3_msix_event(aurora_shim *s, uint32_t source);
 
 /* Backend constructors/destructors. */
 const struct shim_backend_ops *aurora_shim_backend_mock(void);

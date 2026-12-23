@@ -2290,6 +2290,44 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.2 protected multi-queue doorbell / multi-vector MSI-X full-RTL
+  # differential (ownership/generation/fault isolation, routing/masking/
+  # coalescing/recovery/negative matrix). Skips (77) without the simulator.
+  add_test(NAME g72_iso_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g72_iso_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(g72_iso_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.3/S7.5 NVM/root-of-trust persistence and extended service /
+  # telemetry front-end full-RTL differential (power-cut boot recovery,
+  # anti-rollback, NVM erase/info, NVM/TELEM ownership/capability/recovery).
+  add_test(NAME g73_nvm_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g73_nvm_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(g73_nvm_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.4 scatter-gather multi-ring hardware CQ writer/DMA exact model/RTL
+  # differential (independent rings, ordering/abort/overflow/IRQ/wipe/reset).
+  add_test(NAME cq_sg_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_cq_sg_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(cq_sg_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7.4 S7.5 scoped mid-DRAW graphics checkpoint full-RTL differential
+  # (raster/early-Z -> fragment stage boundary, resume and pixel-exact colour).
+  add_test(NAME preempt_gfx_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_preempt_gfx_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(preempt_gfx_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G7.4 firmware service-split breadth: full-RTL MCU/firmware differential
   # for PM/SEC ownership/access control, one-shot authorization, isolated
   # counters/fault/domain evidence, authorized power/update integration and
@@ -3435,7 +3473,9 @@ if(Python3_Interpreter_FOUND)
   # the existing aurora_sim script interface and skips (77) if absent.
   add_library(aurora_driver_shim STATIC
     "${AURORA_ROOT}/sw/driver/src/aurora_shim.c"
-    "${AURORA_ROOT}/sw/driver/src/aurora_shim_sim.c")
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim_sim.c"
+    "${AURORA_ROOT}/sw/driver/src/aurora_shim_v3.c"
+    "${AURORA_ROOT}/sw/driver/src/aurora_uapi.c")
   target_include_directories(aurora_driver_shim PUBLIC
     "${AURORA_ROOT}/sw/driver/include"
     "${AURORA_ROOT}/sw/driver/src")

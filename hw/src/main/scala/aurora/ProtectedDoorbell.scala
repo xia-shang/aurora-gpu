@@ -94,6 +94,8 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     val irq = Output(Bool())
     /** Multi-vector unmasked pending level view. */
     val mvIrq = Output(Bool())
+    /** Scatter-gather multi-ring completion-queue IRQ level view. */
+    val cqIrq = Output(Bool())
   })
 
   private val hiCopy = ProtectedDoorbellMsi
@@ -248,6 +250,70 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   val dbOwnerBad = dbOwner =/= qOwner(dbQidIdx)
 
   val dbWdataAddr = zeroExt32(io.host.wdata)
+
+  // ------------------------------------- G7.4b scatter-gather multi-ring CQ DMA
+  // Four independent bounded completion rings accept 32-byte scatter-gather
+  // entries from device memory (ring_id, flags, dword count, source address).
+  // The engine copies the source dwords into the selected ring tail through
+  // the shared ProtectedDoorbell line master. Strict SG order is preserved;
+  // faults stop at the entry boundary, leaving earlier entries committed.
+  val cqEnable = RegInit(false.B)
+  val cqIrqEnable = RegInit(false.B)
+  val cqFaultLatched = RegInit(false.B)
+  val cqFaults = RegInit(0.U(32.W))
+  val cqLastFault = RegInit(0.U(32.W))
+  val cqFaultAddr = RegInit(0.U(c.addrBits.W))
+  val cqFaultData = RegInit(0.U(32.W))
+  val cqRingSel = RegInit(0.U(2.W))
+  val cqBase = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val cqBaseHi = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val cqCfg = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val cqTail = RegInit(VecInit(Seq.fill(4)(0.U(17.W))))
+  val cqCount = RegInit(VecInit(Seq.fill(4)(0.U(16.W))))
+  val cqFull = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val cqRingIrq = RegInit(VecInit(Seq.fill(4)(false.B)))
+  val cqSgAddrLo = RegInit(0.U(32.W))
+  val cqSgAddrHi = RegInit(0.U(32.W))
+  val cqSubmitted = RegInit(0.U(16.W))
+  val cqLastLatency = RegInit(0.U(16.W))
+  val cqListCount = RegInit(0.U(5.W))
+  val cqEntryIdx = RegInit(0.U(5.W))
+  val cqEntryWord = RegInit(0.U(4.W))
+  val cqEntryRegs = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
+  val cqCurRing = RegInit(0.U(2.W))
+  val cqCurSrc = RegInit(0.U(32.W))
+  val cqCurWords = RegInit(0.U(4.W))
+  val cqCurIrq = RegInit(false.B)
+  val cqCurAbort = RegInit(false.B)
+  val cqCopyIdx = RegInit(0.U(4.W))
+  val cqReadWord = RegInit(0.U(32.W))
+  val cqEntryStart = RegInit(0.U(32.W))
+  val cqAbortReq = RegInit(false.B)
+  val cqDone = RegInit(false.B)
+  val cqAborted = RegInit(false.B)
+  val cqLastRing = RegInit(0.U(2.W))
+  val cqLastRingValid = RegInit(false.B)
+  val cqIdle :: cqEntryReq :: cqEntryWait :: cqDecode :: cqSrcReq :: cqSrcWait :: cqDstReq :: cqDstWait :: Nil = Enum(8)
+  val cqState = RegInit(cqIdle)
+  val cqBusy = cqState =/= cqIdle
+  val cqCycleCount = RegInit(0.U(32.W))
+  cqCycleCount := cqCycleCount + 1.U
+
+  def raiseCqFault(code: Int, source: Int, ring: UInt, detail: UInt,
+                    addr: UInt, data: UInt): Unit = {
+    cqFaults := cqFaults + 1.U
+    cqFaultLatched := true.B
+    cqLastFault := Cat(detail.pad(8), ring.pad(8), source.U(8.W),
+      code.U(8.W))
+    cqFaultAddr := addr
+    cqFaultData := data
+  }
+  def stopCqList(): Unit = {
+    cqState := cqIdle
+    cqDone := false.B
+    cqAborted := false.B
+    cqAbortReq := false.B
+  }
 
   // ---------------------------------------------------------- host register writes
   when(hostWr) {
@@ -605,6 +671,277 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
           mvSrcMask := w(nSrc - 1, 0)
         }
       }
+
+      // --------------------------------- G7.4b multi-ring CQ DMA registers
+      is(HostRegs.CQ_CTL.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, 8).orR) {
+          raiseCqFault(1, 0, 0.U, 0.U, 0.U, w)
+        }.elsewhen(cqBusy) {
+          when(w(7, 5).orR || w(3, 0).orR) {
+            raiseCqFault(10, 0, 0.U, 0.U, 0.U, w)
+          }.elsewhen(w(4)) {
+            cqAbortReq := true.B
+          }
+        }.otherwise {
+          when(w(7)) {
+            cqEnable := false.B
+            cqIrqEnable := false.B
+            cqFaultLatched := false.B
+            cqFaults := 0.U
+            cqLastFault := 0.U
+            cqFaultAddr := 0.U
+            cqFaultData := 0.U
+            cqRingSel := 0.U
+            cqSgAddrLo := 0.U
+            cqSgAddrHi := 0.U
+            cqSubmitted := 0.U
+            cqLastLatency := 0.U
+            cqListCount := 0.U
+            cqEntryIdx := 0.U
+            cqEntryWord := 0.U
+            cqDone := false.B
+            cqAborted := false.B
+            cqAbortReq := false.B
+            cqLastRing := 0.U
+            cqLastRingValid := false.B
+            for (i <- 0 until 4) {
+              cqBase(i) := 0.U
+              cqBaseHi(i) := 0.U
+              cqCfg(i) := 0.U
+              cqTail(i) := 0.U
+              cqCount(i) := 0.U
+              cqFull(i) := false.B
+              cqRingIrq(i) := false.B
+            }
+          }.otherwise {
+            when(w(5)) {
+              cqTail(cqRingSel) := 0.U
+              cqCount(cqRingSel) := 0.U
+              cqFull(cqRingSel) := false.B
+              cqRingIrq(cqRingSel) := false.B
+            }
+            when(w(6)) {
+              for (i <- 0 until 4) {
+                cqTail(i) := 0.U
+                cqCount(i) := 0.U
+                cqFull(i) := false.B
+                cqRingIrq(i) := false.B
+              }
+            }
+            cqEnable := w(0)
+            cqIrqEnable := w(1)
+            when(w(2)) {
+              cqFaultLatched := false.B
+              cqLastFault := 0.U
+              cqFaultAddr := 0.U
+              cqFaultData := 0.U
+            }
+            when(w(3)) { cqRingIrq := VecInit(Seq.fill(4)(false.B)) }
+          }
+        }
+      }
+
+      is(HostRegs.CQ_RING_SEL.U(16.W)) {
+        val w = io.host.wdata
+        when(w(31, 2).orR) {
+          raiseCqFault(1, 0, 0.U, 0.U, 0.U, w)
+        }.otherwise { cqRingSel := w(1, 0) }
+      }
+
+      is(HostRegs.CQ_RING_BASE_LO.U(16.W)) {
+        when(cqBusy) {
+          raiseCqFault(10, 0, cqRingSel, 0.U, 0.U, io.host.wdata)
+        }.otherwise { cqBase(cqRingSel) := io.host.wdata }
+      }
+
+      is(HostRegs.CQ_RING_BASE_HI.U(16.W)) {
+        when(cqBusy) {
+          raiseCqFault(10, 0, cqRingSel, 0.U, 0.U, io.host.wdata)
+        }.otherwise { cqBaseHi(cqRingSel) := io.host.wdata }
+      }
+
+      is(HostRegs.CQ_RING_CFG.U(16.W)) {
+        when(cqBusy) {
+          raiseCqFault(10, 0, cqRingSel, 0.U, 0.U, io.host.wdata)
+        }.otherwise { cqCfg(cqRingSel) := io.host.wdata }
+      }
+
+      is(HostRegs.CQ_SG_ADDR_LO.U(16.W)) {
+        when(cqBusy) {
+          raiseCqFault(10, 0, 0.U, 0.U, 0.U, io.host.wdata)
+        }.otherwise { cqSgAddrLo := io.host.wdata }
+      }
+
+      is(HostRegs.CQ_SG_ADDR_HI.U(16.W)) {
+        when(cqBusy) {
+          raiseCqFault(10, 0, 0.U, 0.U, 0.U, io.host.wdata)
+        }.otherwise { cqSgAddrHi := io.host.wdata }
+      }
+
+      is(HostRegs.CQ_SG_CTL.U(16.W)) {
+        val w = io.host.wdata
+        val cnt = w(4, 0)
+        val sgEnd = (Cat(0.U(1.W), cqSgAddrLo) +
+          Cat(0.U(1.W), cnt.pad(32))) << 5
+        when(w(31, 5).orR) {
+          raiseCqFault(1, 0, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.elsewhen(cnt === 0.U || cnt > 16.U) {
+          raiseCqFault(3, 2, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.elsewhen(cqBusy) {
+          raiseCqFault(7, 0, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.elsewhen(!cqEnable) {
+          raiseCqFault(8, 0, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.elsewhen(cqFaultLatched) {
+          raiseCqFault(11, 0, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.elsewhen(cqSgAddrHi =/= 0.U || cqSgAddrLo(4, 0) =/= 0.U ||
+            sgEnd > 0x10000000.U(33.W)) {
+          raiseCqFault(3, 2, 0.U, 0.U, zeroExt32(cqSgAddrLo), w)
+        }.otherwise {
+          cqListCount := cnt
+          cqEntryIdx := 0.U
+          cqEntryWord := 0.U
+          cqSubmitted := cqSubmitted + cnt.pad(16)
+          cqLastLatency := 0.U
+          cqDone := false.B
+          cqAborted := false.B
+          cqAbortReq := false.B
+          cqState := cqEntryReq
+        }
+      }
+    }
+  }
+
+  // ------------------------------------------- G7.4b CQ DMA engine FSM
+  val cqRingId = cqEntryRegs(0)(1, 0)
+  val cqWords = cqEntryRegs(0)(15, 8)
+  val cqEntryReservedBad = cqEntryRegs(0)(7, 2).orR ||
+    cqEntryRegs(0)(31, 18).orR || cqEntryRegs(1).orR ||
+    cqEntryRegs(3).orR || cqEntryRegs(4).orR || cqEntryRegs(5).orR ||
+    cqEntryRegs(6).orR || cqEntryRegs(7).orR
+  val cqWordsBad = cqWords === 0.U || cqWords > 8.U
+  val cqRingBaseW = Cat(0.U(1.W), cqBase(cqRingId))
+  val cqRingSizeW = cqCfg(cqRingId)
+  val cqRingPow2 = cqRingSizeW =/= 0.U &&
+    ((cqRingSizeW & (cqRingSizeW - 1.U)) === 0.U)
+  val cqRingEnd = cqRingBaseW + Cat(0.U(1.W), cqRingSizeW)
+  val cqRingCfgOk = cqBaseHi(cqRingId) === 0.U &&
+    cqBase(cqRingId) =/= 0.U && cqBase(cqRingId)(5, 0) === 0.U &&
+    cqRingSizeW >= 64.U && cqRingSizeW <= 65536.U && cqRingPow2 &&
+    cqRingEnd <= 0x10000000.U(33.W)
+  val cqSrcWord = cqEntryRegs(2)
+  val cqSrcEnd = Cat(0.U(1.W), cqSrcWord) +
+    Cat(0.U(1.W), (cqWords << 2).pad(32))
+  val cqSrcOk = cqSrcWord(1, 0) === 0.U &&
+    cqSrcWord < 0x10000000.U && cqSrcEnd <= 0x10000000.U(33.W)
+  val cqNeedBytes = (cqWords << 2).pad(17)
+  val cqSpaceEnd = cqTail(cqRingId) + cqNeedBytes
+  val cqSpaceOk = cqSpaceEnd <= cqRingSizeW.pad(18)
+
+  val cqMemAddr = WireDefault(cqCurSrc)
+  when(cqState === cqEntryReq || cqState === cqEntryWait) {
+    cqMemAddr := cqSgAddrLo + (cqEntryIdx << 5) + (cqEntryWord << 2)
+  }.elsewhen(cqState === cqSrcReq || cqState === cqSrcWait) {
+    cqMemAddr := cqCurSrc + (cqCopyIdx << 2)
+  }.elsewhen(cqState === cqDstReq || cqState === cqDstWait) {
+    cqMemAddr := cqBase(cqCurRing) + cqTail(cqCurRing)(15, 0).pad(32) +
+      (cqCopyIdx << 2)
+  }
+  val cqMemReq = cqState === cqEntryReq || cqState === cqSrcReq ||
+    cqState === cqDstReq
+  val cqMemWrite = cqState === cqDstReq
+  val cqMemWordIdx = cqMemAddr(5, 2)
+  val cqMemAddrExt = zeroExt32(cqMemAddr)
+  val cqMemRespWord = VecInit((0 until 16).map(i =>
+    io.mem.resp.bits.data(32 * i + 31, 32 * i)))(cqMemWordIdx)
+
+  switch(cqState) {
+    is(cqIdle) {}
+    is(cqEntryReq) {
+      when(io.mem.req.fire) { cqState := cqEntryWait }
+    }
+    is(cqEntryWait) {
+      when(io.mem.resp.valid) {
+        cqEntryRegs(cqEntryWord) := cqMemRespWord
+        when(cqEntryWord === 7.U) {
+          cqState := cqDecode
+        }.otherwise {
+          cqEntryWord := cqEntryWord + 1.U
+          cqState := cqEntryReq
+        }
+      }
+    }
+    is(cqDecode) {
+      when(cqEntryReservedBad || cqWordsBad) {
+        raiseCqFault(4, 2, cqRingId, cqEntryIdx, zeroExt32(cqSrcWord),
+          cqEntryRegs(0))
+        stopCqList()
+      }.elsewhen(!cqRingCfgOk) {
+        raiseCqFault(2, 1, cqRingId, cqEntryIdx,
+          zeroExt32(cqBase(cqRingId)), cqCfg(cqRingId))
+        stopCqList()
+      }.elsewhen(!cqSrcOk) {
+        raiseCqFault(5, 2, cqRingId, cqEntryIdx, zeroExt32(cqSrcWord),
+          cqSrcWord)
+        stopCqList()
+      }.elsewhen(!cqSpaceOk) {
+        cqFull(cqRingId) := true.B
+        raiseCqFault(6, 1, cqRingId, cqEntryIdx,
+          zeroExt32(cqBase(cqRingId) + cqTail(cqRingId)(15, 0).pad(32)),
+          cqNeedBytes.pad(32))
+        stopCqList()
+      }.otherwise {
+        cqCurRing := cqRingId
+        cqCurSrc := cqSrcWord
+        cqCurWords := cqWords(3, 0)
+        cqCurIrq := cqEntryRegs(0)(16)
+        cqCurAbort := cqEntryRegs(0)(17)
+        cqCopyIdx := 0.U
+        cqEntryStart := cqCycleCount
+        cqState := cqSrcReq
+      }
+    }
+    is(cqSrcReq) {
+      when(io.mem.req.fire) { cqState := cqSrcWait }
+    }
+    is(cqSrcWait) {
+      when(io.mem.resp.valid) {
+        cqReadWord := cqMemRespWord
+        cqState := cqDstReq
+      }
+    }
+    is(cqDstReq) {
+      when(io.mem.req.fire) { cqState := cqDstWait }
+    }
+    is(cqDstWait) {
+      when(io.mem.resp.valid) {
+        when(cqCopyIdx + 1.U === cqCurWords) {
+          val bytes = (cqCurWords << 2).pad(17)
+          cqTail(cqCurRing) := cqTail(cqCurRing) + bytes
+          cqCount(cqCurRing) := cqCount(cqCurRing) + 1.U
+          cqLastRing := cqCurRing
+          cqLastRingValid := true.B
+          cqLastLatency := (cqCycleCount - cqEntryStart)(15, 0)
+          when(cqCurIrq) { cqRingIrq(cqCurRing) := true.B }
+          when(cqCurAbort || cqAbortReq) {
+            cqAborted := true.B
+            cqDone := false.B
+            cqAbortReq := false.B
+            cqState := cqIdle
+          }.elsewhen(cqEntryIdx + 1.U >= cqListCount) {
+            cqDone := true.B
+            cqAborted := false.B
+            cqState := cqIdle
+          }.otherwise {
+            cqEntryIdx := cqEntryIdx + 1.U
+            cqEntryWord := 0.U
+            cqState := cqEntryReq
+          }
+        }.otherwise {
+          cqCopyIdx := cqCopyIdx + 1.U
+          cqState := cqSrcReq
+        }
+      }
     }
   }
 
@@ -654,7 +991,7 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
 
   // ---------------------------------------------------------- message write FSM
   when(msiState === msiIdle) {
-    when(legacyCanStart && !mvBusy) {
+    when(legacyCanStart && !mvBusy && !cqBusy) {
       msiActiveMask := Mux(msiEligible(0), 1.U(2.W), 2.U(2.W))
       msiActiveAddr := zeroExt32(msiAddrLo)
       msiActiveData := msiData
@@ -673,7 +1010,7 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   // with the legacy single-vector path (legacy wins when both are eligible).
   when(mvState === mvIdle) {
     when(mvEnable && msiState === msiIdle && !legacyCanStart &&
-        mvEligible.orR) {
+        !cqBusy && mvEligible.orR) {
       val v = PriorityEncoder(mvEligible)
       mvActiveVec := v
       mvActiveAddr := zeroExt32(mvAddrLo(v))
@@ -691,21 +1028,30 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     }
   }
 
-  // A real 64-byte line write with exactly one 4-byte word strobe.
+  // A real 64-byte line write with exactly one 4-byte word strobe. CQ DMA
+  // shares the same line master with fixed priority legacy > multi-vector >
+  // CQ once the legacy/multi-vector engines are idle.
   val useMvMem = mvState =/= mvIdle
-  val activeAddr = Mux(useMvMem, mvActiveAddr, msiActiveAddr)
-  val activeData = Mux(useMvMem, mvActiveData, msiActiveData)
+  val useCqMem = cqMemReq || cqState === cqEntryWait ||
+    cqState === cqSrcWait || cqState === cqDstWait
+  val useMsiMem = msiState === msiReq
+  val activeAddr = Mux(useMvMem, mvActiveAddr,
+    Mux(useCqMem, cqMemAddrExt, msiActiveAddr))
+  val activeData = Mux(useMvMem, mvActiveData,
+    Mux(useCqMem, cqReadWord, msiActiveData))
   val wordIdx = activeAddr(5, 2)
   val lineAddr = Cat(activeAddr(c.addrBits - 1, 6), 0.U(6.W))
   val lineData = VecInit((0 until 16).map(i =>
     Mux(wordIdx === i.U, activeData, 0.U(32.W)))).asUInt
   val lineStrb = VecInit((0 until 16).map(i =>
     Mux(wordIdx === i.U, 15.U(4.W), 0.U(4.W)))).asUInt
-  io.mem.req.valid := (msiState === msiReq) || (mvState === mvReq)
-  io.mem.req.bits.write := true.B
+  io.mem.req.valid := useMsiMem || (mvState === mvReq) || cqMemReq
+  io.mem.req.bits.write := !(useCqMem && !cqMemWrite)
   io.mem.req.bits.addr := lineAddr
-  io.mem.req.bits.data := lineData
-  io.mem.req.bits.strb := lineStrb
+  io.mem.req.bits.data := Mux(useCqMem && !cqMemWrite,
+    0.U.asTypeOf(lineData), lineData)
+  io.mem.req.bits.strb := Mux(useCqMem && !cqMemWrite,
+    0.U.asTypeOf(lineStrb), lineStrb)
   io.mem.req.bits.id := 0.U
   io.mem.req.bits.atomic := false.B
   io.mem.req.bits.atomicOp := 0.U
@@ -715,7 +1061,9 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
   io.mem.req.bits.cachePolicy := 0.U
-  io.mem.resp.ready := (msiState === msiWait) || (mvState === mvWait)
+  io.mem.resp.ready := (msiState === msiWait) || (mvState === mvWait) ||
+    (cqState === cqEntryWait) || (cqState === cqSrcWait) ||
+    (cqState === cqDstWait)
 
   // ------------------------------------------------------------- host readback
   val qStateSelected = Cat(qTail(qSel), qLastReason(qSel), qGen(qSel),
@@ -729,6 +1077,13 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
   io.irq := irqLine
   val mvIrqLine = (mvVecPending & mvVecEnable & ~mvVecMask).orR
   io.mvIrq := mvIrqLine
+  val cqAnyIrq = cqRingIrq.asUInt.orR
+  io.cqIrq := cqEnable && cqIrqEnable && (cqAnyIrq || cqFaultLatched)
+  val cqStatus = Cat(0.U(11.W), cqLastRingValid, 0.U(2.W), cqLastRing,
+    cqFull.asUInt, cqRingIrq.asUInt, 0.U(2.W), cqAborted, cqDone,
+    cqAnyIrq, cqFaultLatched, cqBusy, cqEnable)
+  val cqRingStateSelected = Cat(cqCount(cqRingSel),
+    cqTail(cqRingSel)(15, 0))
   val mvStatus = Cat(0.U(25.W), mvIrqLine, mvFaultLatched, mvBusy,
     mvEligible.orR, mvVecPending.orR, mvVecEnable.orR, mvEnable)
   val mvSelectedState = Cat(0.U(28.W), mvVecSent(mvVecSel),
@@ -785,7 +1140,23 @@ class ProtectedDoorbell(c: AuroraConfig) extends Module {
     HostRegs.A2H_MV_DELIVERED_TOTAL.U(16.W) -> mvDeliveredTotal,
     HostRegs.A2H_MV_LAST_VEC.U(16.W) -> mvLastVec.pad(32),
     HostRegs.A2H_MV_LAST_SOURCE.U(16.W) -> mvLastSource.pad(32),
-    HostRegs.A2H_MV_RESERVED.U(16.W) -> 0.U(32.W)
+    HostRegs.A2H_MV_RESERVED.U(16.W) -> 0.U(32.W),
+    HostRegs.CQ_CAP.U(16.W) -> HostRegs.CQ_CAP_VALUE.U(32.W),
+    HostRegs.CQ_CTL.U(16.W) -> Cat(0.U(30.W), cqIrqEnable, cqEnable),
+    HostRegs.CQ_STATUS.U(16.W) -> cqStatus,
+    HostRegs.CQ_FAULTS.U(16.W) -> cqFaults,
+    HostRegs.CQ_LAST_FAULT.U(16.W) -> cqLastFault,
+    HostRegs.CQ_FAULT_ADDR_LO.U(16.W) -> cqFaultAddr(31, 0),
+    HostRegs.CQ_FAULT_ADDR_HI.U(16.W) -> readHi(cqFaultAddr),
+    HostRegs.CQ_FAULT_DATA.U(16.W) -> cqFaultData,
+    HostRegs.CQ_RING_SEL.U(16.W) -> Cat(0.U(30.W), cqRingSel),
+    HostRegs.CQ_RING_BASE_LO.U(16.W) -> cqBase(cqRingSel),
+    HostRegs.CQ_RING_BASE_HI.U(16.W) -> cqBaseHi(cqRingSel),
+    HostRegs.CQ_RING_CFG.U(16.W) -> cqCfg(cqRingSel),
+    HostRegs.CQ_RING_STATE.U(16.W) -> cqRingStateSelected,
+    HostRegs.CQ_SG_ADDR_LO.U(16.W) -> cqSgAddrLo,
+    HostRegs.CQ_SG_ADDR_HI.U(16.W) -> cqSgAddrHi,
+    HostRegs.CQ_SG_CTL.U(16.W) -> Cat(cqLastLatency, cqSubmitted)
   ))
   io.host.ready := true.B
 }

@@ -2270,6 +2270,39 @@ object HostRegs {
   val G74_END = 0x27e0
   val G74_CAP_VALUE = 0x0008A201L
 
+  // G7.4b bounded scatter-gather multi-ring hardware completion-queue
+  // writer/DMA window (0x2b40..0x2b7f, 16 registers). The engine shares the
+  // existing ProtectedDoorbell line master and is disabled at reset, so the
+  // default profile and every checked-in cycle contract are unchanged. Four
+  // independent power-of-two rings accept DMA records described by a
+  // contiguous array of 32-byte scatter-gather entries in device memory.
+  val CQ_BASE = 0x2b40
+  val CQ_CAP = 0x2b40                // RO version/rings/max words/max entries
+  val CQ_CTL = 0x2b44                // RW bit0 enable, bit1 irq enable;
+                                     //    W1P bit2 clear fault, bit3 clear irq,
+                                     //    bit4 abort, bit5 wipe selected ring,
+                                     //    bit6 wipe all rings, bit7 reset engine
+  val CQ_STATUS = 0x2b48             // RO enable/busy/fault/irq/done/aborted,
+                                     //    ring irq/full masks, last ring
+  val CQ_FAULTS = 0x2b4c             // RO cumulative control/config/SG faults
+  val CQ_LAST_FAULT = 0x2b50         // RO [7:0] code, [15:8] source,
+                                     //    [23:16] ring/sel, [31:24] detail
+  val CQ_FAULT_ADDR_LO = 0x2b54      // RO offending guest/physical address low
+  val CQ_FAULT_ADDR_HI = 0x2b58      // RO offending address high
+  val CQ_FAULT_DATA = 0x2b5c         // RO offending value/word/length
+  val CQ_RING_SEL = 0x2b60           // RW selected ring 0..3
+  val CQ_RING_BASE_LO = 0x2b64       // RW selected ring base low
+  val CQ_RING_BASE_HI = 0x2b68       // RW selected ring base high (must be 0)
+  val CQ_RING_CFG = 0x2b6c           // RW selected ring size bytes (pow2 64..64K)
+  val CQ_RING_STATE = 0x2b70         // RO selected ring: tail bytes[15:0],
+                                     //    record count[31:16]
+  val CQ_SG_ADDR_LO = 0x2b74         // RW SG list base low (32-byte aligned)
+  val CQ_SG_ADDR_HI = 0x2b78         // RW SG list base high (must be 0)
+  val CQ_SG_CTL = 0x2b7c             // W count[4:0] 1..16 submit; read
+                                     //    submitted[15:0] | last latency[31:16]
+  val CQ_END = 0x2b80
+  val CQ_CAP_VALUE = 0x00108401L
+
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000
   val PERF_CU_WARPS_ACTIVE = 0x0004
