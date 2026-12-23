@@ -6,11 +6,14 @@ the opt-in shared `SharedTextureCache` (four tagged requester ports, 16 KiB
 requester ports over a tagged downstream L1T-style lookup port, 2 KiB 2-way,
 16 sets, 2 MSHRs), the opt-in four-slice `TmuSliceUnit` (four requester
 context slots sharing one sampler/cache), the opt-in physical 4-TMU/SM
-`TmuPhysicalUnit` (four independent `TextureUnit` samplers with private
-caches and a round-robin downstream memory arbiter), and the G6.9g/rptmux
-8-requester scale-out wrappers `SharedTextureCache8`, `SharedL0TextureCache8`
-and `SharedL0InstructionCache8` (the default 4-port modules and benches keep
-their exact names/contracts).  `run.sh` builds and runs three Verilator
+`TmuPhysicalUnit` (four independent `TextureUnit` samplers; private caches
+with a round-robin downstream memory arbiter by default, or four tagged
+shared-L0/L1T requester ports under `sharedL1t`/`sharedL0t`/`sharedHier`),
+and the G6.9g/rptmux 8- and 16-requester scale-out wrappers
+`SharedTextureCache8/16`, `SharedL0TextureCache8/16` and
+`SharedL0InstructionCache8/16` (the default 4-port modules and benches keep
+their exact names/contracts; the 16-port wrappers elaborate the bounded
+maximum-port contract and are model-covered).  `run.sh` builds and runs three Verilator
 benches; `run_slices.sh`, `run_l0.sh`, `run_physical.sh` and `run_shared8.sh`
 build/run the bounded slice, shared-L0, physical-TMU and 8-requester scale-out
 benches:

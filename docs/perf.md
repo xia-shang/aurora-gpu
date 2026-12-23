@@ -799,7 +799,9 @@ attachment: raster 1,943 / FS 2,025 / ROP 917 cycles, early-Z off), plus
 917-cycle clear ROP jobs.
 
 Batch-13 rptmux S3.1–S3.5 keeps the MMIO map unchanged (no new window; free
-`0x2a40..0x2a7f` untouched). Dynamic viewport/scissor, partial render areas,
+`0x2a40..0x2a7f` previously left free is now the physical 4-TMU arbitration
+evidence window (§3.18d); `VAIOMMU_*` remains at `0x2a80..0x2abc`), and all
+checked-in default cycle results are unchanged. Dynamic viewport/scissor, partial render areas,
 1..8 subpasses, inherited secondary render area/viewport/scissor, partial
 multi-rectangle resolves and aliasing checks (S3.1/S3.2) add no ROP/CP draw
 command or register; partial RTL resolves use the existing ROP resolve job
@@ -1520,6 +1522,28 @@ in the flat profile the per-CU `L1I_V2_*` window reports the CU's L0I
 requester-port counters and geometry, while in the G6.6q.4c hierarchy profile
 it reports that CU's private coherent L1I counters/geometry and
 `L0I_SHARED_*` reports the shared L0I fill level.
+
+### 3.18d G6.9g physical 4-TMU arbitration/contention window (`0x2a40..0x2a7f`)
+
+This 16-word read-only window occupies the free reservation `0x2a40..0x2a7f`
+(`END=0x2a80`) between `ROP_FULL_*` (`0x2a00..0x2a3c`) and `VAIOMMU_*`
+(`0x2a80..0x2abc`), and is disjoint from every other host aperture (checked by
+`tests/test_host_regs.py`). Reads return zero unless the build has
+`AuroraConfig.physicalTmus > 1`; writes are ignored. `TMU_ARB_CTL` (`0x2a40`)
+reads `[0]` enabled, `[7:4]` physical TMUs per CU and `[15:12]` CU count.
+`TMU_ARB_GRANT_CYCLES` (`0x2a44`) sums cycles with at least one accepted
+TMU line-read/lookup request; `TMU_ARB_CONTENTION_CYCLES` (`0x2a48`) counts
+cycles with two or more TMUs requesting; `TMU_ARB_STARVATION_CYCLES` (`0x2a4c`)
+counts cycles with contention and any waiting TMU age >= 31; and
+`TMU_ARB_MAX_WAIT_AGE` (`0x2a50`) is the max observed consecutive wait cycles.
+The four words at `TMU_ARB_GRANTS_BASE` (`0x2a54`, stride 4) expose per-TMU
+accepted grants and `TMU_ARB_WAITS_BASE` (`0x2a64`, stride 4) expose per-TMU
+wait cycles; the stable words `0x2a74..0x2a7c` read zero. In the private-cache
+profile the observed handshake is the four private caches contending for the
+single downstream memory port; in the combined shared-L0/L1T profile it is
+the four tagged physical-TMU requester ports into the shared cache service.
+`PERF_CTL.clear` clears all counters; geometry/CTL stays. Default builds,
+opt-in profiles without physical TMUs and all non-physical builds read zero.
 
 ### 3.19 G6.5j opt-in wide ROP profile window (`0x1ed8..0x1efc`, `0x20e0..0x20fc`)
 

@@ -648,13 +648,28 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val sharedMmuReq = if (c.sharedMmu) Some(Decoupled(new SharedMmuReq)) else None
   val sharedMmuResp =
     if (c.sharedMmu) Some(Flipped(Decoupled(new SharedMmuResp))) else None
-  /** G6.6q shared L1T texture-cache client ports (only with c.sharedL1t). */
+  /** G6.6q shared L1T texture-cache client ports (only with c.sharedL1t).
+    * The default single-TMU profile keeps the original singular CU port
+    * shape; the opt-in physical 4-TMU profile adds one tagged shared port per
+    * physical TMU instead (`physSharedTex*`, absent from default ABIs). */
   val sharedTexReq =
-    if (c.sharedL1t) Some(Decoupled(new SharedTexReq(c))) else None
+    if (c.sharedL1t && c.physicalTmus == 1)
+      Some(Decoupled(new SharedTexReq(c))) else None
   val sharedTexResp =
-    if (c.sharedL1t) Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
+    if (c.sharedL1t && c.physicalTmus == 1)
+      Some(Flipped(Decoupled(new SharedTexResp(c)))) else None
   val sharedTexStats =
-    if (c.sharedL1t) Some(Input(new SharedTexPortStats)) else None
+    if (c.sharedL1t && c.physicalTmus == 1)
+      Some(Input(new SharedTexPortStats)) else None
+  val physSharedTexReq =
+    if (c.sharedL1t && c.physicalTmus > 1)
+      Some(Vec(c.physicalTmus, Decoupled(new SharedTexReq(c)))) else None
+  val physSharedTexResp =
+    if (c.sharedL1t && c.physicalTmus > 1)
+      Some(Vec(c.physicalTmus, Flipped(Decoupled(new SharedTexResp(c))))) else None
+  val physSharedTexStats =
+    if (c.sharedL1t && c.physicalTmus > 1)
+      Some(Vec(c.physicalTmus, Input(new SharedTexPortStats))) else None
   /** G6.6q.4a shared L0 instruction-cache client ports (only with c.sharedL0i). */
   val sharedL0iReq =
     if (c.sharedL0i) Some(Decoupled(new SharedL0IReq(c))) else None

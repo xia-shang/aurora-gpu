@@ -65,6 +65,24 @@ L0_L1_STALL = 0x2658
 L0_ARB_STALL = 0x265C
 L0_END = 0x2660
 
+TMU_ARB_CTL = 0x2A40
+TMU_ARB_GRANT_CYCLES = 0x2A44
+TMU_ARB_CONTENTION_CYCLES = 0x2A48
+TMU_ARB_STARVATION_CYCLES = 0x2A4C
+TMU_ARB_MAX_WAIT_AGE = 0x2A50
+TMU_ARB_GRANTS_BASE = 0x2A54
+TMU_ARB_WAITS_BASE = 0x2A64
+TMU_ARB_END = 0x2A80
+TMU_ARB_FIELDS = [
+    ("ctl", TMU_ARB_CTL),
+    ("grant_cycles", TMU_ARB_GRANT_CYCLES),
+    ("contention", TMU_ARB_CONTENTION_CYCLES),
+    ("starvation", TMU_ARB_STARVATION_CYCLES),
+    ("max_wait_age", TMU_ARB_MAX_WAIT_AGE),
+] + [(f"grant{s}", TMU_ARB_GRANTS_BASE + 4 * s) for s in range(4)] + [
+    (f"wait{s}", TMU_ARB_WAITS_BASE + 4 * s) for s in range(4)
+]
+
 L1T_CTL = 0x1E80
 L1T_REQS = 0x1E94
 L1T_HITS = 0x1E98
@@ -159,6 +177,10 @@ class Script:
             for field, off in (("reqs", 0), ("resps", 4), ("texels", 8),
                                ("faults", 12)):
                 self.read(f"{tag}_s{s}_{field}", base + off)
+
+    def read_arb(self, tag: str) -> None:
+        for field, addr in TMU_ARB_FIELDS:
+            self.read(f"{tag}_arb_{field}", addr)
 
     def text(self) -> str:
         return "\n".join(self.lines) + "\n"
@@ -260,7 +282,8 @@ def words_at(data: bytes, off: int) -> list[int]:
     return [struct.unpack_from("<I", data, off + 4 * i)[0] for i in range(4)]
 
 
-def run_slice_cases(sim: str, out_dir: str, max_cycles: int) -> int:
+def run_slice_cases(sim: str, out_dir: str, max_cycles: int,
+                    physical: bool = False) -> int:
     prog, base_image, base_bank = rts.build_common()
     cases = [
         ("rgba8_nearest", dict(filt=0, wu=0, wv=0, fmt=0, mip_count=1)),
@@ -281,6 +304,7 @@ def run_slice_cases(sim: str, out_dir: str, max_cycles: int) -> int:
         sc.read_l0("x")
         sc.read_l1("x")
         sc.read_slices("x")
+        sc.read_arb("x")
         out, r = run_script(sim, bytes(image), bank, sc, tag, out_dir,
                             max_cycles)
         cycles = int(re.search(r"kernel done in (\d+) cycles", out).group(1))
@@ -301,8 +325,10 @@ def run_slice_cases(sim: str, out_dir: str, max_cycles: int) -> int:
                         f"0x{rts.OUT_BASE + off:04x}: {g:08x} != {w:08x}")
         check(f"{tag} 0x{rts.OUT_SIZE:x}-byte four-slice output exact",
               True, f"cycles={cycles}")
-        check_l0_shape(r, "x")
+        ports = 4 if physical else 1
+        check_l0_shape(r, "x", ports)
         check_l0_sums(r, "x")
+        check_arb(r, "x", physical)
         check(f"{tag} L0 serves four-slice requester contexts with hits",
               r["x_l0_hits"] > 0 and r["x_l0_misses"] > 0 and
               r["x_l0_fills"] > 0 and r["x_l0_l1_reqs"] > 0,
@@ -324,7 +350,32 @@ def run_slice_cases(sim: str, out_dir: str, max_cycles: int) -> int:
     return total_cycles
 
 
-def run_evict_case(sim: str, out_dir: str, max_cycles: int) -> int:
+def check_arb(r: dict, tag: str, physical: bool) -> None:
+    fields = {name: r[f"{tag}_arb_{name}"] for name, _ in TMU_ARB_FIELDS}
+    if not physical:
+        check(f"{tag} TMU_ARB window remains zero without physical TMUs",
+              all(v == 0 for v in fields.values()),
+              f"ctl=0x{fields['ctl']:x}")
+        return
+    check(f"{tag} TMU_ARB window geometry enabled/4 physical TMUs/1 CU",
+          fields["ctl"] == 0x1041, f"ctl=0x{fields['ctl']:x}")
+    grants = [fields[f"grant{s}"] for s in range(4)]
+    waits = [fields[f"wait{s}"] for s in range(4)]
+    check(f"{tag} physical TMU arbitration grants exact and non-zero",
+          all(v > 0 for v in grants) and
+          sum(grants) == fields["grant_cycles"],
+          f"grants={grants} cycles={fields['grant_cycles']}")
+    check(f"{tag} physical TMU contention/wait evidence non-zero",
+          fields["contention"] > 0 and fields["max_wait_age"] > 0 and
+          any(v > 0 for v in waits) and
+          fields["starvation"] <= fields["contention"],
+          f"contention={fields['contention']} "
+          f"max_age={fields['max_wait_age']} waits={waits} "
+          f"starvation={fields['starvation']}")
+
+
+def run_evict_case(sim: str, out_dir: str, max_cycles: int,
+                   physical: bool = False) -> int:
     prog, base_image, base_bank = rts.build_common()
     image = bytearray(base_image)
     if len(image) < 0xD000:
@@ -366,7 +417,7 @@ def run_evict_case(sim: str, out_dir: str, max_cycles: int) -> int:
                     f"{g:08x} != {w:08x}")
     check("64x64 bilinear scan output exact with L0 evictions", True,
           f"cycles={cycles}")
-    check_l0_shape(r, "x")
+    check_l0_shape(r, "x", 4 if physical else 1)
     check_l0_sums(r, "x")
     check("64x64 scan exceeds 32-line L0 and exercises evictions",
           r["x_l0_evictions"] > 0 and r["x_l0_fills"] > 32 and
@@ -376,7 +427,8 @@ def run_evict_case(sim: str, out_dir: str, max_cycles: int) -> int:
     return cycles
 
 
-def run_coherence_cases(sim: str, out_dir: str, max_cycles: int) -> int:
+def run_coherence_cases(sim: str, out_dir: str, max_cycles: int,
+                        physical: bool = False) -> int:
     prog = assembler.assemble_file(
         os.path.join(ROOT, "tests/programs/tex_shared.s"))
     init_texel = 0xE6A0C896
@@ -418,7 +470,7 @@ def run_coherence_cases(sim: str, out_dir: str, max_cycles: int) -> int:
                         max_cycles)
     cycles = int(re.search(r"kernel done in (\d+) cycles", out).group(1))
     for tag in ("s1", "s1b", "s2", "s2b", "s3", "s3b", "s4", "s4b", "s5"):
-        check_l0_shape(r, tag)
+        check_l0_shape(r, tag, 4 if physical else 1)
         check_l0_sums(r, tag)
 
     old = words_at(open(old_p, "rb").read(), 0)
@@ -496,7 +548,8 @@ def run_coherence_cases(sim: str, out_dir: str, max_cycles: int) -> int:
     return cycles
 
 
-def run_snoop_case(sim: str, out_dir: str, max_cycles: int) -> int:
+def run_snoop_case(sim: str, out_dir: str, max_cycles: int,
+                   physical: bool = False) -> int:
     prog = assembler.assemble_file(
         os.path.join(ROOT, "tests/programs/tex_shared_snoop.s"))
     init_texel = 0xE6A0C896
@@ -511,7 +564,7 @@ def run_snoop_case(sim: str, out_dir: str, max_cycles: int) -> int:
     sc.read_l0("x"); sc.read_l1("x")
     out, r = run_script(sim, image, bank, sc, "snoop", out_dir, max_cycles)
     cycles = int(re.search(r"kernel done in (\d+) cycles", out).group(1))
-    check_l0_shape(r, "x")
+    check_l0_shape(r, "x", 4 if physical else 1)
     check_l0_sums(r, "x")
     old = words_at(open(old_p, "rb").read(), 0)
     new = words_at(open(new_p, "rb").read(), 0)
@@ -559,11 +612,34 @@ def run_fault_case(sim: str, out_dir: str, max_cycles: int) -> None:
           f"emu={emu_code} rtl={rtl_code}")
 
 
+def run_window_check(sim: str, out_dir: str) -> int:
+    sc = Script()
+    sc.lines.append("E")
+    for name, addr in TMU_ARB_FIELDS:
+        sc.w(addr, 0xFFFFFFFF)
+        sc.read(f"arb_{name}", addr)
+    for addr in range(L0_CTL, L0_END, 4):
+        sc.w(addr, 0xFFFFFFFF)
+    out, r = run_script(sim, bytes(0x1000), bytearray(0x10000), sc,
+                        "window", out_dir, 100000)
+    bad = [name for name, value in r.items() if value != 0]
+    if bad:
+        sys.stderr.write(out)
+        raise SystemExit(f"FAIL TMU_ARB window reads nonzero: {bad}")
+    print(f"PASS default TMU_ARB window: {len(TMU_ARB_FIELDS)} words zero, "
+          "writes ignored")
+    _ = out
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(
         ROOT, "build", "obj_dir_shared_l1t_l0t_tmu4", "aurora_sim"))
     ap.add_argument("--max-cycles", type=int, default=4000000)
+    ap.add_argument("--expect-physical", action="store_true",
+                    help="expect physical 4-TMU shared L0/TMUs profile")
+    ap.add_argument("--mode", choices=("full", "window"), default="full")
     args = ap.parse_args()
     if not (os.path.isfile(args.sim) and os.access(args.sim, os.X_OK)):
         print(f"SKIP: shared-L0 simulator not available at {args.sim} "
@@ -572,11 +648,17 @@ def main() -> int:
         return 77
     out_dir = os.path.join(ROOT, "build", "shared_l0_sim")
     os.makedirs(out_dir, exist_ok=True)
+    if args.mode == "window":
+        return run_window_check(args.sim, out_dir)
     total = 0
-    total += run_slice_cases(args.sim, out_dir, args.max_cycles)
-    total += run_evict_case(args.sim, out_dir, args.max_cycles)
-    total += run_coherence_cases(args.sim, out_dir, args.max_cycles)
-    total += run_snoop_case(args.sim, out_dir, args.max_cycles)
+    total += run_slice_cases(args.sim, out_dir, args.max_cycles,
+                             args.expect_physical)
+    total += run_evict_case(args.sim, out_dir, args.max_cycles,
+                            args.expect_physical)
+    total += run_coherence_cases(args.sim, out_dir, args.max_cycles,
+                                 args.expect_physical)
+    total += run_snoop_case(args.sim, out_dir, args.max_cycles,
+                            args.expect_physical)
     run_fault_case(args.sim, out_dir, args.max_cycles)
     print(f"PASS shared-L0 raw RTL test cycles={total}")
     return 0

@@ -1034,6 +1034,27 @@ object HostRegs {
   val TMU_SLICE_PORT_FAULTS = 0x218c
   val TMU_SLICE_END = 0x21c0
 
+  // G6.9g/rptmux physical 4-TMU/SM arbitration/contention evidence window
+  // (0x2a40..0x2a7f, 16 words; disjoint from ROP_FULL 0x2a00..0x2a3c and
+  // VAIOMMU 0x2a80..0x2abc). Read-only; reads return zero when physicalTmus
+  // is not > 1. CAP/CTL: [0] enabled, [7:4] physical TMUs per CU, [15:12] CU
+  // count. 0x2a44 grant cycles, 0x2a48 contention cycles, 0x2a4c starvation
+  // cycles, 0x2a50 max wait age; 0x2a54..0x2a60 per-TMU grants and
+  // 0x2a64..0x2a70 per-TMU wait cycles (stable words 0x2a74..0x2a7c read 0).
+  val TMU_ARB_BASE = 0x2a40
+  val TMU_ARB_CTL = 0x2a40
+  val TMU_ARB_GRANT_CYCLES = 0x2a44
+  val TMU_ARB_CONTENTION_CYCLES = 0x2a48
+  val TMU_ARB_STARVATION_CYCLES = 0x2a4c
+  val TMU_ARB_MAX_WAIT_AGE = 0x2a50
+  val TMU_ARB_GRANTS_BASE = 0x2a54
+  val TMU_ARB_GRANTS_STRIDE = 0x4
+  val TMU_ARB_GRANTS_END = 0x2a64
+  val TMU_ARB_WAITS_BASE = 0x2a64
+  val TMU_ARB_WAITS_STRIDE = 0x4
+  val TMU_ARB_WAITS_END = 0x2a74
+  val TMU_ARB_END = 0x2a80
+
   // G6.6q.3 opt-in shared read-only L0 texture line-cache evidence window
   // (0x2600..0x265f, assigned free reservation; disjoint from TMU_SLICE,
   // L1T_SHARED, L2X, SCALAR, A2H and every earlier window). Reads return zero

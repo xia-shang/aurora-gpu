@@ -72,6 +72,16 @@ object TmuGen extends App {
     sharedL0iWays = 2, sharedL0iMshrEntries = 2)
   ChiselStage.emitSystemVerilogFile(new SharedL0InstructionCache8(cl0i8),
     Array("--target-dir", out))
+  // G6.6q.4 closure: 16-requester scale-out wrappers (bounded maximum port
+  // count) for elaboration/config evidence; default 4-port and 8-port
+  // benches keep their exact module names/contracts.
+  println(s"[aurora] elaborating 16-requester shared cache wrappers -> $out")
+  ChiselStage.emitSystemVerilogFile(new SharedTextureCache16(cs8),
+    Array("--target-dir", out))
+  ChiselStage.emitSystemVerilogFile(new SharedL0TextureCache16(cl08),
+    Array("--target-dir", out))
+  ChiselStage.emitSystemVerilogFile(new SharedL0InstructionCache16(cl0i8),
+    Array("--target-dir", out))
 }
 
 /** 8-port scale-out wrappers with distinct SV module names so the default
@@ -87,4 +97,18 @@ class SharedL0TextureCache8(c: AuroraConfig)
 class SharedL0InstructionCache8(c: AuroraConfig)
     extends SharedL0InstructionCache(c, 8) {
   override def desiredName = "SharedL0InstructionCache8"
+}
+
+/** 16-port scale-out wrappers (maximum bounded shared-cache requester ports). */
+class SharedTextureCache16(c: AuroraConfig)
+    extends SharedTextureCache(c, 16) {
+  override def desiredName = "SharedTextureCache16"
+}
+class SharedL0TextureCache16(c: AuroraConfig)
+    extends SharedL0TextureCache(c, 16) {
+  override def desiredName = "SharedL0TextureCache16"
+}
+class SharedL0InstructionCache16(c: AuroraConfig)
+    extends SharedL0InstructionCache(c, 16) {
+  override def desiredName = "SharedL0InstructionCache16"
 }

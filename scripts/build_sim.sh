@@ -582,8 +582,8 @@ if [[ "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 && ( "$WIDE_SIM" == 1 || "$MMA_S
   echo "build_sim.sh: AURORA_SHARED_L0I is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/SCALAR/RF/TMU/L2X/MEMCTL/sectorFill/L2 pipe profiles (or use AURORA_SHARED_HIER=1)" >&2
   exit 2
 fi
-if [[ "$PHYS_TMU" == 4 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$ROP_ATOM" == 1) ]]; then
-  echo "build_sim.sh: AURORA_PHYS_TMU=4 is a separate opt-in profile; do not combine it with WIDE/MMA/SHARED_*/ROP_*/TLB_INV/COH_IO/SCALAR/RF/SCHED/L2X/MEMCTL/TEX_MMU profiles" >&2
+if [[ "$PHYS_TMU" == 4 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$ROP_ATOM" == 1 || "$SHARED_L0I_HIER" == 1) ]]; then
+  echo "build_sim.sh: AURORA_PHYS_TMU=4 is a separate opt-in profile; do not combine it with WIDE/MMA/SHARED_MMU/L0I_HIER/ROP_*/TLB_INV/COH_IO/SCALAR/RF/SCHED/L2X/MEMCTL/TEX_MMU profiles (sharedL1t/sharedL0t/sharedHier are supported)" >&2
   exit 2
 fi
 if [[ "$COH_IO" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$SHARED_L0I" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1  || "$TEX_MMU" == 1) ]]; then
@@ -652,9 +652,21 @@ elif [[ "$ATS_PRI" == 1 ]]; then
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 elif [[ "$PHYS_TMU" == 4 ]]; then
-  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-phys-tmu}"
-  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_phys_tmu}"
-  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-phys-tmu}"
+  # G6.9g/rptmux physical 4-TMU profile.  With sharedL1t/sharedL0t/sharedHier
+  # the four physical TMUs expose four tagged requester ports to the shared
+  # L0/L1T hierarchy in a separate combined directory; default private-cache
+  # directories stay unchanged.
+  PHYS_SUFFIX=""
+  if [[ "$SHARED_HIER" == 1 ]]; then
+    PHYS_SUFFIX="-shared-hier"
+  elif [[ "$SHARED_L0T" == 1 ]]; then
+    PHYS_SUFFIX="-shared-l0t"
+  elif [[ "$SHARED_L1T" == 1 ]]; then
+    PHYS_SUFFIX="-shared-l1t"
+  fi
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-phys-tmu${PHYS_SUFFIX}}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_phys_tmu${PHYS_SUFFIX//-/_}}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-phys-tmu${PHYS_SUFFIX}}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
   JOBS="${JOBS:-2}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"

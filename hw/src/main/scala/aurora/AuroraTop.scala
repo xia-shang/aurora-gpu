@@ -226,13 +226,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   gfx.io.in(2) <> asm.io.mem
   // G6.6q.3 opt-in shared read-only L0 texture cache layered in front of the
   // shared L1T service. When enabled, L1T exposes one downstream port to L0
-  // and L0 exposes one tagged requester port per CU (up to 16).
+  // and L0 exposes one tagged requester port per CU (up to 16); the physical
+  // 4-TMU profile exposes four tagged ports per CU into the shared hierarchy.
+  val sharedTexPortsPerCu = if (c.physicalTmus > 1) c.physicalTmus else 1
+  val sharedTexPorts = c.numCU * sharedTexPortsPerCu
   val sharedTexOpt =
     if (c.sharedL1t) Some(Module(new SharedTextureCache(c,
-      if (c.sharedL0t) 1 else c.numCU)))
+      if (c.sharedL0t) 1 else sharedTexPorts)))
     else None
   val sharedL0Opt =
-    if (c.sharedL0t) Some(Module(new SharedL0TextureCache(c, c.numCU)))
+    if (c.sharedL0t) Some(Module(new SharedL0TextureCache(c, sharedTexPorts)))
     else None
   // G6.6q.4a opt-in shared read-only L0 instruction-line cache.  Each CU's
   // instruction fetch is routed to this one top-level tagged service and its
@@ -1655,29 +1658,59 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     l0.io.l1Resp.bits := st.io.resp(0).bits
     st.io.resp(0).ready := l0.io.l1Resp.ready
     for (i <- 0 until c.numCU) {
-      val creq = cus(i).io.sharedTexReq.get
-      val cresp = cus(i).io.sharedTexResp.get
-      l0.io.req(i).valid := creq.valid
-      l0.io.req(i).bits := creq.bits
-      creq.ready := l0.io.req(i).ready
-      cresp.valid := l0.io.resp(i).valid
-      cresp.bits := l0.io.resp(i).bits
-      l0.io.resp(i).ready := cresp.ready
-      cus(i).io.sharedTexStats.get := l0.io.portStats(i)
+      if (c.physicalTmus > 1) {
+        for (j <- 0 until c.physicalTmus) {
+          val pidx = i * c.physicalTmus + j
+          val creq = cus(i).io.physSharedTexReq.get(j)
+          val cresp = cus(i).io.physSharedTexResp.get(j)
+          l0.io.req(pidx).valid := creq.valid
+          l0.io.req(pidx).bits := creq.bits
+          creq.ready := l0.io.req(pidx).ready
+          cresp.valid := l0.io.resp(pidx).valid
+          cresp.bits := l0.io.resp(pidx).bits
+          l0.io.resp(pidx).ready := cresp.ready
+          cus(i).io.physSharedTexStats.get(j) := l0.io.portStats(pidx)
+        }
+      } else {
+        val creq = cus(i).io.sharedTexReq.get
+        val cresp = cus(i).io.sharedTexResp.get
+        l0.io.req(i).valid := creq.valid
+        l0.io.req(i).bits := creq.bits
+        creq.ready := l0.io.req(i).ready
+        cresp.valid := l0.io.resp(i).valid
+        cresp.bits := l0.io.resp(i).bits
+        l0.io.resp(i).ready := cresp.ready
+        cus(i).io.sharedTexStats.get := l0.io.portStats(i)
+      }
     }
   }
   if (sharedL0Opt.isEmpty) {
     sharedTexOpt.foreach { st =>
       for (i <- 0 until c.numCU) {
-        val creq = cus(i).io.sharedTexReq.get
-        val cresp = cus(i).io.sharedTexResp.get
-        st.io.req(i).valid := creq.valid
-        st.io.req(i).bits := creq.bits
-        creq.ready := st.io.req(i).ready
-        cresp.valid := st.io.resp(i).valid
-        cresp.bits := st.io.resp(i).bits
-        st.io.resp(i).ready := cresp.ready
-        cus(i).io.sharedTexStats.get := st.io.portStats(i)
+        if (c.physicalTmus > 1) {
+          for (j <- 0 until c.physicalTmus) {
+            val pidx = i * c.physicalTmus + j
+            val creq = cus(i).io.physSharedTexReq.get(j)
+            val cresp = cus(i).io.physSharedTexResp.get(j)
+            st.io.req(pidx).valid := creq.valid
+            st.io.req(pidx).bits := creq.bits
+            creq.ready := st.io.req(pidx).ready
+            cresp.valid := st.io.resp(pidx).valid
+            cresp.bits := st.io.resp(pidx).bits
+            st.io.resp(pidx).ready := cresp.ready
+            cus(i).io.physSharedTexStats.get(j) := st.io.portStats(pidx)
+          }
+        } else {
+          val creq = cus(i).io.sharedTexReq.get
+          val cresp = cus(i).io.sharedTexResp.get
+          st.io.req(i).valid := creq.valid
+          st.io.req(i).bits := creq.bits
+          creq.ready := st.io.req(i).ready
+          cresp.valid := st.io.resp(i).valid
+          cresp.bits := st.io.resp(i).bits
+          st.io.resp(i).ready := cresp.ready
+          cus(i).io.sharedTexStats.get := st.io.portStats(i)
+        }
       }
     }
   }
@@ -4234,7 +4267,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     when(sharedL1tInGlobal) {
       switch(io.host.addr(7, 0)) {
         is(0x80.U) {
-          sharedL1tRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
+          val l1tReqPorts = if (c.sharedL0t) 1 else sharedTexPorts
+          sharedL1tRdata := Cat(0.U(24.W), l1tReqPorts.U(4.W), 0.U(3.W),
             c.sharedL1t.B)
         }
         is(0x84.U) { sharedL1tRdata := c.sharedL1tBytes.U(32.W) }
@@ -4262,7 +4296,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
     }
     when(sharedL1tPortInGlobal) {
-      val l1tPorts = if (c.sharedL0t) 1 else c.numCU
+      val l1tPorts = if (c.sharedL0t) 1 else sharedTexPorts
       val shown = math.min(4, l1tPorts)
       val portIdx = ((io.host.addr - HostRegs.L1T_SHARED_PORT_BASE.U) >> 4)
       val field = (io.host.addr >> 2)(1, 0)
@@ -4285,7 +4319,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     when(l0tInGlobal) {
       switch(io.host.addr(7, 0)) {
         is(0x00.U) {
-          l0tRdata := Cat(0.U(24.W), c.numCU.U(4.W), 0.U(3.W),
+          l0tRdata := Cat(0.U(24.W), sharedTexPorts.U(4.W), 0.U(3.W),
             c.sharedL0t.B)
         }
         is(0x04.U) { l0tRdata := c.sharedL0tBytes.U(32.W) }
@@ -4410,6 +4444,46 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           is(0x78.U) { tmuSliceRdata := aggFaults }
           is(0x7c.U) { tmuSliceRdata := aggStalls }
         }
+      }
+    }
+  }
+  // G6.9g/rptmux physical 4-TMU/SM arbitration evidence window
+  // (0x2a40..0x2a7f, 16 words). Reads return zero unless physicalTmus > 1.
+  val physTmuInGlobal = (c.physicalTmus > 1).B &&
+    io.host.addr >= HostRegs.TMU_ARB_BASE.U &&
+    io.host.addr < HostRegs.TMU_ARB_END.U
+  val physTmuRdata = WireDefault(0.U(32.W))
+  if (c.physicalTmus > 1) {
+    val aggGrantCycles = perfSum(u => u.io.physTmuStats.get.grantCycles)
+    val aggContention = perfSum(u => u.io.physTmuStats.get.contentionCycles)
+    val aggStarvation = perfSum(u => u.io.physTmuStats.get.starvationCycles)
+    val aggMaxWaitAge =
+      cus.map(u => u.io.physTmuStats.get.maxWaitAge.pad(32))
+        .reduce((a, b) => Mux(a >= b, a, b))
+    val perGrants = (0 until 4).map(s =>
+      if (s < c.physicalTmus) perfSum(u => u.io.physTmuStats.get.grants(s))
+      else 0.U(32.W))
+    val perWaits = (0 until 4).map(s =>
+      if (s < c.physicalTmus) perfSum(u => u.io.physTmuStats.get.waitCycles(s))
+      else 0.U(32.W))
+    when(physTmuInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x40.U) {
+          physTmuRdata := Cat(0.U(16.W), c.numCU.U(4.W), 0.U(4.W),
+            c.physicalTmus.U(4.W), 0.U(3.W), 1.U(1.W))
+        }
+        is(0x44.U) { physTmuRdata := aggGrantCycles }
+        is(0x48.U) { physTmuRdata := aggContention }
+        is(0x4c.U) { physTmuRdata := aggStarvation }
+        is(0x50.U) { physTmuRdata := aggMaxWaitAge }
+        is(0x54.U) { physTmuRdata := perGrants(0) }
+        is(0x58.U) { physTmuRdata := perGrants(1) }
+        is(0x5c.U) { physTmuRdata := perGrants(2) }
+        is(0x60.U) { physTmuRdata := perGrants(3) }
+        is(0x64.U) { physTmuRdata := perWaits(0) }
+        is(0x68.U) { physTmuRdata := perWaits(1) }
+        is(0x6c.U) { physTmuRdata := perWaits(2) }
+        is(0x70.U) { physTmuRdata := perWaits(3) }
       }
     }
   }
@@ -4872,6 +4946,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           Mux(rfInGlobal, rfRdata,
             Mux(l0iInGlobal, l0iRdata,
               Mux(l0tInGlobal, l0tRdata,
+                Mux(physTmuInGlobal, physTmuRdata,
                 Mux(tmuSliceInGlobal, tmuSliceRdata,
                 Mux(scalarWindowSel, scalarRdata,
                 Mux(perfInGlobal || perfInCu, perfRdata,
@@ -4887,7 +4962,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
                                     l2CompInGlobal || l2SlicesInGlobal || l2SliceExInGlobal ||
                                     l2QosInGlobal || l2PipeInGlobal || l2PolicyInGlobal ||
                                     l2ScrubInGlobal,
-                                    l2Rdata, hostRdata))))))))))))))))))
+                                    l2Rdata, hostRdata)))))))))))))))))))
     r
   }
   val dtiRdata = tlbInvOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
