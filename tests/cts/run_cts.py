@@ -79,6 +79,19 @@ def sha256_file(path: Path) -> str | None:
     return h.hexdigest()
 
 
+def normalize_sha256(value: str | None) -> str | None:
+    """Validate an optional operator pin for the supplied dEQP binary."""
+    if value is None:
+        return None
+    pin = value.strip().lower()
+    if not pin:
+        return None
+    if not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise HarnessError(
+            "pinned deqp-vk SHA-256 must be exactly 64 hex characters")
+    return pin
+
+
 class HarnessError(Exception):
     """A tracked-file or configuration problem; reported as exit 2."""
 
@@ -200,10 +213,11 @@ SUMMARY_RE = re.compile(
 VALIDATION_RE = re.compile(r"(?i)\bvalidation error\b|VUID-")
 
 
-def parse_results(text: str) -> tuple[dict[str, str], dict, list[str]]:
-    """Return per-case status, summary counts and validation-error lines."""
+def parse_results(text: str) -> tuple[dict[str, str], dict, list[str], list[str]]:
+    """Return per-case status, summary counts, validation and parse errors."""
     results: dict[str, str] = {}
     order: list[str] = []
+    parse_errors: list[str] = []
     lines = text.splitlines()
     pending: str | None = None
     pending_age = 0
@@ -218,6 +232,12 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str]]:
             status = next((s for s in STATUSES
                            if rest == s or rest.startswith(s + " ")), None)
             if status:
+                if name in results and results[name] != status:
+                    parse_errors.append(
+                        f"conflicting result for {name}: "
+                        f"{results[name]} -> {status}")
+                elif name in results:
+                    parse_errors.append(f"duplicate result line for {name}: {status}")
                 results[name] = status
                 pending = None
             continue
@@ -225,6 +245,13 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str]]:
             status = next((s for s in STATUSES
                            if stripped == s or stripped.startswith(s + " ")), None)
             if status:
+                if pending in results and results[pending] != status:
+                    parse_errors.append(
+                        f"conflicting result for {pending}: "
+                        f"{results[pending]} -> {status}")
+                elif pending in results:
+                    parse_errors.append(
+                        f"duplicate result line for {pending}: {status}")
                 results[pending] = status
                 pending = None
             else:
@@ -246,7 +273,7 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str]]:
     validation = [line.strip() for line in lines if VALIDATION_RE.search(line)]
     # Preserve first-seen order for the report.
     results = {name: results[name] for name in order if name in results}
-    return results, summary, validation
+    return results, summary, validation, parse_errors
 
 
 def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
@@ -298,7 +325,7 @@ def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
             rc = proc.wait()
             log.write(f"\n[cts] TIMEOUT after {timeout}s; process group killed\n")
     text = log_path.read_text(errors="replace")
-    results, summary, validation = parse_results(text)
+    results, summary, validation, parse_errors = parse_results(text)
     return {
         "backend": backend,
         "command": cmd,
@@ -311,6 +338,7 @@ def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
         "results": results,
         "summary": summary,
         "validation_errors": validation,
+        "parse_errors": parse_errors,
     }
 
 
@@ -327,6 +355,7 @@ def classify(cases: list[dict], runs: list[dict], expected: list[dict],
         "not_supported": 0, "quality_warning": 0, "not_run": 0,
         "expected_failures": 0, "unexpected_failures": 0,
         "unexpected_passes": 0, "validation_errors": 0,
+        "parse_errors": 0,
     }
     by_backend = {run["backend"]: run for run in runs}
     for case in cases:
@@ -389,11 +418,20 @@ def classify(cases: list[dict], runs: list[dict], expected: list[dict],
     validation = [{"backend": run["backend"], "line": line}
                   for run in runs for line in run["validation_errors"]]
     counts["validation_errors"] = len(validation)
+    parse_errors = [{"backend": run["backend"], "error": error}
+                    for run in runs for error in run.get("parse_errors", [])]
+    counts["parse_errors"] = len(parse_errors)
     for run in runs:
         if run["timed_out"]:
             errors.append(f"backend {run['backend']} timed out")
+        elif run["exit_code"] != 0:
+            errors.append(
+                f"backend {run['backend']} exited with status {run['exit_code']}")
+    for item in parse_errors:
+        errors.append(f"{item['backend']}: {item['error']}")
 
-    if counts["unexpected_failures"] or counts["not_run"] or validation:
+    if (counts["unexpected_failures"] or counts["not_run"] or validation
+            or parse_errors):
         verdict = "FAIL"
     elif counts["unexpected_passes"] and strict_expected_passes:
         verdict = "FAIL"
@@ -406,6 +444,7 @@ def classify(cases: list[dict], runs: list[dict], expected: list[dict],
         "counts": counts,
         "observations": observations,
         "validation_errors": validation,
+        "parse_errors": parse_errors,
         "policy_errors": errors,
         "expected_entries": [{
             "pattern": e["pattern"], "reason": e["reason"], "owner": e["owner"],
@@ -423,7 +462,8 @@ def summarize_line(verdict: str, counts: dict) -> str:
         f"quality_warning={counts['quality_warning']} not_run={counts['not_run']} "
         f"expected_failures={counts['expected_failures']} "
         f"unexpected_passes={counts['unexpected_passes']} "
-        f"validation_errors={counts['validation_errors']}"
+        f"validation_errors={counts['validation_errors']} "
+        f"parse_errors={counts.get('parse_errors', 0)}"
     )
 
 
@@ -441,6 +481,9 @@ def main(argv=None) -> int:
     ap.add_argument("--deqp", default=None,
                     help="path to deqp-vk (default: $DEQP_VK_BIN, then "
                          "external/vk-gl-cts/build/.../deqp-vk)")
+    ap.add_argument("--deqp-sha256", default=None,
+                    help="require the supplied deqp-vk to match this SHA-256 "
+                         "(default: $DEQP_VK_BIN_SHA256 when set)")
     ap.add_argument("--cases", default=str(DEFAULT_CASES),
                     help="tracked case file")
     ap.add_argument("--expected-failures", default=str(DEFAULT_EXPECTED),
@@ -475,6 +518,8 @@ def main(argv=None) -> int:
     try:
         cases, case_counts = parse_cases(cases_path)
         expected = parse_expected(expected_path)
+        expected_sha = normalize_sha256(
+            args.deqp_sha256 or os.environ.get("DEQP_VK_BIN_SHA256"))
     except HarnessError as exc:
         print(f"CTS: ERROR {exc}", file=sys.stderr)
         report = {
@@ -501,6 +546,9 @@ def main(argv=None) -> int:
     if "sim" in backends and sim is None:
         skipped_backends["sim"] = (
             f"missing AURORA_SIM/aurora_sim at {DEFAULT_SIM}")
+    deqp_sha = sha256_file(deqp) if deqp else None
+    pin_match = (deqp_sha == expected_sha
+                 if expected_sha is not None and deqp_sha is not None else None)
 
     report = {
         "schema": SCHEMA,
@@ -514,7 +562,10 @@ def main(argv=None) -> int:
         "deqp": {
             "path": str(deqp) if deqp else None,
             "present": deqp is not None,
-            "sha256": sha256_file(deqp) if deqp else None,
+            "sha256": deqp_sha,
+            "expected_sha256": expected_sha,
+            "pin_checked": expected_sha is not None,
+            "pin_match": pin_match,
         },
         "cases_file": {
             "path": str(cases_path),
@@ -538,9 +589,24 @@ def main(argv=None) -> int:
         "observations": [],
         "expected_entries": [],
         "validation_errors": [],
+        "parse_errors": [],
         "policy_errors": [],
         "notes": [],
     }
+
+    if expected_sha is not None and deqp is not None and not pin_match:
+        error = ("pinned deqp-vk SHA-256 mismatch: expected "
+                 f"{expected_sha}, got {deqp_sha} ({deqp})")
+        report.update({
+            "verdict": "FAIL",
+            "exit_code": EXIT_ERROR,
+            "error": error,
+            "finished_utc": utc_now(),
+        })
+        path = write_report(out_dir, report)
+        print(f"CTS: ERROR {error}", file=sys.stderr)
+        print(f"  report={path}")
+        return EXIT_ERROR
 
     if args.dry_run:
         plan = [{
@@ -573,6 +639,7 @@ def main(argv=None) -> int:
             "status": "external-blocked",
             "conformance_claim": False,
             "reason": reason,
+            "pinned_sha256": expected_sha,
         }
         report["finished_utc"] = utc_now()
         path = write_report(out_dir, report)
@@ -601,6 +668,7 @@ def main(argv=None) -> int:
         "observations": outcome["observations"],
         "expected_entries": outcome["expected_entries"],
         "validation_errors": outcome["validation_errors"],
+        "parse_errors": outcome["parse_errors"],
         "policy_errors": outcome["policy_errors"],
         "verdict": outcome["verdict"],
         "skipped_backends": skipped_backends,

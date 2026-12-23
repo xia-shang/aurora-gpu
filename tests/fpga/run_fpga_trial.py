@@ -60,6 +60,56 @@ GAP_LIST = [
     "no FPGA/emulation fault-injection, board boot or 24 h hardware soak "
     "evidence and no conformance claim",
 ]
+REQUIREMENTS = [
+    {
+        "id": "synthesis-flow",
+        "require": "an explicit synthesis/place-and-route command or open "
+                   "flow with captured tool versions and run logs",
+    },
+    {
+        "id": "target-hardware",
+        "require": "a target FPGA/emulation device and board identifier "
+                   "(or portable board/emulator selection) with resource "
+                   "budget for the GPU and MCU",
+    },
+    {
+        "id": "memory-constraints",
+        "require": "tested clock/pin/reset constraints plus BRAM/DDR/UMA "
+                   "mapping for the 4 MiB SRAM and 16 MiB DRAM/UMA model",
+    },
+    {
+        "id": "timing-power-report",
+        "require": "static timing/CDC/reset review and frequency, "
+                   "utilization and power reports from the supplied flow",
+    },
+    {
+        "id": "board-validation",
+        "require": "board/emulator boot, scripted fault-injection/recovery "
+                   "and bounded long-soak evidence from the physical target",
+    },
+]
+ALWAYS_EXTERNAL_REQUIREMENTS = (
+    "memory-constraints", "timing-power-report", "board-validation",
+)
+
+
+def requirements_record(synth_cmd: str, target: str) -> dict:
+    """Explicit resource/flow requirements for a real FPGA/emulation trial."""
+    missing = []
+    if not synth_cmd:
+        missing.append("synthesis-flow")
+    if not target:
+        missing.append("target-hardware")
+    missing.extend(ALWAYS_EXTERNAL_REQUIREMENTS)
+    return {
+        "items": [dict(item) for item in REQUIREMENTS],
+        "supplied": {
+            "synthesis_command": bool(synth_cmd),
+            "target_identifier": bool(target),
+        },
+        "missing": missing,
+        "physical_evidence_claimed": False,
+    }
 
 
 def _sha256(path: Path) -> str:
@@ -186,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         "target": target or None,
         "toolchain_supplied": bool(synth_cmd),
         "constraints_audit": audit,
+        "requirements": requirements_record(synth_cmd, target),
         "gaps": list(GAP_LIST),
         "all_ok": False,
     }

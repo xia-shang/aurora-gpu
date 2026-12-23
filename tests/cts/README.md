@@ -6,9 +6,9 @@ row. It does **not** vendor dEQP and does **not** contain a CTS result.
 | File | Purpose |
 |---|---|
 | `cases.txt` | Tracked exact dEQP-VK leaf cases, `[host]` (RefBackend) and `[sim]` (RTL SimBackend). 22 + 21 = 43 cases. |
-| `run_cts.py` | Locates `deqp-vk` (or the freshly built external checkout), runs the tracked cases, parses Pass/Fail/NotSupported/QualityWarning, applies the expected-failure policy and writes `report.json`. Exits 77 when there is no binary. |
+| `run_cts.py` | Locates `deqp-vk` (or the freshly built external checkout), optionally enforces `--deqp-sha256`/`DEQP_VK_BIN_SHA256`, runs the tracked cases, parses Pass/Fail/NotSupported/QualityWarning, applies the expected-failure policy, fails on non-zero process exit or duplicate/conflicting result lines, and writes `report.json`. Exits 77 when there is no binary and 2 on pin/config errors. |
 | `fake_deqp.py` | Fake dEQP stub used only by the self-test; never a conformance result. |
-| `test_run_cts.py` | 14 self-tests for parsing, policy, skips and scope. |
+| `test_run_cts.py` | 18 self-tests for parsing, pinning, process exit, duplicate results, policy, skips and scope. |
 
 Quick use:
 

@@ -592,12 +592,16 @@ soak or a board/FPGA result.
   harness always performs a deterministic portable SoC/RTL constraints audit
   (source inventory/hash, legacy exclusion, forbidden path-token check,
   memory/clock header scan and simulation-only construct count) and writes an
-  explicit **external-blocked** record with a gap list, exiting 77 (SKIP). It
-  makes no synthesis, timing, power, bitstream, board or conformance claim.
-  Supplying both a command and target runs it under a bounded timeout and
-  records log SHA-256/exit status; only exit 0 with an explicit
-  `SYNTHESIS OK` marker is recorded as feasibility evidence, while physical
-  board/soak gaps remain explicit.
+  explicit **external-blocked** record with a 5-item resource/flow
+  `requirements` list (synthesis command/flow, target device/board,
+  clock/pin/reset and BRAM/DDR/UMA memory constraints, timing/power reports,
+  physical board boot/fault/soak validation), explicit `missing` requirements
+  and the 6-item `gaps` list, exiting 77 (SKIP). It makes no synthesis,
+  timing, power, bitstream, board or conformance claim. Supplying both a
+  command and target runs it under a bounded timeout and records log
+  SHA-256/exit status; only exit 0 with an explicit `SYNTHESIS OK` marker is
+  recorded as feasibility evidence, while the physical memory-constraint,
+  timing/power and board-validation requirements remain explicitly missing.
 - **Pinned Vulkan CTS (`tests/cts/run_cts.py`)**: without a user-supplied
   pinned `DEQP_VK_BIN`, the tracked 43-case subset reports
   `CTS: SKIP external-blocked ...` (exit 77) with

@@ -173,8 +173,8 @@ scripts/run_g0_gate.sh --allow-missing-heavy --skip-slow
 ```
 
 Manifest: `build/g0/20261203T130340Z/manifest.json` (gitignored; verdict
-**FAIL**, `complete: false`; 10 PASS, 1 FAIL, 3 SKIP). Environment: Ubuntu 26.04.1, Intel
-i7-14700F, 28 threads, 30.59 GiB RAM, Linux 7.0.0-44; JDK 21.0.13.1, sbt
+**FAIL**, `complete: false`; 10 PASS, 1 FAIL, 3 SKIP). Environment: Ubuntu 26.04.1, x86-64
+28-thread CPU, 30.59 GiB RAM, Linux 7.0.0-44; JDK 21.0.13.1, sbt
 1.10.7, Chisel 6.7.0, Verilator 5.032, Bazel 7.4.1, CMake 4.4.4, GCC 15.2.0,
 RISC-V GCC 14.2.0, gem5 submodule `fed0e07` (not built). Config: GPU sim
 `numCU=1, warpsPerCU=2, useMMA=false`; SoC `numCU=1, warpsPerCU=2,

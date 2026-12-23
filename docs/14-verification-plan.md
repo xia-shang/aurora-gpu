@@ -52,9 +52,9 @@ Authority for the sources of truth:
 | V0 | Unit/block testbenches | Verilator C++ TBs, Chisel `assert`, Python reference models, formal for small blocks | partial |
 | V1 | Subsystems: CU, L2, MMU/IOMMU, CP, ROP, TMU | Verilator TBs, constrained-random, formal for protocols/arbiters | partial |
 | V2 | SoC full-system RTL | Verilator `AuroraSoC` TB, firmware, fault injection, soak | partial |
-| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 (8 fit kernels, snapshot), v2 (refit on current RTL, worst 7.7%) and v3 queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM; 8-kernel worst 7.9%, 5 held-out 4 PASS/1 WARN/0 FAIL, MAPE 7.6%, worst −13.2%); v4 offline analytical breadth and v5 offline structural event hierarchy over recorded RTL tables; open on full gem5 cache/event-model integration, bank-aware shared timing, coherence/write-back DRAM protocol and divergence coverage |
-| V4 | FPGA/emulation | synthesis + FPGA flow, long soak | not started |
-| V5 | Vulkan CTS/conformance | dEQP-VK subset, loader, validation layers | not started (CTest only) |
+| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 (8 fit kernels, snapshot), v2 (refit on current RTL, worst 7.7%) and v3 queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM; 8-kernel worst 7.9%, 5 held-out 4 PASS/1 WARN/0 FAIL, MAPE 7.6%, worst −13.2%); v4 offline analytical breadth, v5 offline structural event hierarchy and v6 offline integrated event-queue/coherence model over recorded RTL tables; open on full gem5 cache/event-model integration (explicit deferred record in `tests/gem5/run_external_record.py`), bank-aware shared timing, coherence/write-back DRAM protocol and divergence coverage |
+| V4 | FPGA/emulation | synthesis + FPGA flow, long soak | external-blocked record with portable-constraints audit, 5-item resource/flow requirements/missing list and 6-item gap list (`tests/fpga/run_fpga_trial.py`); no bitstream, timing/power report or board soak |
+| V5 | Vulkan CTS/conformance | dEQP-VK subset, loader, validation layers | tracked 43-case dEQP-VK harness with 18 self-tests and optional SHA-256 pin (`tests/cts/run_cts.py`); SKIP without `DEQP_VK_BIN`, no CTS result or conformance claim |
 
 ### V0 — Unit/block testbenches
 
@@ -253,20 +253,27 @@ verdict: each phase re-runs the gates it depends on at its own revision.
 
 ## 5. Current stage: what is verified today
 
-**As of this revision.** The Python suite was run for this docs change:
-**391 tests, 5 skipped, OK** in a checkout with the pinned submodules present.
-The CTest count is derived from `sw/vulkan/CMakeLists.txt` (it needs a
-configured Vulkan build to run); the RTL, SoC, MCU and gem5 numbers below are
-**recorded evidence** from the cited documents, not re-run for this docs
-change. Re-running them on the G0 manifest is G0.2 work.
+**Current batch-15 closure baseline (2026-12-23).** Full Python discover is
+**1,140 tests / 5 skipped, OK** (non-legacy release-gate denominator **1,111**
+tests; the separate `tests.cts` namespace has **18 self-tests** PASS). The
+default RTL profile and checked-in contracts are unchanged and previously
+measured exact: smoke vecadd **1,018** / saxpy **6,138** / shared_reduce
+**3,066** cycles, G3 `g3_dual_mem` **297 grid cycles / `max_pending=2`**,
+standalone L1D **410** / L1I **306** / L2 **1,064** cycles. No RTL/Scala/ISA/
+MMIO source changed in this contingent closure slice, so no fresh simulator
+build was required; [`06-verification.md`](06-verification.md) §9/§11 and
+[`17-release-gate.md`](17-release-gate.md) hold the measured evidence. The SoC
+matrix is **14 bounded full-system rows** (including `fault-iommu` and
+`soak-board` proxies), and explicit external-blocked/deferred records cover
+CTS (`docs/17-conformance.md`), FPGA (`docs/soc.md` §8.2) and full gem5
+integration (`docs/10-gem5.md` §5.10). The clean-room/licence/vendor-name/
+security audit (`scripts/clean_room_audit.py`) passes over all tracked files
+with zero findings and records the older-source SPDX coverage gap.
 
-The numbers in this section are the G0-era baseline snapshot. The current
-executable matrix — 391 Python tests (5 skipped), 31 CTest entries, 32 gem5
-vectors — is recorded by the release gate in
-[`17-release-gate.md` §5](17-release-gate.md#5-current-matrix). The old table
-is kept as the historical seed of the G0 manifest, not as today's count.
+The G0 table below is the historical seed of the G0 manifest, retained for
+provenance; it is not today's count.
 
-### 5.0 Baseline manifest (G0 input)
+### 5.0 Historical baseline manifest (G0 seed)
 
 | Item | Value on this revision |
 |---|---|
@@ -303,7 +310,7 @@ exists.
 
 | Area | Evidence | Level | Honest limits |
 |---|---|---|---|
-| Python assembler/emulator/ISA | 391 tests, 5 skipped, `OK`; `docs/06` §2 | V0 | Emulator vs independent model, not RTL; skipped tests need the pinned submodules |
+| Python assembler/emulator/ISA | 1,140 tests / 5 skipped, `OK` plus 18 CTS harness self-tests; `docs/06` §2/§9 | V0 | Emulator vs independent model, not RTL; skipped tests need the pinned submodules |
 | RTL compute: vecadd | 1,020 cycles, C[0..31]=0..31, `STATUS.done` (`docs/06` §9) | V2 (partial) | One fixed config, directed test |
 | RTL atomics | `atomic_sum` 3,068 cycles, 1,344/1,344 words vs emulator | V2 (partial) | 32-bit only; SoC-scope atomicity is best-effort RMW |
 | RTL coalescer | 7 kernels, coalesced vs serialised byte-identical; 64→4 requests / 36→6 transactions | V1/V2 (partial) | 4-byte-aligned groups only; wide accesses serialised |
@@ -311,9 +318,9 @@ exists.
 | CP ring | CP unit 0 failures, 131 cycles, 8 launches; CP context/preempt benches PASS; SoC ring DISPATCH/DRAW, two-context/fault/reset and mid-grid preemption/restore rows PASS | V1/V2 (partial) | Bounded 16-byte rings and compute workgroup-boundary preemption; no mid-DRAW or full CU checkpoint default, no shared fabric across engines |
 | GPU MCU | `--mcu-test` and directed A2c/A2d/A2e/A2g/G74 rows; SoC `--boot-mcu` downloads the real firmware, checks heartbeat/PING and MCU-owned CP ring, then returns ownership to the host legacy path | V1/V2 (partial) | Functional control plane with bounded device IOMMU; no hardware root of trust/live flash, MPU/caches or full production scheduler/power domains |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
-| gem5 calibrated timing | v2 fit kernels worst 7.7% (`docs/10` §5.4); v3 queued hierarchy fit worst 7.9% and 5 held-out kernels 4 PASS/1 WARN/0 FAIL, MAPE 7.6%, worst −13.2% (`docs/10` §5.5); v4 offline breadth: L2 fit MAPE 1.35% / held-out 3.15%, TMU held-out worst −4.80%, controller/atomic/copy exact, ROP/RF deltas recorded (`docs/10` §5.6); v5 offline structural event hierarchy: L2 burst fit MAPE 0.88% / held-out exact, controller contract exact, synthetic L1/L2/bank/MSHR/controller/DRAM trace deterministic/bounded (`docs/10` §5.7); v1/v2/v3 tables retained | V3 **L1 (v2/v3) + offline v4/v5 models** | v3 adds configurable L1/L2 latency, MSHRs, queue depth and DRAM latency/bandwidth/concurrency; ±15% met on five kernels; v4 covers post-v3 recorded slices offline and v5 adds event-queue structural hierarchy; still no full gem5 cache event hierarchy/integration, no coherence/write-back or DRAM protocol, no bank-aware shared timing, no divergent-branch coverage; row-locality FR-FCFS RTL cycle delta remains a fixture gap |
-| Vulkan CTest | 40 entries, 13 skip without `aurora_sim`; `cts_deqp_api` skips without `DEQP_VK_BIN` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; CTS harness exists, no CTS result |
-| SoC | Bounded 12-row full-system Verilator matrix: 8 G8.3a integration rows (legacy MMIO/ring/triangle, UMA/DRAM, Sv39 MMU/faults, multi-context/fault/reset/L2-repair, preemption/restore, MCU boot/mailbox/ownership) + 4 G8.3b scripted fault-injection/recovery rows (CPU unmapped access + L2 ECC/scrub/coherence, CP/descriptor/CP-VM/CU faults, MCU boot/mailbox/update faults, async-DMA fault/isolation/reset) | V2 (partial) | 4 MiB SRAM + 16 MiB flat UMA/DRAM stand-in with maintenance coherence; scripted MMIO/descriptor fault injection only (no arbitrary hardware/AXI bus-error injection or CPU bus-error channel), no full hardware fault-injection/soak/board matrix or FPGA |
+| gem5 calibrated timing | v2 fit kernels worst 7.7% (`docs/10` §5.4); v3 queued hierarchy fit worst 7.9% and 5 held-out kernels 4 PASS/1 WARN/0 FAIL, MAPE 7.6%, worst −13.2% (`docs/10` §5.5); v4 offline breadth: L2 fit MAPE 1.35% / held-out 3.15%, TMU held-out worst −4.80%, controller/atomic/copy exact, ROP/RF deltas recorded (`docs/10` §5.6); v5 offline structural event hierarchy: L2 burst fit MAPE 0.88% / held-out exact, controller contract exact, synthetic L1/L2/bank/MSHR/controller/DRAM trace deterministic/bounded (`docs/10` §5.7); v5 coherence (`§5.8`) and v6 offline engine/CQ event-queue integration (`§5.9`) with recorded-trace replay and 16-seed sweep; v1/v2/v3 tables retained; explicit deferred-external integration record (`tests/gem5/run_external_record.py`, `§5.10`) | V3 **L1 (v2/v3) + offline v4/v5/v6 models** | v3 adds configurable L1/L2 latency, MSHRs, queue depth and DRAM latency/bandwidth/concurrency; ±15% met on five kernels; v4 covers post-v3 recorded slices offline, v5 adds event-queue structural hierarchy and v6 adds offline CP/CU/DMA/MCU/CQ ordering/coherence and 16-seed/MSHR regression coverage; still no full gem5 cache event hierarchy/integration, no coherence/write-back or DRAM protocol, no bank-aware shared timing, no divergent-branch coverage; row-locality FR-FCFS RTL cycle delta remains a fixture gap |
+| Vulkan CTest | 249 configured entries (151 skip-return-code properties with `AURORA_SIM`); `cts_deqp_api` skips without `DEQP_VK_BIN`; tracked 43-case CTS harness with 18 self-tests and optional SHA-256 pin | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; CTS harness exists, no CTS result |
+| SoC | Bounded 14-row full-system Verilator matrix: 8 G8.3a integration rows (legacy MMIO/ring/triangle, UMA/DRAM, Sv39 MMU/faults, multi-context/fault/reset/L2-repair, preemption/restore, MCU boot/mailbox/ownership) + 6 G8.3b rows (4 scripted fault-injection/recovery rows plus `fault-iommu` firmware device-IOMMU self-test and `soak-board` 8-iteration UMA proxy) | V2 (partial) | 4 MiB SRAM + 16 MiB flat UMA/DRAM stand-in with maintenance coherence; scripted MMIO/descriptor/mailbox fault injection only (no arbitrary hardware/AXI bus-error injection or CPU bus-error channel), no full hardware fault-injection/soak/board matrix or FPGA; bounded proxies only |
 
 ### 5.2 Not verified today
 
@@ -328,10 +335,9 @@ exists.
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
 - **Formal and coverage**: no formal properties checked in, coverage disabled.
 - **Fault injection**: AXI/ECC/IOMMU/hang paths not exercised.
-- **Vulkan CTS**: no CTS result; the tracked harness and expected-failure
-  policy are checked in, but the host rasterizer and RTL triangle/cube subset
-  are CTest evidence, not CTS.
-- **FPGA/emulation**: not started.
+- **Vulkan CTS**: no CTS result; the tracked 43-case harness (18 self-tests, optional SHA-256 pin) and expected-failure policy are checked in, but the host rasterizer and RTL triangle/cube subset are CTest evidence, not CTS. Explicit external-blocked SKIP; no conformance claim.
+- **FPGA/emulation**: external-blocked; static portable-constraints audit plus 5-item resource/flow requirements/missing list and 6-item gap list (`tests/fpga/run_fpga_trial.py`); no synthesis/timing/power/bitstream/board-soak evidence.
+- **Full gem5 integration**: deferred-external; offline v1–v6 timing/event-queue/coherence evidence exists, but not wired into gem5's C++/Python event queue or classic/Ruby caches (`tests/gem5/run_external_record.py`, exit 77); remaining scope is recorded in `docs/10-gem5.md` §5.10.
 - **Preemption latency, multi-process isolation, contexts**: not implemented.
 - **Graphics v2**: no top-left rule, quads, perspective-correct interpolation,
   clipping/culling, early-Z, MSAA or texture unit.
@@ -353,8 +359,8 @@ conformance or silicon/tapeout qualification.
 | MV2 | V1 subsystem closure (CU, L2, MMU, CP, ROP, TMU) | TB + formal results, litmus subset | G3, G4 |
 | MV3 | V2 full-system (UMA, IOMMU, contexts, preemption) | Workload × fault × soak matrix, latency report | G4, G7 — **partial**: bounded deterministic 12-row SoC matrix (`tests/soc/run_matrix.py`, full-system Verilator `AuroraSoC` + RV32I firmware) covers legacy fallback, UMA/DRAM, Sv39+faults, multi-context/fault/reset/L2 repair, CP preemption/restore and MCU boot/mailbox/ownership plus G8.3b scripted L2 ECC/scrub/coherence, CP/descriptor/CP-VM/CU, MCU boot/mailbox/update and async-DMA fault/isolation/reset rows with exact cycle/word/fault evidence and clean legacy reruns; arbitrary hardware fault injection, broader system workloads, latency report and soak remain |
 | MV4 | V3 calibration v3 (queued hierarchy) + v4 breadth | Report `model v3 ↔ RTL commit`, fit and held-out error tables, budget test | G3, G4 — **partial**: `g8timing-v3` report (`model v3 ↔ recorded current-RTL c9a8371 tables`) + 8-kernel fit table (worst 7.9%, MAPE 3.5%) + 5-kernel held-out table (4 PASS / 1 WARN / 0 FAIL, MAPE 7.6%, worst −13.2%); v1/v2 tables retained; `tests/test_timing_v3.py` enforces the budgets. `g8timing-v4-breadth` adds offline recorded-table models for L2 slices/banked/QoS (fit MAPE 1.35%, held-out 3.15% worst −8.5%), memory controller (exact), sector-fill accounting, shared-atomic/COPY traffic (exact), TMU sampling (held-out worst −4.80%), ROP-wide (1.06x–1.46x, fallback equal) and RF banking (1,714→1,594); `timing_baseline_v4.json`, `timing_v4.py`, `fit_timing_v4.py`, `tests/test_timing_v4.py` enforce fit/held-out budgets. `g8timing-v5-structural` adds an offline discrete-event L1/L2-slice/bank/MSHR/controller/DRAM model with request/response traces (L2 burst fit MAPE 0.88% / held-out exact; controller contract exact; synthetic hierarchy trace deterministic/bounded; `timing_baseline_v5.json`, `timing_v5.py`, `fit_timing_v5.py`, `tests/test_timing_v5.py`). A full gem5 cache event hierarchy/integration, coherence/write-back DRAM protocol, bank-aware shared timing, divergence coverage, direction checks, two-stage MMU timing, per-phase sector-fill/controller wall cycles and the recorded row-locality FR-FCFS cycle delta remain |
-| MV5 | V4 FPGA/emulation trial | Bitstream, frequency/utilization/power estimate, 24 h soak | G8 |
-| MV6 | V5 CTS subset + release gate | CTS results + expected failures, release checklist | G2, G5, G6, G8 |
+| MV5 | V4 FPGA/emulation trial | Bitstream, frequency/utilization/power estimate, 24 h soak | G8 — **external-blocked**: `tests/fpga/run_fpga_trial.py` records the portable constraints audit, requirements/missing list and gap list; no synthesis/board supply |
+| MV6 | V5 CTS subset + release gate | CTS results + expected failures, release checklist | G2, G5, G6, G8 — **partial**: 43-case harness (18 self-tests, SHA-256 pin, exit/duplicate checks) and release gate exist; no pinned `DEQP_VK_BIN` result |
 
 Ordering: MV1 can start now and is a prerequisite for a credible G8; MV2/MV3
 need the G3/G4/G7 RTL; MV4 needs the G3 model plus RTL counters; MV5/MV6 are

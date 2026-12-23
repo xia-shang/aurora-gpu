@@ -200,7 +200,7 @@ fixed-latency ALU/FP results bypass. An operand collector (2–4 entries per
 scheduler) decouples RF reads from issue.
 
 **Rejected.** (a) Dual-issue per scheduler: it doubles operand bandwidth and
-area for workloads that are latency- rather than issue-bound; modern NVIDIA
+area for workloads that are latency- rather than issue-bound; modern GPU
 schedulers issue one instruction per cycle per scheduler. (b) A fully
 out-of-order per-warp pipeline: GPU latency hiding comes from warp-level
 parallelism, and OoO per warp multiplies rename/scoreboard state with little
@@ -215,8 +215,8 @@ schedulers are consistently issue-starved by RF/collector bandwidth, or if a
 
 ### D3 — Register file: 256 KiB/SM class, banked, with a uniform file
 
-**Decision.** Target a 256 KiB/SM register file (64K × 32-bit, the
-NVIDIA-A100-class capacity) with multiple banks, wide per-operand reads,
+**Decision.** Target a 256 KiB/SM register file (64K × 32-bit, a
+256 KiB accelerator-class capacity) with multiple banks, wide per-operand reads,
 write ports sized to the issue rate, and a separate uniform register file on
 the scalar datapath. Register allocation and bank assignment are co-designed
 with the LLVM backend; occupancy is a first-class compiler knob.
@@ -306,10 +306,11 @@ The CP never interprets shader code; it sequences contexts and hardware
 blocks. Firmware is open source and reproducible.
 
 **Rejected.** (a) A hardwired CP only: it cannot implement contexts,
-preemption, power management or policy changes without RTL revisions. (b) An
-x86/ARM application core as the GPU front-end: it drags in a host-class core
-and an OS, and duplicates the SoC CPU. (c) Firmware on the main application
-CPU: it couples GPU scheduling to the OS and prevents independent reset.
+preemption, power management or policy changes without RTL revisions. (b) A
+general-purpose application core as the GPU front-end: it drags in a
+host-class core and an OS, and duplicates the SoC CPU. (c) Firmware on the
+main application CPU: it couples GPU scheduling to the OS and prevents
+independent reset.
 
 **Consequences.** A second ISA/boot path, firmware tooling, a mailbox/doorbell
 protocol and a security boundary. **Reopen if** firmware turns out to be on
@@ -3752,12 +3753,12 @@ technique comparisons:
 - [VK-GL-CTS / dEQP-VK](https://github.com/KhronosGroup/VK-GL-CTS) for the
   conformance subset, and the
   [`VK_KHR_cooperative_matrix` reference page](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html).
-- NVIDIA's public Volta/Ampere/Hopper architecture descriptions
+- Public architecture descriptions of modern GPU shader clusters
   (independent thread scheduling, convergence barriers, TMA/`mbarrier`,
   sectored caches); public wave32/wave64 and scalar-unit architecture
-  descriptions; Intel's public Xe/EU descriptions
-  (SIMD8/16/32, sub-partition scheduling); and public descriptions of
-  tile-based deferred rendering for the TBDR comparison.
+  descriptions; public SIMD8/16/32 sub-partition scheduler descriptions;
+  and public descriptions of tile-based deferred rendering for the TBDR
+  comparison.
 
 Vendor performance marketing is deliberately not used as evidence. Numbers in
 this document are design targets or gate thresholds, not measurements.
