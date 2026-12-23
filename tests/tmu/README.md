@@ -153,11 +153,24 @@ for LDR/CEM14-alpha linear channels, raw HDR void-extent half words, and
 `(c<<8)|c` for LDR void-extent), and the TMU/emulator/RefBackend emit exact
 binary16->binary32 nearest TEX/TLD results. The bench compares all 14 standard
 logical footprints (directed HDR/LDR blocks, four-partition HDR, void-extents,
-TEX/TLD) plus a 143-block standard-footprint random corpus (39 valid / 104
+TEX/TEX.GRAD/TLD) plus a 143-block standard-footprint random corpus (39 valid / 104
 rejected, mostly dual-plane/illegal encodings) against the C++ exact model and
 pins loud code-1 descriptor faults for reserved IDs 60/63/78, bit31/sRGB/
 trilinear/compare/linear/multi-mip/array/cube/volume/anisotropy flags and
 dual-plane blocks.
+
+**Batch 14 X1/X2/X5 additions.**  `tmu_tb.cpp` now includes BC1..BC5
+2D-slice volume coverage (4x4 blocks, 8/16-byte blocks, nearest/linear/
+trilinear per-slice sampling) and a unified matrix-closure block: mip/LOD
+clamp and bias edges, opaque-white border with trilinear/anisotropy, 2D-array
+R8 shadow compare for all eight compare ops nearest plus linear PCF, and
+nineteen loud negative descriptor/format/flag cases (compare on colour, depth
+without compare, anisotropy on integer/BC/ASTC/TLD, compare with TLD/TXL, cube
+TLD, non-square cube, minLod>maxLod, reserved border/flag bits, mip 14,
+ASTC HDR linear/array, array layer 0/65, compare on BC).  `run_bw.sh` builds
+and runs the new deterministic `bandwidth_tb.cpp` per-CU TextureCache stress
+(hot, cold 4 KiB streaming, 33-line same-set conflict thrash, 8-tap
+anisotropic/mip footprint) and prints exact cycle/hit/miss/fill/eviction/line-byte counters.
 
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 

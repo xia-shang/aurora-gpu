@@ -2144,8 +2144,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val astcFmt = format >= 16.U && format <= 59.U
       val astcHdrF16 = format >= 64.U && format <= 77.U
       val astcAny = astcFmt || astcHdrF16
+      val bcFmt = format >= 4.U && format <= 11.U
       val astcVolumeFmt = astcFmt && format >= 16.U && format <= 43.U
-      val compressed = (format >= 4.U && format <= 11.U) || astcAny
+      val compressed = bcFmt || astcAny
       val texMmuFmtBad: Bool =
         if (c.textureMmu) extMode === 1.U && compressed else false.B
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
@@ -2237,12 +2238,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (astcHdr && !(astcFmt && !format(0))) ||
         (astcHdr && flags(0)) ||
         (compressed && blockAlign) ||
-        // G6.6l/G6.6r.4: volume descriptors reject array/cube combinations
-        // and W address bits outside a volume; compressed volumes are bounded
-        // to 2D-slice ASTC with standard 2D footprints (format IDs 16..43,
-        // UNORM/sRGB), rejecting BC, non-standard footprints and HDR-profile
-        // volumes loudly.  G6.6p supports bounded volume anisotropy.
-        (volume && (arrayed || cube || astcHdr || (compressed && !astcVolumeFmt))) ||
+        // G6.6l/G6.6r.4/Batch14 X1: volume descriptors reject array/cube
+        // combinations and W address bits outside a volume; compressed
+        // volumes are bounded to 2D-slice BC1..BC5 (4x4 blocks) and standard
+        // 2D ASTC footprints (format IDs 16..43 UNORM/sRGB), rejecting
+        // non-standard ASTC footprints and HDR-profile volumes loudly.
+        // G6.6p supports bounded volume anisotropy.
+        (volume && (arrayed || cube || astcHdr ||
+          (compressed && !(bcFmt || astcVolumeFmt)))) ||
         (!volume && wrapW =/= 0.U) ||
         // Integer formats support only unfiltered texel fetch (TLD) and
         // nearest coordinate sampling (TEX) with a single mip level: no
@@ -2250,12 +2253,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // mip sampling.
         (integer && (filter === 1.U || flags(0) || flags(1) ||
           mips > 1.U || reqReg.txl || reqReg.grad)) ||
-        // G6.6r.6: bounded ASTC HDR RGBA16F additive formats (64..77) are
-        // 2D single-layer nearest TEX/TLD only: reject sRGB/trilinear/
-        // compare/aniso/bit31-profile/array/cube/volume/mips/TXL/GRAD.
+        // G6.6r.6/Batch14 X1: bounded ASTC HDR RGBA16F additive formats
+        // (64..77) are 2D single-layer nearest TEX/TEX.GRAD/TLD only (one mip
+        // makes TEX.GRAD equivalent to TEX): reject sRGB/trilinear/compare/
+        // aniso/bit31-profile/array/cube/volume/mips/TXL.
         (astcHdrF16 && (flags(0) || flags(1) || flags(6) || flags(7) ||
           flags(27) || flags(28) || flags(31) || filter === 1.U ||
-          mips > 1.U || reqReg.txl || reqReg.grad ||
+          mips > 1.U || reqReg.txl ||
           anisoCode =/= 0.U || layerCountRaw =/= 0.U)) ||
         // G6.6e/G6.6p: depth formats are compare-only; compare needs a depth
         // format, no TLD/TXL, no BC/integer; anisotropy is supported for
