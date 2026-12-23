@@ -150,6 +150,19 @@ object Vaiommu {
       (CAP_VERSION.toLong << 24)
 }
 
+/** Bounded scanout fetch line emitted after a translated page read. The beat
+  * carries the fetched 64-byte line, its translated HPA and the stage-1 GPA,
+  * the zero-based page index and a last-page marker. One beat is emitted per
+  * translated scanout page in order; unsupported formats/features and faults
+  * before a page's memory read suppress that page's beat. */
+class VaiommuScanBeat extends Bundle {
+  val data = UInt(512.W)
+  val hpa = UInt(MMU.PA_BITS.W)
+  val gpa = UInt(MMU.PA_BITS.W)
+  val page = UInt(8.W)
+  val last = Bool()
+}
+
 class Vaiommu(c: AuroraConfig) extends Module {
   import Vaiommu._
   import MMU.PA_BITS
@@ -166,8 +179,16 @@ class Vaiommu(c: AuroraConfig) extends Module {
     val hostRdata = Output(UInt(32.W))
     /** Page-table/scanout memory master. */
     val mem = new AuroraMemPort(c)
+    /** Ordered translated scanout line fetch stream (bounded display feed). */
+    val scanBeat = Decoupled(new VaiommuScanBeat)
     val busy = Output(Bool())
     val irq = Output(Bool())
+    /** Runtime hardware A/D mode shared with the opt-in SharedMmu hierarchy. */
+    val hwAd = Output(Bool())
+    val hwAdAtomic = Output(Bool())
+    /** Host SATP1/MODE/control view for opt-in PRG translation. */
+    val hostSatp1 = Output(UInt(64.W))
+    val hostCtl = Output(UInt(10.W))
   })
 
   private val ALL36 = (BigInt(1) << 36) - 1
@@ -607,7 +628,16 @@ class Vaiommu(c: AuroraConfig) extends Module {
   io.mem.req.valid := false.B
   io.mem.req.bits := memReq
   io.mem.resp.ready := (state === sLineReadWait) ||
-    (state === sAdWait) || (state === sScanReadWait)
+    (state === sAdWait) ||
+    ((state === sScanReadWait) && (abortReq || io.scanBeat.ready))
+
+  io.scanBeat.valid := (state === sScanReadWait) && io.mem.resp.valid &&
+    !abortReq
+  io.scanBeat.bits.data := io.mem.resp.bits.data
+  io.scanBeat.bits.hpa := scanHpaReg
+  io.scanBeat.bits.gpa := scanGpaReg
+  io.scanBeat.bits.page := scanIdx
+  io.scanBeat.bits.last := (scanIdx + 1.U) >= scanPages
 
   def respondFault(code: UInt, stage: UInt, gpa: UInt): Unit = {
     respFault := true.B
@@ -1081,7 +1111,7 @@ class Vaiommu(c: AuroraConfig) extends Module {
     }
 
     is(sScanReadWait) {
-      when(io.mem.resp.valid) {
+      when(io.mem.resp.valid && (io.scanBeat.ready || abortReq)) {
         when(abortReq) {
           respondFault(FAULT_ABORTED.U, 0.U, 0.U)
         }.otherwise {
@@ -1318,6 +1348,10 @@ class Vaiommu(c: AuroraConfig) extends Module {
   val diagWord = Cat(flushCnt, adCnt, faultCnt, transCnt, gpaHiReg)
 
   io.busy := busy
+  io.hwAd := ctlReg(3)
+  io.hwAdAtomic := ctlReg(4)
+  io.hostSatp1 := satp1Reg
+  io.hostCtl := ctlReg
   io.irq := irq
   io.hostRdata := MuxLookup(io.hostAddr, 0.U(32.W))(Seq(
     CAP.U(4.W) -> CAP_VALUE.U(32.W),

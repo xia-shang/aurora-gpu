@@ -212,7 +212,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // uses the same CP-VM arbiter slot as the A1a CpVMU.
   val sharedMmuOpt =
     if (c.sharedMmu) {
-      val nPorts = 1 + c.numCU + 1 + (if (c.mcuSharedMmu) 1 else 0)
+      val nPorts = 1 + c.numCU + 1 + (if (c.mcuSharedMmu) 1 else 0) +
+        (if (c.vaiommu) 1 else 0)
       Some(Module(new SharedMmu(c, nPorts)))
     } else None
   // A4a/A1e: one graphics memory translator sits between the rasterizer, ROP
@@ -1107,6 +1108,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     v.io.hostWr := vaiHostWr
     v.io.hostAddr := vaiHostAddr
     v.io.hostWdata := io.host.wdata
+    v.io.scanBeat.ready := true.B
   }
   val priInvAll = atsPriOpt.map(_.io.invAll).getOrElse(false.B)
   val priInvAsid = atsPriOpt.map(_.io.invAsid).getOrElse(false.B)
@@ -1148,6 +1150,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     a.io.invBusy := shFlushBusyInv
     a.io.invAck := priClientAck
     a.io.startBlock := tlbInvBusy
+    // Defaults: translation and response sideband disabled unless the opt-in
+    // vaiommu profile wires them to SharedMmu/Vaiommu below.
+    a.io.xlateReqReady := false.B
+    a.io.xlateRespValid := false.B
+    a.io.xlateRespBits := 0.U.asTypeOf(new AtsPriXlateResp)
+    a.io.vaiSatp1 := 0.U(64.W)
+    a.io.vaiCtl := 0.U(10.W)
+    if (c.vaiommu) {
+      a.io.vaiSatp1 := vaiOpt.get.io.hostSatp1
+      a.io.vaiCtl := vaiOpt.get.io.hostCtl
+    }
   }
   // Engines without an exact VMID/VA-range filter (CP/CU/graphics per-engine
   // MMUs) conservatively widen VMID to flush-all and VA-range to flush-by-
@@ -1195,6 +1208,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   sharedMmuOpt.foreach { sh =>
     val mcuShFlush =
       if (c.mcuSharedMmu) mcu.io.iommuSharedFlush.get else false.B
+    if (c.vaiommu) {
+      sh.io.hwAd.get := vaiOpt.get.io.hwAd
+      sh.io.hwAdAtomic.get := vaiOpt.get.io.hwAdAtomic
+    }
     val mcuShFlushAsid =
       if (c.mcuSharedMmu) mcu.io.iommuSharedFlushAsid.get else false.B
     val mcuShFlushAsidVal =
@@ -1257,6 +1274,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       msresp.valid := sh.io.resp(mport).valid
       msresp.bits := sh.io.resp(mport).bits
       sh.io.resp(mport).ready := msresp.ready
+    }
+    if (c.vaiommu) {
+      val pport = 1 + c.numCU + 1 + (if (c.mcuSharedMmu) 1 else 0)
+      val a = atsPriOpt.get
+      val xreq = sh.io.req(pport)
+      val xresp = sh.io.resp(pport)
+      xreq.valid := a.io.xlateReqValid
+      xreq.bits.vaddr := a.io.xlateReqBits.va
+      xreq.bits.write := a.io.xlateReqBits.write
+      xreq.bits.exec := a.io.xlateReqBits.exec
+      xreq.bits.user := a.io.xlateReqBits.user
+      xreq.bits.satp := a.io.xlateReqBits.satp
+      xreq.bits.enable := true.B
+      xreq.bits.sum := a.io.xlateReqBits.sum
+      xreq.bits.mxr := a.io.xlateReqBits.mxr
+      xreq.bits.vmid := a.io.xlateReqBits.vmid
+      xreq.bits.context := a.io.xlateReqBits.context
+      xreq.bits.engine := a.io.xlateReqBits.engine
+      a.io.xlateReqReady := xreq.ready
+      a.io.xlateRespValid := xresp.valid
+      a.io.xlateRespBits.paddr := xresp.bits.paddr
+      a.io.xlateRespBits.fault := xresp.bits.fault
+      a.io.xlateRespBits.faultCode := xresp.bits.faultCode
+      xresp.ready := a.io.xlateRespReady
     }
     shAppliedFlush := sh.io.appliedFlush
     shAppliedFlushAsid := sh.io.appliedFlushAsid

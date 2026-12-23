@@ -2470,3 +2470,106 @@ Measured: H1 standalone RTL bench `PASS h1_ats_race: checks=79 cycles=299`
 s2fault=13 rejects=8 flush=10 flushAsid=1` (model tests 5/5; default-sim
 `run_two_stage_sim.py` PASS `req=82 s1hit=72 s1miss=10 s1walk=10 s2hit=72
 s2miss=10 s2walk=10 lines=28 trans=82 flushes=1 flushAsids=1`).
+
+## 17. Batch-15 residual closure: opt-in SharedMmu Sv48/A-D/precise-PWC, PRG translation and scanout beat stream
+
+Status: **bounded residual implementation and verification closure** (all new
+behavior is confined to the existing opt-in `vaiommu` / `AURORA_VAIOMMU=1`
+profile and reuses the existing `VAIOMMU_*` `0x2a80..0x2abf` and `ATSPRI_*`
+`0x28c4..0x28ff` host windows; no new MMIO reservation, ISA word, default
+profile behavior or default block ABI is changed).
+
+Owned files: `hw/src/main/scala/aurora/SharedMmu.scala`,
+`hw/src/main/scala/aurora/Vaiommu.scala`,
+`hw/src/main/scala/aurora/AtsPri.scala`,
+`hw/src/main/scala/aurora/AtsPriVai.scala`,
+`hw/src/main/scala/aurora/AuroraTop.scala`,
+`hw/src/main/scala/aurora/SharedMmuVaiGen.scala`,
+`tests/memres/` (`tb_shared_mmu_vai.cpp`, `run_shared_mmu_vai.py`),
+`tests/vaiommu/` (Vaiommu scanout beat + AtsPriVai PRG translation model/bench
+updates), `tests/run_vaiommu_sim.py`, `tests/atspr/tb_atspr.cpp`,
+`tests/memclose/h1_ats_race_tb.cpp`, `tests/test_memres_residual.py`,
+`tests/test_vaiommu_model.py`, `tests/test_atspri_vai_model.py`,
+`docs/03-memory-model.md`, `docs/06-verification.md`, `docs/mmu-integration.md`.
+
+### 17.1 R1: SharedMmu Sv48/four-level translation in the actual shared hierarchy
+
+With `c.vaiommu=true` (`AURORA_VAIOMMU=1`), the existing shared GPU MMU/TLB
+service accepts `satp.MODE=9` (Sv48) in addition to `MODE=8` (Sv39) for every
+shared requester port (CP, CU, graphics translator, and opt-in MCU port). The
+walker uses four `9+9+9+9+12` levels, 28-bit PPN (`PPN` at `PTE[37:10]`),
+reserved `[53:38]==0`, `W=1,R=0` rejection, 4 KiB/2 MiB/1 GiB/512 GiB leaves
+with superpage alignment checks, and two's-complement canonical VA checks
+(`bits[63:48]` replicate bit 47 in Sv48; `bits[63:39]` replicate bit 38 in
+Sv39). TLB and PWC entries carry the mode tag; a Sv39 and Sv48 request with
+the same VA/ASID/VMID cannot alias one another's cached translations. Root
+PPN-out-of-range and unsupported MODE still fault code `6`, non-canonical VA
+faults code `1`, invalid PTE code `2`, permission code `3`, reserved code `4`,
+misaligned superpage code `5`, privilege code `8` and missing A/D code `7`.
+Default `sharedMmu` builds (`vaiommu=false`) keep the exact Sv39-only port
+list and behavior.
+
+### 17.2 R2: SharedMmu hardware A/D update from the opt-in Vaiommu mode
+
+`Vaiommu` exports its host `CTL.bit3` (hardware A/D enable) and `CTL.bit4`
+(64-bit atomic-OR mode) to `SharedMmu` in the `vaiommu` profile. With hardware
+A/D disabled, missing `A` or missing `D` on a write faults code `7` and leaves
+the PTE backing memory untouched. With it enabled, the shared walker updates
+the leaf PTE `pte | A | (write ? D : 0)` through its single memory master on
+both a page walk and a TLB hit whose cached entry lacks the required bit:
+`CTL.bit4=0` performs a full 64-byte line writeback with full byte strobes;
+`CTL.bit4=1` issues a real 64-bit atomic OR at the PTE physical address. The
+advance is serialized and the updated bit is returned to the TLB/PWC; a
+permission/privilege fault is decided before A/D mutation so negative requests
+never modify a PTE. `SharedMmuStats.adUpdates` counts persisted updates.
+
+### 17.3 R3: Precise PWC VA-range invalidation
+
+In the `vaiommu` profile, `flushVa` continues to match TLB entries by exact
+cached span overlap and now also matches PWC entries by their recorded leaf
+level/VPN span instead of conservatively dropping every PWC entry with the
+same `(ASID, VMID)`. PWC entries whose covered VA range lies outside the
+requested range survive; entries overlapping it are dropped; drain/epoch and
+flush counters are unchanged. Default `sharedMmu` builds retain the prior
+conservative PWC drop behavior.
+
+### 17.4 R4: AtsPriVai PRG page-request translation through the shared hierarchy
+
+`AtsPriVai` extends the existing `ATSPRI_CTL` read/write fields with
+`engine[6:4]` (0 CP, 1 CU, 2 DMA, 3 MCU, 4 Raster, 5 ROP) and
+`translate[7]` (reset 0 preserves the prior bounded transport behavior and
+readback). With `CTL.bit7=1`, an accepted PRG descriptor performs ordered
+1..64-page translation through a dedicated `SharedMmu` requester port appended
+only when `vaiommu` is built; the stage-1 `satp` root/MODE comes from the host
+`VAIOMMU_SATP1_*` registers with the PRG descriptor's 9-bit ASID injected into
+`satp[52:44]`, VMID comes from the PRG descriptor, SUM/MXR come from
+`VAIOMMU_CTL[9:8]`, and engine tags map CP/CU/MCU 1:1 with DMA/Raster/ROP
+mapped to the shared graphics class. Each page increments the VA by 4 KiB and
+is translated in order; a clean response (`responseCode=0`) returns the first
+translated physical address and `pagesDone`; the first translation fault
+returns `responseCode=1`, the underlying `SharedMmu` fault code and the number
+of pages completed, sets `LAST_FAULT` code `13` (`FAULT_TRANSLATION`), and
+does not increment the clean PRG counter. Requesting translation while
+`VAIOMMU_CTL` stage 2 or nested mode is enabled rejects the PRG response with
+code `1` and local fault `14` (`FAULT_XLATE_UNSUPPORTED`) without issuing a
+shared walk; an invalid translate engine (`>5`) rejects at the doorbell with
+`LAST_FAULT` code `1` and no queue/sequence movement. Abort during translation
+drains the in-flight request and retires with aborted response code `3`.
+
+### 17.5 R5: Vaiommu scanout beat stream and residual closure evidence
+
+`Vaiommu` now exposes a decoupled `scanBeat` output (`512`-bit fetched line,
+`40`-bit HPA and GPA, 8-bit zero-based page index, last-page flag). Each
+successfully translated scanout page emits exactly one ordered beat after its
+64-byte memory read; downstream backpressure stalls the memory response, an
+abort suppresses the beat, and format/feature/range/translation faults emit no
+beat for the failing page while preserving earlier page beats. The host
+window and host-visible status/counters are unchanged. The standalone
+Vaiommu model/bench differential checks the beat data/pages/order, and the
+opt-in full-system run exercises the PRG translation success/fault/engine
+reject paths plus default-profile window/contract proofs. Remaining
+non-bounded items are recorded as explicit deferrals in
+`docs/06-verification.md` §13 (real PCIe TLPs/PHY/host IOMMU/PASID table,
+display tiling/YUV/panel pipeline, per-engine nested-two-stage data-path
+rewire beyond the shared hierarchy ports, directory/MESI fabric and lossy
+compression/full DRAM PHY, plus external CTS/FPGA).

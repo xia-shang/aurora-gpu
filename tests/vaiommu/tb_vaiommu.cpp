@@ -26,6 +26,15 @@ struct PendingResp {
 };
 static PendingResp pend;
 
+struct ScanBeat {
+  uint32_t data[16];
+  uint64_t hpa, gpa;
+  uint32_t page, last;
+};
+static std::vector<ScanBeat> scan_beats;
+static size_t scan_printed = 0;
+static bool scan_ready = true;
+
 static uint32_t mem32(uint64_t a) {
   if (a + 4 > MEM_BYTES) return 0;
   return (uint32_t)mem[a] | ((uint32_t)mem[a + 1] << 8) |
@@ -52,12 +61,23 @@ static void tick() {
   const bool haveResp = pend.valid;
   dut->io_mem_req_ready = pend.valid ? 0 : 1;
   dut->io_mem_resp_valid = haveResp ? 1 : 0;
+  dut->io_scanBeat_ready = scan_ready ? 1 : 0;
   if (haveResp) {
     for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = pend.data[i];
   }
   dut->io_mem_resp_bits_id = 0;
   dut->io_mem_resp_bits_sectorMask = 3;
   eval_comb();
+
+  if (dut->io_scanBeat_valid && dut->io_scanBeat_ready) {
+    ScanBeat b{};
+    for (int i = 0; i < 16; i++) b.data[i] = dut->io_scanBeat_bits_data[i];
+    b.hpa = (uint64_t)dut->io_scanBeat_bits_hpa;
+    b.gpa = (uint64_t)dut->io_scanBeat_bits_gpa;
+    b.page = (uint32_t)dut->io_scanBeat_bits_page;
+    b.last = (uint32_t)dut->io_scanBeat_bits_last;
+    scan_beats.push_back(b);
+  }
 
   const bool reqFire = dut->io_mem_req_valid && dut->io_mem_req_ready;
   const bool respFire = haveResp && dut->io_mem_resp_ready;
@@ -131,6 +151,7 @@ static void reset_dut() {
   dut->io_hostWr = 0;
   dut->io_hostAddr = 0;
   dut->io_hostWdata = 0;
+  dut->io_scanBeat_ready = 1;
   dut->io_mem_req_ready = 1;
   dut->io_mem_resp_valid = 0;
   dut->io_mem_resp_bits_data[0] = 0;
@@ -219,6 +240,19 @@ int main(int argc, char **argv) {
                   (unsigned long long)mem_reqs, (unsigned long long)waited);
     } else if (cmd == "MEMREQS") {
       std::printf("MEMREQ %llu 0\n", (unsigned long long)mem_reqs);
+    } else if (cmd == "SCANREADY") {
+      std::string n; in >> n;
+      scan_ready = parse_u64(n) != 0;
+    } else if (cmd == "BEATS") {
+      std::printf("BEATS %zu\n", scan_beats.size() - scan_printed);
+      for (size_t i = scan_printed; i < scan_beats.size(); i++) {
+        const auto &b = scan_beats[i];
+        std::printf("BEAT %llu %llu %u %u", (unsigned long long)b.hpa,
+                    (unsigned long long)b.gpa, b.page, b.last);
+        for (int k = 0; k < 16; k++) std::printf(" %08x", b.data[k]);
+        std::printf("\n");
+      }
+      scan_printed = scan_beats.size();
     } else if (cmd == "QUIT") {
       break;
     }

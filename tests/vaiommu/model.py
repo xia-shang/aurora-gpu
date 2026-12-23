@@ -200,6 +200,7 @@ class VaiommuModel:
         self.flushes = 0
         self.busy = False
         self.last_mem_reqs: list[dict] = []
+        self.scan_beats: list[dict] = []
 
     # ------------------------------------------------------------ register I/O
     @property
@@ -580,6 +581,7 @@ class VaiommuModel:
         return True
 
     def _do_scanout(self, fields: dict) -> bool:
+        self.scan_beats = []
         if not (self.ctl & 1):
             self._set_fault(FAULT_DISABLED, 0, 0)
             return False
@@ -643,6 +645,11 @@ class VaiommuModel:
                 return False
             last_paddr, last_gpa = paddr, gpa
             self.translations = (self.translations + 1) & 0x3F
+            self.scan_beats.append(dict(
+                data=self.mem.read_line(paddr & ~63),
+                hpa=paddr & ((1 << 40) - 1),
+                gpa=gpa & ((1 << 40) - 1),
+                page=i, last=(i == pages - 1)))
         self._set_success(last_paddr, last_gpa, scanout=True)
         return True
 

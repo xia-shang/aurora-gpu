@@ -83,6 +83,8 @@ class SharedMmuStats extends Bundle {
   val faultCUFetch = UInt(32.W)
   val faultGraphics = UInt(32.W)
   val faultMCU = UInt(32.W)
+  /** Opt-in hardware A/D persistence count (always zero unless `vaiommu`). */
+  val adUpdates = UInt(32.W)
   val lastFaultValid = Bool()
   val lastFaultCode = UInt(8.W)
   val lastFaultAddr = UInt(64.W)
@@ -127,6 +129,10 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val TLB_ENTRIES = 64
   val PWC_ENTRIES = 16
   val portBits = math.max(1, log2Ceil(ports))
+  // Batch-15 residual opt-in profile: `vaiommu` enables Sv48/four-level
+  // translation and hardware A/D persistence in the shared hierarchy. Default
+  // `sharedMmu` builds keep the exact Sv39-only behavior and port list.
+  val vaiOpt = c.vaiommu
 
   val io = IO(new Bundle {
     val req = Vec(ports, Flipped(Decoupled(new SharedMmuReq)))
@@ -137,6 +143,9 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     val flushAsidVal = Input(UInt(ASID_BITS.W))
     val flushVmid = Input(Bool())
     val flushVmidVal = Input(UInt(8.W))
+    /** Opt-in runtime hardware A/D controls (present only in `vaiommu`). */
+    val hwAd = if (vaiOpt) Some(Input(Bool())) else None
+    val hwAdAtomic = if (vaiOpt) Some(Input(Bool())) else None
     /** Flush non-global entries matching (ASID, VMID) whose cached VA range
       * overlaps [flushVaVal, flushVaVal + flushVaPages*4KiB). TLB entries are
       * matched exactly by span overlap; PWC entries are keyed by PTE physical
@@ -164,8 +173,12 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   })
 
   // ---------------------------------------------------------------- TLB state
+  val vpnWidth = if (vaiOpt) 36 else VPN_BITS
+  val pageIdxWidth = vpnWidth + 1
+  val hwAdEn = if (vaiOpt) io.hwAd.get else false.B
+  val hwAdAtomicEn = if (vaiOpt) io.hwAdAtomic.get else false.B
   val tlbValid = RegInit(VecInit(Seq.fill(TLB_ENTRIES)(false.B)))
-  val tlbVpn = Reg(Vec(TLB_ENTRIES, UInt(VPN_BITS.W)))
+  val tlbVpn = Reg(Vec(TLB_ENTRIES, UInt(vpnWidth.W)))
   val tlbPpn = Reg(Vec(TLB_ENTRIES, UInt(PPN_BITS.W)))
   val tlbSize = Reg(Vec(TLB_ENTRIES, UInt(2.W)))
   val tlbAsid = Reg(Vec(TLB_ENTRIES, UInt(ASID_BITS.W)))
@@ -187,6 +200,11 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   // tables under the same ASID/VMID without aliasing. Default builds omit it.
   val tlbRoot =
     if (c.textureMmu) Some(Reg(Vec(TLB_ENTRIES, UInt(28.W)))) else None
+  // Batch-15 opt-in Sv48/hardware-A/D tags (omitted from default builds).
+  val tlbMode48 =
+    if (vaiOpt) Some(Reg(Vec(TLB_ENTRIES, Bool()))) else None
+  val tlbPteAddr =
+    if (vaiOpt) Some(Reg(Vec(TLB_ENTRIES, UInt(PA_BITS.W)))) else None
 
   // ------------------------------------------------------- page-walk cache
   val pwcValid = RegInit(VecInit(Seq.fill(PWC_ENTRIES)(false.B)))
@@ -198,9 +216,15 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val pwcRr = RegInit(0.U(log2Ceil(PWC_ENTRIES).W))
   val pwcRoot =
     if (c.textureMmu) Some(Reg(Vec(PWC_ENTRIES, UInt(28.W)))) else None
+  val pwcMode48 =
+    if (vaiOpt) Some(Reg(Vec(PWC_ENTRIES, Bool()))) else None
+  val pwcVpn =
+    if (vaiOpt) Some(Reg(Vec(PWC_ENTRIES, UInt(vpnWidth.W)))) else None
+  val pwcLevel =
+    if (vaiOpt) Some(Reg(Vec(PWC_ENTRIES, UInt(2.W)))) else None
 
   // ------------------------------------------------------------ walker state
-  val sIdle :: sWalk :: sMemWait :: sCheck :: sResp :: Nil = Enum(5)
+  val sIdle :: sWalk :: sMemWait :: sCheck :: sAdRead :: sAdReadWait :: sAdWrite :: sAdWriteWait :: sResp :: Nil = Enum(9)
   val state = RegInit(sIdle)
   val activePort = RegInit(0.U(portBits.W))
   val rrPort = RegInit(0.U(portBits.W))
@@ -208,13 +232,24 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val respReg = RegInit(0.U.asTypeOf(new SharedMmuResp))
   val level = RegInit(2.U(2.W))
   val tableBase = RegInit(0.U(PA_BITS.W))
-  val vpn = RegInit(0.U(VPN_BITS.W))
+  val vpn = RegInit(0.U(vpnWidth.W))
+  val reqMode48 = RegInit(false.B)
   val pteReg = RegInit(0.U(64.W))
   val pteAddrReg = RegInit(0.U(PA_BITS.W))
   val reqAsid = RegInit(0.U(ASID_BITS.W))
   val gWalkGlobal = RegInit(false.B)
   val flushEpoch = RegInit(0.U(8.W))
   val reqEpoch = RegInit(0.U(8.W))
+
+  // Opt-in hardware A/D persistence state (unused in default builds).
+  val adFromHit = RegInit(false.B)
+  val adPteAddrReg = RegInit(0.U(PA_BITS.W))
+  val adMaskReg = RegInit(0.U(64.W))
+  val adLineReg = RegInit(0.U(512.W))
+  val adNewPteReg = RegInit(0.U(64.W))
+  val adTlbIdxReg = RegInit(0.U(log2Ceil(TLB_ENTRIES).W))
+  val adHitPaddrReg = RegInit(0.U(PA_BITS.W))
+  val adCnt = RegInit(0.U(32.W))
 
   // ------------------------------------------------------ shootdown request
   val pendAll = RegInit(false.B)
@@ -296,18 +331,30 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val reqVmid = reqNow.vmid
 
   // ------------------------------------------------------------ TLB lookup
-  def vpnMask(size: UInt): UInt =
-    Mux(size === SIZE_4K.U, "h7ffffff".U,
-      Mux(size === SIZE_2M.U, "h7fffe00".U, "h7fc0000".U))
+  def vpnMask(size: UInt): UInt = {
+    val all = (BigInt(1) << vpnWidth) - 1
+    val m2m = all & ~((BigInt(1) << 9) - 1)
+    val m1g = all & ~((BigInt(1) << 18) - 1)
+    val m512 = all & ~((BigInt(1) << 27) - 1)
+    Mux(size === SIZE_4K.U, all.U(vpnWidth.W),
+      Mux(size === SIZE_2M.U, m2m.U(vpnWidth.W),
+        Mux(size === SIZE_1G.U, m1g.U(vpnWidth.W), m512.U(vpnWidth.W))))
+  }
 
-  val reqVpn = reqNow.vaddr(38, 12)
+  val reqMode48Now =
+    if (vaiOpt) reqNow.satp(63, 60) === 9.U else false.B
+  val reqVpn =
+    if (vaiOpt) reqNow.vaddr(47, 12) else reqNow.vaddr(38, 12)
   val tlbMatch = VecInit((0 until TLB_ENTRIES).map { i =>
     val m = vpnMask(tlbSize(i))
-    val tagMatch: Bool =
+    val baseTag: Bool =
       if (c.textureMmu)
         tlbAsid(i) === satpAsid && tlbVmid(i) === reqVmid &&
           tlbRoot.get(i) === reqNow.satp(27, 0)
       else tlbAsid(i) === satpAsid && tlbVmid(i) === reqVmid
+    val tagMatch: Bool =
+      if (vaiOpt) baseTag && (tlbMode48.get(i) === reqMode48Now)
+      else baseTag
     tlbValid(i) && (tlbGlobal(i) || tagMatch) &&
       ((tlbVpn(i) & m) === (reqVpn & m))
   }).asUInt
@@ -317,19 +364,31 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val tlbFillIdx = Mux(tlbHasFree, PriorityEncoder(~tlbValid.asUInt), tlbRr)
 
   // ------------------------------------------------------ PWC lookup
-  val walkVpn = MuxLookup(level, vpn(8, 0))(Seq(
-    2.U -> vpn(26, 18),
-    1.U -> vpn(17, 9),
-    0.U -> vpn(8, 0)
-  ))
+  val walkVpn =
+    if (vaiOpt)
+      MuxLookup(level, vpn(8, 0))(Seq(
+        3.U -> vpn(35, 27),
+        2.U -> vpn(26, 18),
+        1.U -> vpn(17, 9),
+        0.U -> vpn(8, 0)
+      ))
+    else
+      MuxLookup(level, vpn(8, 0))(Seq(
+        2.U -> vpn(26, 18),
+        1.U -> vpn(17, 9),
+        0.U -> vpn(8, 0)
+      ))
   val walkPteAddr = Cat(tableBase(39, 12), walkVpn, 0.U(3.W))
   val walkLineAddr = Cat(walkPteAddr(39, 6), 0.U(6.W))
   val pwcMatch = VecInit((0 until PWC_ENTRIES).map { i =>
-    val tagMatch: Bool =
+    val baseTag: Bool =
       if (c.textureMmu)
         pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid &&
           pwcRoot.get(i) === reqReg.satp(27, 0)
       else pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid
+    val tagMatch: Bool =
+      if (vaiOpt) baseTag && (pwcMode48.get(i) === reqMode48Now)
+      else baseTag
     pwcValid(i) && (pwcGlobal(i) || tagMatch) &&
       pwcAddr(i) === walkPteAddr
   }).asUInt
@@ -339,20 +398,36 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val pwcFillIdx = Mux(pwcHasFree, PriorityEncoder(~pwcValid.asUInt), pwcRr)
 
   // ------------------------------------------------------- invalidation set
-  // VA-range descriptor: page index interval in 28 bits (Sv39 has 2^27
-  // pages); entry spans are 1 / 512 / 262144 pages for 4 KiB / 2 MiB / 1 GiB.
-  val vaTargetStart = Cat(0.U(1.W), pendVaVal(38, 12))
-  val vaTargetEnd = vaTargetStart + pendVaPages.pad(28)
+  // VA-range descriptor: page index interval in pageIdxWidth bits (Sv39
+  // 2^27 pages / Sv48 2^36 pages); entry spans are 1 / 512 / 262144 / 2^27
+  // pages for 4 KiB / 2 MiB / 1 GiB / 512 GiB leaves.
+  val vaTargetStart = Cat(0.U(1.W),
+    pendVaVal(11 + vpnWidth, 12))
+  val vaTargetEnd = vaTargetStart + pendVaPages.pad(pageIdxWidth)
   def tlbSpan(size: UInt): UInt =
-    Mux(size === SIZE_4K.U, 1.U(28.W),
-      Mux(size === SIZE_2M.U, 512.U(28.W), 262144.U(28.W)))
-  def tlbStart(i: Int): UInt = {
-    val vpn = tlbVpn(i)
-    val base = Mux(tlbSize(i) === SIZE_4K.U, vpn,
-      Mux(tlbSize(i) === SIZE_2M.U, Cat(vpn(26, 9), 0.U(9.W)),
-        Cat(vpn(26, 18), 0.U(18.W))))
+    if (vaiOpt)
+      Mux(size === SIZE_4K.U, 1.U(pageIdxWidth.W),
+        Mux(size === SIZE_2M.U, 512.U(pageIdxWidth.W),
+          Mux(size === SIZE_1G.U, 262144.U(pageIdxWidth.W),
+            (BigInt(1) << 27).U(pageIdxWidth.W))))
+    else
+      Mux(size === SIZE_4K.U, 1.U(pageIdxWidth.W),
+        Mux(size === SIZE_2M.U, 512.U(pageIdxWidth.W),
+          262144.U(pageIdxWidth.W)))
+  def vpnSpanStart(v: UInt, size: UInt): UInt = {
+    val base: UInt =
+      if (vaiOpt)
+        Mux(size === SIZE_4K.U, v,
+          Mux(size === SIZE_2M.U, Cat(v(vpnWidth - 1, 9), 0.U(9.W)),
+            Mux(size === SIZE_1G.U, Cat(v(vpnWidth - 1, 18), 0.U(18.W)),
+              Cat(v(vpnWidth - 1, 27), 0.U(27.W)))))
+      else
+        Mux(size === SIZE_4K.U, v,
+          Mux(size === SIZE_2M.U, Cat(v(vpnWidth - 1, 9), 0.U(9.W)),
+            Cat(v(vpnWidth - 1, 18), 0.U(18.W))))
     Cat(0.U(1.W), base)
   }
+  def tlbStart(i: Int): UInt = vpnSpanStart(tlbVpn(i), tlbSize(i))
   val tlbVaKill = VecInit((0 until TLB_ENTRIES).map { i =>
     val start = tlbStart(i)
     val end = start + tlbSpan(tlbSize(i))
@@ -361,8 +436,16 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       (vaTargetStart < end)
   })
   val pwcVaKill = VecInit((0 until PWC_ENTRIES).map { i =>
-    !pwcGlobal(i) && pwcAsid(i) === pendVaAsid &&
-      pwcVmid(i) === pendVaVmid
+    if (vaiOpt) {
+      val start = vpnSpanStart(pwcVpn.get(i), pwcLevel.get(i))
+      val end = start + tlbSpan(pwcLevel.get(i))
+      !pwcGlobal(i) && pwcAsid(i) === pendVaAsid &&
+        pwcVmid(i) === pendVaVmid && (start < vaTargetEnd) &&
+        (vaTargetStart < end)
+    } else {
+      !pwcGlobal(i) && pwcAsid(i) === pendVaAsid &&
+        pwcVmid(i) === pendVaVmid
+    }
   })
   val killTlb = VecInit((0 until TLB_ENTRIES).map { i =>
     tlbValid(i) && (pendAll || (!tlbGlobal(i) &&
@@ -377,6 +460,19 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
        (pendVa && pwcVaKill(i)))))
   })
   val invalNow = PopCount(killTlb.asUInt) + PopCount(killPwc.asUInt)
+
+  def selectPte(line: UInt, idx: UInt): UInt =
+    MuxLookup(idx, 0.U(64.W))((0 until 8).map(i =>
+      i.U -> line(64 * i + 63, 64 * i)))
+
+  def replacePte(line: UInt, idx: UInt, newPte: UInt): UInt = {
+    val parts = Wire(Vec(8, UInt(64.W)))
+    for (i <- 0 until 8) {
+      parts(i) := line(64 * i + 63, 64 * i)
+      when(idx === i.U) { parts(i) := newPte }
+    }
+    parts.asUInt
+  }
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -393,7 +489,8 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
   io.mem.req.bits.cachePolicy := 0.U
-  io.mem.resp.ready := state === sMemWait
+  io.mem.resp.ready := (state === sMemWait) ||
+    (state === sAdReadWait) || (state === sAdWriteWait)
 
   def respondFault(r: SharedMmuReq, code: Int): Unit = {
     respReg.paddr := 0.U
@@ -424,9 +521,15 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   }
 
   def leafPaddr(ppn: UInt, vaddr: UInt, leafLevel: UInt): UInt =
-    Mux(leafLevel === SIZE_4K.U, Cat(ppn, vaddr(11, 0)),
-      Mux(leafLevel === SIZE_2M.U, Cat(ppn(27, 9), vaddr(20, 0)),
-        Cat(ppn(27, 18), vaddr(29, 0))))
+    if (vaiOpt)
+      Mux(leafLevel === SIZE_4K.U, Cat(ppn, vaddr(11, 0)),
+        Mux(leafLevel === SIZE_2M.U, Cat(ppn(27, 9), vaddr(20, 0)),
+          Mux(leafLevel === SIZE_1G.U, Cat(ppn(27, 18), vaddr(29, 0)),
+            Cat(ppn(27, 27), vaddr(38, 0)))))
+    else
+      Mux(leafLevel === SIZE_4K.U, Cat(ppn, vaddr(11, 0)),
+        Mux(leafLevel === SIZE_2M.U, Cat(ppn(27, 9), vaddr(20, 0)),
+          Cat(ppn(27, 18), vaddr(29, 0))))
 
   def privilegeFault(user: Bool, pU: Bool, exec: Bool, sum: Bool): Bool =
     Mux(user, !pU, pU && (exec || !sum))
@@ -434,10 +537,18 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   // -------------------------------------------------------------- request path
   val mode = reqNow.satp(63, 60)
   val sv39 = reqNow.enable && (mode === 8.U)
-  val badSatp = reqNow.enable && (mode =/= 0.U) && (mode =/= 8.U)
+  val sv48 = if (vaiOpt) reqNow.enable && (mode === 9.U) else false.B
+  val modeOk = (mode === 8.U) || (if (vaiOpt) mode === 9.U else false.B)
+  val badSatp = reqNow.enable && (mode =/= 0.U) && !modeOk
   val satpPpnBad = reqNow.satp(43, 28).orR
-  val canonical = (reqNow.vaddr(63, 39) === 0.U) ||
-    (reqNow.vaddr(63, 39) === ((BigInt(1) << 25) - 1).U)
+  val canonical =
+    if (vaiOpt)
+      Mux(reqMode48Now,
+        reqNow.vaddr(63, 48) === Fill(16, reqNow.vaddr(47)),
+        reqNow.vaddr(63, 39) === Fill(25, reqNow.vaddr(38)))
+    else
+      (reqNow.vaddr(63, 39) === 0.U) ||
+        (reqNow.vaddr(63, 39) === ((BigInt(1) << 25) - 1).U)
 
   val hitPaddr = leafPaddr(tlbPpn(tlbHitIdx), reqNow.vaddr, tlbSize(tlbHitIdx))
   val hitLoadOk = tlbR(tlbHitIdx) || (reqNow.mxr && tlbX(tlbHitIdx))
@@ -448,18 +559,21 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   val hitPrivFault =
     privilegeFault(reqNow.user, tlbU(tlbHitIdx), reqNow.exec, reqNow.sum)
   val hitAdOk = tlbA(tlbHitIdx) && (!reqNow.write || tlbD(tlbHitIdx))
+  val reqAdMask = (1.U(64.W) << 6) |
+    Mux(reqNow.write, 1.U(64.W) << 7, 0.U(64.W))
 
   when(reqFire) {
     reqReg := reqIn
     activePort := selPort
     reqAsid := satpAsid
     reqEpoch := flushEpoch
+    reqMode48 := reqMode48Now
     rrPort := Mux(selPort === (ports - 1).U, 0.U(portBits.W), selPort + 1.U)
     reqCnt := reqCnt + 1.U
     portReq(selPort) := portReq(selPort) + 1.U
     when(!reqIn.enable) {
       respondPaddr(reqIn, reqIn.vaddr(39, 0))
-    }.elsewhen(badSatp || (sv39 && satpPpnBad)) {
+    }.elsewhen(badSatp || ((sv39 || sv48) && satpPpnBad)) {
       respondFault(reqIn, FAULT_BAD_SATP)
     }.elsewhen(mode === 0.U) {
       respondPaddr(reqIn, reqIn.vaddr(39, 0))
@@ -473,7 +587,16 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       }.elsewhen(!hitPermOk) {
         respondFault(reqIn, FAULT_PERMISSION)
       }.elsewhen(!hitAdOk) {
-        respondFault(reqIn, FAULT_AD)
+        when(!hwAdEn) {
+          respondFault(reqIn, FAULT_AD)
+        }.otherwise {
+          adFromHit := true.B
+          if (vaiOpt) { adPteAddrReg := tlbPteAddr.get(tlbHitIdx) }
+          adMaskReg := reqAdMask
+          adTlbIdxReg := tlbHitIdx
+          adHitPaddrReg := hitPaddr
+          state := sAdRead
+        }
       }.otherwise {
         respondPaddr(reqIn, hitPaddr)
       }
@@ -483,7 +606,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       portMiss(selPort) := portMiss(selPort) + 1.U
       portWalk(selPort) := portWalk(selPort) + 1.U
       vpn := reqVpn
-      level := 2.U
+      level := (if (vaiOpt) Mux(reqMode48Now, 3.U, 2.U) else 2.U)
       tableBase := Cat(reqIn.satp(27, 0), 0.U(12.W))
       gWalkGlobal := false.B
       state := sWalk
@@ -493,6 +616,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   // ------------------------------------------------------------ walker states
   when(state === sWalk) {
     when(pwcHit) {
+      pteAddrReg := walkPteAddr
       pteReg := pwcPte(pwcHitIdx)
       pwcHitCnt := pwcHitCnt + 1.U
       portPwcHit(activePort) := portPwcHit(activePort) + 1.U
@@ -522,6 +646,11 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       if (c.textureMmu) {
         pwcRoot.get(pwcFillIdx) := reqReg.satp(27, 0)
       }
+      if (vaiOpt) {
+        pwcMode48.get(pwcFillIdx) := reqMode48
+        pwcVpn.get(pwcFillIdx) := vpn
+        pwcLevel.get(pwcFillIdx) := level
+      }
       pwcGlobal(pwcFillIdx) := pteSel(5)
       pwcRr := Mux(pwcFillIdx === (PWC_ENTRIES - 1).U, 0.U, pwcFillIdx + 1.U)
     }
@@ -541,8 +670,14 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
     val leaf = pR || pX
     val ppn = pte(37, 10)
     val ppnOutOfRange = pte(53, 38).orR
-    val misaligned = Mux(level === 1.U, pte(18, 10).orR,
-      Mux(level === 2.U, pte(27, 10).orR, false.B))
+    val misaligned =
+      if (vaiOpt)
+        Mux(level === 1.U, pte(18, 10).orR,
+          Mux(level === 2.U, pte(27, 10).orR,
+            Mux(level === 3.U, pte(36, 10).orR, false.B)))
+      else
+        Mux(level === 1.U, pte(18, 10).orR,
+          Mux(level === 2.U, pte(27, 10).orR, false.B))
     val privFault = privilegeFault(reqReg.user, pU, reqReg.exec, reqReg.sum)
     val loadOk = pR || (reqReg.mxr && pX)
     val permFault =
@@ -566,7 +701,15 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
       }.elsewhen(permFault) {
         respondFault(reqReg, FAULT_PERMISSION)
       }.elsewhen(adFault) {
-        respondFault(reqReg, FAULT_AD)
+        when(!hwAdEn) {
+          respondFault(reqReg, FAULT_AD)
+        }.otherwise {
+          adFromHit := false.B
+          adPteAddrReg := pteAddrReg
+          adMaskReg := (1.U(64.W) << 6) |
+            Mux(reqReg.write, 1.U(64.W) << 7, 0.U(64.W))
+          state := sAdRead
+        }
       }.otherwise {
         when(!applyFlush && reqEpoch === flushEpoch) {
           tlbValid(tlbFillIdx) := true.B
@@ -577,6 +720,10 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
           tlbVmid(tlbFillIdx) := reqReg.vmid
           if (c.textureMmu) {
             tlbRoot.get(tlbFillIdx) := reqReg.satp(27, 0)
+          }
+          if (vaiOpt) {
+            tlbMode48.get(tlbFillIdx) := reqMode48
+            tlbPteAddr.get(tlbFillIdx) := pteAddrReg
           }
           tlbGlobal(tlbFillIdx) := entryGlobal
           tlbU(tlbFillIdx) := pU
@@ -600,6 +747,65 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
         tableBase := Cat(ppn, 0.U(12.W))
         state := sWalk
       }
+    }
+  }
+
+  // ------------------------------------------ opt-in hardware A/D update path
+  when(state === sAdRead) {
+    io.mem.req.valid := true.B
+    io.mem.req.bits.addr := Cat(adPteAddrReg(39, 6), 0.U(6.W))
+    when(io.mem.req.fire) { state := sAdReadWait }
+  }
+  when(state === sAdReadWait && io.mem.resp.fire) {
+    adLineReg := io.mem.resp.bits.data
+    adNewPteReg := selectPte(io.mem.resp.bits.data, adPteAddrReg(5, 3)) |
+      adMaskReg
+    state := sAdWrite
+  }
+  when(state === sAdWrite) {
+    io.mem.req.valid := true.B
+    when(hwAdAtomicEn) {
+      io.mem.req.bits.atomic := true.B
+      io.mem.req.bits.atomicOp := AtomOp.OR.U
+      io.mem.req.bits.atomicSize := 3.U
+      io.mem.req.bits.atomicData := adMaskReg
+      io.mem.req.bits.addr := adPteAddrReg
+    }.otherwise {
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := Cat(adPteAddrReg(39, 6), 0.U(6.W))
+      io.mem.req.bits.data := replacePte(adLineReg, adPteAddrReg(5, 3),
+        adNewPteReg)
+      io.mem.req.bits.strb := Fill(64, 1.U(1.W))
+    }
+    when(io.mem.req.fire) { state := sAdWriteWait }
+  }
+  when(state === sAdWriteWait && io.mem.resp.fire) {
+    adCnt := adCnt + 1.U
+    when(adFromHit) {
+      when(reqEpoch === flushEpoch) {
+        tlbA(adTlbIdxReg) := true.B
+        tlbD(adTlbIdxReg) := tlbD(adTlbIdxReg) || reqReg.write
+      }
+      for (i <- 0 until PWC_ENTRIES) {
+        when(pwcValid(i) && pwcAddr(i) === adPteAddrReg &&
+          pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid &&
+          reqEpoch === flushEpoch) {
+          pwcPte(i) := adNewPteReg
+        }
+      }
+      respondPaddr(reqReg, adHitPaddrReg)
+    }.otherwise {
+      when(reqEpoch === flushEpoch) {
+        pteReg := adNewPteReg
+      }
+      for (i <- 0 until PWC_ENTRIES) {
+        when(pwcValid(i) && pwcAddr(i) === adPteAddrReg &&
+          pwcAsid(i) === reqAsid && pwcVmid(i) === reqReg.vmid &&
+          reqEpoch === flushEpoch) {
+          pwcPte(i) := adNewPteReg
+        }
+      }
+      state := sCheck
     }
   }
 
@@ -727,6 +933,7 @@ class SharedMmu(c: AuroraConfig, ports: Int) extends Module {
   io.stats.faultCUFetch := faultCuFetchCnt
   io.stats.faultGraphics := faultGraphicsCnt
   io.stats.faultMCU := faultMcuCnt
+  io.stats.adUpdates := adCnt
   io.stats.lastFaultValid := lastValid
   io.stats.lastFaultCode := lastCode
   io.stats.lastFaultAddr := lastAddr
