@@ -14679,6 +14679,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->kernel.entry_pc = cr.entry_pc[0];
         p->kernel.smem_bytes = cr.smem_bytes;
         p->kernel.num_gprs = cr.num_gprs;
+        p->kernel.lanes = cr.num_lanes;
         p->kernel.max_instructions = 100'000'000;
         p->used_bindings = cr.bindings;
         p->local_size[0] = cr.local_size[0];
@@ -15625,6 +15626,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             k->entry_pc = cr.entry_pc[0];
             k->smem_bytes = cr.smem_bytes;
             k->num_gprs = cr.num_gprs;
+            k->lanes = cr.num_lanes;
             k->launch.block[0] = cr.local_size[0];
             k->launch.block[1] = cr.local_size[1];
             k->launch.block[2] = cr.local_size[2];

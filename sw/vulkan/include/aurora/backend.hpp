@@ -108,6 +108,7 @@ struct Kernel {
     std::vector<uint8_t> constants;   // constant bank (KERNEL_CONST_BANK_BYTES)
     uint32_t smem_bytes = 0;
     uint32_t num_gprs = 32;           // AISA v1: 32 GPRs per lane
+    uint32_t lanes = 32;              // 32 default or opt-in 64 (wave64)
     uint64_t max_instructions = 50'000'000;
     LaunchConfig launch;
     std::string listing;  // optional human-readable disassembly (diagnostics)

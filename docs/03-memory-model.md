@@ -163,7 +163,7 @@ decoded only by the bounded opt-in weak-memory profile (§3.4b).
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
 
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4/8/16 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4|8|16`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same external ABI; the pipelined wrapper uses a 16-entry 4-bit external-id table so up to 16 slice transactions overlap. A3b adds opt-in **banked slice storage** (`AURORA_L2_BANKED=1`, requires `l2Pipe`: even/odd set banks with independent `L2StateArray`/data/compression ports and fill-vs-slot overlap) and an opt-in **external-port FR-FCFS-like scheduler** (`AURORA_L2_QOS=1` or `L2_QOS_CTL.bit0`: 1 KiB row, priority atomic > read > write, wait-age, round-robin tie-break). **G4.2f** adds **ECC scrub-on-read** (corrected read repairs raw codewords and queues one bounded full-line scrub writeback, with sticky fault/counters and host enable/inject/clear in `0x1980..0x19af`) and **bounded global cache-policy hints** (`L2_POLICY_CTL`, reset default 0 = existing write-back/allocate-on-read; 1 = streaming/evict-first; 2 = no-allocate/write-through; value 3 and reserved bits rejected loudly with sticky fault/count/last-value evidence). **G4.2g** adds an opt-in **bounded external memory controller** (`AuroraConfig.memCtl` / `AURORA_MEMCTL=1`, default false) between the L2 external port (or the pre-L2 bypass stream) and `io.mem`, with deterministic open-row bank timing, refresh and aging/priority arbitration and a disjoint host window (`MEMCTL_*` at `0x19b0..0x19ff`). On the default controller the 64 B line ABI is unchanged and controller 128 B line mode/reserved control encodings are rejected loudly; **G4.2g.2** adds an opt-in L2-internal 128 B line mode over two 64 B external beats (four 32 B sectors, coherent ECC/compression/atomic/coherence; slices/pipe/banked/QoS/sector-fill/memCtl combinations rejected loudly), an 8-entry compressed backing sidecar (`CompressedBacking`, zero/constant write absorption/read elision/expand/drain) and per-request `AuroraMemReq.cachePolicy` sideband (inherit/default/evict-first/no-allocate; reserved values loud fault), with `L2X_*` `0x2420..0x247f` evidence; **G4.2g.3** adds opt-in bounded request cache-policy hint emission from the CP COPY/FILL line adapter and the asynchronous DMA COPY/FILL data-line engine through that sideband, selected per-direction in the disjoint `MEMHINT_*` `0x28a0..0x28c3` window (default builds read zero/ignore writes, all control/ring/descriptor/page-walk/CQ traffic stays 0, shader/compiler instruction emission remains open). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 128 B lines/write-back sectors, framebuffer/DCC and lossy compression, a full multi-bank/refresh DRAM protocol with per-request outstanding reordering, shader/compiler in-instruction policy sideband |
-| Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.4b (`gprs=64`, `rfWave64=false|true`, `lanes=32|64`, banked RF; `AURORA_RF_GPRS=64`, `AURORA_RF_WAVE64=1`, rejected with `useMmu`/`useMMA`/`scalarExport`) adds 64 physical GPRs per lane, 128-bit v2-L fetch/decode for `R0..R63` and `V0..V15` scalar/vector register ops, 64-lane wave64 masks/metadata/barriers, 6-bit banked collector roles and deterministic per-bank four-word vector write-port commits; optional top debug-port evidence is emitted in `register_file` perf JSON with no new MMIO window. Opt-in A3.2 branch slice (`scalarExport=true`/`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) adds a bounded dedicated scalar/uniform ALU executing eight class-4 uniform ops once per warp and a 16-record ordered scalar export bus with exact `SCALAR_*` evidence at `0x2480..0x24dc`. Evidence in `0x20a0..0x20d4` (`RF_*`, extended `RF_CFG` bits 9/10) and `register_file` perf JSON | full production 256 KiB/SM banked RF timing/area, v2-L memory/texture/MMA and compiler lowering, independent scalar/uniform scheduler and 64-register file, four physical SIMD32 datapaths |
+| Register file / operand read path | Default: 32 GPRs/lane × 2 warps with the legacy monolithic operand-read path (`rfBanks=1`, `operandCollectorEntries=0`, `scalarExport=false`, `uniformScheduler=false`, `schedulerSimd=false`); every checked-in cycle contract is unchanged. Opt-in G3.2/G3.1b (`rfBanks=2|4|8`, `operandCollectorEntries=0|1|2|4`; collector requires banks>1 and is rejected with `useMmu`) adds index-banked vector GPR reads (one role per bank per cycle), separate uniform/R0 role reads, a bounded collector that prefetches a ready non-executing warp during another warp's execute cycle and replays same-bank roles over later cycles, and banked even/odd write ports that commit 64-bit pair results in one cycle instead of `sAluHi`. Opt-in A3.4b/A3.4c (`gprs=64|128`, `rfWave64=false|true`, `lanes=32|64`, banked RF; `AURORA_RF_GPRS=64|128`, `AURORA_RF_WAVE64=1`, rejected with `useMmu`/`useMMA` (wave64/128)/`scalarExport`) adds 64 or 128 physical GPRs per lane, 128-bit v2-L fetch/decode for `R0..R127` (8-bit fields; `V0..V15` for 64 GPRs, `V0..V31` for 128), v2-L scalar/vector **and memory (`VLD.128`/`VST.128`)** execution plus an opt-in v2-L UNIFORM class (`UMOV/UADD/USUB/UAND/UOR/UXOR/USHL/USHR/USAR/UCOPY`), 64-lane wave64 masks/metadata/barriers, 6/7-bit banked collector roles and deterministic per-bank four-word vector write-port commits. Opt-in A3.4c `schedulerSimd=true` (`AURORA_SCHED_SIMD=1`, `schedulers=2|4`, `warpsPerCU==schedulers`) elaborates one physical `SIMTCore` execution slice per scheduler (per-slice fetch/decode/issue/scoreboard/RF/collector/SIMD), with a top-level wrapper arbitrating shared I-cache/D-cache/LDS/TEX ports (round-robin owner queues), broadcasting launches, coordinating cross-slice barriers and propagating global fault abort; no new MMIO window. Opt-in A3.4c `uniformScheduler=true` (`AURORA_UNIFORM_SCHED=1`, `uregs=64|128`, separate from legacy `scalarExport`) adds a shared per-CU `UniformScheduler` (one dedicated scalar/uniform port, RR/GTO across requesting slices, per-request conflict tracking, 64/128-entry per-warp uniform file addressed by UR0..UR127, export-bus handshake with hold/disabled fault-8/malformed fault-1 rules) and may combine with banked RF/collector, wave64 and `schedulerSimd`. Legacy A3.2 `scalarExport=true` (`AURORA_SCALAR_EXPORT=1`, rejected with `useMmu` or banked RF/collector) retains its bounded local scalar ALU executing eight class-4 uniform ops once per warp and 16-record ordered export bus. Evidence stays inside existing `RF_*` `0x20a0..0x20d4` (`RF_CFG` bits 9/10) and `SCALAR_*` `0x2480..0x24dc`, plus opt-in top debug ports / `register_file`, `scheduler_shell` and `scale_out` perf JSON objects; no new MMIO window. Independent models live in `tests/rf/rfwave_model.py` and `tests/scaleout_model.py`. | full production 256 KiB/SM banked RF timing/area, v2-L texture/MMA/compiler lowering, full independent scalar scheduler across cells, 64-bit ballot/lanemask destinations, four physical SIMD32 datapaths claim beyond the bounded `schedulerSimd` slice wrapper |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte, naturally aligned 8-byte and naturally 16-byte-aligned 128-bit lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and sub-word lanes |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all selectors, plus all-selector 64-bit global `ATOM`/`RED` and shared `ATOMS` (`ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS`; `.S64` signed MIN/MAX via the memory `S` bit, `.U64` unsigned; atomic little-endian word-pair RMW) in the standalone Verilator system; 16-bit/16-byte atomics and malformed 64-bit pairs/modifiers fault code 1, misalignment code 2; SoC/AXI is best-effort RMW (64-bit bridge path included); `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): default profile CTA drains the per-CU LSU/TEX + scoreboard and conservatively takes the GPU handshake, GPU/SYS drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault. **G5.xd** opt-in `AURORA_WEAK_MEM=1` (§3.4b) decodes class-7 scoped `LDG`/`STG` (32-bit) and `ATOM`/`RED`/`ATOMS` (32/64-bit), adds a bounded two-entry per-warp FIFO store buffer + visibility window with release drain/acquire L1D invalidate and real per-order fence bits/local CTA vs top-level GPU/SYS fence points; atomics remain device-scope SC; default profile unchanged | Full production weak/TSO visibility, non-multi-copy-atomic IRIW behavior, scoped 64-bit load/store and sub-word/128-bit atomics, cache operators and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback. **G4.4.4a** adds the opt-in `CohIoCoordinator` (`AURORA_COH_IO=1`, `COH_IO_*` `0x25a0..0x25ff`) for explicit domain/epoch INVALIDATE/FLUSH/FENCE broadcasts with ordered CP/CU/MCU/DMA acks and L2 writeback before local invalidation; default builds read zero and add no traffic | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -1803,6 +1803,99 @@ with `useMmu`, `rfBanks>1` or `operandCollectorEntries>0`) adds:
   unchanged. The feature is a bounded scalar lane/export observability path,
   not a separate scheduler, 64-register uniform file, per-lane fragment export
   bus or full weak-memory system.
+
+### 3.7c A3.4c scale-out completion (64/128-GPR RF, wave64 memory/uniform, physical multi-scheduler SIMD, dedicated scalar/uniform scheduler)
+
+A3.4c completes the bounded scale-out profile started by A3.4a/A3.4b without
+changing the default 32-GPR x 2-warp wave32 profile, its ABI, MMIO windows or
+checked-in cycle contracts. It uses only the existing `RF_*` and `SCALAR_*`
+windows (no new MMIO; free `0x29c0..0x29ff` remains untouched).
+
+* **64/128-entry physical RF.** `gprs` accepts 32/64/128 with banked RF
+  (`rfBanks>1`, collector entries optional). The 8-bit v2-L register fields
+  address `R0..R127` (`R0` hardwired zero); vector bases are 4-register aligned
+  and cover `V0..V31` at 128 GPRs. `RfWaveCollectorUnit`/`RfCollectorUnit`
+  parameterize 64/128-entry by 64/32-lane storage; `RfGen`/`RfWaveGen`
+  elaborate the opt-in unit benches (`AURORA_RF_GPRS=128`). Bank-conflict
+  policy remains deterministic `addr % banks` lowest-role-first with per-bank
+  writes; 64-bit pair writes commit even/odd words in one cycle for banked RF
+  and vector groups commit one word per bank per cycle. Invalid register/vector
+  indices (`>= gprs`, unaligned bases) fault code 1 before any write; 128-GPR
+  + `useMMA`/`useMmu` reject loudly.
+* **Wave64/v2-L execution datapath.** v2-L `VLD.128`/`VST.128` (`MEM` class 0/1,
+  `.RELAXED/.ACQ/.REL` + scope validation) execute on the real 128-bit global
+  memory path (64-bit base pair + signed imm32, 16-byte alignment fault 2,
+  page bounds fault 3, four-register vector window), and an opt-in v2-L
+  `UNIFORM` class covers `UR0..UR127` (`UMOV.S32`, `UADD.S32`, `USUB.S32`,
+  `UAND.S32`, `UOR.S32`, `UXOR.S32`, `USHL.S32`, `USHR.S32`, `USAR.S32`,
+  `UCOPY.S32`; `UR0` zero). Unsupported v2-L classes (FP/TEX/MMA/CTRL/MISC/
+  SYSTEM/reserved ops/fields) fault code 1; wave64 TEX/MMA/checkpoint remain
+  loud rejects. The Python emulator is parameterized by `lanes` (32/64),
+  `gprs` (32/64/128) and `uniform_regs` (16/64/128) and executes the same
+  memory/uniform semantics. RefBackend accepts `Kernel.lanes=64` with 64-bit
+  lane/predicate masks and 32/64/128 GPR storage for compiled v1 AISA wave64
+  kernels (including `%laneid`/`%warpgid`/`%tid.x`/`%warps_per_cta` and
+  subgroup shuffle/redux), and loudly rejects v2-L long words (documented
+  backend gap). The compiler gains an opt-in `CompileOptions.wave64` target
+  that lowers `local_invocation_index`/`num_subgroups` with 64-lane warp size
+  and rejects wide 64-bit-mask subgroup primitives (ballot/elect/broadcast-
+  first/all-equal/reductions/scans) loudly; `Kernel.lanes`/`CompileResult.
+  num_lanes` propagate through the ICD.
+* **Physical multi-scheduler SIMD issue.** `schedulerSimd=true` (separate
+  `AURORA_SCHED_SIMD=1`, `schedulers=2|4`, `warpsPerCU==schedulers`) builds
+  `MultiSimtCore`: one real `SIMTCore` slice per scheduler context, each with
+  its own fetch/decode/issue/scoreboard/banked RF/operand collector/SIMD
+  datapath (one resident warp per slice). A `CorePortRouter` per shared port
+  (I-cache, D-cache, LDS, TEX) provides round-robin arbitration with
+  in-order owner tagging and back-pressure; launch is broadcast; barrier
+  arrival is coordinated across live slices (inactive/finished slices do not
+  block); a fault aborts all slices; per-scheduler eligible/grant/issue/stall
+  counters and aggregated CU/RF perf counters appear in `aurora.perf.v1`.
+  Unsupported combinations (non-2/4 schedulers, warps != schedulers, MMU,
+  weak-memory, scalarExport, multi-slice texture) reject loudly. Since this
+  bounded profile gives each physical slice one resident warp, its collector
+  entries are elaborated but there is no second ready warp to prefetch during
+  execute; it uses the documented bypass path (`collector_bypass`) and the
+  separately tested banked pair/vector writes still apply. The independent
+  model is `SimdSchedulerModel` in `tests/scaleout_model.py` (per-slice fetch/
+  decode/issue/scoreboard/collector, shared-port hazards, RR/GTO ages).
+* **Dedicated scalar/uniform scheduler + 64/128-entry uniform file.**
+  `uniformScheduler=true` (`AURORA_UNIFORM_SCHED=1`, `uregs=64|128`, separate
+  from legacy `scalarExport`) builds one `UniformScheduler` per CU serving up
+  to four physical slices (`N=schedulers`). Each slice stalls only its own
+  warp in `sUniformWait` while the dedicated scheduler executes once-per-warp
+  scalar/uniform ops on its own port (RR or GTO arbitration; one outstanding
+  request per slice; export requests hold until the existing `ScalarExportBus`
+  accepts; disabled bus faults code 8; malformed opcode/rd/export fields fault
+  code 1; second request while busy is back-pressured and counted as a
+  conflict). The uniform file is `64/128` entries per warp (UR0..UR63/127) with
+  `UR0` hardwired zero; class-4 U-ops address UR0..UR15 and v2-L UNIFORM ops
+  address the full 64/128 file. `SCALAR_CAP/CFG` report `uregs` (CFG bit1 flags
+  the dedicated scheduler); the scheduler emits the same ordered export ring
+  and `SCALAR_*` evidence. Existing `scalarExport` remains unchanged and
+  mutually exclusive. `UniformSchedulerModel` in `tests/scaleout_model.py`
+  models arbitration/op semantics/export/conflict rules independently.
+* **Integration/characterization/default proof.** Build profiles are separate
+  directories (`-DAURORA_SCALE_OUT=1`, optional `-DAURORA_UNIFORM_SCHED=1`,
+  `-DAURORA_SCHED_SHELL=1`, `-DAURORA_RF_WAVE=1`); default `build_sim.sh`
+  exports defaults 0/16 and elaborates none of the wrapper/scheduler/128-bit
+  long state. New CTest rows are `scaleout_config` (`ScaleOutSpec`),
+  `scaleout_model` (`tests.test_scaleout`) and `scaleout_sim_rtl`
+  (`tests/run_scaleout_sim.py`, skips 77 if the opt-in simulator is absent).
+  `tests/run_scaleout_sim.py` checks the existing corpus word-exact vs the
+  emulator, per-scheduler counter sums/geometry, shared-port stalls, RF/
+  collector evidence, the uniform 64+ export corpus and wave64/v2-L corpus
+  when that profile is built; default builds loudly reject the opt-in kernels.
+  Honest gaps: no synthesis/area/timing/FPGA claim (only cycle/throughput
+  counters and build wall/elaboration evidence); the 4-slice wrapper is a
+  bounded physical-address profile (no MMU/texture-TEX for wave64), checkpoint
+  is slice-0 only and not supported for scale-out claims; wave64 compiler
+  lowering covers v1 register instructions/metadata only (wide ballot/elect/
+  reduction subgroup ops reject), RefBackend rejects v2-L long words and has
+  no long-memory/uniform execution; 64-bit `%lanemask`/ballot destination
+  width remains 32 bits; per-scheduler fetch queues are the existing per-slice
+  `SIMTCore` fetch state machines over dedicated port routers, not a new
+  out-of-order super-scheduler.
 
 **G6.6r bounded 3D volume surface and ASTC LDR footprint breadth.** The 48-byte
 TEX descriptor ABI and memory bounds are unchanged; the format word now spans

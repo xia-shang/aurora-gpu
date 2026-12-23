@@ -38,8 +38,8 @@ def validate_profile(*, gprs: int = 32, lanes: int = 32,
                      scalar_export: bool = False, use_mma: bool = True,
                      schedulers: int = 1, warps_per_cu: int = 2) -> None:
     """Mirror ``AuroraConfig``'s A3.4b acceptance/rejection rules."""
-    if gprs not in (32, 64):
-        raise ValueError("gprs must be 32 or 64")
+    if gprs not in (32, 64, 128):
+        raise ValueError("gprs must be 32, 64 or 128")
     if lanes not in (32, 64):
         raise ValueError("lanes must be 32 or 64")
     if rf_banks not in VALID_BANKS:
@@ -53,14 +53,16 @@ def validate_profile(*, gprs: int = 32, lanes: int = 32,
         raise ValueError("warps_per_cu must be a multiple of schedulers")
     if wave64 != (lanes == 64):
         raise ValueError("rfWave64 selects 64 lanes (and vice versa)")
-    if gprs == 64 and rf_banks == 1:
-        raise ValueError("64-GPR physical RF requires banked RF")
-    if wave64 and (gprs != 64 or rf_banks == 1):
-        raise ValueError("rfWave64 requires gprs=64 and banked RF")
-    if gprs == 64 and use_mmu:
-        raise ValueError("64-GPR/wave64 profile does not support useMmu")
+    if gprs > 32 and rf_banks == 1:
+        raise ValueError("64/128-GPR physical RF requires banked RF")
+    if wave64 and (gprs not in (64, 128) or rf_banks == 1):
+        raise ValueError("rfWave64 requires gprs=64/128 and banked RF")
+    if gprs > 32 and use_mmu:
+        raise ValueError("64/128-GPR/wave64 profile does not support useMmu")
     if wave64 and use_mma:
         raise ValueError("rfWave64 does not support useMMA (32-lane unit)")
+    if gprs == 128 and use_mma:
+        raise ValueError("128-GPR RF does not support useMMA (32-lane unit)")
     if collector_entries and rf_banks == 1:
         raise ValueError("collector entries require banked RF")
     if collector_entries and use_mmu:
@@ -140,16 +142,18 @@ class WaveRF:
     """Physical 64-lane x 64-GPR banked register file model."""
 
     def __init__(self, lanes: int = 64, gprs: int = 64, banks: int = 2,
-                 warps: int = 1):
+                 warps: int = 1, uniform_regs: int = 16):
         validate_profile(gprs=gprs, lanes=lanes, rf_banks=banks,
-                         wave64=(lanes == 64), use_mma=False)
+                         wave64=(lanes == 64),
+                         use_mma=not (lanes == 64 or gprs == 128))
         self.lanes = lanes
         self.gprs = gprs
         self.banks = banks
         self.warps = warps
+        self.uniform_regs = uniform_regs
         self.regs = [[[0] * gprs for _ in range(lanes)]
                      for _ in range(warps)]
-        self.uregs = [[0] * 16 for _ in range(warps)]
+        self.uregs = [[0] * uniform_regs for _ in range(warps)]
         self.high_reads = 0
         self.high_writes = 0
         self.banked_writes = 0
@@ -159,9 +163,9 @@ class WaveRF:
     def read(self, lane: int, addr: int, uniform: bool = False,
              warp: int = 0) -> int:
         if uniform:
-            if addr > 15:
+            if addr >= self.uniform_regs:
                 raise ValueError("uniform register out of range")
-            return self.uregs[warp][addr]
+            return 0 if addr == 0 else self.uregs[warp][addr]
         if addr >= self.gprs:
             raise ValueError(f"GPR R{addr} out of range")
         if addr == 0:
@@ -174,7 +178,7 @@ class WaveRF:
               uniform: bool = False, warp: int = 0) -> None:
         value &= MASK32
         if uniform:
-            if addr > 15:
+            if addr >= self.uniform_regs:
                 raise ValueError("uniform register out of range")
             if addr != 0:
                 self.uregs[warp][addr] = value
@@ -226,7 +230,8 @@ class RfWaveCollectorModel:
                  gprs: int = 64, lanes: int = 64):
         validate_profile(gprs=gprs, lanes=lanes, rf_banks=banks,
                          collector_entries=entries,
-                         wave64=(lanes == 64), use_mma=False)
+                         wave64=(lanes == 64),
+                         use_mma=not (lanes == 64 or gprs == 128))
         self.banks = banks
         self.entries = entries
         self.gprs = gprs
@@ -346,9 +351,12 @@ class Wave64Executor:
     def __init__(self, words: list[int], memory: bytearray, *,
                  block: int = 64, grid: tuple[int, int, int] = (1, 1, 1),
                  gprs: int = 64, lanes: int = 64, banks: int = 2,
-                 entry: int = 0, max_steps: int = 500000):
-        if lanes != 64 or gprs != 64:
-            raise ValueError("Wave64Executor models the 64x64 profile")
+                 entry: int = 0, max_steps: int = 500000,
+                 uniform_regs: int = 16):
+        if lanes != 64 or gprs not in (64, 128):
+            raise ValueError("Wave64Executor models 64/128 GPR x 64 lanes")
+        if uniform_regs not in (16, 64, 128):
+            raise ValueError("uniform_regs must be 16, 64 or 128")
         if block < 1 or block > 128:
             raise ValueError("block must be 1..128")
         self.words = list(words)
@@ -358,6 +366,7 @@ class Wave64Executor:
         self.grid = grid
         self.gprs = gprs
         self.lanes = lanes
+        self.uniform_regs = uniform_regs
         self.banks = banks
         self.entry = entry
         self.max_steps = max_steps
@@ -367,7 +376,7 @@ class Wave64Executor:
         nthreads = block
         nwarps = (nthreads + lanes - 1) // lanes
         self.rf = WaveRF(lanes=lanes, gprs=gprs, banks=banks,
-                         warps=max(1, nwarps))
+                         warps=max(1, nwarps), uniform_regs=uniform_regs)
         self.warps: list[WaveWarp] = []
         for w in range(nwarps):
             lane_base = w * lanes
@@ -407,7 +416,7 @@ class Wave64Executor:
     def _read(self, w: WaveWarp, lane: int, addr: int,
               uniform: bool = False) -> int:
         if uniform:
-            if addr > 15:
+            if addr >= self.uniform_regs:
                 raise WaveFault(1, f"UR{addr} out of range", w.pc)
             if addr == 0:
                 return 0
@@ -424,7 +433,7 @@ class Wave64Executor:
                uniform: bool = False) -> None:
         value &= MASK32
         if uniform:
-            if addr > 15:
+            if addr >= self.uniform_regs:
                 raise WaveFault(1, f"UR{addr} out of range", w.pc)
             if addr != 0:
                 self.rf.uregs[w.warp_id][addr] = value
@@ -442,7 +451,7 @@ class Wave64Executor:
         if base & 1:
             raise WaveFault(1, f"unaligned register pair R{base}", w.pc)
         if uniform:
-            if base + 1 > 15:
+            if base + 1 >= self.uniform_regs:
                 raise WaveFault(1, f"UR pair R{base} out of range", w.pc)
         elif base + 1 >= self.gprs:
             raise WaveFault(1, f"R pair R{base} out of range", w.pc)
@@ -517,10 +526,11 @@ class Wave64Executor:
                    mask: int) -> None:
         if inst.round or inst.cacheop or inst.aux or inst.absneg:
             raise WaveFault(1, "reserved v2-L field is non-zero", w.pc)
-        for name, idx in (("rd", inst.rd), ("ra", inst.ra),
-                          ("rb", inst.rb), ("rc", inst.rc)):
-            if idx >= self.gprs:
-                raise WaveFault(1, f"v2-L {name} R{idx} out of range", w.pc)
+        if inst.vcls != isa.V2L_CLASS_UNIFORM:
+            for name, idx in (("rd", inst.rd), ("ra", inst.ra),
+                              ("rb", inst.rb), ("rc", inst.rc)):
+                if idx >= self.gprs:
+                    raise WaveFault(1, f"v2-L {name} R{idx} out of range", w.pc)
         if inst.vcls == isa.V2L_CLASS_ALU:
             if inst.scope or inst.flags or inst.typ != 0 or inst.rc != 0:
                 raise WaveFault(1, "bad v2-L ALU fields", w.pc)
@@ -577,9 +587,89 @@ class Wave64Executor:
                         val = a[k] ^ b[k]
                     out.append(val)
                 for k in range(4):
-                    self._write(w, lane, (inst.rd + k) & 63, out[k])
+                    self._write(w, lane, inst.rd + k, out[k])
                 if self.banks > 1:
                     self.rf.banked_writes += 1
+            return
+        if inst.vcls == isa.V2L_CLASS_MEM:
+            if inst.typ != isa.TYP_128:
+                raise WaveFault(1, "v2-L memory requires .128", w.pc)
+            if inst.scope > 2:
+                raise WaveFault(1, "v2-L memory scope invalid", w.pc)
+            if inst.ra & 1 or inst.ra > self.gprs - 2:
+                raise WaveFault(1, "v2-L memory base pair invalid", w.pc)
+            if inst.rc or inst.round or inst.cacheop or inst.aux or inst.absneg:
+                raise WaveFault(1, "reserved v2-L memory field", w.pc)
+            if inst.vop not in (0, 1):
+                raise WaveFault(1, "unsupported v2-L memory op", w.pc)
+            if inst.vop == 0:
+                if inst.rb or inst.flags not in (isa.ORDER_RELAXED, isa.ORDER_ACQ):
+                    raise WaveFault(1, "bad VLD.128 fields", w.pc)
+                base_reg = inst.rd
+            else:
+                if inst.rd or inst.flags not in (isa.ORDER_RELAXED, isa.ORDER_REL):
+                    raise WaveFault(1, "bad VST.128 fields", w.pc)
+                base_reg = inst.rb
+            if base_reg & 3 or base_reg > self.gprs - 4:
+                raise WaveFault(1, "unaligned v2-L vector base", w.pc)
+            for lane in self._warp_lane_mask(mask):
+                off = (self._read_pair(w, lane, inst.ra) +
+                       isa.sign_extend(inst.imm32, 32)) & MASK64
+                if off % 16 or off + 16 > len(self.memory):
+                    raise WaveFault(3 if off + 16 > len(self.memory) else 2,
+                                    f"v2-L memory out of range/misaligned 0x{off:x}",
+                                    w.pc)
+                if inst.vop == 0:
+                    raw = int.from_bytes(self.memory[off:off + 16], "little")
+                    for k in range(4):
+                        self._write(w, lane, inst.rd + k,
+                                    (raw >> (32 * k)) & MASK32)
+                else:
+                    raw = 0
+                    for k in range(4):
+                        raw |= (self._read(w, lane, inst.rb + k) << (32 * k))
+                    self.memory[off:off + 16] = raw.to_bytes(16, "little")
+            return
+        if inst.vcls == isa.V2L_CLASS_UNIFORM:
+            if self.uniform_regs < 64:
+                raise WaveFault(1, "v2-L UNIFORM requires 64+ uniform file", w.pc)
+            if inst.pe or inst.pi or inst.pred or inst.scope or inst.flags \
+                    or inst.typ != 0 or inst.round or inst.cacheop \
+                    or inst.aux or inst.absneg:
+                raise WaveFault(1, "reserved v2-L UNIFORM field", w.pc)
+            if inst.vop > 9:
+                raise WaveFault(1, "unsupported v2-L UNIFORM op", w.pc)
+            if inst.rc != 0:
+                raise WaveFault(1, "reserved UNIFORM rc", w.pc)
+            for name, idx in (("rd", inst.rd), ("ra", inst.ra),
+                              ("rb", inst.rb)):
+                if idx >= self.uniform_regs:
+                    raise WaveFault(1, f"UNIFORM {name} out of range", w.pc)
+            if inst.vop == 0:
+                if inst.ra or inst.rb:
+                    raise WaveFault(1, "reserved UMOV field", w.pc)
+                if inst.rd:
+                    self.rf.uregs[w.warp_id][inst.rd] = inst.imm32 & MASK32
+                return
+            if inst.vop == 9:
+                if inst.rb:
+                    raise WaveFault(1, "reserved UCOPY field", w.pc)
+                if inst.rd:
+                    self.rf.uregs[w.warp_id][inst.rd] = self._read(
+                        w, 0, inst.ra, uniform=True)
+                return
+            a = self._read(w, 0, inst.ra, uniform=True)
+            b = self._read(w, 0, inst.rb, uniform=True)
+            if inst.vop == 1: val = (a + b) & MASK32
+            elif inst.vop == 2: val = (a - b) & MASK32
+            elif inst.vop == 3: val = a & b
+            elif inst.vop == 4: val = a | b
+            elif inst.vop == 5: val = a ^ b
+            elif inst.vop == 6: val = (a << (b & 31)) & MASK32
+            elif inst.vop == 7: val = (a & MASK32) >> (b & 31)
+            else: val = (isa.sign_extend(a, 32) >> (b & 31)) & MASK32
+            if inst.rd:
+                self.rf.uregs[w.warp_id][inst.rd] = val
             return
         raise WaveFault(1, f"unsupported v2-L class {inst.vcls}", w.pc)
 

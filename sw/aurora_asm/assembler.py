@@ -1268,25 +1268,31 @@ class _Assembler:
         role = opnd.role
         if kind == "gpr8":
             try:
-                idx = isa.parse_gpr(text)
+                idx = isa.parse_gpr8(text)
             except ValueError as exc:
                 _fail(line, str(exc))
             return inst.replace(**{role: idx})
         if kind == "gpr8_pair":
             try:
-                idx = isa.parse_gpr(text)
+                idx = isa.parse_gpr8(text)
             except ValueError as exc:
                 _fail(line, str(exc))
             if idx & 1:
                 _fail(line, f"{info.mnemonic} needs an even 64-bit base pair, "
                             f"got {isa.format_gpr(idx)}")
-            if idx > isa.MAX_GPR - 2:
+            if idx > 126:
                 _fail(line, f"{info.mnemonic} base pair R{idx}:R{idx + 1} is "
                             f"out of range")
             return inst.replace(**{role: idx})
         if kind == "vreg":
             try:
                 idx = isa.parse_vreg(text)
+            except ValueError as exc:
+                _fail(line, str(exc))
+            return inst.replace(**{role: idx})
+        if kind == "ur8":
+            try:
+                idx = isa.parse_ur8(text)
             except ValueError as exc:
                 _fail(line, str(exc))
             return inst.replace(**{role: idx})
@@ -1309,7 +1315,7 @@ class _Assembler:
         if not m:
             _fail(line, f"expected a memory operand [base+offset], got {text!r}")
         inner = m.group(1).strip()
-        reg_match = re.match(r"([Rr](?:6[0-3]|[1-5][0-9]|[0-9]))", inner)
+        reg_match = re.match(r"([Rr](?:12[0-7]|1[01][0-9]|[1-9][0-9]|[0-9]))", inner)
         if not reg_match:
             _fail(line, f"v2-L memory operand needs an R0..R63 base: {text!r}")
         reg_text = reg_match.group(1)
@@ -1320,13 +1326,13 @@ class _Assembler:
         if rest:
             offset = _eval_expr(rest, self.symbols, self._dot_for(None), line)
         try:
-            base = isa.parse_gpr(reg_text)
+            base = isa.parse_gpr8(reg_text)
         except ValueError as exc:
             _fail(line, str(exc))
         if base & 1:
             _fail(line, f"v2-L memory base must be an even 64-bit pair, got "
                         f"{isa.format_gpr(base)}")
-        if base > isa.MAX_GPR - 2:
+        if base > 126:
             _fail(line, f"v2-L memory base pair R{base}:R{base + 1} is out of "
                         f"range")
         if not isa.fits_signed(offset, 32):

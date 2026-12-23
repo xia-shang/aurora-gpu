@@ -18,7 +18,9 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   // `AuroraTop` cannot drift (docs/20-block-elaboration.md).
   val io = IO(new ComputeUnitIO(c))
 
-  val core = Module(new SIMTCore(c))
+  val core: HasSimtCoreIO =
+    if (c.scaleOutWrapper) Module(new MultiSimtCore(c))
+    else Module(new SIMTCore(c))
   val l1d = Module(new L1D(c))
   val l1iOpt =
     if (!c.sharedL0i || c.sharedL0iHier) Some(Module(new L1I(c))) else None
@@ -45,7 +47,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.coalesceEn := io.coalesceEn
   core.io.rfCollectorEn := io.rfCollectorEn
   core.io.rfClear := io.rfClear
-  if (c.scalarExport) {
+  if (c.scalarOn) {
     io.scalarExportReq.get.valid :=
       core.io.scalarExportReq.get.valid
     io.scalarExportReq.get.bits := core.io.scalarExportReq.get.bits

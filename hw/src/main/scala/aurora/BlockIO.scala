@@ -685,14 +685,14 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val rfCollectorEn = Input(Bool())
   val rfClear = Input(Bool())
   /** A3.2 opt-in scalar/uniform datapath and export-bus ports (only with
-    * `c.scalarExport`). The default CU port list is unchanged. */
+    * `c.scalarOn`). The default CU port list is unchanged. */
   val scalarExportReq =
-    if (c.scalarExport) Some(Decoupled(new ScalarExportReq)) else None
+    if (c.scalarOn) Some(Decoupled(new ScalarExportReq)) else None
   val scalarExportEnable =
-    if (c.scalarExport) Some(Input(Bool())) else None
-  val scalarClear = if (c.scalarExport) Some(Input(Bool())) else None
+    if (c.scalarOn) Some(Input(Bool())) else None
+  val scalarClear = if (c.scalarOn) Some(Input(Bool())) else None
   val scalarPerf =
-    if (c.scalarExport) Some(Output(new ScalarCuCounters)) else None
+    if (c.scalarOn) Some(Output(new ScalarCuCounters)) else None
   /** A3.4a opt-in multi-scheduler warp shell per-CU evidence (only with
     * `schedulers > 1`). The default block ABI is unchanged. */
   val schedShellPerf =

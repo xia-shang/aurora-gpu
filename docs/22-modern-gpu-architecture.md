@@ -737,6 +737,45 @@ evidence pointers; it is not the live roadmap/board (see
   no full 256 KiB/SM physical timing/area or four physical SIMD32 datapaths,
   `%lanemask`/ballot retain 32-bit destination width, and A2f checkpoint/
   restore is rejected in wave64 mode.
+* **A3.4c bounded opt-in scale-out completion (64/128-GPR RF, wave64
+  memory/uniform, 4-scheduler physical SIMD slices, dedicated scalar/uniform
+  scheduler) — landed (default unchanged, no new MMIO window).** Extends the
+  A3.4a/A3.4b opt-in profiles without altering the default 32-GPR x 2-warp
+  wave32 ABI/cycles/contracts. `gprs` accepts 64 or 128 with banked RF
+  (`rfBanks>1`, optional collector); 8-bit v2-L fields reach `R0..R127` and
+  vector groups `V0..V31`, with loud fault 1 for invalid indices/windows.
+  v2-L `VLD.128`/`VST.128` execute on the real bounded 128-bit global LSU path
+  and the opt-in v2-L UNIFORM class (`UMOV/UADD/USUB/UAND/UOR/UXOR/USHL/USHR/
+  USAR/UCOPY`, `UR0..UR127`, `UR0` zero) executes once per warp; unsupported
+  v2-L classes still fault 1. `AURORA_SCHED_SIMD=1` (`schedulers=2|4`,
+  `warpsPerCU==schedulers`) builds `MultiSimtCore`: one physical `SIMTCore`
+  slice per scheduler (independent fetch/decode/issue/scoreboard/RF/collector/
+  SIMD), with round-robin owner-tagged shared-port routers (I-cache, D-cache,
+  LDS, TEX), broadcast launches/control, cross-slice barrier coordination,
+  global fault abort and per-scheduler/aggregated perf counters. Dedicated
+  `AURORA_UNIFORM_SCHED=1` (`uregs=64|128`, separate from legacy
+  `scalarExport`) adds `UniformScheduler` with one dedicated scalar/uniform
+  issue port, RR/GTO arbitration across up to four slices, one outstanding
+  request per slice, conflict/reject counters, 64/128-entry uniform file,
+  ordered export handshake (disabled fault 8, malformed fault 1) and existing
+  `SCALAR_*` evidence. Python/model support: emulator `lanes`/`gprs`/
+  `uniform_regs`, independent `SimdSchedulerModel` and `UniformSchedulerModel`
+  (`tests/scaleout_model.py`), extended wave64 RF model, `CompileOptions.wave64`
+  compiler target (v1 64-lane metadata; wide subgroup mask primitives loudly
+  rejected), and RefBackend 64-lane v1 execution (v2-L loud reject). Builds
+  are separate profile directories with `-DAURORA_SCALE_OUT`/`_UNIFORM_SCHED`/
+  `_SCHED_SHELL`/`_RF_WAVE` perf evidence in `aurora.perf.v1` (`scale_out`,
+  `scheduler_shell`, `register_file`); `RF_*`/`SCALAR_*` windows are reused
+  with no new MMIO words. Evidence: `ScaleOutSpec` config/RF128/uniform
+  scheduler checks, `tests/test_scaleout.py` (14 tests), opt-in full-RTL
+  `tests/run_scaleout_sim.py` (existing corpus exact, per-scheduler counter
+  sums, uniform 64+ export corpus, wave64/v2-L corpus and default rejection
+  per built profile), fresh default build and default-contract checks. Honest
+  gaps: bounded functional/structural profile (no synthesis area/timing/FPGA
+  claim, no MMU/weak-memory combination, no wave64 texture/MMA/checkpoint,
+  RefBackend lacks v2-L memory/uniform, compiler lacks v2-L lowering and
+  64-bit-mask subgroup ops, `%lanemask`/ballot remain 32-bit, checkpoint tied
+  to slice 0).
 * **A3.2 bounded scalar/uniform datapath and scalar export bus — branch slice
   (opt-in).** `AuroraConfig.scalarExport` (default false;
   `AURORA_SCALAR_EXPORT=1` profile into `build/rtl-scalar`,

@@ -132,7 +132,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // A3.2 opt-in scalar/uniform export bus and host control registers. None of
   // the bus/ports are elaborated in the default profile.
   val scalarExportBusOpt: Option[ScalarExportBus] =
-    if (c.scalarExport) Some(Module(new ScalarExportBus(c))) else None
+    if (c.scalarOn) Some(Module(new ScalarExportBus(c))) else None
   val scalarEnableReg = RegInit(true.B)
   val scalarSelReg = RegInit(0.U(4.W))
   val scalarClearPulse = RegInit(false.B)
@@ -143,7 +143,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val scalarHostFaults = RegInit(0.U(32.W))
   val scalarHostLastFaultCode = RegInit(0.U(8.W))
   val scalarHostLastReject = RegInit(0.U(32.W))
-  if (c.scalarExport) {
+  if (c.scalarOn) {
     val eb = scalarExportBusOpt.get
     eb.io.enable := scalarEnableReg
     eb.io.mode := 0.U
@@ -2653,7 +2653,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         when(io.host.wdata(1)) { rfClearPulse := true.B }
       }
       is(HostRegs.SCALAR_CTL.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           val bad = io.host.wdata(31, 4) =/= 0.U ||
             io.host.wdata(2, 1) =/= 0.U
           when(bad) {
@@ -2674,7 +2674,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
       }
       is(HostRegs.SCALAR_REC_SEL.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           when(io.host.wdata(31, 4) =/= 0.U) {
             scalarHostFault := true.B
             scalarHostFaults := scalarHostFaults + 1.U
@@ -2686,7 +2686,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         }
       }
       is(HostRegs.SCALAR_POP.U(16.W)) {
-        if (c.scalarExport) {
+        if (c.scalarOn) {
           when(io.host.wdata(31, 1) =/= 0.U) {
             scalarHostFault := true.B
             scalarHostFaults := scalarHostFaults + 1.U
@@ -4542,14 +4542,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val scalarWindowSel = io.host.addr >= HostRegs.SCALAR_BASE.U &&
     io.host.addr < HostRegs.SCALAR_END.U
   val scalarRdata = WireDefault(0.U(32.W))
-  if (c.scalarExport) {
+  if (c.scalarOn) {
     val bs = scalarExportBusOpt.get.io.stats
     when(scalarWindowSel) {
       switch(io.host.addr(7, 0)) {
         is(0x80.U) { scalarRdata := Cat(c.numCU.U(8.W), 2.U(8.W),
-          16.U(8.W), 1.U(8.W)) }
+          c.uregs.U(8.W), 1.U(8.W)) }
         is(0x84.U) { scalarRdata := Cat(c.numCU.U(8.W), 8.U(8.W),
-          16.U(8.W), 0.U(7.W), 1.U(1.W)) }
+          c.uregs.U(8.W), 0.U(6.W), c.uniformScheduler.B, 1.U(1.W)) }
         is(0x88.U) { scalarRdata := Cat(0.U(29.W), 0.U(2.W),
           scalarEnableReg) }
         is(0x8c.U) { scalarRdata := Cat(0.U(16.W), bs.occupancy,

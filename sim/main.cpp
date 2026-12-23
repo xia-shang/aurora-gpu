@@ -6086,6 +6086,22 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_rf_discards = host_read(REG_RF_COLLECTOR_DISCARDS);
   const uint32_t g_rf_banked_writes = host_read(REG_RF_BANKED_WRITES);
   const uint32_t g_rf_last_info = host_read(REG_RF_LAST_INFO);
+#ifdef AURORA_SCALE_OUT
+  const uint32_t g_scale_cap = host_read(REG_SCALAR_CAP);
+  const uint32_t g_scale_cfg = host_read(REG_SCALAR_CFG);
+  const uint32_t g_scale_ctl = host_read(REG_SCALAR_CTL);
+  const uint32_t g_scale_status = host_read(REG_SCALAR_STATUS);
+  const uint32_t g_scale_insts = host_read(REG_SCALAR_INSTS);
+  const uint32_t g_scale_reads = host_read(REG_SCALAR_READS);
+  const uint32_t g_scale_exports = host_read(REG_SCALAR_EXPORTS);
+  const uint32_t g_scale_export_stalls = host_read(REG_SCALAR_EXPORT_STALLS);
+  const uint32_t g_scale_rejects = host_read(REG_SCALAR_REJECTS);
+  const uint32_t g_scale_inst_rejects = host_read(REG_SCALAR_INST_REJECTS);
+  const uint32_t g_scale_last_info = host_read(REG_SCALAR_LAST_INFO);
+  const uint32_t g_scale_accepted = host_read(REG_SCALAR_ACCEPTED);
+  const uint32_t g_scale_popped = host_read(REG_SCALAR_POPPED);
+  const uint32_t g_scale_occupancy = host_read(REG_SCALAR_OCCUPANCY);
+#endif
   SchedShellPerf sched_shell;
 #ifdef AURORA_SCHED_SHELL
   // A3.4a opt-in multi-scheduler shell evidence comes from the optional
@@ -6496,6 +6512,29 @@ static bool capture_perf(const std::string &path, bool print) {
     o << "]" << (k == 3 ? "\n" : ",\n");
   }
   o << "  },\n";
+#ifdef AURORA_SCALE_OUT
+  o << "  \"scale_out\": {\n";
+#ifdef AURORA_UNIFORM_SCHED
+  o << "    \"uniform_scheduler\": true,\n";
+#else
+  o << "    \"uniform_scheduler\": false,\n";
+#endif
+  o << "    \"scalar_cap\": " << g_scale_cap << ",\n";
+  o << "    \"scalar_cfg\": " << g_scale_cfg << ",\n";
+  o << "    \"scalar_ctl\": " << g_scale_ctl << ",\n";
+  o << "    \"scalar_status\": " << g_scale_status << ",\n";
+  o << "    \"insts\": " << g_scale_insts << ",\n";
+  o << "    \"reads\": " << g_scale_reads << ",\n";
+  o << "    \"exports\": " << g_scale_exports << ",\n";
+  o << "    \"export_stalls\": " << g_scale_export_stalls << ",\n";
+  o << "    \"rejects\": " << g_scale_rejects << ",\n";
+  o << "    \"inst_rejects\": " << g_scale_inst_rejects << ",\n";
+  o << "    \"last_info\": " << g_scale_last_info << ",\n";
+  o << "    \"accepted\": " << g_scale_accepted << ",\n";
+  o << "    \"popped\": " << g_scale_popped << ",\n";
+  o << "    \"occupancy\": " << g_scale_occupancy << "\n";
+  o << "  },\n";
+#endif
   o << "  \"workgroups\": [\n";
   for (size_t i = 0; i < wgs.size(); i++) {
     PerfWg &w = wgs[i];
