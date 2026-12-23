@@ -2620,3 +2620,43 @@ is saved mid-vertex-raster or mid-ROP; preempt during FS/ROP keeps the existing
 command-boundary deferred/unsupported behavior, loudly reported. Full-RTL
 `tests/run_preempt_gfx_sim.py` compares uninterrupted and preempt/resume 16x16
 triangle colour byte-exact and checks status bit5/drain/head/fence evidence.
+
+## 13. Batch-15 residual driver firmware mailbox runtime path (G7.5)
+
+No firmware source, binary, opcode, wire format or MMIO window changed. The
+unchanged RV32IC image remains **14,788 B** with SHA-256
+`4ea36f5b4a99a81fbef69ea2bb2aa7a3c036ca4c44051ac6e939af8ca6c33370`, and the
+existing firmware boot/mailbox contract (`docs/11-gpu-mcu.md` §4) is reused.
+The bounded userspace shim (`sw/driver/src/aurora_shim_sim.c`) now has a real
+firmware mailbox path: `AURORA_IOCTL_FW_QUERY` (v3 additive request `0xf0`)
+maps selectors to existing MCU mailbox opcodes `0x01` PING, `0x02` HEARTBEAT,
+`0x1d` BOOT_INFO, `0x19` IRQ_STATS, `0x43` SCHED_QUERY and `0x83` SVC_QUERY;
+`AURORA_IOCTL_FW_UPDATE_VALIDATE` (`0xf1`) validates a device-image `GPUF`
+header/payload through existing firmware opcode `0x61` (`SVC_UPDATE_CHECK`)
+using the firmware's SHA-256 implementation. The Verilator transport invokes
+the simulator with `--gpu-fw` (path from `AURORA_GPU_FW` or default
+`build/gpu-fw/gpu_fw.bin`), waits for the MCU status ready bit and parses the
+existing `MB` reply/status line; the deterministic mock models the same
+selector/header/SHA-256 results for host unit tests.
+
+Positive/negative coverage: mock suite checks PING/HEARTBEAT/BOOT_INFO/
+IRQ_STATS/SCHED/SERVICE mapping, initial values (`BOOT_INFO 0x74`, IRQ 0,
+SCHED state `0xF0`, SEC domain `0x7474`), invalid selector/arg ranges, valid
+0x75 header/payload SHA-256 acceptance (`reply 0x00040074`, status 0), plus
+tampered payload `BAD_HASH` (4), bad magic (1), reserved header word (8), bad
+checksum (3), downgrade `0x74` `BAD_VERSION` (5), zero/oversized length (2),
+unaligned/out-of-image address, ABI version/size/reserved rejects. Real-RTL
+integration additionally boots the unchanged firmware and checks one real
+service query plus valid and tampered update validation through the shim, and
+confirms the Verilator transport still rejects unwired v3 `NVM`/`CQ`/`SVC`
+requests with `NOSYS` and does not advertise their capabilities.
+
+Honest limits: each `FW_QUERY`/`FW_UPDATE_VALIDATE` call starts a fresh
+simulator/firmware process, so mailbox/session/auth state does not persist
+across ioctl calls; the transport is synchronous and has no async IRQ wait.
+`FW_UPDATE_VALIDATE` is validation-only (it never commits or activates a
+slot), and update protocol/power-fail persistence remains the directed
+`fwpwr_rtl`/`g73_nvm_rtl` evidence. `NVM`/`CQ`/`SVC` v3 ioctls remain
+mock-only and are explicitly deferred to the directed full-RTL differentials;
+there is no real flash/ECC/wear/brownout media, asymmetric key store,
+fuse/OTP/measured boot, production secure boot ROM or kernel/DRM interface.
