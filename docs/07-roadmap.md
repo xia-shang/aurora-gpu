@@ -1,7 +1,7 @@
 # Aurora GPU — Project Roadmap
 
-Status: **single live project roadmap** (last updated 2026-12-23, batch 12
-verified; batch 13 active). This is the only document that carries the current
+Status: **single live project roadmap** (last updated 2026-12-23, batch 13
+verified; batch 14 active). This is the only document that carries the current
 whole-project phase status, board state, active/review queue, backlog and
 next-batch plan. Detailed measured evidence stays in
 [`06-verification.md`](06-verification.md) §9; verification levels and evidence
@@ -23,25 +23,31 @@ roadmap/status snapshots across other documents.
 - **Target:** clean-room, vendor-neutral, SoC-integrated UMA **graphics GPU
   with general Vulkan 1.3 compute** (headless first; OpenGL/Vulkan graphics,
   shader/compute breadth, real memory hierarchy and firmware/OS integration).
-- **Verified pushed baseline:** combined batch 12 merged/verified on code state
-  `0fd8481` (13 slices: G6.5j.4c wide 8× MSAA normal-fragment grouping,
-  G6.6q.4c private-L1I+shared-L0I hierarchy, G6.6r.6 ASTC HDR RGBA16F surface,
-  G4.4.4c ATS/PRI queue, G4.2g.4 opt-in 128 B L1D line, G5.xc R32_SINT/RGBA16F
-  storage images, G5.xd scoped weak-memory ordering slice, G7.5c BO/VM ioctl
-  ABI v2, G8.3b SoC fault matrix, G8.6b release clean-tree/bundle hardening,
-  G8.4.2b v6 timing model, G6.9g.4 subpass dependency breadth, A3.4b
-  64-GPR/wave64 RF). Prior baseline: batch 11 at `b5740c7` (code state
-  `68925ab`); batch 10 at `2e9c270` (code state `8ad6487`); batch 9 at
-  `5fc8694`; batch 8 at `6b2cd79`.
-- **Board:** Backlog 9 / Ready 10 / In progress 8 / Review 0 / Done 115
-  (batch 13 coarse wave active with 8 tasks; batch 12 tasks archived Done;
-  batch 14/15 coarse tasks queued Ready).
-- **Verification snapshot:** Python **1047 tests / 5 skipped** (non-legacy
-  release-gate denominator 1018 PASS); configured Vulkan CTest **227 rows / 139
-  `SKIP_RETURN_CODE` properties**; targeted host rows **18/18 PASS** plus
-  `rfwave_config` PASS (full 83-row host sweep not rerun under shared-lock
-  contention); default build ABI `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU
-  238`.
+- **Verified pushed baseline:** combined batch 13 merged/verified on code state
+  `d6b45e5` (8 coarse tasks: A3.4c scale-out completion, G6 full-width
+  ROP/MSAA/MRT/atomics and resolve breadth, G6 render-pass + texture/TMU
+  scale-out, G4.4.4d 48-bit VA/scanout/A-D/nested/ATS-PRI, G4 memory/coherence/
+  DRAM fabric completion, G5 compute/compiler/memory-model closure, G7 driver/
+  firmware/front-end completion, G8 SoC/verification/timing/release completion).
+  Prior baseline: batch 12 at `3292fbc` (code state `0fd8481`); batch 11 at
+  `b5740c7` (code state `68925ab`); batch 10 at `2e9c270` (code state
+  `8ad6487`); batch 9 at `5fc8694`; batch 8 at `6b2cd79`.
+- **Board:** Backlog 9 / Ready 3 / In progress 7 / Review 0 / Done 123
+  (batch 13 eight tasks archived Done; batch 14 seven coarse tasks active;
+  batch 15 three contingency tasks queued Ready).
+- **Verification snapshot:** Python **1134 tests / 5 skipped** (non-legacy
+  release-gate denominator **1105** PASS 38.17 s); configured Vulkan CTest **249
+  rows / 151 `SKIP_RETURN_CODE` properties**; host subset **86/92 rows executed
+  before the bounded shared-lock cutoff: 81 PASS + 5 documented SKIP** (six
+  long unit benches remained queued behind the shared build lock; branch-level
+  evidence retained; `msaa_breadth_host` expectation aligned and PASS); targeted
+  RTL **9 PASS + 1 documented opt-in SKIP in 1,746.01 s** (incl.
+  `storage_images_rtl`/`storage_images_r32_rtl`, `copy_commands2_rtl`, `g72_iso_rtl`,
+  `g73_nvm_rtl`, `cq_sg_rtl`, `preempt_gfx_rtl`, `vaiommu_rtl`,
+  `memfabric_probe_rtl`); fresh default build ABI `L2 275 / GpuMcu 240 / CP 439
+  / ROP 134 / CU 238` (Verilator 545.478 s); prebuilt unchanged-source
+  L1D/L1I/L2 benches **410/306/1,064** PASS; ASTC differential **10,955 cases /
+  0 mismatches**; default ROP raw checks PASS.
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
   `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.
@@ -98,16 +104,16 @@ A release-ready milestone requires all of the following together:
 
 ## 3. Architecture pillars and current status
 
-| Pillar | Verified foundation | Batch 13 active | Remaining roadmap / backlog |
+| Pillar | Verified foundation | Batch 14 active | Remaining roadmap / backlog |
 |---|---|---|---|
-| Front-end, queues, overlap, firmware | CP rings/contexts, engines/WAIT_OTHER, firmware scheduler/kernel ring, A2c–A2h queue/completion/doorbell/MSI, A5b/A5c COPY/FILL, A5d async DMA/overlap, G7.5b firmware update/power-fail atomicity, G7.5c BO/VM ioctl ABI v2 | G7 coarse `feature/drvcomplete` | Kernel/DRM transport, hardware NVM/root-of-trust, protected multi-queue MSI-X |
-| Shader cluster / CU / RF | Banked RF/operand collector, A3.2 scalar/uniform ALU+export, A3.4a multi-scheduler shell, A3.4b opt-in 64-GPR RF + wave64, scalar64, 128-bit global memory, wave32 subgroup, scheduler benches | A3.4c coarse `feature/rfscale`; G5.xd extension in `feature/compiler5` | Full 4-scheduler per-CU SIMD datapaths, physical RF timing/area |
-| Memory/cache/controller | L1D/L1I v2 MSHR/sectors, L2 1/2/4/8/16 slices, banked/pipelined/QoS, ECC/scrub/compression, MEMCTL, 128 B L2/backing/policy sideband, G4.2g.4 opt-in 128 B L1D line | G4 coarse `feature/memfabric` | Multi-outstanding DRAM protocol, coherent I/O fabric, write-back L1D, general compression |
-| MMU / IOMMU / virtualization | Per-CU Sv39, CP-VM, shared GPU MMU/TLB/PWC, device IOMMU, two-stage `TS_MMU_*`, DTLB invalidation, G4.4.4b MCU shared-MMU, G6.6q.4b texture MMU, G4.4.4c ATS/PRI queue | G4.4.4d in `feature/vaiommu`; memory hardening in `feature/memclose` (batch 14) | 48-bit VA/four-level, scanout translation, hardware A/D, nested all-engine, PCIe-class transport |
-| Graphics fixed-function / ROP / render pass | PA/clip/cull, top-left/quads, variings, early-Z/Hi-Z, 4×/8× MSAA, depth/stencil resolve, dynamic rendering, G6.9g secondary/subpasses, G6.9g.4 dependency chains, G6.5j 1×/4×/8× wide ROP profiles, G6.5j.4b atomic RMW | G6 `feature/ropfull`; render-pass breadth in `feature/rprobst` (batch 14) | Full 4–8 px/cycle throughput, non-integer atomics, blend/format matrix, geometry decision |
-| Textures / TMU / compression | RGBA8/BC1–BC5, ASTC LDR breadth, partial copies, arrays/cube/3D, anisotropy/shadow compare, shared L1T/L0T/L0I, four-slice requesters, G6.6q.4c private-L1I+shared-L0I hierarchy, G6.6r.6 ASTC HDR RGBA16F | G6 `feature/rptmux`; breadth in `feature/texbreadth` (batch 14) | Physical 4 TMUs/SM, BC6–BC7/3D ASTC, remaining HDR/compressed volumes |
-| Vulkan compiler / ICD / general compute | LLVM SPIR-V→AISA, graphics+compute ICD, dynamic rendering/queries/sync2/timeline/copy2, robust access/null descriptors, scalar64, subgroup, R32/RGBA16F storage images, bounded RTL BDA, weak-memory slice | G5 coarse `feature/compiler5`; closure in `feature/compclose` (batch 14) | Full weak/TSO model, generic BDA graphs, robustness2, broader shader/format/state matrix |
-| Timing / verification / release | Offline v3/v4/v5/v6 models, timing coherence, fresh default build + Python/CTest/standalone/SoC V2/fault matrix, release-gate counts 1018, deterministic bundle | G8 coarse `feature/socrel`; full matrix in `feature/timing7`/`feature/xval` (batch 14) | Full gem5 integration, external CTS binary, FPGA/board, release closure |
+| Front-end, queues, overlap, firmware | CP rings/contexts, engines/WAIT_OTHER, firmware scheduler/kernel ring, A2c–A2h queue/completion/doorbell/MSI, A5b/A5c COPY/FILL, A5d async DMA/overlap, G7.5b firmware update/power-fail atomicity, G7.5c BO/VM ioctl ABI v2, batch-13 ioctl ABI v3 transport, per-process domain/IOMMU isolation + protected multi-queue MSI-X, NVM/live-flash/power-loss model, scatter-gather CQ writer, firmware service split and mid-DRAW preemption | G7 closure in `feature/drvclose` | OS/DRM protection matrix, full firmware service closure, NVM hardware |
+| Shader cluster / CU / RF | Banked RF/operand collector, A3.2 scalar/uniform ALU+export, A3.4a multi-scheduler shell, A3.4b opt-in 64-GPR RF + wave64, scalar64, 128-bit global memory, wave32 subgroup, scheduler benches, batch-13 A3.4c 64/128-GPR banked RF + wave64 + physical 4-scheduler SIMD + scalar/uniform scheduler, six-format storage images | breadth closure in `feature/compclose` | Full 4-scheduler timing/area, physical RF timing/area |
+| Memory/cache/controller | L1D/L1I v2 MSHR/sectors, L2 1/2/4/8/16 slices, banked/pipelined/QoS, ECC/scrub/compression, MEMCTL, 128 B L2/backing/policy sideband, 128 B L1D line, batch-13 multi-entry MEMCTL/bank wait, fabric snoop coherence, write-back L1D dirty-sector merge/flush, general compressed backing + metadata fault, cache-policy sideband | hardening/race closure in `feature/memclose` | Multi-outstanding DRAM protocol, full MESI/directory, general compression |
+| MMU / IOMMU / virtualization | Per-CU Sv39, CP-VM, shared GPU MMU/TLB/PWC, device IOMMU, two-stage `TS_MMU_*`, DTLB invalidation, G4.4.4b MCU shared-MMU, G6.6q.4b texture MMU, G4.4.4c ATS/PRI queue, batch-13 48-bit VA/four-level container, scanout translation, hardware A/D, nested two-stage all-engine tags, full ATS/PRI transport queue | hardening in `feature/memclose` | Real host IOMMU/PCIe TLP/PASID walk, per-engine integration closure |
+| Graphics fixed-function / ROP / render pass | PA/clip/cull, top-left/quads, varyings, early-Z/Hi-Z, 4×/8× MSAA, depth/stencil resolve, dynamic rendering, G6.9g secondary/subpasses, dependencies, G6.5j 1×/4×/8× wide ROP profiles, atomic RMW, batch-13 full-width ROP grouping formats/blends/shadow/partial-resolve breadth, dynamic secondary/multi-subpass/render-area breadth | robustness/validation closure in `feature/rprobst` | Full 4–8 px/cycle throughput, non-integer atomics, geometry decision |
+| Textures / TMU / compression | RGBA8/BC1–BC5, ASTC LDR/HDR RGBA16F, partial copies, arrays/cube/3D, anisotropy/shadow compare, shared L1T/L0T/L0I, four-slice requesters, private-L1I+shared-L0I hierarchy, batch-13 physical 4-TMU/SM sampler replication, shared hierarchy scale-out, partial/multi-rect resolve breadth, ASTC HDR/volume scope | texture/format/filter breadth in `feature/texbreadth` | BC6–BC7/3D ASTC, remaining compressed volumes |
+| Vulkan compiler / ICD / general compute | LLVM SPIR-V→AISA, graphics+compute ICD, dynamic rendering/queries/sync2/timeline/copy2, robust access/null descriptors, scalar64, subgroup, storage-image breadth, bounded RTL BDA, weak-memory slice, batch-13 six-format storage images/atomics, generic BDA pointer graphs, robustness2/null descriptors, dynamic viewport/scissor + `VK_EXT_multi_draw`, bounded weak/TSO model, bounded dynamic state | conformance/breadth closure in `feature/compclose` | Broader shader/format/state matrix, full weak-memory model, external CTS |
+| Timing / verification / release | Offline v3/v4/v5/v6 models, timing coherence, fresh default build + Python/CTest/standalone/SoC V2/fault matrix, release-gate counts 1105, deterministic bundle, batch-13 SoC board/fault/soak-proxy matrix + deterministic soak, recorded RTL replay/seed sweep, FPGA/CTS explicit external-blocked records | full matrix in `feature/timing7`/`feature/xval` | Full gem5 integration, external CTS binary, FPGA/board, release closure |
 
 ## 4. Whole-project phase plan
 
@@ -117,22 +123,22 @@ architecture reference, not a second roadmap.
 | Phase | Goal | Current state | Exit criteria / next gate |
 |---|---|---|---|
 | **P0 Scope & documentation freeze** | Freeze graphics+general-compute product scope, clean-room rules | Done | Product scope stable |
-| **P1 Foundation: memory, MMU, SM, CPU/SoC** | Cache hierarchy, controller, MMU/IOMMU, RF, dispatch, SoC | Landed through batch 12; batch 13 active A3.4c/G4/MMU pieces | Close coarse scale-out/VA/fabric slices; defer/record residual gaps |
-| **P2 Fixed-function graphics v2** | PA/raster/early-Z/Hi-Z/ROP/MSAA/render-pass/TMU/compression | Landed through batch 12; batch 13 active G6 ROP/render-texture tasks | Close full-width ROP and 4-TMU/TMU-cache scale-out; batch 14 breadth/geometry decision |
-| **P3 Front-end, contexts, firmware, driver** | Queues/engines/firmware/interrupts/DMA/preemption/OS ABI | Landed through batch 12; batch 13 active G7 `drvcomplete` | Close driver/firmware/NVM coarse task; batch 14 isolation/closure |
-| **P4 Vulkan 1.3 graphics+compute conformance** | Supported subset, validation/negative matrices, descriptor/shader breadth, CTS | Broad bounded subset through batch 12; batch 13 active G5 `compiler5` | Close coarse compute/compiler slice; CTS only when pinned binary supplied |
-| **P5 Verification, timing, release** | Reproducible release gate, timing model, SoC/FPGA, conformance | v3–v6 models, SoC fault matrix, CTest/Python gates landed; batch 13 active G8 `socrel` | Close coarse verification/release task; batch 14 matrix/integration; batch 15 closure |
+| **P1 Foundation: memory, MMU, SM, CPU/SoC** | Cache hierarchy, controller, MMU/IOMMU, RF, dispatch, SoC | Landed through batch 13; batch 14 active memory/MMU hardening closure | Close coarse memory/MMU/ATS closure; defer/record residual gaps |
+| **P2 Fixed-function graphics v2** | PA/raster/early-Z/Hi-Z/ROP/MSAA/render-pass/TMU/compression | Landed through batch 13; batch 14 active texture breadth and render robustness closure | Close texture/format breadth and geometry/tessellation decision |
+| **P3 Front-end, contexts, firmware, driver** | Queues/engines/firmware/interrupts/DMA/preemption/OS ABI | Landed through batch 13; batch 14 active `drvclose` | Close driver/firmware/VM protection and OS protection matrix |
+| **P4 Vulkan 1.3 graphics+compute conformance** | Supported subset, validation/negative matrices, descriptor/shader breadth, CTS | Broad bounded subset through batch 13; batch 14 active `compclose` | Close shader/format/state breadth; CTS only when pinned binary supplied |
+| **P5 Verification, timing, release** | Reproducible release gate, timing model, SoC/FPGA, conformance | v3–v6 models, SoC fault/soak matrix, CTest/Python gates landed through batch 13; batch 14 active `timing7`/`xval` | Close timing/calibration and cross-subsystem closure; batch 15 release-candidate closure |
 
 ## 5. Scenario-driven workstreams and current queue
 
-| Scenario | Representative workloads | Batch 13 active | Verified foundation | Backlog / next split |
+| Scenario | Representative workloads | Batch 14 active | Verified foundation | Backlog / next split |
 |---|---|---|---|---|
-| Real-time 3D rendering | Engine frames, materials, shadows, MSAA, UI | `ropfull`, `rptmux` | G6.9g secondary/subpasses/dependencies, wide 4×/8× ROP, atomic RMW, resolve breadth | `rprobst`/`texbreadth` (batch 14), geometry decision, full throughput |
-| Textures, materials, shadows | Mip/trilinear/anisotropy, cube/array/3D, compressed assets | `rptmux` | ASTC HDR RGBA16F/LDR, BC partial copies, shared L1T/L0T/L0I, texture MMU | Physical 4-TMU/SM, 3D ASTC/BC breadth, cache stress |
-| General Vulkan compute | Post-processing, tonemap, particles, storage-image/atomic | `compiler5` | G5.xc storage images, G5.xd weak ordering, G5.xb BDA, scalar64/128-bit/subgroup | Full memory model/BDA graphs/robustness (compclose batch 14) |
-| Asset streaming & memory-bound | Uploads/mip copies, staging, cache/DRAM-bound kernels | `vaiommu`, `memfabric` | 128 B L2/L1D, MEMCTL/QoS, ECC/compression, ATS/PRI, nested MMU | Coherent fabric/full DRAM/scanout/A-D/48-bit VA |
-| Multi-process, virtualization, OS | Contexts/apps, isolation, doorbells/interrupts, preemption | `drvcomplete` | BO/VM ioctl ABI v2, protected doorbell/MSI, shared MMU/PWC, firmware update atomicity | Kernel/DRM/NVM, per-process protection, MSI-X |
-| Architecture prediction & release | Prediction, calibration, conformance/release | `socrel` | v3–v6 timing, SoC V2/fault matrices, deterministic release manifest | `timing7`/`xval`/`rcverify`/`extclose`, external CTS/FPGA |
+| Real-time 3D rendering | Engine frames, materials, shadows, MSAA, UI | `rprobst`, `texbreadth` | G6.9g secondary/subpasses/dependencies, wide 4×/8× ROP grouping formats/blends/shadow/partial resolves, atomic RMW, resolve breadth | Geometry/tessellation decision, full 4–8 px/cycle throughput |
+| Textures, materials, shadows | Mip/trilinear/anisotropy, cube/array/3D, compressed assets | `texbreadth` | ASTC HDR RGBA16F/LDR, BC partial copies, shared L1T/L0T/L0I, texture MMU, physical 4-TMU/SM replication, shared hierarchy scale-out | 3D ASTC/BC breadth, cache stress |
+| General Vulkan compute | Post-processing, tonemap, particles, storage-image/atomic | `compclose` | Six-format storage images/atomics, weak/TSO model slice, generic BDA graphs, robust2/null descriptors, dynamic state + multi-draw, scalar64/128-bit/subgroup | Full memory model/BDA/robustness closure |
+| Asset streaming & memory-bound | Uploads/mip copies, staging, cache/DRAM-bound kernels | `memclose` | 128 B L2/L1D, multi-entry MEMCTL/QoS, ECC/compression, fabric snoop, ATS/PRI, 48-bit VA/scanout/A-D/nested MMU | DRAM/coherence race closure, full DRAM protocol |
+| Multi-process, virtualization, OS | Contexts/apps, isolation, doorbells/interrupts, preemption | `drvclose` | BO/VM ioctl ABI v3, per-process isolation + protected multi-queue MSI-X, shared MMU/PWC, NVM/power-loss model, scatter-gather CQ, firmware service split/preemption | OS protection matrix, DRM/VM/NVM hardware closure |
+| Architecture prediction & release | Prediction, calibration, conformance/release | `timing7`, `xval` | v3–v6 timing, SoC fault/board/soak matrix, deterministic release manifest, explicit FPGA/CTS blockers | `rcverify`/`rcfix`/`extclose`, external CTS/FPGA |
 
 ## 6. Board state, active batch and next batch
 
@@ -141,10 +147,10 @@ architecture reference, not a second roadmap.
 | Column | Count | Meaning |
 |---|---|---|
 | Backlog | 9 | Umbrella/follow-up/external-blocked work; split before launch |
-| Ready | 10 | Coarse batch 14/15 tasks queued (5 slices each) |
-| In progress | 8 | Active batch-13 coarse worktrees |
-| Review | 0 | No batch-13 branch completed yet |
-| Done | 115 | Merged, combined-verified, documented and pushed |
+| Ready | 3 | Coarse batch 15 contingency tasks queued (5 slices each) |
+| In progress | 7 | Active batch-14 coarse worktrees |
+| Review | 0 | Batch 13 archived Done; no batch-14 branch completed yet |
+| Done | 123 | Merged, combined-verified, documented and pushed |
 
 ### 6.2 Batch 9 completed queue
 
@@ -207,30 +213,30 @@ architecture reference, not a second roadmap.
 | G8.6b release manifest clean-tree and reproducible bundle | `feature/relclean` / `relclean` | Done (verified/pushed) | none |
 | G8.4.2b full event-queue/coherence timing model integration | `feature/timingv6` / `timingv6` | Done (verified/pushed) | none |
 
-### 6.2e Batch 13 coarse active queue (automation-started, 8 tasks × ~5 slices)
+### 6.2e Batch 13 completed queue (8 coarse tasks × ~5 slices)
 
 | Task | Branch / worktree | Status | MMIO reservation |
 |---|---|---|---|
-| A3.4c scale-out completion (64+ GPR RF, wave64, 4-scheduler SIMD) | `feature/rfscale` / `rfscale` | In progress | none preferred (0x29c0..0x29ff if needed) |
-| G6 full-width ROP/MSAA/MRT/atomics and resolve breadth | `feature/ropfull` / `ropfull` | In progress | reuse ROP windows (0x2a00..0x2a3f if needed) |
-| G6 render-pass + texture/TMU scale-out completion | `feature/rptmux` / `rptmux` | In progress | reuse L0T/L0I/MEMHINT (0x2a40..0x2a7f if needed) |
-| G4.4.4d 48-bit VA, scanout, hardware A/D, nested two-stage and full ATS/PRI | `feature/vaiommu` / `vaiommu` | In progress | reuse MMU windows (0x2a80..0x2abf if needed) |
-| G4 memory/coherence/DRAM fabric completion | `feature/memfabric` / `memfabric` | In progress | reuse L2X/MEMCTL/COH_IO (0x2ac0..0x2aff if needed) |
-| G5 compute/compiler/memory-model completion | `feature/compiler5` / `compiler5` | In progress | none preferred (0x2b00..0x2b3f if needed) |
-| G7 driver/firmware/front-end completion | `feature/drvcomplete` / `drvcomplete` | In progress | reuse driver/firmware windows (0x2b40..0x2b7f if needed) |
-| G8 SoC/verification/timing/release completion | `feature/socrel` / `socrel` | In progress | none preferred (0x2b80..0x2bbf if needed) |
+| A3.4c scale-out completion (64+ GPR RF, wave64, 4-scheduler SIMD) | `feature/rfscale` / `rfscale` | Done (verified/pushed) | none preferred (0x29c0..0x29ff if needed) |
+| G6 full-width ROP/MSAA/MRT/atomics and resolve breadth | `feature/ropfull` / `ropfull` | Done (verified/pushed) | reuse ROP windows (0x2a00..0x2a3f if needed) |
+| G6 render-pass + texture/TMU scale-out completion | `feature/rptmux` / `rptmux` | Done (verified/pushed) | reuse L0T/L0I/MEMHINT (0x2a40..0x2a7f if needed) |
+| G4.4.4d 48-bit VA, scanout, hardware A/D, nested two-stage and full ATS/PRI | `feature/vaiommu` / `vaiommu` | Done (verified/pushed) | reuse MMU windows (0x2a80..0x2abf if needed) |
+| G4 memory/coherence/DRAM fabric completion | `feature/memfabric` / `memfabric` | Done (verified/pushed) | reuse L2X/MEMCTL/COH_IO (0x2ac0..0x2aff if needed) |
+| G5 compute/compiler/memory-model completion | `feature/compiler5` / `compiler5` | Done (verified/pushed) | none preferred (0x2b00..0x2b3f if needed) |
+| G7 driver/firmware/front-end completion | `feature/drvcomplete` / `drvcomplete` | Done (verified/pushed) | reuse driver/firmware windows (0x2b40..0x2b7f if needed) |
+| G8 SoC/verification/timing/release completion | `feature/socrel` / `socrel` | Done (verified/pushed) | none preferred (0x2b80..0x2bbf if needed) |
 
-### 6.2f Batch 14 coarse Ready queue (pre-created, 7 tasks × ~5 slices)
+### 6.2f Batch 14 coarse active queue (7 tasks × ~5 slices)
 
 | Task | Branch / worktree | Status | MMIO reservation |
 |---|---|---|---|
-| G6 texture/format/filter breadth and geometry/tessellation decision | `feature/texbreadth` / `texbreadth` | Ready | reuse texture/TMU (0x2bc0..0x2bff if needed) |
-| G6.9g render-pass, robustness and validation matrix closure | `feature/rprobst` / `rprobst` | Ready | reuse render windows (0x2c00..0x2c3f if needed) |
-| G4 memory/MMU/ATS hardening and DRAM/coherence race closure | `feature/memclose` / `memclose` | Ready | reuse MMU/L2 windows (0x2c40..0x2c7f if needed) |
-| G7 driver/firmware/VM closure and OS protection matrix | `feature/drvclose` / `drvclose` | Ready | reuse driver/firmware windows (0x2c80..0x2cbf if needed) |
-| G5 compiler/conformance/shader breadth closure | `feature/compclose` / `compclose` | Ready | none preferred (0x2cc0..0x2cff if needed) |
-| G8 timing/gem5/SoC breadth and calibration closure | `feature/timing7` / `timing7` | Ready | none preferred (0x2d00..0x2d3f if needed) |
-| G8 cross-subsystem integration and validation closure | `feature/xval` / `xval` | Ready | none preferred (0x2d40..0x2d7f if needed) |
+| G6 texture/format/filter breadth and geometry/tessellation decision | `feature/texbreadth` / `texbreadth` | In progress | reuse texture/TMU (0x2bc0..0x2bff if needed) |
+| G6.9g render-pass, robustness and validation matrix closure | `feature/rprobst` / `rprobst` | In progress | reuse render windows (0x2c00..0x2c3f if needed) |
+| G4 memory/MMU/ATS hardening and DRAM/coherence race closure | `feature/memclose` / `memclose` | In progress | reuse MMU/L2 windows (0x2c40..0x2c7f if needed) |
+| G7 driver/firmware/VM closure and OS protection matrix | `feature/drvclose` / `drvclose` | In progress | reuse driver/firmware windows (0x2c80..0x2cbf if needed) |
+| G5 compiler/conformance/shader breadth closure | `feature/compclose` / `compclose` | In progress | none preferred (0x2cc0..0x2cff if needed) |
+| G8 timing/gem5/SoC breadth and calibration closure | `feature/timing7` / `timing7` | In progress | none preferred (0x2d00..0x2d3f if needed) |
+| G8 cross-subsystem integration and validation closure | `feature/xval` / `xval` | In progress | none preferred (0x2d40..0x2d7f if needed) |
 
 ### 6.2g Batch 15 contingency coarse Ready queue (pre-created, 3 tasks × ~5 slices)
 
@@ -244,27 +250,28 @@ architecture reference, not a second roadmap.
 
 | Backlog item | Type / current mapping | Promotion trigger |
 |---|---|---|
-| A3.4 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Batch 12 `rfwave` Done → batch 13 active `feature/rfscale` | Close after `rfscale` verified or residual timing/area gaps deferred |
-| G6.2/G6 graphics-v2 umbrella | Batch 12 `astchdr`/`rop8`/`l0ihier`/`rpdep` Done → batch 13 active `feature/ropfull`, `feature/rptmux`; batch 14 `feature/texbreadth`, `feature/rprobst` | Close after coarse tasks verified and geometry/residual breadth resolved or deferred |
-| G7.5 kernel/driver ABI, live NVM/update and remaining firmware services | Batch 12 `drvmem` Done → batch 13 active `feature/drvcomplete`; batch 14 `feature/drvclose` | Close after driver/firmware/NVM coarse tasks verified |
-| G5 general-compute breadth without accelerator cores | Batch 12 `storfmt`/`mmorder` Done → batch 13 active `feature/compiler5`; batch 14 `feature/compclose` | Close after compute/compiler/memory-model coarse tasks verified |
-| G8.3–G8.7 SoC V2 matrix, FPGA trial, CTS subset and release gate | Batch 12 `socfault`/`relclean`/`timingv6` Done → batch 13 active `feature/socrel`; batch 14 `feature/timing7`, `feature/xval`; batch 15 `feature/rcverify`/`rcfix`/`extclose` | Close after coarse verification/release wave; CTS requires pinned `DEQP_VK_BIN` |
-| G6.6q.4 production 4 TMUs/SM and shared L0 instruction cache | Batch 12 `l0ihier` Done → batch 13 active `feature/rptmux` S3.3–S3.5 | Close after multi-TMU/shared-cache scale-out evidence |
-| G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines and scanout translation | Batch 12 `atspr`/`l1line128` Done → batch 13 active `feature/vaiommu`, `feature/memfabric`; batch 14 `feature/memclose` | Close after VA/IOMMU/fabric/DRAM coarse tasks verified |
-| G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Batch 12 `rop8` Done → batch 13 active `feature/ropfull`; batch 14 `feature/rprobst` | Close after full-width ROP/MSAA/MRT/atomic breadth verified or deferred |
-| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked; batch 13 active `feature/socrel` S8.5 / batch 15 `feature/extclose` E1 | Operator supplies pinned `DEQP_VK_BIN`; no completion claim without results |
+| A3.4 4-scheduler SM, 64+ GPR/thread RF and multi-scheduler shell | Batch 12 `rfwave` Done → batch 13 `rfscale` Done → batch 14 active `feature/compclose` | Close after residual timing/area gaps verified or deferred |
+| G6.2/G6 graphics-v2 umbrella | Batch 13 `ropfull`/`rptmux` Done → batch 14 active `feature/texbreadth`, `feature/rprobst` | Close after texture/render breadth verified and geometry decision resolved or deferred |
+| G7.5 kernel/driver ABI, live NVM/update and remaining firmware services | Batch 13 `drvcomplete` Done → batch 14 active `feature/drvclose` | Close after driver/firmware/VM protection closure |
+| G5 general-compute breadth without accelerator cores | Batch 13 `compiler5` Done → batch 14 active `feature/compclose` | Close after compute/compiler/memory-model closure |
+| G8.3–G8.7 SoC V2 matrix, FPGA trial, CTS subset and release gate | Batch 13 `socrel` Done → batch 14 active `feature/timing7`, `feature/xval`; batch 15 `feature/rcverify`/`rcfix`/`extclose` | Close after timing/integration and release-candidate wave; CTS requires pinned `DEQP_VK_BIN` |
+| G6.6q.4 production 4 TMUs/SM and shared L0 instruction cache | Batch 13 `rptmux` S3.3–S3.5 Done → batch 14 active `feature/texbreadth` | Close after residual texture breadth/cache stress evidence |
+| G4.3/G4.4.4 coherent I/O fabric, ATS/PRI across engines and scanout translation | Batch 13 `vaiommu`/`memfabric` Done → batch 14 active `feature/memclose` | Close after VA/IOMMU/fabric/DRAM hardening closure |
+| G6.5j.4 full 4–8 px/cycle ROP throughput and per-fragment atomics | Batch 13 `ropfull` Done → batch 14 active `feature/rprobst` | Close after full-width ROP/MSAA/MRT/atomic breadth verified or deferred |
+| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked; batch 13 `socrel` S8.5 recorded explicit SKIP; batch 14 `xval` / batch 15 `feature/extclose` E1 | Operator supplies pinned `DEQP_VK_BIN`; no completion claim without results |
 
 ### 6.4 Batch 13–15 coarse execution plan
 
-Batch 13 is active with eight coarse tasks (table §6.2e), each bundling five
-explicitly-contracted slices; batch 14 (7 tasks) and contingency batch 15 (3
-tasks) remain queued Ready (tables §6.2f–§6.2g). The automation
-`auto-open-next-batch` starts batch 14 when every batch-13 task is Review/Done
-and batch 15 when every batch-14 task is Review/Done.
+Batch 13 is complete and archived Done (table §6.2e); batch 14 is active
+with seven coarse tasks, each bundling five explicitly-contracted slices;
+contingency batch 15 (3 tasks) remains queued Ready (tables §6.2f–§6.2g).
+The automation `auto-open-next-batch` starts batch 15 when every batch-14 task
+is Review/Done.
 
 Target: finish the current plan in **2–4 coarse batches after batch 12**
-(baseline batch 13 + batch 14 + batch 15 closure, with batch 16 only if full
-hardware geometry/tessellation, CTS fixes or FPGA/board evidence expand).
+(batch 13 complete + batch 14 active + batch 15 contingency closure, with
+batch 16 only if full hardware geometry/tessellation, CTS fixes or FPGA/board
+evidence expand).
 Default contracts and clean-room/evidence rules remain unchanged; `DEQP_VK_BIN`
 and FPGA hardware remain named external triggers.
 
@@ -315,7 +322,8 @@ in [`06-verification.md`](06-verification.md).
 
 | Batch | Status | Increment summary |
 |---|---|---|
-| Batch 13 | In progress | Coarse active: A3.4c (`rfscale`), G6 ROP full-width (`ropfull`), G6 render-pass+texture/TMU (`rptmux`), G4.4.4d (`vaiommu`), G4 memory/coherence/DRAM (`memfabric`), G5 compute/compiler/memory-model (`compiler5`), G7 driver/firmware/front-end (`drvcomplete`), G8 SoC/verification/release (`socrel`); batch 14/15 queued Ready |
+| Batch 14 | In progress | Coarse active: texture/format/filter breadth (`texbreadth`), render-pass/robustness/validation (`rprobst`), memory/MMU/ATS hardening (`memclose`), driver/firmware/VM closure (`drvclose`), compiler/conformance breadth (`compclose`), timing/gem5/SoC breadth (`timing7`), cross-subsystem integration (`xval`); batch 15 contingency queued Ready |
+| Batch 13 | Done, merged/verified/pushed (code state `d6b45e5`) | A3.4c scale-out completion (`rfscale`), G6 full-width ROP/MSAA/MRT/atomics and resolve breadth (`ropfull`), G6 render-pass + texture/TMU scale-out (`rptmux`), G4.4.4d 48-bit VA/scanout/A-D/nested/ATS-PRI (`vaiommu`), G4 memory/coherence/DRAM fabric (`memfabric`), G5 compute/compiler/memory-model closure (`compiler5`), G7 driver/firmware/front-end completion (`drvcomplete`), G8 SoC/verification/timing/release completion (`socrel`); fresh default build + Python 1134 + configured CTest 249/151 + targeted host/RTL + contracts PASS (docs/06 §9) |
 | Batch 12 | Done, merged/verified/pushed (code state `0fd8481`) | G6.5j.4c wide 8× MSAA normal-fragment grouping, G6.6q.4c private-L1I+shared-L0I hierarchy, G6.6r.6 ASTC HDR RGBA16F surface, G4.4.4c ATS/PRI queue, G4.2g.4 128 B L1D line, G5.xc R32_SINT/RGBA16F storage images, G5.xd weak-memory slice, G7.5c BO/VM ioctl ABI v2, G8.3b SoC fault matrix, G8.6b release manifest clean-tree/bundle, G8.4.2b v6 timing model, G6.9g.4 subpass dependency breadth, A3.4b 64-GPR/wave64 RF; fresh default build + Python 1047 + configured CTest 227/139 + targeted host 18/18 + targeted RTL 13 PASS/3 opt-in SKIPs + contracts PASS (docs/06 §9) |
 | Batch 11 | Done, merged/verified/pushed (code state `68925ab`) | G6.5j.4b per-fragment atomic colour RMW, G6.6q.4b MMU-translated texture addresses, G6.6r.5 BC1–BC5 block-aligned partial copies, G4.4.4b MCU aperture/IOMMU shared-MMU unification, G5.xb bounded RTL narrow-address BDA path, G7.5b firmware live-update/power-fail atomicity, G8.3a bounded SoC V2 integration matrix, A3.4a multi-scheduler warp shell; fresh default build + Python 941 + configured CTest 219/134 + targeted host/RTL/bench/standalone/fwpwr PASS (docs/06 §9) |
 | Batch 10 | Done, merged/verified/pushed (`2e9c270`, code state `8ad6487`) | G6.5j.4a wide ROP MSAA/Hi-Z pairing, G6.9g.3 dynamic-rendering secondary command buffers, G6.6q.4a shared L0 instruction cache, G6.6r.4 compressed 3D ASTC volumes, G5.xa R32_UINT storage images + atomics, G7.5a kernel/driver ioctl ABI + shim, G4.4.4a cross-engine coherent I/O invalidation/fence broadcast, G8.4.2a timing coherence/write-back model, G8.6a release bundle/manifest hardening; unified default build + 7 targeted RTL rows + host/Python/CTest/benches PASS (docs/06 §9) |
