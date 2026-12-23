@@ -4,7 +4,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
 
-Vulkan loader (249 CTest entries with AURORA_SIM configured, 151 of them
+Vulkan loader (270 CTest entries with AURORA_SIM configured, 161 of them
 `SKIP_RETURN_CODE 77` rows that skip when their optional simulator/special
 build/`DEQP_VK_BIN` prerequisite is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
@@ -221,7 +221,7 @@ Core `VkPhysicalDeviceFeatures` are false except
 storage-buffer descriptor-array indexing), `occlusionQueryPrecise` (G6.9b:
 the occlusion counter is exact and accumulated in a 64-bit device counter),
 `sampleRateShading` (G6.5: 4×/8× MSAA with fractional `minSampleShading` in (0, 1] and centroid/Sample input qualifiers),
-and `shaderInt64` (G5.x: bounded scalar 64-bit integer shaders across
+`shaderInt64` (G5.x: bounded scalar 64-bit integer shaders across
 compute/vertex/fragment; 64-bit stage I/O and `Float64` remain rejected),
 `shaderStorageImageExtendedFormats` (G5.xa/G5.xc/S6.1: bounded
 storage-image load/store for RGBA8_UNORM, RGBA8_UINT, RGBA8_SINT, R32_UINT,

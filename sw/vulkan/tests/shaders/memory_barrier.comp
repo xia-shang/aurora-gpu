@@ -1,0 +1,15 @@
+// Batch-14 K2 memory-barrier scope/order lowering coverage.
+#version 450
+layout(local_size_x = 1) in;
+layout(std430, set = 0, binding = 0) buffer B { uint v; } b;
+void main() {
+    b.v = 1u;
+    memoryBarrierBuffer();
+    b.v += 1u;
+    memoryBarrierShared();
+    b.v += 1u;
+    barrier();
+    b.v += 1u;
+    memoryBarrier();
+    b.v += 1u;
+}

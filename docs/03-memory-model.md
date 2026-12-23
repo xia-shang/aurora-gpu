@@ -673,8 +673,10 @@ remain **deferred**.
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
 send a line-aligned address with a 64-bit strobe positioned in the line. The
-L1D per-lane word path and the rasterizer count word send the byte address and
-a 4-bit strobe relative to that address. The L2 shifts the second form by
+L1D per-lane word path (including Batch-14 8/16-bit global stores) and the
+rasterizer count word send the byte address and a 4-bit strobe/data word
+relative to that address; SharedMem uses the shifted word form locally because
+its word array ignores byte strobes. The L2 shifts the word form by
 `addr[5:0]` bytes before merging into a cached line; write-through misses keep
 the original address/strobe because the backing store applies them at the
 unaligned address. The triangle test caught an unshifted merge: the fragment

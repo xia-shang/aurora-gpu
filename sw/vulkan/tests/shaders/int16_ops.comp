@@ -1,0 +1,41 @@
+// Batch-14 K4 16/8-bit integer arithmetic and conversion breadth.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+layout(local_size_x = 32) in;
+layout(std430, set = 0, binding = 0) buffer In {
+    int16_t a[32];
+    int16_t b[32];
+} inb;
+layout(std430, set = 0, binding = 1) buffer Out {
+    int16_t sum[32];
+    int16_t dif[32];
+    int16_t mul[32];
+    int16_t asr[32];
+    uint16_t lsr[32];
+    int32_t wide_s[32];
+    int32_t wide_u[32];
+    int8_t sum8[32];
+    uint8_t sumu8[32];
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int16_t x = inb.a[i];
+    int16_t y = inb.b[i];
+    outb.sum[i] = x + y;
+    outb.dif[i] = x - y;
+    outb.mul[i] = x * y;
+    outb.asr[i] = x >> 3;
+    uint16_t ux = uint16_t(x);
+    uint16_t uy = uint16_t(y);
+    outb.lsr[i] = (ux + uy) >> 2;
+    outb.wide_s[i] = int(x);
+    outb.wide_u[i] = int(uint(ux)) - int(uint(uy));
+    int8_t x8 = int8_t(int(x));
+    int8_t y8 = int8_t(int(y));
+    outb.sum8[i] = x8 + y8;
+    uint8_t x8u = uint8_t(uint(uint16_t(x)));
+    uint8_t y8u = uint8_t(uint(uint16_t(y)));
+    outb.sumu8[i] = x8u + y8u;
+}

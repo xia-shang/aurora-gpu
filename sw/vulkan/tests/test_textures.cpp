@@ -2539,7 +2539,7 @@ bool test_astc(Ctx& ctx, const char* out_path) {
                              VK_FORMAT_BC7_UNORM_BLOCK,
                              VK_FORMAT_BC7_SRGB_BLOCK,
                              VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK,
-                             VK_FORMAT_R32_SFLOAT}) {
+                             VK_FORMAT_R32G32B32A32_SFLOAT}) {
         VkFormatProperties bfp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, bad_fmt, &bfp);
         EXPECT(bfp.linearTilingFeatures == 0,
