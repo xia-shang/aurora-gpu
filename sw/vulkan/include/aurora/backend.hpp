@@ -940,17 +940,20 @@ constexpr uint32_t STORAGE_IMAGE_ROW_PITCH = 0x10;  // u32 bytes/row (mip 0)
 constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 see FORMAT_* below
 constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;      // u32 reserved, must be 0
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
-// Formats the storage-image path deliberately rejects: RGBA32F, RGBA8_UINT
-// and the remaining matrix stay encoded as unsupported format IDs.
+// Formats the storage-image path deliberately rejects: RGBA32F and the
+// remaining matrix stay encoded as unsupported format IDs.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32F = 1;
+// S6.1: RGBA8_UINT/RGBA8_SINT 8-bit integer component formats (load/store
+// only, no image atomics).  Dimension-1 format ID 2 is added to the layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UINT = 2;
 // G5.xa: single-component 32-bit unsigned integer storage images (R32_UINT).
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_UINT = 3;
-// G5.xc: signed 32-bit integer load/store (no atomics) and packed IEEE
-// binary16 RGBA load/store (no atomics).  Descriptor IDs 4 and 5 extend the
-// existing 32-byte descriptor without changing its layout.
+// G5.xc: signed 32-bit integer load/store and packed IEEE binary16 RGBA
+// load/store.  S6.1 adds signed R32_SINT image atomics; descriptor IDs 4..6
+// extend the existing 32-byte descriptor without changing its layout.
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_SINT = 4;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16F = 5;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_SINT = 6;
 
 // Descriptor offset for the storage-image binding at descriptor-table slot
 // `const_bank_offset` (the value returned in CompileResult::bindings).

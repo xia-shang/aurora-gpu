@@ -30,7 +30,15 @@ from itertools import product
 from typing import Iterable
 
 SCOPES = ("CTA", "GPU", "SYS")
-VALID_ORDERS = ("relaxed", "acq", "rel", "acq_rel")
+VALID_ORDERS = ("relaxed", "acq", "rel", "acq_rel", "seq_cst")
+VALID_MODELS = ("sc", "weak", "tso")
+# AISA class-7 has no separate seq_cst token: ACQ_REL+device-scope atomics and
+# MEMBAR.ACQ_REL are the sequential-consistency stand-ins.  The independent
+# model accepts an explicit seq_cst order for SPIR-V/TSO litmus coverage and
+# lowers it to release-on-store/acquire-on-load/full-fence semantics below.
+SEQ_CST_STORE = "rel"
+SEQ_CST_LOAD = "acq"
+SEQ_CST_FENCE = "acq_rel"
 BUFFER_DEPTH = 2
 
 
@@ -53,10 +61,18 @@ class Op:
             raise ValueError(f"unknown scope {self.scope!r}")
         if self.kind == "load" and self.dest is None:
             raise ValueError("model load requires a result slot")
-        if self.kind == "store" and self.order not in ("relaxed", "rel"):
-            raise ValueError("store supports relaxed or rel only")
-        if self.kind == "load" and self.order not in ("relaxed", "acq"):
-            raise ValueError("load supports relaxed or acq only")
+        if self.kind == "store" and self.order not in ("relaxed", "rel",
+                                                       "seq_cst"):
+            raise ValueError("store supports relaxed, rel or seq_cst only")
+        if self.kind == "load" and self.order not in ("relaxed", "acq",
+                                                      "seq_cst"):
+            raise ValueError("load supports relaxed, acq or seq_cst only")
+        if self.kind in ("store", "load") and not self.scoped and \
+                self.order != "relaxed":
+            raise ValueError("unscoped v1 LDG/STG only supports relaxed order")
+        if self.kind == "fence" and self.order not in ("relaxed", "acq", "rel",
+                                                       "acq_rel", "seq_cst"):
+            raise ValueError("fence supports relaxed/acq/rel/acq_rel/seq_cst")
         return self
 
 
@@ -110,8 +126,9 @@ def permitted_outcomes(case: LitmusCase, model: str = "weak") -> frozenset[tuple
     ``model="sc"`` is the sequentially consistent reference behavior.
     """
     case.validated()
-    if model not in ("weak", "sc"):
+    if model not in VALID_MODELS:
         raise ValueError(f"unknown model {model!r}")
+    store_weak = model in ("weak", "tso")
     addrs = case.addresses()
     addr_index = {name: i for i, name in enumerate(addrs)}
     mem0 = tuple(0 for _ in addrs)
@@ -145,7 +162,7 @@ def permitted_outcomes(case: LitmusCase, model: str = "weak") -> frozenset[tuple
                 seen.add(nk)
                 work.append(nk)
 
-        if model == "weak":
+        if store_weak:
             # Visibility-window action: the oldest buffered store of any
             # thread may drain to the point of coherence in FIFO order.
             for tid, buf in enumerate(buffers_t):
@@ -171,19 +188,22 @@ def permitted_outcomes(case: LitmusCase, model: str = "weak") -> frozenset[tuple
                 ai = addr_index[op.addr]
                 if model == "sc":
                     new_mem[ai] = op.value
-                elif op.order == "rel":
-                    _flush_into(new_mem, new_bufs[tid])
-                    new_bufs[tid] = []
-                    new_mem[ai] = op.value
-                else:  # relaxed store -> bounded store buffer, FIFO
-                    if len(new_bufs[tid]) >= BUFFER_DEPTH:
-                        continue  # buffer full: store must wait for a drain
-                    new_bufs[tid].append((ai, op.value))
+                else:
+                    eff = (SEQ_CST_STORE if op.order == "seq_cst"
+                           else op.order)
+                    if eff == "rel":
+                        _flush_into(new_mem, new_bufs[tid])
+                        new_bufs[tid] = []
+                        new_mem[ai] = op.value
+                    else:  # relaxed/TSO store -> bounded FIFO buffer
+                        if len(new_bufs[tid]) >= BUFFER_DEPTH:
+                            continue  # buffer full: wait for a drain
+                        new_bufs[tid].append((ai, op.value))
                 push(new_mem, new_bufs, new_pcs, new_results)
             elif op.kind == "load":
                 ai = addr_index[op.addr]
                 val = None
-                if model == "weak":
+                if store_weak:
                     for b_ai, b_val in reversed(new_bufs[tid]):
                         if b_ai == ai:
                             val = b_val
@@ -193,9 +213,11 @@ def permitted_outcomes(case: LitmusCase, model: str = "weak") -> frozenset[tuple
                 new_results[op.dest] = val
                 push(new_mem, new_bufs, new_pcs, new_results)
             else:  # fence
-                if model == "weak" and op.order in ("rel", "acq_rel"):
-                    _flush_into(new_mem, new_bufs[tid])
-                    new_bufs[tid] = []
+                eff = SEQ_CST_FENCE if op.order == "seq_cst" else op.order
+                if model == "weak" or model == "tso":
+                    if eff in ("rel", "acq_rel"):
+                        _flush_into(new_mem, new_bufs[tid])
+                        new_bufs[tid] = []
                 push(new_mem, new_bufs, new_pcs, new_results)
 
     return frozenset(outcomes)
@@ -306,7 +328,73 @@ def make_iriw(style: str, scope: str) -> LitmusCase:
     return LitmusCase("iriw", (p, q, r, s), 4).validated()
 
 
-CANONICAL_MAKERS = {"mp": make_mp, "sb": make_sb, "iriw": make_iriw}
+def make_lb(style: str, scope: str) -> LitmusCase:
+    p = (
+        _load("x", 0, style, scope),
+        *_fence(style, scope),
+        _store("y", 1, style, scope),
+    )
+    q = (
+        _load("y", 1, style, scope),
+        *_fence(style, scope),
+        _store("x", 1, style, scope),
+    )
+    return LitmusCase("lb", (p, q), 2).validated()
+
+
+def make_wrc(style: str, scope: str) -> LitmusCase:
+    p = (
+        _store("x", 1, style, scope),
+        *_fence(style, scope),
+    )
+    q = (
+        _load("x", 0, style, scope),
+        *_fence(style, scope),
+        _store("y", 1, style, scope),
+    )
+    r = (
+        _load("y", 1, style, scope),
+        *_fence(style, scope),
+        Op("load", addr="x", dest=2, order="relaxed", scoped=True,
+           scope=scope),
+    )
+    return LitmusCase("wrc", (p, q, r), 3).validated()
+
+
+def make_seq_cst_mp(scope: str) -> LitmusCase:
+    p = (
+        Op("store", addr="x", value=1, order="seq_cst", scoped=True,
+           scope=scope),
+        Op("store", addr="flag", value=1, order="seq_cst", scoped=True,
+           scope=scope),
+    )
+    q = (
+        Op("load", addr="flag", dest=0, order="seq_cst", scoped=True,
+           scope=scope),
+        Op("load", addr="x", dest=1, order="seq_cst", scoped=True,
+           scope=scope),
+    )
+    return LitmusCase("mp_seq_cst", (p, q), 2).validated()
+
+
+def make_seq_cst_sb(scope: str) -> LitmusCase:
+    p = (
+        Op("store", addr="x", value=1, order="seq_cst", scoped=True,
+           scope=scope),
+        Op("load", addr="y", dest=0, order="seq_cst", scoped=True,
+           scope=scope),
+    )
+    q = (
+        Op("store", addr="y", value=1, order="seq_cst", scoped=True,
+           scope=scope),
+        Op("load", addr="x", dest=1, order="seq_cst", scoped=True,
+           scope=scope),
+    )
+    return LitmusCase("sb_seq_cst", (p, q), 2).validated()
+
+
+CANONICAL_MAKERS = {"mp": make_mp, "sb": make_sb, "iriw": make_iriw,
+                    "lb": make_lb, "wrc": make_wrc}
 
 
 def canonical_case(test: str, style: str, scope: str) -> LitmusCase:

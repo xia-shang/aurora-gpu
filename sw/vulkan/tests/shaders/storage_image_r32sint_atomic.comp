@@ -1,11 +1,71 @@
-// G5.xc negative case: signed R32_SINT image atomics are outside the bounded
-// slice (only R32_UINT has image atomics) and must fail loudly.
+// S6.1 bounded R32_SINT storage-image atomic kernel.
+//
+// One warp (32x1) addresses an 8x4 R32_SINT image: lanes 0..31 own unique
+// texels, and an out-of-range coordinate exercises the conservative
+// read-zero/discard guard.  Every supported signed integer RMW form (add,
+// subtract, signed min/max, and/or/xor, exchange, compare-exchange) is
+// executed, with the returned old values, final texels and out-of-range
+// atomic result written to a flat int output buffer.
 #version 450
 
-layout(local_size_x = 1) in;
+layout(local_size_x = 32) in;
 
-layout(r32i, set = 0, binding = 0) uniform iimage2D signedImage;
+layout(r32i, set = 0, binding = 0) uniform readonly iimage2D srcImage;
+layout(r32i, set = 0, binding = 1) uniform writeonly iimage2D dstImage;
+layout(r32i, set = 0, binding = 2) uniform iimage2D atomImage;
+
+layout(std430, set = 0, binding = 3) buffer Out {
+    int loadv[128];       // 32 lanes * ivec4 load (x,0,0,1)
+    int oldv[288];        // 32 lanes * 9 atomic old values
+    int finals[32];       // 32 lanes final texel after the sequence
+    int oobv[128];        // 32 lanes * ivec4 out-of-range load
+    int oobAtom[32];      // out-of-range atomic return (zero)
+} outb;
 
 void main() {
-    int old = imageAtomicAdd(signedImage, ivec2(0, 0), 1);
+    int i = int(gl_GlobalInvocationID.x);
+    int x = i & 7;
+    int y = i >> 3;
+    ivec2 p = ivec2(x, y);
+    ivec2 oob = ivec2(100, 100);
+
+    ivec4 v = imageLoad(srcImage, p);
+    outb.loadv[i * 4 + 0] = v.x;
+    outb.loadv[i * 4 + 1] = v.y;
+    outb.loadv[i * 4 + 2] = v.z;
+    outb.loadv[i * 4 + 3] = v.w;
+
+    ivec4 ov = imageLoad(srcImage, oob);
+    outb.oobv[i * 4 + 0] = ov.x;
+    outb.oobv[i * 4 + 1] = ov.y;
+    outb.oobv[i * 4 + 2] = ov.z;
+    outb.oobv[i * 4 + 3] = ov.w;
+
+    imageStore(dstImage, p, ivec4(v.x ^ 0x11223344, 7, -9, 11));
+    imageStore(dstImage, oob, ivec4(1234567, 0, 0, 0));
+
+    int a0 = imageAtomicAdd(atomImage, p, 0x01020304);
+    int a1 = imageAtomicMin(atomImage, p, 0x7FFFFFF0);
+    int a2 = imageAtomicMax(atomImage, p, -2147483648);
+    int a3 = imageAtomicAnd(atomImage, p, 0x70F0F0F0);
+    int a4 = imageAtomicOr(atomImage, p, 0x0F0F0005);
+    int a5 = imageAtomicXor(atomImage, p, 0x05A5000F);
+    int exval = 0x5EADBEEF ^ i;
+    int a6 = imageAtomicExchange(atomImage, p, exval);
+    int a7 = imageAtomicCompSwap(atomImage, p, exval, 0x12345678 + i);
+    int a8 = imageAtomicCompSwap(atomImage, p, exval, 0x7FFFFFFF);
+    int fin = imageLoad(atomImage, p).x;
+
+    outb.oldv[i * 9 + 0] = a0;
+    outb.oldv[i * 9 + 1] = a1;
+    outb.oldv[i * 9 + 2] = a2;
+    outb.oldv[i * 9 + 3] = a3;
+    outb.oldv[i * 9 + 4] = a4;
+    outb.oldv[i * 9 + 5] = a5;
+    outb.oldv[i * 9 + 6] = a6;
+    outb.oldv[i * 9 + 7] = a7;
+    outb.oldv[i * 9 + 8] = a8;
+    outb.finals[i] = fin;
+
+    outb.oobAtom[i] = imageAtomicAdd(atomImage, oob, 1);
 }

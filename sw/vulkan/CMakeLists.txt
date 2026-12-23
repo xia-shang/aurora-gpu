@@ -326,7 +326,7 @@ endforeach()
 # SPIR-V subgroup (GroupNonUniform) / wave32 compiler kernels.
 foreach(shader subgroup_vote subgroup_arith subgroup_float subgroup_shuffle
         subgroup_divergent subgroup_workgroup48 subgroup_workgroup128
-        subgroup_clustered subgroup_bad_i64)
+        subgroup_clustered subgroup_bad_i64 subgroup_ext16)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -825,7 +825,8 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl storage_image_r32 storage_image_r32_bad_format
         storage_image_r32sint storage_image_r32sint_atomic
         storage_image_rgba16f storage_image_rgba16f_float_atomic
-        storage_image_rgba8_float_atomic)
+        storage_image_rgba8_float_atomic storage_image_rgba8_uint
+        storage_image_rgba8_sint)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -849,8 +850,9 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_bda ALL DEPENDS "${DEMO_SPV_DIR}/bda.spv")
 
-# G5.xb bounded RTL/narrow-address BDA breadth and negative atomic shader.
-foreach(shader bda_breadth bda_atomic)
+# G5.xb/S6.3 bounded RTL/narrow-address BDA breadth/pointer graph/atomic
+# shaders.
+foreach(shader bda_breadth bda_atomic bda_graphs bda_atomics)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -862,6 +864,25 @@ foreach(shader bda_breadth bda_atomic)
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
+
+# S6.3 hand-written SPIR-V pointer compare/difference and pointer-arithmetic
+# (OpPtrAccessChain/OpInBoundsPtrAccessChain) differential shader.
+find_program(SPIRV_AS NAMES spirv-as
+  HINTS "${AURORA_TOOLS}/spirv-tools/usr/bin")
+if(SPIRV_AS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/bda_ptr_ops.spv"
+    COMMAND "${SPIRV_AS}" --target-env spv1.5
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda_ptr_ops.spvasm"
+            -o "${DEMO_SPV_DIR}/bda_ptr_ops.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda_ptr_ops.spvasm"
+    COMMENT "spirv-as bda_ptr_ops.spvasm (spv1.5)"
+    VERBATIM)
+  add_custom_target(shader_bda_ptr_ops ALL
+    DEPENDS "${DEMO_SPV_DIR}/bda_ptr_ops.spv")
+else()
+  add_custom_target(shader_bda_ptr_ops)
+endif()
 
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
@@ -975,13 +996,15 @@ if(SPIRV_OPT)
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_llm_features shader_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graphs shader_bda_atomics shader_bda_ptr_ops
   shader_descriptor_indexing
   shader_robust_descriptor shader_image_arrays shader_runtime_arrays
   shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic)
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1021,7 +1044,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic shader_integer_fetch_u shader_integer_fetch_i
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint shader_integer_fetch_u shader_integer_fetch_i
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
@@ -1042,8 +1066,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
-  shader_bda shader_bda_breadth shader_bda_atomic shader_descriptor_indexing shader_subgroup_vote
-  shader_subgroup_arith shader_subgroup_float shader_subgroup_shuffle
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graphs
+  shader_bda_ptr_ops shader_descriptor_indexing shader_subgroup_vote
+  shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float shader_subgroup_shuffle
   shader_subgroup_divergent shader_subgroup_workgroup48
   shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
   shader_subgroup_graphics)
@@ -1103,6 +1128,9 @@ set_tests_properties(dynamic_rendering_host PROPERTIES
 add_test(NAME queries_host COMMAND test_graphics)
 set_tests_properties(queries_host PROPERTIES
   ENVIRONMENT "AURORA_VK_QUERIES=1")
+add_test(NAME state_breadth_host COMMAND test_graphics)
+set_tests_properties(state_breadth_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_STATE_BREADTH=1")
 
 # G6.8: ROP v2 formats, blend, stencil, fast clear and write masks through
 # vkCmdDraw on the host reference backend.
@@ -1412,7 +1440,8 @@ add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic)
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint)
 add_test(NAME storage_images COMMAND test_storage_images)
 
 add_executable(test_robust_descriptor tests/test_robust_descriptor.cpp)
@@ -1422,7 +1451,7 @@ target_compile_definitions(test_robust_descriptor PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_robust_descriptor shader_robust_descriptor
   shader_image_arrays shader_runtime_arrays shader_dynamic_offsets
-  shader_runtime_bad_image)
+  shader_runtime_bad_image shader_storage_image_robust)
 add_test(NAME robust_descriptor_host COMMAND test_robust_descriptor)
 
 add_executable(test_bda tests/test_bda.cpp)
@@ -1430,7 +1459,8 @@ target_include_directories(test_bda PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_bda PRIVATE vulkan_aurora)
 target_compile_definitions(test_bda PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_bda shader_bda_breadth shader_bda_atomic)
+add_dependencies(test_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graphs shader_bda_atomics shader_bda_ptr_ops)
 add_test(NAME bda_host COMMAND test_bda)
 
 # G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2
@@ -1664,8 +1694,10 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic
-  shader_bda shader_bda_breadth shader_bda_atomic shader_subgroup_vote shader_subgroup_arith
+  shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
+  shader_storage_image_rgba8_sint
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graphs
+  shader_bda_atomics shader_bda_ptr_ops shader_subgroup_vote shader_subgroup_arith shader_subgroup_ext16
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
