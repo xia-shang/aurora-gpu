@@ -159,7 +159,11 @@ void aurora_shim_clear_error(struct aurora_shim *s) {
     }
 }
 
-struct shim_context *aurora_shim_live_context(aurora_shim *s, uint32_t id) {
+int aurora_shim_current_domain(const aurora_shim *s) {
+    return s != NULL ? (int)s->active_process_id : 0;
+}
+
+static struct shim_context *raw_live_context(aurora_shim *s, uint32_t id) {
     if (s == NULL || id == 0u) {
         return NULL;
     }
@@ -171,29 +175,93 @@ struct shim_context *aurora_shim_live_context(aurora_shim *s, uint32_t id) {
     return NULL;
 }
 
+static void shim_note_domain_fault(aurora_shim *s, int code, uint64_t addr) {
+    if (s == NULL || s->active_process_id == 0u) {
+        return;
+    }
+    uint32_t pid = s->active_process_id;
+    if (pid > AURORA_IOCTL_MAX_PROCESSES ||
+        !s->processes[pid - 1u].used) {
+        return;
+    }
+    struct shim_process *p = &s->processes[pid - 1u];
+    p->fault_code = (uint32_t)(-code);
+    p->fault_count++;
+    p->fault_addr = addr;
+}
+
+struct shim_context *aurora_shim_live_context(aurora_shim *s, uint32_t id) {
+    return raw_live_context(s, id);
+}
+
+static struct shim_context *require_live_context(aurora_shim *s,
+                                                  uint32_t id) {
+    struct shim_context *ctx = raw_live_context(s, id);
+    if (ctx == NULL) {
+        aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                              "unknown context %u", id);
+        return NULL;
+    }
+    if (ctx->domain != s->active_process_id) {
+        shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, id);
+        aurora_shim_set_error(s, AURORA_IOCTL_ERR_PERM,
+                              "context %u is owned by another process domain",
+                              id);
+        return NULL;
+    }
+    return ctx;
+}
+
 struct shim_queue *aurora_shim_live_queue(aurora_shim *s, uint32_t ctx_id,
                                           uint32_t queue_id) {
     if (s == NULL || ctx_id == 0u || queue_id == 0u) {
         return NULL;
     }
-    struct shim_context *ctx = aurora_shim_live_context(s, ctx_id);
-    if (ctx == NULL || ctx->queue_id != queue_id) {
+    struct shim_context *ctx = raw_live_context(s, ctx_id);
+    if (ctx == NULL || ctx->domain != s->active_process_id) {
         return NULL;
     }
-    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
         if (s->queues[i].used && s->queues[i].id == queue_id &&
-            s->queues[i].context_id == ctx_id) {
+            s->queues[i].context_id == ctx_id &&
+            s->queues[i].domain == s->active_process_id) {
             return &s->queues[i];
         }
     }
     return NULL;
 }
 
+static unsigned queue_count_for_context(const aurora_shim *s,
+                                        uint32_t ctx_id) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
+        if (s->queues[i].used && s->queues[i].context_id == ctx_id) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static void refresh_primary_queue_id(aurora_shim *s,
+                                     struct shim_context *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    ctx->queue_id = 0u;
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
+        if (s->queues[i].used && s->queues[i].context_id == ctx->id &&
+            s->queues[i].domain == ctx->domain) {
+            ctx->queue_id = s->queues[i].id;
+            break;
+        }
+    }
+}
+
 uint32_t aurora_shim_any_doorbell_armed(const aurora_shim *s) {
     if (s == NULL) {
         return 0u;
     }
-    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
         const struct shim_queue *q = &s->queues[i];
         if (q->used && (q->flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) &&
             q->doorbell_armed) {
@@ -201,6 +269,71 @@ uint32_t aurora_shim_any_doorbell_armed(const aurora_shim *s) {
         }
     }
     return 0u;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bounded MSI-X mock delivery model                                         */
+/* ------------------------------------------------------------------------- */
+
+void aurora_shim_msix_mock_event(aurora_shim *s, uint32_t source) {
+    if (s == NULL || source >= AURORA_IOCTL_MAX_MSIX_SOURCES) {
+        return;
+    }
+    struct shim_msix *m = &s->msix;
+    if ((m->src_mask & (1u << source)) != 0u) {
+        return;
+    }
+    uint32_t vec = (m->src_route >> (3u * source)) & 7u;
+    m->pending |= 1u << vec;
+    m->last_source = (1u << 16) | (vec << 8) | source;
+    (void)aurora_shim_msix_mock_pump(s);
+}
+
+int aurora_shim_msix_mock_pump(aurora_shim *s) {
+    if (s == NULL) {
+        return 0;
+    }
+    struct shim_msix *m = &s->msix;
+    uint32_t delivered_now = 0u;
+    if (!m->enabled) {
+        return 0;
+    }
+    uint32_t eligible = m->pending & m->vec_enable & ~m->vec_mask & ~m->sent;
+    while (eligible != 0u) {
+        uint32_t v = 0u;
+        for (uint32_t i = 0; i < AURORA_IOCTL_MAX_MSIX_VECTORS; i++) {
+            if ((eligible & (1u << i)) != 0u) {
+                v = i;
+                break;
+            }
+        }
+        m->sent |= 1u << v;
+        if (m->vec_addr[v] != 0u &&
+            m->vec_addr[v] + 4u <= (uint64_t)SHIM_MEM_BYTES) {
+            aurora_shim_write_u32(s->mem + m->vec_addr[v], m->vec_data[v]);
+            aurora_shim_touch(s, (uint64_t)m->vec_addr[v] + 4u);
+        }
+        m->delivered_vec[v]++;
+        m->delivered_total++;
+        m->last_vec = (1u << 3) | v;
+        delivered_now++;
+        eligible &= ~(1u << v);
+    }
+    return (int)delivered_now;
+}
+
+static uint32_t msix_status_word(const aurora_shim *s) {
+    const struct shim_msix *m = &s->msix;
+    uint32_t eligible = m->pending & m->vec_enable & ~m->vec_mask;
+    uint32_t irq = eligible != 0u ? 1u : 0u;
+    return (irq << 8) | ((m->fault_latched ? 1u : 0u) << 7) |
+           (m->enabled ? 1u : 0u) |
+           ((m->vec_enable != 0u) ? (1u << 1) : 0u) |
+           ((m->pending != 0u) ? (1u << 2) : 0u) |
+           ((eligible != 0u) ? (1u << 3) : 0u) |
+           ((m->vec_enable != 0u) ? (1u << 4) : 0u) |
+           ((m->faults != 0u) ? (1u << 5) : 0u) |
+           (irq << 6);
 }
 
 uint32_t aurora_shim_msi_status(const aurora_shim *s) {
@@ -375,6 +508,8 @@ static bool valid_draw_desc(const uint8_t *mem, uint64_t payload) {
     return true;
 }
 
+static void mock_msix_event_if_active(aurora_shim *s, uint32_t source);
+
 static void mock_msi_deliver_if_ready(aurora_shim *s,
                                       struct shim_submit_result *res,
                                       uint32_t source_bits) {
@@ -482,6 +617,12 @@ static int mock_queue_submit(aurora_shim *s, struct shim_queue *q,
                                 (((uint32_t)q->generation & 0xfu) << 4) |
                                 ((out->doorbell_last_reason & 0xffu) << 8) |
                                 ((tail & 0xffffu) << 16);
+        if (out->doorbell_accepted_delta != 0u) {
+            mock_msix_event_if_active(
+                s, AURORA_IOCTL_MSIX_SRC_DOORBELL(q->doorbell_slot));
+        } else if (out->doorbell_faults_delta != 0u) {
+            mock_msix_event_if_active(s, AURORA_IOCTL_MSIX_SRC_FAULT);
+        }
     }
 
     if (fault_code != 0u) {
@@ -497,6 +638,12 @@ static int mock_queue_submit(aurora_shim *s, struct shim_queue *q,
     }
     (void)mock_tag(s);
     return AURORA_IOCTL_OK;
+}
+
+static void mock_msix_event_if_active(aurora_shim *s, uint32_t source) {
+    if (s->msix.initialized) {
+        aurora_shim_msix_mock_event(s, source);
+    }
 }
 
 static int mock_doorbell_ring(aurora_shim *s, struct shim_queue *q,
@@ -544,6 +691,7 @@ static int mock_doorbell_ring(aurora_shim *s, struct shim_queue *q,
         memset(&tmp, 0, sizeof(tmp));
         mock_msi_deliver_if_ready(s, &tmp, AURORA_IOCTL_MSI_SRC_FAULT);
         out->msi_delivered_delta = tmp.msi_delivered_delta;
+        mock_msix_event_if_active(s, AURORA_IOCTL_MSIX_SRC_FAULT);
         return AURORA_IOCTL_ERR_FAULT;
     }
     out->accepted = 1u;
@@ -553,6 +701,7 @@ static int mock_doorbell_ring(aurora_shim *s, struct shim_queue *q,
     memset(&tmp, 0, sizeof(tmp));
     mock_msi_deliver_if_ready(s, &tmp, AURORA_IOCTL_MSI_SRC_DOORBELL);
     out->msi_delivered_delta = tmp.msi_delivered_delta;
+    mock_msix_event_if_active(s, AURORA_IOCTL_MSIX_SRC_DOORBELL(q->doorbell_slot));
     return AURORA_IOCTL_OK;
 }
 
@@ -581,6 +730,38 @@ static int mock_vm_program(aurora_shim *s, struct shim_context *ctx) {
     return AURORA_IOCTL_OK;
 }
 
+static int mock_msix_config(aurora_shim *s, uint32_t vector,
+                            struct shim_msix_result *out) {
+    (void)vector;
+    (void)aurora_shim_msix_mock_pump(s);
+    out->pending = s->msix.pending;
+    out->status = msix_status_word(s);
+    out->delivered_total = s->msix.delivered_total;
+    out->faults_delta = 0u;
+    return AURORA_IOCTL_OK;
+}
+
+static int mock_msix_ack(aurora_shim *s, uint32_t vector, uint32_t mask,
+                         struct shim_msix_result *out) {
+    (void)vector;
+    s->msix.pending &= ~(mask & 0xffu);
+    s->msix.sent &= ~(mask & 0xffu);
+    out->pending = s->msix.pending;
+    out->status = msix_status_word(s);
+    out->delivered_total = s->msix.delivered_total;
+    return AURORA_IOCTL_OK;
+}
+
+static int mock_msix_query(aurora_shim *s, uint32_t vector,
+                           struct shim_msix_result *out) {
+    (void)vector;
+    out->pending = s->msix.pending;
+    out->status = msix_status_word(s);
+    out->delivered_total = s->msix.delivered_total;
+    out->faults_delta = 0u;
+    return AURORA_IOCTL_OK;
+}
+
 static const struct shim_backend_ops mock_ops = {
     .name = "mock",
     .query_version = mock_query_version,
@@ -593,6 +774,9 @@ static const struct shim_backend_ops mock_ops = {
     .msi_config = mock_msi_config,
     .msi_ack = mock_msi_ack,
     .vm_program = mock_vm_program,
+    .msix_config = mock_msix_config,
+    .msix_ack = mock_msix_ack,
+    .msix_query = mock_msix_query,
 };
 
 int aurora_shim_backend_mock_open(aurora_shim *s, const char *sim_path,
@@ -748,14 +932,18 @@ const char *aurora_shim_strerror(int status) {
 /* Ioctl header and request validation                                       */
 /* ------------------------------------------------------------------------- */
 
-static int check_hdr(aurora_shim *s, const struct aurora_ioctl_hdr *h,
-                     size_t expect_size, uint32_t allowed_flags,
-                     uint32_t unsupported_flags) {
-    if (h->abi_version != AURORA_IOCTL_ABI_VERSION) {
+static int check_hdr_versions(aurora_shim *s,
+                              const struct aurora_ioctl_hdr *h,
+                              size_t expect_size, uint32_t allowed_flags,
+                              uint32_t unsupported_flags, bool require_v3) {
+    bool version_ok = require_v3 ? (h->abi_version == AURORA_IOCTL_ABI_VERSION_V3)
+                                 : (h->abi_version == AURORA_IOCTL_ABI_VERSION_V2 ||
+                                    h->abi_version == AURORA_IOCTL_ABI_VERSION_V3);
+    if (!version_ok) {
         return aurora_shim_set_error(
             s, AURORA_IOCTL_ERR_PROTO,
-            "unsupported ioctl ABI version %u (expected %u)", h->abi_version,
-            AURORA_IOCTL_ABI_VERSION);
+            "unsupported ioctl ABI version %u (expected %s)", h->abi_version,
+            require_v3 ? "3" : "2..3");
     }
     if (h->size != (uint32_t)expect_size) {
         return aurora_shim_set_error(
@@ -779,6 +967,20 @@ static int check_hdr(aurora_shim *s, const struct aurora_ioctl_hdr *h,
                                      "unknown ioctl flags 0x%x", h->flags);
     }
     return AURORA_IOCTL_OK;
+}
+
+static int check_hdr(aurora_shim *s, const struct aurora_ioctl_hdr *h,
+                     size_t expect_size, uint32_t allowed_flags,
+                     uint32_t unsupported_flags) {
+    return check_hdr_versions(s, h, expect_size, allowed_flags,
+                              unsupported_flags, false);
+}
+
+static int check_hdr_v3(aurora_shim *s, const struct aurora_ioctl_hdr *h,
+                        size_t expect_size, uint32_t allowed_flags,
+                        uint32_t unsupported_flags) {
+    return check_hdr_versions(s, h, expect_size, allowed_flags,
+                              unsupported_flags, true);
 }
 
 static int check_reserved(aurora_shim *s, const uint32_t *fields, size_t n) {
@@ -843,7 +1045,7 @@ static uint32_t bo_map_count(const struct shim_bo *bo) {
     return n;
 }
 
-static struct shim_bo *find_live_bo(aurora_shim *s, uint32_t handle) {
+static struct shim_bo *find_bo_any(aurora_shim *s, uint32_t handle) {
     if (s == NULL || handle == 0u) {
         return NULL;
     }
@@ -853,6 +1055,23 @@ static struct shim_bo *find_live_bo(aurora_shim *s, uint32_t handle) {
         }
     }
     return NULL;
+}
+
+static struct shim_bo *require_live_bo(aurora_shim *s, uint32_t handle) {
+    struct shim_bo *bo = find_bo_any(s, handle);
+    if (bo == NULL) {
+        aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                              "unknown BO handle %u", handle);
+        return NULL;
+    }
+    if (bo->domain != s->active_process_id) {
+        shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, handle);
+        aurora_shim_set_error(s, AURORA_IOCTL_ERR_PERM,
+                              "BO handle %u is owned by another process domain",
+                              handle);
+        return NULL;
+    }
+    return bo;
 }
 
 static int find_free_bo_slot(aurora_shim *s) {
@@ -866,7 +1085,7 @@ static int find_free_bo_slot(aurora_shim *s) {
 
 static bool range_overlaps_live_rings(const aurora_shim *s, uint64_t addr,
                                       uint64_t len) {
-    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
         const struct shim_queue *q = &s->queues[i];
         if (!q->used) {
             continue;
@@ -1278,7 +1497,7 @@ static int vm_latch_fault(aurora_shim *s, struct shim_context *ctx,
 static int alloc_doorbell_slot(aurora_shim *s, uint32_t *out) {
     bool used[AURORA_IOCTL_MAX_DOORBELL_SLOTS];
     memset(used, 0, sizeof(used));
-    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
         if (s->queues[i].used &&
             s->queues[i].doorbell_slot < AURORA_IOCTL_MAX_DOORBELL_SLOTS) {
             used[s->queues[i].doorbell_slot] = true;
@@ -1347,7 +1566,7 @@ static int find_free_context_slot(aurora_shim *s) {
 }
 
 static int find_free_queue_slot(aurora_shim *s) {
-    for (int i = 0; i < (int)AURORA_IOCTL_MAX_CONTEXTS; i++) {
+    for (int i = 0; i < (int)SHIM_MAX_QUEUE_SLOTS; i++) {
         if (!s->queues[i].used) {
             return i;
         }
@@ -1382,6 +1601,291 @@ static uint32_t next_nonzero_id(uint32_t *next) {
 /* ------------------------------------------------------------------------- */
 /* Ioctl dispatch                                                            */
 /* ------------------------------------------------------------------------- */
+
+static int create_queue_impl(aurora_shim *s, uint32_t context_id,
+                             uint32_t ring_size, uint64_t ring_base,
+                             uint32_t priority, uint32_t engine,
+                             uint32_t flags, uint32_t owner_in, bool multi,
+                             uint32_t vector, struct shim_queue *out) {
+    struct shim_context *ctx = require_live_context(s, context_id);
+    if (ctx == NULL) {
+        return s->last_error;
+    }
+    unsigned qcount = queue_count_for_context(s, ctx->id);
+    unsigned limit = multi ? AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT_V3
+                           : AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT;
+    if (qcount >= limit) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_BUSY,
+            "context %u already owns %u queue(s) (limit %u)", ctx->id, qcount,
+            limit);
+    }
+    if (!multi && qcount != 0u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_BUSY,
+            "context %u already owns queue %u (v2 bounded slice: one queue "
+            "per context; use MQUEUE_CREATE for ABI v3)",
+            ctx->id, ctx->queue_id);
+    }
+    if (ring_size < AURORA_IOCTL_MIN_RING_BYTES ||
+        (ring_size & (ring_size - 1u)) != 0u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_INVAL,
+            "ring_size %u is not a power of two >= %u", ring_size,
+            AURORA_IOCTL_MIN_RING_BYTES);
+    }
+    if (ring_size > AURORA_IOCTL_MAX_RING_BYTES) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_RANGE,
+            "ring_size %u exceeds bounded maximum %u", ring_size,
+            AURORA_IOCTL_MAX_RING_BYTES);
+    }
+    if (ring_base == 0u || (ring_base & 0x3fu) != 0u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_INVAL,
+            "ring_base 0x%llx must be nonzero and 64-byte aligned",
+            (unsigned long long)ring_base);
+    }
+    if (ring_base >= AURORA_IOCTL_RING_ADDRESS_LIMIT ||
+        ring_size > AURORA_IOCTL_RING_ADDRESS_LIMIT - ring_base) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_FAULT,
+            "ring [0x%llx,+0x%x) exceeds the 40-bit device address range",
+            (unsigned long long)ring_base, ring_size);
+    }
+    bool vm_active = ctx->vm_mapping_count != 0u;
+    uint64_t ring_pa = ring_base;
+    if (vm_active) {
+        if (!vm_resolve_pa(s, ctx, ring_base, ring_size,
+                           AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
+                           &ring_pa)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "ring VA [0x%llx,+0x%x) is not mapped R/W in context %u",
+                (unsigned long long)ring_base, ring_size, ctx->id);
+        }
+    } else {
+        if (!mem_range_ok(ring_base, ring_size)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "ring [0x%llx,+0x%x) exceeds the 256 MiB device image",
+                (unsigned long long)ring_base, ring_size);
+        }
+        if (range_overlaps_live_bos(s, ring_base, ring_size)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "ring [0x%llx,+0x%x) overlaps a live BO",
+                (unsigned long long)ring_base, ring_size);
+        }
+        if (range_has_locked_page(s, ring_base, ring_size)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "ring [0x%llx,+0x%x) overlaps allocated device pages",
+                (unsigned long long)ring_base, ring_size);
+        }
+    }
+    if (!mem_range_ok(ring_pa, ring_size)) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_FAULT,
+            "ring backing [0x%llx,+0x%x) exceeds the 256 MiB image",
+            (unsigned long long)ring_pa, ring_size);
+    }
+    if (priority > 3u) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
+                                     "priority %u exceeds 3", priority);
+    }
+    if (engine > 2u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_INVAL,
+            "engine class %u is reserved (valid: 0 shared, 1 graphics, "
+            "2 compute)", engine);
+    }
+    if (owner_in > 255u) {
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_RANGE,
+            "owner 0x%x exceeds the 8-bit field", owner_in);
+    }
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
+        const struct shim_queue *other = &s->queues[i];
+        if (other->used &&
+            ring_ranges_overlap(ring_pa, ring_size, other->ring_pa,
+                                other->ring_size)) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_BUSY,
+                "ring backing [0x%llx,+0x%x) overlaps live queue %u",
+                (unsigned long long)ring_pa, ring_size, other->id);
+        }
+    }
+    int qslot = find_free_queue_slot(s);
+    if (qslot < 0) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
+                                     "queue table full (max %u)",
+                                     AURORA_IOCTL_MAX_QUEUES_TOTAL);
+    }
+    uint32_t db_slot = 0u;
+    int rc = alloc_doorbell_slot(s, &db_slot);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    struct shim_queue q;
+    memset(&q, 0, sizeof(q));
+    q.used = true;
+    q.id = next_nonzero_id(&s->next_queue_id);
+    q.domain = s->active_process_id;
+    q.context_id = ctx->id;
+    q.hw_context = ctx->hw_context;
+    q.ring_base = ring_base;
+    q.ring_pa = ring_pa;
+    q.ring_size = ring_size;
+    q.priority = priority;
+    q.engine = engine;
+    q.flags = flags;
+    uint32_t owner = owner_in;
+    if (owner == 0u) {
+        owner = ((q.id * 37u) % 255u) + 1u;
+    }
+    q.owner = owner;
+    q.doorbell_slot = db_slot;
+    q.generation =
+        (flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) ? 1u : 0u;
+    q.doorbell_armed =
+        (flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) != 0u;
+    memset(s->mem + ring_pa, 0, ring_size);
+    aurora_shim_touch(s, ring_pa + ring_size);
+    rc = s->ops->queue_arm(s, &q);
+    if (rc != AURORA_IOCTL_OK) {
+        return rc;
+    }
+    if (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) {
+        s->msi.enable_doorbell = 1u;
+    }
+    s->queues[qslot] = q;
+    if (ctx->queue_id == 0u) {
+        ctx->queue_id = q.id;
+    }
+    if (multi && vector < AURORA_IOCTL_MAX_MSIX_VECTORS) {
+        uint32_t shift = 3u * (db_slot & 7u);
+        s->msix.src_route =
+            (s->msix.src_route & ~(7u << shift)) |
+            ((vector & 7u) << shift);
+    }
+    *out = q;
+    return AURORA_IOCTL_OK;
+}
+
+static void destroy_domain_resources(aurora_shim *s, uint32_t domain) {
+    for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
+        if (s->queues[i].used && s->queues[i].domain == domain) {
+            memset(&s->queues[i], 0, sizeof(s->queues[i]));
+        }
+    }
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+        struct shim_context *ctx = &s->contexts[i];
+        if (!ctx->used || ctx->domain != domain) {
+            continue;
+        }
+        for (unsigned m = 0; m < AURORA_IOCTL_MAX_VM_MAPPINGS; m++) {
+            struct shim_vm_map *vm = &ctx->vm_maps[m];
+            if (vm->used && vm->bo_slot < AURORA_IOCTL_MAX_BUFFER_OBJECTS &&
+                s->bos[vm->bo_slot].used &&
+                s->bos[vm->bo_slot].vm_count > 0u) {
+                s->bos[vm->bo_slot].vm_count--;
+            }
+        }
+        vm_release_context_pages(s, ctx);
+        memset(ctx, 0, sizeof(*ctx));
+    }
+    for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+        struct shim_bo *bo = &s->bos[i];
+        if (!bo->used || bo->domain != domain) {
+            continue;
+        }
+        release_device_pages(s, bo->addr, bo->reserved_size);
+        memset(bo, 0, sizeof(*bo));
+    }
+    for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+        if (s->msix.vec_owner[v] == domain) {
+            s->msix.vec_owner[v] = 0u;
+            s->msix.vec_enable &= ~(1u << v);
+            s->msix.vec_mask |= 1u << v;
+            s->msix.pending &= ~(1u << v);
+            s->msix.sent &= ~(1u << v);
+        }
+    }
+}
+
+
+static struct shim_process *proc_lookup(aurora_shim *s, uint32_t pid) {
+    if (s == NULL || pid == 0u || pid > AURORA_IOCTL_MAX_PROCESSES) {
+        return NULL;
+    }
+    struct shim_process *p = &s->processes[pid - 1u];
+    return p->used ? p : NULL;
+}
+
+static int check_process_scope(aurora_shim *s, uint32_t pid) {
+    if (pid == 0u) {
+        if (s->active_process_id != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "global (process_id 0) operation is not permitted from "
+                "process domain %u", s->active_process_id);
+        }
+        return AURORA_IOCTL_OK;
+    }
+    if (proc_lookup(s, pid) == NULL) {
+        return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                     "unknown process domain %u", pid);
+    }
+    if (s->active_process_id != 0u && s->active_process_id != pid) {
+        shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, pid);
+        return aurora_shim_set_error(
+            s, AURORA_IOCTL_ERR_PERM,
+            "process domain %u may not act as process %u",
+            s->active_process_id, pid);
+    }
+    return AURORA_IOCTL_OK;
+}
+
+static void fill_msix_outputs(aurora_shim *s, uint32_t vector,
+                              struct aurora_ioctl_msix_query *out) {
+    const struct shim_msix *m = &s->msix;
+    out->address = m->vec_addr[vector];
+    out->data = m->vec_data[vector];
+    out->enable = (m->vec_enable >> vector) & 1u;
+    out->mask = (m->vec_mask >> vector) & 1u;
+    out->enable_engine = m->enabled ? 1u : 0u;
+    out->vec_enable_mask = m->vec_enable & 0xffu;
+    out->vec_mask = m->vec_mask & 0xffu;
+    out->src_route = m->src_route & 0x3fffffffu;
+    out->src_mask = m->src_mask & 0x3ffu;
+    out->pending = m->pending & 0xffu;
+    out->delivered = m->delivered_vec[vector];
+    out->delivered_vec = m->delivered_vec[vector];
+    out->delivered_total = m->delivered_total;
+    out->status = msix_status_word(s);
+    out->faults = m->faults;
+    out->last_fault = m->last_fault;
+    out->fault_addr_lo = m->fault_addr_lo;
+    out->fault_addr_hi = m->fault_addr_hi;
+    out->fault_data = m->fault_data;
+}
+
+static void shim_merge_mv_result(aurora_shim *s, uint32_t used,
+                                uint32_t pending_mask,
+                                const uint32_t delivered[8],
+                                uint32_t delivered_total,
+                                uint32_t faults_delta) {
+    if (!used) {
+        return;
+    }
+    s->msix.pending |= pending_mask & 0xffu;
+    for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+        s->msix.delivered_vec[v] += delivered[v];
+    }
+    s->msix.delivered_total += delivered_total;
+    s->msix.faults += faults_delta;
+}
 
 int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
     if (s == NULL) {
@@ -1429,6 +1933,50 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         req->max_doorbell_slots = AURORA_IOCTL_MAX_DOORBELL_SLOTS;
         return AURORA_IOCTL_OK;
     }
+    case AURORA_IOCTL_GET_VERSION_V3: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_version_v3),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_version_v3 *req =
+            (struct aurora_ioctl_version_v3 *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        struct aurora_ioctl_version base;
+        memset(&base, 0, sizeof(base));
+        rc = s->ops->query_version(s, &base);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        memset((uint8_t *)req + sizeof(req->hdr), 0,
+               sizeof(*req) - sizeof(req->hdr));
+        req->kernel_abi_version = AURORA_IOCTL_ABI_VERSION_V3;
+        req->driver_version = AURORA_IOCTL_DRIVER_VERSION_V3;
+        req->device_version = base.device_version;
+        req->capability_flags =
+            AURORA_IOCTL_CAP_CONTEXTS | AURORA_IOCTL_CAP_QUEUE_RING |
+            AURORA_IOCTL_CAP_LEGACY_COMMAND_RING |
+            AURORA_IOCTL_CAP_FENCE_TIMELINE |
+            AURORA_IOCTL_CAP_PROTECTED_DOORBELL |
+            AURORA_IOCTL_CAP_MSI_SINGLE | AURORA_IOCTL_CAP_MCU_MAILBOX_ABI |
+            AURORA_IOCTL_CAP_BUFFER_OBJECTS | AURORA_IOCTL_CAP_CPU_MMAP |
+            AURORA_IOCTL_CAP_VM_BIND | AURORA_IOCTL_CAP_VM_PT_ROOT |
+            AURORA_IOCTL_CAP_PROCESS_DOMAINS |
+            AURORA_IOCTL_CAP_MULTI_QUEUE |
+            AURORA_IOCTL_CAP_MSIX_MULTIVECTOR |
+            AURORA_IOCTL_CAP_MSIX_ROUTING | AURORA_IOCTL_CAP_ABI_V3;
+        req->max_contexts = AURORA_IOCTL_MAX_CONTEXTS;
+        req->max_queues_per_context =
+            AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT_V3;
+        req->max_ring_bytes = AURORA_IOCTL_MAX_RING_BYTES;
+        req->max_msi_vectors = AURORA_IOCTL_MAX_MSI_VECTORS;
+        req->max_doorbell_slots = AURORA_IOCTL_MAX_DOORBELL_SLOTS;
+        req->max_processes = AURORA_IOCTL_MAX_PROCESSES;
+        req->max_queues_total = AURORA_IOCTL_MAX_QUEUES_TOTAL;
+        req->max_msix_vectors = AURORA_IOCTL_MAX_MSIX_VECTORS;
+        req->max_msix_sources = AURORA_IOCTL_MAX_MSIX_SOURCES;
+        return AURORA_IOCTL_OK;
+    }
     case AURORA_IOCTL_CTX_CREATE: {
         int rc = check_hdr(s, hdr, sizeof(struct aurora_ioctl_ctx_create), 0u,
                            0u);
@@ -1460,6 +2008,7 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         memset(ctx, 0, sizeof(*ctx));
         ctx->used = true;
         ctx->id = next_nonzero_id(&s->next_context_id);
+        ctx->domain = s->active_process_id;
         ctx->hw_context = (uint32_t)hw;
         ctx->asid = asid;
         req->context_id = ctx->id;
@@ -1476,17 +2025,15 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         struct aurora_ioctl_ctx_destroy *req =
             (struct aurora_ioctl_ctx_destroy *)arg;
         if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
-        if (ctx->queue_id != 0u) {
+        if (queue_count_for_context(s, ctx->id) != 0u) {
             return aurora_shim_set_error(
                 s, AURORA_IOCTL_ERR_BUSY,
-                "context %u still owns queue %u; destroy it first",
-                ctx->id, ctx->queue_id);
+                "context %u still owns %u queue(s); destroy them first",
+                ctx->id, queue_count_for_context(s, ctx->id));
         }
         for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
             if (s->bos[i].used &&
@@ -1521,16 +2068,14 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         struct aurora_ioctl_ctx_query *req =
             (struct aurora_ioctl_ctx_query *)arg;
         if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         req->hw_context = ctx->hw_context;
         req->asid = ctx->asid;
         req->state_flags = ctx->faulted ? AURORA_IOCTL_CTX_F_FAULTED : 0u;
-        req->queue_count = ctx->queue_id != 0u ? 1u : 0u;
+        req->queue_count = queue_count_for_context(s, ctx->id);
         req->fault_code = ctx->fault_code;
         req->reset_count = ctx->reset_count;
         req->fault_addr = ctx->fault_addr;
@@ -1547,11 +2092,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         struct aurora_ioctl_ctx_reset *req =
             (struct aurora_ioctl_ctx_reset *)arg;
         if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         rc = s->ops->ctx_reset(s, ctx);
         if (rc != AURORA_IOCTL_OK) {
@@ -1563,10 +2106,10 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         ctx->timeline_seq = 0u;
         ctx->completed_seq = 0u;
         ctx->reset_count++;
-        if (ctx->queue_id != 0u) {
-            struct shim_queue *q =
-                aurora_shim_live_queue(s, ctx->id, ctx->queue_id);
-            if (q != NULL) {
+        for (unsigned qi = 0; qi < SHIM_MAX_QUEUE_SLOTS; qi++) {
+            struct shim_queue *q = &s->queues[qi];
+            if (q->used && q->context_id == ctx->id &&
+                q->domain == ctx->domain) {
                 q->ring_head = 0u;
                 q->ring_tail = 0u;
                 q->submitted = 0u;
@@ -1588,157 +2131,43 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         struct aurora_ioctl_queue_create *req =
             (struct aurora_ioctl_queue_create *)arg;
         if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
-        if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+        struct shim_queue q;
+        rc = create_queue_impl(s, req->context_id, req->ring_size,
+                               req->ring_base, req->priority, req->engine,
+                               req->hdr.flags, req->owner, false, 0u, &q);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
         }
-        if (ctx->queue_id != 0u) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_BUSY,
-                "context %u already owns queue %u (bounded slice: one queue "
-                "per context)",
-                ctx->id, ctx->queue_id);
+        req->queue_id = q.id;
+        req->doorbell_slot = q.doorbell_slot;
+        req->generation = q.generation;
+        req->owner = q.owner;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_MQUEUE_CREATE: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_mqueue_create),
+                              AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL,
+                              AURORA_IOCTL_QUEUE_F_PACKET_RING);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
         }
-        if (req->ring_size < AURORA_IOCTL_MIN_RING_BYTES ||
-            (req->ring_size & (req->ring_size - 1u)) != 0u) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_INVAL,
-                "ring_size %u is not a power of two >= %u", req->ring_size,
-                AURORA_IOCTL_MIN_RING_BYTES);
-        }
-        if (req->ring_size > AURORA_IOCTL_MAX_RING_BYTES) {
+        struct aurora_ioctl_mqueue_create *req =
+            (struct aurora_ioctl_mqueue_create *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        if (req->vector >= AURORA_IOCTL_MAX_MSIX_VECTORS) {
             return aurora_shim_set_error(
                 s, AURORA_IOCTL_ERR_RANGE,
-                "ring_size %u exceeds bounded maximum %u", req->ring_size,
-                AURORA_IOCTL_MAX_RING_BYTES);
-        }
-        if (req->ring_base == 0u || (req->ring_base & 0x3fu) != 0u) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_INVAL,
-                "ring_base 0x%llx must be nonzero and 64-byte aligned",
-                (unsigned long long)req->ring_base);
-        }
-        if (req->ring_base >= AURORA_IOCTL_RING_ADDRESS_LIMIT ||
-            req->ring_size > AURORA_IOCTL_RING_ADDRESS_LIMIT - req->ring_base) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_FAULT,
-                "ring [0x%llx,+0x%x) exceeds the 40-bit device address range",
-                (unsigned long long)req->ring_base, req->ring_size);
-        }
-        bool vm_active = ctx->vm_mapping_count != 0u;
-        uint64_t ring_pa = req->ring_base;
-        if (vm_active) {
-            if (!vm_resolve_pa(
-                    s, ctx, req->ring_base, req->ring_size,
-                    AURORA_IOCTL_VM_F_READ | AURORA_IOCTL_VM_F_WRITE,
-                    &ring_pa)) {
-                return aurora_shim_set_error(
-                    s, AURORA_IOCTL_ERR_FAULT,
-                    "ring VA [0x%llx,+0x%x) is not mapped R/W in context %u",
-                    (unsigned long long)req->ring_base, req->ring_size,
-                    ctx->id);
-            }
-        } else {
-            if (!mem_range_ok(req->ring_base, req->ring_size)) {
-                return aurora_shim_set_error(
-                    s, AURORA_IOCTL_ERR_FAULT,
-                    "ring [0x%llx,+0x%x) exceeds the 256 MiB device image",
-                    (unsigned long long)req->ring_base, req->ring_size);
-            }
-            if (range_overlaps_live_bos(s, req->ring_base, req->ring_size)) {
-                return aurora_shim_set_error(
-                    s, AURORA_IOCTL_ERR_BUSY,
-                    "ring [0x%llx,+0x%x) overlaps a live BO",
-                    (unsigned long long)req->ring_base, req->ring_size);
-            }
-            if (range_has_locked_page(s, req->ring_base, req->ring_size)) {
-                return aurora_shim_set_error(
-                    s, AURORA_IOCTL_ERR_BUSY,
-                    "ring [0x%llx,+0x%x) overlaps allocated device pages",
-                    (unsigned long long)req->ring_base, req->ring_size);
-            }
-        }
-        if (!mem_range_ok(ring_pa, req->ring_size)) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_FAULT,
-                "ring backing [0x%llx,+0x%x) exceeds the 256 MiB image",
-                (unsigned long long)ring_pa, req->ring_size);
-        }
-        if (req->priority > 3u) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
-                                         "priority %u exceeds 3",
-                                         req->priority);
-        }
-        if (req->engine > 2u) {
-            return aurora_shim_set_error(
-                s, AURORA_IOCTL_ERR_INVAL,
-                "engine class %u is reserved (valid: 0 shared, 1 graphics, "
-                "2 compute)",
-                req->engine);
-        }
-        if (req->owner > 255u) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_RANGE,
-                                         "owner 0x%x exceeds the 8-bit field",
-                                         req->owner);
-        }
-        for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
-            const struct shim_queue *other = &s->queues[i];
-            if (other->used &&
-                ring_ranges_overlap(ring_pa, req->ring_size,
-                                    other->ring_pa, other->ring_size)) {
-                return aurora_shim_set_error(
-                    s, AURORA_IOCTL_ERR_BUSY,
-                    "ring backing [0x%llx,+0x%x) overlaps live queue %u",
-                    (unsigned long long)ring_pa, req->ring_size, other->id);
-            }
-        }
-        int qslot = find_free_queue_slot(s);
-        if (qslot < 0) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOMEM,
-                                         "queue table full");
-        }
-        uint32_t db_slot = 0u;
-        rc = alloc_doorbell_slot(s, &db_slot);
-        if (rc != AURORA_IOCTL_OK) {
-            return rc;
+                "MSI-X vector %u exceeds the 8-vector A2H_MV table",
+                req->vector);
         }
         struct shim_queue q;
-        memset(&q, 0, sizeof(q));
-        q.used = true;
-        q.id = next_nonzero_id(&s->next_queue_id);
-        q.context_id = ctx->id;
-        q.hw_context = ctx->hw_context;
-        q.ring_base = req->ring_base;
-        q.ring_pa = ring_pa;
-        q.ring_size = req->ring_size;
-        q.priority = req->priority;
-        q.engine = req->engine;
-        q.flags = req->hdr.flags;
-        uint32_t owner = req->owner;
-        if (owner == 0u) {
-            owner = ((q.id * 37u) % 255u) + 1u;
-        }
-        q.owner = owner;
-        q.doorbell_slot = db_slot;
-        q.generation =
-            (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) ? 1u : 0u;
-        q.doorbell_armed =
-            (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) != 0u;
-        /* Zero the ring backing window so stale bytes cannot be mistaken
-         * for work. */
-        memset(s->mem + ring_pa, 0, req->ring_size);
-        aurora_shim_touch(s, ring_pa + req->ring_size);
-        rc = s->ops->queue_arm(s, &q);
+        rc = create_queue_impl(s, req->context_id, req->ring_size,
+                               req->ring_base, req->priority, req->engine,
+                               req->hdr.flags, req->owner, true, req->vector,
+                               &q);
         if (rc != AURORA_IOCTL_OK) {
             return rc;
         }
-        if (q.flags & AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL) {
-            s->msi.enable_doorbell = 1u;
-        }
-        s->queues[qslot] = q;
-        ctx->queue_id = q.id;
         req->queue_id = q.id;
         req->doorbell_slot = q.doorbell_slot;
         req->generation = q.generation;
@@ -1761,11 +2190,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                                          "unknown queue %u in context %u",
                                          req->queue_id, req->context_id);
         }
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
-        if (ctx != NULL) {
-            ctx->queue_id = 0u;
-        }
+        struct shim_context *ctx = raw_live_context(s, req->context_id);
         memset(q, 0, sizeof(*q));
+        refresh_primary_queue_id(s, ctx);
         return AURORA_IOCTL_OK;
     }
     case AURORA_IOCTL_QUEUE_RESET: {
@@ -1896,12 +2323,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                                          "unknown queue %u in context %u",
                                          req->queue_id, req->context_id);
         }
-        struct shim_context *ctx =
-            aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         if (ctx->faulted) {
             return aurora_shim_set_error(
@@ -2096,6 +2520,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         }
         s->msi.pending |= res.msi_pending_new & 3u;
         s->msi.delivered += res.msi_delivered_delta;
+        shim_merge_mv_result(s, res.mv_used, res.mv_pending_mask,
+                             res.mv_delivered, res.mv_delivered_total,
+                             res.mv_faults_delta);
         if (res.doorbell_faults_delta != 0u) {
             return aurora_shim_set_error(
                 s, AURORA_IOCTL_ERR_FAULT,
@@ -2118,11 +2545,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (struct aurora_ioctl_fence_wait *)arg;
         if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK ||
             (rc = check_reserved(s, &req->reserved1, 1u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         (void)req->timeout_ns;
         bool signaled = req->sequence <= ctx->completed_seq || req->sequence == 0u;
@@ -2150,11 +2575,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (struct aurora_ioctl_fence_query *)arg;
         if ((rc = check_reserved(s, &req->reserved0, 1u)) != AURORA_IOCTL_OK ||
             (rc = check_reserved(s, &req->reserved1, 1u)) != AURORA_IOCTL_OK) return rc;
-        struct shim_context *ctx = aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         req->submitted_sequence = ctx->timeline_seq;
         req->completed_sequence = ctx->completed_seq;
@@ -2267,6 +2690,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         }
         s->msi.pending |= res.msi_pending_new & 3u;
         s->msi.delivered += res.msi_delivered_delta;
+        shim_merge_mv_result(s, res.mv_used, res.mv_pending_mask,
+                             res.mv_delivered, res.mv_delivered_total,
+                             res.mv_faults_delta);
         req->accepted = res.accepted;
         req->doorbell_slot = q->doorbell_slot;
         req->last_reason = res.last_reason;
@@ -2433,10 +2859,8 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             return rc;
         }
         if (req->context_id != 0u &&
-            aurora_shim_live_context(s, req->context_id) == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            require_live_context(s, req->context_id) == NULL) {
+            return s->last_error;
         }
         if (req->size == 0u) {
             return aurora_shim_set_error(
@@ -2476,13 +2900,14 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             return rc;
         }
         uint32_t handle = next_nonzero_id(&s->next_bo_id);
-        while (find_live_bo(s, handle) != NULL) {
+        while (find_bo_any(s, handle) != NULL) {
             handle = next_nonzero_id(&s->next_bo_id);
         }
         struct shim_bo *bo = &s->bos[slot];
         memset(bo, 0, sizeof(*bo));
         bo->used = true;
         bo->id = handle;
+        bo->domain = s->active_process_id;
         bo->addr = addr;
         bo->size = req->size;
         bo->reserved_size = alloc_size;
@@ -2505,11 +2930,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_bo *bo = find_live_bo(s, req->handle);
+        struct shim_bo *bo = require_live_bo(s, req->handle);
         if (bo == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown BO handle %u",
-                                         req->handle);
+            return s->last_error;
         }
         if (bo_map_count(bo) != 0u) {
             return aurora_shim_set_error(
@@ -2538,11 +2961,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_bo *bo = find_live_bo(s, req->handle);
+        struct shim_bo *bo = require_live_bo(s, req->handle);
         if (bo == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown BO handle %u",
-                                         req->handle);
+            return s->last_error;
         }
         req->flags = bo->flags;
         req->size = bo->size;
@@ -2566,11 +2987,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_bo *bo = find_live_bo(s, req->handle);
+        struct shim_bo *bo = require_live_bo(s, req->handle);
         if (bo == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown BO handle %u",
-                                         req->handle);
+            return s->last_error;
         }
         if ((bo->flags & AURORA_IOCTL_BO_F_HOST_VISIBLE) == 0u) {
             return aurora_shim_set_error(
@@ -2642,11 +3061,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_bo *bo = find_live_bo(s, req->handle);
+        struct shim_bo *bo = require_live_bo(s, req->handle);
         if (bo == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown BO handle %u",
-                                         req->handle);
+            return s->last_error;
         }
         for (unsigned i = 0; i < AURORA_IOCTL_MAX_BO_CPU_MAPS; i++) {
             struct shim_bo_cpu_map *m = &bo->maps[i];
@@ -2674,18 +3091,13 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_context *ctx =
-            aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
-        struct shim_bo *bo = find_live_bo(s, req->bo_handle);
+        struct shim_bo *bo = require_live_bo(s, req->bo_handle);
         if (bo == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown BO handle %u",
-                                         req->bo_handle);
+            return s->last_error;
         }
         if (bo->owner_context_id != 0u &&
             bo->owner_context_id != ctx->id) {
@@ -2907,12 +3319,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             (rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_context *ctx =
-            aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         if (req->size == 0u) {
             return aurora_shim_set_error(
@@ -2997,12 +3406,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) {
             return rc;
         }
-        struct shim_context *ctx =
-            aurora_shim_live_context(s, req->context_id);
+        struct shim_context *ctx = require_live_context(s, req->context_id);
         if (ctx == NULL) {
-            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
-                                         "unknown context %u",
-                                         req->context_id);
+            return s->last_error;
         }
         req->state_flags = ctx->vm_mapping_count != 0u
                                ? AURORA_IOCTL_VM_STATE_ENABLED
@@ -3013,6 +3419,429 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
         req->asid = ctx->asid;
         req->cache_policy = ctx->vm_cache_policy;
         req->mapping_count = ctx->vm_mapping_count;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_PROC_CREATE: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_proc_create),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_proc_create *req =
+            (struct aurora_ioctl_proc_create *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        if (s->active_process_id != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "PROC_CREATE requires the root/device process domain");
+        }
+        if (req->flags != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "PROC_CREATE flags 0x%x are reserved", req->flags);
+        }
+        if (req->owner_key == 0u || req->owner_key > 255u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "owner_key 0x%x must be nonzero and 8-bit", req->owner_key);
+        }
+        int slot = -1;
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_PROCESSES; i++) {
+            if (!s->processes[i].used) {
+                slot = (int)i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOMEM,
+                "process domain table full (max %u)",
+                AURORA_IOCTL_MAX_PROCESSES);
+        }
+        struct shim_process *p = &s->processes[slot];
+        memset(p, 0, sizeof(*p));
+        p->used = true;
+        p->id = (uint32_t)slot + 1u;
+        p->owner_key = req->owner_key;
+        p->generation = 1u;
+        req->process_id = p->id;
+        req->domain = p->id;
+        req->generation = p->generation;
+        req->state_flags = AURORA_IOCTL_PROC_F_ENABLED;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_PROC_DESTROY: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_proc_destroy),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_proc_destroy *req =
+            (struct aurora_ioctl_proc_destroy *)arg;
+        if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) return rc;
+        struct shim_process *p = proc_lookup(s, req->process_id);
+        if (p == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown process domain %u",
+                                         req->process_id);
+        }
+        if (s->active_process_id != 0u &&
+            s->active_process_id != req->process_id) {
+            shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM,
+                                   req->process_id);
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "process domain %u may only destroy itself",
+                s->active_process_id);
+        }
+        uint32_t id = req->process_id;
+        destroy_domain_resources(s, id);
+        memset(p, 0, sizeof(*p));
+        if (s->active_process_id == id) {
+            s->active_process_id = 0u;
+        }
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_PROC_SELECT: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_proc_select),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_proc_select *req =
+            (struct aurora_ioctl_proc_select *)arg;
+        if ((rc = check_reserved(s, req->reserved, 3u)) != AURORA_IOCTL_OK) return rc;
+        if (req->process_id == 0u) {
+            s->active_process_id = 0u;
+            return AURORA_IOCTL_OK;
+        }
+        if (proc_lookup(s, req->process_id) == NULL) {
+            return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                         "unknown process domain %u",
+                                         req->process_id);
+        }
+        if (s->active_process_id != 0u &&
+            s->active_process_id != req->process_id) {
+            shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM,
+                                   req->process_id);
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "process domain %u cannot switch to domain %u",
+                s->active_process_id, req->process_id);
+        }
+        s->active_process_id = req->process_id;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_PROC_QUERY: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_proc_query),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_proc_query *req =
+            (struct aurora_ioctl_proc_query *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        uint32_t pid = req->process_id;
+        struct shim_process *p = NULL;
+        if (pid != 0u) {
+            p = proc_lookup(s, pid);
+            if (p == NULL) {
+                return aurora_shim_set_error(s, AURORA_IOCTL_ERR_NOENT,
+                                             "unknown process domain %u", pid);
+            }
+            if (s->active_process_id != 0u &&
+                s->active_process_id != pid) {
+                shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, pid);
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_PERM,
+                    "process domain %u may not query domain %u",
+                    s->active_process_id, pid);
+            }
+        }
+        uint32_t domain = pid;
+        uint32_t contexts = 0u, queues = 0u, bos = 0u;
+        uint32_t cpu_maps = 0u, vm_maps = 0u;
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_CONTEXTS; i++) {
+            if (s->contexts[i].used && s->contexts[i].domain == domain) {
+                contexts++;
+                vm_maps += s->contexts[i].vm_mapping_count;
+            }
+        }
+        for (unsigned i = 0; i < SHIM_MAX_QUEUE_SLOTS; i++) {
+            if (s->queues[i].used && s->queues[i].domain == domain) {
+                queues++;
+            }
+        }
+        for (unsigned i = 0; i < AURORA_IOCTL_MAX_BUFFER_OBJECTS; i++) {
+            if (s->bos[i].used && s->bos[i].domain == domain) {
+                bos++;
+                for (unsigned m = 0; m < AURORA_IOCTL_MAX_BO_CPU_MAPS; m++) {
+                    if (s->bos[i].maps[m].used) {
+                        cpu_maps++;
+                    }
+                }
+            }
+        }
+        req->domain = domain;
+        req->owner_key = p != NULL ? p->owner_key : 0u;
+        req->generation = p != NULL ? p->generation : 0u;
+        req->state_flags = AURORA_IOCTL_PROC_F_ENABLED;
+        req->fault_code = p != NULL ? p->fault_code : 0u;
+        req->fault_count = p != NULL ? p->fault_count : 0u;
+        req->fault_addr = p != NULL ? p->fault_addr : 0u;
+        req->context_count = contexts;
+        req->queue_count = queues;
+        req->bo_count = bos;
+        req->cpu_map_count = cpu_maps;
+        req->vm_map_count = vm_maps;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_MSIX_CONFIG: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_msix_config),
+                              AURORA_IOCTL_MSIX_F_SET_ROUTE |
+                              AURORA_IOCTL_MSIX_F_SET_SRC_MASK |
+                              AURORA_IOCTL_MSIX_F_CLEAR_FAULT, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_msix_config *req =
+            (struct aurora_ioctl_msix_config *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        if ((rc = check_process_scope(s, req->process_id)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        if (req->vector >= AURORA_IOCTL_MAX_MSIX_VECTORS) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "MSI-X vector %u exceeds 0..%u", req->vector,
+                AURORA_IOCTL_MAX_MSIX_VECTORS - 1u);
+        }
+        uint32_t v = req->vector;
+        if (s->msix.vec_owner[v] != 0u &&
+            s->msix.vec_owner[v] != req->process_id) {
+            shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, v);
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "MSI-X vector %u is owned by process domain %u", v,
+                s->msix.vec_owner[v]);
+        }
+        if (req->enable > 1u || req->mask > 1u || req->enable_engine > 1u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "MSI-X enable/mask/enable_engine must be 0 or 1");
+        }
+        if ((req->address >> 32) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_NOSYS,
+                "64-bit MSI-X target is unsupported (32-bit target only)");
+        }
+        if (req->enable != 0u || req->address != 0u) {
+            if (req->address == 0u || (req->address & 3u) != 0u) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_INVAL,
+                    "MSI-X target 0x%llx must be nonzero and 4-byte aligned",
+                    (unsigned long long)req->address);
+            }
+            if (req->address >= AURORA_IOCTL_MSI_ADDRESS_LIMIT) {
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_RANGE,
+                    "MSI-X target 0x%llx must be below 0x%llx",
+                    (unsigned long long)req->address,
+                    (unsigned long long)AURORA_IOCTL_MSI_ADDRESS_LIMIT);
+            }
+        }
+        if ((req->hdr.flags & AURORA_IOCTL_MSIX_F_SET_ROUTE) != 0u &&
+            (req->src_route & ~0x3fffffffu) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "MSI-X src_route 0x%x has reserved bits set", req->src_route);
+        }
+        if ((req->hdr.flags & AURORA_IOCTL_MSIX_F_SET_SRC_MASK) != 0u &&
+            (req->src_mask & ~0x3ffu) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "MSI-X src_mask 0x%x has reserved bits set", req->src_mask);
+        }
+        struct shim_msix old = s->msix;
+        if (req->process_id != 0u && s->msix.vec_owner[v] == 0u) {
+            s->msix.vec_owner[v] = req->process_id;
+        }
+        s->msix.initialized = true;
+        s->msix.vec_addr[v] = (uint32_t)req->address;
+        s->msix.vec_data[v] = req->data;
+        if (req->enable != 0u) {
+            s->msix.vec_enable |= 1u << v;
+        } else {
+            s->msix.vec_enable &= ~(1u << v);
+        }
+        if (req->mask != 0u) {
+            s->msix.vec_mask |= 1u << v;
+        } else {
+            s->msix.vec_mask &= ~(1u << v);
+        }
+        s->msix.enabled = req->enable_engine != 0u;
+        if ((req->hdr.flags & AURORA_IOCTL_MSIX_F_SET_ROUTE) != 0u) {
+            s->msix.src_route = req->src_route & 0x3fffffffu;
+        }
+        if ((req->hdr.flags & AURORA_IOCTL_MSIX_F_SET_SRC_MASK) != 0u) {
+            s->msix.src_mask = req->src_mask & 0x3ffu;
+        }
+        s->msix.clear_fault_req =
+            (req->hdr.flags & AURORA_IOCTL_MSIX_F_CLEAR_FAULT) != 0u;
+        struct shim_msix_result res;
+        memset(&res, 0, sizeof(res));
+        rc = s->ops->msix_config(s, req->vector, &res);
+        s->msix.clear_fault_req = 0u;
+        if (rc != AURORA_IOCTL_OK) {
+            s->msix = old;
+            return rc;
+        }
+        if (res.faults_delta != 0u) {
+            s->msix = old;
+            s->msix.faults += res.faults_delta;
+            s->msix.last_fault = res.last_fault;
+            s->msix.fault_addr_lo = res.fault_addr_lo;
+            s->msix.fault_addr_hi = res.fault_addr_hi;
+            s->msix.fault_data = res.fault_data;
+            s->msix.fault_latched = true;
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "A2H_MV rejected MSI-X configuration: fault 0x%x",
+                res.last_fault);
+        }
+        if ((req->hdr.flags & AURORA_IOCTL_MSIX_F_CLEAR_FAULT) != 0u) {
+            s->msix.fault_latched = false;
+            s->msix.last_fault = 0u;
+            s->msix.fault_addr_lo = 0u;
+            s->msix.fault_addr_hi = 0u;
+            s->msix.fault_data = 0u;
+        }
+        s->msix.pending |= res.pending & 0xffu;
+        req->status = msix_status_word(s);
+        req->pending = s->msix.pending & 0xffu;
+        req->delivered = s->msix.delivered_vec[v];
+        req->delivered_vec = s->msix.delivered_vec[v];
+        req->delivered_total = s->msix.delivered_total;
+        req->faults = s->msix.faults;
+        req->last_fault = s->msix.last_fault;
+        req->fault_addr_lo = s->msix.fault_addr_lo;
+        req->fault_addr_hi = s->msix.fault_addr_hi;
+        req->fault_data = s->msix.fault_data;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_MSIX_ACK: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_msix_ack),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_msix_ack *req =
+            (struct aurora_ioctl_msix_ack *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        if ((rc = check_process_scope(s, req->process_id)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        if (req->vector >= AURORA_IOCTL_MAX_MSIX_VECTORS) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "MSI-X vector %u exceeds 0..%u", req->vector,
+                AURORA_IOCTL_MAX_MSIX_VECTORS - 1u);
+        }
+        if ((req->ack_mask & ~0xffu) != 0u) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_INVAL,
+                "MSI-X ack mask 0x%x has reserved bits set", req->ack_mask);
+        }
+        if (s->msix.vec_owner[req->vector] != 0u &&
+            s->msix.vec_owner[req->vector] != req->process_id) {
+            shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, req->vector);
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "MSI-X vector %u is owned by process domain %u",
+                req->vector, s->msix.vec_owner[req->vector]);
+        }
+        for (uint32_t v = 0; v < AURORA_IOCTL_MAX_MSIX_VECTORS; v++) {
+            if ((req->ack_mask & (1u << v)) == 0u) {
+                continue;
+            }
+            if (s->msix.vec_owner[v] != 0u &&
+                s->msix.vec_owner[v] != req->process_id) {
+                shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, v);
+                return aurora_shim_set_error(
+                    s, AURORA_IOCTL_ERR_PERM,
+                    "MSI-X ack mask includes vector %u owned by process %u",
+                    v, s->msix.vec_owner[v]);
+            }
+        }
+        struct shim_msix old = s->msix;
+        s->msix.pending &= ~(req->ack_mask & 0xffu);
+        s->msix.sent &= ~(req->ack_mask & 0xffu);
+        struct shim_msix_result res;
+        memset(&res, 0, sizeof(res));
+        rc = s->ops->msix_ack(s, req->vector, req->ack_mask, &res);
+        if (rc != AURORA_IOCTL_OK) {
+            s->msix = old;
+            return rc;
+        }
+        if (res.faults_delta != 0u) {
+            s->msix = old;
+            s->msix.faults += res.faults_delta;
+            s->msix.last_fault = res.last_fault;
+            s->msix.fault_latched = true;
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_FAULT,
+                "A2H_MV rejected MSI-X acknowledge: fault 0x%x",
+                res.last_fault);
+        }
+        req->pending = s->msix.pending & 0xffu;
+        req->delivered = s->msix.delivered_vec[req->vector];
+        req->delivered_vec = s->msix.delivered_vec[req->vector];
+        req->delivered_total = s->msix.delivered_total;
+        req->faults = s->msix.faults;
+        req->last_fault = s->msix.last_fault;
+        req->fault_addr_lo = s->msix.fault_addr_lo;
+        req->fault_addr_hi = s->msix.fault_addr_hi;
+        req->fault_data = s->msix.fault_data;
+        return AURORA_IOCTL_OK;
+    }
+    case AURORA_IOCTL_MSIX_QUERY: {
+        int rc = check_hdr_v3(s, hdr, sizeof(struct aurora_ioctl_msix_query),
+                              0u, 0u);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        struct aurora_ioctl_msix_query *req =
+            (struct aurora_ioctl_msix_query *)arg;
+        if ((rc = check_reserved(s, req->reserved, 2u)) != AURORA_IOCTL_OK) return rc;
+        if ((rc = check_process_scope(s, req->process_id)) != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        if (req->vector >= AURORA_IOCTL_MAX_MSIX_VECTORS) {
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_RANGE,
+                "MSI-X vector %u exceeds 0..%u", req->vector,
+                AURORA_IOCTL_MAX_MSIX_VECTORS - 1u);
+        }
+        if (s->msix.vec_owner[req->vector] != 0u &&
+            s->msix.vec_owner[req->vector] != req->process_id) {
+            shim_note_domain_fault(s, AURORA_IOCTL_ERR_PERM, req->vector);
+            return aurora_shim_set_error(
+                s, AURORA_IOCTL_ERR_PERM,
+                "MSI-X vector %u is owned by process domain %u",
+                req->vector, s->msix.vec_owner[req->vector]);
+        }
+        struct shim_msix_result res;
+        memset(&res, 0, sizeof(res));
+        rc = s->ops->msix_query(s, req->vector, &res);
+        if (rc != AURORA_IOCTL_OK) {
+            return rc;
+        }
+        if (res.faults_delta != 0u) {
+            s->msix.faults += res.faults_delta;
+            s->msix.last_fault = res.last_fault;
+            s->msix.fault_latched = true;
+        }
+        fill_msix_outputs(s, req->vector, req);
         return AURORA_IOCTL_OK;
     }
     default:
@@ -3338,6 +4167,126 @@ int aurora_shim_vm_query(aurora_shim *s, uint32_t context_id,
     FILL_HDR(out, struct aurora_ioctl_vm_query);
     out->context_id = context_id;
     return aurora_shim_ioctl(s, AURORA_IOCTL_VM_QUERY, out);
+}
+
+#define FILL_HDR_V3(ptr, type) \
+    do { \
+        memset((ptr), 0, sizeof(type)); \
+        (ptr)->hdr.abi_version = AURORA_IOCTL_ABI_VERSION_V3; \
+        (ptr)->hdr.size = (uint32_t)sizeof(type); \
+    } while (0)
+
+int aurora_shim_get_version_v3(aurora_shim *s,
+                               struct aurora_ioctl_version_v3 *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_version_v3);
+    return aurora_shim_ioctl(s, AURORA_IOCTL_GET_VERSION_V3, out);
+}
+
+int aurora_shim_proc_create(aurora_shim *s, uint32_t owner_key,
+                            uint32_t flags,
+                            struct aurora_ioctl_proc_create *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_proc_create);
+    out->owner_key = owner_key;
+    out->flags = flags;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_PROC_CREATE, out);
+}
+
+int aurora_shim_proc_destroy(aurora_shim *s, uint32_t process_id) {
+    struct aurora_ioctl_proc_destroy req;
+    FILL_HDR_V3(&req, struct aurora_ioctl_proc_destroy);
+    req.process_id = process_id;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_PROC_DESTROY, &req);
+}
+
+int aurora_shim_proc_select(aurora_shim *s, uint32_t process_id) {
+    struct aurora_ioctl_proc_select req;
+    FILL_HDR_V3(&req, struct aurora_ioctl_proc_select);
+    req.process_id = process_id;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_PROC_SELECT, &req);
+}
+
+int aurora_shim_proc_query(aurora_shim *s, uint32_t process_id,
+                           struct aurora_ioctl_proc_query *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_proc_query);
+    out->process_id = process_id;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_PROC_QUERY, out);
+}
+
+int aurora_shim_mqueue_create(aurora_shim *s, uint32_t context_id,
+                              uint32_t ring_size, uint64_t ring_base,
+                              uint32_t priority, uint32_t engine,
+                              uint32_t flags, uint32_t owner, uint32_t vector,
+                              struct aurora_ioctl_mqueue_create *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_mqueue_create);
+    out->hdr.flags = flags;
+    out->context_id = context_id;
+    out->ring_size = ring_size;
+    out->ring_base = ring_base;
+    out->priority = priority;
+    out->engine = engine;
+    out->owner = owner;
+    out->vector = vector;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_MQUEUE_CREATE, out);
+}
+
+int aurora_shim_msix_config(aurora_shim *s, uint32_t process_id,
+                            uint32_t vector, uint64_t address, uint32_t data,
+                            uint32_t enable, uint32_t mask,
+                            uint32_t enable_engine, uint32_t flags,
+                            uint32_t src_route, uint32_t src_mask,
+                            struct aurora_ioctl_msix_config *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_msix_config);
+    out->hdr.flags = flags;
+    out->process_id = process_id;
+    out->vector = vector;
+    out->address = address;
+    out->data = data;
+    out->enable = enable;
+    out->mask = mask;
+    out->enable_engine = enable_engine;
+    out->src_route = src_route;
+    out->src_mask = src_mask;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_CONFIG, out);
+}
+
+int aurora_shim_msix_ack(aurora_shim *s, uint32_t process_id, uint32_t vector,
+                         uint32_t ack_mask,
+                         struct aurora_ioctl_msix_ack *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_msix_ack);
+    out->process_id = process_id;
+    out->vector = vector;
+    out->ack_mask = ack_mask;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_ACK, out);
+}
+
+int aurora_shim_msix_query(aurora_shim *s, uint32_t process_id,
+                           uint32_t vector,
+                           struct aurora_ioctl_msix_query *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    FILL_HDR_V3(out, struct aurora_ioctl_msix_query);
+    out->process_id = process_id;
+    out->vector = vector;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_MSIX_QUERY, out);
 }
 
 int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,

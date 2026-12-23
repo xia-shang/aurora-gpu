@@ -573,6 +573,152 @@ int main(void) {
     CHECK(aurora_shim_bo_free(s, vbo_ring.handle) == AURORA_IOCTL_OK);
     CHECK(aurora_shim_bo_free(s, vbo_ts.handle) == AURORA_IOCTL_OK);
 
+
+    /* ---- ABI v3 / process isolation / multi-queue MSI-X closure ---- */
+    struct aurora_ioctl_version_v3 v3;
+    CHECK(aurora_shim_get_version_v3(s, &v3) == AURORA_IOCTL_OK);
+    CHECK(v3.kernel_abi_version == AURORA_IOCTL_ABI_VERSION_V3);
+    CHECK((v3.capability_flags & AURORA_IOCTL_CAP_PROCESS_DOMAINS) != 0u);
+    CHECK((v3.capability_flags & AURORA_IOCTL_CAP_MSIX_MULTIVECTOR) != 0u);
+    CHECK(v3.max_msix_vectors == AURORA_IOCTL_MAX_MSIX_VECTORS);
+
+    struct aurora_ioctl_proc_create pa, pb;
+    CHECK(aurora_shim_proc_create(s, 0x31u, 0u, &pa) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_create(s, 0x32u, 0u, &pb) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_select(s, pa.process_id) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_ctx_create c3;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c3) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_bo_alloc iso_bo;
+    CHECK(aurora_shim_bo_alloc(s, c3.context_id, 0x2000u,
+                               AURORA_IOCTL_BO_F_HOST_VISIBLE, 0u,
+                               &iso_bo) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_bo_mmap iso_map;
+    CHECK(aurora_shim_bo_mmap(s, iso_bo.handle, 0u, 0x2000u, &iso_map) ==
+          AURORA_IOCTL_OK);
+    const uint64_t ISO_VA = 0x50000000ull;
+    struct aurora_ioctl_vm_bind iso_vb;
+    CHECK(aurora_shim_vm_bind(s, c3.context_id, iso_bo.handle, ISO_VA, 0u,
+                              0x2000u, AURORA_IOCTL_VM_F_READ |
+                                  AURORA_IOCTL_VM_F_WRITE,
+                              AURORA_IOCTL_CACHE_DEFAULT, 0u, 0u, 0u,
+                              &iso_vb) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_queue_create iso_q;
+    CHECK_MSG(aurora_shim_queue_create(s, c3.context_id, 0x100u, ISO_VA, 1u,
+                                       0u, 0u, 0u, &iso_q) ==
+                  AURORA_IOCTL_OK,
+              "iso VM queue create failed: %s",
+              aurora_shim_last_error_string(s));
+    struct aurora_ioctl_queue_submit iso_sub;
+    CHECK_MSG(aurora_shim_queue_submit(s, c3.context_id, iso_q.queue_id,
+                                       AURORA_IOCTL_WORK_NOP, 0u, 0u,
+                                       &iso_sub) == AURORA_IOCTL_OK,
+              "iso VM NOP submit failed: %s",
+              aurora_shim_last_error_string(s));
+    CHECK(iso_sub.ring_tail == 16u);
+    /* Process B cannot reach any A handle; A state stays intact. */
+    CHECK(aurora_shim_proc_select(s, 0u) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_select(s, pb.process_id) == AURORA_IOCTL_OK);
+    struct aurora_ioctl_ctx_query iso_cq;
+    CHECK(aurora_shim_ctx_query(s, c3.context_id, &iso_cq) ==
+          AURORA_IOCTL_ERR_PERM);
+    CHECK(aurora_shim_bo_query(s, iso_bo.handle,
+                               &(struct aurora_ioctl_bo_query){0}) ==
+          AURORA_IOCTL_ERR_PERM);
+    struct aurora_ioctl_queue_query iso_qq;
+    CHECK(aurora_shim_queue_query(s, c3.context_id, iso_q.queue_id,
+                                  &iso_qq) == AURORA_IOCTL_ERR_NOENT);
+    struct aurora_ioctl_vm_query iso_vq;
+    CHECK(aurora_shim_vm_query(s, c3.context_id, &iso_vq) ==
+          AURORA_IOCTL_ERR_PERM);
+    CHECK(aurora_shim_proc_select(s, 0u) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_select(s, pa.process_id) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_vm_query(s, c3.context_id, &iso_vq) == AURORA_IOCTL_OK);
+    CHECK(iso_vq.mapping_count == 1u && iso_vq.pt_root == iso_vb.pt_root);
+    CHECK(aurora_shim_queue_submit(s, c3.context_id, iso_q.queue_id,
+                                   AURORA_IOCTL_WORK_NOP, 0u, 0u,
+                                   &iso_sub) == AURORA_IOCTL_OK);
+    CHECK(iso_sub.ring_tail == 32u);
+    CHECK(aurora_shim_queue_destroy(s, c3.context_id, iso_q.queue_id) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_select(s, 0u) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_destroy(s, pa.process_id) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_proc_destroy(s, pb.process_id) == AURORA_IOCTL_OK);
+
+    /* Real-RTL multi-queue MSI-X: two queues route to vectors 0/1, target
+     * data writes land in device memory, vector mask holds pending. */
+    struct aurora_ioctl_ctx_create c4;
+    CHECK(aurora_shim_ctx_create(s, 0u, &c4) == AURORA_IOCTL_OK);
+    const uint32_t MV_TGT0 = 0x39000u;
+    const uint32_t MV_TGT1 = 0x39040u;
+    uint32_t mv_route = 0u;
+    mv_route |= 0u << (3u * 0u); /* source slot0 -> vector0 */
+    mv_route |= 1u << (3u * 1u); /* source slot1 -> vector1 */
+    mv_route |= 1u << (3u * 8u); /* fault source -> vector1 */
+    struct aurora_ioctl_msix_config mv_cfg;
+    CHECK_MSG(aurora_shim_msix_config(
+                  s, 0u, 0u, MV_TGT0, 0xAAAA0000u, 1u, 0u, 1u,
+                  AURORA_IOCTL_MSIX_F_SET_ROUTE |
+                      AURORA_IOCTL_MSIX_F_SET_SRC_MASK |
+                      AURORA_IOCTL_MSIX_F_CLEAR_FAULT,
+                  mv_route, 0u, &mv_cfg) == AURORA_IOCTL_OK,
+              "msix config v0 failed: %s", aurora_shim_last_error_string(s));
+    CHECK_MSG(aurora_shim_msix_config(s, 0u, 1u, MV_TGT1, 0xBBBB0001u, 1u, 0u,
+                                      1u, 0u, 0u, 0u, &mv_cfg) ==
+                  AURORA_IOCTL_OK,
+              "msix config v1 failed: %s", aurora_shim_last_error_string(s));
+    struct aurora_ioctl_mqueue_create mq0, mq1;
+    CHECK_MSG(aurora_shim_mqueue_create(
+                  s, c4.context_id, 0x100u, 0x4c000ull, 1u, 0u,
+                  AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0u, 0u, &mq0) ==
+                  AURORA_IOCTL_OK,
+              "mqueue0 failed: %s", aurora_shim_last_error_string(s));
+    CHECK_MSG(aurora_shim_mqueue_create(
+                  s, c4.context_id, 0x100u, 0x4d000ull, 1u, 0u,
+                  AURORA_IOCTL_QUEUE_F_PROTECTED_DOORBELL, 0u, 1u, &mq1) ==
+                  AURORA_IOCTL_OK,
+              "mqueue1 failed: %s", aurora_shim_last_error_string(s));
+    CHECK(mq0.doorbell_slot == 0u && mq1.doorbell_slot == 1u);
+    struct aurora_ioctl_doorbell_arm mva0, mva1;
+    CHECK(aurora_shim_doorbell_arm(s, c4.context_id, mq0.queue_id, &mva0) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_doorbell_arm(s, c4.context_id, mq1.queue_id, &mva1) ==
+          AURORA_IOCTL_OK);
+    struct aurora_ioctl_doorbell_ring mvr;
+    CHECK_MSG(aurora_shim_doorbell_ring(s, c4.context_id, mq0.queue_id,
+                                        mva0.generation, 0u, 16u, &mvr) ==
+                  AURORA_IOCTL_OK,
+              "msix ring q0 failed: %s", aurora_shim_last_error_string(s));
+    CHECK(mvr.accepted == 1u);
+    struct aurora_ioctl_msix_query xq;
+    CHECK_MSG(aurora_shim_msix_query(s, 0u, 0u, &xq) == AURORA_IOCTL_OK,
+              "msix query failed: %s", aurora_shim_last_error_string(s));
+    CHECK(xq.delivered_vec >= 1u && xq.delivered_total >= 1u);
+    uint32_t mv_word = 0u;
+    CHECK(aurora_shim_mem_read(s, MV_TGT0, &mv_word, 4u) == AURORA_IOCTL_OK);
+    CHECK(mv_word == 0xAAAA0000u);
+    CHECK_MSG(aurora_shim_doorbell_ring(s, c4.context_id, mq1.queue_id,
+                                        mva1.generation, 0u, 16u, &mvr) ==
+                  AURORA_IOCTL_OK,
+              "msix ring q1 failed: %s", aurora_shim_last_error_string(s));
+    CHECK(aurora_shim_mem_read(s, MV_TGT1, &mv_word, 4u) == AURORA_IOCTL_OK);
+    CHECK(mv_word == 0xBBBB0001u);
+    /* Mask vector1, then ring q1: pending holds, no new target delivery. */
+    CHECK(aurora_shim_msix_config(s, 0u, 1u, MV_TGT1, 0xBBBB0001u, 1u, 1u, 1u,
+                                  0u, 0u, 0u, &mv_cfg) == AURORA_IOCTL_OK);
+    CHECK(aurora_shim_doorbell_ring(s, c4.context_id, mq1.queue_id,
+                                    mva1.generation, 0u, 32u, &mvr) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_msix_query(s, 0u, 1u, &xq) == AURORA_IOCTL_OK);
+    CHECK((xq.pending & (1u << 1)) != 0u);
+    struct aurora_ioctl_msix_ack xa;
+    CHECK(aurora_shim_msix_ack(s, 0u, 1u, 0xffu, &xa) == AURORA_IOCTL_OK);
+    CHECK((xa.pending & (1u << 1)) == 0u);
+    CHECK(aurora_shim_queue_destroy(s, c4.context_id, mq0.queue_id) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_queue_destroy(s, c4.context_id, mq1.queue_id) ==
+          AURORA_IOCTL_OK);
+    CHECK(aurora_shim_ctx_destroy(s, c4.context_id) == AURORA_IOCTL_OK);
+
     CHECK(aurora_shim_close(s) == AURORA_IOCTL_OK);
 
     free(vecadd);

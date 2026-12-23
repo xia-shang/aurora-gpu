@@ -261,8 +261,8 @@ From the repository root (simulator previously built with `JOBS=2
 scripts/build_sim.sh`):
 
 ```sh
-make -C sw/driver test-unit     # 669 checks, mock transport (no simulator)
-make -C sw/driver test-rtl      # 193 checks, real RTL vecadd + triangle + VM CP-VM mapping
+make -C sw/driver test-unit     # 958 checks, mock transport (no simulator)
+make -C sw/driver test-rtl      # 250 checks, real RTL vecadd + triangle + VM CP-VM + v3 isolation/MSI-X
 make driver                     # libaurora tests + bounded ioctl shim tests
 ```
 
@@ -285,3 +285,95 @@ G7.5c BO/VM bind where shim-built Sv39 page tables map two BOs at VA
 `CP_VM_FLUSH` counter checks) and a real `DISPATCH` + `TIMESTAMP` runs through
 the CP-VM walker with exact 32-word vecadd output and nonzero translated
 timestamp.
+
+## 8. Additive ABI v3 closure (Batch 14)
+
+The default/legacy ABI remains **version 2** (`AURORA_IOCTL_ABI_VERSION == 2u`,
+`GET_VERSION` fields, limits, and every v2 structure unchanged). An additive
+**version 3** request set closes the G7 driver/firmware/VM isolation and OS
+protection matrix without changing any existing structure layout. Legacy v2
+requests accept both `hdr.abi_version == 2` and `3`; new v3-only requests
+require `3`. Versions `1` and `4+`, wrong sizes, unknown flag bits, nonzero
+reserved words, unknown request numbers/magic, and recognized-but-unsupported
+forms reject loudly with `PROTO`/`INVAL`/`NOSYS` before touching state.
+`GET_VERSION_V3` (`0x01`, size 76) reports ABI 3, driver `0x0003_0000`, the
+additive capability bits and limits (4 processes, 4 logical queues/context,
+8 total queues, 8 MSI-X vectors, 10 sources); the v2 version request still
+returns the exact v2 contract.
+
+### 8.1 Process domains and ownership (`0x80..0x83`)
+
+`PROC_CREATE` (owner key 1..255, zero flags) allocates one of 4 process
+domains (`1..4`); domain `0` is the legacy/root domain used by all v2 calls.
+`PROC_SELECT` switches the shim's active domain (0 = root/legacy, or a live
+domain; a non-root process can return to root or stay, but cannot switch
+directly to another process domain), `PROC_QUERY` reports per-domain object
+counts/fault evidence, and `PROC_DESTROY` tears down every context, queue,
+BO, CPU map, VM mapping/page table and owned MSI-X vector of that domain
+without touching other domains. Contexts, queues, BOs and VM/CPU mappings
+record their owning domain. Handles are validated on every call: foreign
+BO/VM/context operations return `ERR_PERM` and record the caller's fault
+evidence; foreign queues/objects are not visible (`NOENT`/`PERM`). All
+BO/VM/mmap range, alignment, overlap, double-map, ownership and root-rule
+failures roll back without changing mapping counts, BO references, page
+tables, or domain counts. `PROC_SELECT` is an explicit shim testing/bring-up
+multiplexer standing in for the implicit calling-task identity a kernel
+module would derive; these domains are **not** a hardware MMIO/IOMMU or Linux
+kernel security boundary.
+
+### 8.2 Multi-queue A2H slots (`0x26`)
+
+`MQUEUE_CREATE` accepts the same bounded ring validation as `QUEUE_CREATE`
+plus a `vector` 0..7 routing hint and allows up to 4 logical queues per
+context and 8 total queues (8 A2H queue slots `0..7`). The legacy
+`QUEUE_CREATE` still enforces exactly 1 queue/context and `max_queues_per_context
+= 1` in the v2 version reply. Each logical queue keeps independent ring
+base/size/tail/head/fence/doorbell counters; submits time-multiplex the owning
+CP hardware context by reprogramming `CP_CTX_*` for the selected queue's ring
+(the hardware still has four physical CP contexts). Queue destroy/reset and
+context reset handle all queues owned by the context. Incomplete or
+overlapping rings and queue-table exhaustion reject loudly.
+
+### 8.3 Multi-vector MSI-X (`0x53..0x55`)
+
+`MSIX_CONFIG`, `MSIX_ACK` and `MSIX_QUERY` map directly onto the existing
+A2h.2 window `A2H_MV_*` (`0x26c0..0x271f`, no new MMIO window or RTL change):
+8 vectors with 32-bit nonzero 4-byte-aligned targets `< 0x1000_0000` and data
+words; per-vector enable/mask bits; 10 sources (doorbell queue slots `0..7`,
+fault source `8`, external IRQ source `9`) with 10×3-bit source→vector route
+and 10-bit source mask; sticky pending per vector with coalescing until W1C
+`MSIX_ACK`; per-vector and total delivered counters; shared fault latch/count/
+last-fault/address/data evidence. `MSIX_CONFIG` validates flags
+`SET_ROUTE`, `SET_SRC_MASK`, `CLEAR_FAULT`; 64-bit/wider targets are rejected
+`NOSYS`, out-of-range vector/address or reserved route/mask bits reject
+`RANGE`/`INVAL`. Vectors may be owned by a nonzero process domain; foreign
+config/ack/query returns `PERM` and destroying a process masks/reclaims its
+vectors. In the mock transport an unmasked enabled pending vector performs a
+real 4-byte flat-memory write, and masked/coalesced events match the hardware
+pending/sent semantics. The Verilator transport re-programs the MSI-X table
+from validated shim state for each script and parses the real `A2H_MV_*`
+readback; the real-RTL integration test verifies two queues routed to vectors
+0/1 write distinct device-memory targets, masked vector1 holds pending, and
+W1C ack clears it. As with the legacy single-vector transport, per-script MMIO
+replay means host pending/delivered counters accumulate across scripts while a
+fresh simulator process starts with hardware pending zero; there is no
+persistent kernel IRQ handler/vector affinity beyond the source→vector route
+table, no 64-bit MSI-X address, and no MSI-X PBA table separate from
+pending/sent.
+
+### 8.4 Updated build/test commands and limits
+
+```sh
+make -C sw/driver test-unit   # 958 checks, mock transport
+make -C sw/driver test-rtl    # 250 checks, real RTL incl. v3 isolation + MSI-X
+```
+
+`tests/driver/test_aurora_ioctl.c` covers the v2/v3 compatibility/version/
+size/flags matrix, process/domain ownership and rollback, multi-queue and
+MSI-X routing/masking/coalescing/ack/error isolation; the RTL test covers the
+same v3 process isolation and multi-queue/MSI-X paths against the real
+Verilator design. Previously listed honest gaps remain unless superseded:
+still no kernel module/DRM/`/dev/aurora` syscall handler, no real GEM/VMA
+backing, no asynchronous IRQ wait, no hardware IOMMU-cgroup/per-process MMIO
+boundary, no firmware mailbox runtime path in the shim, and no NVM ioctl path
+(firmware/RTL live-update and NVM model live in §8/`docs/11-gpu-mcu.md`).

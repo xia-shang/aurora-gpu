@@ -78,10 +78,38 @@
 #define REG_A2H_MSI_ACK 0x2538u
 #define REG_A2H_MSI_DELIVERED 0x253Cu
 
+/* Existing A2h.2 multi-vector MSI-X table window (0x26c0..0x271f). */
+#define REG_A2H_MV_CAP 0x26C0u
+#define REG_A2H_MV_CTL 0x26C4u
+#define REG_A2H_MV_STATUS 0x26C8u
+#define REG_A2H_MV_FAULTS 0x26CCu
+#define REG_A2H_MV_LAST_FAULT 0x26D0u
+#define REG_A2H_MV_FAULT_ADDR_LO 0x26D4u
+#define REG_A2H_MV_FAULT_ADDR_HI 0x26D8u
+#define REG_A2H_MV_FAULT_DATA 0x26DCu
+#define REG_A2H_MV_VEC_SEL 0x26E0u
+#define REG_A2H_MV_VEC_ADDR_LO 0x26E4u
+#define REG_A2H_MV_VEC_ADDR_HI 0x26E8u
+#define REG_A2H_MV_VEC_DATA 0x26ECu
+#define REG_A2H_MV_VEC_ENABLE 0x26F0u
+#define REG_A2H_MV_VEC_MASK 0x26F4u
+#define REG_A2H_MV_VEC_PENDING 0x26F8u
+#define REG_A2H_MV_VEC_ACK 0x26FCu
+#define REG_A2H_MV_VEC_DELIVERED 0x2700u
+#define REG_A2H_MV_VEC_STATE 0x2704u
+#define REG_A2H_MV_SRC_ROUTE 0x2708u
+#define REG_A2H_MV_SRC_MASK 0x270Cu
+#define REG_A2H_MV_DELIVERED_TOTAL 0x2710u
+#define REG_A2H_MV_LAST_VEC 0x2714u
+#define REG_A2H_MV_LAST_SOURCE 0x2718u
+#define REG_A2H_MV_RESERVED 0x271Cu
+
 #define REG_MAGIC 0x0000u
 #define REG_VERSION 0x0004u
 
 #define AURORA_A2H_CAP_EXPECTED 0x00070801u
+#define AURORA_A2H_MV_CAP_EXPECTED 0x070A0801u
+#define SHIM_MAX_QUEUE_SLOTS AURORA_IOCTL_MAX_QUEUES_TOTAL
 #define AURORA_MAGIC_EXPECTED 0x4155524Fu
 #define AURORA_SIM_DEFAULT_MAX_CYCLES 2000000ull
 #define AURORA_SIM_WAIT_CYCLES 1000000ull
@@ -95,9 +123,20 @@ struct shim_bo_cpu_map {
     uint64_t size;
 };
 
+struct shim_process {
+    bool used;
+    uint32_t id;
+    uint32_t owner_key;
+    uint32_t generation;
+    uint32_t fault_code;
+    uint32_t fault_count;
+    uint64_t fault_addr;
+};
+
 struct shim_bo {
     bool used;
     uint32_t id;
+    uint32_t domain;
     uint64_t addr;
     uint64_t size;
     uint64_t reserved_size;
@@ -121,6 +160,7 @@ struct shim_vm_map {
 struct shim_queue {
     bool used;
     uint32_t id;
+    uint32_t domain;
     uint32_t context_id;
     uint32_t hw_context;
     uint64_t ring_base; /* logical/VA ring base programmed into CP_CTX_* */
@@ -152,6 +192,7 @@ struct shim_queue {
 struct shim_context {
     bool used;
     uint32_t id;
+    uint32_t domain;
     uint32_t hw_context;
     uint32_t asid;
     uint32_t reset_count;
@@ -160,7 +201,7 @@ struct shim_context {
     uint64_t fault_addr;
     uint64_t timeline_seq;
     uint64_t completed_seq;
-    uint32_t queue_id; /* 0 = none (bounded slice: one queue per context) */
+    uint32_t queue_id; /* primary/first queue id (0 = none) */
 
     /* G7.5c per-context virtual memory (default disabled = physical path). */
     bool vm_enabled;
@@ -172,6 +213,31 @@ struct shim_context {
     struct shim_vm_map vm_maps[AURORA_IOCTL_MAX_VM_MAPPINGS];
     uint64_t pt_pages[AURORA_IOCTL_MAX_VM_PT_PAGES];
     uint32_t pt_page_count;
+};
+
+struct shim_msix {
+    bool initialized;
+    bool enabled;
+    bool fault_latched;
+    uint32_t vec_enable;
+    uint32_t vec_mask;
+    uint32_t src_mask;
+    uint32_t src_route;
+    uint32_t vec_addr[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t vec_data[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t vec_owner[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t pending;
+    uint32_t sent;
+    uint32_t delivered_vec[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t delivered_total;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t last_vec;
+    uint32_t last_source;
+    uint32_t clear_fault_req;
 };
 
 struct shim_msi {
@@ -210,6 +276,11 @@ struct shim_submit_result {
     uint32_t msi_pending_new;
     uint32_t msi_delivered_delta;
     uint32_t msi_status;
+    uint32_t mv_used;
+    uint32_t mv_pending_mask;
+    uint32_t mv_delivered[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t mv_delivered_total;
+    uint32_t mv_faults_delta;
 };
 
 struct shim_doorbell_result {
@@ -224,6 +295,27 @@ struct shim_doorbell_result {
     uint32_t msi_pending_new;
     uint32_t msi_delivered_delta;
     uint32_t msi_status;
+    uint32_t mv_used;
+    uint32_t mv_pending_mask;
+    uint32_t mv_delivered[AURORA_IOCTL_MAX_MSIX_VECTORS];
+    uint32_t mv_delivered_total;
+    uint32_t mv_faults_delta;
+};
+
+struct shim_msix_result {
+    uint32_t status;
+    uint32_t pending;
+    uint32_t delivered_total;
+    uint32_t delivered_vec;
+    uint32_t faults_delta;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t last_vec;
+    uint32_t last_source;
+    uint32_t hw_events_pending;
+    uint32_t hw_delivered_delta;
 };
 
 struct shim_msi_result {
@@ -257,6 +349,12 @@ struct shim_backend_ops {
     int (*msi_ack)(aurora_shim *s, uint32_t mask,
                    struct shim_msi_result *out);
     int (*vm_program)(aurora_shim *s, struct shim_context *ctx);
+    int (*msix_config)(aurora_shim *s, uint32_t vector,
+                       struct shim_msix_result *out);
+    int (*msix_ack)(aurora_shim *s, uint32_t vector, uint32_t mask,
+                    struct shim_msix_result *out);
+    int (*msix_query)(aurora_shim *s, uint32_t vector,
+                      struct shim_msix_result *out);
 };
 
 struct aurora_shim {
@@ -268,8 +366,11 @@ struct aurora_shim {
     char *workdir;
     bool workdir_owned;
 
+    struct shim_process processes[AURORA_IOCTL_MAX_PROCESSES];
+    uint32_t active_process_id; /* 0 = legacy/root domain */
+
     struct shim_context contexts[AURORA_IOCTL_MAX_CONTEXTS];
-    struct shim_queue queues[AURORA_IOCTL_MAX_CONTEXTS];
+    struct shim_queue queues[SHIM_MAX_QUEUE_SLOTS];
     struct shim_bo bos[AURORA_IOCTL_MAX_BUFFER_OBJECTS];
     uint8_t *page_used; /* one byte per 4 KiB page of the flat device image */
     uint32_t next_context_id;
@@ -278,6 +379,7 @@ struct aurora_shim {
     uint32_t next_doorbell_slot;
     uint32_t next_asid;
     struct shim_msi msi;
+    struct shim_msix msix;
 
     int last_error;
     char last_error_string[512];
@@ -299,6 +401,9 @@ struct shim_queue *aurora_shim_live_queue(aurora_shim *s, uint32_t ctx_id,
                                           uint32_t queue_id);
 uint32_t aurora_shim_any_doorbell_armed(const aurora_shim *s);
 uint32_t aurora_shim_msi_status(const aurora_shim *s);
+int aurora_shim_current_domain(const aurora_shim *s);
+int aurora_shim_msix_mock_pump(aurora_shim *s);
+void aurora_shim_msix_mock_event(aurora_shim *s, uint32_t source);
 
 /* Backend constructors/destructors. */
 const struct shim_backend_ops *aurora_shim_backend_mock(void);

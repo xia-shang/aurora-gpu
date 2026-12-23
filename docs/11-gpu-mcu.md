@@ -2539,3 +2539,53 @@ JOBS=2 scripts/build_sim.sh
 python3 tests/run_gpu_mcu_sim.py
 PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
+
+## 10. G7 closure: existing service/query/preemption/telemetry surfaces and NVM/live-flash model (Batch 14)
+
+No firmware source change is introduced by this closure: `sw/gpu-fw/main.c`
+and `sw/gpu-fw/gpu_mcu.h` are unchanged from the post-batch-12 base, and the
+RV32IC image remains **14,788 B** with `.bss` end `0x3dd8` (552-byte stack
+headroom below `_stack_top=0x4000`) and SHA-256
+`4ea36f5b4a99a81fbef69ea2bb2aa7a3c036ca4c44051ac6e939af8ca6c33370`. Existing
+wire formats, MMIO windows (`0x17a0..0x184f` A2C, `0x2780..0x27df` G74),
+opcode spaces and legacy regression evidence therefore remain exact.
+
+* **D5 closure without a new opcode:** `tests/service_ext_model.py` is an
+  independent closure model over existing query surfaces: G74 service query
+  `MCU_CMD_SVC_QUERY` (`0x83`, fields 0..8 via the RTL front-end modelled by
+  `service_split_model.ServiceSplitModel`), firmware read-only `BOOT_INFO`
+  (`0x1d`/`0x60`, initial `0x00000074`), IRQ diagnostics (`0x19`, initial 0)
+  and scheduler query preemption fields (`0x43` field 3 packed status /
+  field 4 cycles, queue 0; initial EMPTY status `0xf0`/preempt 0), plus the
+  dynamic heartbeat (`0x02`, checked nonzero). `tests/test_service_ext.py`
+  covers fixed/telemetry predictions and invalid G74 selector isolation
+  (reject updates only SEC evidence). `tests/run_g74_ext_sim.py`
+  (`g74_ext_rtl`) boots the real firmware and compares all deterministic
+  mailbox replies plus two full 24-word G74 window snapshots to the model;
+  query/preemption reads do not mutate service ownership/evidence. Legacy
+  `run_g74_svc_sim.py` and `run_fwpwr_sim.py` baseline full-RTL evidence
+  applies unchanged to the identical firmware binary.
+* **D3 NVM / torn-write / rollback matrix:** `tests/nvm_flash_model.py` is an
+  independent byte-addressed persistent-store model of the two-slot protocol
+  with power cuts after any word-write prefix, byte-torn writes (1..3 bytes),
+  SHA-256 verification (`hashlib`), monotonic rollback floor, tamper and
+  downgrade rejection and explicit rollback. `tests/test_nvm_flash_model.py`
+  covers the protocol/power-cut matrix, torn metadata/commit-marker cases,
+  tamper/downgrade/header failures and non-decreasing-floor rollback.
+  `tests/run_nvm_flash_sim.py` (`nvm_flash_rtl`) drives the real firmware
+  through partial-header/tamper/out-of-order/downgrade/malformed-header
+  rejections, committed-tamper boot rollback and committed boot recovery /
+  activate, comparing every mailbox reply and A2C/G74 register snapshot to
+  the independent Python model.
+* **Honest hardware/model limits:** persistent slot/floor state is stored in
+  MCU-surviving RTL registers modeled as 32-bit writes; torn byte/program
+  behavior and power-rail/brownout study live only in the independent
+  software NVM model, not real flash/ECC/wear hardware. Root of trust is
+  SHA-256 payload integrity only (no asymmetric signature, secure key/fuse/
+  OTP storage, certificate chain, measured boot or hardware anti-rollback
+  counter beyond the modeled floor in the persistent window). G74 query
+  evidence is 8-bit wrapping counters; scheduler query is bounded queue
+  status/preemption state; there is no telemetry history/ring buffer. The
+  literal `0x2c80..0x2cbf` free MMIO range was not used. No full 202-stage
+  `mcu_fw_rtl` or board/FPGA evidence is claimed by this closure; see
+  `docs/06-verification.md` for measured slice results.

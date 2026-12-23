@@ -45,6 +45,9 @@ extern "C" {
  * Version 2 adds the additive G7.5c BO/CPU-mmap/VM request families while
  * keeping every version-1 request structure and encoding unchanged. */
 #define AURORA_IOCTL_ABI_VERSION 2u
+#define AURORA_IOCTL_ABI_VERSION_V2 2u
+#define AURORA_IOCTL_ABI_VERSION_V3 3u
+#define AURORA_IOCTL_DRIVER_VERSION_V3 0x00030000u
 
 /* Linux-style ioctl request encoding (self-contained; no kernel headers).
  * The encoding matches the standard _IOC layout so a future module can use
@@ -111,6 +114,20 @@ enum aurora_ioctl_status {
 #define AURORA_IOCTL_RING_ADDRESS_LIMIT (1ull << 40)
 #define AURORA_IOCTL_DEVICE_MEMORY_BYTES (256ull * 1024ull * 1024ull)
 
+/* Additive G7.4/G7.5 closure (ABI v3) bounded limits. */
+#define AURORA_IOCTL_MAX_PROCESSES 4u
+#define AURORA_IOCTL_MAX_QUEUES_TOTAL 8u
+#define AURORA_IOCTL_MAX_QUEUES_PER_CONTEXT_V3 4u
+#define AURORA_IOCTL_MAX_MSIX_VECTORS 8u
+#define AURORA_IOCTL_MAX_MSIX_SOURCES 10u
+#define AURORA_IOCTL_PROC_F_ENABLED (1u << 0)
+#define AURORA_IOCTL_MSIX_SRC_DOORBELL(q) ((q) & 7u)
+#define AURORA_IOCTL_MSIX_SRC_FAULT 8u
+#define AURORA_IOCTL_MSIX_SRC_EXTERNAL 9u
+#define AURORA_IOCTL_MSIX_F_SET_ROUTE (1u << 0)
+#define AURORA_IOCTL_MSIX_F_SET_SRC_MASK (1u << 1)
+#define AURORA_IOCTL_MSIX_F_CLEAR_FAULT (1u << 2)
+
 /* G7.5c bounded memory-object and virtual-memory limits. */
 #define AURORA_IOCTL_MAX_BUFFER_OBJECTS 64u
 #define AURORA_IOCTL_MAX_BO_BYTES (16ull * 1024ull * 1024ull)
@@ -135,6 +152,12 @@ enum aurora_ioctl_status {
 #define AURORA_IOCTL_CAP_CPU_MMAP (1u << 9)
 #define AURORA_IOCTL_CAP_VM_BIND (1u << 10)
 #define AURORA_IOCTL_CAP_VM_PT_ROOT (1u << 11)
+/* Additive ABI v3 capabilities (reported by GET_VERSION_V3). */
+#define AURORA_IOCTL_CAP_PROCESS_DOMAINS (1u << 12)
+#define AURORA_IOCTL_CAP_MULTI_QUEUE (1u << 13)
+#define AURORA_IOCTL_CAP_MSIX_MULTIVECTOR (1u << 14)
+#define AURORA_IOCTL_CAP_MSIX_ROUTING (1u << 15)
+#define AURORA_IOCTL_CAP_ABI_V3 (1u << 16)
 
 /* BO allocation/query flags (carried in aurora_ioctl_hdr.flags for ALLOC and
  * returned in bo_query.flags).  These mirror the libaurora BO flags. */
@@ -567,12 +590,160 @@ struct aurora_ioctl_vm_query {
     uint32_t reserved[3];
 };
 
+
+/* ------------------------------------------------------------------------- */
+/* Additive ABI v3: process domains, multi-queue and multi-vector MSI-X      */
+/* ------------------------------------------------------------------------- */
+
+struct aurora_ioctl_version_v3 {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t kernel_abi_version;
+    uint32_t driver_version;
+    uint32_t device_version;
+    uint32_t capability_flags;
+    uint32_t max_contexts;
+    uint32_t max_queues_per_context;
+    uint32_t max_ring_bytes;
+    uint32_t max_msi_vectors;
+    uint32_t max_doorbell_slots;
+    uint32_t max_processes;
+    uint32_t max_queues_total;
+    uint32_t max_msix_vectors;
+    uint32_t max_msix_sources;
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_proc_create {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t owner_key;   /* in: nonzero 1..255 process/domain token */
+    uint32_t flags;       /* in: must be zero */
+    uint32_t process_id;  /* out: bounded process handle 1..MAX_PROCESSES */
+    uint32_t domain;      /* out: domain id (same as process_id) */
+    uint32_t generation;  /* out: initial domain generation (1) */
+    uint32_t state_flags; /* out: AURORA_IOCTL_PROC_F_ENABLED */
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_proc_destroy {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t process_id;
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_proc_query {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t process_id;
+    uint32_t domain;
+    uint32_t owner_key;
+    uint32_t generation;
+    uint32_t state_flags;
+    uint32_t fault_code;
+    uint32_t fault_count;
+    uint32_t context_count;
+    uint32_t queue_count;
+    uint32_t bo_count;
+    uint32_t cpu_map_count;
+    uint32_t vm_map_count;
+    uint64_t fault_addr;
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_proc_select {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t process_id; /* 0 = legacy/root domain, else live process */
+    uint32_t reserved[3];
+};
+
+struct aurora_ioctl_mqueue_create {
+    struct aurora_ioctl_hdr hdr; /* flags: QUEUE_F_PROTECTED_DOORBELL */
+    uint32_t context_id;
+    uint32_t ring_size;
+    uint64_t ring_base;
+    uint32_t priority;
+    uint32_t engine;
+    uint32_t owner;
+    uint32_t vector; /* 0..7 MSI-X source route for the assigned slot */
+    uint32_t queue_id;
+    uint32_t doorbell_slot;
+    uint32_t generation;
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_msix_config {
+    struct aurora_ioctl_hdr hdr; /* flags: MSIX_F_* */
+    uint32_t process_id; /* 0 = legacy/root, else live process owner */
+    uint32_t vector;     /* 0..7 */
+    uint64_t address;    /* 32-bit nonzero 4-byte aligned < 0x1000_0000 */
+    uint32_t data;
+    uint32_t enable;
+    uint32_t mask;
+    uint32_t enable_engine;
+    uint32_t src_route;  /* 10 x 3-bit source -> vector routes */
+    uint32_t src_mask;   /* bits 9:0 per-source mask (1 = masked) */
+    uint32_t status;
+    uint32_t pending;
+    uint32_t delivered;
+    uint32_t delivered_vec;
+    uint32_t delivered_total;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_msix_ack {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t process_id;
+    uint32_t vector;
+    uint32_t ack_mask; /* W1C per-vector pending/sent bits [7:0] */
+    uint32_t pending;
+    uint32_t delivered;
+    uint32_t delivered_vec;
+    uint32_t delivered_total;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t reserved[2];
+};
+
+struct aurora_ioctl_msix_query {
+    struct aurora_ioctl_hdr hdr;
+    uint32_t process_id;
+    uint32_t vector;
+    uint64_t address;
+    uint32_t data;
+    uint32_t enable;
+    uint32_t mask;
+    uint32_t enable_engine;
+    uint32_t vec_enable_mask;
+    uint32_t vec_mask;
+    uint32_t src_route;
+    uint32_t src_mask;
+    uint32_t pending;
+    uint32_t delivered;
+    uint32_t delivered_vec;
+    uint32_t delivered_total;
+    uint32_t status;
+    uint32_t faults;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t reserved[2];
+};
+
 /* ------------------------------------------------------------------------- */
 /* Ioctl request numbers                                                     */
 /* ------------------------------------------------------------------------- */
 
 #define AURORA_IOCTL_GET_VERSION \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x00u, struct aurora_ioctl_version)
+#define AURORA_IOCTL_GET_VERSION_V3 \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x01u, struct aurora_ioctl_version_v3)
 #define AURORA_IOCTL_CTX_CREATE \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x10u, struct aurora_ioctl_ctx_create)
 #define AURORA_IOCTL_CTX_DESTROY \
@@ -593,6 +764,8 @@ struct aurora_ioctl_vm_query {
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x24u, struct aurora_ioctl_queue_query)
 #define AURORA_IOCTL_QUEUE_SUBMIT \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x25u, struct aurora_ioctl_queue_submit)
+#define AURORA_IOCTL_MQUEUE_CREATE \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x26u, struct aurora_ioctl_mqueue_create)
 #define AURORA_IOCTL_FENCE_WAIT \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x30u, struct aurora_ioctl_fence_wait)
 #define AURORA_IOCTL_FENCE_QUERY \
@@ -607,6 +780,12 @@ struct aurora_ioctl_vm_query {
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x51u, struct aurora_ioctl_msi_ack)
 #define AURORA_IOCTL_MSI_QUERY \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x52u, struct aurora_ioctl_msi_query)
+#define AURORA_IOCTL_MSIX_CONFIG \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x53u, struct aurora_ioctl_msix_config)
+#define AURORA_IOCTL_MSIX_ACK \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x54u, struct aurora_ioctl_msix_ack)
+#define AURORA_IOCTL_MSIX_QUERY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x55u, struct aurora_ioctl_msix_query)
 #define AURORA_IOCTL_BO_ALLOC \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x60u, struct aurora_ioctl_bo_alloc)
 #define AURORA_IOCTL_BO_FREE \
@@ -623,6 +802,14 @@ struct aurora_ioctl_vm_query {
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x71u, struct aurora_ioctl_vm_unbind)
 #define AURORA_IOCTL_VM_QUERY \
     AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x72u, struct aurora_ioctl_vm_query)
+#define AURORA_IOCTL_PROC_CREATE \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x80u, struct aurora_ioctl_proc_create)
+#define AURORA_IOCTL_PROC_DESTROY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x81u, struct aurora_ioctl_proc_destroy)
+#define AURORA_IOCTL_PROC_QUERY \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x82u, struct aurora_ioctl_proc_query)
+#define AURORA_IOCTL_PROC_SELECT \
+    AURORA_IOWR(AURORA_IOCTL_MAGIC, 0x83u, struct aurora_ioctl_proc_select)
 
 #ifdef __cplusplus
 }

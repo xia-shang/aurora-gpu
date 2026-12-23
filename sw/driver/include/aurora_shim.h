@@ -150,6 +150,38 @@ int aurora_shim_vm_unbind(aurora_shim *s, uint32_t context_id, uint64_t va,
 int aurora_shim_vm_query(aurora_shim *s, uint32_t context_id,
                          struct aurora_ioctl_vm_query *out);
 
+
+/* Additive ABI v3 wrappers (process domains, multi-queue and multi-vector MSI-X). */
+int aurora_shim_get_version_v3(aurora_shim *s,
+                               struct aurora_ioctl_version_v3 *out);
+
+int aurora_shim_proc_create(aurora_shim *s, uint32_t owner_key,
+                            uint32_t flags,
+                            struct aurora_ioctl_proc_create *out);
+int aurora_shim_proc_destroy(aurora_shim *s, uint32_t process_id);
+int aurora_shim_proc_select(aurora_shim *s, uint32_t process_id);
+int aurora_shim_proc_query(aurora_shim *s, uint32_t process_id,
+                           struct aurora_ioctl_proc_query *out);
+
+int aurora_shim_mqueue_create(aurora_shim *s, uint32_t context_id,
+                              uint32_t ring_size, uint64_t ring_base,
+                              uint32_t priority, uint32_t engine,
+                              uint32_t flags, uint32_t owner, uint32_t vector,
+                              struct aurora_ioctl_mqueue_create *out);
+
+int aurora_shim_msix_config(aurora_shim *s, uint32_t process_id,
+                            uint32_t vector, uint64_t address, uint32_t data,
+                            uint32_t enable, uint32_t mask,
+                            uint32_t enable_engine, uint32_t flags,
+                            uint32_t src_route, uint32_t src_mask,
+                            struct aurora_ioctl_msix_config *out);
+int aurora_shim_msix_ack(aurora_shim *s, uint32_t process_id, uint32_t vector,
+                         uint32_t ack_mask,
+                         struct aurora_ioctl_msix_ack *out);
+int aurora_shim_msix_query(aurora_shim *s, uint32_t process_id,
+                           uint32_t vector,
+                           struct aurora_ioctl_msix_query *out);
+
 /* Bring-up flat-image helpers (not ioctls; see file header). */
 int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,
                           size_t len);

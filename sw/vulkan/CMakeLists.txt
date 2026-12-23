@@ -2196,6 +2196,21 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G7 closure service/telemetry query and NVM persistence full-RTL rows.
+  add_test(NAME g74_ext_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_g74_ext_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(g74_ext_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME nvm_flash_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_nvm_flash_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(nvm_flash_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # A2 firmware queue scheduler + MCU control-plane system test (boot,
   # mailbox, legacy rings, firmware queue descriptors/priority/packet mode,
   # workgroup-boundary preempt/resume, fault isolation/reset, service split).
