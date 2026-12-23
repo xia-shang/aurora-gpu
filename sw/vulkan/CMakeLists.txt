@@ -2290,6 +2290,46 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Batch 14 coarse G8 cross-subsystem integration and validation closure:
+  # model differentials (X1-X4) plus fresh default-simulator RTL rows for
+  # cross-engine ordering/coherence, graphics/compute overlap/preemption,
+  # MMU/IOMMU/ATS/driver-VM fault recovery and firmware update/queue faults.
+  add_test(NAME xval_model
+    COMMAND Python3::Interpreter -m unittest
+            tests.test_xval_order tests.test_xval_overlap
+            tests.test_xval_mmu tests.test_xval_fw tests.test_xval_freeze)
+  set_tests_properties(xval_model PROPERTIES
+    WORKING_DIRECTORY "${AURORA_ROOT}"
+    ENVIRONMENT "PYTHONPATH=${AURORA_ROOT}/sw:${AURORA_ROOT}/tests:${AURORA_ROOT}"
+    TIMEOUT 600)
+  add_test(NAME xval_order_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_xval_order_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(xval_order_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME xval_overlap_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_xval_overlap_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(xval_overlap_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME xval_mmu_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_xval_mmu_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(xval_mmu_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME xval_fw_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_xval_fw_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(xval_fw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.
