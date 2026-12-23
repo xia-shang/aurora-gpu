@@ -1705,7 +1705,7 @@ void test_validation(GfxContext& ctx) {
         VkRenderingInfo ri = base_ri(&ca, 1);
         try_bad(ri);
     }
-    // partial colour resolve rejected (2 attachments, only one resolves).
+    // partial colour resolve slots backed by the same source image rejected.
     {
         VkRenderingAttachmentInfo ca[2] = {make_attr(c4.view),
                                            make_attr(c4.view)};

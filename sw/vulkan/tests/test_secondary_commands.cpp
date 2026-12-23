@@ -764,9 +764,11 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         EXPECT(inheritance_begin(rp, fb2, 0, VK_FALSE, 0, 0, nullptr) !=
                    VK_SUCCESS,
                "secondary inherited framebuffer mismatch rejected");
-        EXPECT(inheritance_begin(rp, fb, 0, VK_TRUE, 0, 0, nullptr) !=
+        EXPECT(inheritance_begin(rp, fb, 0, VK_TRUE, 0, 0, nullptr) ==
                    VK_SUCCESS,
-               "secondary inheritance occlusion query enable rejected");
+               "secondary inheritance occlusion query enable accepted");
+        EXPECT(vkEndCommandBuffer(sec) == VK_SUCCESS,
+               "accepted secondary inheritance recording closes");
         EXPECT(inheritance_begin(rp, fb, 0, VK_FALSE, 1, 0, nullptr) !=
                    VK_SUCCESS,
                "secondary inheritance query flags rejected");

@@ -408,6 +408,30 @@ add_custom_command(
 add_custom_target(shader_mrt_depth_frag ALL
   DEPENDS "${DEMO_SPV_DIR}/mrt_depth.frag.spv")
 
+# Batch 14 P3 robustness2 per-component vector and graphics fragment guards.
+foreach(shader robust2_vec)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/robust2_graphics.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/robust2_graphics.frag"
+          -o "${DEMO_SPV_DIR}/robust2_graphics.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/robust2_graphics.frag"
+  COMMENT "glslangValidator robust2_graphics.frag (fragment)"
+  VERBATIM)
+add_custom_target(shader_robust2_graphics ALL
+  DEPENDS "${DEMO_SPV_DIR}/robust2_graphics.spv")
+
 # Flat/integer varying breadth shaders.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -1284,6 +1308,48 @@ add_dependencies(test_dynamic_rendering_resolve shader_depth_tri_vert
   shader_centroid_vert shader_msaa_cent_frag)
 add_test(NAME dynamic_rendering_resolve_host
   COMMAND test_dynamic_rendering_resolve)
+
+# Batch 14 P1/P2 render breadth, P3 robustness2, P4 validation matrix and P5
+# dynamic state host rows.
+add_executable(test_render_breadth tests/test_render_breadth.cpp)
+target_include_directories(test_render_breadth PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_render_breadth PRIVATE vulkan_aurora)
+target_compile_definitions(test_render_breadth PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_render_breadth shader_depth_tri_vert
+  shader_depth_tri_frag shader_mrt_depth_frag)
+add_test(NAME render_breadth_host COMMAND test_render_breadth)
+
+add_executable(test_robustness2 tests/test_robustness2.cpp)
+target_include_directories(test_robustness2 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_robustness2 PRIVATE vulkan_aurora)
+target_compile_definitions(test_robustness2 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_robustness2 shader_robust2_vec shader_robust2_graphics
+  shader_storage_image_robust shader_depth_tri_vert)
+add_test(NAME robustness2_host COMMAND test_robustness2)
+
+add_executable(test_dynamic_state tests/test_dynamic_state.cpp)
+target_include_directories(test_dynamic_state PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_state PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_state PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_state shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME dynamic_state_host COMMAND test_dynamic_state)
+
+add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
+target_include_directories(test_validation_matrix PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_validation_matrix PRIVATE vulkan_aurora)
+target_compile_definitions(test_validation_matrix PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_validation_matrix shader_depth_tri_vert
+  shader_depth_tri_frag shader_vecadd)
+add_test(NAME validation_matrix_host COMMAND test_validation_matrix)
 
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
@@ -2905,6 +2971,36 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(dynamic_rendering_secondary_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Batch 14 P1/P2 render breadth partial renderArea/load-store/resolve and
+  # P3 robustness2 host/RTL differential rows (skip 77 without AURORA_SIM).
+  add_test(NAME render_breadth_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_render_breadth_rtl.py"
+            "$<TARGET_FILE:test_render_breadth>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/render_breadth")
+  set_tests_properties(render_breadth_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME robustness2_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_robustness2_rtl.py"
+            "$<TARGET_FILE:test_robustness2>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/robustness2")
+  set_tests_properties(robustness2_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME dynamic_state_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}" "$<TARGET_FILE:test_dynamic_state>")
+  set_tests_properties(dynamic_state_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

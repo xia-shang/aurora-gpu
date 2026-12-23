@@ -985,8 +985,8 @@ bool test_validation_matrix(GfxContext& ctx) {
         ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 1,
         VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
         full_vp, full_sc, true, &pipe_bad_dynamic_state);
-    EXPECT(dsr != VK_SUCCESS && pipe_bad_dynamic_state == VK_NULL_HANDLE,
-           "dynamic viewport/scissor pipeline state stays rejected loudly");
+    EXPECT(dsr == VK_SUCCESS && pipe_bad_dynamic_state != VK_NULL_HANDLE,
+           "P5 dynamic viewport pipeline state is accepted");
 
     VkCommandBuffer sec = allocate_secondary(ctx.device, ctx.pool);
     if (!sec) return false;
@@ -1076,12 +1076,15 @@ bool test_validation_matrix(GfxContext& ctx) {
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true, VK_NULL_HANDLE,
             VK_NULL_HANDLE, 1);
     });
-    expect_begin_reject("inherited occlusion query enable rejected", [&] {
-        return begin_dynamic_secondary(
+    {
+        VkResult qr = begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true, VK_NULL_HANDLE,
             VK_NULL_HANDLE, 0, VK_TRUE, 0, 0);
-    });
+        EXPECT(qr == VK_SUCCESS,
+               "P1 inherited occlusion query enable accepted");
+        if (qr == VK_SUCCESS) vkEndCommandBuffer(sec);
+    }
     expect_begin_reject("inherited query flags rejected", [&] {
         return begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
@@ -1597,6 +1600,8 @@ bool test_validation_matrix(GfxContext& ctx) {
     vkDestroyPipeline(ctx.device, pipe_msaa, nullptr);
     vkDestroyPipeline(ctx.device, pipe_renderpass, nullptr);
     vkDestroyPipeline(ctx.device, pipe_rgb10, nullptr);
+    if (pipe_bad_dynamic_state)
+        vkDestroyPipeline(ctx.device, pipe_bad_dynamic_state, nullptr);
     destroy_image(ctx.device, &color);
     destroy_image(ctx.device, &color2);
     destroy_image(ctx.device, &depth);

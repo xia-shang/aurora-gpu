@@ -122,6 +122,12 @@ struct CompileOptions {
     // needs the two 64-byte scratch addresses at the ABI offsets
     // ROBUST_NULL_LOAD_ADDR / ROBUST_NULL_STORE_ADDR in the constant bank.
     bool robust_buffer_access = false;
+    // G5.4 robustness2: when true (with robust_buffer_access) vector
+    // components are guarded independently: an in-range component is loaded
+    // or stored normally while out-of-range components read zero / discard.
+    // Scalar atomics and 64-bit scalar accesses keep their natural-width
+    // all-or-nothing guard.
+    bool robust_buffer_access2 = false;
 };
 
 // Graphics-stage metadata.  The staging layout is canonical:

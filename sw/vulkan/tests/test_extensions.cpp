@@ -194,9 +194,10 @@ int main() {
         EXPECT(di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
                "sampled-image non-uniform descriptor arrays not claimed");
         EXPECT(rob2.nullDescriptor == VK_TRUE &&
-                   rob2.robustBufferAccess2 == VK_FALSE &&
-                   rob2.robustImageAccess2 == VK_FALSE,
-               "robustness2 nullDescriptor advertised, *2 features not");
+                   rob2.robustBufferAccess2 == VK_TRUE &&
+                   rob2.robustImageAccess2 == VK_TRUE,
+               "robustness2 nullDescriptor/robustBufferAccess2/"
+               "robustImageAccess2 advertised");
 
         EXPECT(bda.bufferDeviceAddress == VK_TRUE,
                "bufferDeviceAddress advertised");
@@ -515,15 +516,23 @@ int main() {
         VkDevice dev3 = VK_NULL_HANDLE;
         VkDeviceCreateInfo d3 = dci;
         d3.pNext = &nf2;
-        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev3) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "robustBufferAccess2 is refused loudly");
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev3) == VK_SUCCESS,
+               "robustBufferAccess2 accepted with VK_EXT_robustness2");
+        if (dev3) vkDestroyDevice(dev3, nullptr);
         r2.robustBufferAccess2 = VK_FALSE;
         r2.robustImageAccess2 = VK_TRUE;
         VkDevice dev4 = VK_NULL_HANDLE;
-        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev4) ==
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev4) == VK_SUCCESS,
+               "robustImageAccess2 accepted with VK_EXT_robustness2");
+        if (dev4) vkDestroyDevice(dev4, nullptr);
+        // Without the extension both features are still rejected loudly.
+        const char* no_ext[] = {"VK_KHR_shader_float16_int8"};
+        d3.enabledExtensionCount = 1;
+        d3.ppEnabledExtensionNames = no_ext;
+        VkDevice dev5 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev5) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "robustImageAccess2 is refused loudly");
+               "robustImageAccess2 without extension is refused loudly");
     }
 
     // cooperativeMatrix requires the extension to be enabled.
