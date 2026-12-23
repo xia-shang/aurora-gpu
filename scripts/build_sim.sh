@@ -91,10 +91,11 @@
 # bounded 64/128-GPR/lane physical RF and wave64 execution profile (requires
 # a banked RF, e.g. AURORA_RF_BANKS=2 AURORA_OP_COLLECTOR_ENTRIES=2; separate
 # rtl/obj/block directories, optional combination with AURORA_SCHEDULERS).
-# AURORA_SCHED_SIMD=1 (with AURORA_SCHEDULERS=2|4 and AURORA_WARPS equal to
-# the scheduler count) builds the A3.4c physical multi-scheduler SIMD wrapper
-# (one SIMTCore slice per scheduler, shared-port routers, cross-slice
-# barriers/abort) and AURORA_UNIFORM_SCHED=1 with AURORA_UNIFORM_REGS=64|128
+# AURORA_SCHED_SIMD=1 (with AURORA_SCHEDULERS=2|4 and AURORA_WARPS a multiple
+# of the scheduler count, >= one resident warp per slice) builds the A3.4c
+# physical multi-scheduler SIMD wrapper (one SIMTCore slice per scheduler,
+# interleaved warp ownership, shared-port routers, cross-slice barriers/abort)
+# and AURORA_UNIFORM_SCHED=1 with AURORA_UNIFORM_REGS=64|128
 # builds the dedicated scalar/uniform scheduler and 64/128-entry uniform file;
 # both use separate scale-out rtl/obj/block directories and may combine with
 # the banked RF/collector/wave64 profile. Unsupported combinations (gprs not
@@ -475,12 +476,14 @@ if [[ "$SCHED_SIMD" == 1 ]]; then
     echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_SCHEDULERS=2 or 4" >&2
     exit 2
   fi
-  if [[ -n "${AURORA_WARPS:-}" && "$SCHED_WARPS" != "$SCHEDULERS" ]]; then
-    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_WARPS == AURORA_SCHEDULERS (one physical warp per slice; got $SCHED_WARPS vs $SCHEDULERS)" >&2
-    exit 2
+  if [[ -n "${AURORA_WARPS:-}" ]]; then
+    if (( SCHED_WARPS < SCHEDULERS || SCHED_WARPS % SCHEDULERS != 0 )); then
+      echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_WARPS >= AURORA_SCHEDULERS and divisible by it (got $SCHED_WARPS vs $SCHEDULERS)" >&2
+      exit 2
+    fi
   fi
   if [[ -z "${AURORA_WARPS:-}" ]]; then
-    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires AURORA_WARPS=$SCHEDULERS (one physical warp per slice)" >&2
+    echo "build_sim.sh: AURORA_SCHED_SIMD=1 requires explicit AURORA_WARPS (multiple of $SCHEDULERS)" >&2
     exit 2
   fi
 fi
@@ -871,6 +874,9 @@ elif [[ "$SCALE_OUT" == 1 ]]; then
   # profile, optionally combined with the banked RF/collector/wave64 profile.
   SCALE_TAG="scale"
   if [[ "$SCHED_SIMD" == 1 ]]; then SCALE_TAG="simd${SCHEDULERS}"; elif [[ "$UNIFORM_SCHED" == 1 ]]; then SCALE_TAG="uniform"; fi
+  if [[ "$SCHED_SIMD" == 1 && "$SCHED_WARPS" != "$SCHEDULERS" ]]; then
+    SCALE_TAG="${SCALE_TAG}-w${SCHED_WARPS}"
+  fi
   if [[ "$UNIFORM_SCHED" == 1 && "$SCHED_SIMD" == 1 ]]; then SCALE_TAG="${SCALE_TAG}-u${UNIFORM_REGS}"; fi
   if [[ "$RF_PROFILE" == 1 ]]; then
     if [[ "$RF_WAVE" == 1 ]]; then
@@ -890,6 +896,7 @@ elif [[ "$SCALE_OUT" == 1 ]]; then
   if [[ "$RF_WAVE64" == 1 ]]; then OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"; fi
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0} -DAURORA_SCALE_OUT=1"
   if [[ "$SCHED_PROFILE" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_SCHED_SHELL=1"; fi
+  if [[ "$SCHED_SIMD" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_SCHED_SIMD=1"; fi
   if [[ "$RF_WAVE" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_RF_WAVE=1"; fi
   if [[ "$UNIFORM_SCHED" == 1 ]]; then CFLAGS_OPT="${CFLAGS_OPT} -DAURORA_UNIFORM_SCHED=1"; fi
 elif [[ "$SCHED_PROFILE" == 1 ]]; then

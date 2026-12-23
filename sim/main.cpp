@@ -6563,7 +6563,32 @@ static bool capture_perf(const std::string &path, bool print) {
   }
   o << "  },\n";
 #ifdef AURORA_SCALE_OUT
+  const uint32_t so_sched = sched_shell.enabled ? sh_sched : 1u;
+  const uint32_t so_wps = so_sched ? warps / so_sched : warps;
+  const uint32_t so_uregs_raw = (g_scale_cfg >> 8) & 0xffu;
+  const uint32_t so_uregs = so_uregs_raw ? so_uregs_raw : 16u;
+  const uint32_t so_gprs = rf_wave.enabled
+      ? (rf_wave.cfg & 0xffu)
+      : ((g_rf_cfg & 0x200u) ? 64u : 32u);
+  const bool so_wave64 = rf_wave.enabled
+      ? (((rf_wave.cfg >> 24) & 1u) != 0)
+      : ((g_rf_cfg & 0x400u) != 0);
   o << "  \"scale_out\": {\n";
+  o << "    \"schema\": \"aurora.scale_out.v1\",\n";
+  o << "    \"schedulers\": " << so_sched << ",\n";
+  o << "    \"warps_per_scheduler\": " << so_wps << ",\n";
+  o << "    \"scheduler_simd\": "
+    <<
+#ifdef AURORA_SCHED_SIMD
+       "true"
+#else
+       "false"
+#endif
+    << ",\n";
+  o << "    \"lanes\": " << lanes << ",\n";
+  o << "    \"gprs\": " << so_gprs << ",\n";
+  o << "    \"wave64\": " << (so_wave64 ? "true" : "false") << ",\n";
+  o << "    \"uniform_regs\": " << so_uregs << ",\n";
 #ifdef AURORA_UNIFORM_SCHED
   o << "    \"uniform_scheduler\": true,\n";
 #else

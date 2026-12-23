@@ -59,10 +59,11 @@ class CorePortRouter[T <: Data, R <: Data](reqGen: T, respGen: R, n: Int,
 /** A3.4c physical scale-out wrapper.
   *
   * For `schedulerSimd=true` it instantiates one physical [[SIMTCore]]
-  * execution slice per scheduler (`schedulers` in {2,4}; exactly one resident
-  * warp per slice). Each slice has its own fetch/decode/issue state,
-  * scoreboard, banked register file/operand collector and SIMD execution
-  * datapath, so up to four instructions may issue and execute in parallel.
+  * execution slice per scheduler (`schedulers` in {2,4}; one or more resident
+  * warps per slice, interleaved as `slice = warp % schedulers`). Each slice
+  * has its own fetch/decode/issue state, local warp scheduler, scoreboard,
+  * banked register file/operand collector and SIMD execution datapath, so up
+  * to four instructions may issue and execute in parallel.
   * The wrapper arbitrates the shared instruction/data/shared/texture ports
   * with deterministic per-port owner queues, broadcasts launches, coordinates
   * cross-slice barriers and propagates faults as a global abort.
@@ -88,8 +89,8 @@ class MultiSimtCore(c: AuroraConfig) extends Module with HasSimtCoreIO {
   val coreCfg = c.copy(warpsPerCU = perSched, schedulers = 1,
     schedulerSimd = false)
   val cores = Seq.tabulate(N) { i =>
-    Module(new SIMTCore(coreCfg, warpBase = i * perSched,
-      externalBarrier = extBar))
+    Module(new SIMTCore(coreCfg, warpBase = i, externalBarrier = extBar,
+      warpStride = N))
   }
 
   // Launch broadcast: all physical slices start the same workgroup in lockstep.
@@ -241,7 +242,7 @@ class MultiSimtCore(c: AuroraConfig) extends Module with HasSimtCoreIO {
   io.faultPc := Mux(anyFault, fPcs(fIdx), 0.U)
   io.faultLane := Mux(anyFault, fLanes(fIdx), 0.U)
   io.faultWarp := Mux(anyFault,
-    (fWarps(fIdx) +& (fIdx * perSched.U))(3, 0), 0.U)
+    (fWarps(fIdx) * N.U +& fIdx)(3, 0), 0.U)
   io.faultAddr := Mux(anyFault, fAddrs(fIdx), 0.U)
   io.faultAccess := Mux(anyFault, fAccess(fIdx), 0.U)
   if (extBar) {
@@ -373,8 +374,8 @@ class MultiSimtCore(c: AuroraConfig) extends Module with HasSimtCoreIO {
   io.perf.rfBankedWrites := sumPerf(_.perf.rfBankedWrites)
   io.perf.rfLastInfo := p0.rfLastInfo
   for (w <- 0 until c.warpsPerCU) {
-    val off = w % perSched
-    val cidx = w / perSched
+    val cidx = w % N
+    val off = w / N
     io.perf.warpIssued(w) := cores(cidx).io.perf.warpIssued(off)
   }
   io.perf.pcTag := p0.pcTag

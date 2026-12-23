@@ -211,10 +211,20 @@ class SimtCoreIO(c: AuroraConfig,
 trait HasSimtCoreIO { def io: SimtCoreIO }
 
 class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
-               val externalBarrier: Boolean = false) extends Module
+               val externalBarrier: Boolean = false,
+               val warpStride: Int = 1) extends Module
     with HasSimtCoreIO {
+  require(warpBase >= 0 && warpStride >= 1,
+    "SIMTCore warpBase/warpStride must be non-negative/positive")
   val io = IO(new SimtCoreIO(c, c.uniformScheduler, externalBarrier))
 
+  /** Global warp index for local resident warp slot `w`. The default
+    * single-slice profile folds to `w` with no added logic; physical
+    * multi-scheduler slices use interleaved ownership (`slice = warp % N`). */
+  def globalWarpOf(w: UInt): UInt = {
+    val scaled = if (warpStride == 1) w else w * warpStride.U
+    if (warpBase == 0) scaled else scaled +& warpBase.U
+  }
 
   val W = c.warpsPerCU
   val L = c.lanes
@@ -869,7 +879,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
           msPendPc(w)(e)(p) := 0.U
         }
       }
-      val base = (warpBase + w) * L
+      val base = (warpBase + w * warpStride) * L
       val mask = VecInit((0 until L).map(l => (base + l).U < io.launch.bits.blockDim)).asUInt
       active(w) := mask
       for (p <- 0 until 8) { preds(w)(p) := allOnes }
@@ -1999,7 +2009,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
   val sregCtaY = sregWgOverX % sregGridY
   val sregCtaZ = sregWgOverX / sregGridY
   def sreg(id: UInt, l: Int): UInt = {
-    val globalWarp = (w +& warpBase.U).pad(32)
+    val globalWarp = globalWarpOf(w).pad(32)
     val linTid = (globalWarp * L.U + l.U).pad(32)
     val tidOverX = linTid / sregBlockX
     val tidX = linTid % sregBlockX
@@ -3439,7 +3449,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
               urq.a := scalarAVal
               urq.b := scalarBVal
               urq.rd := (Mux(isExport, 0.U, d.rd(3, 0))).pad(7)
-              urq.warp := (w + warpBase.U).pad(4)
+              urq.warp := globalWarpOf(w).pad(4)
               urq.reads := (Mux(!isExport && d.ra =/= 0.U, 1.U(2.W), 0.U) +
                 Mux(!isExport && !d.immForm && d.rb =/= 0.U, 1.U(2.W), 0.U))
               urq.isExport := isExport
@@ -4168,7 +4178,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
             urq.a := uniA
             urq.b := uniB
             urq.rd := li.rd.pad(7)
-            urq.warp := (w + warpBase.U).pad(4)
+            urq.warp := globalWarpOf(w).pad(4)
             urq.reads := Mux(li.op === RfLongInst.UNI_MOV.U, 0.U(2.W),
               (Mux(li.ra =/= 0.U, 1.U(2.W), 0.U) +
                 Mux(li.op === RfLongInst.UNI_COPY.U, 0.U(2.W),

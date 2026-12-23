@@ -2051,6 +2051,11 @@ SKIP when the simulator is not built.
                       "warps_per_scheduler": 2, "cus": 1,
                       "eligible": [0, 0, 0, 0], "grants": [0, 0, 0, 0],
                       "issues": [0, 0, 0, 0], "stalls": [0, 0, 0, 0]},
+  "scale_out": {"schema": "aurora.scale_out.v1", "schedulers": 1,
+                "warps_per_scheduler": 2, "scheduler_simd": false,
+                "lanes": 32, "gprs": 32, "wave64": false,
+                "uniform_regs": 16, "uniform_scheduler": false,
+                "scalar_cap": 0, "scalar_cfg": 0, "insts": 0, "...": 0},
   "workgroups": [{"wg": 0, "cu": 0, "kernel": 1, "start": 22, "end": 223,
                   "fault": false}],
   "pc_hist": [[0, 1]],
@@ -2071,6 +2076,14 @@ fired shared issue slots won, stalls = ready local candidates not issued
 `smsp__scheduler_eligible_warp_cycles` and `smsp__inst_executed` counters; the
 shell adds no issue slot or MMIO window and leaves all default counters and
 ABI unchanged. See docs/06 §9 for the full-RTL differential evidence.
+
+The `scale_out` object is present in the opt-in A3.4c scale-out profiles
+(`AURORA_SCALE_OUT=1`; default builds omit it). It records the effective
+profile geometry (`schedulers`, `warps_per_scheduler`, `scheduler_simd`,
+`lanes`, `gprs`, `wave64`, `uniform_regs`, `uniform_scheduler`) alongside the
+existing `SCALAR_*` scalar/uniform and export-ring counters. Inputs come from
+the existing `SCALAR_CAP/CFG`, `RF_CFG`/optional top RF-wave ports and the
+optional scheduler-shell port; no new MMIO window is added.
 
 `api_spans` is the overlay hook for the software side: a Vulkan/ICD trace can
 append `{"name": "vkQueueSubmit", "start": <cycle-or-ns>, "end": ..., "row":

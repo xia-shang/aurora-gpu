@@ -29,6 +29,13 @@ class ScaleOutSpec extends FunSuite {
     val simd = base.copy(schedulerSimd = true, schedulers = 4,
       warpsPerCU = 4)
     assert(simd.scaleOutWrapper && !simd.scalarOn)
+    // Physical slices may host multiple resident warps (multiple of N).
+    val simd2 = base.copy(schedulerSimd = true, schedulers = 2,
+      warpsPerCU = 4)
+    assert(simd2.scaleOutWrapper && simd2.warpsPerCU == 4)
+    val simd4x2 = base.copy(schedulerSimd = true, schedulers = 4,
+      warpsPerCU = 8)
+    assert(simd4x2.scaleOutWrapper && simd4x2.warpsPerCU == 8)
     val combo = base.copy(schedulerSimd = true, schedulers = 4,
       warpsPerCU = 4, uniformScheduler = true, uregs = 64,
       gprs = 64, rfBanks = 2, operandCollectorEntries = 2)
@@ -45,7 +52,8 @@ class ScaleOutSpec extends FunSuite {
         scalarExport = true),
       () => base.copy(uniformScheduler = true, uregs = 64, warpsPerCU = 2,
         tmuSlices = 2),
-      () => base.copy(schedulerSimd = true, schedulers = 2, warpsPerCU = 4),
+      () => base.copy(schedulerSimd = true, schedulers = 2, warpsPerCU = 1),
+      () => base.copy(schedulerSimd = true, schedulers = 4, warpsPerCU = 2),
       () => base.copy(schedulerSimd = true, schedulers = 3, warpsPerCU = 3),
       () => base.copy(schedulerSimd = true, schedulers = 4, warpsPerCU = 4,
         useMmu = true),

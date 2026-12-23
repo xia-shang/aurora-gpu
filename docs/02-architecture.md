@@ -35,9 +35,11 @@
 > single-outstanding LSU, a 32-bank shared-memory array and warp-level
 > bank-conflict counters. The bounded opt-in A3.4a multi-scheduler warp shell
 > (2/4 scheduler contexts over the existing single shared issue slot) landed;
-> a full four-scheduler SM with four physical SIMD32 datapaths, 64+ GPR/thread
-> banked register file, full operand-collector/scalar scheduler split, wave64
-> and remaining cache/MSHR breadth stay target/backlog.
+> > a production four-scheduler SM with four physical SIMD32 datapaths, full
+> production 64+ GPR/thread banked RF timing/area, full operand-collector/
+> scalar scheduler split, wave64 texture/MMA/checkpoint and remaining
+> cache/MSHR breadth stay target/backlog (bounded opt-in A3.4b/A3.4c RTL
+> profiles cover the functional RF/wave64/multi-scheduler/uniform subset).
 >
 > **Not implemented / still target:** a sliced/MSHR/ECC L2 and memory
 > controller (the G4 slice has one shared write-back `L2` in `AuroraTop`, see
@@ -173,9 +175,7 @@ its resident wave32 streams are time-multiplexed on that datapath by the
 ready-mask scheduler; four resident warps do not mean four physical SIMD32
 pipelines. The wide model can have all four warps issue-ready and up to four
 memory instructions outstanding (four LSU slots), but still issues at most one
-warp instruction per CU per cycle. True per-SIMD32 datapaths, a full
-scalar/uniform scheduler split, 64+ GPR/thread physical RF and the wave64
-compute-only option remain future A3 work; the bounded opt-in A3.2 branch
+warp instruction per CU per cycle. The bounded opt-in A3.2 branch
 slice adds a dedicated 32-bit scalar/uniform ALU and a 16-record ordered
 scalar export bus (`SCALAR_*` `0x2480..0x24dc`) in its own profile, and the
 bounded opt-in A3.4a multi-scheduler warp shell (`schedulers=2|4`) adds 2/4
@@ -183,8 +183,12 @@ scheduler contexts owning resident warps with deterministic local
 round-robin/GTO and fair top-level round-robin/oldest-priority arbitration
 into the same single shared issue slot; default `schedulers=1` elaborates the
 legacy single-scheduler behavior with unchanged ABI and cycle contracts. The
-shell is a scheduler-context/evidence layer, not four physical SIMD32
-datapaths or a full four-scheduler SM. Evidence is in docs/06 §9: the wide model
+opt-in A3.4b/A3.4c profiles add the 64/128-GPR banked physical RF, wave64
+v2-L memory/uniform execution, physical multi-scheduler SIMD slices (now
+allowing multiple interleaved resident warps per slice), and a dedicated
+scalar/uniform scheduler with a 64/128-entry uniform file; all remain bounded
+opt-in functional/structural profiles (the full-system 128-GPR wave64 build
+and production four-SIMD32 timing/area are deferred). Evidence is in docs/06 §9: the wide model
 matches the fast model and emulator on the kernel corpus (including block-128
 4-warp workgroups on both CUs), all 27 checked aggregate counters sum the two
 per-CU windows, and the `cluster_grid` multi-workgroup kernel runs 10,055

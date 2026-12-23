@@ -43,6 +43,10 @@ class TestScaleOutConfig(unittest.TestCase):
                           use_mma=False)
         m.validate_config(schedulers=4, warps=4, scheduler_simd=True,
                           rf_banks=2, collector_entries=2)
+        m.validate_config(schedulers=2, warps=4, scheduler_simd=True,
+                          rf_banks=2, collector_entries=2)
+        m.validate_config(schedulers=4, warps=8, scheduler_simd=True,
+                          rf_banks=2, collector_entries=2)
         m.validate_config(uniform_scheduler=True, uniform_regs=64,
                           warps=2)
         m.validate_config(uniform_scheduler=True, uniform_regs=128,
@@ -66,7 +70,9 @@ class TestScaleOutConfig(unittest.TestCase):
                  scalar_export=True),
             dict(uniform_scheduler=True, uniform_regs=64, warps=2,
                  use_mmu=True),
-            dict(scheduler_simd=True, schedulers=2, warps=4),
+            dict(scheduler_simd=True, schedulers=2, warps=1),
+            dict(scheduler_simd=True, schedulers=4, warps=2),
+            dict(scheduler_simd=True, schedulers=2, warps=3),
             dict(scheduler_simd=True, schedulers=4, warps=4, use_mmu=True),
             dict(scheduler_simd=True, schedulers=4, warps=4,
                  weak_memory=True),
@@ -206,6 +212,53 @@ class TestEmulatorWave64ScaleOut(unittest.TestCase):
                 self.assertTrue(res0.ok, res0.fault)
                 self.assertEqual(u32(mem0, 0x200), 0)
 
+    def test_scaleout_uniform128_and_gpr128_corpus_exact(self) -> None:
+        src = (ROOT / "tests/programs/scaleout_uniform128.s").read_text()
+        res, mem = run_src(src, block=32, lanes=32, gprs=128,
+                           uniform_regs=128)
+        self.assertTrue(res.ok, res.fault)
+        self.assertEqual(u32(mem, 0x2000), 0x12345698)
+        self.assertTrue(res.exports)
+        self.assertEqual(res.exports[0], (0, 0x1234, 0x1234569D))
+        # Out-of-range UR128 is a loud illegal instruction at 128 entries.
+        from aurora_asm import isa
+        badur = isa.LongInstruction(
+            vcls=isa.V2L_CLASS_UNIFORM, vop=0, rd=128, ra=0, rb=0, rc=0,
+            typ=0, imm32=1)
+        lo, hi = isa.long_words(badur)
+        rbad = emu.run([lo, hi], grid=(1, 1, 1), block=(32, 1, 1),
+                       memory=bytearray(0x400), gprs=128, lanes=64,
+                       uniform_regs=128)
+        self.assertFalse(rbad.ok)
+        self.assertEqual(rbad.fault.code, 1)
+        # 128-GPR vector groups V28..V31 alias R112..R127.
+        src128 = (ROOT / "tests/programs/scaleout_gpr128.s").read_text()
+        r128, mem128 = run_src(src128, block=1, lanes=64, gprs=128)
+        self.assertTrue(r128.ok, r128.fault)
+        want = [0x6666, 0x8888, 0xAAAA, 0xCCCC]
+        self.assertEqual([u32(mem128, 0x100 + 4 * i) for i in range(4)],
+                         want)
+        self.assertEqual([u32(mem128, 0x200 + 4 * i) for i in range(4)],
+                         want)
+        # Out-of-range vector base above R124 faults code 1.
+        badvec = isa.LongInstruction(
+            vcls=isa.V2L_CLASS_VECTOR, vop=1, rd=116, ra=64, rb=128,
+            rc=0, typ=0)
+        lo, hi = isa.long_words(badvec)
+        rv = emu.run([lo, hi], grid=(1, 1, 1), block=(1, 1, 1),
+                     memory=bytearray(0x400), lanes=64, gprs=128)
+        self.assertFalse(rv.ok)
+        self.assertEqual(rv.fault.code, 1)
+
+    def test_scaleout_simd_warps_corpus_exact(self) -> None:
+        src = (ROOT / "tests/programs/scaleout_simd_warps.s").read_text()
+        res, mem = run_src(src, block=128, lanes=32, gprs=32)
+        self.assertTrue(res.ok, res.fault)
+        for tid in range(128):
+            want = (2 * tid + 18) + (tid ^ 1)
+            self.assertEqual(u32(mem, 0x1000 + tid * 4), want,
+                             f"tid {tid}")
+
     def test_uniform_profile_bounds_and_unsupported_class_reject(self) -> None:
         # Uniform class requires the 64+ uniform profile.
         src = """
@@ -257,6 +310,54 @@ class TestSimdSchedulerModel(unittest.TestCase):
             self.assertEqual(model.port_owner_history[:8],
                              [0, 1, 2, 3, 0, 1, 2, 3])
             self.assertTrue(all(not w.active for w in model.warps))
+
+    def test_multi_warp_slices_issue_locally_and_share_ports(self) -> None:
+        for policy in ("rr", "gto"):
+            mdl = m.SimdSchedulerModel(2, policy=policy,
+                                       warps_per_slice=2)
+            progs = [[rng_op for rng_op in
+                      ["A", "M0", "A", "M1", "C"]]
+                     for _ in range(4)]
+            issued_by_slice = [[] for _ in range(2)]
+            for _ in range(40):
+                rec = mdl.step(progs)
+                # At most one local pick per slice, but both slices may issue.
+                self.assertLessEqual(
+                    sum(1 for w in rec["issued"] if w % 2 == 0), 1)
+                self.assertLessEqual(
+                    sum(1 for w in rec["issued"] if w % 2 == 1), 1)
+                for w in rec["issued"]:
+                    issued_by_slice[w % 2].append(w)
+                self.assertLessEqual(len(rec["issued"]), 2)
+                if rec["port_slice"] is not None:
+                    self.assertIn(rec["port_slice"],
+                                  [w % 2 for w in rec["issued"]])
+            self.assertTrue(all(w.issued > 0 and not w.active
+                                for w in mdl.warps))
+            self.assertTrue(all(len(x) > 0 for x in issued_by_slice))
+            # Both slices consumed their local warps' work independently.
+            for p in (0, 1):
+                self.assertEqual(sum(mdl.warps[i].issued
+                                     for i in (p, p + 2)), 10)
+
+    def test_multi_warp_slice_randomized_invariants(self) -> None:
+        rng = random.Random(0x51D0)
+        for _ in range(30):
+            slices = rng.choice([2, 4])
+            wps = rng.choice([1, 2])
+            mdl = m.SimdSchedulerModel(
+                slices, policy=rng.choice(["rr", "gto"]),
+                collector=rng.choice([True, False]), warps_per_slice=wps)
+            progs = [[rng.choice(["A", "M0", "M1", "C"])
+                      for _ in range(8)] for _ in range(slices * wps)]
+            for _ in range(80):
+                rec = mdl.step(progs)
+                for s in range(slices):
+                    self.assertLessEqual(
+                        sum(1 for w in rec["issued"] if w % slices == s), 1)
+                if rec["port_slice"] is not None:
+                    self.assertIn(rec["port_slice"],
+                                  [w % slices for w in rec["issued"]])
 
     def test_scoreboard_and_collector_hazards_block_issue(self) -> None:
         model = m.SimdSchedulerModel(2, collector=True)
@@ -367,6 +468,7 @@ class TestScaleOutWiring(unittest.TestCase):
         self.assertIn("schedulerSimd: Boolean = false", cfg)
         self.assertIn("uniformScheduler: Boolean = false", cfg)
         self.assertIn("gprs must be 32, 64 or 128", cfg)
+        self.assertIn("multiple of schedulers", cfg)
         self.assertIn("uniformScheduler requires a 64/128-entry uniform file", cfg)
         self.assertIn("AURORA_SCHED_SIMD", simcfg)
         self.assertIn("AURORA_UNIFORM_SCHED", simcfg)
@@ -381,6 +483,9 @@ class TestScaleOutWiring(unittest.TestCase):
         self.assertIn("AURORA_UNIFORM_SCHED", build)
         self.assertIn("AURORA_UNIFORM_REGS", build)
         self.assertIn("AURORA_SCALE_OUT", main)
+        self.assertIn("aurora.scale_out.v1", main)
+        self.assertIn("warps_per_scheduler", main)
+        self.assertIn("scheduler_simd", main)
         self.assertIn("scaleout_sim_rtl", cmake)
         self.assertIn("scaleout_config", cmake)
         self.assertIn("scaleout_model", cmake)

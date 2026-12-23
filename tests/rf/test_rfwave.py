@@ -144,6 +144,73 @@ class TestRfWavePolicy(unittest.TestCase):
         self.assertFalse(col.submit(0, 2, 1, addr, uni))
 
 
+class TestRfWave128Gpr64Lane(unittest.TestCase):
+    def test_128_gpr_x_64_lane_storage_and_vector_groups(self) -> None:
+        for gprs in (64, 128):
+            with self.subTest(gprs=gprs):
+                rf = m.WaveRF(lanes=64, gprs=gprs, banks=2)
+                for lane in (0, 1, 31, 32, 63):
+                    for reg in (1, 32, 63, gprs // 2, gprs - 2, gprs - 1):
+                        if reg >= gprs:
+                            continue
+                        rf.write(lane, reg, (lane << 16) | (reg * 0x101))
+                for lane in (0, 31, 63):
+                    self.assertEqual(rf.read(lane, 0), 0)
+                    self.assertEqual(rf.read(lane, gprs - 1),
+                                     (lane << 16) | ((gprs - 1) * 0x101))
+                self.assertGreater(rf.high_reads, 0)
+                # V28..V31 alias R112..R127 only when 128 GPRs are present.
+                base = gprs - 4
+                self.assertEqual(rf.write_group(7, base, [11, 12, 13, 14]), 2)
+                self.assertEqual([rf.read(7, base + k) for k in range(4)],
+                                 [11, 12, 13, 14])
+                if gprs == 64:
+                    with self.assertRaises(ValueError):
+                        rf.read(7, 64)
+                else:
+                    self.assertEqual([rf.read(7, 124 + k)
+                                      for k in range(4)],
+                                     [11, 12, 13, 14])
+                    with self.assertRaises(ValueError):
+                        rf.read(7, 128)
+
+    def test_128_gpr_collector_model_high_register_roles(self) -> None:
+        col = m.RfWaveCollectorModel(banks=2, entries=2, gprs=128,
+                                     lanes=64)
+        for lane in (0, 63):
+            for reg in (64, 65, 126, 127, 0):
+                col.write(lane, reg, (reg << 8) | lane)
+        col.write(0, 1, 0x5000, uniform=True)
+        addr = [64, 126, 65, 127, 0, 1, 1, 0, 0]
+        uni = [False, False, False, False, False, False, True, False, False]
+        self.assertTrue(col.submit(1, 63, 0x5f, addr, uni))
+        done = None
+        for _ in range(20):
+            done = col.step()
+            if col.queue and col.queue[0]["ready"]:
+                break
+        self.assertIsNotNone(done)
+        entry = col.queue[0]
+        self.assertTrue(entry["ready"])
+        self.assertEqual(entry["cap"][0], (64 << 8) | 63)
+        self.assertEqual(entry["cap"][1], (126 << 8) | 63)
+        self.assertEqual(entry["cap"][2], (65 << 8) | 63)
+        self.assertEqual(entry["cap"][3], (127 << 8) | 63)
+        self.assertEqual(entry["cap"][4], 0)
+        self.assertEqual(entry["cap"][5], 0)
+        self.assertEqual(entry["cap"][6], 0x5000)
+        self.assertGreater(col.high_reads, 0)
+
+    def test_verilator_bench_parameterization_guards(self) -> None:
+        tb = (ROOT / "tests/rf/rf_wave_tb.cpp").read_text()
+        run = (ROOT / "tests/rf/run_wave.sh").read_text()
+        gen = (ROOT / "hw/src/main/scala/aurora/RfGen.scala").read_text()
+        self.assertIn("WAVE_GPRS", tb)
+        self.assertIn("-DWAVE_GPRS=$gprs", run)
+        self.assertIn("run_cfg 128 2 2", run)
+        self.assertIn("requires AURORA_RF_GPRS=64 or 128", gen)
+
+
 class TestRfWaveExecution(unittest.TestCase):
     def _exec(self, block: int):
         ex = m.run_wave64(PROGRAM, block=block, memory_size=0x4000)
