@@ -194,9 +194,10 @@ int main() {
         EXPECT(di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
                "sampled-image non-uniform descriptor arrays not claimed");
         EXPECT(rob2.nullDescriptor == VK_TRUE &&
-                   rob2.robustBufferAccess2 == VK_FALSE &&
-                   rob2.robustImageAccess2 == VK_FALSE,
-               "robustness2 nullDescriptor advertised, *2 features not");
+                   rob2.robustBufferAccess2 == VK_TRUE &&
+                   rob2.robustImageAccess2 == VK_TRUE,
+               "robustness2 nullDescriptor + robustBufferAccess2/"
+               "robustImageAccess2 advertised");
 
         EXPECT(bda.bufferDeviceAddress == VK_TRUE,
                "bufferDeviceAddress advertised");
@@ -285,8 +286,9 @@ int main() {
                    a12.runtimeDescriptorArray == VK_TRUE,
                "1.2 aggregate fills image/runtime descriptor-indexing flags");
         EXPECT(a13.synchronization2 == VK_TRUE &&
-                   a13.shaderIntegerDotProduct == VK_TRUE,
-               "1.3 aggregate fills sync2/dot product (pNext preserved)");
+                   a13.shaderIntegerDotProduct == VK_TRUE &&
+                   a13.robustImageAccess == VK_TRUE,
+               "1.3 aggregate fills sync2/dot product/robustImageAccess");
     }
 
     // Subgroup properties: wave32 compute-only bounded operations.
@@ -490,7 +492,8 @@ int main() {
                "an unimplemented device extension is refused");
     }
 
-    // nullDescriptor requires VK_EXT_robustness2; *2 features are rejected.
+    // nullDescriptor/robustBufferAccess2/robustImageAccess2 require
+    // VK_EXT_robustness2; each is accepted with the extension enabled.
     {
         const char* core_exts[] = {
             "VK_KHR_shader_float16_int8",
@@ -498,7 +501,6 @@ int main() {
         VkPhysicalDeviceRobustness2FeaturesEXT r2{};
         r2.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
-        r2.nullDescriptor = VK_TRUE;
         VkPhysicalDeviceFeatures2 nf2{};
         nf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         nf2.pNext = &r2;
@@ -506,24 +508,35 @@ int main() {
         d2.enabledExtensionCount = 1;
         d2.ppEnabledExtensionNames = core_exts;
         d2.pNext = &nf2;
-        VkDevice dev2 = VK_NULL_HANDLE;
-        EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "nullDescriptor without VK_EXT_robustness2 is refused");
-        r2.nullDescriptor = VK_FALSE;
-        r2.robustBufferAccess2 = VK_TRUE;
-        VkDevice dev3 = VK_NULL_HANDLE;
-        VkDeviceCreateInfo d3 = dci;
-        d3.pNext = &nf2;
-        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev3) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "robustBufferAccess2 is refused loudly");
-        r2.robustBufferAccess2 = VK_FALSE;
-        r2.robustImageAccess2 = VK_TRUE;
-        VkDevice dev4 = VK_NULL_HANDLE;
-        EXPECT(vkCreateDevice(phys, &d3, nullptr, &dev4) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "robustImageAccess2 is refused loudly");
+        for (int which = 0; which < 3; ++which) {
+            r2.nullDescriptor = which == 0 ? VK_TRUE : VK_FALSE;
+            r2.robustBufferAccess2 = which == 1 ? VK_TRUE : VK_FALSE;
+            r2.robustImageAccess2 = which == 2 ? VK_TRUE : VK_FALSE;
+            VkDevice dev2 = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   which == 0 ? "nullDescriptor without VK_EXT_robustness2 is "
+                                "refused"
+                              : (which == 1 ? "robustBufferAccess2 without "
+                                              "VK_EXT_robustness2 is refused"
+                                            : "robustImageAccess2 without "
+                                              "VK_EXT_robustness2 is refused"));
+        }
+        for (int which = 0; which < 2; ++which) {
+            r2.nullDescriptor = VK_FALSE;
+            r2.robustBufferAccess2 = which == 0 ? VK_TRUE : VK_FALSE;
+            r2.robustImageAccess2 = which == 1 ? VK_TRUE : VK_FALSE;
+            VkDeviceCreateInfo dok = dci;
+            dok.pNext = &nf2;
+            VkDevice devok = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDevice(phys, &dok, nullptr, &devok));
+            EXPECT(devok != VK_NULL_HANDLE,
+                   which == 0 ? "robustBufferAccess2 accepted with "
+                                "VK_EXT_robustness2"
+                              : "robustImageAccess2 accepted with "
+                                "VK_EXT_robustness2");
+            if (devok) vkDestroyDevice(devok, nullptr);
+        }
     }
 
     // cooperativeMatrix requires the extension to be enabled.
@@ -561,6 +574,7 @@ int main() {
         a13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         a13.synchronization2 = VK_TRUE;
         a13.shaderIntegerDotProduct = VK_TRUE;
+        a13.robustImageAccess = VK_TRUE;
         a11.pNext = &a12;
         a12.pNext = &a13;
         VkDeviceCreateInfo d3 = dci;

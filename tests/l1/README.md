@@ -55,3 +55,14 @@ l1-tb summary: cycles=410 read_req=29 hit=6 miss=49 sector_r=57 sector_h=7
 sector_m=50 evict=2 mshr_alloc=22 mshr_merge=1 mshr_full=26 hum=1 wr=3 wh=2
 atom=1 mem_req=26 mem_bytes=1484 ext_reads=22 ext_writes=3 ext_atomics=1
 ```
+
+## S5.4 write-back L1D opt-in bench
+
+`tests/l1/run_wb.sh [64|128|all]` elaborates `L1Gen` with
+`AURORA_L1_WB=1` (elaboration under the shared build lock) and builds the
+standalone `l1_wb_tb.cpp` against `L1D`: dirty write-hit merges with no
+external write, read-hit visibility, flush writeback/flushDone/backpressure,
+dirty-victim eviction writeback, dirty-line writeback before uncached atomic
+forwarding, 128 B high-beat line writes and beat-granular writeback, and the
+`L1WbStats` counters. Default `run.sh` (write-through) remains 58/58 checks at
+410 cycles.

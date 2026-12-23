@@ -50,6 +50,10 @@ struct BindingSlot {
         R32Uint = 1,
         R32Sint = 2,
         Rgba16f = 3,
+        // S6.1 bounded format breadth: 8-bit integer component formats.
+        // Load/store only (32-bit word unpack/pack); no image atomics.
+        Rgba8Uint = 4,
+        Rgba8Sint = 5,
     };
     uint32_t set = 0;
     uint32_t binding = 0;
@@ -128,6 +132,11 @@ struct CompileOptions {
     // Wide subgroup primitives that need a full 64-bit lane mask (ballot,
     // elect, broadcast-first, all-equal, reductions/scans) reject loudly.
     bool wave64 = false;
+    // S6.4 robustBufferAccess2: component-wise guarding for 128-bit vector
+    // storage-buffer accesses (the vector is lowered as four independently
+    // guarded 32-bit components).  Requires robust_buffer_access for the
+    // scalar/null guards; descriptor ranges remain byte-granular.
+    bool robust_buffer_access2 = false;
 };
 
 // Graphics-stage metadata.  The staging layout is canonical:

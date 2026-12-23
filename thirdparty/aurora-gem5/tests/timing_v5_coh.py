@@ -1282,21 +1282,24 @@ class _CoherenceSession:
         op = r["op"]
         if op == "read":
             if meta is None or meta.get("state") != "valid":
-                if meta is not None and meta.get("state") == "filling":
-                    m = sl.mshrs.get(line)
-                    if m is not None and m.get("kind") == "read":
-                        m["waiters"].append(r)
-                        r["state"] = "l2_waiting_fill"
-                        self.metrics["l2_mshr_merge"] += 1
-                        self._log(t, "l2", "mshr_merge", r["id"],
-                                  slice=sl.idx, parent=r["parent"],
-                                  mshr=hex(line))
-                        return
-                    if m is not None:
-                        # do not merge with a write fill; retry later
-                        self.ev.push(t + 1, PRIO_RESPONSE, "l2_lookup",
-                                     (sl, r))
-                        return
+                # An in-flight MSHR may outlive directory invalidation (the
+                # stale-fill retry re-installs the line).  Never allocate a
+                # second MSHR for the same line: merge read waiters or wait
+                # for the existing fill to complete before retrying.
+                m = sl.mshrs.get(line)
+                if m is not None and m.get("kind") == "read":
+                    m["waiters"].append(r)
+                    r["state"] = "l2_waiting_fill"
+                    self.metrics["l2_mshr_merge"] += 1
+                    self._log(t, "l2", "mshr_merge", r["id"],
+                              slice=sl.idx, parent=r["parent"],
+                              mshr=hex(line))
+                    return
+                if m is not None:
+                    # do not merge with a write fill; retry later
+                    self.ev.push(t + 1, PRIO_RESPONSE, "l2_lookup",
+                                 (sl, r))
+                    return
                 self._l2_start_fill(t, sl, r)
                 return
             owner = meta.get("owner")
@@ -1312,8 +1315,10 @@ class _CoherenceSession:
             self._l2_read_finish(t, sl, r, meta)
         elif op in ("write", "atomic"):
             if meta is None or meta.get("state") != "valid":
-                if meta is not None and meta.get("state") == "filling":
-                    # wait for the in-flight fill then retry lookup
+                if sl.mshrs.get(line) is not None:
+                    # An invalidation can remove the directory entry while a
+                    # fill MSHR is still live/retrying; wait for that fill
+                    # instead of overwriting the MSHR and losing waiters.
                     self.metrics["l2_mshr_backpressure"] += 1
                     self.ev.push(t + 1, PRIO_RESPONSE, "l2_lookup", (sl, r))
                     return

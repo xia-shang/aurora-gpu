@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import random
 import sys
@@ -1860,6 +1861,175 @@ def validate_random_holdout(data: dict, seeds: tuple[int, ...] = (0, 1, 2, 3, 4)
             "all_ok": all_ok}
 
 
+def recorded_rtl_trace_ops() -> list[dict]:
+    """Deterministic write-back/coherence scenario anchored to recorded rows.
+
+    The scenario exercises the recorded v5 coherence contract (write-back L1,
+    snoop/write-back on peer read, invalidation, explicit flush, refill and a
+    second dirty line) with all four engines and one fence barrier.  It is a
+    structural replay fixture derived from recorded RTL counter rows, not a
+    raw waveform capture.
+    """
+    return [
+        {"id": 1, "engine": "cu", "op": "write", "addr": 0x100,
+         "arrival": 0},
+        {"id": 2, "engine": "dma", "op": "read", "addr": 0x100,
+         "arrival": 0, "after": [1]},
+        {"id": 3, "engine": "mcu", "op": "read", "addr": 0x100,
+         "arrival": 0, "after": [2]},
+        {"id": 4, "engine": "cp", "op": "invalidate", "addr": 0x100,
+         "arrival": 0, "after": [3]},
+        {"id": 5, "engine": "cu", "op": "read", "addr": 0x100,
+         "arrival": 0, "after": [4]},
+        {"id": 6, "engine": "cp", "op": "fence", "arrival": 0,
+         "barrier": True},
+        {"id": 7, "engine": "mcu", "op": "write", "addr": 0x100,
+         "arrival": 0, "after": [6]},
+        {"id": 8, "engine": "dma", "op": "read", "addr": 0x100,
+         "arrival": 0, "after": [7]},
+        {"id": 9, "engine": "cp", "op": "flush", "scope": "all",
+         "arrival": 0, "after": [8]},
+        {"id": 10, "engine": "cu", "op": "write", "addr": 0x200,
+         "arrival": 0, "after": [9]},
+        {"id": 11, "engine": "cp", "op": "invalidate", "addr": 0x200,
+         "arrival": 0, "after": [10]},
+        {"id": 12, "engine": "cu", "op": "read", "addr": 0x200,
+         "arrival": 0, "after": [11]},
+    ]
+
+
+def validate_recorded_trace_replay(data: dict) -> dict:
+    """Replay the coherence/write-back trace against recorded RTL anchors."""
+    cfg = engine_config_from_data(data)
+    ops = recorded_rtl_trace_ops()
+    session = FullEventQueueModel(cfg, record_events=True).open_session(ops)
+    session.start()
+    res1 = session.run()
+    session2 = FullEventQueueModel(cfg, record_events=True).open_session(ops)
+    session2.start()
+    res2 = session2.run()
+    trace = res1["trace"]
+    trace_sha = hashlib.sha256(
+        json.dumps(trace, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    result_checks = validate_scenario_result(res1, ops, cfg, trace)
+    checks = {
+        "deterministic": res1["trace"] == res2["trace"] and
+        res1["cycles"] == res2["cycles"] and
+        res1["engines"] == res2["engines"] and
+        res1["completion_queue"] == res2["completion_queue"] and
+        res1["coherence_events"] == res2["coherence_events"],
+        "trace_pairs": bool(result_checks["trace_pairs"]),
+        "scenario_checks": bool(result_checks["all_ok"]),
+        "monotonic": all(int(a["cycle"]) <= int(b["cycle"])
+                         for a, b in zip(trace, trace[1:])),
+    }
+    ev = res1["coherence_events"]
+    checks.update({
+        "writeback_observed": ev["l1_writebacks"] > 0 and
+        ev["l2_mem_wb_complete"] > 0,
+        "snoop_observed": ev["snoop_started"] > 0 and
+        ev["snoop_acked"] == ev["snoop_started"],
+        "invalidation_observed": ev["invalidations"] > 0 and
+        ev["invalidation_acks"] == ev["invalidations"],
+        "flush_observed": ev["flushes"] > 0 and
+        ev["flush_acks"] == ev["flushes"],
+        "dram_paired": ev["dram_requests"] == ev["dram_responses"] and
+        ev["dram_requests"] > 0,
+    })
+    # Event-level ordering: each request's accept precedes its response, and
+    # each write-back/snoop/invalidate/flush lifecycle is complete and ordered.
+    by_id: dict[int, list[dict]] = {}
+    for event in trace:
+        if isinstance(event.get("id"), int):
+            by_id.setdefault(int(event["id"]), []).append(event)
+    lifecycle_ok = True
+    for rid, items in by_id.items():
+        accepts = [e for e in items if e["event"] == "accept"]
+        responses = [e for e in items if e["event"] in (
+            "response", "complete", "write_complete", "ack")]
+        if accepts and responses:
+            first_accept = min(int(e["cycle"]) for e in accepts)
+            if any(int(e["cycle"]) < first_accept for e in responses):
+                lifecycle_ok = False
+    checks["lifecycle_order"] = lifecycle_ok
+    levels = {e["level"] for e in trace}
+    checks["levels_present"] = all(
+        level in levels for level in
+        ("top", "l1", "l2", "wb", "snoop", "coh", "dram", "engine"))
+    # Recorded-RTL anchor bounds inherited for this replay.
+    l2, mc = timing_v5_coh.validate_l2_and_controller(data)
+    rf = timing_v5_coh.validate_recorded_fixtures(data)
+    checks["recorded_l2_fit_bound"] = (
+        l2["fit"]["mape_pct"] <= 3.0 and abs(l2["fit"]["worst_pct"]) <= 4.0)
+    checks["recorded_holdout_exact"] = (
+        l2["holdout"]["mape_pct"] == 0.0 and l2["peak_ok"])
+    checks["recorded_controller_exact"] = mc["all_exact"]
+    checks["recorded_fixtures_exact"] = rf["fixture_ok"]
+    # Named structural event signature (ordered, unique event names).
+    signature = sorted({f"{e['level']}.{e['event']}" for e in trace})
+    expected_subset = {
+        "engine.submit", "engine.accept", "engine.issue", "engine.complete",
+        "l1.lookup_miss", "l1.fill_install", "l1.response",
+        "l2.accept", "l2.mshr_alloc", "l2.fill_enqueue", "l2.mem_issue",
+        "l2.fill_complete", "l2.lookup_hit", "l2.response",
+        "wb.l1_wb_enqueue", "wb.l1_wb_complete", "wb.l2_wb_issue",
+        "wb.l2_wb_complete", "snoop.snoop_enqueue", "snoop.snoop_start",
+        "snoop.snoop_ack", "coh.invalidate_start", "coh.invalidate_complete",
+        "coh.flush_start", "coh.flush_complete",
+        "dram.request", "dram.response",
+    }
+    checks["event_signature_ok"] = expected_subset.issubset(set(signature))
+    return {
+        "result": res1,
+        "checks": checks,
+        "all_ok": all(checks.values()),
+        "trace_events": len(trace),
+        "cycles": res1["cycles"],
+        "trace_sha256": trace_sha,
+        "signature": signature,
+    }
+
+
+def validate_seed_sweep(data: dict, seeds: tuple[int, ...] = tuple(range(16))) -> dict:
+    """Deterministic multi-seed holdout sweep over the integrated model."""
+    cfg = engine_config_from_data(data)
+    rows = []
+    digests = []
+    all_ok = True
+    for seed in seeds:
+        ops = random_workload(int(seed), count=24)
+        res = run_scenario(cfg, ops)
+        digest = json.dumps({
+            "cycles": res["cycles"],
+            "engines": res["engines"],
+            "completion_queue": res["completion_queue"],
+            "coherence_events": res["coherence_events"],
+            "workload": res["workload"],
+        }, sort_keys=True, separators=(",", ":"))
+        h = 2166136261
+        for b in digest.encode("utf-8"):
+            h = ((h ^ b) * 16777619) & 0xFFFFFFFF
+        ok = bool(res["checks"]["all_ok"] and res["deterministic"])
+        all_ok = all_ok and ok
+        rows.append({
+            "seed": int(seed),
+            "cycles": res["cycles"],
+            "trace_events": res["trace_events"],
+            "digest": f"{h:08x}",
+            "ok": ok,
+        })
+        digests.append(f"{h:08x}")
+    return {
+        "seeds": [int(s) for s in seeds],
+        "rows": rows,
+        "digests": digests,
+        "count": len(rows),
+        "ok": all_ok,
+        "all_ok": all_ok,
+    }
+
+
 def validate_engine_fixture_anchors(data: dict) -> dict:
     cfg = engine_config_from_data(data)
     fx = RECORDED_ENGINE_FIXTURES
@@ -1941,6 +2111,8 @@ def validate_all(data: dict) -> dict:
     completion = validate_completion_queue(data)
     faults = validate_fault_matrix(data)
     random_holdout = validate_random_holdout(data)
+    seed_sweep = validate_seed_sweep(data)
+    trace_replay = validate_recorded_trace_replay(data)
     bounds = calibration_error_bounds(data)
     extra_coherence_ok = (
         coherence["result"]["checks"]["all_ok"] and
@@ -1966,6 +2138,10 @@ def validate_all(data: dict) -> dict:
         "completion_queue": completion,
         "fault_matrix": faults,
         "random_holdout": random_holdout,
+        "seed_sweep": seed_sweep,
+        "recorded_trace_replay": {
+            k: v for k, v in trace_replay.items() if k != "result"
+        },
         "error_bounds": bounds,
         "all_ok": bool(
             not mismatches and l2["peak_ok"] and mc["all_exact"] and
@@ -1974,7 +2150,8 @@ def validate_all(data: dict) -> dict:
             extra_coherence_ok and stale_race["all_ok"] and
             backpressure["backpressure_ok"] and
             completion["all_ok"] and faults["ok"] and
-            random_holdout["ok"]),
+            random_holdout["ok"] and seed_sweep["ok"] and
+            trace_replay["all_ok"]),
     }
 
 
@@ -2024,6 +2201,12 @@ def check_budgets(validation: dict, budgets: dict) -> list[str]:
     if v6b.get("random_holdout_ok", True) and \
             not validation["random_holdout"]["ok"]:
         failures.append("v6 random holdout checks failed")
+    if v6b.get("seed_sweep_ok", True) and \
+            not validation["seed_sweep"]["ok"]:
+        failures.append("v6 deterministic seed sweep failed")
+    if v6b.get("recorded_trace_replay_ok", True) and \
+            not validation["recorded_trace_replay"]["all_ok"]:
+        failures.append("v6 recorded trace replay failed")
     if v6b.get("engine_anchors_ok", True) and \
             not validation["engine_anchors"]["ok"]:
         failures.append("v6 engine fixture anchors failed")
@@ -2170,6 +2353,14 @@ def print_report(validation: dict) -> None:
         print(f"  seed={row['seed']} cycles={row['cycles']} "
               f"trace={row['trace_events']} digest={row['digest']} "
               f"ok={row['ok']}")
+    ss = validation["seed_sweep"]
+    print(f"deterministic seed sweep seeds={ss['count']} ok={ss['ok']} "
+          f"digests={','.join(ss['digests'][:4])}...")
+    tr = validation["recorded_trace_replay"]
+    print(f"recorded trace replay cycles={tr['cycles']} "
+          f"events={tr['trace_events']} sha256={tr['trace_sha256']} "
+          f"checks={sum(1 for v in tr['checks'].values() if v)}/"
+          f"{len(tr['checks'])} ok={tr['all_ok']}")
     bounds = validation["error_bounds"]
     print("\n== error bounds ==")
     print(_fmt_bounds(bounds))
@@ -2286,6 +2477,9 @@ def main(argv: list[str] | None = None) -> int:
             },
             "fault_matrix": validation["fault_matrix"],
             "random_holdout": validation["random_holdout"],
+            "seed_sweep": validation["seed_sweep"],
+            "recorded_trace_replay":
+                validation["recorded_trace_replay"],
             "engine_anchors": validation["engine_anchors"],
         }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print()

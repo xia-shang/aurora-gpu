@@ -26,20 +26,21 @@ def _membar_order(order: str) -> str:
         "relaxed": "RELAXED",
         "acq": "ACQ",
         "rel": "REL",
+        "seq_cst": "ACQ_REL",
     }[order]
 
 
 def _store_mnemonic(op: Op) -> str:
     if not op.scoped:
         return "STG"
-    suffix = {"relaxed": "RELAXED", "rel": "REL"}[op.order]
+    suffix = {"relaxed": "RELAXED", "rel": "REL", "seq_cst": "REL"}[op.order]
     return f"STG.{suffix}.{op.scope}"
 
 
 def _load_mnemonic(op: Op) -> str:
     if not op.scoped:
         return "LDG"
-    suffix = {"relaxed": "RELAXED", "acq": "ACQ"}[op.order]
+    suffix = {"relaxed": "RELAXED", "acq": "ACQ", "seq_cst": "ACQ"}[op.order]
     return f"LDG.{suffix}.{op.scope}"
 
 

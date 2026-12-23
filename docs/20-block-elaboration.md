@@ -1082,3 +1082,23 @@ python3 tests/run_l2_sim.py
 python3 tests/run_atomics_sim.py
 python3 tests/run_gpu_mcu_sim.py
 ```
+
+Batch-13 rptmux S3.1/S3.2 (dynamic viewport/scissor, partial render areas,
+1..8 subpasses, partial/multi-rectangle colour resolves, aliasing rejection)
+are ICD command-recording/validation and copyback changes only: they add no
+RTL block, port, configuration or MMIO window, and the free tail
+`0x22d0..0x22ff` plus `0x2a40..0x2a7f` remain unused. S3.3 extends the existing
+ASTC decoder in `AstcDecode.scala`/`TextureUnit.scala` with additive internal
+RGBA16F IDs `64..91` and 8-bit `texFormat` handling; it does not change the
+default block ports or ABI. S3.4 adds the opt-in `TmuPhysicalUnit` module
+(emitted by `TmuGen` as `TmuPhysicalUnit.sv` for the standalone bench and
+synthesized inside `ComputeUnit` only when `physicalTmus=4`; default builds
+instantiate no new module and keep `CU 238` ports). Its private per-TMU arbiter
+evidence bundle is an optional CU output (`physTmuStats`) and is not wired to
+a new host MMIO window; the existing `TMU_SLICE_*` window reports per-slot
+counts. S3.5 adds `sharedHier` configuration (combining the already-present
+shared L0T/L1T and L0I paths) and `TmuGen` emits distinct 8-requester wrappers
+`SharedTextureCache8.sv`, `SharedL0TextureCache8.sv` and
+`SharedL0InstructionCache8.sv` for the standalone scale-out benches while
+preserving the default 4-port SV module names. Exact default/opt-in ABI and
+module-count results are recorded in docs/06 §9.

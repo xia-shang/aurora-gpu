@@ -51,4 +51,40 @@ object TmuGen extends App {
   println(s"[aurora] elaborating TmuSliceUnit (${csl.tmuSlices} slices) -> $out")
   ChiselStage.emitSystemVerilogFile(new TmuSliceUnit(csl),
     Array("--target-dir", out))
+  // G6.9g/rptmux standalone physical 4-TMU/SM sampler replication bench.
+  val cphy = SimConfig().copy(tmuSlices = 4, warpsPerCU = 4,
+    physicalTmus = 4, sharedL1t = false, sharedL0t = false)
+  println(s"[aurora] elaborating TmuPhysicalUnit (4 physical TMUs) -> $out")
+  ChiselStage.emitSystemVerilogFile(new TmuPhysicalUnit(cphy),
+    Array("--target-dir", out))
+  // G6.9g/rptmux scale-out shared hierarchy benches: 8 tagged requesters on
+  // each shared cache (wide 2-CU equivalent), keeping default 4-port benches
+  // and the default top profile unchanged.
+  val cs8 = SimConfig().copy(sharedL1t = true, sharedL1tBytes = 16 * 1024,
+    sharedL1tWays = 2, sharedL1tMshrEntries = 4)
+  ChiselStage.emitSystemVerilogFile(new SharedTextureCache8(cs8),
+    Array("--target-dir", out))
+  val cl08 = SimConfig().copy(sharedL1t = true, sharedL0t = true,
+    sharedL0tBytes = 2 * 1024, sharedL0tWays = 2, sharedL0tMshrEntries = 2)
+  ChiselStage.emitSystemVerilogFile(new SharedL0TextureCache8(cl08),
+    Array("--target-dir", out))
+  val cl0i8 = SimConfig().copy(sharedL0i = true, sharedL0iBytes = 2 * 1024,
+    sharedL0iWays = 2, sharedL0iMshrEntries = 2)
+  ChiselStage.emitSystemVerilogFile(new SharedL0InstructionCache8(cl0i8),
+    Array("--target-dir", out))
+}
+
+/** 8-port scale-out wrappers with distinct SV module names so the default
+  * 4-port standalone benches keep their exact module contract. */
+class SharedTextureCache8(c: AuroraConfig)
+    extends SharedTextureCache(c, 8) {
+  override def desiredName = "SharedTextureCache8"
+}
+class SharedL0TextureCache8(c: AuroraConfig)
+    extends SharedL0TextureCache(c, 8) {
+  override def desiredName = "SharedL0TextureCache8"
+}
+class SharedL0InstructionCache8(c: AuroraConfig)
+    extends SharedL0InstructionCache(c, 8) {
+  override def desiredName = "SharedL0InstructionCache8"
 }

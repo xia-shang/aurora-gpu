@@ -185,6 +185,10 @@ class DrawEngine(c: AuroraConfig) extends Module {
       */
     val boundary = Output(Bool())
     val cursor = Output(new DrawEngineCursor)
+    /** G7.4c scoped mid-DRAW graphics checkpoint: stop at the vertex/raster
+      * (or early-Z) to fragment stage boundary before launching FS. */
+    val preemptReq = Input(Bool())
+    val gfxBoundary = Output(Bool())
 
     val launch = Decoupled(new KernelLaunch(c))
     val wgDone = Flipped(Decoupled(new WgDone))
@@ -305,6 +309,31 @@ class DrawEngine(c: AuroraConfig) extends Module {
     reqReg.ropDepthFunc =/= 3.U &&
     reqReg.ropDepthFunc =/= 6.U &&
     reqReg.ropDepthFunc =/= 7.U
+
+  // G7.4c scoped mid-DRAW graphics checkpoint boundary: after the raster
+  // stage (non-early-Z) or after the early-Z pass (early-Z path), before the
+  // fragment stage launches. The cursor is the fragment-stage resume point.
+  val rasterN = (io.raster.fragCount + 31.U) >> 5
+  val earlyZShaded = io.rop.passed
+  val earlyZN = (earlyZShaded + 31.U) >> 5
+  val gfxRasterBoundary = state === sRasterWait && io.raster.done &&
+    io.raster.fault === 0.U && io.preemptReq && rasterN =/= 0.U &&
+    !earlyZEligible
+  val gfxEarlyZBoundary = state === sEarlyZWait && io.rop.done &&
+    io.rop.fault === 0.U && io.preemptReq && earlyZN =/= 0.U
+  val gfxBoundaryNow = gfxRasterBoundary || gfxEarlyZBoundary
+  io.gfxBoundary := gfxBoundaryNow
+  when(gfxRasterBoundary) {
+    io.cursor.idx := 0.U
+    io.cursor.phase := pFs
+    io.cursor.launchCount := rasterN
+    io.cursor.fragCount := io.raster.fragCount
+  }.elsewhen(gfxEarlyZBoundary) {
+    io.cursor.idx := 0.U
+    io.cursor.phase := pFs
+    io.cursor.launchCount := earlyZN
+    io.cursor.fragCount := earlyZShaded
+  }
 
   // ------------------------------------------------------------------- FSM
   doneReg := false.B

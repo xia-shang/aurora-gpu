@@ -55,6 +55,21 @@ class AuroraMemPort(c: AuroraConfig) extends Bundle {
   val resp = Flipped(Decoupled(new AuroraMemResp(c)))
 }
 
+/** S5.4 opt-in write-back L1D evidence counters (present only when
+  * `AuroraConfig.l1WriteBack` is enabled; default CU/L1 block ABI unchanged). */
+class L1WbStats extends Bundle {
+  val writeHits = UInt(32.W)
+  val dirtySectors = UInt(32.W)
+  val evictionWritebacks = UInt(32.W)
+  val evictionSectors = UInt(32.W)
+  val flushWritebacks = UInt(32.W)
+  val flushSectors = UInt(32.W)
+  val writebackReqs = UInt(32.W)
+  val writebackBytes = UInt(32.W)
+  val flushCount = UInt(32.W)
+  val dirtyLineCount = UInt(32.W)
+}
+
 /** L1D access used by the SIMT load/store unit.
   *
   * Word mode (`line=false`, the default) is the original contract: `addr` is
@@ -80,6 +95,10 @@ class L1Req(c: AuroraConfig) extends Bundle {
   val atomicData = UInt(64.W)
   val atomicCmp = UInt(64.W)
   val atomicSigned = Bool()
+  /** S5.3 shader in-instruction cache-policy sideband (0 inherit, 1 default,
+    * 2 evict-first, 3 no-allocate; 4..7 reserved and faulted before issue in
+    * the opt-in shaderCachePolicy profile). */
+  val cachePolicy = UInt(3.W)
 }
 
 class L1Resp(c: AuroraConfig) extends Bundle {

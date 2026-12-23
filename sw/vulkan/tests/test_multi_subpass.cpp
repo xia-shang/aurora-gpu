@@ -1232,18 +1232,18 @@ bool test_validation(GfxContext& ctx) {
     rpi.pAttachments = atts;
     rpi.pSubpasses = good_subs;
 
-    // Nine (more than four) subpasses rejected.
+    // Nine (more than eight) subpasses rejected.
     {
-        VkSubpassDescription subs5[5]{};
-        for (auto& s : subs5) {
+        VkSubpassDescription subs9[9]{};
+        for (auto& s : subs9) {
             s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
             s.colorAttachmentCount = 1;
             s.pColorAttachments = &c0;
         }
         rpi.attachmentCount = 4;
-        rpi.subpassCount = 5;
-        rpi.pSubpasses = subs5;
-        expect_rp_fail(ctx, rpi, "5 subpasses rejected");
+        rpi.subpassCount = 9;
+        rpi.pSubpasses = subs9;
+        expect_rp_fail(ctx, rpi, "9 subpasses rejected");
     }
     // Zero colour attachments in a subpass rejected.
     {
@@ -1867,6 +1867,47 @@ bool test_validation(GfxContext& ctx) {
                "wrong-layout input attachment descriptor draw rejected");
         if (sr == VK_SUCCESS) vkQueueWaitIdle(ctx.queue);
         vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    }
+    // G6.9g.4: aliased framebuffer attachments (same image in two slots)
+    // are rejected loudly at framebuffer creation.
+    {
+        VkAttachmentDescription alias_atts[2] = {
+            color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_SAMPLE_COUNT_1_BIT),
+            color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_SAMPLE_COUNT_1_BIT),
+        };
+        VkAttachmentReference ac0{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference ac1{
+            1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference acs[2] = {ac0, ac1};
+        VkSubpassDescription asub{};
+        asub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        asub.colorAttachmentCount = 2;
+        asub.pColorAttachments = acs;
+        VkRenderPassCreateInfo arpi{};
+        arpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        arpi.attachmentCount = 2;
+        arpi.pAttachments = alias_atts;
+        arpi.subpassCount = 1;
+        arpi.pSubpasses = &asub;
+        VkRenderPass alias_rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(ctx.device, &arpi, nullptr, &alias_rp));
+        VkImageView alias_views[2] = {m.att[0].view, m.att[0].view};
+        VkFramebufferCreateInfo afbi{};
+        afbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        afbi.renderPass = alias_rp;
+        afbi.attachmentCount = 2;
+        afbi.pAttachments = alias_views;
+        afbi.width = kW;
+        afbi.height = kH;
+        afbi.layers = 1;
+        VkFramebuffer alias_fb = VK_NULL_HANDLE;
+        EXPECT(vkCreateFramebuffer(ctx.device, &afbi, nullptr, &alias_fb) !=
+                   VK_SUCCESS && alias_fb == VK_NULL_HANDLE,
+               "aliased framebuffer attachment image rejected loudly");
+        vkDestroyRenderPass(ctx.device, alias_rp, nullptr);
     }
     return true;
 }

@@ -798,6 +798,29 @@ cycles, early-Z on with 980 ez cycles and 1 Hi-Z tile; subpass 1 input
 attachment: raster 1,943 / FS 2,025 / ROP 917 cycles, early-Z off), plus
 917-cycle clear ROP jobs.
 
+Batch-13 rptmux S3.1–S3.5 keeps the MMIO map unchanged (no new window; free
+`0x2a40..0x2a7f` untouched). Dynamic viewport/scissor, partial render areas,
+1..8 subpasses, inherited secondary render area/viewport/scissor, partial
+multi-rectangle resolves and aliasing checks (S3.1/S3.2) add no ROP/CP draw
+command or register; partial RTL resolves use the existing ROP resolve job
+into a scratch destination plus exact rectangle copyback. S3.3 adds additive
+internal ASTC HDR RGBA16F descriptor IDs `64..77` (2D) and `78..91` (2D-slice
+volumes) with exact integer-LNS→binary16 conversion in the shared
+Python/RefBackend/RTL decoder; nearest-only 2D/volume `TEX`/`TLD` restrictions
+apply and BC6H/BC7 IDs `92..95` plus true 3D ASTC blocks remain loud
+rejections. S3.4 (`AURORA_PHYS_TMU=4`) adds four independent physical
+`TextureUnit` samplers with private caches and a deterministic round-robin
+single-outstanding memory arbiter; it reuses the existing `TMU_SLICE_*`
+window (`0x2160..0x21bf`) for per-TMU request/response/texel/fault/stall
+counters (slot `i` == physical TMU `i`) and exposes arbiter
+grant/wait/contention/starvation/max-wait-age evidence through the optional
+`physTmuStats` CU output used by the standalone bench rather than a new host
+window. S3.5 adds `AURORA_SHARED_HIER=1` for the combined shared L0T/L1T +
+L0I hierarchy and 8-requester cache wrappers with the default 4-port modules
+unchanged. Exact measured standalone/physical/scale-out numbers and default
+contract proofs are in docs/06 §9; these opt-in profiles are isolated from the
+default build directories and default smoke/G3/L1/L2/timing contracts.
+
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, `0x15ec..0x15fc`, G6.3)
 
 The ROP's test-only early-Z pass has its own control/counter window. It sits at
@@ -2834,3 +2857,35 @@ integrated differential `tests/run_policy_hint_sim.py`.
 Limits: bounded master-request emission only; no shader ISA/compiler
 instruction encoding or per-command descriptor policy field, no new L1 hint
 path, and no claim about silicon bandwidth.
+
+### 3.29 S5.x coarse memfabric evidence/control window (`0x2ac0..0x2aff`)
+
+The disjoint 16-word `FABRIC_*` window is populated only by the opt-in
+`AuroraConfig.memFabric` / `AURORA_MEMFABRIC=1` profile; default builds read
+zero and ignore writes. It is the assigned free reservation `0x2ac0..0x2aff`
+(end `0x2b00`), disjoint from L2X/MEMCTL/MEMHINT/COH_IO and all earlier
+windows (`tests/test_host_regs.py`).
+
+| Offset | Name | R/W | Meaning |
+|---|---|---|---|
+| `0x2ac0` | `FABRIC_CAP` | RO | `[4:0]` five slice-built flags, `[11:8]` version 1; value `0x0000011f` |
+| `0x2ac4` | `FABRIC_CTL` | RW | bit0 fabric snoop mode, bit1 general class-2 compression enable (reset = build flag), bit2 clear sticky fault/meta-fault W1P, bit3 inject metadata parity fault at `FABRIC_COMP_ADDR` W1P; `[31:4]` reserved reject; read bit2 = sticky control fault |
+| `0x2ac8` | `FABRIC_STATUS` | RO | bit0 MEMCTL busy, bit1 refresh active, `[7:4]` open-row mask, bit8 snoop active, bit9 L1 write-back built, bit10 fabric mode, bit16 sticky fabric fault |
+| `0x2acc` | `FABRIC_FAULTS` | RO | rejected FABRIC control writes + compressed metadata faults |
+| `0x2ad0` | `FABRIC_LAST` | RO | last rejected raw control word |
+| `0x2ad4` | `FABRIC_SNOOP_ADDR_LO` | RW | snoop line address `[31:0]` |
+| `0x2ad8` | `FABRIC_SNOOP_ADDR_HI` | RW | snoop line address `[39:32]`; `[31:8]` reserved reject |
+| `0x2adc` | `FABRIC_MEMCTL_PACK` | RO | `[7:0]` peak outstanding, `[15:8]` max queue, `[23:16]` reordered grants low8, `[31:24]` fairness picks low8 |
+| `0x2ae0` | `FABRIC_MEMCTL_BANK_WAIT` | RO | cycles requests waited on a busy bank |
+| `0x2ae4` | `FABRIC_SNOOPS` | RO | clean fabric SNOOP commands completed |
+| `0x2ae8` | `FABRIC_POLICY_EMITS` | RO | L2 sideband-carrying requests (mirrors shader policy emission in this profile) |
+| `0x2aec` | `FABRIC_L1_WRITEBACKS` | RO | summed L1D writeback requests (all CUs) |
+| `0x2af0` | `FABRIC_L1_EVICTIONS` | RO | summed dirty L1D eviction writebacks |
+| `0x2af4` | `FABRIC_COMP_GENERAL` | RO | general class-2 compressed writes absorbed by the sidecar |
+| `0x2af8` | `FABRIC_COMP_FAULTS` | RO | compressed-backing metadata corruption faults |
+| `0x2afc` | `FABRIC_COMP_ADDR` | RW | metadata-injection target address low 32 bits |
+
+All other controls use the existing windows: `MEMCTL_*` (S5.1 capability
+`[27:24]=4`), `COH_IO_*` (S5.2 cmd 3 SNOOP in fabric mode and `FABRIC_SNOOPS`),
+`L2X_*` (sideband/compressed counters), `L2_POLICY_CTL`, `L2_ECC_*` and
+`MEMHINT_*` remain the evidence surfaces; no existing window is redefined.

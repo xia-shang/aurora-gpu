@@ -2027,13 +2027,15 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 77 or 60 <= fmt <= 63:
+        if fmt > 91 or 60 <= fmt <= 63:
+            extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
+                     if 92 <= fmt <= 95 else "")
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
-                         "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
-                         "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
-                         "ASTC 2D footprints=16..59; 60..63 reserved; ASTC "
-                         "HDR RGBA16F=64..77)")
+                         f"TEX format {fmt} is not supported{extra} "
+                         "(RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, R8/R16/D16/"
+                         "D32, ASTC LDR 16..59, ASTC HDR RGBA16F 2D 64..77, "
+                         "ASTC HDR RGBA16F 2D-slice volumes 78..91; "
+                         "60..63 reserved)")
         if hdr_profile and (not astc_fmt or (fmt & 1) != 0):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR-profile flag requires an even (UNORM) "
@@ -2041,9 +2043,15 @@ class _Sim:
         if volume and hdr_profile:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR profile is not supported for volumes")
-        if volume and astc_hdr_f16:
-            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX ASTC HDR RGBA16F is not supported for volumes")
+        if astc_hdr_f16:
+            if volume and not astc.is_astc_hdr_f16_volume(fmt):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F volumes require additive "
+                             "volume IDs 78..91")
+            if not volume and astc.is_astc_hdr_f16_volume(fmt):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F volume IDs 78..91 require "
+                             "the volume flag")
         row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
@@ -2091,16 +2099,26 @@ class _Sim:
             if (filt != 0 or (flags & ((1 << 0) | (1 << 1) |
                                        (1 << 6) | (1 << 7) | (1 << 27) |
                                        (1 << 31))) != 0 or
-                    mips > 1 or txl or grad or aniso_code != 0 or
+                    mips > 1 or txl or aniso_code != 0 or
                     layer_count_raw != 0):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX ASTC HDR RGBA16F needs nearest filtering, "
-                             "one mip level, 2D TEX/TLD only and no "
+                             "one mip level, 2D TEX/TEX.GRAD/TLD only and no "
                              "sRGB/compare/aniso/profile/array/cube flags")
         if mip_stride != 0 and mip_stride % 4 != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
+        if astc_hdr_f16:
+            if (filt != 0 or mips > 1 or txl or grad or aniso_code != 0 or
+                    (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
+                              (1 << 27) | (1 << 31))) != 0 or
+                    (not volume and layer_count_raw != 0)):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX ASTC HDR RGBA16F needs nearest filtering, "
+                             "one mip level, 2D/volume TEX/TLD only and no "
+                             "sRGB/trilinear/compare/aniso/array/cube/profile "
+                             "flags")
         # Bits 28..30 (volume flag + W address mode) are valid only for
         # volume descriptors; bit 31 is the bounded ASTC HDR-profile selector
         # validated above.  Older descriptors keep the strict 0..27 contract.
@@ -2119,15 +2137,19 @@ class _Sim:
                              "TEX volume descriptors cannot be arrayed or "
                              "cube")
             if compressed:
-                if not astc_fmt:
-                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                                 "TEX 3D BC compressed formats are not "
-                                 "supported (only bounded 2D-slice ASTC "
-                                 "volumes)")
-                if not astc.is_volume_format(fmt):
+                if astc_hdr_f16:
+                    if not astc.is_astc_hdr_f16_volume(fmt):
+                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                     "TEX ASTC HDR RGBA16F volumes require "
+                                     "IDs 78..91")
+                elif astc_fmt and not astc.is_volume_format(fmt):
                     raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                                  f"TEX ASTC volume footprint {fmt} is not a "
                                  "standard 2D footprint (16..43 UNORM/sRGB)")
+                if not astc_fmt and not bc.is_compressed(fmt):
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"TEX volume compressed format {fmt} is not "
+                                 "supported")
             if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"TEX 3D depth {layer_count_raw} is outside "
@@ -2292,6 +2314,15 @@ class _Sim:
                         f"TEX mip {i} block ({x // bw},{y // bh}) is outside "
                         "memory", lane)
                 rawblk = bytes(self.memory[addr:addr + bs])
+                if astc_hdr_f16:
+                    try:
+                        return astc.decode_hdr_f16(
+                            fmt, rawblk, x % bw, y % bh, volume=volume)
+                    except astc.AstcError as exc:
+                        raise _Fault(
+                            FaultCode.ILLEGAL_INSTRUCTION,
+                            f"ASTC HDR RGBA16F block at mip {i} "
+                            f"({x // bw},{y // bh}): {exc}", lane)
                 if astc_fmt:
                     try:
                         return astc.decode(fmt, rawblk, x % bw, y % bh,
@@ -2971,7 +3002,10 @@ class _Sim:
                         c = aniso_level(mip, qu, qv, lane, layer,
                                         ellipse_en, aniso_cos, aniso_sin,
                                         aniso_uv, aniso_w, qw)
-                    out = [encode(v) for v in c]
+                    if astc_hdr_f16:
+                        out = [astc.half_to_f32_bits(v) for v in c]
+                    else:
+                        out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])
 

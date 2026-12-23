@@ -271,7 +271,11 @@ python3 tests/cts/run_cts.py --backend all --out build/cts/all
 external checkout path as a last resort
 (`external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk`), but an
 explicit `--deqp`/`DEQP_VK_BIN` is authoritative: a typo is a SKIP, not a
-silent fallback to another CTS build. `--deqp-arg` forwards an extra option to
+silent fallback to another CTS build.  When no binary is supplied the report
+records `external_blocker = {dependency: DEQP_VK_BIN, status:
+external-blocked, conformance_claim: false}` and exits 77; every report also
+carries top-level `conformance_claim: false` because this is a tracked subset
+harness, never a full conformance verdict. `--deqp-arg` forwards an extra option to
 the pinned binary; the default invocation enables validation, the watchdog and
 the crash handler. If the pinned build does not accept one of those options,
 the run is a FAIL, not a silently narrowed command.
@@ -314,9 +318,9 @@ matches, unexpected passes and validation errors.
 
 | Item | Current |
 |---|---|
-| dEQP-VK binary | not present in this environment; not downloaded by the gate |
+| dEQP-VK binary | not present in this environment; not downloaded by the gate; `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
 | CTS harness | `tests/cts/run_cts.py`; tracked 43 cases (22 host, 21 sim); self-test passes with the fake stub |
-| CTS result | **none**; no pass/fail is claimed |
+| CTS result | **none**; explicit external-blocked record `external_blocker.dependency=DEQP_VK_BIN`, `status=external-blocked`, `conformance_claim=false`; no pass/fail/conformance claim |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
 | CTest | 69 entries (34 skip without `aurora_sim`/`DEQP_VK_BIN`): host/API/compute/graphics/texture rows pass, the RTL rows pass on the simulator (including the G6.6g `texture_integer_rtl` integer-sampled-image row), and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` |

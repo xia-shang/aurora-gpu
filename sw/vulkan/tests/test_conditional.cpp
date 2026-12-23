@@ -109,8 +109,8 @@ struct Ctx {
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(cond_query.conditionalRendering == VK_TRUE,
                "conditionalRendering feature advertised");
-        EXPECT(cond_query.inheritedConditionalRendering == VK_FALSE,
-               "inheritedConditionalRendering is not advertised");
+        EXPECT(cond_query.inheritedConditionalRendering == VK_TRUE,
+               "inheritedConditionalRendering is advertised (Batch 14 P1)");
 
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
@@ -561,9 +561,12 @@ bool test_device_rejections(Ctx& ctx) {
     dci.enabledExtensionCount = 1;
     dci.ppEnabledExtensionNames = exts;
     cond.inheritedConditionalRendering = VK_TRUE;
-    EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &dev) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "inheritedConditionalRendering is refused");
+    EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &dev) == VK_SUCCESS,
+           "inheritedConditionalRendering accepted with the extension");
+    if (dev) {
+        vkDestroyDevice(dev, nullptr);
+        dev = VK_NULL_HANDLE;
+    }
     cond.inheritedConditionalRendering = VK_FALSE;
     return true;
 }

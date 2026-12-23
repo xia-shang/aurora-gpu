@@ -686,6 +686,9 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   /** G6.6s opt-in multi-slice texture requester evidence. */
   val tmuSliceStats =
     if (c.tmuSlices > 1) Some(Output(new TmuSliceSchedStats(c))) else None
+  /** G6.9g/rptmux physical 4-TMU/SM memory-arbitration evidence. */
+  val physTmuStats =
+    if (c.physicalTmus > 1) Some(Output(new TmuPhysicalArbStats)) else None
   val clockCount = Input(UInt(64.W))
   /** Lane-coalescer enable, broadcast from the host CSR file. */
   val coalesceEn = Input(Bool())
@@ -724,6 +727,8 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
     * the texture cache; the default CU port list is unchanged. */
   val cohInvalidate = if (c.cohIo) Some(Input(Bool())) else None
   val cohAck = if (c.cohIo) Some(Output(Bool())) else None
+  /** S5.4 opt-in write-back L1D evidence (ports only with l1WriteBack). */
+  val l1WbStats = if (c.l1WriteBack) Some(Output(new L1WbStats)) else None
   /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
   val kernelId = Input(UInt(8.W))
   /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */

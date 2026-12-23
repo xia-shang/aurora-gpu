@@ -182,10 +182,14 @@ class L1D(c: AuroraConfig) extends Module {
     val mem = new AuroraMemPort(c)
     val perfClear = Input(Bool())
     /** Drop every line and block an in-flight pre-flush fill from
-      * re-validating. The L1D is write-through, so a flush never loses data;
-      * G4.3 uses it as the L1 half of a GPU-scope fence (non-coherent L1Ds are
-      * invalidated at the GPU point of coherence). */
+      * re-validating. The L1D is write-through by default, so a flush never
+      * loses data; with the opt-in `l1WriteBack` option the flush drains dirty
+      * lines through the memory port first and asserts `flushDone`. */
     val flush = Input(Bool())
+    /** S5.4 write-back option status/completion (ports only in opt-in mode). */
+    val flushBusy = if (c.l1WriteBack) Some(Output(Bool())) else None
+    val flushDone = if (c.l1WriteBack) Some(Output(Bool())) else None
+    val wbStats = if (c.l1WriteBack) Some(Output(new L1WbStats)) else None
     /** Cycle-accurate L1D traffic counters for the perf window (docs/perf.md).
       * `readHits` counts read requests that hit; a write hit is still
       * write-through and is counted as a memory request, not as a read hit. */
@@ -322,6 +326,7 @@ class L1D(c: AuroraConfig) extends Module {
     val atomicData = UInt(64.W)
     val atomicCmp = UInt(64.W)
     val atomicSigned = Bool()
+    val cachePolicy = UInt(3.W)
   }
   class ReplyEntry extends Bundle {
     val valid = Bool()
@@ -351,15 +356,62 @@ class L1D(c: AuroraConfig) extends Module {
   // One LRU bit per set: the way to evict on the next allocation. A hit/refresh
   // points it at the other way.
   val lru = RegInit(VecInit(Seq.fill(sets)(0.U(wayBits.W))))
+  // S5.4 opt-in write-back dirty tracking: one dirty bit per 32 B sector.
+  // Remains all-zero in the default write-through build.
+  val dirtyMask = RegInit(VecInit(Seq.fill(sets)(VecInit(
+    Seq.fill(ways)(0.U(sectors.W))))))
   val mshrs = RegInit(VecInit(Seq.fill(mshrEntries)(
     0.U.asTypeOf(new MshrEntry))))
+
+  // S5.4 write-back state: pending write-hit merge, dirty victim writeback,
+  // and flush scan/writeback FSM. All of these are gated by c.l1WriteBack so
+  // the default write-through build keeps its exact cycle behavior.
+  val wbPending = RegInit(false.B)
+  val wbReq = RegInit(0.U.asTypeOf(new L1Req(c)))
+  val wbIdx = RegInit(0.U(idxBits.W))
+  val wbWay = RegInit(0.U(wayBits.W))
+  // Dirty line writer used for dirty victim eviction and for atomic/store
+  // forwarding on a line that still holds dirty sectors.
+  val vicActive = RegInit(false.B)
+  val vicStage = RegInit(0.U(1.W)) // 0 read wait, 1 emit writeback beats
+  val vicSet = RegInit(0.U(idxBits.W))
+  val vicWay = RegInit(0.U(wayBits.W))
+  val vicDirty = RegInit(0.U(sectors.W))
+  val vicLineAddr = RegInit(0.U(c.addrBits.W))
+  val vicBeatMask = RegInit(0.U(2.W))
+  val vicData = RegInit(0.U(lineBits.W))
+  val vicForFlush = RegInit(false.B)
+  // Flush FSM: latches a flush pulse, waits for in-flight fills/ops to drain,
+  // scans the array writing back every dirty line, then pulses flushDone.
+  val wbFlushActive = RegInit(false.B)
+  val wbFlushPending = RegInit(false.B)
+  val wbFlushState = RegInit(0.U(3.W)) // 0 idle,1 waitDrain,2 scan,3 readWait,4 emit,5 drainOps,6 done
+  val wbFlushIdx = RegInit(0.U((idxBits + wayBits + 1).W))
+  val wbFlushData = RegInit(0.U(lineBits.W))
+  val wbFlushDirty = RegInit(0.U(sectors.W))
+  val wbFlushBeatMask = RegInit(0.U(2.W))
+  val wbFlushAddr = RegInit(0.U(c.addrBits.W))
+  val wbFlushSet = RegInit(0.U(idxBits.W))
+  val wbFlushWay = RegInit(0.U(wayBits.W))
+  val wbFlushDoneReg = RegInit(false.B)
+  val wbMemPending = RegInit(0.U(4.W))
+  val wbWriteHitCnt = RegInit(0.U(32.W))
+  val wbDirtySectorCnt = RegInit(0.U(32.W))
+  val wbEvictCnt = RegInit(0.U(32.W))
+  val wbEvictSectorCnt = RegInit(0.U(32.W))
+  val wbFlushCnt = RegInit(0.U(32.W))
+  val wbFlushSectorCnt = RegInit(0.U(32.W))
+  val wbReqCnt = RegInit(0.U(32.W))
+  val wbBytesCnt = RegInit(0.U(32.W))
+  val wbFlushDoneCnt = RegInit(0.U(32.W))
 
   // Request queue. Flow-through so an empty queue adds no accept latency.
   val reqQ = Module(new Queue(new L1Req(c), reqDepth, flow = true,
     hasFlush = false))
-  reqQ.io.enq.valid := io.req.valid
+  val wbFlushBlock = c.l1WriteBack.B && (wbFlushActive || io.flush)
+  reqQ.io.enq.valid := io.req.valid && !wbFlushBlock
   reqQ.io.enq.bits := io.req.bits
-  io.req.ready := reqQ.io.enq.ready
+  io.req.ready := reqQ.io.enq.ready && !wbFlushBlock
 
   // Reply queue: in-order return, out-of-order completion.
   val replyValid = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
@@ -464,6 +516,22 @@ class L1D(c: AuroraConfig) extends Module {
   val anyHit = anyHitWayVec.asUInt.orR
   val anyHitWay = PriorityEncoder(anyHitWayVec)
 
+  // S5.4 write-back helpers: touched-sector mask and hit classification.
+  val wbTouchMaskReq = if (c.l1WriteBack) {
+    Mux(req.line,
+      if (is128) lineStrobeSectorMask(req.addr, req.lineStrb)
+      else strobeSectorMask(req.lineStrb),
+      Mux(req.atomic,
+        Mux(req.atomicSize === 3.U,
+          addrSectorMask(req.addr) | addrSectorMask(req.addr + 7.U),
+          addrSectorMask(req.addr)),
+        reqSectorMask))
+  } else 0.U(sectors.W)
+  val wbWriteHit = c.l1WriteBack.B && req.write && !req.atomic && anyHit &&
+    ((wbTouchMaskReq & ~validMask(reqIdx)(anyHitWay)) === 0.U)
+  val wbDirtyHit = c.l1WriteBack.B && anyHit && !wbWriteHit &&
+    (req.atomic || req.write) && dirtyMask(reqIdx)(anyHitWay).orR
+
   // ------------------------------------------------------------- MSHR view
   val mshrAnyValid = VecInit(mshrs.map(_.valid)).asUInt.orR
   val mshrFreeVec = VecInit(mshrs.map(m => !m.valid))
@@ -491,7 +559,9 @@ class L1D(c: AuroraConfig) extends Module {
   def wayReserved(w: Int): Bool =
     VecInit((0 until mshrEntries).map { m =>
       mshrs(m).valid && (mshrs(m).set === reqIdx) && (mshrs(m).way === w.U)
-    }).asUInt.orR
+    }).asUInt.orR ||
+      (c.l1WriteBack.B && vicActive && (vicSet === reqIdx) &&
+        (vicWay === w.U))
   val victimInvalid = VecInit((0 until ways).map { w =>
     !wayReserved(w) && (validMask(reqIdx)(w) === 0.U)
   })
@@ -526,7 +596,8 @@ class L1D(c: AuroraConfig) extends Module {
   val memRespBusy = if (c.l2Pipe) memRespFire else io.mem.resp.valid
   val hitPending = RegInit(false.B)
   val hitReply = RegInit(0.U.asTypeOf(new ReplyEntry))
-  val reqPresent = reqQ.io.deq.valid && !hitPending && !memRespBusy
+  val reqPresent = reqQ.io.deq.valid && !hitPending && !wbPending &&
+    !memRespBusy && !(c.l1WriteBack.B && (vicActive || wbFlushActive))
   val reqIsRead = !req.write && !req.atomic
   val isReadHit = reqIsRead && readHit
   val needMshr = reqIsRead && !readHit && !mshrMerge
@@ -538,7 +609,13 @@ class L1D(c: AuroraConfig) extends Module {
     else false.B
   val canProcess = reqPresent && replySpace && !replyPop && !followStall
   val canEnqOp = opQ.io.enq.ready
-  val canAlloc = needMshr && mshrFree && targetAvailable && canEnqOp
+  val victimDirtyNow = if (c.l1WriteBack)
+    dirtyMask(reqIdx)(sectorTargetWay) else 0.U(sectors.W)
+  val needVictimWb = c.l1WriteBack.B && needMshr && !mshrMerge &&
+    targetAvailable && !sectorExisting && victimWasValid &&
+    victimDirtyNow.orR && canEnqOp
+  val canAlloc = needMshr && mshrFree && targetAvailable && canEnqOp &&
+    !needVictimWb
 
   // Single synchronous data-array read port. Only a hit uses it; the result is
   // consumed in the following cycle when the hit reply is pushed.
@@ -547,6 +624,62 @@ class L1D(c: AuroraConfig) extends Module {
     readAddr := reqIdx * ways.U + readHitWay
   }
   val rdata = data.read(readAddr)
+  val rdataLine = rdata.asUInt
+
+  // S5.4 write-hit merge wires (computed from the registered request and the
+  // synchronous data-array read result of the previous cycle).
+  val wbByteOff = wbReq.addr(offBits - 1, 0)
+  val wbDataWide: UInt = if (is128) {
+    Mux(wbReq.line,
+      Mux(wbReq.addr(beatOffBits),
+        Cat(wbReq.lineData, 0.U((lineBits - c.dataBits).W)),
+        Cat(0.U((lineBits - c.dataBits).W), wbReq.lineData)),
+      (wbReq.data.pad(lineBits) << (wbByteOff * 8.U))(lineBits - 1, 0))
+  } else {
+    Mux(wbReq.line, wbReq.lineData,
+      (wbReq.data.pad(lineBits) << (wbByteOff * 8.U))(lineBits - 1, 0))
+  }
+  val wbStrbWide: UInt = if (is128) {
+    Mux(wbReq.line,
+      Mux(wbReq.addr(beatOffBits),
+        Cat(wbReq.lineStrb, 0.U((lineBytes / 2).W)),
+        Cat(0.U((lineBytes / 2).W), wbReq.lineStrb)),
+      (wbReq.strb.pad(lineBytes) << wbByteOff)(lineBytes - 1, 0))
+  } else {
+    Mux(wbReq.line, wbReq.lineStrb,
+      (wbReq.strb.pad(lineBytes) << wbByteOff)(lineBytes - 1, 0))
+  }
+  val wbMerged: UInt = Cat(Seq.tabulate(words) { w =>
+    Cat(Seq.tabulate(4) { b =>
+      val i = w * 4 + b
+      Mux(wbStrbWide(i), wbDataWide(8 * i + 7, 8 * i),
+        rdataLine(8 * i + 7, 8 * i))
+    }.reverse)
+  }.reverse)
+  val wbTouchMaskWide: UInt = VecInit(Seq.tabulate(sectors) { sec =>
+    wbStrbWide((sec + 1) * sectorBytes - 1, sec * sectorBytes).orR
+  }).asUInt
+  val wbPush = wbPending && replySpace && !replyPop && !memRespBusy
+
+  // Helper to launch a dirty-line writeback (victim eviction or dirty
+  // store/atomic forwarding). The reads/writes are registered and serialized
+  // with the request worker by `vicActive`.
+  def startVictimWb(setIdx: UInt, wayIdx: UInt, dirty: UInt,
+                    lineAddr: UInt): Unit = {
+    val lowDirty = if (sectors >= 2) dirty(1, 0).orR else false.B
+    val highDirty = if (is128) dirty(3, 2).orR else false.B
+    vicActive := true.B
+    vicStage := 0.U
+    vicSet := setIdx
+    vicWay := wayIdx
+    vicDirty := dirty
+    vicLineAddr := lineAddr
+    vicBeatMask := (if (is128) Cat(highDirty, lowDirty)
+      else Cat(0.U(1.W), lowDirty))
+    vicData := 0.U
+    vicForFlush := false.B
+    readAddr := (setIdx * ways.U + wayIdx)
+  }
 
   // Combinational template for the reply produced by this cycle's worker.
   val curReply = WireDefault(0.U.asTypeOf(new ReplyEntry))
@@ -566,10 +699,26 @@ class L1D(c: AuroraConfig) extends Module {
       lru(reqIdx) := Mux(readHitWay === 0.U, 1.U, 0.U)
       hitPending := true.B
       reqPop := true.B
+    }.elsewhen(c.l1WriteBack.B && req.write && !req.atomic && wbWriteHit) {
+      // S5.4 write-back write hit: read the line, merge bytes and mark the
+      // touched sectors dirty next cycle; no external memory request.
+      readAddr := reqIdx * ways.U + anyHitWay
+      wbReq := req
+      wbIdx := reqIdx
+      wbWay := anyHitWay
+      wbPending := true.B
+      wbWriteHitCnt := wbWriteHitCnt + 1.U
+      lru(reqIdx) := Mux(anyHitWay === 0.U, 1.U, 0.U)
+      reqPop := true.B
     }.elsewhen(reqIsRead) {
       // Read miss: merge into an existing fill or allocate a new MSHR. The
       // reply is pushed below and marked ready when the fill returns.
-      when(mshrMerge || canAlloc) {
+      when(needVictimWb) {
+        val victimLineAddr = Cat(tags(reqIdx)(sectorTargetWay), reqIdx,
+          0.U(offBits.W))
+        startVictimWb(reqIdx, sectorTargetWay, victimDirtyNow,
+          victimLineAddr)
+      }.elsewhen(mshrMerge || canAlloc) {
         val target = Mux(mshrMerge, mshrMergeIdx, mshrFreeIdx)
         when(!mshrMerge) {
           // Reserve the victim way immediately so a second miss in the set
@@ -625,6 +774,7 @@ class L1D(c: AuroraConfig) extends Module {
           opQ.io.enq.bits.atomicData := 0.U
           opQ.io.enq.bits.atomicCmp := 0.U
           opQ.io.enq.bits.atomicSigned := false.B
+          opQ.io.enq.bits.cachePolicy := req.cachePolicy
         }.otherwise {
           if (is128) {
             mshrs(target).sectorMask := mshrs(target).sectorMask | reqSectorMask
@@ -642,8 +792,13 @@ class L1D(c: AuroraConfig) extends Module {
       }
     }.otherwise {
       // Write-through store or uncached atomic: invalidate the line and any
-      // in-flight fill for it, then enqueue the external operation.
-      when(canEnqOp) {
+      // in-flight fill for it, then enqueue the external operation. In
+      // write-back mode a line holding dirty sectors is written back first.
+      when(c.l1WriteBack.B && wbDirtyHit) {
+        val hitLineAddr = Cat(tags(reqIdx)(anyHitWay), reqIdx, 0.U(offBits.W))
+        startVictimWb(reqIdx, anyHitWay, dirtyMask(reqIdx)(anyHitWay),
+          hitLineAddr)
+      }.elsewhen(canEnqOp) {
         val writeTouchMask128 = if (is128) {
           Mux(req.line, lineStrobeSectorMask(req.addr, req.lineStrb),
             Mux(req.atomic,
@@ -659,6 +814,8 @@ class L1D(c: AuroraConfig) extends Module {
           when(anyHit) {
             validMask(reqIdx)(anyHitWay) :=
               validMask(reqIdx)(anyHitWay) & ~writeTouchMask128
+            dirtyMask(reqIdx)(anyHitWay) :=
+              dirtyMask(reqIdx)(anyHitWay) & ~writeTouchMask128
           }
           for (m <- 0 until mshrEntries) {
             when(mshrs(m).valid && (mshrs(m).lineAddr === reqLineAddr)) {
@@ -676,6 +833,8 @@ class L1D(c: AuroraConfig) extends Module {
           when(anyHit) {
             validMask(reqIdx)(anyHitWay) :=
               validMask(reqIdx)(anyHitWay) & ~touchMask
+            dirtyMask(reqIdx)(anyHitWay) :=
+              dirtyMask(reqIdx)(anyHitWay) & ~touchMask
           }
           for (m <- 0 until mshrEntries) {
             when(mshrs(m).valid && (mshrs(m).lineAddr === reqLineAddr)) {
@@ -684,7 +843,10 @@ class L1D(c: AuroraConfig) extends Module {
             }
           }
         } else {
-          when(anyHit) { validMask(reqIdx)(anyHitWay) := 0.U }
+          when(anyHit) {
+            validMask(reqIdx)(anyHitWay) := 0.U
+            dirtyMask(reqIdx)(anyHitWay) := 0.U
+          }
           for (m <- 0 until mshrEntries) {
             when(mshrs(m).valid && (mshrs(m).lineAddr === reqLineAddr)) {
               mshrs(m).poisoned := true.B
@@ -707,6 +869,7 @@ class L1D(c: AuroraConfig) extends Module {
         opQ.io.enq.bits.atomicData := req.atomicData
         opQ.io.enq.bits.atomicCmp := req.atomicCmp
         opQ.io.enq.bits.atomicSigned := req.atomicSigned
+        opQ.io.enq.bits.cachePolicy := req.cachePolicy
         curReply.valid := true.B
         curReply.line := req.line
         curReply.wordIdx := reqWordIdx
@@ -727,7 +890,8 @@ class L1D(c: AuroraConfig) extends Module {
     // opQ is full. Do not enqueue a follow-up beat in the same cycle as a
     // memory response so the response's received/issued update has a single
     // writer per MSHR register.
-    when(pendingBeatAny && !memRespBusy && opQ.io.enq.ready) {
+    when(pendingBeatAny && !memRespBusy && opQ.io.enq.ready &&
+         !(c.l1WriteBack.B && (vicActive || wbFlushActive))) {
       opQ.io.enq.valid := true.B
       opQ.io.enq.bits := 0.U.asTypeOf(new MemOp)
       opQ.io.enq.bits.kind := 0.U
@@ -741,7 +905,8 @@ class L1D(c: AuroraConfig) extends Module {
   } else if (c.sectorFill) {
     // Follow-up fill for sectors that arrived after the in-flight fill was
     // issued. Bound: at most one replay op waits in opQ per MSHR.
-    when(replayAny && opQ.io.enq.ready) {
+    when(replayAny && opQ.io.enq.ready &&
+         !(c.l1WriteBack.B && (vicActive || wbFlushActive))) {
       opQ.io.enq.valid := true.B
       opQ.io.enq.bits := 0.U.asTypeOf(new MemOp)
       opQ.io.enq.bits.kind := 0.U
@@ -762,8 +927,11 @@ class L1D(c: AuroraConfig) extends Module {
   // worker is stalled while a hit is pending.
   val replyPush = WireDefault(false.B)
   val replyPushBits = WireDefault(0.U.asTypeOf(new ReplyEntry))
+  val wbBlockedResp = c.l1WriteBack.B &&
+    ((req.write && !req.atomic && wbWriteHit) || wbDirtyHit)
   when(canProcess && !isReadHit &&
-       ((reqIsRead && (mshrMerge || canAlloc)) || (!reqIsRead && canEnqOp))) {
+       ((reqIsRead && !readHit && !needVictimWb && (mshrMerge || canAlloc)) ||
+        (!reqIsRead && !wbBlockedResp && canEnqOp))) {
     replyPush := true.B
     replyPushBits := curReply
   }
@@ -771,6 +939,24 @@ class L1D(c: AuroraConfig) extends Module {
     replyPush := true.B
     replyPushBits := hitReply
     replyPushBits.lineData := rdata.asUInt
+  }
+  when(wbPush) {
+    replyPush := true.B
+    val wr = WireDefault(0.U.asTypeOf(new ReplyEntry))
+    wr.valid := true.B
+    wr.ready := true.B
+    wr.line := wbReq.line
+    wr.wordIdx := Mux(wbReq.line, 0.U, wbReq.addr(offBits - 1, 2))
+    wr.sectorMask := wbTouchMaskWide
+    if (is128) { wr.beat.get := wbReq.addr(beatOffBits) }
+    replyPushBits := wr
+    wbPending := false.B
+    data.write(wbIdx * ways.U + wbWay,
+      VecInit(Seq.tabulate(words)(w => wbMerged(32 * w + 31, 32 * w))),
+      (0 until words).map(_ => true.B))
+    dirtyMask(wbIdx)(wbWay) := dirtyMask(wbIdx)(wbWay) | wbTouchMaskWide
+    wbDirtySectorCnt := wbDirtySectorCnt +
+      PopCount(wbTouchMaskWide & ~dirtyMask(wbIdx)(wbWay)).pad(32)
   }
 
   // --------------------------------------------------------- memory engine
@@ -809,7 +995,7 @@ class L1D(c: AuroraConfig) extends Module {
         addrSectorMask(opDeq.bits.addr + Mux(opDeq.bits.atomicSize === 3.U,
           7.U, 0.U)) | addrSectorMask(opDeq.bits.addr)))
   else MemSector.full(c))
-  io.mem.req.bits.cachePolicy := 0.U
+  io.mem.req.bits.cachePolicy := opDeq.bits.cachePolicy
   opQ.io.deq.ready := memFire
 
   if (c.l2Pipe) {
@@ -896,6 +1082,7 @@ class L1D(c: AuroraConfig) extends Module {
             (0 until words).map(i => installMask(i / wordsPerSector)))
           tags(set)(way) := mshrs(idx).tag
           validMask(set)(way) := validMask(set)(way) | installMask
+          dirtyMask(set)(way) := dirtyMask(set)(way) & ~installMask
           lru(set) := Mux(way === 0.U, 1.U, 0.U)
         }
         for (i <- 0 until replyDepth) {
@@ -930,6 +1117,7 @@ class L1D(c: AuroraConfig) extends Module {
             (0 until words).map(i => installMask(i / wordsPerSector)))
           tags(set)(way) := mshrs(idx).tag
           validMask(set)(way) := validMask(set)(way) | installMask
+          dirtyMask(set)(way) := dirtyMask(set)(way) & ~installMask
           lru(set) := Mux(way === 0.U, 1.U, 0.U)
         }
         for (i <- 0 until replyDepth) {
@@ -954,6 +1142,7 @@ class L1D(c: AuroraConfig) extends Module {
           data.write(set * ways.U + way, fillWords)
           tags(set)(way) := mshrs(idx).tag
           validMask(set)(way) := fullSectorMask
+          dirtyMask(set)(way) := 0.U
           lru(set) := Mux(way === 0.U, 1.U, 0.U)
         }
         for (i <- 0 until replyDepth) {
@@ -978,17 +1167,155 @@ class L1D(c: AuroraConfig) extends Module {
     }
   }
 
-  // ------------------------------------------------------------- flush
-  when(io.flush) {
-    for (s <- 0 until sets) {
-      for (w <- 0 until ways) { validMask(s)(w) := 0.U }
-    }
-    for (m <- 0 until mshrEntries) {
-      when(mshrs(m).valid) {
-        mshrs(m).poisoned := true.B
-        mshrs(m).poisonMask := fullSectorMask
+  // ------------------------------------------------------------- S5.4 writeback engine
+  // Track external operations in flight so flush and drain can wait for all
+  // writebacks to complete before reporting completion.
+  when(memFire && !memRespFire) {
+    wbMemPending := wbMemPending + 1.U
+  }.elsewhen(memRespFire && !memFire && wbMemPending =/= 0.U) {
+    wbMemPending := wbMemPending - 1.U
+  }
+
+  def dirtyStrobeFor(secMask: UInt, beat: Bool): UInt = {
+    val pair: UInt = if (is128) {
+      Mux(beat, secMask(3, 2), secMask(1, 0))
+    } else secMask
+    // 64-byte beat: two 32-byte sectors.
+    Cat(Seq.tabulate(64) { i => pair(i / 32) }.reverse)
+  }
+
+  when(vicActive) {
+    when(vicStage === 0.U) {
+      vicData := rdataLine
+      vicStage := 1.U
+    }.otherwise {
+      val beatNow = PriorityEncoder(vicBeatMask).pad(1)
+      val beatLow = beatNow === 0.U
+      val beatData: UInt = if (is128)
+        Mux(beatLow, vicData(c.dataBits - 1, 0),
+          vicData(lineBits - 1, c.dataBits))
+      else vicData(c.dataBits - 1, 0)
+      val beatStrb = dirtyStrobeFor(vicDirty, beatNow =/= 0.U)
+      val beatAddr = vicLineAddr +
+        Mux(beatLow, 0.U(c.addrBits.W),
+          beatBytes.U(c.addrBits.W))
+      val followEnqBusy = if (is128) (pendingBeatAny && !memRespBusy)
+        else if (c.sectorFill) replayAny else false.B
+      when(opQ.io.enq.ready && !followEnqBusy) {
+        opQ.io.enq.valid := true.B
+        opQ.io.enq.bits := 0.U.asTypeOf(new MemOp)
+        opQ.io.enq.bits.kind := 1.U
+        opQ.io.enq.bits.addr := beatAddr
+        opQ.io.enq.bits.data := beatData
+        opQ.io.enq.bits.strb := beatStrb
+        opQ.io.enq.bits.tag := nextOpTag
+        opQ.io.enq.bits.cachePolicy := 0.U
+        nextOpTag := nextOpTag + 1.U
+        wbReqCnt := wbReqCnt + 1.U
+        wbBytesCnt := wbBytesCnt + PopCount(beatStrb).pad(32)
+        val beatBit = Mux(beatNow === 0.U, 1.U(2.W), 2.U(2.W))
+        val nextMask = vicBeatMask & ~beatBit
+        when(nextMask === 0.U) {
+          validMask(vicSet)(vicWay) := 0.U
+          dirtyMask(vicSet)(vicWay) := 0.U
+          vicActive := false.B
+          when(vicForFlush) {
+            wbFlushCnt := wbFlushCnt + 1.U
+            wbFlushSectorCnt := wbFlushSectorCnt +
+              PopCount(vicDirty).pad(32)
+            wbFlushIdx := wbFlushIdx + 1.U
+            wbFlushState := 2.U
+          }.otherwise {
+            wbEvictCnt := wbEvictCnt + 1.U
+            wbEvictSectorCnt := wbEvictSectorCnt + PopCount(vicDirty).pad(32)
+          }
+        }.otherwise {
+          vicBeatMask := nextMask
+        }
       }
     }
+  }
+
+  wbFlushDoneReg := false.B
+  when(c.l1WriteBack.B) {
+    when(io.flush && !wbFlushActive) {
+      wbFlushActive := true.B
+      wbFlushState := 1.U
+      wbFlushIdx := 0.U
+      for (m <- 0 until mshrEntries) {
+        when(mshrs(m).valid) {
+          mshrs(m).poisoned := true.B
+          mshrs(m).poisonMask := fullSectorMask
+        }
+      }
+    }
+    switch(wbFlushState) {
+      is(1.U) { // waitDrain
+        when(!mshrAnyValid && !wbPending && !vicActive && !hitPending &&
+             !opQ.io.deq.valid && wbMemPending === 0.U) {
+          wbFlushState := 2.U
+          wbFlushIdx := 0.U
+        }
+      }
+      is(2.U) { // scan
+        when(wbFlushIdx >= (sets * ways).U) {
+          wbFlushState := 5.U
+        }.otherwise {
+          val flat = wbFlushIdx
+          val wSet = (flat >> wayBits)(idxBits - 1, 0)
+          val wWay = flat(wayBits - 1, 0)
+          val vmask = validMask(wSet)(wWay)
+          val dmask = dirtyMask(wSet)(wWay)
+          when(vmask.orR && dmask.orR) {
+            val wLineAddr = Cat(tags(wSet)(wWay), wSet, 0.U(offBits.W))
+            startVictimWb(wSet, wWay, dmask, wLineAddr)
+            vicForFlush := true.B
+            wbFlushState := 4.U
+          }.otherwise {
+            when(vmask.orR) {
+              validMask(wSet)(wWay) := 0.U
+              dirtyMask(wSet)(wWay) := 0.U
+            }
+            wbFlushIdx := wbFlushIdx + 1.U
+          }
+        }
+      }
+      is(4.U) { // waitVic
+        when(!vicActive) {
+          // victim engine already advanced wbFlushIdx and returned to scan
+        }
+      }
+      is(5.U) { // drainOps
+        when(!mshrAnyValid && !wbPending && !vicActive &&
+             !opQ.io.deq.valid && wbMemPending === 0.U) {
+          wbFlushActive := false.B
+          wbFlushState := 0.U
+          wbFlushDoneReg := true.B
+          wbFlushDoneCnt := wbFlushDoneCnt + 1.U
+        }
+      }
+      is(0.U) {}
+      is(3.U) {}
+      is(6.U) {}
+    }
+  }
+
+  // ------------------------------------------------------------- flush
+  if (!c.l1WriteBack) {
+    when(io.flush) {
+      for (s <- 0 until sets) {
+        for (w <- 0 until ways) { validMask(s)(w) := 0.U }
+      }
+      for (m <- 0 until mshrEntries) {
+        when(mshrs(m).valid) {
+          mshrs(m).poisoned := true.B
+          mshrs(m).poisonMask := fullSectorMask
+        }
+      }
+    }
+  } else {
+    io.flushBusy.get := wbFlushActive
+    io.flushDone.get := wbFlushDoneReg
   }
 
   // ---------------------------------------------------------- reply array
@@ -1175,6 +1502,23 @@ class L1D(c: AuroraConfig) extends Module {
   io.stats.sectorInstalls := stSectorInstalls
   io.stats.sectorReplays := stSectorReplays
   io.stats.sectorPartialFills := stSectorPartialFills
+  if (c.l1WriteBack) {
+    val dirtyLines = (0 until sets).map { s =>
+      (0 until ways).map { w =>
+        Mux(dirtyMask(s)(w).orR, 1.U(32.W), 0.U(32.W))
+      }.reduce(_ +& _)
+    }.reduce(_ +& _)
+    io.wbStats.get.writeHits := wbWriteHitCnt
+    io.wbStats.get.dirtySectors := wbDirtySectorCnt
+    io.wbStats.get.evictionWritebacks := wbEvictCnt
+    io.wbStats.get.evictionSectors := wbEvictSectorCnt
+    io.wbStats.get.flushWritebacks := wbFlushCnt
+    io.wbStats.get.flushSectors := wbFlushSectorCnt
+    io.wbStats.get.writebackReqs := wbReqCnt
+    io.wbStats.get.writebackBytes := wbBytesCnt
+    io.wbStats.get.flushCount := wbFlushDoneCnt
+    io.wbStats.get.dirtyLineCount := dirtyLines(31, 0)
+  }
 
 }
 

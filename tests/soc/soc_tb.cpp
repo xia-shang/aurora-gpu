@@ -187,6 +187,8 @@ int main(int argc, char **argv) {
   bool fault_cp = false;
   bool fault_mcu = false;
   bool fault_dma = false;
+  bool fault_iommu = false;
+  bool board_soak = false;
   bool mmu = false;
   bool uma = false;
   std::string mcu_fw_path = "build/gpu-fw/gpu_fw.bin";
@@ -221,6 +223,10 @@ int main(int argc, char **argv) {
       fault_mcu = true;
     } else if (a == "--fault-dma") {
       fault_dma = true;
+    } else if (a == "--fault-iommu") {
+      fault_iommu = true;
+    } else if (a == "--soak-board") {
+      board_soak = true;
     } else if (a == "--mcu-fw" && i + 1 < argc) {
       mcu_fw_path = argv[++i];
     } else if (a == "--mmu") {
@@ -253,6 +259,10 @@ int main(int argc, char **argv) {
       firmware = "build/soc/soc_fault_mcu.bin";
     } else if (fault_dma) {
       firmware = "build/soc/soc_fault_dma.bin";
+    } else if (fault_iommu) {
+      firmware = "build/soc/soc_fault_iommu.bin";
+    } else if (board_soak) {
+      firmware = "build/soc/soc_board_soak.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
     } else if (mmu) {
@@ -305,7 +315,7 @@ int main(int argc, char **argv) {
                image.size(), (unsigned long long)cycles);
 
   uint32_t mcu_fw_words = 0;
-  if (boot_mcu || fault_mcu) {
+  if (boot_mcu || fault_mcu || fault_iommu) {
     std::vector<uint8_t> mcu_image;
     if (!load_file(mcu_fw_path, mcu_image)) {
       std::fprintf(stderr, "soc_tb: cannot open GPU MCU firmware %s\n",
@@ -332,6 +342,12 @@ int main(int argc, char **argv) {
     std::fprintf(stderr,
                  "soc_tb: loaded %zu bytes of GPU MCU firmware at 0x%08x (%llu cycles)\n",
                  mcu_image.size(), BOOT_MCU_PRELOAD, (unsigned long long)cycles);
+    if (fault_iommu) {
+      // Preload the two remapped pages checked by the firmware G4.5 IOMMU
+      // boot self-test (docs/11-gpu-mcu.md 4.5).
+      dbg_write(0x00020000u, 0x10910000ull);
+      dbg_write(0x00022000u, 0x10912000ull);
+    }
   }
 
   dut->io_run = 1;
@@ -788,6 +804,123 @@ int main(int argc, char **argv) {
                 ev[51], ev[52], ev[53], ev[55], ev[56], ev[58], ev[59],
                 ev[57], ev[60], ev[61], run1_errors, run2_errors,
                 run3_errors, a_errors, b_errors, evn,
+                (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (fault_iommu) {
+    const uint32_t evn = 32u;
+    uint32_t ev[32] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 16) {
+          std::fprintf(stderr, "soc_tb: fault-iommu ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x47384205u); chk_ev(1, mcu_fw_words);
+    chk_ev(2, 0x3u);
+    if (ev[3] == 0u) ++ev_errors;
+    chk_ev(4, 0xffu); chk_ev(5, 0x70983u); chk_ev(6, 1u); chk_ev(7, 0u);
+    chk_ev(8, 0x3c00u); chk_ev(9, 8u); chk_ev(10, 0x13572468u);
+    chk_ev(11, 0u); chk_ev(12, 0u); chk_ev(13, 0u);
+    chk_ev(14, 0x70983u); chk_ev(15, 0x40000000u); chk_ev(16, 0u);
+    chk_ev(17, 9u); chk_ev(18, 7u); chk_ev(19, 0u);
+    chk_ev(20, 0x70983u); chk_ev(21, 0x40000000u);
+    chk_ev(22, 0xffffffffu); chk_ev(23, 1u); chk_ev(24, 1u);
+    chk_ev(25, 0x3u); chk_ev(26, 0xffu); chk_ev(27, 0x13579bdfu);
+    chk_ev(28, 0u); chk_ev(29, 0u); chk_ev(30, 0u); chk_ev(31, 0xc0deu);
+    unsigned a_errors = 0, b_errors = 0, c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(GPU_A + i * 4u) != (i * 3u + 2u)) ++a_errors;
+      if (dbg_read_u32(GPU_B + i * 4u) != (i + 7u)) ++b_errors;
+      if (dbg_read_u32(GPU_C + i * 4u) != (i * 4u + 9u)) ++c_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("FAULT IOMMU OK\n") != std::string::npos &&
+              ev_errors == 0 && a_errors == 0 && b_errors == 0 &&
+              c_errors == 0;
+    std::printf("soc_tb: %s (mode=fault-iommu exit=0x%08x status=0x%08x "
+                "fw_words=%u boot_status=0x%x heartbeat=%u "
+                "test_result=0x%x init_status=0x%x ctl=%u pasid=%u "
+                "table_base=0x%x table_size=%u mapped_word=0x%x "
+                "mapped_status=%u clear_reply=%u clear_status=%u "
+                "post_status=0x%x fault_lo=0x%x fault_hi=0x%x "
+                "fault_code=%u fault_pasid=%u fault_write=%u "
+                "post_state=0x%x post_lo=0x%x badarg=0x%x/%u/%u "
+                "warm_status=0x%x warm_test=0x%x warm_ping=0x%x/%u/%u "
+                "legacy_errors=%u a_errors=%u b_errors=%u c_errors=%u "
+                "evidence=%u words=128 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10],
+                ev[11], ev[12], ev[13], ev[14], ev[15], ev[16], ev[17],
+                ev[18], ev[19], ev[20], ev[21], ev[22], ev[23], ev[24],
+                ev[25], ev[26], ev[27], ev[28], ev[29], ev[30], a_errors,
+                b_errors, c_errors, evn, (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (board_soak) {
+    const uint32_t evn = 16u;
+    uint32_t ev[16] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(FAULT_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    uint32_t expected_acc = 0x12345678u;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      uint32_t c = (i << 2) + 84u + 7u;
+      expected_acc = expected_acc * 131u + c + i;
+    }
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 16) {
+          std::fprintf(stderr, "soc_tb: soak-board ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x534f414bu); chk_ev(1, 8u); chk_ev(2, 256u);
+    chk_ev(3, expected_acc); chk_ev(4, 91u); chk_ev(5, 215u);
+    chk_ev(6, 8u); chk_ev(7, 2u); chk_ev(8, 0u);
+    chk_ev(9, 0x5a5a5a5au); chk_ev(10, 0xa5a5a5a5u);
+    chk_ev(11, 0u); chk_ev(12, 0u); chk_ev(13, 0u); chk_ev(14, 0u);
+    chk_ev(15, 0xc0deu);
+    unsigned a_errors = 0, b_errors = 0, c_errors = 0;
+    for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+      if (dbg_read_u32(0x40000100u + i * 4u) != (i * 3u + 77u)) ++a_errors;
+      if (dbg_read_u32(0x40000200u + i * 4u) != (i + 14u)) ++b_errors;
+      if (dbg_read_u32(0x40000400u + i * 4u) != (i * 4u + 91u)) ++c_errors;
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("SOAK BOARD OK\n") != std::string::npos &&
+              ev_errors == 0 && a_errors == 0 && b_errors == 0 &&
+              c_errors == 0;
+    std::printf("soc_tb: %s (mode=soak-board exit=0x%08x status=0x%08x "
+                "iterations=%u words_verified=%u checksum=0x%x c0=%u "
+                "c31=%u fence=%u flushes=%u errors=%u alias=0x%x/0x%x "
+                "evidence=%u a_errors=%u b_errors=%u c_errors=%u "
+                "words=112 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, ev[1], ev[2],
+                ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10],
+                evn, a_errors, b_errors, c_errors,
                 (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;

@@ -837,6 +837,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val ckptReqActive = RegInit(false.B)
   val ckptRejected = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val preMidWg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  // G7.4c scoped mid-DRAW graphics stage-boundary checkpoint flag.
+  val preGfxCkpt = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   // G6.9b per-context occlusion-query active range (result u64 address).
   val queryActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val queryAddr = RegInit(VecInit(Seq.fill(nCtx)(0.U(c.addrBits.W))))
@@ -1113,6 +1115,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     Mux(useCmpEng, engineC.io.faultAccess, engine.io.faultAccess)
   val engBusy = Mux(useCmpEng, engineC.io.busy, engine.io.busy)
   val engBoundary = Mux(useCmpEng, engineC.io.boundary, engine.io.boundary)
+  val engGfxBoundary =
+    Mux(useCmpEng, false.B, engine.io.gfxBoundary)
   val engCursorIdx = Mux(useCmpEng, engineC.io.cursor.idx, engine.io.cursor.idx)
   val engCursorPhase =
     Mux(useCmpEng, engineC.io.cursor.phase, engine.io.cursor.phase)
@@ -2199,6 +2203,32 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         ckptReqReg := false.B
         ckptReqActive := false.B
         stateNextRaw := sIdle
+      }.elsewhen(engGfxBoundary && io.rings(curCtx).preempt &&
+                 curOpcode === CpOpcode.DRAW.U) {
+        // G7.4c scoped mid-DRAW checkpoint at the vertex/raster/early-Z to
+        // fragment stage boundary. Latch the descriptor and fragment-stage
+        // cursor, report status bit5, and abort only the engine; the ring head
+        // remains at the DRAW so clearing preempt resumes pFs.
+        ckptReqReg := false.B
+        ckptReqActive := false.B
+        svValid(curCtx) := true.B
+        svReq(curCtx) := reqReg
+        svIdx(curCtx) := engCursorIdx
+        svPhase(curCtx) := engCursorPhase
+        svLaunchCount(curCtx) := engCursorLaunchCount
+        svFrag(curCtx) := engCursorFragCount
+        svOpcode(curCtx) := curOpcode
+        svMid(curCtx) := false.B
+        prePaused(curCtx) := true.B
+        preDeferred(curCtx) := false.B
+        preUnsupported(curCtx) := false.B
+        preMidWg(curCtx) := false.B
+        preGfxCkpt(curCtx) := true.B
+        when(preSeen(curCtx)) {
+          preCycles(curCtx) := (io.clockCount - preSeenCycle(curCtx))(31, 0)
+        }
+        preemptAbort := true.B
+        stateNextRaw := sIdle
       }.elsewhen(engDone) {
         ckptReqReg := false.B
         ckptReqActive := false.B
@@ -2599,6 +2629,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       preDeferred(i) := false.B
       preUnsupported(i) := false.B
       preMidWg(i) := false.B
+      preGfxCkpt(i) := false.B
       preCycles(i) := 0.U
       ckptRejected(i) := false.B
     }
@@ -2766,6 +2797,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     svMid(faultCtx) := false.B
     prePaused(faultCtx) := false.B
     preMidWg(faultCtx) := false.B
+    preGfxCkpt(faultCtx) := false.B
     ckptReqReg := false.B
     ckptReqActive := false.B
     evValidReg(faultCtx) := true.B
@@ -2866,6 +2898,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       svMid(parkCtx) := false.B
       prePaused(parkCtx) := false.B
       preMidWg(parkCtx) := false.B
+      preGfxCkpt(parkCtx) := false.B
       evValidReg(parkCtx) := true.B
       evCtxIdReg(parkCtx) := parkCtx
       evPcReg(parkCtx) := 0.U
@@ -2889,6 +2922,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       svMid(curCtx) := false.B
       prePaused(curCtx) := false.B
       preMidWg(curCtx) := false.B
+      preGfxCkpt(curCtx) := false.B
       evValidReg(curCtx) := true.B
       evCtxIdReg(curCtx) := curCtx
       evPcReg(curCtx) := 0.U
@@ -3139,8 +3173,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.preemptProgress(i) := Mux(live, engCursorIdx,
       Mux(svValid(i), svIdx(i), 0.U))
     io.preemptSavedWg(i) := svIdx(i)
-    io.preemptStatus(i) := Cat(0.U(3.W), preMidWg(i), preUnsupported(i),
-      preDeferred(i), preResumed(i), prePaused(i))
+    io.preemptStatus(i) := Cat(0.U(2.W), preGfxCkpt(i), preMidWg(i),
+      preUnsupported(i), preDeferred(i), preResumed(i), prePaused(i))
     io.preemptCycles(i) := preCycles(i)
   }
 
@@ -3155,6 +3189,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   }
 
   // ------------------------------------------------------------------ engine
+  engine.io.preemptReq := state === sExecWait && !useCmpEng &&
+    io.rings(curCtx).preempt && !io.rings(curCtx).reset
+  engineC.io.preemptReq := false.B
   engine.io.req.valid := state === sExecReq && !useCmpEng
   engine.io.req.bits := reqReg
   engineC.io.req.valid := state === sExecReq && useCmpEng

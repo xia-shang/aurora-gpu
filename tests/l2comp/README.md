@@ -17,3 +17,13 @@ transparent bypass, host-coherence gating (`l2CohDone` -> expand -> `cohDone`),
 no-match coherence completion, and counter-clear evidence. Default builds do not
 instantiate the sidecar; unsupported combinations with slices/pipeline/
 banked/QoS/sector-fill/memCtl fail elaboration loudly in `AuroraConfig`.
+
+## S5.5 general compressed backing extension
+
+The same bench also covers the opt-in general format and interaction matrix:
+class-2 alternating word-pair compression (enabled when `generalEnable` is
+set), exact reconstruction without backing read, disabled/raw fallback,
+no-allocate policy fallback, evict-first age selection, metadata parity
+injection (direct and next-store), loud sticky metadata fault with drop and
+backing forwarding, and general drain/flush expansion. The unchanged
+zero/constant checks remain at the front of the bench.

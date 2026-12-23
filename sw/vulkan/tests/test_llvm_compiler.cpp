@@ -3596,6 +3596,101 @@ void test_vec128_mem() {
                 lr.result.code.size(), ldg128, stg128);
 }
 
+
+// S6.5 bounded 8/16-bit subgroup extended scope: 16-bit and 8-bit signed/
+// unsigned storage reads and subgroup arithmetic/shuffle/broadcast/quad ops
+// normalize to the promoted 32-bit token with explicit sign/zero extension.
+void test_subgroup_extended16() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("subgroup_ext16.spv"));
+    CHECK(!blob.empty(), "subgroup_ext16.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("subgroup_ext16.before.ll", lr.spirv_ir);
+    maybe_dump("subgroup_ext16.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("subgroup_ext16: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.listing.find("SHFL") != std::string::npos &&
+              lr.result.listing.find("REDUX") != std::string::npos,
+          "subgroup_ext16 lowers to SHFL/REDUX");
+    // Layout: outv[512] uint at 0, int16 in16[32] at 2048,
+    // uint16 uin16[32] at 2112, int8 in8[32] at 2176, uint8 uin8[32] at 2208.
+    std::vector<uint32_t> in(4096, 0);
+    auto set16 = [&](size_t byte_off, uint16_t v) {
+        std::memcpy(reinterpret_cast<uint8_t*>(in.data()) + byte_off, &v, 2);
+    };
+    auto set8 = [&](size_t byte_off, uint8_t v) {
+        std::memcpy(reinterpret_cast<uint8_t*>(in.data()) + byte_off, &v, 1);
+    };
+    int16_t s16[32];
+    uint16_t u16[32];
+    int8_t s8[32];
+    uint8_t u8[32];
+    for (uint32_t l = 0; l < 32; ++l) {
+        s16[l] = static_cast<int16_t>(static_cast<int>(l) * 37 - 500);
+        u16[l] = static_cast<uint16_t>(l * 100u + 1u);
+        s8[l] = static_cast<int8_t>(static_cast<int>(l) * 7 - 100);
+        u8[l] = static_cast<uint8_t>(l * 5u + 3u);
+        set16(2048 + 2 * l, static_cast<uint16_t>(s16[l]));
+        set16(2112 + 2 * l, u16[l]);
+        set8(2176 + l, static_cast<uint8_t>(s8[l]));
+        set8(2208 + l, u8[l]);
+    }
+    std::vector<uint32_t> out;
+    uint64_t insns = 0;
+    CHECK(run_words_kernel(lr.result, in, 4096, 1, &out, &insns,
+                           "subgroup_ext16"),
+          "subgroup_ext16 dispatch");
+    int sum_s16 = 0, sum_u16 = 0, sum_s8 = 0, sum_u8 = 0;
+    int min_s16 = 32767, max_u16 = 0, min_s8 = 127, max_u8 = 0;
+    for (int l = 0; l < 32; ++l) {
+        sum_s16 += s16[l];
+        sum_u16 = (sum_u16 + u16[l]) & 0xFFFF;
+        sum_s8 += s8[l];
+        sum_u8 = (sum_u8 + u8[l]) & 0xFF;
+        min_s16 = std::min(min_s16, static_cast<int>(s16[l]));
+        max_u16 = std::max(max_u16, static_cast<int>(u16[l]));
+        min_s8 = std::min(min_s8, static_cast<int>(s8[l]));
+        max_u8 = std::max(max_u8, static_cast<int>(u8[l]));
+    }
+    auto norm16s = [](int v) -> uint32_t {
+        int16_t x = static_cast<int16_t>(v & 0xFFFF);
+        return static_cast<uint32_t>(static_cast<int32_t>(x));
+    };
+    auto norm8s = [](int v) -> uint32_t {
+        int8_t x = static_cast<int8_t>(v & 0xFF);
+        return static_cast<uint32_t>(static_cast<int32_t>(x));
+    };
+    int bad = 0;
+    for (uint32_t l = 0; l < 32; ++l) {
+        const uint32_t want[12] = {
+            norm16s(sum_s16), static_cast<uint32_t>(sum_u16),
+            norm16s(min_s16), static_cast<uint32_t>(max_u16),
+            norm8s(sum_s8), static_cast<uint32_t>(sum_u8),
+            norm8s(min_s8), static_cast<uint32_t>(max_u8),
+            static_cast<uint32_t>(static_cast<int32_t>(s16[0])),
+            u16[5],
+            norm8s(s8[l ^ 3]),
+            static_cast<uint32_t>(u8[(l & ~3u) | 1u])};
+        for (int b = 0; b < 12; ++b)
+            if (out[b * 32 + l] != want[b]) {
+                if (bad < 8)
+                    std::fprintf(stderr,
+                                 "subgroup_ext16 lane %u block %d: got %#x "
+                                 "want %#x\n",
+                                 l, b, out[b * 32 + l], want[b]);
+                ++bad;
+            }
+    }
+    CHECK(bad == 0, ("subgroup_ext16 mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  subgroup_ext16/LLVM: %zu AISA words, %llu instr, "
+                "8/16-bit signed/unsigned subgroup ops exact\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
 void test_subgroups() {
     // ---- vote / ballot / ballot-bit ops / subgroup builtins --------------
     {
@@ -4361,12 +4456,78 @@ void test_storage_images() {
     const std::vector<uint8_t> satomic =
         read_file(shader("storage_image_r32sint_atomic.spv"));
     if (!satomic.empty()) {
-        aurora::LlvmCompileResult b =
+        aurora::LlvmCompileResult sl =
             aurora::compile_spirv_llvm(satomic.data(), satomic.size(), {});
-        CHECK(!b.result.ok, "R32_SINT image atomic rejected");
-        CHECK(b.result.error.find("R32_UINT") != std::string::npos &&
-                  b.result.error.find("atomics") != std::string::npos,
-              "R32_SINT atomic rejection names bounded atomics slice");
+        CHECK(sl.result.ok, ("R32_SINT atomic compile: " +
+                             sl.result.error).c_str());
+        if (sl.result.ok) {
+            CHECK(sl.result.bindings.size() == 4 &&
+                      sl.result.bindings[2].kind ==
+                          aurora::BindingSlot::Kind::StorageImage &&
+                      sl.result.bindings[2].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Sint,
+                  "R32_SINT atomic binding metadata");
+            for (const char* op :
+                 {"ATOM.ADD.S32", "ATOM.MIN.S32", "ATOM.MAX.S32",
+                  "ATOM.AND.S32", "ATOM.OR.S32", "ATOM.XOR.S32",
+                  "ATOM.EXCH.S32", "ATOM.CAS.S32"})
+                CHECK(sl.result.listing.find(op) != std::string::npos,
+                      (std::string("R32_SINT listing contains ") + op).c_str());
+        }
+        // Patch AtomicIAdd -> AtomicUMin: unsigned selector on signed image.
+        std::vector<uint8_t> patched = satomic;
+        bool found = false;
+        if (patched.size() >= 20 && (patched.size() % 4) == 0) {
+            std::vector<uint32_t> words(patched.size() / 4);
+            std::memcpy(words.data(), patched.data(), patched.size());
+            for (size_t i = 5; i < words.size();) {
+                const uint32_t wc = words[i] >> 16;
+                if (wc == 0 || i + wc > words.size()) break;
+                if ((words[i] & 0xffffu) == 234) {
+                    words[i] = (words[i] & 0xffff0000u) | 237;
+                    std::memcpy(patched.data(), words.data(), patched.size());
+                    found = true;
+                    break;
+                }
+                i += wc;
+            }
+        }
+        CHECK(found, "patched R32_SINT image atomic opcode");
+        if (found) {
+            aurora::LlvmCompileResult b = aurora::compile_spirv_llvm(
+                patched.data(), patched.size(), {});
+            CHECK(!b.result.ok, "unsigned selector on signed image rejected");
+            CHECK(b.result.error.find("R32_SINT storage images") !=
+                      std::string::npos,
+                  "signed image atomic rejection names signed op matrix");
+        }
+    }
+    // S6.1 packed RGBA8_UINT/RGBA8_SINT compile + metadata.
+    for (const auto& c : std::vector<std::pair<const char*, bool>>{
+             {"storage_image_rgba8_uint.spv", false},
+             {"storage_image_rgba8_sint.spv", true}}) {
+        const std::vector<uint8_t> blob = read_file(shader(c.first));
+        if (blob.empty()) continue;
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(r.result.ok, (std::string(c.first) + ": " +
+                            r.result.error).c_str());
+        if (!r.result.ok) continue;
+        CHECK(r.result.bindings.size() == 3 &&
+                  r.result.bindings[0].storage_format ==
+                      (c.second
+                           ? aurora::BindingSlot::StorageFormat::Rgba8Sint
+                           : aurora::BindingSlot::StorageFormat::Rgba8Uint),
+              "RGBA8 integer binding metadata");
+        CHECK(r.result.listing.find("LDG.U32") != std::string::npos &&
+                  r.result.listing.find("STG.U32") != std::string::npos &&
+                  r.result.listing.find("ATOM") == std::string::npos,
+              "RGBA8 integer listing uses guarded LDG/STG.U32, no atomics");
+        if (c.second) {
+            CHECK(r.result.listing.find("SSUB.SAT") != std::string::npos ||
+                      r.result.listing.find("MIN") != std::string::npos,
+                  "RGBA8_SINT listing materialises signed saturation");
+        }
     }
     const std::vector<uint8_t> f16 =
         read_file(shader("storage_image_rgba16f.spv"));
@@ -4408,8 +4569,8 @@ void test_storage_images() {
                   b.result.error.find("atomics") != std::string::npos,
               "RGBA16F atomic rejection names bounded atomics slice");
     }
-    std::printf("  storage images/LLVM: RGBA8 + R32_UINT + R32_SINT + "
-                "RGBA16F load/store/atomics + negatives\n");
+    std::printf("  storage images/LLVM: RGBA8 + RGBA8_UINT/SINT + R32_UINT + "
+                "R32_SINT + RGBA16F load/store/atomics + negatives\n");
 }
 
 void test_i64_ops_breadth() {
@@ -4955,20 +5116,70 @@ void test_bda_llvm() {
               rtl.result.listing.find("SEL64") != std::string::npos,
           "BDA guard uses 64-bit compare/select");
 
-    // Negative shader: PhysicalStorageBuffer atomics reject loudly before
-    // LLVM emission.
+    // S6.3: PhysicalStorageBuffer atomics lower through the guarded
+    // 32/64-bit atomic path.
     const std::vector<uint8_t> atomic_blob =
         read_file(shader("bda_atomic.spv"));
     CHECK(!atomic_blob.empty(), "bda_atomic.spv present");
     if (!atomic_blob.empty()) {
-        aurora::LlvmCompileResult bad =
+        aurora::LlvmCompileResult ar =
             aurora::compile_spirv_llvm(atomic_blob.data(), atomic_blob.size(),
                                        narrow);
-        CHECK(!bad.result.ok, "BDA atomic shader rejected");
-        CHECK(bad.result.error.find("PhysicalStorageBuffer") !=
-                      std::string::npos &&
-                  bad.result.error.find("atomic") != std::string::npos,
-              "BDA atomic diagnostic names PhysicalStorageBuffer/atomic");
+        CHECK(ar.result.ok, ("BDA atomic compile: " +
+                             ar.result.error).c_str());
+        if (ar.result.ok) {
+            CHECK(ar.result.listing.find("ATOM") != std::string::npos,
+                  "BDA atomic listing contains ATOM");
+            CHECK(ar.result.listing.find("BSSY") != std::string::npos &&
+                      ar.result.listing.find("BSYNC") != std::string::npos,
+                  "BDA atomic accesses carry the runtime guard region");
+        }
+    }
+    const std::vector<uint8_t> graph_blob =
+        read_file(shader("bda_graphs.spv"));
+    CHECK(!graph_blob.empty(), "bda_graphs.spv present");
+    if (!graph_blob.empty()) {
+        aurora::LlvmCompileResult gr =
+            aurora::compile_spirv_llvm(graph_blob.data(), graph_blob.size(),
+                                       narrow);
+        CHECK(gr.result.ok, ("BDA graph compile: " +
+                             gr.result.error).c_str());
+        if (gr.result.ok) {
+            CHECK(gr.spirv_ir.find("phi ptr") != std::string::npos ||
+                      gr.optimized_ir.find("phi ptr") != std::string::npos,
+                  "BDA pointer graph forms a pointer phi");
+        }
+    }
+    const std::vector<uint8_t> batom_blob =
+        read_file(shader("bda_atomics.spv"));
+    CHECK(!batom_blob.empty(), "bda_atomics.spv present");
+    if (!batom_blob.empty()) {
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(batom_blob.data(), batom_blob.size(),
+                                       narrow);
+        CHECK(br.result.ok, ("BDA atomics compile: " +
+                             br.result.error).c_str());
+        if (br.result.ok) {
+            CHECK(br.result.listing.find("ATOM.ADD.U32") != std::string::npos &&
+                      br.result.listing.find("BAR.SYNC") != std::string::npos,
+                  "BDA atomics listing emits ATOM.ADD.U32 and BAR.SYNC");
+        }
+    }
+    const std::vector<uint8_t> pop_blob =
+        read_file(shader("bda_ptr_ops.spv"));
+    if (!pop_blob.empty()) {
+        aurora::LlvmCompileResult pr =
+            aurora::compile_spirv_llvm(pop_blob.data(), pop_blob.size(), {});
+        CHECK(pr.result.ok, ("BDA pointer ops compile: " +
+                             pr.result.error).c_str());
+        if (pr.result.ok) {
+            CHECK(pr.result.listing.find("SETP.EQ64") != std::string::npos &&
+                      pr.result.listing.find("SETP.NE64") != std::string::npos,
+                  "BDA pointer compare lowers to 64-bit SETP");
+            CHECK(pr.result.listing.find("DIV64") != std::string::npos ||
+                      pr.result.listing.find("ISUB64") != std::string::npos,
+                  "BDA pointer difference lowers to 64-bit subtraction");
+        }
     }
 
     // Misaligned constant-offset PhysicalStorageBuffer access rejected at
@@ -4988,8 +5199,8 @@ void test_bda_llvm() {
               std::string::npos,
           "misaligned BDA diagnostic names alignment");
 
-    // PhysicalStorageBuffer atomics are also rejected at the AISA backend
-    // boundary if a direct IR producer bypasses the SPIR-V front-end.
+    // PhysicalStorageBuffer atomics lower at the AISA backend boundary too
+    // (with the runtime range/alignment guard).
     const std::string atomic_ir =
         "define void @main() {\n"
         "entry:\n"
@@ -5000,16 +5211,19 @@ void test_bda_llvm() {
         "}\n";
     aurora::llvm_backend::BackendResult ares =
         aurora::llvm_backend::llvm_ir_to_aisa(atomic_ir, {}, {}, 0);
-    CHECK(!ares.ok, "PhysicalStorageBuffer atomic IR rejected");
-    CHECK(ares.error.find("PhysicalStorageBuffer") != std::string::npos &&
-              ares.error.find("atomics") != std::string::npos,
-          "BDA atomic IR diagnostic is explicit");
+    CHECK(ares.ok, ("PhysicalStorageBuffer atomic IR: " +
+                    ares.error).c_str());
+    if (ares.ok) {
+        CHECK(ares.listing.find("ATOM") != std::string::npos &&
+                  ares.listing.find("CTRL.7") != std::string::npos,
+              "BDA atomic IR emits guarded ATOM");
+    }
 
-    // Pointer phis would model a generic BDA pointer graph/loop; reject.
+    // Generic BDA pointer graphs/loops lower through 64-bit pointer phis.
     const std::string phi_ir =
         "define void @main() {\n"
         "entry:\n"
-        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  %p = inttoptr i64 2097152 to ptr\n"
         "  %i = call i32 @aurora.global_id_x()\n"
         "  %c = icmp eq i32 %i, 0\n"
         "  br i1 %c, label %a, label %b\n"
@@ -5024,9 +5238,150 @@ void test_bda_llvm() {
         "}\n";
     aurora::llvm_backend::BackendResult ph =
         aurora::llvm_backend::llvm_ir_to_aisa(phi_ir, {}, {}, 0);
-    CHECK(!ph.ok, "pointer phi rejected for bounded BDA subset");
-    CHECK(ph.error.find("pointer phi") != std::string::npos,
-          "pointer phi diagnostic is explicit");
+    CHECK(ph.ok, ("pointer phi compile: " + ph.error).c_str());
+    if (ph.ok) {
+        CHECK(ph.listing.find("BSSY") != std::string::npos &&
+                  ph.listing.find("STG.U32") != std::string::npos,
+              "pointer phi graph lowers to guarded store");
+    }
+}
+
+std::vector<uint8_t> add_source_extension(const std::vector<uint8_t>& blob,
+                                          const std::string& ext) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return {};
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    std::vector<uint32_t> inst;
+    const size_t words = (ext.size() + 1 + 3) / 4;
+    inst.push_back(static_cast<uint32_t>((1 + words) << 16) | 4u);
+    std::vector<uint8_t> bytes(ext.begin(), ext.end());
+    bytes.push_back(0);
+    bytes.resize(words * 4, 0);
+    for (size_t i = 0; i < words; i++) {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes.data() + i * 4, 4);
+        inst.push_back(v);
+    }
+    std::vector<uint32_t> out;
+    out.insert(out.end(), w.begin(), w.begin() + 5);
+    out.insert(out.end(), inst.begin(), inst.end());
+    out.insert(out.end(), w.begin() + 5, w.end());
+    std::vector<uint8_t> res(out.size() * 4);
+    std::memcpy(res.data(), out.data(), res.size());
+    return res;
+}
+
+void test_cache_policy_metadata() {
+    auto compile_blob = [](const std::vector<uint8_t>& blob,
+                           aurora::CompileResult* out) {
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        if (out) *out = lr.result;
+        return lr;
+    };
+    const std::vector<uint8_t> vec = read_file(shader("vecadd.spv"));
+    const std::vector<uint8_t> tex =
+        read_file(shader("texture_sample.frag.spv"));
+    CHECK(!vec.empty() && !tex.empty(), "cache policy shader inputs present");
+    auto check_mem = [](const aurora::CompileResult& cr, uint32_t pol) {
+        if (!cr.ok) return false;
+        int tagged = 0, total = 0;
+        for (uint64_t w : cr.code) {
+            const aurora::aisa::Instr ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_MEM) {
+                const uint8_t op = ins.op_base();
+                if (op == aurora::aisa::mem::LDG ||
+                    op == aurora::aisa::mem::STG ||
+                    op == aurora::aisa::mem::LD ||
+                    op == aurora::aisa::mem::ST ||
+                    op == aurora::aisa::mem::LDG_128 ||
+                    op == aurora::aisa::mem::STG_128) {
+                    total++;
+                    if ((ins.rc & 0x1F) == pol) tagged++;
+                }
+            }
+        }
+        return total > 0 && tagged == total;
+    };
+    auto check_tex = [](const aurora::CompileResult& cr, uint32_t pol) {
+        if (!cr.ok) return false;
+        int tagged = 0, total = 0;
+        for (uint64_t w : cr.code) {
+            const aurora::aisa::Instr ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_TEX) {
+                const uint8_t op = ins.op_base();
+                if (op == aurora::aisa::tex::TEX ||
+                    op == aurora::aisa::tex::TXL ||
+                    op == aurora::aisa::tex::TLD ||
+                    op == aurora::aisa::tex::TEX_GRAD ||
+                    op == aurora::aisa::tex::TEX_CUBE) {
+                    total++;
+                    const uint32_t enc = (ins.sat ? 4u : 0u) |
+                                         (ins.abs_a ? 2u : 0u) |
+                                         (ins.neg_a ? 1u : 0u);
+                    if (enc == pol && !ins.abs_b && !ins.neg_b) tagged++;
+                }
+            }
+        }
+        return total > 0 && tagged == total;
+    };
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=evict_first"), nullptr);
+        CHECK(lr.result.ok, lr.result.error.c_str());
+        CHECK(check_mem(lr.result, 2), "memory instructions carry policy 2");
+        std::printf("  cache_policy: vecadd metadata emits rc=2 on LDG/STG\n");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            tex, "AURORA.cache_policy=no_allocate"), nullptr);
+        CHECK(lr.result.ok, lr.result.error.c_str());
+        CHECK(check_tex(lr.result, 3), "texture instructions carry policy 3");
+        std::printf("  cache_policy: texture metadata emits TEX sideband 3\n");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=2"), nullptr);
+        CHECK(lr.result.ok && check_mem(lr.result, 2),
+              "numeric cache_policy=2 accepted");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=4"), nullptr);
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("invalid AURORA.cache_policy") !=
+                      std::string::npos,
+              "reserved cache_policy=4 rejected loudly");
+        auto bad = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=bogus"), nullptr);
+        CHECK(!bad.result.ok &&
+                  bad.result.error.find("invalid AURORA.cache_policy") !=
+                      std::string::npos,
+              "malformed cache_policy spelling rejected loudly");
+        auto conflict = add_source_extension(
+            add_source_extension(vec, "AURORA.cache_policy=default"),
+            "AURORA.cache_policy=evict_first");
+        auto cf = compile_blob(conflict, nullptr);
+        CHECK(!cf.result.ok &&
+                  cf.result.error.find("conflicting AURORA.cache_policy") !=
+                      std::string::npos,
+              "conflicting cache_policy declarations rejected loudly");
+    }
+    {
+        aurora::CompileResult plain;
+        compile_blob(vec, &plain);
+        int rc_nonzero = 0;
+        for (uint64_t w : plain.code) {
+            const auto ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_MEM &&
+                (ins.op_base() == aurora::aisa::mem::LDG ||
+                 ins.op_base() == aurora::aisa::mem::STG) &&
+                ins.rc != 0)
+                rc_nonzero++;
+        }
+        CHECK(plain.ok && rc_nonzero == 0,
+              "default shader emits inherit policy (rc=0)");
+    }
 }
 
 }  // namespace
@@ -5073,10 +5428,12 @@ int main() {
     test_i64_extended();
     test_i64_graphics();
     test_subgroups();
+    test_subgroup_extended16();
     test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();
     test_bda_llvm();
+    test_cache_policy_metadata();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;
