@@ -1099,6 +1099,10 @@ VkPhysicalDevice_T* physical_device() {
         // lowered and execute on both backends; 64-bit graphics stage I/O
         // and Float64 conversions are rejected loudly.
         f.shaderInt64 = VK_TRUE;
+        // Batch-14 shader breadth: 16-bit integer arithmetic/conversions are
+        // lowered as 32-bit ALU operations with explicit per-op truncation and
+        // sign/zero extension, matching the storage path on both backends.
+        f.shaderInt16 = VK_TRUE;
         // G5.xa: R32_UINT storage-image load/store/atomics are implemented on
         // both backends, so the extended storage-image format feature is
         // honest for this bounded integer slice (RGBA8_UNORM remains the
@@ -1404,12 +1408,14 @@ bool is_integer_sampled_format(VkFormat format) {
            format == VK_FORMAT_R8G8B8A8_SINT;
 }
 
-// G5.xa/G5.xc/S6.1: bounded storage-image-only formats.  R32_UINT/R32_SINT
-// support load/store plus the bounded integer image atomics; RGBA16F supports
-// exact f16<->f32 load/store with no image atomics; RGBA8_UINT/RGBA8_SINT
-// (S6.1) support component unpack/pack load/store with no image atomics.
-// All are valid only through the storage/transfer path (no sampled texture,
-// colour attachment or compressed/array/mip/MSAA use).
+// G5.xa/G5.xc/S6.1/Batch-14: bounded storage-image-only formats.
+// R32_UINT/R32_SINT support load/store plus bounded integer image atomics;
+// R32_SFLOAT, RGBA16F and packed RGBA16_UINT/SINT support load/store without
+// image atomics; RGBA8_UINT/RGBA8_SINT (S6.1) support component unpack/pack
+// load/store (dual-use: they keep their sampled integer-texture path when
+// bound without STORAGE usage).  Storage usage is restricted to the
+// storage/transfer path (no sampled texture, colour attachment or
+// compressed/array/mip/MSAA use).
 bool is_storage_r32_integer_format(VkFormat format) {
     return format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT;
 }
@@ -1423,7 +1429,33 @@ bool is_storage_rgba8_integer_format(VkFormat format) {
 bool is_storage_only_format(VkFormat format) {
     return is_storage_r32_integer_format(format) ||
            is_storage_rgba16f_format(format) ||
-           is_storage_rgba8_integer_format(format);
+           is_storage_rgba8_integer_format(format) ||
+           format == VK_FORMAT_R32_SFLOAT ||
+           format == VK_FORMAT_R16G16B16A16_UINT ||
+           format == VK_FORMAT_R16G16B16A16_SINT;
+}
+// Formats accepted by the storage-image descriptor/shader path.  RGBA8
+// UINT/SINT are dual-use: they remain sampled integer textures and also
+// support bounded storage access.
+bool is_storage_image_format(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_R8G8B8A8_UINT ||
+           format == VK_FORMAT_R8G8B8A8_SINT ||
+           is_storage_only_format(format);
+}
+
+// Batch-14 bounded storage-image layout rule: storage-only formats may only
+// move among layouts meaningful for the storage/transfer path.
+bool is_storage_image_layout(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            return true;
+        default:
+            return false;
+    }
 }
 
 // G6.6e shadow-sampled formats: one depth/R channel compared against a
@@ -1468,6 +1500,8 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT:
+        case VK_FORMAT_R16G16B16A16_UINT:
+        case VK_FORMAT_R16G16B16A16_SINT:
         case VK_FORMAT_D32_SFLOAT_S8_UINT:
             return 8;
         case VK_FORMAT_R8_UNORM:
@@ -1750,12 +1784,14 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         return usage != 0 && (usage & ~bc_allowed) == 0;
     }
     if (is_integer_sampled_format(format)) {
-        // Integer sampled images are upload/sample only: no attachment,
-        // storage or blend path.
+        // Integer RGBA8 images are sampled/transfer textures and, since
+        // Batch-14, may additionally carry STORAGE usage for the bounded
+        // storage-image matrix (still restricted to 1x/mip1/layer1 2D).
         const VkImageUsageFlags int_allowed =
             VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_STORAGE_BIT;
         return usage != 0 && (usage & ~int_allowed) == 0;
     }
     if (is_srgb_image_format(format)) {
@@ -3704,6 +3740,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "; transition it to GENERAL before dispatch";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            if (img.layout != VK_IMAGE_LAYOUT_GENERAL) {
+                *error = "storage image descriptor for descriptor set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) + " declares layout " +
+                         std::to_string(static_cast<int>(img.layout)) +
+                         "; update it with VK_IMAGE_LAYOUT_GENERAL";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             VkFormat expect_format = VK_FORMAT_R8G8B8A8_UNORM;
             uint32_t fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM;
             const char* expect_name = "RGBA8_UNORM";
@@ -3737,6 +3781,31 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     expect_format = VK_FORMAT_R16G16B16A16_SFLOAT;
                     fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16F;
                     expect_name = "RGBA16F";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba8Uint:
+                    expect_format = VK_FORMAT_R8G8B8A8_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UINT;
+                    expect_name = "RGBA8_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba8Sint:
+                    expect_format = VK_FORMAT_R8G8B8A8_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_SINT;
+                    expect_name = "RGBA8_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::R32Sfloat:
+                    expect_format = VK_FORMAT_R32_SFLOAT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SFLOAT;
+                    expect_name = "R32_SFLOAT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba16Uint:
+                    expect_format = VK_FORMAT_R16G16B16A16_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16_UINT;
+                    expect_name = "RGBA16_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba16Sint:
+                    expect_format = VK_FORMAT_R16G16B16A16_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16_SINT;
+                    expect_name = "RGBA16_SINT";
                     break;
                 default:
                     *error = "unknown storage-image format metadata " +
@@ -3787,6 +3856,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             return VK_SUCCESS;
     };
 
+    std::vector<VkImage_T*> storage_images_used;
+    std::vector<VkImage_T*> read_images_used;
     for (const aurora::BindingSlot& b : p->used_bindings) {
         const uint32_t bc = b.count ? b.count : 1;
         uint32_t effective = bc;
@@ -3864,6 +3935,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 VkImage_T* image = img.view->image;
+                read_images_used.push_back(image);
                 const uint32_t tex =
                     aurora::abi::texture_descriptor_offset(slot_off);
                 if (static_cast<uint64_t>(tex) +
@@ -3941,6 +4013,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
                 const VkResult r = fill_storage_valid(slot_off, b, img);
                 if (r != VK_SUCCESS) return r;
+                storage_images_used.push_back(img.view->image);
             }
             if (bc > 1) {
                 const uint32_t slot_off =
@@ -4017,6 +4090,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
                 const VkResult r = fill_sampled_valid(slot_off, b, img);
                 if (r != VK_SUCCESS) return r;
+                read_images_used.push_back(img.view->image);
             }
             if (bc > 1) {
                 const uint32_t slot_off =
@@ -4087,6 +4161,19 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             }
             std::memcpy(constants->data() + slot_off, &d.address, 8);
             std::memcpy(constants->data() + slot_off + 8, &d.range, 8);
+        }
+    }
+    // Bounded aliasing rule: an image may be bound by multiple storage-image
+    // descriptors, but the same image may not be simultaneously used as a
+    // storage image and as a sampled/combined/input-attachment image in one
+    // dispatch (the storage path has no read/write hazard tracking).
+    for (VkImage_T* s : storage_images_used) {
+        for (VkImage_T* r : read_images_used) {
+            if (s == r) {
+                *error = "storage image aliases a sampled/input image in the "
+                         "same dispatch; alias-free bindings are required";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
         }
     }
     return VK_SUCCESS;
@@ -10721,7 +10808,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     } else if (is_numeric_color_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
@@ -11594,6 +11682,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.occlusionQueryPrecise = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
         f.shaderInt64 = VK_FALSE;
+        f.shaderInt16 = VK_FALSE;
         f.shaderStorageImageExtendedFormats = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
@@ -11634,6 +11723,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
                 allowed_features.shaderInt64 = VK_FALSE;
+                allowed_features.shaderInt16 = VK_FALSE;
                 allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
@@ -12832,15 +12922,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (!is_supported_image_format(pCreateInfo->format)) {
-        ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
-                  "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
-                  "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, R32_UINT, "
-                  "R32_SINT, R16G16B16A16_SFLOAT, BC1/BC2/BC3 RGBA "
-                  "and BC4/BC5, ASTC LDR 2D footprints (4x4..12x12 UNORM/SRGB), "
-                  "ASTC HDR 2D footprints (4x4..12x12 SFLOAT), D32_SFLOAT, "
-                  "D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); BC6/BC7, "
-                  "non-standard ASTC footprints, R32F, RGBA32F, "
-                  "RGBA16_UINT/SINT and R8/RG8 integer formats are rejected",
+        ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8 UNORM/"
+                  "UINT/SINT, A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
+                  "R16G16B16A16_UNORM/SFLOAT/UINT/SINT, R32_UINT/SINT/SFLOAT, "
+                  "BC1/BC2/BC3 RGBA and BC4/BC5, ASTC LDR 2D footprints "
+                  "(4x4..12x12 UNORM/SRGB), ASTC HDR 2D footprints "
+                  "(4x4..12x12 SFLOAT), D32_SFLOAT, D24_UNORM_S8_UINT or "
+                  "D32_SFLOAT_S8_UINT); BC6/BC7, non-standard ASTC footprints, "
+                  "RGBA32F/RGBA32UI, RGBA8_SNORM and R8/RG8 integer formats "
+                  "are rejected",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -12941,12 +13031,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
                   "supported subset (colour: "
-                  "RGBA8: COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED|"
-                  "STORAGE; sRGB: +COLOR_ATTACHMENT; RGB10A2/RGBA16: "
-                  "COLOR_ATTACHMENT only; RGBA8_UINT/RGBA8_SINT: STORAGE|"
-                  "TRANSFER_SRC|TRANSFER_DST or SAMPLED|TRANSFER; R32_UINT/"
-                  "R32_SINT/RGBA16F: STORAGE|TRANSFER_SRC|TRANSFER_DST with "
-                  "STORAGE required; depth: DEPTH_STENCIL_ATTACHMENT only)",
+                  "RGBA8 UNORM/UINT/SINT: COLOR_ATTACHMENT(opaque only)/"
+                  "TRANSFER_SRC|DST/SAMPLED/STORAGE; sRGB: "
+                  "+COLOR_ATTACHMENT; RGB10A2/RGBA16: COLOR_ATTACHMENT "
+                  "only; RGBA8_UINT/SINT also SAMPLED|TRANSFER; R32_UINT/SINT/"
+                  "SFLOAT, RGBA16F/UINT/SINT: STORAGE|TRANSFER_SRC|"
+                  "TRANSFER_DST with STORAGE required; depth: "
+                  "DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         if (is_storage_only_format(pCreateInfo->format) &&
@@ -12984,24 +13075,18 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if ((pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
         // Storage images are single-layer, single-level, single-sample 2D
-        // images: RGBA8_UNORM (float load/store), R32_UINT (unsigned load/
-        // store and bounded image atomics), R32_SINT (signed load/store) or
-        // RGBA16F (packed half load/store with exact conversion).  The shader
-        // addresses mip 0/layer 0 with the row-pitch descriptor.
+        // images over the bounded nine-format matrix (RGBA8 UNORM dual-use,
+        // RGBA8 UINT/SINT dual-use, R32 UINT/SINT/SFLOAT, RGBA16F/UINT/SINT).
+        // The shader addresses mip 0/layer 0 with the row-pitch descriptor.
         const bool storage_format_ok =
-            pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM ||
-            pCreateInfo->format == VK_FORMAT_R8G8B8A8_UINT ||
-            pCreateInfo->format == VK_FORMAT_R8G8B8A8_SINT ||
-            pCreateInfo->format == VK_FORMAT_R32_UINT ||
-            pCreateInfo->format == VK_FORMAT_R32_SINT ||
-            pCreateInfo->format == VK_FORMAT_R16G16B16A16_SFLOAT;
+            is_storage_image_format(pCreateInfo->format);
         if (!storage_format_ok ||
             pCreateInfo->mipLevels != 1 || multisampled ||
             array_layers != 1) {
             ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1, "
-                      "arrayLayers=1 RGBA8_UNORM, RGBA8_UINT, RGBA8_SINT, "
-                      "R32_UINT, R32_SINT or R16G16B16A16_SFLOAT 2D image "
-                      "(format %d, %u mips, layers %u, 4x=%d)",
+                      "arrayLayers=1 RGBA8_UNORM, RGBA8_UINT/SINT, "
+                      "R32_UINT/SINT/SFLOAT, RGBA16F or RGBA16_UINT/SINT "
+                      "2D image (format %d, %u mips, layers %u, 4x=%d)",
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->mipLevels, array_layers,
                       multisampled ? 1 : 0);
@@ -13108,7 +13193,17 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
     }
     const bool depth_format = is_depth_image_format(pCreateInfo->format);
-    if (depth_format
+    const bool storage_only_format = is_storage_only_format(pCreateInfo->format);
+    if (storage_only_format) {
+        if (!is_storage_image_layout(pCreateInfo->initialLayout)) {
+            ICD_ERROR("vkCreateImage: storage-only format %d initialLayout %d "
+                      "is not supported (UNDEFINED/GENERAL/TRANSFER_SRC/"
+                      "TRANSFER_DST only)",
+                      static_cast<int>(pCreateInfo->format),
+                      static_cast<int>(pCreateInfo->initialLayout));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    } else if (depth_format
             ? !is_supported_depth_layout(pCreateInfo->initialLayout)
             : !is_supported_color_layout(pCreateInfo->initialLayout)) {
         ICD_ERROR("vkCreateImage: initialLayout %d is not supported",
@@ -15325,9 +15420,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                 if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
                     // No sampled-image shortcut: a storage image must carry
                     // STORAGE usage, a sampler is forbidden, and only the
-                    // RGBA8_UNORM / RGBA8_UINT / RGBA8_SINT / R32_UINT /
-                    // R32_SINT / RGBA16F 1x one-mip formats are representable
-                    // by the storage-image lowering.
+                    // bounded storage format matrix is representable.
                     if (!(v->image->info.usage &
                           VK_IMAGE_USAGE_STORAGE_BIT)) {
                         ICD_ERROR("vkUpdateDescriptorSets: image for "
@@ -15337,26 +15430,39 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                         set->images.erase(key);
                         continue;
                     }
-                    if ((v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM &&
-                         v->image->info.format != VK_FORMAT_R8G8B8A8_UINT &&
-                         v->image->info.format != VK_FORMAT_R8G8B8A8_SINT &&
-                         v->image->info.format != VK_FORMAT_R32_UINT &&
-                         v->image->info.format != VK_FORMAT_R32_SINT &&
-                         v->image->info.format !=
-                             VK_FORMAT_R16G16B16A16_SFLOAT) ||
+                    const bool storage_fmt_ok =
+                        is_storage_image_format(v->image->info.format);
+                    if (!storage_fmt_ok ||
                         v->image->info.mipLevels != 1 ||
-                        v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                        v->image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
+                        v->image->info.arrayLayers != 1 ||
+                        v->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                        v->mip_levels != 1 || v->layer_count != 1 ||
+                        v->base_array_layer != 0) {
                         ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE "
                                   "binding %u element %u requires a 1x, "
-                                  "mipLevels=1 RGBA8_UNORM/RGBA8_UINT/"
-                                  "RGBA8_SINT/R32_UINT/R32_SINT/RGBA16F "
-                                  "image",
+                                  "mipLevels=1, arrayLayers=1 2D view of an "
+                                  "RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/"
+                                  "SFLOAT, RGBA16F or RGBA16_UINT/SINT image",
                                   w.dstBinding, e);
+                        set->images.erase(key);
+                        continue;
+                    }
+                    if (ii.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+                        ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE "
+                                  "binding %u element %u requires "
+                                  "VK_IMAGE_LAYOUT_GENERAL (got %d)",
+                                  w.dstBinding, e,
+                                  static_cast<int>(ii.imageLayout));
                         set->images.erase(key);
                         continue;
                     }
                     d.view = v;
                     d.valid = true;
+                    // A storage-image descriptor is only bound in GENERAL;
+                    // the dispatch-time check below still validates the live
+                    // image layout (including layout transitions after the
+                    // descriptor update).
                     set->images[key] = d;
                     continue;
                 }
@@ -22098,11 +22204,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             return;
         }
         const bool depth_image = is_depth_image_format(img->info.format);
-        if (depth_image
-                ? (!is_supported_depth_layout(ib.oldLayout) ||
-                   !is_supported_depth_layout(ib.newLayout))
-                : (!is_supported_color_layout(ib.oldLayout) ||
-                   !is_supported_color_layout(ib.newLayout))) {
+        const bool storage_only = is_storage_only_format(img->info.format);
+        const bool layouts_ok = storage_only
+            ? (is_storage_image_layout(ib.oldLayout) &&
+               is_storage_image_layout(ib.newLayout))
+            : (depth_image
+                ? (is_supported_depth_layout(ib.oldLayout) &&
+                   is_supported_depth_layout(ib.newLayout))
+                : (is_supported_color_layout(ib.oldLayout) &&
+                   is_supported_color_layout(ib.newLayout)));
+        if (!layouts_ok) {
             ICD_ERROR("vkCmdPipelineBarrier: image layout transition %d -> %d "
                       "is outside the graphics subset",
                       static_cast<int>(ib.oldLayout),
@@ -22213,11 +22324,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
             return;
         }
         const bool depth_image = is_depth_image_format(img->info.format);
-        if (depth_image
-                ? (!is_supported_depth_layout(ib.oldLayout) ||
-                   !is_supported_depth_layout(ib.newLayout))
-                : (!is_supported_color_layout(ib.oldLayout) ||
-                   !is_supported_color_layout(ib.newLayout))) {
+        const bool storage_only = is_storage_only_format(img->info.format);
+        const bool layouts_ok = storage_only
+            ? (is_storage_image_layout(ib.oldLayout) &&
+               is_storage_image_layout(ib.newLayout))
+            : (depth_image
+                ? (is_supported_depth_layout(ib.oldLayout) &&
+                   is_supported_depth_layout(ib.newLayout))
+                : (is_supported_color_layout(ib.oldLayout) &&
+                   is_supported_color_layout(ib.newLayout)));
+        if (!layouts_ok) {
             ICD_ERROR("vkCmdPipelineBarrier2: image layout transition %d -> %d "
                       "is outside the graphics subset",
                       static_cast<int>(ib.oldLayout),

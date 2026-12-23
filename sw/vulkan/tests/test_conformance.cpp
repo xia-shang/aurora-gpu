@@ -1,14 +1,19 @@
-// Batch 14 X5: format/limit feature-query conformance matrix for the Aurora
-// bounded Vulkan ICD.  Queries every documented format class, image query
-// category, physical limits/features/extensions, sampler limits and the loud
-// negative create-image matrix.  No RTL execution is claimed by this host/ICD
-// query row; the RTL feature paths are covered by the texture/volume/state rows.
+// Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.
+//
+// Checks query consistency across host and RTL backends (extensions, core and
+// extension feature structs, limits, format properties, image-format query
+// vs actual vkCreateImage), descriptor set/pipeline validation and lifetime,
+// update-after-bind observed at submission, and a real dispatch on both
+// backends.
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <string>
 #include <vector>
@@ -16,8 +21,8 @@
 extern "C" int aurora_icd_live_objects(void);
 
 namespace {
-
 int g_failures = 0;
+
 #define EXPECT(cond, msg)                                                    \
     do {                                                                     \
         if (!(cond)) {                                                       \
@@ -26,6 +31,7 @@ int g_failures = 0;
             ++g_failures;                                                    \
         }                                                                    \
     } while (0)
+
 #define VK_CHECK(expr)                                                       \
     do {                                                                     \
         VkResult _r = (expr);                                                \
@@ -37,11 +43,32 @@ int g_failures = 0;
         }                                                                    \
     } while (0)
 
+bool has_extension(const std::vector<VkExtensionProperties>& exts,
+                   const char* name) {
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
 struct Ctx {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    bool sim = false;
+
     bool init() {
+        EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+        const char* backend = std::getenv("AURORA_VK_BACKEND");
+        sim = backend && std::strcmp(backend, "sim") == 0;
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         app.apiVersion = VK_API_VERSION_1_3;
@@ -51,25 +78,654 @@ struct Ctx {
         VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
         uint32_t count = 1;
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
-        EXPECT(count == 1, "one physical device");
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features.shaderInt64 = VK_TRUE;
+        f2.features.shaderInt16 = VK_TRUE;
+        f2.features.robustBufferAccess = VK_TRUE;
+        f2.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+        VkPhysicalDeviceDescriptorIndexingFeatures di{};
+        di.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        di.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+        di.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+        di.descriptorBindingPartiallyBound = VK_TRUE;
+        di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pNext = &f2;
+        const char* exts[] = {"VK_EXT_descriptor_indexing"};
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
         return true;
     }
     void destroy() {
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
         if (device) vkDestroyDevice(device, nullptr);
         if (instance) vkDestroyInstance(instance, nullptr);
+        pool = VK_NULL_HANDLE;
+        device = VK_NULL_HANDLE;
+        instance = VK_NULL_HANDLE;
     }
 };
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    void* mapped = nullptr;
+    VkDeviceSize size = 0;
+};
+
+bool make_buffer(Ctx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
+                 Buffer* out) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory));
+    VK_CHECK(vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0));
+    VK_CHECK(vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0,
+                         &out->mapped));
+    out->size = size;
+    std::memset(out->mapped, 0, static_cast<size_t>(size));
+    return true;
+}
+void destroy_buffer(Ctx& ctx, Buffer* b) {
+    if (b->mapped) vkUnmapMemory(ctx.device, b->memory);
+    if (b->buffer) vkDestroyBuffer(ctx.device, b->buffer, nullptr);
+    if (b->memory) vkFreeMemory(ctx.device, b->memory, nullptr);
+    *b = Buffer{};
+}
+
+void dump_word(std::vector<uint32_t>* out, uint32_t v) {
+    if (out) out->push_back(v);
+}
+
+bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    const char* required[] = {
+        "VK_KHR_shader_float16_int8",
+        "VK_KHR_16bit_storage",
+        "VK_KHR_8bit_storage",
+        "VK_KHR_storage_buffer_storage_class",
+        "VK_KHR_shader_integer_dot_product",
+        "VK_KHR_timeline_semaphore",
+        "VK_KHR_synchronization2",
+        "VK_KHR_copy_commands2",
+        "VK_EXT_descriptor_indexing",
+        "VK_EXT_robustness2",
+        "VK_KHR_buffer_device_address",
+        "VK_KHR_cooperative_matrix",
+    };
+    for (const char* name : required) {
+        const bool found = has_extension(exts, name);
+        EXPECT(found, (std::string("extension advertised: ") + name).c_str());
+        dump_word(dump, found ? 1u : 0u);
+    }
+    const char* absent[] = {
+        "VK_KHR_shader_subgroup_extended_types",
+        "VK_EXT_subgroup_size_control",
+        "VK_EXT_shader_atomic_float",
+        "VK_KHR_shader_subgroup_clustered",
+    };
+    for (const char* name : absent) {
+        const bool found = has_extension(exts, name);
+        EXPECT(!found, (std::string("extension absent: ") + name).c_str());
+        dump_word(dump, found ? 1u : 0u);
+    }
+
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
+    f16i8.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    VkPhysicalDevice16BitStorageFeatures s16{};
+    s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    VkPhysicalDevice8BitStorageFeatures s8{};
+    s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceDescriptorIndexingFeatures di{};
+    di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    VkPhysicalDeviceRobustness2FeaturesEXT r2{};
+    r2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+    bda.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    VkPhysicalDeviceVulkan12Features v12{};
+    v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceVulkan13Features v13{};
+    v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    f16i8.pNext = &s16;
+    s16.pNext = &s8;
+    s8.pNext = &di;
+    di.pNext = &r2;
+    r2.pNext = &bda;
+    bda.pNext = &v12;
+    v12.pNext = &v13;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &f16i8;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+    const uint32_t feat_checks[] = {
+        f2.features.shaderInt64, f2.features.shaderInt16,
+        f2.features.shaderFloat64, f2.features.geometryShader,
+        f2.features.robustBufferAccess,
+        f2.features.shaderStorageBufferArrayDynamicIndexing,
+        f16i8.shaderFloat16, f16i8.shaderInt8,
+        s16.storageBuffer16BitAccess,
+        s16.uniformAndStorageBuffer16BitAccess,
+        s16.storagePushConstant16, s16.storageInputOutput16,
+        s8.storageBuffer8BitAccess, s8.storagePushConstant8,
+        di.shaderStorageBufferArrayNonUniformIndexing,
+        di.shaderStorageImageArrayNonUniformIndexing,
+        di.descriptorBindingStorageBufferUpdateAfterBind,
+        di.descriptorBindingSampledImageUpdateAfterBind,
+        di.descriptorBindingStorageImageUpdateAfterBind,
+        di.descriptorBindingPartiallyBound,
+        di.descriptorBindingVariableDescriptorCount,
+        di.runtimeDescriptorArray,
+        di.shaderSampledImageArrayNonUniformIndexing,
+        r2.nullDescriptor, r2.robustBufferAccess2, r2.robustImageAccess2,
+        bda.bufferDeviceAddress, bda.bufferDeviceAddressCaptureReplay,
+        bda.bufferDeviceAddressMultiDevice,
+        v12.subgroupBroadcastDynamicId, v12.shaderSubgroupExtendedTypes,
+        v13.synchronization2, v13.shaderIntegerDotProduct,
+        v13.dynamicRendering,
+    };
+    for (uint32_t v : feat_checks) dump_word(dump, v ? 1u : 0u);
+    EXPECT(f2.features.shaderInt16 == VK_TRUE,
+           "shaderInt16 advertised");
+    EXPECT(f2.features.shaderInt64 == VK_TRUE &&
+               f2.features.shaderFloat64 == VK_FALSE,
+           "core int64/float64 feature consistency");
+    EXPECT(s16.storagePushConstant16 == VK_FALSE &&
+               s8.storagePushConstant8 == VK_FALSE,
+           "16/8-bit push-constant features false");
+    EXPECT(r2.nullDescriptor == VK_TRUE &&
+               r2.robustBufferAccess2 == VK_FALSE &&
+               r2.robustImageAccess2 == VK_FALSE,
+           "robustness2 feature consistency");
+    EXPECT(v12.shaderSubgroupExtendedTypes == VK_FALSE,
+           "subgroup extended types feature false");
+
+    VkPhysicalDeviceSubgroupProperties sg{};
+    sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceDescriptorIndexingProperties dip{};
+    dip.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+    VkPhysicalDeviceProperties2 p2{};
+    p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    p2.pNext = &sg;
+    sg.pNext = &dip;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+    EXPECT(sg.subgroupSize == 32 &&
+               sg.supportedStages == VK_SHADER_STAGE_COMPUTE_BIT,
+           "subgroup query consistency");
+    dump_word(dump, sg.subgroupSize);
+    dump_word(dump, sg.supportedStages);
+    dump_word(dump, sg.supportedOperations);
+    dump_word(dump, dip.maxUpdateAfterBindDescriptorsInAllPools);
+    dump_word(dump, p2.properties.limits.maxComputeWorkGroupCount[0]);
+    dump_word(dump, p2.properties.limits.maxComputeWorkGroupCount[1]);
+    dump_word(dump, p2.properties.limits.maxComputeWorkGroupCount[2]);
+    dump_word(dump, p2.properties.limits.maxComputeWorkGroupSize[0]);
+    dump_word(dump, p2.properties.limits.maxDescriptorSetStorageBuffers);
+    dump_word(dump, p2.properties.limits.minStorageBufferOffsetAlignment);
+    dump_word(dump, p2.properties.limits.minUniformBufferOffsetAlignment);
+
+    // Format property bits for the full supported/rejected format matrix.
+    const VkFormat formats[] = {
+        VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB,
+        VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
+        VK_FORMAT_R32_UINT, VK_FORMAT_R32_SINT, VK_FORMAT_R32_SFLOAT,
+        VK_FORMAT_R16G16B16A16_SFLOAT, VK_FORMAT_R16G16B16A16_UINT,
+        VK_FORMAT_R16G16B16A16_SINT, VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_R8_UNORM, VK_FORMAT_R32G32B32A32_SFLOAT,
+        VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
+    };
+    for (VkFormat f : formats) {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.phys, f, &fp);
+        dump_word(dump, fp.linearTilingFeatures);
+        dump_word(dump, fp.optimalTilingFeatures);
+        dump_word(dump, fp.bufferFeatures);
+    }
+
+    // Query-vs-create consistency matrix (2D linear).
+    struct Case {
+        VkFormat format;
+        VkImageUsageFlags usage;
+    };
+    const Case cases[] = {
+        {VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8G8B8A8_UNORM,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {VK_FORMAT_R32_UINT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R32_UINT, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {VK_FORMAT_R32_SINT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R32_SFLOAT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8G8B8A8_UINT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8G8B8A8_SINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16G16B16A16_UINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R8_UNORM,
+         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT},
+        {VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT},
+        {VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+    };
+    for (const Case& c : cases) {
+        VkImageFormatProperties ifp{};
+        const VkResult qr = vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, c.format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+            c.usage, 0, &ifp);
+        const bool qok = qr == VK_SUCCESS;
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = c.format;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = c.usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult cr = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        const bool cok = cr == VK_SUCCESS;
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        if (qok != cok) {
+            std::fprintf(stderr,
+                         "FAIL: query/create mismatch format %d usage 0x%x "
+                         "qok=%d cok=%d\n",
+                         static_cast<int>(c.format),
+                         static_cast<unsigned>(c.usage), qok ? 1 : 0,
+                         cok ? 1 : 0);
+            ++g_failures;
+        }
+        dump_word(dump, qok ? 1u : 0u);
+        dump_word(dump, cok ? 1u : 0u);
+        if (qok) {
+            dump_word(dump, ifp.maxExtent.width);
+            dump_word(dump, ifp.maxExtent.height);
+            dump_word(dump, ifp.maxMipLevels);
+            dump_word(dump, ifp.maxArrayLayers);
+            dump_word(dump, ifp.sampleCounts);
+        }
+    }
+    // 3D image query/create consistency for sampled vs storage usage.
+    {
+        VkImageFormatProperties ifp{};
+        VkResult qr = vkGetPhysicalDeviceImageFormatProperties(
+            ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+            VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            0, &ifp);
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_3D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 4};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VkResult cr = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT((qr == VK_SUCCESS) == (cr == VK_SUCCESS),
+               "3D sampled query/create consistency");
+        dump_word(dump, qr == VK_SUCCESS ? 1u : 0u);
+        dump_word(dump, cr == VK_SUCCESS ? 1u : 0u);
+        if (qr == VK_SUCCESS) dump_word(dump, ifp.maxExtent.depth);
+    }
+    return true;
+}
+
+bool test_device_validation(Ctx& ctx) {
+    // Unsupported core/extension/feature requests fail loudly.
+    {
+        VkPhysicalDeviceFeatures f{};
+        f.geometryShader = VK_TRUE;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &f;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "unsupported core feature refused");
+        if (d) vkDestroyDevice(d, nullptr);
+        const char* bad_ext[] = {"VK_KHR_shader_subgroup_extended_types"};
+        dci.pEnabledFeatures = nullptr;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = bad_ext;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) ==
+                   VK_ERROR_EXTENSION_NOT_PRESENT,
+               "unsupported extension refused");
+        if (d) vkDestroyDevice(d, nullptr);
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features.shaderFloat64 = VK_TRUE;
+        dci.pNext = &f2;
+        dci.enabledExtensionCount = 0;
+        EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "shaderFloat64 feature refused");
+        if (d) vkDestroyDevice(d, nullptr);
+        std::printf("conformance negative device validation: unsupported "
+                    "core feature refused, unsupported extension refused, "
+                    "shaderFloat64 feature refused\n");
+    }
+    // Descriptor layout negatives: >32 elements, 1-element image arrays,
+    // unsupported separate-sampler arrays.
+    {
+        VkDescriptorSetLayoutBinding b{};
+        b.binding = 0;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b.descriptorCount = 33;
+        b.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount = 1;
+        li.pBindings = &b;
+        VkDescriptorSetLayout sl = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) !=
+                   VK_SUCCESS,
+               "33-element buffer array rejected");
+        if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
+        b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+        b.descriptorCount = 2;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) !=
+                   VK_SUCCESS,
+               "separate-sampler array rejected");
+        if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b.descriptorCount = 0;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) !=
+                   VK_SUCCESS,
+               "zero descriptor count rejected");
+        if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
+        std::printf("conformance: 33-element buffer array rejected, "
+                    "separate-sampler array rejected, zero descriptor count "
+                    "rejected\n");
+    }
+    return true;
+}
+
+bool test_update_after_bind_and_lifetime(Ctx& ctx, std::vector<uint32_t>* dump) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/conformance_update.spv");
+    EXPECT(!spv.empty(), "conformance_update.spv present");
+    if (spv.empty()) return false;
+    VkDescriptorSetLayoutBinding b[2]{};
+    for (int i = 0; i < 2; ++i) {
+        b[i].binding = i;
+        b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1;
+        b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorBindingFlags flags[2] = {
+        VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT,
+        0};
+    VkDescriptorSetLayoutBindingFlagsCreateInfo fi{};
+    fi.sType =
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+    fi.bindingCount = 2;
+    fi.pBindingFlags = flags;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = b;
+    sli.pNext = &fi;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &set_layout;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    // Pipeline creation with a mismatched layout type must fail loudly.
+    {
+        VkDescriptorSetLayoutBinding bad_b[2]{};
+        for (int i = 0; i < 2; ++i) {
+            bad_b[i].binding = i;
+            bad_b[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            bad_b[i].descriptorCount = 1;
+            bad_b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo bli{};
+        bli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        bli.bindingCount = 2;
+        bli.pBindings = bad_b;
+        VkDescriptorSetLayout bad_sl = VK_NULL_HANDLE;
+        vkCreateDescriptorSetLayout(ctx.device, &bli, nullptr, &bad_sl);
+        VkPipelineLayoutCreateInfo bpli = pli;
+        bpli.pSetLayouts = &bad_sl;
+        VkPipelineLayout bad_pl = VK_NULL_HANDLE;
+        vkCreatePipelineLayout(ctx.device, &bpli, nullptr, &bad_pl);
+        VkComputePipelineCreateInfo bcpi = cpi;
+        bcpi.layout = bad_pl;
+        VkPipeline bad_pipe = VK_NULL_HANDLE;
+        EXPECT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &bcpi,
+                                        nullptr, &bad_pipe) != VK_SUCCESS,
+               "pipeline with mismatched descriptor layout rejected");
+        if (bad_pipe) vkDestroyPipeline(ctx.device, bad_pipe, nullptr);
+        if (bad_pl) vkDestroyPipelineLayout(ctx.device, bad_pl, nullptr);
+        if (bad_sl)
+            vkDestroyDescriptorSetLayout(ctx.device, bad_sl, nullptr);
+        std::printf("conformance: pipeline with mismatched descriptor layout "
+                    "rejected\n");
+    }
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
+    VkDescriptorPoolCreateInfo pi{};
+    pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    pi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    pi.maxSets = 2;
+    pi.poolSizeCount = 1;
+    pi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &pi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &set_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+
+    Buffer in0{}, in1{}, out0{};
+    if (!make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &in0) ||
+        !make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &in1) ||
+        !make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out0)) {
+        ++g_failures;
+        return false;
+    }
+    *static_cast<uint32_t*>(in0.mapped) = 100;
+    *static_cast<uint32_t*>(in1.mapped) = 200;
+    auto write_buf = [&](uint32_t binding, VkBuffer buffer) {
+        VkDescriptorBufferInfo bi{buffer, 0, VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w{};
+        w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        w.dstSet = set;
+        w.dstBinding = binding;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        w.pBufferInfo = &bi;
+        vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+    };
+    write_buf(0, in0.buffer);
+    write_buf(1, out0.buffer);
+    // Record with in0, then update binding 0 to in1 before submission.
+    vkResetCommandBuffer(ctx.cb, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 0, nullptr);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    write_buf(0, in1.buffer);
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    uint32_t out_val = 0;
+    std::memcpy(&out_val, out0.mapped, 4);
+    EXPECT(out_val == 201u,
+           "update-after-bind observed at submission (201)");
+    if (out_val == 201u)
+        std::printf("conformance: update-after-bind observed at submission "
+                    "(201)\n");
+    dump_word(dump, out_val);
+
+    // Reset pool, reallocate set, rebind and dispatch through a recreated
+    // pipeline sharing the same layout.
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    VK_CHECK(vkResetDescriptorPool(ctx.device, pool, 0));
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    *static_cast<uint32_t*>(in0.mapped) = 7;
+    write_buf(0, in0.buffer);
+    write_buf(1, out0.buffer);
+    vkResetCommandBuffer(ctx.cb, 0);
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    std::memcpy(&out_val, out0.mapped, 4);
+    EXPECT(out_val == 8u, "pool reset/reallocate/recreated pipeline dispatch");
+    if (out_val == 8u)
+        std::printf("conformance: pool reset/reallocate/recreated pipeline "
+                    "dispatch\n");
+    dump_word(dump, out_val);
+
+    // Free + reallocate descriptor set and reuse the same layout.
+    VkDescriptorSet sets_to_free[1] = {set};
+    VK_CHECK(vkFreeDescriptorSets(ctx.device, pool, 1, sets_to_free));
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    *static_cast<uint32_t*>(in0.mapped) = 41;
+    write_buf(0, in0.buffer);
+    write_buf(1, out0.buffer);
+    vkResetCommandBuffer(ctx.cb, 0);
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    std::memcpy(&out_val, out0.mapped, 4);
+    EXPECT(out_val == 42u, "freed/reallocated descriptor set dispatch");
+    if (out_val == 42u)
+        std::printf("conformance: freed/reallocated descriptor set dispatch\n");
+    dump_word(dump, out_val);
+
+    destroy_buffer(ctx, &in0);
+    destroy_buffer(ctx, &in1);
+    destroy_buffer(ctx, &out0);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (set_layout)
+        vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    return true;
+}
 
 const VkFormatFeatureFlags kTransfer =
     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
@@ -569,17 +1225,34 @@ bool test_sampler_limits(Ctx& ctx) {
 
 int main() {
     Ctx ctx;
-    bool ok = ctx.init();
-    ok = ok && test_limits_and_features(ctx) && test_format_matrix(ctx) &&
-         test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
-         test_sampler_limits(ctx);
+    if (!ctx.init()) {
+        std::fprintf(stderr, "test_conformance: setup failed\n");
+        return 1;
+    }
+    std::vector<uint32_t> dump;
+    if (!query_matrix(ctx, &dump)) ++g_failures;
+    bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
+              test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
+              test_sampler_limits(ctx);
+    if (!ok) ++g_failures;
+    test_device_validation(ctx);
+    if (!test_update_after_bind_and_lifetime(ctx, &dump)) {
+        std::fprintf(stderr, "test_conformance: lifecycle test failed\n");
+        ++g_failures;
+    }
     ctx.destroy();
-    EXPECT(aurora_icd_live_objects() == 0,
-           "conformance test leaves no live ICD objects");
-    if (!ok || g_failures) {
+    EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
+    if (const char* path = std::getenv("AURORA_CONFORMANCE_DUMP")) {
+        std::ofstream f(path, std::ios::binary);
+        if (f)
+            f.write(reinterpret_cast<const char*>(dump.data()),
+                    static_cast<std::streamsize>(dump.size() * 4));
+    }
+    if (g_failures) {
         std::fprintf(stderr, "test_conformance: %d failure(s)\n", g_failures);
         return 1;
     }
-    std::printf("test_conformance: PASS format/limit matrix\n");
+    std::printf("test_conformance: PASS%s\n",
+                ctx.sim ? " (RTL backend)" : "");
     return 0;
 }

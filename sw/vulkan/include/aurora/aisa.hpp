@@ -397,7 +397,7 @@ Instr make_exit();
 Instr make_exit(int rd);
 Instr make_kill();
 Instr make_bar_sync();
-Instr make_membar(uint32_t scope);
+Instr make_membar(uint32_t scope, uint32_t order = 0);
 // Atomic RMW (`docs/01-isa.md` §6).  `selector` is an `aisa::atom` value.
 // `typ` carries the width/signedness: 32-bit TYP_U32/TYP_S32 or 64-bit
 // TYP_U64.  All eight selectors are supported for global ATOM/RED and shared

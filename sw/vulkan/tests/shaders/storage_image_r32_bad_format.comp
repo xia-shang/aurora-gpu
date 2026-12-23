@@ -1,11 +1,11 @@
-// G5.xc negative case: R32F storage images are outside the bounded
-// RGBA8_UNORM/R32_UINT/R32_SINT/RGBA16F slice and must reject loudly.
+// Batch-14 negative format matrix case: RGBA32UI storage images remain
+// outside the bounded storage-image format matrix and must reject loudly.
 #version 450
 
 layout(local_size_x = 32) in;
 
-layout(r32f, set = 0, binding = 0) uniform image2D floatImage;
+layout(rgba32ui, set = 0, binding = 0) uniform uimage2D unsupportedImage;
 
 void main() {
-    imageStore(floatImage, ivec2(0, 0), vec4(1.0, 2.0, 3.0, 4.0));
+    imageStore(unsupportedImage, ivec2(0, 0), uvec4(1u, 2u, 3u, 4u));
 }
