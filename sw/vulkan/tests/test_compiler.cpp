@@ -701,23 +701,29 @@ void test_buffer_device_address() {
               "BDA breadth uses 64-bit scalar memory");
     }
 
-    // Negative matrix: PhysicalStorageBuffer atomics and pointer arithmetic
-    // (OpPtrAccessChain) are rejected loudly with BDA diagnostics.
+    // Batch-14 K3 breadth: PhysicalStorageBuffer atomics, pointer graphs
+    // (pointer phi/select/convert) and barriers compile with explicit words.
     const std::string aspv = std::string(AURORA_SPV_DIR) + "/bda_atomic.spv";
-    aurora::CompileResult atom = compile_file(aspv);
-    CHECK(!atom.ok, "BDA atomic shader rejected");
-    CHECK(atom.error.find("PhysicalStorageBuffer") != std::string::npos &&
-              atom.error.find("atomic") != std::string::npos,
-          "BDA atomic diagnostic names PhysicalStorageBuffer/atomic");
-    std::vector<uint8_t> ptrarith = read_file(spv);
-    if (patch_spirv_opcode(ptrarith, 65, 67)) {  // AccessChain -> PtrAccessChain
-        aurora::CompileResult pa = aurora::compile_spirv(
-            ptrarith.data(), ptrarith.size(), narrow);
-        CHECK(!pa.ok, "BDA OpPtrAccessChain rejected loudly");
-        CHECK(pa.error.find("pointer arithmetic") != std::string::npos,
-              "BDA pointer arithmetic diagnostic is explicit");
-    } else {
-        CHECK(false, "could not patch bda.spv OpAccessChain");
+    aurora::CompileResult atom = compile_file(aspv, narrow);
+    CHECK(atom.ok, error_text(atom).c_str());
+    if (atom.ok) {
+        CHECK(atom.listing.find("ATOM") != std::string::npos &&
+                  atom.listing.find("CTRL.7") != std::string::npos,
+              "BDA atomic emits ATOM plus the BDA guard TRAP");
+    }
+    for (const char* name : {"bda_graph.spv", "bda_select.spv",
+                             "bda_atomics.spv"}) {
+        aurora::CompileResult br =
+            compile_file(std::string(AURORA_SPV_DIR) + "/" + name, narrow);
+        CHECK(br.ok, (std::string(name) + ": " + error_text(br)).c_str());
+    }
+    aurora::CompileResult ga =
+        compile_file(std::string(AURORA_SPV_DIR) + "/bda_atomics.spv", narrow);
+    if (ga.ok) {
+        CHECK(ga.listing.find("ATOM") != std::string::npos &&
+                  ga.listing.find("MEMBAR") != std::string::npos &&
+                  ga.listing.find("BAR.SYNC") != std::string::npos,
+              "BDA atomics/barriers emit ATOM + MEMBAR + BAR.SYNC");
     }
 }
 
@@ -1027,11 +1033,11 @@ void test_storage_image_r32() {
     if (!badfmt.empty()) {
         aurora::CompileResult bad =
             aurora::compile_spirv(badfmt.data(), badfmt.size());
-        CHECK(!bad.ok, "R32f storage image rejected");
-        CHECK(bad.error.find("format 3") != std::string::npos &&
-                  bad.error.find("R32_SINT") != std::string::npos &&
+        CHECK(!bad.ok, "unsupported RGBA32UI storage image rejected");
+        CHECK(bad.error.find("format 30") != std::string::npos &&
+                  bad.error.find("SINT/SFLOAT") != std::string::npos &&
                   bad.error.find("RGBA16F") != std::string::npos,
-              "unsupported R32f diagnostic names the format and slice");
+              "unsupported format diagnostic names the format and slice");
     }
     const std::vector<uint8_t> fatomic = read_file(
         std::string(AURORA_SPV_DIR) +
@@ -1046,12 +1052,11 @@ void test_storage_image_r32() {
     std::vector<uint8_t> isub = read_file(r32);
     CHECK(!isub.empty(), "R32 SPIR-V present for opcode patch");
     if (patch_spirv_opcode(isub, 234, 235)) {  // AtomicIAdd -> AtomicISub
-        aurora::CompileResult bad =
+        aurora::CompileResult ok =
             aurora::compile_spirv(isub.data(), isub.size());
-        CHECK(!bad.ok, "image AtomicISub rejected loudly");
-        CHECK(bad.error.find("R32_UINT storage images") !=
-                  std::string::npos,
-              "image AtomicISub diagnostic names the bounded op set");
+        CHECK(ok.ok, error_text(ok).c_str());
+        CHECK(ok.listing.find("ATOM.ADD.U32") != std::string::npos,
+              "image AtomicISub lowers to ATOM.ADD of the negation");
     } else {
         CHECK(false, "could not patch R32 SPIR-V OpAtomicIAdd");
     }
@@ -1059,10 +1064,9 @@ void test_storage_image_r32() {
     if (patch_spirv_opcode(smin, 237, 236)) {  // AtomicUMin -> AtomicSMin
         aurora::CompileResult bad =
             aurora::compile_spirv(smin.data(), smin.size());
-        CHECK(!bad.ok, "signed image AtomicSMin rejected loudly");
-        CHECK(bad.error.find("R32_UINT storage images") !=
-                  std::string::npos,
-              "signed image atomic diagnostic names the bounded op set");
+        CHECK(!bad.ok, "signed image AtomicSMin on R32_UINT rejected loudly");
+        CHECK(bad.error.find("R32_SINT") != std::string::npos,
+              "signed image atomic diagnostic names the signed image slice");
     } else {
         CHECK(false, "could not patch R32 SPIR-V OpAtomicUMin");
     }
@@ -1123,12 +1127,11 @@ void test_storage_image_g5xc() {
         std::string(AURORA_SPV_DIR) +
         "/storage_image_r32sint_atomic.spv");
     if (!satomic.empty()) {
-        aurora::CompileResult bad =
+        aurora::CompileResult ok =
             aurora::compile_spirv(satomic.data(), satomic.size());
-        CHECK(!bad.ok, "R32_SINT image atomic rejected");
-        CHECK(bad.error.find("R32_UINT") != std::string::npos &&
-                  bad.error.find("atomics") != std::string::npos,
-              "R32_SINT atomic diagnostic names the bounded atomics slice");
+        CHECK(ok.ok, error_text(ok).c_str());
+        CHECK(ok.listing.find("ATOM.ADD.U32") != std::string::npos,
+              "R32_SINT image atomic lowers to ATOM");
     }
     const std::vector<uint8_t> fatomic = read_file(
         std::string(AURORA_SPV_DIR) +

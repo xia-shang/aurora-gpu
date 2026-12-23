@@ -1,0 +1,78 @@
+// Batch-14 storage-image format matrix A1: RGBA8_UNORM, R32_SFLOAT, R32_UINT.
+#version 450
+layout(local_size_x = 32) in;
+layout(rgba8, set = 0, binding = 0) uniform image2D imgRgba8;
+layout(r32f, set = 0, binding = 1) uniform image2D imgR32f;
+layout(r32ui, set = 0, binding = 2) uniform uimage2D imgR32ui;
+layout(std430, set = 0, binding = 3) buffer Out {
+    uint old_words[3 * 32 * 4];
+    uint size_words[6];
+    uint oob_old[3 * 4];
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int(i & 7u), int(i >> 3u));
+    ivec2 oob = ivec2(100, 100);
+
+    vec4 v0 = imageLoad(imgRgba8, p);
+    uint b0 = (0u * 32u + i) * 4u;
+    outb.old_words[b0 + 0u] = floatBitsToUint(v0.x);
+    outb.old_words[b0 + 1u] = floatBitsToUint(v0.y);
+    outb.old_words[b0 + 2u] = floatBitsToUint(v0.z);
+    outb.old_words[b0 + 3u] = floatBitsToUint(v0.w);
+    vec4 o0 = imageLoad(imgRgba8, oob);
+    if (i == 0u) {
+        outb.oob_old[0u] = floatBitsToUint(o0.x);
+        outb.oob_old[1u] = floatBitsToUint(o0.y);
+        outb.oob_old[2u] = floatBitsToUint(o0.z);
+        outb.oob_old[3u] = floatBitsToUint(o0.w);
+    }
+    imageStore(imgRgba8, p,
+               vec4(float(i & 3u) * 0.25, float((i >> 2u) & 3u) * 0.25,
+                    0.5, 1.0));
+    imageStore(imgRgba8, oob, vec4(1.0));
+
+    vec4 v1 = imageLoad(imgR32f, p);
+    uint b1 = (1u * 32u + i) * 4u;
+    outb.old_words[b1 + 0u] = floatBitsToUint(v1.x);
+    outb.old_words[b1 + 1u] = floatBitsToUint(v1.y);
+    outb.old_words[b1 + 2u] = floatBitsToUint(v1.z);
+    outb.old_words[b1 + 3u] = floatBitsToUint(v1.w);
+    vec4 o1 = imageLoad(imgR32f, oob);
+    if (i == 0u) {
+        outb.oob_old[4u] = floatBitsToUint(o1.x);
+        outb.oob_old[5u] = floatBitsToUint(o1.y);
+        outb.oob_old[6u] = floatBitsToUint(o1.z);
+        outb.oob_old[7u] = floatBitsToUint(o1.w);
+    }
+    imageStore(imgR32f, p, vec4(float(i) * 0.5 - 3.0, 9.0, 8.0, 7.0));
+    imageStore(imgR32f, oob, vec4(1.0));
+
+    uvec4 v2 = imageLoad(imgR32ui, p);
+    uint b2 = (2u * 32u + i) * 4u;
+    outb.old_words[b2 + 0u] = v2.x;
+    outb.old_words[b2 + 1u] = v2.y;
+    outb.old_words[b2 + 2u] = v2.z;
+    outb.old_words[b2 + 3u] = v2.w;
+    uvec4 o2 = imageLoad(imgR32ui, oob);
+    if (i == 0u) {
+        outb.oob_old[8u] = o2.x;
+        outb.oob_old[9u] = o2.y;
+        outb.oob_old[10u] = o2.z;
+        outb.oob_old[11u] = o2.w;
+    }
+    imageStore(imgR32ui, p, uvec4(i * 0x01010101u + 7u, 11u, 22u, 33u));
+    imageStore(imgR32ui, oob, uvec4(1u));
+
+    ivec2 s0 = imageSize(imgRgba8);
+    ivec2 s1 = imageSize(imgR32f);
+    ivec2 s2 = imageSize(imgR32ui);
+    if (i == 0u) {
+        outb.size_words[0] = uint(s0.x);
+        outb.size_words[1] = uint(s0.y);
+        outb.size_words[2] = uint(s1.x);
+        outb.size_words[3] = uint(s1.y);
+        outb.size_words[4] = uint(s2.x);
+        outb.size_words[5] = uint(s2.y);
+    }
+}

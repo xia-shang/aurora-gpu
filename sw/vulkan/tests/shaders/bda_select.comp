@@ -1,0 +1,32 @@
+// Batch-14 K3 bounded BDA pointer select + converted-address comparison.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 32) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer Node {
+    uint value;
+    uint pad;
+    uint64_t next;
+};
+
+layout(set = 0, binding = 0, std430) buffer Root {
+    uint64_t head;
+    uint64_t second;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    uint sum[32];
+    uint selected[32];
+    uint same_head[32];
+} outb;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x & 31u;
+    Node h = Node(root.head);
+    Node n = Node(root.second);
+    Node t = ((lane & 1u) == 0u) ? h : n;
+    outb.selected[lane] = t.value;
+    outb.same_head[lane] = (uint64_t(t) == uint64_t(h)) ? 1u : 0u;
+    outb.sum[lane] = (lane & 1u) == 0u ? 11u : 22u;
+}

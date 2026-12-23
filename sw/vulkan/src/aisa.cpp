@@ -826,11 +826,13 @@ Instr make_bar_sync() {
     return i;
 }
 
-Instr make_membar(uint32_t scope) {
+Instr make_membar(uint32_t scope, uint32_t order) {
     Instr i;
     i.cls = CLS_CTRL;
     i.op = ctrl::MEMBAR;
-    i.imm18 = scope & 0x3FFFF;
+    // imm18[2:0] scope, imm18[4:3] order, imm18[17:5] reserved (zero).
+    // Scope 0=CTA, 1=GPU, 2=SYS.  Order 0=ACQ_REL, 1=RELAXED, 2=ACQ, 3=REL.
+    i.imm18 = (scope & 7u) | ((order & 3u) << 3);
     return i;
 }
 

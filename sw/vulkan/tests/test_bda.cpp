@@ -610,6 +610,136 @@ bool test_breadth(Ctx& ctx) {
     return ok;
 }
 
+bool test_graph_breadth(Ctx& ctx) {
+    // ---- linked graph (pointer phi) + pointer select/address compare -----
+    {
+        const std::vector<uint8_t> spv =
+            read_file(std::string(AURORA_SPV_DIR) + "/bda_graph.spv");
+        EXPECT(!spv.empty(), "bda_graph.spv present");
+        if (spv.empty()) return false;
+        BreadthState s;
+        if (!setup_breadth(ctx, &s, spv, false)) {
+            destroy_state(ctx, &s);
+            return false;
+        }
+        for (uint32_t i = 0; i < 4; ++i) {
+            put_u32(s.node.mapped, i * 16, 10u * (i + 1u));
+            put_u32(s.node.mapped, i * 16 + 4, 0);
+            put_u64(s.node.mapped, i * 16 + 8,
+                    i < 3 ? s.node.address + (i + 1u) * 16u : 0ull);
+        }
+        put_u64(s.root.mapped, 0, s.node.address);
+        put_u64(s.root.mapped, 8, s.node.address + 48u);
+        const bool ok = dispatch_breadth(ctx, &s, 3, 0, true);
+        const uint8_t* o = static_cast<const uint8_t*>(s.out.mapped);
+        bool exact = true;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            auto w = [&](size_t off) {
+                uint32_t v = 0;
+                std::memcpy(&v, o + off, 4);
+                return v;
+            };
+            if (w(4 * lane) != 60u || w(128 + 4 * lane) != 40u ||
+                w(256 + 4 * lane) != 0u)
+                exact = false;
+        }
+        EXPECT(exact, "BDA pointer-graph traversal/phi exact");
+        if (ok && exact)
+            g_dump.insert(g_dump.end(), o, o + 384);
+        destroy_state(ctx, &s);
+        if (!ok || !exact) return false;
+    }
+    {
+        const std::vector<uint8_t> spv =
+            read_file(std::string(AURORA_SPV_DIR) + "/bda_select.spv");
+        EXPECT(!spv.empty(), "bda_select.spv present");
+        if (spv.empty()) return false;
+        BreadthState s;
+        if (!setup_breadth(ctx, &s, spv, false)) {
+            destroy_state(ctx, &s);
+            return false;
+        }
+        put_u32(s.node.mapped, 0, 10);
+        put_u32(s.node.mapped, 48, 40);
+        put_u64(s.root.mapped, 0, s.node.address);
+        put_u64(s.root.mapped, 8, s.node.address + 48u);
+        const bool ok = dispatch_breadth(ctx, &s, 0, 0, true);
+        const uint8_t* o = static_cast<const uint8_t*>(s.out.mapped);
+        bool exact = true;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            auto w = [&](size_t off) {
+                uint32_t v = 0;
+                std::memcpy(&v, o + off, 4);
+                return v;
+            };
+            const bool even = (lane & 1u) == 0u;
+            if (w(4 * lane) != (even ? 11u : 22u) ||
+                w(128 + 4 * lane) != (even ? 10u : 40u) ||
+                w(256 + 4 * lane) != (even ? 1u : 0u))
+                exact = false;
+        }
+        EXPECT(exact, "BDA pointer select/compare exact");
+        if (ok && exact)
+            g_dump.insert(g_dump.end(), o, o + 384);
+        destroy_state(ctx, &s);
+        if (!ok || !exact) return false;
+    }
+    {
+        const std::vector<uint8_t> spv =
+            read_file(std::string(AURORA_SPV_DIR) + "/bda_atomics.spv");
+        EXPECT(!spv.empty(), "bda_atomics.spv present");
+        if (spv.empty()) return false;
+        BreadthState s;
+        if (!setup_breadth(ctx, &s, spv, false)) {
+            destroy_state(ctx, &s);
+            return false;
+        }
+        put_u32(s.arrays.mapped, 0, 7);
+        put_u64(s.root.mapped, 0, s.arrays.address);
+        const bool ok = dispatch_breadth(ctx, &s, 0, 0, true);
+        const uint8_t* o = static_cast<const uint8_t*>(s.out.mapped);
+        uint32_t old[4] = {};
+        uint32_t fin = 0, after = 0;
+        std::memcpy(old, o, 16);
+        std::memcpy(&fin, o + 16, 4);
+        std::memcpy(&after, o + 20 + 4, 4);
+        const bool exact = old[0] == 7u && old[1] == 12u && old[2] == 40u &&
+                           old[3] == 41u && fin == 41u && after == 41u;
+        EXPECT(exact, "BDA physical atomics + barrier exact");
+        if (ok && exact)
+            g_dump.insert(g_dump.end(), o, o + 148);
+        destroy_state(ctx, &s);
+        if (!ok || !exact) return false;
+    }
+    std::printf("BDA graph/atomics: pointer phi/select/atomics/barrier exact\n");
+    return true;
+}
+
+bool test_graph_invalid(const char* shader, bool atomic_mode, uint64_t addr) {
+    Ctx neg;
+    if (!neg.init()) {
+        neg.destroy();
+        return false;
+    }
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/" + shader);
+    BreadthState s;
+    bool ok = !spv.empty() && setup_breadth(neg, &s, spv, false);
+    if (ok) {
+        if (atomic_mode) {
+            put_u64(s.root.mapped, 0, addr);
+            ok = dispatch_breadth(neg, &s, 0, 0, false);
+        } else {
+            put_u64(s.root.mapped, 0, addr);
+            put_u64(s.root.mapped, 8, s.node.address);
+            ok = dispatch_breadth(neg, &s, 3, 0, false);
+        }
+    }
+    destroy_state(neg, &s);
+    neg.destroy();
+    return ok;
+}
+
 bool test_invalid_address(bool misaligned) {
     Ctx neg;
     if (!neg.init()) {
@@ -645,11 +775,16 @@ int main() {
     if (ok) {
         ok = test_feature_gating(ctx);
         if (ok) ok = test_breadth(ctx);
+        if (ok) ok = test_graph_breadth(ctx);
         std::printf("BDA API: extension/feature gating ok\n");
         ctx.destroy();
     }
     ok = ok && test_invalid_address(false);
     ok = ok && test_invalid_address(true);
+    ok = ok && test_graph_invalid("bda_graph.spv", false, 0);
+    ok = ok && test_graph_invalid("bda_graph.spv", false, 0xFFFFFFFFFFFFF000ull);
+    ok = ok && test_graph_invalid("bda_atomics.spv", true, 0);
+    ok = ok && test_graph_invalid("bda_atomics.spv", true, 0xFFFFFFFFFFFFF000ull);
     if (const char* dump = std::getenv("AURORA_BDA_DUMP")) {
         std::ofstream f(dump, std::ios::binary);
         if (f)

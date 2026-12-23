@@ -22,7 +22,9 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 288 + 256 + 24  # out + arrays + node q/wide (no addresses)
+# breadth out/arrays/node (288+256+24) + graph/select outputs (384*2) +
+# atomic/barrier output (148) -- all address-free.
+DUMP_BYTES = 288 + 256 + 24 + 384 + 384 + 148
 
 
 def skip(message: str) -> "None":
@@ -92,6 +94,7 @@ def main() -> int:
         for marker in (
             "BDA API: extension/feature gating ok",
             "BDA breadth: 32 lanes",
+            "BDA graph/atomics: pointer phi/select/atomics/barrier exact",
             "BDA negative: null address rejected",
             "BDA negative: misaligned address rejected",
         ):
@@ -100,8 +103,9 @@ def main() -> int:
     cycles = re.findall(
         r"aurora-sim: kernel '[^']*': (\d+) workgroup\(s\) x (\d+) thread\(s\), "
         r"cycles=(\d+)", rtl_log)
-    if not cycles:
-        failures.append("RTL run did not dispatch a BDA kernel")
+    if len(cycles) < 4:
+        failures.append(
+            f"RTL run dispatched only {len(cycles)} of 4 positive BDA kernels")
     else:
         print("info: RTL BDA dispatches: " + ", ".join(
             f"{wg}x{th} wg/thread cycles={cyc}" for wg, th, cyc in cycles))

@@ -1826,7 +1826,8 @@ private:
                         storage_format =
                             aurora::BindingSlot::StorageFormat::R32Uint;
                     } else if (image->image_format == 24) {
-                        // G5.xc bounded R32_SINT load/store (no atomics).
+                        // G5.xc / batch-14 signed R32_SINT load/store and
+                        // bounded signed integer image atomics.
                         if (!st || st->kind != Type::Int || st->width != 32 ||
                             !st->is_signed)
                             return fail(error,
@@ -1848,6 +1849,60 @@ private:
                                             "image2D`)");
                         storage_format =
                             aurora::BindingSlot::StorageFormat::Rgba16f;
+                    } else if (image->image_format == 3) {
+                        // Batch-14 R32_SFLOAT raw float word load/store.
+                        if (!st || st->kind != Type::Float || st->width != 32)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format R32f requires a 32-bit "
+                                            "float sampled type "
+                                            "(`layout(r32f) uniform image2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::R32Sfloat;
+                    } else if (image->image_format == 32) {
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            st->is_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format Rgba8ui requires a "
+                                            "32-bit unsigned integer sampled "
+                                            "type (`layout(rgba8ui) uniform "
+                                            "uimage2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::Rgba8Uint;
+                    } else if (image->image_format == 23) {
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            !st->is_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format Rgba8i requires a "
+                                            "32-bit signed integer sampled "
+                                            "type (`layout(rgba8i) uniform "
+                                            "iimage2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::Rgba8Sint;
+                    } else if (image->image_format == 31) {
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            st->is_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format Rgba16ui requires a "
+                                            "32-bit unsigned integer sampled "
+                                            "type (`layout(rgba16ui) uniform "
+                                            "uimage2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::Rgba16Uint;
+                    } else if (image->image_format == 22) {
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            !st->is_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format Rgba16i requires a "
+                                            "32-bit signed integer sampled "
+                                            "type (`layout(rgba16i) uniform "
+                                            "iimage2D`)");
+                        storage_format =
+                            aurora::BindingSlot::StorageFormat::Rgba16Sint;
                     } else if (image->image_format == 0 ||
                                image->image_format == 4) {
                         if (!st || st->kind != Type::Float || st->width != 32)
@@ -1866,10 +1921,14 @@ private:
                                         " is not supported (declare "
                                         "`layout(rgba8) uniform image2D`, "
                                         "`layout(rgba16f) uniform image2D`, "
-                                        "`layout(r32ui) uniform uimage2D` or "
-                                        "`layout(r32i) uniform iimage2D`; "
-                                        "only RGBA8_UNORM, RGBA16F, R32_UINT "
-                                        "and R32_SINT are implemented)");
+                                        "`layout(r32f) uniform image2D`, "
+                                        "`layout(r32ui/rgba8ui/rgba16ui) "
+                                        "uniform uimage2D` or "
+                                        "`layout(r32i/rgba8i/rgba16i) "
+                                        "uniform iimage2D`; supported "
+                                        "formats are RGBA8_UNORM/UINT/SINT, "
+                                        "R32_UINT/SINT/SFLOAT, RGBA16F and "
+                                        "RGBA16_UINT/SINT)");
                     }
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
@@ -2558,6 +2617,8 @@ private:
                  "declare ptr @aurora.stage_in(i32)",
                  "declare ptr @aurora.stage_out(i32)",
                  "declare void @aurora.barrier()",
+                 "declare void @aurora.barrier_scoped(i32, i32)",
+                 "declare void @aurora.memory_barrier(i32, i32)",
                  "declare void @aurora.discard()",
                  "declare float @aurora.f16_to_f32(i16)",
                  "declare i16 @aurora.f32_to_f16(float)",
@@ -2658,8 +2719,12 @@ private:
                  "declare i64 @aurora.storage_image_load_rgba16f_array(i32, i32, i32, i32, i32)",
                  "declare void @aurora.storage_image_store_rgba16f(i32, i32, i32, i32, i32)",
                  "declare void @aurora.storage_image_store_rgba16f_array(i32, i32, i32, i32, i32, i32, i32)",
-                 "declare i32 @aurora.storage_image_atomic(i32, i32, i32, i32, i32, i32)",
-                 "declare i32 @aurora.storage_image_atomic_array(i32, i32, i32, i32, i32, i32, i32, i32)",
+                 "declare i64 @aurora.storage_image_load_pair(i32, i32, i32)",
+                 "declare i64 @aurora.storage_image_load_pair_array(i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_pair(i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_pair_array(i32, i32, i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_atomic(i32, i32, i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_atomic_array(i32, i32, i32, i32, i32, i32, i32, i32, i32)",
                  "declare i64 @aurora.buffer_range(i32)",
                  "declare i64 @aurora.buffer_array_range(i32, i32, i32)",
                  "declare ptr @aurora.null_load_ptr()",
@@ -3238,6 +3303,14 @@ private:
             e.integer_constant = true;
             int64_t v = static_cast<int32_t>(c.words[0]);
             if (t->kind == Type::Bool) v = c.words[0] & 1;
+            if (t->kind == Type::Int && t->width < 32) {
+                const uint32_t mask = (1u << t->width) - 1u;
+                const uint32_t bits = c.words[0] & mask;
+                if (t->is_signed && (bits & (1u << (t->width - 1))))
+                    v = static_cast<int32_t>(bits | ~mask);
+                else
+                    v = bits;
+            }
             if (t->width == 64 && c.words.size() >= 2) {
                 uint64_t wide = c.words[0] |
                                 (static_cast<uint64_t>(c.words[1]) << 32);
@@ -3324,8 +3397,28 @@ private:
         return true;
     }
 
-    bool access_chain(const Insn& ins, std::string* error) {
-        if (ins.args.size() < 3) return fail(error, "malformed OpAccessChain");
+    bool pointer_operand_i64(uint32_t id, std::string* out,
+                             Ptr* space_out, std::string* error) {
+        auto pit = ptrs_.find(id);
+        if (pit == ptrs_.end())
+            return fail(error, "pointer operand %" + std::to_string(id) +
+                                   " has no pointer definition");
+        Ptr p = pit->second;
+        ensure_base(&p);
+        flush_ptr(&p);
+        if (p.llvm.empty())
+            return fail(error, "pointer operand %" + std::to_string(id) +
+                                   " has no base address");
+        if (space_out) *space_out = p;
+        *out = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
+        return true;
+    }
+
+    bool access_chain(const Insn& ins, std::string* error,
+                      bool ptr_chain = false) {
+        if (ins.args.size() < (ptr_chain ? 4u : 3u))
+            return fail(error, ptr_chain ? "malformed OpPtrAccessChain"
+                                         : "malformed OpAccessChain");
         const uint32_t ptr_id = ins.args[1];
         const uint32_t base = ins.args[2];
         auto pit = ptrs_.find(base);
@@ -3334,7 +3427,28 @@ private:
         Ptr p = pit->second;
         p.dyn.clear();
         ensure_base(&p);
-        for (size_t k = 3; k < ins.args.size(); ++k) {
+        size_t first_index = 3;
+        if (ptr_chain) {
+            // OpPtrAccessChain adds Element * sizeof(Pointee) before the
+            // normal access-chain indexes (generic BDA pointer arithmetic).
+            const Type* cur0 = type_of(p.cur_type);
+            if (!cur0)
+                return fail(error, "PtrAccessChain base has unknown type");
+            const uint32_t stride = size_bytes(p.cur_type);
+            if (stride == 0)
+                return fail(error,
+                            "PtrAccessChain element has unknown size");
+            uint32_t elem = 0;
+            if (constant_u32(ins.args[3], &elem)) {
+                p.const_offset += static_cast<int64_t>(elem) * stride;
+            } else {
+                if ((stride % 16) != 0) p.aligned16 = false;
+                if (!append_dynamic_index(&p, ins.args[3], stride, error))
+                    return false;
+            }
+            first_index = 4;
+        }
+        for (size_t k = first_index; k < ins.args.size(); ++k) {
             const uint32_t idx_id = ins.args[k];
             const Type* cur = type_of(p.cur_type);
             if (!cur) return fail(error, "access chain has unknown type");
@@ -5180,22 +5294,319 @@ private:
         return fail(error, "unsupported store value type " + v.ty);
     }
 
+    // ----- memory barriers / ordering -------------------------------------
+    // SPIR-V memory-barrier scopes map onto the AISA MEMBAR scope bits and the
+    // acquire/release/acquire-release/SC order bits.  The default RTL profile
+    // conservatively lowers every legal MEMBAR scope to its GPU handshake;
+    // the opt-in weak-memory profile implements the local CTA ordering point
+    // and real per-order fence bits (docs/03 §3.4b).  Volatile/MakeAvailable/
+    // MakeVisible and QueueFamily scopes are rejected loudly.
+    bool barrier_scope(uint32_t scope, uint32_t* aisa_scope,
+                       std::string* error) {
+        switch (scope) {
+            case ScopeCrossDevice: *aisa_scope = 2; return true;  // SYS
+            case ScopeDevice: *aisa_scope = 1; return true;       // GPU
+            case ScopeWorkgroup:
+            case ScopeSubgroup:
+            case ScopeInvocation: *aisa_scope = 0; return true;   // CTA
+            default:
+                return fail(error,
+                            "memory barrier scope " +
+                                std::to_string(scope) +
+                                " is not supported (CrossDevice, Device, "
+                                "Workgroup, Subgroup and Invocation only; "
+                                "QueueFamily and unknown scopes are "
+                                "rejected)");
+        }
+    }
+
+    bool barrier_semantics(uint32_t sem, uint32_t* order,
+                           bool* emit_fence, std::string* error) {
+        const uint32_t allowed_classes =
+            0x40u | 0x80u | 0x100u | 0x200u | 0x400u | 0x800u | 0x1000u;
+        if ((sem & ~(kSemanticsOrderMask | allowed_classes)) != 0)
+            return fail(error,
+                        "memory-barrier semantics " + std::to_string(sem) +
+                            " use unsupported flags (Volatile/MakeAvailable/"
+                            "MakeVisible are not supported)");
+        const uint32_t ord = sem & kSemanticsOrderMask;
+        if (ord != 0 && (ord & (ord - 1)) != 0)
+            return fail(error,
+                        "memory-barrier semantics " + std::to_string(sem) +
+                            " set more than one of Acquire/Release/"
+                            "AcquireRelease/SequentiallyConsistent");
+        if (ord == 0) {
+            *order = 1;  // RELAXED / no ordering point
+            *emit_fence = false;
+            return true;
+        }
+        *emit_fence = true;
+        if (ord == 0x2u) *order = 2;  // ACQ
+        else if (ord == 0x4u) *order = 3;  // REL
+        else *order = 0;  // ACQ_REL (AcquireRelease or SequentiallyConsistent)
+        return true;
+    }
+
+    bool barrier_insn(const Insn& ins, std::string* error) {
+        if (ins.op == OpMemoryBarrier) {
+            if (ins.args.size() < 2)
+                return fail(error, "malformed OpMemoryBarrier");
+            uint32_t scope = 0, sem = 0, aisa_scope = 0, order = 0;
+            bool emit_fence = false;
+            if (!constant_u32(ins.args[0], &scope) ||
+                !constant_u32(ins.args[1], &sem))
+                return fail(error,
+                            "OpMemoryBarrier scope/semantics must be "
+                            "constants");
+            if (!barrier_scope(scope, &aisa_scope, error)) return false;
+            if (!barrier_semantics(sem, &order, &emit_fence, error))
+                return false;
+            if (emit_fence) {
+                emit_line("call void @aurora.memory_barrier(i32 " +
+                          std::to_string(aisa_scope) + ", i32 " +
+                          std::to_string(order) + ")");
+            }
+            return true;
+        }
+        // OpControlBarrier: execution scope, memory scope, memory semantics.
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpControlBarrier");
+        uint32_t exec_scope = 0, mem_scope = 0, sem = 0;
+        if (!constant_u32(ins.args[0], &exec_scope) ||
+            !constant_u32(ins.args[1], &mem_scope) ||
+            !constant_u32(ins.args[2], &sem))
+            return fail(error,
+                        "OpControlBarrier scope/semantics must be constants");
+        if (exec_scope != ScopeWorkgroup)
+            return fail(error,
+                        "OpControlBarrier execution scope " +
+                            std::to_string(exec_scope) +
+                            " is not supported (Workgroup is the bounded "
+                            "compute control-barrier scope)");
+        uint32_t aisa_scope = 0, order = 0;
+        bool emit_fence = false;
+        if (!barrier_scope(mem_scope, &aisa_scope, error)) return false;
+        if (!barrier_semantics(sem, &order, &emit_fence, error)) return false;
+        if (emit_fence) {
+            emit_line("call void @aurora.memory_barrier(i32 " +
+                      std::to_string(aisa_scope) + ", i32 " +
+                      std::to_string(order) + ")");
+        }
+        emit_line("call void @aurora.barrier()");
+        return true;
+    }
+
     // ----- integer atomics -------------------------------------------------
     //
     // StorageBuffer and Workgroup pointers are lowered to the AISA
     // ATOM/ATOMS words (sequentially consistent at device scope).  All eight
     // integer selectors are supported for 32-bit and 64-bit widths; the
     // 64-bit forms pass a signedness flag for MIN/MAX so `.S64`/unsigned
-    // semantics match the reference emulator and RTL.  Sub-word, FP and
-    // 16-byte atomics remain rejected loudly rather than scalarised.
+    // semantics match the reference emulator and RTL.  Bounded
+    // PhysicalStorageBuffer atomics use the same words with the compiler
+    // range/alignment guard.  AtomicLoad/Store lower to aligned guarded
+    // loads/stores with acquire/release/SC semantics validated; sub-word, FP
+    // and 16-byte atomics remain rejected loudly.
+    bool atomic_extra(const Insn& ins, std::string* error) {
+        const uint16_t op = ins.op;
+        if (op == OpAtomicCompareExchangeWeak) return atomic(ins, error);
+        if (op == OpAtomicFlagTestAndSet || op == OpAtomicFlagClear)
+            return fail(error,
+                        "SPIR-V atomic flag opcode " + std::to_string(op) +
+                            " is not supported (integer RMW, Load and Store "
+                            "atomics are implemented)");
+        auto check_order = [&](uint32_t sem, bool is_load,
+                               std::string* err) -> bool {
+            if ((sem & ~kSemanticsOrderMask) != 0)
+                return fail(err,
+                            "atomic memory semantics " +
+                                std::to_string(sem) +
+                                " use flags outside Acquire/Release/"
+                                "AcquireRelease/SequentiallyConsistent");
+            const uint32_t ord = sem & kSemanticsOrderMask;
+            if (ord != 0 && (ord & (ord - 1)) != 0)
+                return fail(err,
+                            "atomic memory semantics " +
+                                std::to_string(sem) +
+                                " set more than one ordering flag");
+            if (is_load && (ord == 0x4u || ord == 0x8u))
+                return fail(err,
+                            "atomic load semantics cannot include Release "
+                            "or AcquireRelease");
+            if (!is_load && (ord == 0x2u || ord == 0x8u))
+                return fail(err,
+                            "atomic store semantics cannot include Acquire "
+                            "or AcquireRelease");
+            return true;
+        };
+        auto check_scope = [&](uint32_t scope, std::string* err) -> bool {
+            if (scope != ScopeDevice && scope != ScopeWorkgroup &&
+                scope != ScopeSubgroup && scope != ScopeInvocation)
+                return fail(err,
+                            "atomic scope " + std::to_string(scope) +
+                                " is not supported (Device, Workgroup, "
+                                "Subgroup and Invocation are subsumed by the "
+                                "device-scope AISA access; CrossDevice/"
+                                "QueueFamily are not)");
+            return true;
+        };
+        if (op == OpAtomicLoad) {
+            if (ins.args.size() != 5)
+                return fail(error, "malformed OpAtomicLoad");
+            const uint32_t result_type = ins.args[0];
+            const uint32_t result_id = ins.args[1];
+            const uint32_t ptr_id = ins.args[2];
+            const Type* rt = type_of(result_type);
+            if (!rt || rt->kind != Type::Int ||
+                (rt->width != 32 && rt->width != 64))
+                return fail(error,
+                            "OpAtomicLoad result must be a 32/64-bit "
+                            "integer");
+            auto pit = ptrs_.find(ptr_id);
+            if (pit == ptrs_.end())
+                return fail(error, "OpAtomicLoad pointer is not defined");
+            Ptr p = pit->second;
+            uint32_t scope = 0, sem = 0;
+            if (!constant_u32(ins.args[3], &scope) ||
+                !constant_u32(ins.args[4], &sem))
+                return fail(error,
+                            "OpAtomicLoad scope/semantics must be constants");
+            if (!check_scope(scope, error) ||
+                !check_order(sem, true, error))
+                return false;
+            if (p.space == Ptr::Space::ImageTexel) {
+                const bool is_r32u =
+                    p.storage_format ==
+                    aurora::BindingSlot::StorageFormat::R32Uint;
+                const bool is_r32s =
+                    p.storage_format ==
+                    aurora::BindingSlot::StorageFormat::R32Sint;
+                if ((!is_r32u && !is_r32s) || rt->width != 32 ||
+                    rt->is_signed != is_r32s)
+                    return fail(error,
+                                "OpAtomicLoad on a storage image requires an "
+                                "R32_UINT/R32_SINT image matching the result "
+                                "signedness");
+                const std::string call =
+                    p.storage_array
+                        ? "call i32 @aurora.storage_image_load_u32_array(i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              std::to_string(p.storage_array_count) +
+                              ", i32 " + p.storage_array_index + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ")"
+                        : "call i32 @aurora.storage_image_load_u32(i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ")";
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = tmp_expr(call);
+                values_[result_id] = e;
+                return true;
+            }
+            if (p.space != Ptr::Space::Storage &&
+                p.space != Ptr::Space::Shared &&
+                p.space != Ptr::Space::Physical)
+                return fail(error,
+                            "OpAtomicLoad requires a StorageBuffer, "
+                            "Workgroup or PhysicalStorageBuffer pointer");
+            const Type* pt = type_of(p.cur_type);
+            if (!pt || pt->kind != Type::Int || pt->width != rt->width)
+                return fail(error,
+                            "OpAtomicLoad pointer element width does not "
+                            "match the result width");
+            if (p.const_offset % static_cast<int64_t>(rt->width / 8) != 0)
+                return fail(error,
+                            "OpAtomicLoad address is not naturally aligned");
+            Insn ld;
+            ld.op = OpLoad;
+            ld.args = {result_type, result_id, ptr_id};
+            return load(ld, error);
+        }
+        if (op == OpAtomicStore) {
+            if (ins.args.size() != 4)
+                return fail(error, "malformed OpAtomicStore");
+            const uint32_t ptr_id = ins.args[0];
+            auto pit = ptrs_.find(ptr_id);
+            if (pit == ptrs_.end())
+                return fail(error, "OpAtomicStore pointer is not defined");
+            Ptr p = pit->second;
+            uint32_t scope = 0, sem = 0;
+            if (!constant_u32(ins.args[1], &scope) ||
+                !constant_u32(ins.args[2], &sem))
+                return fail(error,
+                            "OpAtomicStore scope/semantics must be constants");
+            if (!check_scope(scope, error) ||
+                !check_order(sem, false, error))
+                return false;
+            const uint32_t value_id = ins.args[3];
+            Emitted value;
+            if (!operand(value_id, &value, error)) return false;
+            if (p.space == Ptr::Space::ImageTexel) {
+                const bool is_r32u =
+                    p.storage_format ==
+                    aurora::BindingSlot::StorageFormat::R32Uint;
+                const bool is_r32s =
+                    p.storage_format ==
+                    aurora::BindingSlot::StorageFormat::R32Sint;
+                if ((!is_r32u && !is_r32s) || value.ty != "i32" ||
+                    value.is_vector())
+                    return fail(error,
+                                "OpAtomicStore on a storage image requires "
+                                "an R32_UINT/R32_SINT image and scalar i32 "
+                                "value");
+                emit_line(
+                    p.storage_array
+                        ? "call void @aurora.storage_image_store_u32_array("
+                          "i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              std::to_string(p.storage_array_count) +
+                              ", i32 " + p.storage_array_index + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                              value.text + ")"
+                        : "call void @aurora.storage_image_store_u32(i32 " +
+                              std::to_string(p.storage_desc) + ", i32 " +
+                              p.texel_x + ", i32 " + p.texel_y + ", i32 " +
+                              value.text + ")");
+                return true;
+            }
+            if (p.space != Ptr::Space::Storage &&
+                p.space != Ptr::Space::Shared &&
+                p.space != Ptr::Space::Physical)
+                return fail(error,
+                            "OpAtomicStore requires a StorageBuffer, "
+                            "Workgroup or PhysicalStorageBuffer pointer");
+            const Type* pt = type_of(p.cur_type);
+            if (!pt || pt->kind != Type::Int ||
+                (value.ty != "i32" && value.ty != "i64") ||
+                pt->width != (value.ty == "i64" ? 64u : 32u))
+                return fail(error,
+                            "OpAtomicStore value width does not match the "
+                            "pointer element");
+            if (p.const_offset %
+                    static_cast<int64_t>(value.ty == "i64" ? 8 : 4) != 0)
+                return fail(error,
+                            "OpAtomicStore address is not naturally aligned");
+            Insn st;
+            st.op = OpStore;
+            st.args = {ptr_id, value_id};
+            return store(st, error);
+        }
+        return atomic(ins, error);
+    }
+
     bool atomic(const Insn& ins, std::string* error) {
         const uint16_t op = ins.op;
         bool cas = false;
         uint32_t selector = 0;
         bool is_signed = false;
+        const bool is_incdec =
+            op == OpAtomicIIncrement || op == OpAtomicIDecrement;
         switch (op) {
             case OpAtomicIAdd: selector = 0; break;  // atom::ADD
             case OpAtomicISub: selector = 0; break;  // ADD of the negated value
+            case OpAtomicIIncrement: selector = 0; break;
+            case OpAtomicIDecrement: selector = 0; break;
             case OpAtomicSMin: selector = 1; is_signed = true; break;
             case OpAtomicUMin: selector = 1; break;
             case OpAtomicSMax: selector = 2; is_signed = true; break;
@@ -5204,15 +5615,17 @@ private:
             case OpAtomicOr: selector = 4; break;
             case OpAtomicXor: selector = 5; break;
             case OpAtomicExchange: selector = 6; break;
-            case OpAtomicCompareExchange: selector = 7; cas = true; break;
+            case OpAtomicCompareExchange:
+            case OpAtomicCompareExchangeWeak: selector = 7; cas = true; break;
             default:
                 return fail(error,
                             "SPIR-V atomic opcode " + std::to_string(op) +
-                                " is not supported (32-bit OpAtomicIAdd, ISub, "
-                                "SMin, UMin, SMax, UMax, And, Or, Xor, "
-                                "Exchange and CompareExchange only)");
+                                " is not supported (integer RMW atomics: "
+                                "IAdd/ISub/Increment/Decrement/SMin/UMin/"
+                                "SMax/UMax/And/Or/Xor/Exchange/CompareExchange"
+                                " only)");
         }
-        const size_t expected = cas ? 8 : 6;
+        const size_t expected = cas ? 8 : (is_incdec ? 5 : 6);
         if (ins.args.size() != expected)
             return fail(error, "malformed atomic instruction (expected " +
                                    std::to_string(expected) + " operands)");
@@ -5233,10 +5646,12 @@ private:
         const uint32_t width = rt->width;
         if (width == 64 &&
             op != OpAtomicIAdd && op != OpAtomicISub &&
+            op != OpAtomicIIncrement && op != OpAtomicIDecrement &&
             op != OpAtomicSMin && op != OpAtomicUMin &&
             op != OpAtomicSMax && op != OpAtomicUMax &&
             op != OpAtomicAnd && op != OpAtomicOr && op != OpAtomicXor &&
-            op != OpAtomicExchange && op != OpAtomicCompareExchange)
+            op != OpAtomicExchange && op != OpAtomicCompareExchange &&
+            op != OpAtomicCompareExchangeWeak)
             return fail(error,
                         "64-bit SPIR-V atomic opcode " + std::to_string(op) +
                             " is not supported (integer RMW atomics only)");
@@ -5244,29 +5659,43 @@ private:
         if (pit == ptrs_.end())
             return fail(error, "atomic operand is not a pointer");
         Ptr p = pit->second;
-        if (p.space == Ptr::Space::Physical) {
-            return fail(error,
-                        "PhysicalStorageBuffer (buffer device address) "
-                        "atomics are not supported by the bounded Aurora BDA "
-                        "subset; use descriptor-backed storage-buffer or "
-                        "workgroup atomics");
-        }
         if (p.space == Ptr::Space::ImageTexel) {
-            if (rt->kind != Type::Int || rt->width != 32 || rt->is_signed)
+            const bool is_r32u =
+                p.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Uint;
+            const bool is_r32s =
+                p.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sint;
+            if ((!is_r32u && !is_r32s) || rt->kind != Type::Int ||
+                rt->width != 32 || rt->is_signed != is_r32s)
                 return fail(error,
-                            "R32_UINT image atomic result must be a 32-bit "
-                            "unsigned integer");
-            if (op != OpAtomicIAdd && op != OpAtomicUMin &&
-                op != OpAtomicUMax && op != OpAtomicAnd &&
-                op != OpAtomicOr && op != OpAtomicXor &&
-                op != OpAtomicExchange &&
-                op != OpAtomicCompareExchange)
+                            "storage-image atomics are bounded to R32_UINT "
+                            "uimage2D (unsigned result) and R32_SINT "
+                            "iimage2D (signed result); result signedness "
+                            "must match the image format");
+            if (op != OpAtomicIAdd && op != OpAtomicISub &&
+                op != OpAtomicIIncrement && op != OpAtomicIDecrement &&
+                op != OpAtomicSMin && op != OpAtomicUMin &&
+                op != OpAtomicSMax && op != OpAtomicUMax &&
+                op != OpAtomicAnd && op != OpAtomicOr &&
+                op != OpAtomicXor && op != OpAtomicExchange &&
+                op != OpAtomicCompareExchange &&
+                op != OpAtomicCompareExchangeWeak)
                 return fail(error,
                             "SPIR-V atomic opcode " +
                                 std::to_string(op) +
-                                " is not supported on R32_UINT storage "
-                                "images (imageAtomicAdd/Min/Max/And/Or/Xor/"
-                                "Exchange/CompSwap only)");
+                                " is not supported on R32 integer storage "
+                                "images (integer RMW atomics only)");
+            if (is_r32u && (op == OpAtomicSMin || op == OpAtomicSMax))
+                return fail(error,
+                            "signed image atomic opcode " +
+                                std::to_string(op) +
+                                " requires an R32_SINT iimage2D");
+            if (is_r32s && (op == OpAtomicUMin || op == OpAtomicUMax))
+                return fail(error,
+                            "unsigned image atomic opcode " +
+                                std::to_string(op) +
+                                " requires an R32_UINT uimage2D");
             uint32_t scope = 0;
             if (!constant_u32(ins.args[3], &scope))
                 return fail(error, "atomic memory scope must be a constant");
@@ -5299,36 +5728,48 @@ private:
                 uint32_t unequal = 0;
                 if (!check_semantics(ins.args[5], &unequal)) return false;
             }
-            Emitted value;
-            if (!operand(ins.args[cas ? 6 : 5], &value, error)) return false;
-            if (value.is_vector() || value.ty != "i32")
-                return fail(error,
-                            "R32_UINT image atomic operand must be a scalar "
-                            "32-bit integer");
+            std::string value_text = "1";
+            if (is_incdec) {
+                if (op == OpAtomicIDecrement) value_text = "-1";
+            } else {
+                Emitted value;
+                if (!operand(ins.args[cas ? 6 : 5], &value, error))
+                    return false;
+                if (value.is_vector() || value.ty != "i32")
+                    return fail(error,
+                                "R32 integer image atomic operand must be a "
+                                "scalar 32-bit integer");
+                value_text = value.text;
+            }
+            if (op == OpAtomicISub) {
+                value_text =
+                    tmp_expr("sub i32 0, " + value_text);
+            }
             std::string compare_text = "0";
             if (cas) {
                 Emitted cmp;
                 if (!operand(ins.args[7], &cmp, error)) return false;
                 if (cmp.is_vector() || cmp.ty != "i32")
                     return fail(error,
-                                "R32_UINT image atomic compare value must "
+                                "R32 integer image atomic compare value must "
                                 "be a scalar 32-bit integer");
                 compare_text = cmp.text;
             }
+            const std::string ityp = is_signed ? "5" : "4";
             const std::string call =
                 p.storage_array
                     ? "call i32 @aurora.storage_image_atomic_array(i32 " +
                           std::to_string(p.storage_desc) + ", i32 " +
                           std::to_string(p.storage_array_count) + ", i32 " +
                           p.storage_array_index + ", i32 " + p.texel_x +
-                          ", i32 " + p.texel_y + ", i32 " + value.text +
+                          ", i32 " + p.texel_y + ", i32 " + value_text +
                           ", i32 " + compare_text + ", i32 " +
-                          std::to_string(selector) + ")"
+                          std::to_string(selector) + ", i32 " + ityp + ")"
                     : "call i32 @aurora.storage_image_atomic(i32 " +
                           std::to_string(p.storage_desc) + ", i32 " +
                           p.texel_x + ", i32 " + p.texel_y + ", i32 " +
-                          value.text + ", i32 " + compare_text + ", i32 " +
-                          std::to_string(selector) + ")";
+                          value_text + ", i32 " + compare_text + ", i32 " +
+                          std::to_string(selector) + ", i32 " + ityp + ")";
             Emitted e;
             e.ty = "i32";
             e.uniform = false;
@@ -5336,11 +5777,12 @@ private:
             values_[result_id] = e;
             return true;
         }
-        if (p.space != Ptr::Space::Storage && p.space != Ptr::Space::Shared)
+        if (p.space != Ptr::Space::Storage && p.space != Ptr::Space::Shared &&
+            p.space != Ptr::Space::Physical)
             return fail(error,
-                        "atomics require a StorageBuffer or Workgroup pointer "
-                        "(uniform/push-constant/stage pointers are read-only "
-                        "or not addressable)");
+                        "atomics require a StorageBuffer, Workgroup or "
+                        "PhysicalStorageBuffer pointer (uniform/push-constant/"
+                        "stage pointers are read-only or not addressable)");
         const Type* pt = type_of(p.cur_type);
         if (!pt || pt->kind != Type::Int)
             return fail(error,
@@ -5385,19 +5827,24 @@ private:
             uint32_t unequal = 0;
             if (!check_semantics(ins.args[5], &unequal)) return false;
         }
-        const uint32_t value_id = ins.args[cas ? 6 : 5];
         const std::string ity = width == 64 ? "i64" : "i32";
-        Emitted value;
-        if (!operand(value_id, &value, error)) return false;
-        if (value.is_vector() || value.ty != ity)
-            return fail(error,
-                        "atomic operand must be a scalar " +
-                            std::to_string(width) + "-bit integer");
-        std::string value_text = value.text;
-        if (op == OpAtomicISub) {
-            // No AISA atomic subtract: ADD the two's-complement negation,
-            // which is exact modulo 2^32 / 2^64.
-            value_text = tmp_expr("sub " + ity + " 0, " + value_text);
+        std::string value_text = "1";
+        if (is_incdec) {
+            if (op == OpAtomicIDecrement) value_text = "-1";
+        } else {
+            const uint32_t value_id = ins.args[cas ? 6 : 5];
+            Emitted value;
+            if (!operand(value_id, &value, error)) return false;
+            if (value.is_vector() || value.ty != ity)
+                return fail(error,
+                            "atomic operand must be a scalar " +
+                                std::to_string(width) + "-bit integer");
+            value_text = value.text;
+            if (op == OpAtomicISub) {
+                // No AISA atomic subtract: ADD the two's-complement negation,
+                // which is exact modulo 2^32 / 2^64.
+                value_text = tmp_expr("sub " + ity + " 0, " + value_text);
+            }
         }
         std::string compare_text = width == 64 ? "0" : "0";
         if (width == 64 && !cas) compare_text = "0";
@@ -6278,15 +6725,42 @@ private:
     bool select(const Insn& ins, std::string* error) {
         if (ins.args.size() < 5) return fail(error, "malformed OpSelect");
         Emitted c, a, b;
-        if (!operand(ins.args[2], &c, error) ||
-            !operand(ins.args[3], &a, error) ||
-            !operand(ins.args[4], &b, error))
-            return false;
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "select has an unknown type");
+        if (!operand(ins.args[2], &c, error)) return false;
         Emitted out;
+        if (rt->kind == Type::Pointer) {
+            if (c.ty != "i1")
+                return fail(error,
+                            "pointer select condition must be i1");
+            std::string ai, bi;
+            Ptr pa, pb;
+            if (!pointer_operand_i64(ins.args[3], &ai, &pa, error) ||
+                !pointer_operand_i64(ins.args[4], &bi, &pb, error))
+                return false;
+            if (pa.space != pb.space)
+                return fail(error,
+                            "pointer select operands must have the same "
+                            "storage class/address space");
+            const std::string text = tmp_expr(
+                "select i1 " + c.text + ", i64 " + ai + ", i64 " + bi);
+            Ptr np;
+            np.space = pa.space;
+            np.cur_type = rt->elem;
+            np.llvm = tmp_expr("inttoptr i64 " + text + " to ptr");
+            ptrs_[result_id] = np;
+            Emitted iv;
+            iv.ty = "i64";
+            iv.text = text;
+            values_[result_id] = iv;
+            if (pa.space == Ptr::Space::Physical) uses_bda_ = true;
+            return true;
+        }
+        if (!operand(ins.args[3], &a, error) ||
+            !operand(ins.args[4], &b, error))
+            return false;
         if (rt->kind == Type::Vector) {
             out.ty = llvm_scalar(*type_of(rt->elem));
             for (uint32_t k = 0; k < rt->count; ++k) {
@@ -6577,9 +7051,23 @@ private:
                     out->text = tmp_expr("sub i64 0, " + a.text);
                     return true;
                 }
-                out->ty = "i32";
-                out->text = tmp_expr("sub i32 0, " + a.text);
-                return true;
+                {
+                    const std::string neg =
+                        tmp_expr("sub i32 0, " + a.text);
+                    out->ty = "i32";
+                    if (t->kind == Type::Int && t->width < 32) {
+                        const uint32_t w = t->width;
+                        const std::string raw = tmp_expr(
+                            "trunc i32 " + neg + " to i" +
+                            std::to_string(w));
+                        out->text = tmp_expr(
+                            (t->is_signed ? "sext i" : "zext i") +
+                            std::to_string(w) + " " + raw + " to i32");
+                    } else {
+                        out->text = neg;
+                    }
+                    return true;
+                }
             case OpFNegate:
                 if (a.ty == "i16") {
                     out->ty = "i16";
@@ -6660,17 +7148,31 @@ private:
                                        "8/16/32/64-bit integer");
                 if (t->width <= 32) {
                     out->ty = "i32";
+                    std::string base;
                     if (a.ty == "i64") {
-                        out->text = tmp_expr("trunc i64 " + a.text +
-                                             " to i32");
+                        base = tmp_expr("trunc i64 " + a.text +
+                                        " to i32");
                     } else if (a.ty == "i32") {
-                        out->text = tmp_expr("add i32 " + a.text + ", 0");
+                        base = a.text;
                     } else if (a.ty == "i16" || a.ty == "i8") {
-                        out->text = tmp_expr("zext " + a.ty + " " + a.text +
-                                             " to i32");
+                        base = tmp_expr("zext " + a.ty + " " + a.text +
+                                        " to i32");
                     } else {
                         return fail(error, "SConvert/UConvert unsupported "
                                            "source type " + a.ty);
+                    }
+                    if (t->width < 32) {
+                        const std::string raw = tmp_expr(
+                            "trunc i32 " + base + " to i" +
+                            std::to_string(t->width));
+                        const bool sign =
+                            op == OpSConvert || t->is_signed;
+                        out->text = tmp_expr(
+                            (sign ? "sext i" : "zext i") +
+                            std::to_string(t->width) + " " + raw +
+                            " to i32");
+                    } else {
+                        out->text = tmp_expr("add i32 " + base + ", 0");
                     }
                     return true;
                 }
@@ -7996,16 +8498,26 @@ private:
                         "OpImageRead image operands (Lod, sample, offsets) are "
                         "not supported for storage images");
         if (!storage_image_coord(coord, error)) return false;
-        if (image.storage_format ==
-                aurora::BindingSlot::StorageFormat::R32Uint ||
-            image.storage_format ==
-                aurora::BindingSlot::StorageFormat::R32Sint) {
+        const auto fmt = image.storage_format;
+        const bool r32_int =
+            fmt == aurora::BindingSlot::StorageFormat::R32Uint ||
+            fmt == aurora::BindingSlot::StorageFormat::R32Sint;
+        const bool rgba8_int =
+            fmt == aurora::BindingSlot::StorageFormat::Rgba8Uint ||
+            fmt == aurora::BindingSlot::StorageFormat::Rgba8Sint;
+        const bool r32_float =
+            fmt == aurora::BindingSlot::StorageFormat::R32Sfloat;
+        if (r32_int || rgba8_int || r32_float) {
             const bool is_signed =
-                image.storage_format ==
-                aurora::BindingSlot::StorageFormat::R32Sint;
-            if (!storage_r32_int_result_type(result_type, is_signed,
-                                             "OpImageRead", error))
+                fmt == aurora::BindingSlot::StorageFormat::R32Sint ||
+                fmt == aurora::BindingSlot::StorageFormat::Rgba8Sint;
+            if (r32_float) {
+                if (!image_result_type(result_type, "OpImageRead", error))
+                    return false;
+            } else if (!storage_r32_int_result_type(result_type, is_signed,
+                                                    "OpImageRead", error)) {
                 return false;
+            }
             const std::string word = tmp_expr(
                 image.storage_array
                     ? "call i32 @aurora.storage_image_load_u32_array(i32 " +
@@ -8020,45 +8532,98 @@ private:
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ")");
             Emitted out;
-            out.ty = "i32";
+            out.ty = r32_float ? "float" : "i32";
             out.uniform = false;
-            // R32 integer texel decode: (R, G, B, A) = (word, 0, 0, 1) per
-            // the Vulkan component-substitution contract for missing
-            // components.  The raw word bit pattern is identical for
-            // unsigned and two's-complement signed formats.
-            for (uint32_t c = 0; c < 4; ++c) {
-                Emitted ce;
-                ce.ty = "i32";
-                ce.uniform = false;
-                if (c == 0) {
-                    ce.text = word;
-                } else {
-                    ce.integer_constant = true;
-                    ce.integer = c == 3 ? 1 : 0;
-                    ce.text = c == 3 ? "1" : "0";
+            if (r32_float) {
+                const std::string f =
+                    tmp_expr("bitcast i32 " + word + " to float");
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = false;
+                    if (c == 0) {
+                        ce.text = f;
+                    } else {
+                        ce.text = c == 3 ? float_literal_bits(0x3F800000u)
+                                         : float_literal_bits(0u);
+                    }
+                    out.comps.push_back(ce);
                 }
-                out.comps.push_back(ce);
+            } else if (r32_int) {
+                // R32 integer texel decode: (R, G, B, A) = (word, 0, 0, 1).
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = "i32";
+                    ce.uniform = false;
+                    if (c == 0) {
+                        ce.text = word;
+                    } else {
+                        ce.integer_constant = true;
+                        ce.integer = c == 3 ? 1 : 0;
+                        ce.text = c == 3 ? "1" : "0";
+                    }
+                    out.comps.push_back(ce);
+                }
+            } else {
+                // RGBA8_UINT/RGBA8_SINT packed per-channel 8-bit words.
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const std::string sh = tmp_expr(
+                        "lshr i32 " + word + ", " + std::to_string(8 * c));
+                    const std::string byte =
+                        c == 0 ? tmp_expr("and i32 " + word + ", 255")
+                               : tmp_expr("and i32 " + sh + ", 255");
+                    Emitted ce;
+                    ce.ty = "i32";
+                    ce.uniform = false;
+                    if (is_signed) {
+                        const std::string b8 =
+                            tmp_expr("trunc i32 " + byte + " to i8");
+                        ce.text = tmp_expr("sext i8 " + b8 + " to i32");
+                    } else {
+                        ce.text = byte;
+                    }
+                    out.comps.push_back(ce);
+                }
             }
             values_[result_id] = out;
             return true;
         }
         if (image.storage_format ==
-            aurora::BindingSlot::StorageFormat::Rgba16f) {
-            if (!image_result_type(result_type, "OpImageRead", error))
+                aurora::BindingSlot::StorageFormat::Rgba16f ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16Uint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16Sint) {
+            const bool is_f16 =
+                image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16f;
+            const bool is_signed =
+                image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16Sint;
+            if (is_f16) {
+                if (!image_result_type(result_type, "OpImageRead", error))
+                    return false;
+            } else if (!storage_r32_int_result_type(
+                           result_type, is_signed, "OpImageRead", error)) {
                 return false;
-            // RGBA16F is two little-endian words: word0 = R|G<<16,
-            // word1 = B|A<<16.  The backend loads both 32-bit halves under
-            // the same out-of-range predicate and returns them as an i64.
+            }
+            // Packed 16-bit RGBA texels are two little-endian words:
+            // word0 = R|G<<16, word1 = B|A<<16.  The backend loads both
+            // 32-bit halves under the same out-of-range predicate and returns
+            // them as an i64.
+            const std::string fn =
+                is_f16 ? "@aurora.storage_image_load_rgba16f"
+                       : "@aurora.storage_image_load_pair";
             const std::string pair = tmp_expr(
                 image.storage_array
-                    ? "call i64 @aurora.storage_image_load_rgba16f_array(i32 " +
+                    ? "call i64 " + fn + "_array(i32 " +
                           std::to_string(image.storage_desc) +
                           ", i32 " +
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ")"
-                    : "call i64 @aurora.storage_image_load_rgba16f(i32 " +
+                    : "call i64 " + fn + "(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ")");
@@ -8068,7 +8633,7 @@ private:
             const std::string hi =
                 tmp_expr("trunc i64 " + hi_shift + " to i32");
             Emitted out;
-            out.ty = "float";
+            out.ty = is_f16 ? "float" : "i32";
             out.uniform = false;
             for (uint32_t c = 0; c < 4; ++c) {
                 std::string half_bits;
@@ -8080,12 +8645,20 @@ private:
                     half_bits = tmp_expr("and i32 " + hi + ", 65535");
                 else
                     half_bits = tmp_expr("lshr i32 " + hi + ", 16");
-                const std::string fbits =
-                    storage_f16_to_f32_bits(half_bits);
                 Emitted ce;
-                ce.ty = "float";
+                ce.ty = out.ty;
                 ce.uniform = false;
-                ce.text = tmp_expr("bitcast i32 " + fbits + " to float");
+                if (is_f16) {
+                    const std::string fbits =
+                        storage_f16_to_f32_bits(half_bits);
+                    ce.text = tmp_expr("bitcast i32 " + fbits + " to float");
+                } else if (is_signed) {
+                    const std::string b16 =
+                        tmp_expr("trunc i32 " + half_bits + " to i16");
+                    ce.text = tmp_expr("sext i16 " + b16 + " to i32");
+                } else {
+                    ce.text = half_bits;
+                }
                 out.comps.push_back(ce);
             }
             values_[result_id] = out;
@@ -8138,14 +8711,12 @@ private:
                         "OpImageTexelPointer result must be an Image "
                         "storage-class pointer");
         const Type* et = type_of(rt->elem);
-        if (!et || et->kind != Type::Int || et->width != 32 ||
-            et->is_signed)
+        if (!et || et->kind != Type::Int || et->width != 32)
             return fail(error,
                         "OpImageTexelPointer result must point to a 32-bit "
-                        "unsigned integer texel (signed R32_SINT, floating-"
-                        "point RGBA8_UNORM/RGBA16F and 64-bit image atomics "
-                        "are not supported; only R32_UINT uimage2D atomics "
-                        "are implemented)");
+                        "integer texel (floating-point RGBA8/RGBA16F/R32F "
+                        "and 64-bit image atomics are not supported; image "
+                        "atomics are bounded to R32_UINT and R32_SINT)");
         auto pit = ptrs_.find(ins.args[2]);
         if (pit == ptrs_.end() ||
             pit->second.space != Ptr::Space::StorageImage)
@@ -8153,13 +8724,20 @@ private:
                         "OpImageTexelPointer requires a storage-image "
                         "variable");
         Ptr p = pit->second;
-        if (p.storage_format !=
-            aurora::BindingSlot::StorageFormat::R32Uint)
+        const bool is_r32u =
+            p.storage_format ==
+            aurora::BindingSlot::StorageFormat::R32Uint;
+        const bool is_r32s =
+            p.storage_format ==
+            aurora::BindingSlot::StorageFormat::R32Sint;
+        if ((!is_r32u && !is_r32s) ||
+            (is_r32u && et->is_signed) || (is_r32s && !et->is_signed))
             return fail(error,
                         "OpImageTexelPointer/atomic operations require an "
-                        "R32_UINT storage image (`layout(r32ui) uniform "
-                        "uimage2D`); other storage-image formats do not "
-                        "support image atomics");
+                        "R32_UINT `uimage2D` or R32_SINT `iimage2D` matching "
+                        "the sampled integer signedness; other storage-image "
+                        "formats and signedness mixtures do not support "
+                        "image atomics");
         Emitted coord;
         if (!operand(ins.args[3], &coord, error)) return false;
         if (!storage_image_coord(coord, error)) return false;
@@ -8194,18 +8772,38 @@ private:
         if (image.storage_format ==
                 aurora::BindingSlot::StorageFormat::R32Uint ||
             image.storage_format ==
-                aurora::BindingSlot::StorageFormat::R32Sint) {
+                aurora::BindingSlot::StorageFormat::R32Sint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba8Uint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba8Sint) {
             if (!texel.is_vector() || texel.count() != 4)
                 return fail(error,
-                            "OpImageWrite R32 integer texel must be a "
+                            "OpImageWrite packed/R32 integer texel must be a "
                             "4-component 32-bit integer vector");
             for (uint32_t c = 0; c < 4; ++c)
                 if (texel.comp(c).ty != "i32")
                     return fail(error,
-                                "OpImageWrite R32 integer texel must have "
-                                "32-bit integer components");
-            // R32 writes the red component; missing components are
-            // discarded by the image format.
+                                "OpImageWrite packed/R32 integer texel must "
+                                "have 32-bit integer components");
+            std::string word = texel.comp(0).text;
+            if (image.storage_format ==
+                    aurora::BindingSlot::StorageFormat::Rgba8Uint ||
+                image.storage_format ==
+                    aurora::BindingSlot::StorageFormat::Rgba8Sint) {
+                word.clear();
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const std::string byte = tmp_expr(
+                        "and i32 " + texel.comp(c).text + ", 255");
+                    std::string ch = byte;
+                    if (c != 0)
+                        ch = tmp_expr("shl i32 " + byte + ", " +
+                                      std::to_string(8 * c));
+                    word = word.empty()
+                               ? ch
+                               : tmp_expr("or i32 " + word + ", " + ch);
+                }
+            }
             emit_line(
                 image.storage_array
                     ? "call void @aurora.storage_image_store_u32_array(i32 " +
@@ -8213,17 +8811,81 @@ private:
                           std::to_string(image.storage_array_count) +
                           ", i32 " + image.storage_array_index + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " +
-                          texel.comp(0).text + ")"
+                          coord.comp(1).text + ", i32 " + word + ")"
                     : "call void @aurora.storage_image_store_u32(i32 " +
                           std::to_string(image.storage_desc) + ", i32 " +
                           coord.comp(0).text + ", i32 " +
-                          coord.comp(1).text + ", i32 " +
-                          texel.comp(0).text + ")");
+                          coord.comp(1).text + ", i32 " + word + ")");
             return true;
         }
         if (!texel.is_vector() || texel.count() != 4)
             return fail(error, "OpImageWrite texel must be a vec4");
+        if (image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sfloat ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16Uint ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba16Sint) {
+            const bool is_f32 =
+                image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R32Sfloat;
+            if (is_f32) {
+                for (uint32_t c = 0; c < 4; ++c)
+                    if (texel.comp(c).ty != "float")
+                        return fail(error,
+                                    "OpImageWrite R32_SFLOAT texel must have "
+                                    "32-bit float components");
+                const std::string word = tmp_expr(
+                    "bitcast float " + texel.comp(0).text + " to i32");
+                emit_line(
+                    image.storage_array
+                        ? "call void "
+                          "@aurora.storage_image_store_u32_array(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              std::to_string(image.storage_array_count) +
+                              ", i32 " + image.storage_array_index +
+                              ", i32 " + coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + word + ")"
+                        : "call void @aurora.storage_image_store_u32(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + word + ")");
+                return true;
+            }
+            for (uint32_t c = 0; c < 4; ++c)
+                if (texel.comp(c).ty != "i32")
+                    return fail(error,
+                                "OpImageWrite RGBA16_UINT/SINT texel must "
+                                "have 32-bit integer components");
+            std::string half[4];
+            for (uint32_t c = 0; c < 4; ++c)
+                half[c] = tmp_expr(
+                    "and i32 " + texel.comp(c).text + ", 65535");
+            const std::string g_shift =
+                tmp_expr("shl i32 " + half[1] + ", 16");
+            const std::string lo =
+                tmp_expr("or i32 " + half[0] + ", " + g_shift);
+            const std::string a_shift =
+                tmp_expr("shl i32 " + half[3] + ", 16");
+            const std::string hi =
+                tmp_expr("or i32 " + half[2] + ", " + a_shift);
+            emit_line(
+                image.storage_array
+                    ? "call void "
+                      "@aurora.storage_image_store_pair_array(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
+                          ")"
+                    : "call void @aurora.storage_image_store_pair(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          coord.comp(0).text + ", i32 " +
+                          coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
+                          ")");
+            return true;
+        }
         for (uint32_t c = 0; c < 4; ++c)
             if (texel.comp(c).ty != "float")
                 return fail(error,
@@ -9262,6 +9924,56 @@ private:
         return true;
     }
 
+    // ----- pointer comparisons / differences ------------------------------
+    bool pointer_compare(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed pointer comparison/difference");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "pointer operation has unknown result type");
+        std::string a, b;
+        Ptr pa, pb;
+        if (!pointer_operand_i64(ins.args[2], &a, &pa, error) ||
+            !pointer_operand_i64(ins.args[3], &b, &pb, error))
+            return false;
+        if (ins.op == 401 || ins.op == 402) {
+            if (rt->kind != Type::Bool)
+                return fail(error,
+                            "OpPtrEqual/OpPtrNotEqual result must be bool");
+            const char* pred = ins.op == 401 ? "eq" : "ne";
+            Emitted e;
+            e.ty = "i1";
+            e.uniform = false;
+            e.text = tmp_expr("icmp " + std::string(pred) + " i64 " + a +
+                              ", " + b);
+            values_[result_id] = e;
+            return true;
+        }
+        // OpPtrDiff: element-granularity signed/unsigned difference.
+        if (rt->kind != Type::Int || (rt->width != 32 && rt->width != 64))
+            return fail(error,
+                        "OpPtrDiff result must be a 32/64-bit integer");
+        const uint32_t size = size_bytes(pa.cur_type);
+        if (size == 0)
+            return fail(error,
+                        "OpPtrDiff pointee type has unknown size");
+        std::string val = tmp_expr("sub i64 " + a + ", " + b);
+        if (size > 1) {
+            const char* divop = rt->is_signed ? "sdiv" : "udiv";
+            val = tmp_expr(std::string(divop) + " i64 " + val + ", " +
+                           std::to_string(size));
+        }
+        Emitted e;
+        e.ty = rt->width == 64 ? "i64" : "i32";
+        if (rt->width == 32)
+            val = tmp_expr("trunc i64 " + val + " to i32");
+        e.text = val;
+        e.uniform = false;
+        values_[result_id] = e;
+        return true;
+    }
+
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
         current_op_ = ins.op;
@@ -9295,22 +10007,14 @@ private:
             case OpLoad: return load(ins, error);
             case OpStore: return store(ins, error);
             case OpAccessChain:
-            case OpInBoundsAccessChain: return access_chain(ins, error);
+            case OpInBoundsAccessChain: return access_chain(ins, error, false);
             case OpPtrAccessChain:
             case OpInBoundsPtrAccessChain:
-                return fail(error,
-                            "PhysicalStorageBuffer pointer arithmetic "
-                            "(OpPtrAccessChain/OpInBoundsPtrAccessChain) is "
-                            "not supported by the bounded Aurora BDA subset; "
-                            "convert the 64-bit address and use OpAccessChain "
-                            "field/array indices only");
+                return access_chain(ins, error, true);
             case 401:  // OpPtrEqual
             case 402:  // OpPtrNotEqual
             case 403:  // OpPtrDiff
-                return fail(error,
-                            "PhysicalStorageBuffer pointer comparison/"
-                            "difference is not supported by the bounded Aurora "
-                            "BDA subset");
+                return pointer_compare(ins, error);
             case OpCopyObject: {
                 if (ins.args.size() < 3) return fail(error, "malformed copy");
                 Emitted v;
@@ -9357,6 +10061,7 @@ private:
             case OpNot: {
                 Emitted a;
                 if (!operand(ins.args[2], &a, error)) return false;
+                const Type* rt = type_of(ins.args[0]);
                 Emitted e;
                 e.uniform = a.uniform;
                 if (a.ty == "i64") {
@@ -9364,7 +10069,18 @@ private:
                     e.text = tmp_expr("xor i64 " + a.text + ", -1");
                 } else {
                     e.ty = "i32";
-                    e.text = tmp_expr("xor i32 " + a.text + ", 4294967295");
+                    std::string raw =
+                        tmp_expr("xor i32 " + a.text + ", 4294967295");
+                    if (rt && rt->kind == Type::Int && rt->width < 32) {
+                        const std::string tr = tmp_expr(
+                            "trunc i32 " + raw + " to i" +
+                            std::to_string(rt->width));
+                        raw = tmp_expr(
+                            (rt->is_signed ? "sext i" : "zext i") +
+                            std::to_string(rt->width) + " " + tr +
+                            " to i32");
+                    }
+                    e.text = raw;
                 }
                 values_[ins.args[1]] = e;
                 return true;
@@ -9510,8 +10226,7 @@ private:
                 return subgroup_insn(ins, error);
             case OpControlBarrier:
             case OpMemoryBarrier:
-                emit_line("call void @aurora.barrier()");
-                return true;
+                return barrier_insn(ins, error);
             case OpAtomicExchange:
             case OpAtomicCompareExchange:
             case OpAtomicIAdd:
@@ -9531,12 +10246,7 @@ private:
             case OpAtomicIDecrement:
             case OpAtomicFlagTestAndSet:
             case OpAtomicFlagClear:
-                return fail(error,
-                            "SPIR-V atomic opcode " +
-                                std::to_string(ins.op) +
-                                " is not supported (integer RMW atomics "
-                                "only: IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/"
-                                "Xor/Exchange/CompareExchange)");
+                return atomic_extra(ins, error);
             case OpPhi: {
                 if (ins.args.size() < 3 || (ins.args.size() - 2) % 2 != 0)
                     return fail(error, "malformed OpPhi");
@@ -9546,6 +10256,60 @@ private:
                 if (!t) return fail(error, "OpPhi has an unknown type");
                 if (t->kind == Type::Vector)
                     return fail(error, "vector OpPhi is not supported");
+                if (t->kind == Type::Pointer) {
+                    if (t->width != StoragePhysicalStorageBuffer)
+                        return fail(error,
+                                    "pointer OpPhi is supported only for "
+                                    "PhysicalStorageBuffer pointers");
+                    std::string line = "%v" + std::to_string(result_id) +
+                                       " = phi i64";
+                    for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                        std::string text;
+                        const uint32_t operand_id = ins.args[k];
+                        auto pit = ptrs_.find(operand_id);
+                        if (pit != ptrs_.end()) {
+                            Ptr p = pit->second;
+                            ensure_base(&p);
+                            flush_ptr(&p);
+                            if (p.llvm.empty())
+                                return fail(error,
+                                            "pointer OpPhi incoming value has "
+                                            "no base address");
+                            text = tmp_expr(
+                                "ptrtoint ptr " + p.llvm + " to i64");
+                        } else if (values_.count(operand_id)) {
+                            text = values_[operand_id].text;
+                        } else if (constants_.count(operand_id) == 0) {
+                            forward_ids_.insert(operand_id);
+                            text = "%v" + std::to_string(operand_id);
+                        } else {
+                            Emitted pe;
+                            if (!operand(operand_id, &pe, error))
+                                return false;
+                            if (pe.ty != "i64")
+                                return fail(error,
+                                            "pointer OpPhi constant must be "
+                                            "a 64-bit null/address");
+                            text = pe.text;
+                        }
+                        line += " [ " + text + ", %bb" +
+                                std::to_string(ins.args[k + 1]) + " ]";
+                        if (k + 3 < ins.args.size()) line += ",";
+                    }
+                    emit_line(line);
+                    Emitted e;
+                    e.ty = "i64";
+                    e.text = "%v" + std::to_string(result_id);
+                    values_[result_id] = e;
+                    Ptr np;
+                    np.space = Ptr::Space::Physical;
+                    np.cur_type = t->elem;
+                    np.llvm = tmp_expr(
+                        "inttoptr i64 " + e.text + " to ptr");
+                    ptrs_[result_id] = np;
+                    uses_bda_ = true;
+                    return true;
+                }
                 const std::string ty = promoted_ty(*t);
                 std::string line = "%v" + std::to_string(result_id) +
                                    " = phi " + ty;

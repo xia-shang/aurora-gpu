@@ -3051,6 +3051,10 @@ class _Sim:
             if inst.imm18 >> 3:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "atomic immediate byte offset must be zero", lane)
+            if inst.typ not in (isa.TYP_U32, isa.TYP_S32, isa.TYP_U64):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped atomics support only 32/64-bit integer "
+                             "widths", lane)
             size, _ = self._mem_type(inst.typ)
             if size == 16:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,

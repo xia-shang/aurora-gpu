@@ -825,7 +825,10 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl storage_image_r32 storage_image_r32_bad_format
         storage_image_r32sint storage_image_r32sint_atomic
         storage_image_rgba16f storage_image_rgba16f_float_atomic
-        storage_image_rgba8_float_atomic)
+        storage_image_rgba8_float_atomic storage_alias
+        storage_image_matrix_a1 storage_image_matrix_a2
+        storage_image_matrix_a3 storage_image_matrix_b1
+        storage_image_matrix_b2)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -849,8 +852,9 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_bda ALL DEPENDS "${DEMO_SPV_DIR}/bda.spv")
 
-# G5.xb bounded RTL/narrow-address BDA breadth and negative atomic shader.
-foreach(shader bda_breadth bda_atomic)
+# G5.xb bounded RTL/narrow-address BDA breadth, atomics, pointer graphs and
+# barrier shaders.
+foreach(shader bda_breadth bda_atomic bda_graph bda_select bda_atomics)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -858,6 +862,21 @@ foreach(shader bda_breadth bda_atomic)
             -o "${DEMO_SPV_DIR}/${shader}.spv"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
     COMMENT "glslangValidator ${shader}.comp (vulkan1.2)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+# Batch-14 shader breadth: 16/8-bit arithmetic, subgroup negative, barrier
+# scope lowering and conformance update-after-bind kernel.
+foreach(shader int16_ops subgroup_bad_i16 memory_barrier conformance_update)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
     VERBATIM)
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
@@ -975,6 +994,7 @@ if(SPIRV_OPT)
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_llm_features shader_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graph shader_bda_select shader_bda_atomics
   shader_descriptor_indexing
   shader_robust_descriptor shader_image_arrays shader_runtime_arrays
   shader_dynamic_offsets shader_storage_image shader_storage_image_rtl
@@ -1042,7 +1062,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
-  shader_bda shader_bda_breadth shader_bda_atomic shader_descriptor_indexing shader_subgroup_vote
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
+  shader_bda_select shader_bda_atomics shader_int16_ops
+  shader_subgroup_bad_i16 shader_memory_barrier
+  shader_descriptor_indexing shader_subgroup_vote
   shader_subgroup_arith shader_subgroup_float shader_subgroup_shuffle
   shader_subgroup_divergent shader_subgroup_workgroup48
   shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
@@ -1415,6 +1438,27 @@ add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_rgba8_float_atomic)
 add_test(NAME storage_images COMMAND test_storage_images)
 
+# Batch-14 K1 storage-image format/atomic/layout/alias matrix.
+add_executable(test_storage_matrix tests/test_storage_matrix.cpp)
+target_include_directories(test_storage_matrix PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_storage_matrix PRIVATE vulkan_aurora)
+target_compile_definitions(test_storage_matrix PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_storage_matrix shader_storage_alias
+  shader_storage_image_matrix_a1 shader_storage_image_matrix_a2
+  shader_storage_image_matrix_a3 shader_storage_image_matrix_b1
+  shader_storage_image_matrix_b2)
+add_test(NAME storage_matrix_host COMMAND test_storage_matrix)
+add_test(NAME storage_matrix_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_matrix_rtl.py"
+          "$<TARGET_FILE:test_storage_matrix>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/storage_matrix_rtl" "${AURORA_ROOT}")
+set_tests_properties(storage_matrix_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
 add_executable(test_robust_descriptor tests/test_robust_descriptor.cpp)
 target_include_directories(test_robust_descriptor PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_robust_descriptor PRIVATE vulkan_aurora)
@@ -1430,8 +1474,27 @@ target_include_directories(test_bda PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_bda PRIVATE vulkan_aurora)
 target_compile_definitions(test_bda PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_bda shader_bda_breadth shader_bda_atomic)
+add_dependencies(test_bda shader_bda_breadth shader_bda_atomic
+  shader_bda_graph shader_bda_select shader_bda_atomics)
 add_test(NAME bda_host COMMAND test_bda)
+
+# Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.
+add_executable(test_conformance tests/test_conformance.cpp)
+target_include_directories(test_conformance PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_conformance PRIVATE vulkan_aurora)
+target_compile_definitions(test_conformance PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_conformance shader_conformance_update)
+add_test(NAME conformance_host COMMAND test_conformance)
+add_test(NAME conformance_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_conformance_rtl.py"
+          "$<TARGET_FILE:test_conformance>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/conformance_rtl" "${AURORA_ROOT}")
+set_tests_properties(conformance_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 # G7/Vulkan 1.3 copy_commands2: bounded budget/image/3D copy2, blit2, resolve2
 # and copy-compute interop on the host RefBackend (positive + negative rows).
@@ -1648,8 +1711,9 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_storage_image_r32 shader_storage_image_r32_bad_format
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
-  shader_storage_image_rgba8_float_atomic
-  shader_bda shader_bda_breadth shader_bda_atomic shader_subgroup_vote shader_subgroup_arith
+  shader_storage_image_rgba8_float_atomic shader_int16_ops
+  shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
+  shader_bda_select shader_bda_atomics shader_subgroup_vote shader_subgroup_arith
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)

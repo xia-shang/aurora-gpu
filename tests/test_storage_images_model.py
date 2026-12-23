@@ -26,17 +26,20 @@ import unittest
 
 MASK16 = 0xFFFF
 MASK32 = 0xFFFFFFFF
-SUPPORTED_FORMATS = frozenset({"R32_UINT", "R32_SINT", "RGBA16F"})
-ATOMIC_FORMATS = frozenset({"R32_UINT"})
+SUPPORTED_FORMATS = frozenset({
+    "RGBA8_UNORM", "RGBA8_UINT", "RGBA8_SINT", "R32F",
+    "R32_UINT", "R32_SINT", "RGBA16F", "RGBA16_UINT", "RGBA16_SINT",
+})
+ATOMIC_FORMATS = frozenset({"R32_UINT", "R32_SINT"})
 SUPPORTED_ATOMIC_OPS = frozenset({
-    "ADD", "MIN", "MAX", "AND", "OR", "XOR", "EXCH", "CAS",
+    "ADD", "SUB", "MIN", "MAX", "AND", "OR", "XOR", "EXCH", "CAS",
 })
 UNSUPPORTED_FORMATS = (
-    "RGBA8_UNORM", "RGBA32F", "RGBA8_UINT", "RGBA8_SINT",
-    "R32F", "RGBA32UI", "R8_UINT",
+    "RGBA32F", "RGBA8_SNORM", "RGBA32UI", "R8_UINT",
+    "R16G16B16A16_UNORM", "R32F64",
 )
 UNSUPPORTED_ATOMIC_OPS = (
-    "SUB", "SMIN", "SMAX", "FADD", "EXCH64", "LOAD", "STORE",
+    "FADD", "EXCH64", "LOAD", "STORE", "MIN64",
 )
 STORAGE_USAGE_ALLOWED = frozenset({
     "STORAGE", "TRANSFER_SRC", "TRANSFER_DST",
@@ -47,22 +50,23 @@ def validate_storage_format(fmt: str) -> None:
     if fmt not in SUPPORTED_FORMATS:
         raise ValueError(
             f"storage image format {fmt} is not supported "
-            "(only R32_UINT, R32_SINT and RGBA16F in this bounded slice)")
+            "(supported: RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/F, "
+            "RGBA16F/UINT/SINT)")
 
 
 def validate_atomic_op(op: str) -> None:
     if op not in SUPPORTED_ATOMIC_OPS:
         raise ValueError(
             f"storage image atomic {op} is not supported "
-            "(ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS only)")
+            "(integer ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS only)")
 
 
 def validate_texel_pointer(fmt: str, sample: int = 0) -> None:
     validate_storage_format(fmt)
     if fmt not in ATOMIC_FORMATS:
         raise ValueError(
-            "storage image atomics require R32_UINT; signed R32_SINT, "
-            "floating-point RGBA8_UNORM/RGBA16F and 64-bit image atomics "
+            "storage image atomics require R32_UINT or R32_SINT; "
+            "floating-point and packed RGBA8/RGBA16 image atomics "
             "are not supported")
     if sample != 0:
         raise ValueError(
@@ -184,10 +188,6 @@ class R32Image:
 
     def atomic(self, x: int, y: int, op: str, value: int,
                compare: int = 0) -> int:
-        if self.signed:
-            raise ValueError(
-                "storage image atomics require R32_UINT; signed R32_SINT "
-                "image atomics are not supported")
         validate_atomic_op(op)
         if not self.in_range(x, y):
             return 0
@@ -197,10 +197,15 @@ class R32Image:
         old = self.words[idx]
         if op == "ADD":
             new = (old + value) & MASK32
-        elif op == "MIN":
-            new = min(old, value)
-        elif op == "MAX":
-            new = max(old, value)
+        elif op == "SUB":
+            new = (old - value) & MASK32
+        elif op in ("MIN", "MAX"):
+            if self.signed:
+                a, b = signed32(old), signed32(value)
+            else:
+                a, b = old, value
+            chosen = min(a, b) if op == "MIN" else max(a, b)
+            new = chosen & MASK32
         elif op == "AND":
             new = old & value
         elif op == "OR":
@@ -212,7 +217,7 @@ class R32Image:
         else:  # CAS
             new = value if old == compare else old
         self.words[idx] = new
-        return old
+        return signed32(old) if self.signed else old
 
     def bytes(self) -> bytes:
         return b"".join(w.to_bytes(4, "little") for w in self.words)
@@ -419,10 +424,15 @@ class TestR32SintStorageImageModel(unittest.TestCase):
         self.assertEqual(img.load(-1, 0), (0, 0, 0, 1))
         img.store(100, 100, (1, 2, 3, 4))
         self.assertEqual(img.words, before)
-        with self.assertRaises(ValueError):
-            img.atomic(0, 0, "ADD", 1)
-        with self.assertRaises(ValueError):
-            validate_texel_pointer("R32_SINT", 0)
+        img.words[0] = 10
+        self.assertEqual(img.atomic(0, 0, "MIN", -5), 10)
+        self.assertEqual(img.words[0], -5 & MASK32)
+        self.assertEqual(img.atomic(0, 0, "MAX", 7), -5)
+        self.assertEqual(img.words[0], 7)
+        self.assertEqual(img.atomic(0, 0, "SUB", 10), 7)
+        self.assertEqual(img.words[0], -3 & MASK32)
+        self.assertEqual(img.atomic(100, 100, "ADD", 1), 0)
+        validate_texel_pointer("R32_SINT", 0)
 
     def test_shader_sequence_reference(self) -> None:
         lanes = 32
@@ -574,6 +584,155 @@ class TestRGBA16FStorageImageModel(unittest.TestCase):
                              [8, 4])
 
 
+class R32FloatImage:
+    """Independent R32_SFLOAT raw-word storage-image model."""
+
+    def __init__(self, width: int, height: int, words=None):
+        self.width = width
+        self.height = height
+        self.row_pitch = width * 4
+        self.words = ([0] * (width * height) if words is None
+                      else [int(w) & MASK32 for w in words])
+        if len(self.words) != width * height:
+            raise ValueError("initial word count mismatch")
+
+    def load_bits(self, x: int, y: int):
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return (0, 0, 0, 0x3F800000)
+        return (self.words[y * self.width + x], 0, 0, 0x3F800000)
+
+    def store_bits(self, x: int, y: int, bits) -> None:
+        if len(bits) != 4:
+            raise ValueError("R32F store requires four components")
+        if 0 <= x < self.width and 0 <= y < self.height:
+            self.words[y * self.width + x] = int(bits[0]) & MASK32
+
+    def bytes(self) -> bytes:
+        return b"".join(w.to_bytes(4, "little") for w in self.words)
+
+
+class PackedIntImage:
+    """Independent RGBA8/RGBA16 UINT/SINT storage-image model."""
+
+    def __init__(self, width: int, height: int, bits: int, signed: bool,
+                 data=None):
+        if bits not in (8, 16):
+            raise ValueError("packed integer storage image is 8 or 16 bits")
+        self.width = width
+        self.height = height
+        self.bits = bits
+        self.signed = bool(signed)
+        self.bpp = bits // 2
+        self.row_pitch = width * self.bpp
+        count = width * height * 4
+        self.data = ([0] * count if data is None
+                     else [int(v) for v in data])
+        if len(self.data) != count:
+            raise ValueError("initial component count mismatch")
+
+    def _base(self, x: int, y: int) -> int:
+        return (y * self.width + x) * 4
+
+    def _norm(self, v: int) -> int:
+        if self.bits == 8:
+            lo, hi = (-128, 127) if self.signed else (0, 255)
+        else:
+            lo, hi = (-32768, 32767) if self.signed else (0, 65535)
+        # Wrap modulo 2^bits then interpret according to signedness.
+        mask = (1 << self.bits) - 1
+        raw = v & mask
+        return (raw - (1 << self.bits)) if self.signed and (raw & (1 << (self.bits - 1))) else raw
+
+    def load(self, x: int, y: int):
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return (0, 0, 0, 0)
+        base = self._base(x, y)
+        return tuple(self.data[base + c] for c in range(4))
+
+    def store(self, x: int, y: int, texel) -> None:
+        if len(texel) != 4:
+            raise ValueError("packed store requires four components")
+        if 0 <= x < self.width and 0 <= y < self.height:
+            base = self._base(x, y)
+            for c in range(4):
+                self.data[base + c] = self._norm(int(texel[c]))
+
+    def bytes(self) -> bytes:
+        out = bytearray()
+        mask = (1 << self.bits) - 1
+        for v in self.data:
+            raw = int(v) & mask
+            out.extend(raw.to_bytes(self.bits // 8, "little"))
+        return bytes(out)
+
+
+class R32SintFloatAtomicModelTest(unittest.TestCase):
+    def test_registry_and_validation(self) -> None:
+        self.assertEqual(len(SUPPORTED_FORMATS), 9)
+        self.assertIn("R32_SINT", ATOMIC_FORMATS)
+        self.assertNotIn("RGBA16F", ATOMIC_FORMATS)
+        with self.assertRaises(ValueError):
+            validate_storage_format("RGBA32F")
+        with self.assertRaises(ValueError):
+            validate_atomic_op("FADD")
+        # R32_SINT supports signed MIN/MAX and SUB; R32_UINT unsigned MIN/MAX.
+        simg = R32Image(2, 1, [0x80000000, 0x7FFFFFFF], signed=True)
+        self.assertEqual(simg.atomic(0, 0, "MAX", 0), -2147483648)
+        self.assertEqual(simg.words[0], 0)
+        self.assertEqual(simg.atomic(1, 0, "MIN", 0), 2147483647)
+        self.assertEqual(simg.words[1], 0)
+        uimg = R32Image(2, 1, [0x80000000, 0x7FFFFFFF])
+        self.assertEqual(uimg.atomic(0, 0, "MAX", 0xFFFFFFFF), 0x80000000)
+        self.assertEqual(uimg.words[0], 0xFFFFFFFF)
+        self.assertEqual(uimg.atomic(1, 0, "MIN", 0x80000000), 0x7FFFFFFF)
+        self.assertEqual(uimg.words[1], 0x7FFFFFFF)
+        self.assertEqual(uimg.atomic(1, 0, "MIN", 0x10), 0x7FFFFFFF)
+        self.assertEqual(uimg.words[1], 0x10)
+
+    def test_rgba8_packed_models(self) -> None:
+        u = PackedIntImage(2, 2, 8, False)
+        s = PackedIntImage(2, 2, 8, True)
+        u.store(0, 0, (255, 1, 127, 0))
+        self.assertEqual(u.load(0, 0), (255, 1, 127, 0))
+        self.assertEqual(list(u.bytes()[:4]), [255, 1, 127, 0])
+        s.store(1, 1, (255, 128, 127, -1))
+        self.assertEqual(s.load(1, 1), (-1, -128, 127, -1))
+        self.assertEqual(list(s.bytes()[-4:]), [255, 128, 127, 255])
+        self.assertEqual(u.load(100, 100), (0, 0, 0, 0))
+        before = list(u.data)
+        u.store(100, 100, (1, 2, 3, 4))
+        self.assertEqual(u.data, before)
+
+    def test_rgba16_packed_models(self) -> None:
+        u = PackedIntImage(2, 1, 16, False)
+        s = PackedIntImage(2, 1, 16, True)
+        u.store(0, 0, (0xFFFF, 0x1234, 0xABCD, 7))
+        self.assertEqual(u.load(0, 0), (0xFFFF, 0x1234, 0xABCD, 7))
+        self.assertEqual(u.bytes()[:8],
+                         bytes([0xFF, 0xFF, 0x34, 0x12,
+                                0xCD, 0xAB, 0x07, 0x00]))
+        s.store(1, 0, (-32768, -1, 32767, 15))
+        self.assertEqual(s.load(1, 0), (-32768, -1, 32767, 15))
+        self.assertEqual(s.bytes()[8:16],
+                         bytes([0x00, 0x80, 0xFF, 0xFF,
+                                0xFF, 0x7F, 0x0F, 0x00]))
+
+    def test_r32f_model(self) -> None:
+        img = R32FloatImage(2, 2, [0x3F800000, 0x80000000, 0x7FC00001, 0])
+        self.assertEqual(img.load_bits(0, 0), (0x3F800000, 0, 0, 0x3F800000))
+        self.assertEqual(img.load_bits(1, 0),
+                         (0x80000000, 0, 0, 0x3F800000))
+        self.assertEqual(img.load_bits(100, 100),
+                         (0, 0, 0, 0x3F800000))
+        img.store_bits(0, 0, (0x12345678, 1, 2, 3))
+        self.assertEqual(img.words[0], 0x12345678)
+        before = list(img.words)
+        img.store_bits(100, 100, (0xFFFFFFFF,) * 4)
+        self.assertEqual(img.words, before)
+        self.assertEqual(img.load_bits(1, 1),
+                         (0, 0, 0, 0x3F800000))
+
+
 class TestStorageImagePolicy(unittest.TestCase):
     def test_loud_unsupported_matrix(self) -> None:
         for fmt in UNSUPPORTED_FORMATS:
@@ -588,11 +747,13 @@ class TestStorageImagePolicy(unittest.TestCase):
                     validate_atomic_op(op)
         with self.assertRaises(ValueError):
             validate_texel_pointer("R32_UINT", sample=1)
-        for fmt in ("RGBA8_UNORM", "R32_SINT", "RGBA16F"):
+        for fmt in ("RGBA8_UNORM", "RGBA8_UINT", "RGBA8_SINT",
+                    "RGBA16F", "RGBA16_UINT", "RGBA16_SINT", "R32F"):
             with self.subTest(texel_pointer_format=fmt):
                 with self.assertRaises(ValueError):
                     validate_texel_pointer(fmt, sample=0)
         validate_texel_pointer("R32_UINT", sample=0)
+        validate_texel_pointer("R32_SINT", sample=0)
         for fmt in SUPPORTED_FORMATS:
             validate_storage_format(fmt)
             validate_image_usage(fmt, {"STORAGE"})

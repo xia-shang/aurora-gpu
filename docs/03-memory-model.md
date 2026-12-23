@@ -673,8 +673,10 @@ remain **deferred**.
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
 send a line-aligned address with a 64-bit strobe positioned in the line. The
-L1D per-lane word path and the rasterizer count word send the byte address and
-a 4-bit strobe relative to that address. The L2 shifts the second form by
+L1D per-lane word path (including Batch-14 8/16-bit global stores) and the
+rasterizer count word send the byte address and a 4-bit strobe/data word
+relative to that address; SharedMem uses the shifted word form locally because
+its word array ignores byte strobes. The L2 shifts the word form by
 `addr[5:0]` bytes before merging into a cached line; write-through misses keep
 the original address/strobe because the backing store applies them at the
 unaligned address. The triangle test caught an unshifted merge: the fragment
@@ -1094,7 +1096,23 @@ ordered per warp (TSO-like store-store order), so MP's relaxed weak outcome
 `(0,0)` with relaxed stores. Scoped 64-bit load/store, sub-word/128-bit
 widths, `.S64` scoped atomics, and multi-CU/multi-slice visibility are
 rejected/out of scope. `SYS` equals `GPU` in this single-device domain.
-Evidence is in [`06-verification.md`](06-verification.md) §9.
+Batch-14 K2 closes the compiler/emulator side of the contract: SPIR-V
+`OpMemoryBarrier`/`OpControlBarrier` validate Workgroup/Device/CrossDevice
+scopes and acquire/release/acquire-release/SC order bits and lower to
+`MEMBAR.{CTA,GPU,SYS}.{ACQ,REL,ACQ_REL,RELAXED}` plus `BAR.SYNC` for control
+barriers; illegal QueueFamily scopes, multiple order bits and
+Volatile/MakeAvailable/MakeVisible semantics are loud compile errors, while
+the opt-in weak RTL rejects the full illegal raw scope/order/width/field
+matrix with fault code 1. Low-level SPIR-V integer atomic
+Load/Store/Increment/Decrement/weak CAS lower to the same guarded
+AISA memory/ATOM paths. The independent model and RTL script also check the
+emulator's SC outcome against the model's SC set and compare emulator fault
+code 1 for the illegal scope/order/field/atomic/barrier words. The G1.4 SC
+reference emulator intentionally keeps its wider scoped-LDG/STG width
+support (docs/16 §7.3), whereas the opt-in weak RTL slice accepts only
+32-bit scoped loads/stores; that width difference is an explicit, tested
+gap rather than hidden. Evidence is in
+[`06-verification.md`](06-verification.md) §9.
 
 ### 3.4a Bounded coherent I/O invalidation and fence broadcast (G4.4.4a)
 

@@ -41,15 +41,22 @@ struct BindingSlot {
     // Storage-image texel format declared by OpTypeImage/GLSL layout().
     // The ICD checks this against the bound VkImageView format so a shader
     // compiled for one format cannot load/store an image of another.  The
-    // bounded slice is RGBA8_UNORM (original G5 default), R32_UINT (integer
-    // load/store + atomics), R32_SINT (signed integer load/store, no image
-    // atomics) and RGBA16F (IEEE binary16 load/store with exact f16<->f32
-    // conversion, no image atomics).
+    // bounded slice is RGBA8_UNORM (original G5 default), R32_UINT/R32_SINT
+    // (32-bit integer load/store and bounded image atomics), RGBA16F (IEEE
+    // binary16 load/store with exact f16<->f32 conversion, no atomics),
+    // RGBA8_UINT/RGBA8_SINT (packed 8-bit integer load/store), R32_SFLOAT
+    // (raw 32-bit float load/store) and RGBA16_UINT/RGBA16_SINT (packed
+    // 16-bit integer load/store).
     enum class StorageFormat : uint32_t {
         Rgba8Unorm = 0,
         R32Uint = 1,
         R32Sint = 2,
         Rgba16f = 3,
+        Rgba8Uint = 4,
+        Rgba8Sint = 5,
+        R32Sfloat = 6,
+        Rgba16Uint = 7,
+        Rgba16Sint = 8,
     };
     uint32_t set = 0;
     uint32_t binding = 0;

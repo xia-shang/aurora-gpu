@@ -1062,18 +1062,18 @@ bool test_r32sint_storage_images(Ctx& ctx) {
                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
-    check_storage_only_format(ctx, VK_FORMAT_R32_SINT, "R32_SINT", false,
+    check_storage_only_format(ctx, VK_FORMAT_R32_SINT, "R32_SINT", true,
                               usage);
     {
-        Pipeline bad{};
+        Pipeline good{};
         const bool made = create_pipeline_with_types(
-            ctx, &bad,
+            ctx, &good,
             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
              VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
             atomic_spv);
-        EXPECT(!made, "R32_SINT image atomics are rejected loudly");
-        destroy_pipeline(ctx, &bad);
+        EXPECT(made, "R32_SINT image atomics are accepted");
+        destroy_pipeline(ctx, &good);
     }
 
     Image src{}, dst{};
