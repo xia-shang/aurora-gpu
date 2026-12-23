@@ -551,6 +551,29 @@ Explicitly rejected with a diagnostic (no partial lowering):
   unstructured divergent CFG fails in the AISA backend either way;
 - 8/16-bit workgroup or graphics-stage storage, vector `OpPhi`.
 
+### In-instruction cache-policy metadata (S5.3, opt-in RTL profile)
+
+The front-end recognizes the clean-room module metadata declaration
+`OpSourceExtension "AURORA.cache_policy=<mode>"` where mode is `inherit`
+(0), `default` (1), `evict_first` (2), `no_allocate` (3) or the numeric
+spelling `0..3`. Unknown spellings carrying the `AURORA.cache_policy=` prefix,
+reserved values `4..7`, malformed numbers and conflicting declarations reject
+loudly. An absent declaration leaves every emitted instruction word
+unchanged (sideband 0/inherit). The front-end emits a module-level
+`@aurora.cache_policy(i32 N)` marker; the AISA backend validates it (also
+rejecting reserved values on raw IR) and writes the 3-bit policy into the
+in-instruction sideband of emitted class-2 non-atomic global `LDG/STG/LD/ST`
+(`rc[2:0]`, `rc[4:3]=0`) and class-5 `TEX/TLD/TXL/TEX.GRAD/TEX.CUBE`
+(`{sat,absA,negA}`, `{absB,negB}=0`). RTL features
+`AuroraConfig.shaderCachePolicy` (`AURORA_MEMFABRIC=1`) validate those fields
+and forward the policy through LSU/L1D and TMU/texture-cache requests into
+`AuroraMemReq.cachePolicy`; reserved encodings fault loudly (code 1). The
+default compiler/RTL path is unchanged and ignores the sideband bits. This is
+a bounded module-level metadata path, not per-instruction SPIR-V decoration
+or vendor cache-operator encoding. Evidence: `llvm_compiler`
+(`test_cache_policy_metadata`) and `tests/run_memfabric_sim.py`; models in
+`tests/test_memfabric_model.py`.
+
 ## Front-end choice: in-tree parser, not SPIRV-LLVM-Translator
 
 The task originally preferred SPIRV-LLVM-Translator.  It is **not used**:

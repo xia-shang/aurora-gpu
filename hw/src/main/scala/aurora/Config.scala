@@ -140,6 +140,52 @@ case class AuroraConfig(
       * bypass it quiescently. The external ABI stays one 64-byte line; 128 B
       * line requests are rejected loudly by the validated host control. */
     memCtl: Boolean = false,
+    /** S5.1 opt-in multi-outstanding mode of the bounded memory controller
+      * (requires `memCtl = true`).  Same `MEMCTL_*` window and 64 B line ABI,
+      * but an 8-entry request table, four outbound slots across four banks
+      * with one open row per bank, row-hit/miss bank timing, refresh
+      * drain/deferral, aging/priority/round-robin fairness and deterministic
+      * out-of-order response return.  Default false keeps the existing
+      * single-outstanding controller and every checked-in cycle contract. */
+    memCtlMulti: Boolean = false,
+    /** S5.2 extension of the opt-in [[CohIoCoordinator]] (`cohFabric = true`,
+      * requires `cohIo = true`): adds line-address snoop/writeback commands
+      * (`COH_IO_DESC.cmd = 3` when `FABRIC_CTL` fabric mode is enabled),
+      * per-device shootdown through the existing master mask, and ordered
+      * L2 line writeback-before-invalidate through the host-coherence
+      * aperture.  Default false preserves the original coordinator encoding
+      * and exact model/bench contract. */
+    cohFabric: Boolean = false,
+    /** S5.3 opt-in shader/compiler in-instruction cache-policy sideband
+      * (`shaderCachePolicy = true`, requires `l2PolicySideband = true`):
+      * class-2 non-atomic global LDG/STG/LD/ST carry the 3-bit policy in
+      * `rc[2:0]` and class-5 TEX/TLD/TXL/TEX.GRAD/TEX.CUBE carry it in
+      * `{sat, absA, negA}`; SIMT validates reserved values loudly (fault 1)
+      * and forwards the policy through the LSU/L1D and TMU/texture-cache
+      * request paths into `AuroraMemReq.cachePolicy`.  Default false keeps
+      * those fields ignored/reserved exactly as before. */
+    shaderCachePolicy: Boolean = false,
+    /** S5.4 opt-in write-back L1D (`l1WriteBack = true`).  Dirty sector
+      * tracking, write-hit byte merges without a memory write, dirty-victim
+      * writeback, writeback-before-invalidate on flush/coherence, and
+      * per-64-byte-beat writeback for the 128 B L1D line mode.  Serialises
+      * atomics and flushes against dirty data and exposes exact counters.
+      * Default false keeps the write-through L1D and every checked-in cycle
+      * contract. */
+    l1WriteBack: Boolean = false,
+    /** S5.5 opt-in general compressed backing format beyond zero/constant:
+      * adds paired-word (alternating word pair) compression, metadata
+      * checksum/corruption fault, policy eligibility and ECC interaction
+      * fault matrix to [[CompressedBacking]].  Requires `l2CompBacking`. */
+    l2CompGeneral: Boolean = false,
+    /** S5.x unified coarse `memFabric` opt-in profile build switch.  Enables
+      * the five bounded memory/coherence/DRAM slices together in one separate
+      * profile without changing the default build: memCtlMulti + cohFabric +
+      * shaderCachePolicy + l1WriteBack + l2CompGeneral (with their base
+      * flags), using the existing L2X/MEMCTL/MEMHINT/COH_IO windows plus the
+      * reserved disjoint FABRIC_* window at 0x2ac0..0x2aff for combined
+      * evidence/control. */
+    memFabric: Boolean = false,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -518,10 +564,11 @@ case class AuroraConfig(
     "sectorFill requires l2LineBytes=64 (unsupported 128 B sector-fill mode)")
   require(l2LineBytes == 64 ||
     (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
-      !sectorFill && !memCtl),
+      !sectorFill && (!memCtl || memFabric)),
     "128 B L2 line mode is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
   require(l1LineBytes == 64 ||
-    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !memCtl),
+    (useL2 && l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos &&
+      (!memCtl || memFabric)),
     "128 B L1D line mode requires the serial single-slice L2 path (unsupported with useL2=false/slices/pipe/banked/QoS/memCtl)")
   require(!(l1LineBytes == 128 && l2LineBytes == 128 && sectorFill),
     "128 B L1D line mode with 128 B L2 lines is unsupported with sectorFill")
@@ -530,8 +577,34 @@ case class AuroraConfig(
   require(!l2CompBacking || useL2,
     "l2CompBacking requires useL2=true")
   require(!l2CompBacking ||
-    (l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill && !memCtl),
+    (l2Slices == 1 && !l2Pipe && !l2Banked && !l2Qos && !sectorFill &&
+      (!memCtl || memFabric)),
     "l2CompBacking is unsupported with slices/pipe/banked/QoS/sectorFill/memCtl")
+  require(!memCtlMulti || memCtl,
+    "memCtlMulti requires memCtl=true")
+  require(!cohFabric || cohIo,
+    "cohFabric requires cohIo=true (bounded coherent IO coordinator)")
+  require(!shaderCachePolicy || l2PolicySideband,
+    "shaderCachePolicy requires l2PolicySideband=true (policy sideband path)")
+  require(!l1WriteBack || useL2,
+    "l1WriteBack requires useL2=true (writeback traffic targets the shared L2)")
+  require(!l2CompGeneral || l2CompBacking,
+    "l2CompGeneral requires l2CompBacking=true")
+  require(!shaderCachePolicy || (!sharedL1t && !sharedL0t && !sharedL0i),
+    "shaderCachePolicy does not support shared L1T/L0T/L0I cache profiles")
+  require(!memFabric ||
+    (memCtl && memCtlMulti && cohIo && cohFabric && shaderCachePolicy &&
+      l1WriteBack && l2PolicySideband && l2CompBacking && l2CompGeneral &&
+      l1LineBytes == 128 && useL2),
+    "memFabric requires memCtl+memCtlMulti+cohIo+cohFabric+shaderCachePolicy+l1WriteBack+l2PolicySideband+l2CompBacking+l2CompGeneral+l1LineBytes=128+useL2")
+  require(!memFabric ||
+    (!atsPri && !sharedL0i && !weakMemory && !scalarExport && !rfWave64 &&
+      schedulers == 1 && tmuSlices == 1 && rfBanks == 1 &&
+      operandCollectorEntries == 0 && l2Slices == 1 && !l2Pipe &&
+      !l2Banked && !l2Qos && !sectorFill && !sharedL1t && !sharedL0t &&
+      !textureMmu && !useMmu && !sharedMmu && numCU == 1 && clusterCUs == 1 &&
+      warpsPerCU == 2 && lsuSlots == 2 && l2LineBytes == 64),
+    "memFabric is a separate coarse opt-in profile; unsupported with ATS-PRI/sharedL0i/weakMemory/scalar/RF-wave64/schedulers/TMU-slices/L2-slices/pipe/banked/QoS/sectorFill/shared-TMU/MMU-or-other-CU-geometry/128B-L2")
   require(l2PipeDepth == 2 || l2PipeDepth == 4,
     "l2PipeDepth must be 2 or 4")
   require(!l2Banked || l2Pipe, "l2Banked requires l2Pipe=true")

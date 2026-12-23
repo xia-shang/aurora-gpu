@@ -398,6 +398,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "MEMHINT_FAULTS", "MEMHINT_LAST", "MEMHINT_CP_READ_REQS",
             "MEMHINT_CP_WRITE_REQS", "MEMHINT_DMA_READ_REQS",
             "MEMHINT_DMA_WRITE_REQS", "MEMHINT_END",
+            "FABRIC_BASE", "FABRIC_CAP", "FABRIC_CTL", "FABRIC_STATUS",
+            "FABRIC_FAULTS", "FABRIC_LAST", "FABRIC_SNOOP_ADDR_LO",
+            "FABRIC_SNOOP_ADDR_HI", "FABRIC_MEMCTL_PACK",
+            "FABRIC_MEMCTL_BANK_WAIT", "FABRIC_SNOOPS",
+            "FABRIC_POLICY_EMITS", "FABRIC_L1_WRITEBACKS",
+            "FABRIC_L1_EVICTIONS", "FABRIC_COMP_GENERAL",
+            "FABRIC_COMP_FAULTS", "FABRIC_COMP_ADDR", "FABRIC_END",
+            "FABRIC_CAP_VALUE",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -2537,6 +2545,31 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertIn(
             "static constexpr uint32_t REG_ATSPRI_CAP_VALUE = 0x014004ff;",
             sim)
+
+    def test_fabric_window_disjoint(self):
+        # S5.x memfabric combined evidence/control window occupies the assigned
+        # disjoint free reservation 0x2ac0..0x2aff (16 words, end 0x2b00).
+        win = set(self.window("FABRIC_BASE", "FABRIC_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["FABRIC_BASE"], 0x2AC0)
+        self.assertEqual(self.regs["FABRIC_CAP"], 0x2AC0)
+        self.assertEqual(self.regs["FABRIC_COMP_ADDR"], 0x2AFC)
+        self.assertEqual(self.regs["FABRIC_END"], 0x2B00)
+        self.assertEqual(self.regs["FABRIC_CAP_VALUE"], 0x0000011F)
+        peers = {
+            "L2X": set(self.window("L2X_BASE", "L2X_END")),
+            "MEMCTL": set(self.window("MEMCTL_BASE", "MEMCTL_END")),
+            "MEMHINT": set(self.window("MEMHINT_BASE", "MEMHINT_END")),
+            "COH_IO": set(self.window("COH_IO_BASE", "COH_IO_END")),
+            "ATSPRI": set(self.window("ATSPRI_BASE", "ATSPRI_END")),
+            "SCALAR": set(self.window("SCALAR_BASE", "SCALAR_END")),
+        }
+        for name, w in peers.items():
+            self.assertFalse(win & w, f"FABRIC overlaps {name}")
+        for name, addr in self.regs.items():
+            if name.startswith("FABRIC"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps FABRIC window")
 
     def test_l0t_shared_window_disjoint(self):
         # G6.6q.3 opt-in shared read-only L0 texture-cache window occupies the

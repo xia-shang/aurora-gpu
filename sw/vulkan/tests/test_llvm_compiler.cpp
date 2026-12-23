@@ -5029,6 +5029,144 @@ void test_bda_llvm() {
           "pointer phi diagnostic is explicit");
 }
 
+std::vector<uint8_t> add_source_extension(const std::vector<uint8_t>& blob,
+                                          const std::string& ext) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return {};
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    std::vector<uint32_t> inst;
+    const size_t words = (ext.size() + 1 + 3) / 4;
+    inst.push_back(static_cast<uint32_t>((1 + words) << 16) | 4u);
+    std::vector<uint8_t> bytes(ext.begin(), ext.end());
+    bytes.push_back(0);
+    bytes.resize(words * 4, 0);
+    for (size_t i = 0; i < words; i++) {
+        uint32_t v = 0;
+        std::memcpy(&v, bytes.data() + i * 4, 4);
+        inst.push_back(v);
+    }
+    std::vector<uint32_t> out;
+    out.insert(out.end(), w.begin(), w.begin() + 5);
+    out.insert(out.end(), inst.begin(), inst.end());
+    out.insert(out.end(), w.begin() + 5, w.end());
+    std::vector<uint8_t> res(out.size() * 4);
+    std::memcpy(res.data(), out.data(), res.size());
+    return res;
+}
+
+void test_cache_policy_metadata() {
+    auto compile_blob = [](const std::vector<uint8_t>& blob,
+                           aurora::CompileResult* out) {
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        if (out) *out = lr.result;
+        return lr;
+    };
+    const std::vector<uint8_t> vec = read_file(shader("vecadd.spv"));
+    const std::vector<uint8_t> tex =
+        read_file(shader("texture_sample.frag.spv"));
+    CHECK(!vec.empty() && !tex.empty(), "cache policy shader inputs present");
+    auto check_mem = [](const aurora::CompileResult& cr, uint32_t pol) {
+        if (!cr.ok) return false;
+        int tagged = 0, total = 0;
+        for (uint64_t w : cr.code) {
+            const aurora::aisa::Instr ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_MEM) {
+                const uint8_t op = ins.op_base();
+                if (op == aurora::aisa::mem::LDG ||
+                    op == aurora::aisa::mem::STG ||
+                    op == aurora::aisa::mem::LD ||
+                    op == aurora::aisa::mem::ST ||
+                    op == aurora::aisa::mem::LDG_128 ||
+                    op == aurora::aisa::mem::STG_128) {
+                    total++;
+                    if ((ins.rc & 0x1F) == pol) tagged++;
+                }
+            }
+        }
+        return total > 0 && tagged == total;
+    };
+    auto check_tex = [](const aurora::CompileResult& cr, uint32_t pol) {
+        if (!cr.ok) return false;
+        int tagged = 0, total = 0;
+        for (uint64_t w : cr.code) {
+            const aurora::aisa::Instr ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_TEX) {
+                const uint8_t op = ins.op_base();
+                if (op == aurora::aisa::tex::TEX ||
+                    op == aurora::aisa::tex::TXL ||
+                    op == aurora::aisa::tex::TLD ||
+                    op == aurora::aisa::tex::TEX_GRAD ||
+                    op == aurora::aisa::tex::TEX_CUBE) {
+                    total++;
+                    const uint32_t enc = (ins.sat ? 4u : 0u) |
+                                         (ins.abs_a ? 2u : 0u) |
+                                         (ins.neg_a ? 1u : 0u);
+                    if (enc == pol && !ins.abs_b && !ins.neg_b) tagged++;
+                }
+            }
+        }
+        return total > 0 && tagged == total;
+    };
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=evict_first"), nullptr);
+        CHECK(lr.result.ok, lr.result.error.c_str());
+        CHECK(check_mem(lr.result, 2), "memory instructions carry policy 2");
+        std::printf("  cache_policy: vecadd metadata emits rc=2 on LDG/STG\n");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            tex, "AURORA.cache_policy=no_allocate"), nullptr);
+        CHECK(lr.result.ok, lr.result.error.c_str());
+        CHECK(check_tex(lr.result, 3), "texture instructions carry policy 3");
+        std::printf("  cache_policy: texture metadata emits TEX sideband 3\n");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=2"), nullptr);
+        CHECK(lr.result.ok && check_mem(lr.result, 2),
+              "numeric cache_policy=2 accepted");
+    }
+    {
+        auto lr = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=4"), nullptr);
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("invalid AURORA.cache_policy") !=
+                      std::string::npos,
+              "reserved cache_policy=4 rejected loudly");
+        auto bad = compile_blob(add_source_extension(
+            vec, "AURORA.cache_policy=bogus"), nullptr);
+        CHECK(!bad.result.ok &&
+                  bad.result.error.find("invalid AURORA.cache_policy") !=
+                      std::string::npos,
+              "malformed cache_policy spelling rejected loudly");
+        auto conflict = add_source_extension(
+            add_source_extension(vec, "AURORA.cache_policy=default"),
+            "AURORA.cache_policy=evict_first");
+        auto cf = compile_blob(conflict, nullptr);
+        CHECK(!cf.result.ok &&
+                  cf.result.error.find("conflicting AURORA.cache_policy") !=
+                      std::string::npos,
+              "conflicting cache_policy declarations rejected loudly");
+    }
+    {
+        aurora::CompileResult plain;
+        compile_blob(vec, &plain);
+        int rc_nonzero = 0;
+        for (uint64_t w : plain.code) {
+            const auto ins = aurora::aisa::Instr::decode(w);
+            if (ins.cls == aurora::aisa::CLS_MEM &&
+                (ins.op_base() == aurora::aisa::mem::LDG ||
+                 ins.op_base() == aurora::aisa::mem::STG) &&
+                ins.rc != 0)
+                rc_nonzero++;
+        }
+        CHECK(plain.ok && rc_nonzero == 0,
+              "default shader emits inherit policy (rc=0)");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5077,6 +5215,7 @@ int main() {
     test_sparse_layout();
     test_storage_images();
     test_bda_llvm();
+    test_cache_policy_metadata();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

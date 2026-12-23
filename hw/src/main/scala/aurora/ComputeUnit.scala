@@ -28,6 +28,24 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   val cohInv = if (c.cohIo) io.cohInvalidate.get else false.B
   val l1iHierGlobalFlush =
     if (c.sharedL0iHier) io.sharedL0iL1InvalidateGlobal.get else false.B
+  // S5.4 write-back L1D coordination: kernel-end/coherence/fence flushes must
+  // complete before completion is reported or a GPU-scope fence reaches the
+  // L2, and a new workgroup cannot launch while a dirty flush is running.
+  val wbKernelFlushed = RegInit(false.B)
+  val wbKernelFlushPend = RegInit(false.B)
+  val wbCohPend = RegInit(false.B)
+  val wbCohAckReg = RegInit(false.B)
+  val wbFenceFlushPend = RegInit(false.B)
+  val wbFenceForward = RegInit(false.B)
+  val l1FlushBusyW = if (c.l1WriteBack) l1d.io.flushBusy.get else false.B
+  val l1FlushDoneW = if (c.l1WriteBack) l1d.io.flushDone.get else false.B
+  // `sent` is declared near the completion logic below; forward wire.
+  val sentW = WireDefault(false.B)
+  val wbFlushReqW = if (c.l1WriteBack) {
+    !l1FlushBusyW && !l1FlushDoneW &&
+      (wbCohPend || wbFenceFlushPend ||
+        (core.io.done && !sentW && !wbKernelFlushed))
+  } else false.B
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
   val arb = Module(new CuMemArbiter(c))
@@ -40,7 +58,14 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   var tmuMmuRespOpt: Option[DecoupledIO[MmuResp]] = None
   var tmuMmuStatsOpt: Option[TexMmuStats] = None
 
-  core.io.launch <> io.launch
+  if (c.l1WriteBack) {
+    val l1BlockLaunch = wbKernelFlushPend || l1FlushBusyW
+    core.io.launch.valid := io.launch.valid && !l1BlockLaunch
+    core.io.launch.bits := io.launch.bits
+    io.launch.ready := core.io.launch.ready && !l1BlockLaunch
+  } else {
+    core.io.launch <> io.launch
+  }
   core.io.clockCount := io.clockCount
   core.io.coalesceEn := io.coalesceEn
   core.io.rfCollectorEn := io.rfCollectorEn
@@ -63,7 +88,13 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
   core.io.gpuFenceAck := io.gpuFenceAck
-  io.gpuFenceReq := core.io.gpuFenceReq
+  if (c.l1WriteBack) {
+    // The core's fence request is a short pulse; hold a registered request to
+    // the top until its L2 flush + invalidate acknowledgement returns.
+    io.gpuFenceReq := wbFenceForward
+  } else {
+    io.gpuFenceReq := core.io.gpuFenceReq
+  }
   io.dbg <> core.io.dbg
   core.io.spill <> io.spill
   core.io.ckptReq := io.ckptReq
@@ -284,9 +315,53 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.l1Mem := l1MemCnt
 
   l1d.io.perfClear := io.perfClear
-  l1d.io.flush := io.l1Invalidate || cohInv || core.io.weakLocalFlush
+  if (c.l1WriteBack) {
+    l1d.io.flush := wbFlushReqW
+    if (c.cohIo) {
+      io.cohAck.get := wbCohAckReg
+    }
+    if (c.l1WriteBack) {
+      io.l1WbStats.get := l1d.io.wbStats.get
+    }
+    // Write-back coordination state machine.
+    wbCohAckReg := false.B
+    when(cohInv) { wbCohPend := true.B }
+    when(core.io.gpuFenceReq && !wbFenceForward && !wbFenceFlushPend) {
+      wbFenceFlushPend := true.B
+    }
+    when(core.io.done && !sentW && !wbKernelFlushed && !wbKernelFlushPend &&
+         !l1FlushBusyW) {
+      wbKernelFlushPend := true.B
+    }
+    when(l1FlushDoneW) {
+      when(wbCohPend) {
+        wbCohPend := false.B
+        wbCohAckReg := true.B
+      }
+      when(wbFenceFlushPend) {
+        wbFenceFlushPend := false.B
+        wbFenceForward := true.B
+      }
+      when(wbKernelFlushPend) {
+        wbKernelFlushPend := false.B
+        wbKernelFlushed := true.B
+      }
+    }
+    when(io.gpuFenceAck) {
+      wbFenceForward := false.B
+      wbFenceFlushPend := false.B
+    }
+    when(io.launch.fire || core.io.launch.fire) {
+      wbKernelFlushed := false.B
+    }
+    // Ignore raw l1Invalidate/submission pulse in write-back mode: kernel-end
+    // completion, coherence and fence flushes already write back+invalidate.
+    // (core.weakLocalFlush is only for the separate weakMemory profile.)
+  } else {
+    l1d.io.flush := io.l1Invalidate || cohInv || core.io.weakLocalFlush
+  }
   l1iOpt.foreach(_.io.perfClear := io.perfClear)
-  if (c.cohIo) {
+  if (c.cohIo && !c.l1WriteBack) {
     val cohAckReg = RegInit(false.B)
     cohAckReg := cohInv
     io.cohAck.get := cohAckReg
@@ -617,11 +692,13 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   val curWg = Reg(UInt(32.W))
   val sent = RegInit(false.B)
+  sentW := sent
   when(io.launch.fire) {
     curWg := io.launch.bits.wgId
     sent := false.B
   }
-  io.done.valid := core.io.done && !sent
+  io.done.valid := core.io.done && !sent &&
+    (!c.l1WriteBack.B || (wbKernelFlushed && !wbKernelFlushPend))
   io.done.bits.wgId := curWg
   io.done.bits.fault := core.io.fault
   io.done.bits.faultCode := core.io.faultCode

@@ -69,7 +69,7 @@ class MemControllerIO(c: AuroraConfig) extends Bundle {
     val busy = Bool()
     val refreshActive = Bool()
     val refreshDue = Bool()
-    val queueCount = UInt(3.W)
+    val queueCount = UInt(4.W)
     val openRowMask = UInt(MemCtlConfig.Banks.W)
     val requests = UInt(32.W)
     val rowHits = UInt(32.W)
@@ -86,6 +86,13 @@ class MemControllerIO(c: AuroraConfig) extends Bundle {
     val activeCycles = UInt(32.W)
     val refreshActiveCycles = UInt(32.W)
     val lastAddrLo = UInt(32.W)
+    // G4.2h/S5.1 multi-outstanding evidence (all zero/1 in the single-request
+    // default controller so existing counters and cycle contracts are exact).
+    val maxOutstanding = UInt(4.W)
+    val peakOutstanding = UInt(32.W)
+    val fairnessPicks = UInt(32.W)
+    val reorderedGrants = UInt(32.W)
+    val bankReadyWait = UInt(32.W)
   })
 }
 
@@ -107,11 +114,13 @@ class MemCtlEntry(c: AuroraConfig) extends Bundle {
   * request id. Same-line requests are granted in arrival order; atomics are
   * never reordered against an older queued request to the same line.
   */
-class MemController(c: AuroraConfig) extends Module {
+abstract class MemControllerBase(c: AuroraConfig) extends Module {
+  val io = IO(new MemControllerIO(c))
+}
+
+class MemController(c: AuroraConfig) extends MemControllerBase(c) {
   import MemCtlConfig._
   override def desiredName = "MemController"
-
-  val io = IO(new MemControllerIO(c))
 
   val lineBytes = c.dataBits / 8
   require(lineBytes == LineBytesUpperBound,
@@ -412,7 +421,7 @@ class MemController(c: AuroraConfig) extends Module {
   io.stats.busy := busy
   io.stats.refreshActive := refreshActive
   io.stats.refreshDue := refreshDue
-  io.stats.queueCount := qCount
+  io.stats.queueCount := qCount.pad(4)
   io.stats.openRowMask := openRowValid.asUInt
   io.stats.requests := requests
   io.stats.rowHits := rowHits
@@ -429,4 +438,9 @@ class MemController(c: AuroraConfig) extends Module {
   io.stats.activeCycles := activeCycles
   io.stats.refreshActiveCycles := refreshActiveCycles
   io.stats.lastAddrLo := lastAddrLo
+  io.stats.maxOutstanding := 1.U
+  io.stats.peakOutstanding := Mux(busy, 1.U, 0.U)
+  io.stats.fairnessPicks := 0.U
+  io.stats.reorderedGrants := 0.U
+  io.stats.bankReadyWait := 0.U
 }

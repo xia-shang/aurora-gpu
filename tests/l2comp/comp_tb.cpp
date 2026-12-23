@@ -138,6 +138,10 @@ static Ext ext;
 static bool enable = true, drainStart = false, clearCounters = false;
 static bool cohValid = false, l2CohDone = false;
 static uint64_t cohAddr = 0;
+static bool generalEnable = false;
+static uint32_t globalPolicy = 0;
+static bool metaInject = false, metaFaultClear = false;
+static uint64_t metaInjectAddr = 0;
 
 static void drive() {
   dut->io_enable = enable ? 1 : 0;
@@ -146,6 +150,11 @@ static void drive() {
   dut->io_cohValid = cohValid ? 1 : 0;
   dut->io_cohAddr = cohAddr;
   dut->io_l2CohDone = l2CohDone ? 1 : 0;
+  dut->io_generalEnable = generalEnable ? 1 : 0;
+  dut->io_policy = globalPolicy & 3;
+  dut->io_metaInject = metaInject ? 1 : 0;
+  dut->io_metaInjectAddr = metaInjectAddr;
+  dut->io_metaFaultClear = metaFaultClear ? 1 : 0;
   dut->io_in_resp_ready = 1;
   dut->io_out_req_ready = ext.valid ? 0 : 1;
   dut->io_out_resp_valid = ext.valid ? 1 : 0;
@@ -262,6 +271,8 @@ static void step() {
   cycles++;
   drainStart = false;
   clearCounters = false;
+  metaInject = false;
+  metaFaultClear = false;
 }
 
 static bool waitFor(uint32_t id, int maxCycles = 20000) {
@@ -297,6 +308,11 @@ static void resetDut() {
   cohValid = false;
   l2CohDone = false;
   cohAddr = 0;
+  generalEnable = false;
+  globalPolicy = 0;
+  metaInject = false;
+  metaFaultClear = false;
+  metaInjectAddr = 0;
   for (int i = 0; i < 6; i++) {
     dut->clock = 0;
     dut->eval();
@@ -573,10 +589,145 @@ int main(int argc, char **argv) {
         dut->io_stats_activeCycles == 0,
         "clear counters: resets extension evidence (table state untouched)");
 
+  // ---- 10. S5.5 general class-2 (alternating word pair) compression -----
+  resetDut();
+  generalEnable = true;
+  const uint64_t G = 0x9000;
+  Line alt{};
+  for (int i = 0; i < 16; i++) alt[i] = (i & 1) ? 0x22222222u : 0x11111111u;
+  newPhase();
+  outLog.clear();
+  id = sendWrite(G, alt, ~0ull, 0);
+  check(waitFor(id) && outLog.empty(), "general: alt2 write absorbed");
+  check(dut->io_stats_generalWrites >= 1,
+        "general: generalWrites counter increments");
+  newPhase();
+  outLog.clear();
+  id = sendRead(G, 0);
+  check(waitFor(id) && outLog.empty() && sameLine(resp[id].data, alt),
+        "general: alt2 read hit reconstructs exact line without backing read");
+  check(dut->io_stats_generalReads >= 1,
+        "general: generalReads counter increments");
+
+  // General format disabled: alt2 falls back to ordinary backing write/read.
+  resetDut();
+  generalEnable = false;
+  newPhase();
+  outLog.clear();
+  id = sendWrite(G, alt, ~0ull, 0);
+  check(waitFor(id) && outLog.size() == 1 && outLog[0].write &&
+        dut->io_stats_occupancy == 0,
+        "general off: alt2 write forwards to backing");
+
+  // ---- 11. policy no-allocate fallback ----------------------------------
+  resetDut();
+  generalEnable = true;
+  globalPolicy = 2;  // no-allocate
+  newPhase();
+  outLog.clear();
+  id = sendWrite(G + 0x100, alt, ~0ull, 0);
+  check(waitFor(id) && outLog.size() == 1 && outLog[0].write &&
+        dut->io_stats_occupancy == 0,
+        "policy no-allocate: compressible write falls back to backing");
+  check(dut->io_stats_policyFallbacks >= 1,
+        "policy: policyFallbacks counter");
+  globalPolicy = 0;
+  // Per-request sideband no-allocate (encoding 3) uses the same eligibility
+  // fallback without changing the global policy.
+  newPhase();
+  outLog.clear();
+  id = sendWrite(G + 0x200, alt, ~0ull, 3);
+  check(waitFor(id) && outLog.size() == 1 && outLog[0].write &&
+        outLog[0].policy == 3 && dut->io_stats_occupancy == 0,
+        "policy sideband no-allocate: compressible write forwards to backing");
+  check(dut->io_stats_policyFallbacks >= 2,
+        "policy sideband: policyFallbacks counter");
+
+  // ---- 12. policy evict-first age ---------------------------------------
+  resetDut();
+  generalEnable = true;
+  for (int k = 0; k < 8; k++) {
+    newPhase();
+    id = sendWrite(0xA000 + k * 64, repeat(0x100 + k), ~0ull, 0);
+    check(waitFor(id), "evict-first setup fill");
+  }
+  check(dut->io_stats_occupancy == 8, "evict-first: table full");
+  newPhase();
+  id = sendWrite(0xA000, repeat(0x777), ~0ull, 2);  // evict-first sideband
+  check(waitFor(id), "evict-first: mark entry age");
+  newPhase();
+  outLog.clear();
+  id = sendWrite(0xA800, alt, ~0ull, 0);
+  check(waitFor(id) && outLog.size() == 1 && outLog[0].write &&
+        outLog[0].addr == 0xA000,
+        "evict-first: marked entry chosen as victim on next allocation");
+
+  // ---- 13. corrupt metadata loud fault + fallback ------------------------
+  resetDut();
+  generalEnable = true;
+  const uint64_t C2 = 0xB000;
+  newPhase();
+  id = sendWrite(C2, alt, ~0ull, 0);
+  check(waitFor(id) && dut->io_stats_occupancy == 1,
+        "meta fault setup: compressed line installed");
+  metaInject = true;
+  metaInjectAddr = C2;
+  step();
+  idle(2);
+  newPhase();
+  outLog.clear();
+  id = sendRead(C2, 0);
+  check(waitFor(id), "meta fault: corrupt read completes via backing");
+  check(dut->io_metaFault && dut->io_metaFaults >= 1 &&
+        dut->io_metaFaultCode == 1 && dut->io_metaFaultAddr == C2 &&
+        dut->io_stats_occupancy == 0 && outLog.size() == 1 && !outLog[0].write,
+        "meta fault: loud sticky fault, drop, and backing fallback");
+  metaFaultClear = true;
+  step();
+  check(!dut->io_metaFault, "meta fault: clear drops sticky fault");
+
+  // Corrupt the next store via injection when no live entry matches.
+  metaInject = true;
+  metaInjectAddr = 0xDEAD00;
+  step();
+  newPhase();
+  id = sendWrite(0xB800, repeat(0x55), ~0ull, 0);
+  check(waitFor(id), "meta next-store: installs corrupt metadata entry");
+  newPhase();
+  outLog.clear();
+  id = sendRead(0xB800, 0);
+  check(waitFor(id) && dut->io_metaFaults >= 2 && dut->io_stats_occupancy == 0,
+        "meta next-store: detected on read and dropped");
+
+  // ---- 14. general drain/sync expansion then read ------------------------
+  resetDut();
+  generalEnable = true;
+  newPhase();
+  id = sendWrite(0xC000, alt, ~0ull, 0);
+  check(waitFor(id) && outLog.empty(), "drain general setup");
+  newPhase();
+  outLog.clear();
+  drainStart = true;
+  bool drainDone = false;
+  for (int i = 0; i < 1000; i++) {
+    step();
+    if (dut->io_drainDone) { drainDone = true; break; }
+  }
+  check(drainDone && outLog.size() == 1 && outLog[0].write &&
+        sameLine(outLog[0].data, alt) && dut->io_stats_occupancy == 0,
+        "drain general: full expanded line written and table empty");
+  newPhase();
+  outLog.clear();
+  id = sendRead(0xC000, 0);
+  check(waitFor(id) && resp[id].data == alt,
+        "drain general: backing preserves expanded data");
+
   std::printf("comp-tb summary: cycles=%llu compressed_writes=%u "
               "avoid_writes=%u avoid_rb=%u expansions=%u evictions=%u "
-              "backing_reqs=%u\n",
-              (unsigned long long)cycles, cw, aw, arb, ex, ev, br);
+              "backing_reqs=%u general_w=%u general_r=%u meta_faults=%u\n",
+              (unsigned long long)cycles, cw, aw, arb, ex, ev, br,
+              dut->io_stats_generalWrites, dut->io_stats_generalReads,
+              dut->io_metaFaults);
   if (failures) {
     std::printf("FAIL comp-tb: %d check(s) failed\n", failures);
     delete dut;

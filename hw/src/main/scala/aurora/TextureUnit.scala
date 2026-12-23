@@ -237,6 +237,8 @@ class TexReq(c: AuroraConfig) extends Bundle {
     * signed i32 for TLD, supplied per lane in AISA operand ra+7 when the
     * descriptor's arrayed or volume flag is set.  Ignored otherwise. */
   val layer = Vec(c.lanes, UInt(32.W))
+  /** S5.3 in-instruction cache-policy sideband (validated by SIMT). */
+  val cachePolicy = UInt(3.W)
 }
 
 class TexResp(c: AuroraConfig) extends Bundle {
@@ -252,6 +254,7 @@ class TexResp(c: AuroraConfig) extends Bundle {
 
 class TexCacheReq(c: AuroraConfig) extends Bundle {
   val addr = UInt(c.addrBits.W)
+  val cachePolicy = UInt(3.W)
 }
 
 class TexCacheResp(c: AuroraConfig) extends Bundle {
@@ -349,6 +352,7 @@ class TextureCache(c: AuroraConfig) extends Module {
   val mshrAddr = Reg(Vec(mshrN, UInt(c.addrBits.W)))
   val mshrPend = RegInit(VecInit(Seq.fill(mshrN)(0.U(3.W))))
   val mshrIssued = RegInit(VecInit(Seq.fill(mshrN)(false.B)))
+  val mshrPolicy = RegInit(VecInit(Seq.fill(mshrN)(0.U(3.W))))
   val memOutstanding = RegInit(false.B)
   val outIdx = RegInit(0.U(1.W))
 
@@ -421,6 +425,7 @@ class TextureCache(c: AuroraConfig) extends Module {
       mshrAddr(freeIdx) := reqLine
       mshrPend(freeIdx) := 1.U
       mshrIssued(freeIdx) := false.B
+      mshrPolicy(freeIdx) := io.req.bits.cachePolicy
       // Allocate on the LRU way; a pre-existing valid line is an eviction.
       val allocWay = Mux(vbits(w0) =/= "b1111".U, 0.U,
         Mux(vbits(w1) =/= "b1111".U, 1.U, lru(reqSet)))
@@ -448,7 +453,8 @@ class TextureCache(c: AuroraConfig) extends Module {
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
   io.mem.req.bits.sectorMask := MemSector.full(c)
-  io.mem.req.bits.cachePolicy := 0.U
+  io.mem.req.bits.cachePolicy :=
+    Mux(issueValid, mshrPolicy(issueIdx), 0.U)
   io.mem.resp.ready := memOutstanding
   when(io.mem.req.fire) {
     memOutstanding := true.B
@@ -603,6 +609,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cache = if (!c.sharedL1t) Some(Module(new TextureCache(c))) else None
   val cacheReqValid = WireDefault(false.B)
   val cacheReqAddr = WireDefault(0.U(c.addrBits.W))
+  val cacheReqPolicy = WireDefault(0.U(3.W))
   val cacheRespReady = WireDefault(false.B)
   val cacheReqReady = Wire(Bool())
   val cacheHitValid = Wire(Bool())
@@ -618,6 +625,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     cc.io.perfClear := io.perfClear
     cc.io.req.valid := cacheReqValid
     cc.io.req.bits.addr := cacheReqAddr
+    cc.io.req.bits.cachePolicy := cacheReqPolicy
     cc.io.resp.ready := cacheRespReady
     cc.io.hitBypass := state === sTapAddr || state === sTapCache
     cacheReqReady := cc.io.req.ready
@@ -2058,6 +2066,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sDesc0) {
       cacheReqValid := true.B
       cacheReqAddr := descAddr(addrBits - 1, 6) << 6
+      cacheReqPolicy := reqReg.cachePolicy
       when(cacheReqReady) { state := sDescW0 }
     }
     is(sDescW0) {
@@ -2070,6 +2079,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sDesc1) {
       cacheReqValid := true.B
       cacheReqAddr := (descAddr(addrBits - 1, 6) + 1.U) << 6
+      cacheReqPolicy := reqReg.cachePolicy
       when(cacheReqReady) { state := sDescW1 }
     }
     is(sDescW1) {
@@ -2449,6 +2459,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sTapAddr) {
       cacheReqValid := true.B
       cacheReqAddr := curTapAddr
+      cacheReqPolicy := reqReg.cachePolicy
       when(cacheHitValid) {
         // The common case: a hit is returned combinationally, so a tap costs
         // one cycle instead of a request/response round trip.
@@ -2641,6 +2652,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     when(state === sTapCache) {
       cacheReqValid := true.B
       cacheReqAddr := xlatePaddrNow
+      cacheReqPolicy := reqReg.cachePolicy
       when(cacheHitValid) {
         when(decBad) {
           respFault := true.B
