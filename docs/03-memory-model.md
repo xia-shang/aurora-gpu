@@ -1954,8 +1954,10 @@ the footprint or ending at the mip edge, optional block-aligned
 `bufferRowLength`/`bufferImageHeight` padding, edge blocks copied padded, and
 block-aligned image-to-image subrects); G6.6r.5 below extends the same
 block-aligned partial contract to BC1..BC5. Non-aligned/misaligned/overlapping/
-out-of-range copies are rejected loudly, and compressed 3D volumes remain
-rejected (including all BC 3D volumes). Unsupported hooks: no new host MMIO
+out-of-range copies are rejected loudly; compressed 3D volumes were rejected
+at G6.6r.2/r.4 and **Batch 14 X1** now supports BC1..BC5 + standard-footprint
+ASTC 2D-slice volumes while BC6H/BC7, non-standard/HDR ASTC volumes and
+arrayed/cube compressed volumes remain loud rejects. Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
 
@@ -1970,9 +1972,10 @@ depth-halving mips. Each mip packs `depth_i` z-slices at
 `mip_base + z*slice_size_i` and keep every block-row/column fetch inside the
 validated descriptor extent. Non-standard volume footprints 44..59, reserved
 IDs 60..63, HDR-profile volumes/HDR blocks, dual-plane volume blocks, BC
-volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly;
-G6.6r.5 below adds bounded BC1..BC5 partial copies for 2D/array images while
-BC compressed 3D volumes remain rejected.
+volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly at
+G6.6r.4; **Batch 14 X1** extends the 2D-slice volume contract to BC1..BC5
+(4x4 blocks, 8/16-byte blocks, block grid per slice) and keeps non-standard/HDR
+ASTC, BC6H/BC7 and arrayed/cube compressed volumes loud.
 
 **G6.6r.5 bounded BC1..BC5 block-aligned partial copies.** No new TEX
 descriptor/flag/MMIO word or perf counter is added; the compressed-copy
@@ -1992,7 +1995,8 @@ conversion). Full-mip BC copies keep the existing zero-offset/unpadded
 behavior when requested; non-block-aligned/misaligned offsets, extents or
 strides, buffer-offset misalignment, out-of-range regions, overlaps and
 compressed array layer mismatches reject loudly with no partial mutation. BC
-3D compressed volumes and BC atomics remain unsupported/loud.
+3D compressed volumes were loud at G6.6r.5; **Batch 14 X1** adds supported
+BC1..BC5 2D-slice volumes (BC6H/BC7 and BC atomics remain loud).
 
 **G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
 (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4
@@ -2027,15 +2031,17 @@ converts binary16 to binary32 bit-for-bit (signed zero, subnormals, Inf, NaN
 payloads); the TMU/emulator/RefBackend nearest TEX/TLD output for these formats
 is the resulting F32 bit pattern. The bounded slice accepts only 2D
 single-layer descriptors with nearest filtering, one mip, no sRGB/trilinear/
-compare/anisotropy/array/cube/volume flags and TEX/TLD only; dual-plane blocks,
+compare/anisotropy/array/cube/volume flags and TEX/TEX.GRAD/TLD only; dual-plane blocks,
 bit31 HDR-profile flag on additive IDs, reserved/non-standard formats and
 mip/LOD/aniso/array/cube/volume combinations reject or fault descriptor/block
 code 1 loudly. The RTL widens the internal format register to 8 bits and adds
 `texAstcF16` plus 16-bit per-tap half capture; existing UNORM/sRGB/RGBA8 and
 bit31 HDR-profile-to-UNORM8 paths, default cycle contracts and all TMU/cache
-counters are unchanged. Additive IDs are internal descriptor/test formats, not
-Vulkan `VkFormat` tokens; Vulkan ASTC HDR `*_SFLOAT_BLOCK`, RGBA16F render
-targets and 3D ASTC block footprints remain out of scope.
+counters are unchanged. Additive IDs are internal descriptor IDs; **Batch 14 X1**
+maps the 14 Vulkan ASTC HDR `*_SFLOAT_BLOCK` `VkFormat` tokens 1:1 onto them
+(bounded 2D single-layer/single-mip nearest sampled/transfer; format queries
+and invalid use rejected loudly). RGBA16F render targets and 3D ASTC block
+footprints remain out of scope.
 
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 
@@ -2751,3 +2757,17 @@ Wide (8/16-byte) accesses *are* checked and fault at decode.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.
+
+
+**Batch 14 X1/X2 note.**  The 48-byte TEX descriptor encoding is unchanged.
+Vulkan ASTC HDR `*_SFLOAT_BLOCK` tokens lower to the existing internal RGBA16F
+format IDs 64..77 (2D single-layer/single-mip nearest TEX/TEX.GRAD/TLD) and BC1..BC5
+formats now accept the same 2D-slice compressed-volume layout as standard ASTC
+LDR volumes (per-slice 4x4 block grids, block bytes 8 for BC1/BC4 and 16 for
+BC2/BC3/BC5, depth-halving mips, padded edge blocks, block-aligned partial
+z-slice transfers).  BC6H/BC7/ETC2, HDR-profile/HDR-SFLOAT volumes, non-standard
+ASTC volume footprints, reserved IDs and arrayed/cube compressed volumes remain
+loud rejects.  The X2 matrix closure and X5 cache bandwidth/format-limit
+conformance rows are verification/scoping additions over the same fixed-point
+Q16.16 filter/tap/LOD/compare contract; no MMIO window or block-ABI port was
+added.

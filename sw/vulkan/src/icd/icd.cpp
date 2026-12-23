@@ -1245,53 +1245,113 @@ bool is_astc_image_format(VkFormat format) {
     }
 }
 
+// G6.6r.6/Batch14 X1: the 14 standard 2D ASTC HDR `*_SFLOAT_BLOCK` Vulkan
+// formats map 1:1 onto the bounded internal RGBA16F descriptor format IDs
+// 64..77.  They are sampled/transfer-only 2D single-mip nearest formats.
+bool is_astc_hdr_image_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t astc_hdr_internal_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK: return 64;
+        case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK: return 65;
+        case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK: return 66;
+        case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK: return 67;
+        case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK: return 68;
+        case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK: return 69;
+        case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK: return 70;
+        case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK: return 71;
+        case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK: return 72;
+        case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK: return 73;
+        case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK: return 74;
+        case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK: return 75;
+        case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK: return 76;
+        case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK: return 77;
+        default: return 0;
+    }
+}
+
 bool is_compressed_image_format(VkFormat format) {
-    return is_bc_image_format(format) || is_astc_image_format(format);
+    return is_bc_image_format(format) || is_astc_image_format(format) ||
+           is_astc_hdr_image_format(format);
 }
 
 void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
     switch (format) {
         case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
         case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
             *bw = 4; *bh = 4; return;
         case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
         case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
             *bw = 6; *bh = 6; return;
         case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
         case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
             *bw = 8; *bh = 8; return;
         case VK_FORMAT_ASTC_5x4_UNORM_BLOCK:
         case VK_FORMAT_ASTC_5x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK:
             *bw = 5; *bh = 4; return;
         case VK_FORMAT_ASTC_5x5_UNORM_BLOCK:
         case VK_FORMAT_ASTC_5x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK:
             *bw = 5; *bh = 5; return;
         case VK_FORMAT_ASTC_6x5_UNORM_BLOCK:
         case VK_FORMAT_ASTC_6x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK:
             *bw = 6; *bh = 5; return;
         case VK_FORMAT_ASTC_8x5_UNORM_BLOCK:
         case VK_FORMAT_ASTC_8x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK:
             *bw = 8; *bh = 5; return;
         case VK_FORMAT_ASTC_8x6_UNORM_BLOCK:
         case VK_FORMAT_ASTC_8x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK:
             *bw = 8; *bh = 6; return;
         case VK_FORMAT_ASTC_10x5_UNORM_BLOCK:
         case VK_FORMAT_ASTC_10x5_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK:
             *bw = 10; *bh = 5; return;
         case VK_FORMAT_ASTC_10x6_UNORM_BLOCK:
         case VK_FORMAT_ASTC_10x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK:
             *bw = 10; *bh = 6; return;
         case VK_FORMAT_ASTC_10x8_UNORM_BLOCK:
         case VK_FORMAT_ASTC_10x8_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK:
             *bw = 10; *bh = 8; return;
         case VK_FORMAT_ASTC_10x10_UNORM_BLOCK:
         case VK_FORMAT_ASTC_10x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK:
             *bw = 10; *bh = 10; return;
         case VK_FORMAT_ASTC_12x10_UNORM_BLOCK:
         case VK_FORMAT_ASTC_12x10_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK:
             *bw = 12; *bh = 10; return;
         case VK_FORMAT_ASTC_12x12_UNORM_BLOCK:
         case VK_FORMAT_ASTC_12x12_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK:
             *bw = 12; *bh = 12; return;
         default:
             *bw = 4;
@@ -1301,7 +1361,10 @@ void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
 }
 
 uint32_t compressed_block_bytes(VkFormat format) {
-    return is_astc_image_format(format) ? 16 : bc_block_bytes(format);
+    return (is_astc_image_format(format) ||
+            is_astc_hdr_image_format(format))
+               ? 16
+               : bc_block_bytes(format);
 }
 
 // Bytes on one storage row: pixels are packed 4-byte RGBA8, compressed rows
@@ -1378,7 +1441,8 @@ bool is_shadow_sample_format(VkFormat format) {
 // footprints (internal descriptors 44..59), HDR-profile volumes and ASTC
 // HDR *SFLOAT formats are rejected loudly.
 bool is_volume_image_format(VkFormat format) {
-    if (is_compressed_image_format(format)) return is_astc_image_format(format);
+    if (is_compressed_image_format(format))
+        return is_astc_image_format(format) || is_bc_image_format(format);
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
@@ -1473,6 +1537,7 @@ bool rtl_depth_format(VkFormat format, uint32_t* out) {
 
 bool is_supported_image_format(VkFormat format) {
     return is_sampled_color_format(format) ||
+           is_astc_hdr_image_format(format) ||
            is_integer_sampled_format(format) ||
            is_storage_only_format(format) ||
            is_numeric_color_format(format) || is_shadow_sample_format(format) ||
@@ -1665,6 +1730,15 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         const VkImageUsageFlags allowed =
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         return (usage & ~allowed) == 0;
+    }
+    if (is_astc_hdr_image_format(format)) {
+        // Batch 14 X1: the bounded ASTC HDR RGBA16F surface is a 2D single-mip
+        // nearest sampled/transfer format only.
+        const VkImageUsageFlags hdr_allowed =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return usage != 0 && (usage & ~hdr_allowed) == 0;
     }
     if (is_compressed_image_format(format)) {
         // Compressed images (BC1..BC5 and the bounded ASTC subset) are
@@ -1997,6 +2071,8 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_buffer_device_address", 1},
     {"VK_EXT_multi_draw", 1},
     {"VK_KHR_cooperative_matrix", 2},
+    // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
+    {"VK_EXT_texture_compression_astc_hdr", 1},
 };
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Clustered/partitioned
@@ -3162,6 +3238,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             }
             const bool shadow_image =
                 is_shadow_sample_format(image->info.format);
+            const bool hdr_float_image =
+                is_astc_hdr_image_format(image->info.format);
             const bool compare_on =
                 img.sampler && img.sampler->compare_enable;
             if (compare_on && !shadow_image) {
@@ -3177,10 +3255,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const bool integer_image =
                 is_integer_sampled_format(image->info.format);
             if (!is_sampled_color_format(image->info.format) &&
-                !shadow_image && !integer_image) {
+                !shadow_image && !integer_image && !hdr_float_image) {
                 *error = "sampled image must be RGBA8 UNORM/SRGB/UINT/SINT, "
-                         "BC1/BC2/BC3/BC4/BC5, an ASTC LDR 2D footprint or a shadow "
-                         "R8/R16/D16/D32 format";
+                         "BC1/BC2/BC3/BC4/BC5, an ASTC LDR/HDR RGBA16F 2D "
+                         "footprint or a shadow R8/R16/D16/D32 format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             // The SPIR-V sampled type must match the image format class:
@@ -3254,6 +3332,33 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     bc == VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
                     *error = "non-integer sampled images require a float "
                              "border colour (VK_BORDER_COLOR_FLOAT_*)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            if (hdr_float_image) {
+                if (!img.sampler) {
+                    *error = "ASTC HDR SFLOAT images require a sampler";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->filter != VK_FILTER_NEAREST ||
+                    img.sampler->mipmap_mode !=
+                        VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+                    *error = "ASTC HDR SFLOAT images require nearest "
+                             "filtering and nearest mipmapMode";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->compare_enable ||
+                    img.sampler->max_anisotropy > 1) {
+                    *error = "ASTC HDR SFLOAT images do not support compare "
+                             "or anisotropy";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (image->info.mipLevels != 1 ||
+                    (img.view->mip_levels && img.view->mip_levels != 1) ||
+                    image->info.arrayLayers != 1 ||
+                    img.view->view_type != VK_IMAGE_VIEW_TYPE_2D) {
+                    *error = "ASTC HDR SFLOAT images are bounded to 2D "
+                             "single-layer single-mip views";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
             }
@@ -3459,6 +3564,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 case VK_FORMAT_D32_SFLOAT:
                     format = aurora::abi::TEXTURE_FORMAT_D32_SFLOAT;
+                    break;
+                case VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_6x6_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_8x8_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_5x4_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_5x5_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_6x5_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_8x5_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_8x6_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_10x5_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_10x6_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_10x8_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_10x10_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_12x10_SFLOAT_BLOCK:
+                case VK_FORMAT_ASTC_12x12_SFLOAT_BLOCK:
+                    format = astc_hdr_internal_format(image->info.format);
                     break;
                 default:
                     *error =
@@ -10584,6 +10705,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     } else if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if (is_astc_hdr_image_format(format)) {
+        // Nearest-only bounded HDR RGBA16F surface: no linear-filter feature.
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     } else if (is_compressed_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
@@ -10639,6 +10766,22 @@ vkGetPhysicalDeviceImageFormatProperties(
                  static_cast<int>(format), static_cast<int>(tiling),
                  static_cast<unsigned>(usage));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (is_astc_hdr_image_format(format)) {
+        // 2D single-layer single-mip nearest sampled/transfer only.
+        if (type != VK_IMAGE_TYPE_2D || flags != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: ASTC HDR "
+                     "format %d requires a non-arrayed 2D non-cube image",
+                     static_cast<int>(format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        pImageFormatProperties->maxExtent = {4096, 4096, 1};
+        pImageFormatProperties->maxMipLevels = 1;
+        pImageFormatProperties->maxArrayLayers = 1;
+        pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        pImageFormatProperties->maxResourceSize =
+            image_byte_size(4096, 4096) * 8;
+        return VK_SUCCESS;
     }
     if (volume_query) {
         const VkImageUsageFlags volume_usage =
@@ -10917,6 +11060,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
                 f->conditionalRendering = VK_TRUE;
                 f->inheritedConditionalRendering = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceTextureCompressionASTCHDRFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
+                f->textureCompressionASTC_HDR = VK_TRUE;
                 break;
             }
             default:
@@ -11714,6 +11866,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES:
+                // The bounded 2D nearest ASTC HDR RGBA16F subset is
+                // implemented on both backends; the feature bit is supported.
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceConditionalRenderingFeaturesEXT*>(s);
@@ -12681,9 +12837,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, R32_UINT, "
                   "R32_SINT, R16G16B16A16_SFLOAT, BC1/BC2/BC3 RGBA "
                   "and BC4/BC5, ASTC LDR 2D footprints (4x4..12x12 UNORM/SRGB), "
-                  "D32_SFLOAT, D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); ASTC "
-                  "HDR, R32F, RGBA32F, RGBA16_UINT/SINT and R8/RG8 integer "
-                  "formats are rejected",
+                  "ASTC HDR 2D footprints (4x4..12x12 SFLOAT), D32_SFLOAT, "
+                  "D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); BC6/BC7, "
+                  "non-standard ASTC footprints, R32F, RGBA32F, "
+                  "RGBA16_UINT/SINT and R8/RG8 integer formats are rejected",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -12695,13 +12852,28 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (volume_image && !is_volume_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: 3D images support only uncompressed "
-                  "RGBA8 UNORM/SRGB/UINT/SINT, R8/R16/D16/D32 shadow formats "
-                  "and bounded 2D-slice ASTC standard 2D footprints "
-                  "(4x4..12x12 UNORM/SRGB); format %d rejected: BC/numeric/"
+                  "RGBA8 UNORM/SRGB/UINT/SINT, R8/R16/D16/D32 shadow formats, "
+                  "BC1..BC5 and bounded 2D-slice ASTC standard 2D footprints "
+                  "(4x4..12x12 UNORM/SRGB); format %d rejected: numeric/"
                   "non-standard ASTC/HDR or other formats are not supported "
                   "as volumes",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (is_astc_hdr_image_format(pCreateInfo->format)) {
+        if (volume_image || pCreateInfo->arrayLayers != 1 ||
+            pCreateInfo->mipLevels != 1 ||
+            pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
+            pCreateInfo->flags != 0 || pCreateInfo->extent.depth != 1) {
+            ICD_ERROR("vkCreateImage: ASTC HDR SFLOAT images are bounded to "
+                      "2D single-layer, single-mip, 1x, flags=0 images "
+                      "(format %d, %u layers, %u mips, samples=%d, flags=0x%x)",
+                      static_cast<int>(pCreateInfo->format),
+                      pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
+                      static_cast<int>(pCreateInfo->samples),
+                      static_cast<unsigned>(pCreateInfo->flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     const uint32_t max_depth = aurora::abi::TEXTURE_MAX_DEPTH;
     if (pCreateInfo->extent.width == 0 || pCreateInfo->extent.height == 0 ||
@@ -13108,6 +13280,13 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                                                                : "colour",
                   image_mips, r.baseArrayLayer,
                   static_cast<unsigned>(r.layerCount), image_layers);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (is_astc_hdr_image_format(img->info.format) &&
+        (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D ||
+         r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1)) {
+        ICD_ERROR("vkCreateImageView: ASTC HDR SFLOAT views are bounded to a "
+                  "single 2D layer/mip");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (cube_view || cube_array_view) {
@@ -17282,6 +17461,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->recording = true;
     cb->executable = false;
     cb->pipeline = nullptr;
+    cb->has_dynamic_viewport = false;
+    cb->has_dynamic_scissor = false;
+    cb->active_viewport = VkViewport{};
+    cb->active_scissor = VkRect2D{};
     cb->bound_sets.clear();
     cb->vertex_buffers.clear();
     cb->index_buffer = nullptr;
@@ -17397,6 +17580,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->recording = false;
     cb->executable = false;
     cb->pipeline = nullptr;
+    cb->has_dynamic_viewport = false;
+    cb->has_dynamic_scissor = false;
+    cb->active_viewport = VkViewport{};
+    cb->active_scissor = VkRect2D{};
     cb->bound_sets.clear();
     cb->vertex_buffers.clear();
     cb->index_buffer = nullptr;
@@ -18094,11 +18281,8 @@ bool image_copy_side_valid(const VkImage_T* image,
         return false;
     }
     if (is_compressed_image_format(image->info.format)) {
-        if (volume && !is_astc_image_format(image->info.format)) {
-            ICD_ERROR("%s: region %u %s BC compressed 3D volume copies are "
-                      "not supported", what, index, side);
-            return false;
-        }
+        // Batch 14 X1: BC1..BC5 and standard-footprint ASTC both support
+        // 2D-slice compressed volumes (the block grid repeats per z slice).
         uint32_t bw = 4, bh = 4;
         compressed_block_dims(image->info.format, &bw, &bh);
         // G6.6r.2/G6.6r.5 bounded compressed partial copies (BC1..BC5 and
@@ -18369,12 +18553,8 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             return false;
         }
         if (compressed) {
-            if (volume && !astc_compressed) {
-                ICD_ERROR("%s: region %u BC compressed 3D volume copies are "
-                          "not supported", what, i);
-                return false;
-            }
-            // G6.6r.2/G6.6r.4/G6.6r.5 bounded compressed partial copies
+            (void)astc_compressed;
+            // G6.6r.2/G6.6r.4/G6.6r.5/Batch14 X1 bounded compressed partial copies
             // (BC1..BC5 and ASTC): block-aligned offsets, extents multiple of
             // the block or ending at the mip edge, optional block-aligned
             // padded row/height.  Standard 2D ASTC volumes may also upload

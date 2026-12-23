@@ -1771,13 +1771,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                         "volume IDs 78..91");
                 }
             } else {
-                if (!astc_fmt) {
-                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                                 "TEX 3D BC compressed formats are not "
-                                 "supported (only bounded 2D-slice ASTC "
-                                 "volumes)");
-                }
-                if (!tex::is_astc_volume_format(format)) {
+                if (astc_fmt && !tex::is_astc_volume_format(format)) {
                     return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                                  "TEX ASTC volume footprint " +
                                      std::to_string(format) +
@@ -1789,6 +1783,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  "TEX ASTC HDR profile is not supported for "
                                  "volumes");
                 }
+            }
+            if (!astc_fmt && !tex::is_bc_format(format)) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX volume compressed format " +
+                                 std::to_string(format) + " is not supported");
             }
         }
         if (layer_count_raw < 1 ||
@@ -1891,12 +1890,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             abi::TEXTURE_FLAG_ASTC_HDR;
         if (arrayed || cube || volume || filter != 0 ||
             (flags & bad_flags) != 0 || mips > 1 ||
-            op == aisa::tex::TXL || grad_op || aniso_code != 0 ||
+            op == aisa::tex::TXL || aniso_code != 0 ||
             layer_count_raw != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX ASTC HDR RGBA16F needs nearest filtering, one "
-                         "mip level, 2D TEX/TLD only and no sRGB/compare/"
-                         "aniso/profile/array/cube flags");
+                         "mip level, 2D TEX/TEX.GRAD/TLD only and no "
+                         "sRGB/compare/aniso/profile/array/cube flags");
         }
     }
     if (mip_stride != 0 && (mip_stride % 4) != 0) {

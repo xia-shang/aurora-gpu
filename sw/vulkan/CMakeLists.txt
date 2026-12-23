@@ -1279,6 +1279,12 @@ add_test(NAME indirect_negative_host COMMAND test_indirect negative)
 add_test(NAME indirect_compute_negative_host
   COMMAND test_indirect compute-negative)
 
+# Batch 14 X5: format/limit feature-query conformance matrix (host/ICD).
+add_executable(test_conformance tests/test_conformance.cpp)
+target_include_directories(test_conformance PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_conformance PRIVATE vulkan_aurora)
+add_test(NAME conformance_host COMMAND test_conformance)
+
 add_executable(test_dispatch3d tests/test_dispatch3d.cpp)
 target_include_directories(test_dispatch3d PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_dispatch3d PRIVATE vulkan_aurora)
@@ -1474,6 +1480,9 @@ set_tests_properties(texture_anisotropy_host PROPERTIES
 add_test(NAME texture_astc_host COMMAND test_textures)
 set_tests_properties(texture_astc_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ASTC_ONLY=1")
+add_test(NAME texture_astc_hdr_host COMMAND test_textures)
+set_tests_properties(texture_astc_hdr_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ASTC_HDR_ONLY=1")
 # G6.6j: bounded 2D array textures (arrayLayers, 2D_ARRAY views, per-layer
 # transfer copies and mip staging, layer selection, compute fetch, negative
 # matrix).
@@ -3216,7 +3225,7 @@ if(Python3_Interpreter_FOUND)
                        indexed_rtl earlyz_rtl hiz_rtl earlyz_stencil_rtl
                        hiz_multi_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl sample_shading_rtl rop_v2_rtl mrt_rtl
-                       mrt_msaa_rtl indirect_rtl PROPERTIES
+                       mrt_msaa_rtl indirect_rtl dynamic_state_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
@@ -3300,6 +3309,12 @@ if(Python3_Interpreter_FOUND)
   # configuration rejection, standalone directed/randomized slice bench, and
   # the raw full-RTL differential (two warps rotating through all four requester
   # slots; skip 77 when the opt-in simulator is absent).
+  # Batch 14 X5: deterministic TextureCache efficiency/bandwidth stress.
+  add_test(NAME texture_cache_bandwidth_rtl
+    COMMAND "${AURORA_ROOT}/tests/tmu/run_bw.sh")
+  set_tests_properties(texture_cache_bandwidth_rtl PROPERTIES
+    TIMEOUT 1800
+    RUN_SERIAL TRUE)
   add_test(NAME texture_tmu_slices_config
     COMMAND "${AURORA_ROOT}/scripts/sbt.sh" hw
             "testOnly aurora.TmuSliceSpec")
@@ -3447,6 +3462,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/astc_rtl")
   set_tests_properties(texture_astc_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # Batch 14 X1: bounded Vulkan ASTC HDR SFLOAT 2D surface (format queries,
+  # transfer/readback, nearest draw, loud negative matrix) on RefBackend vs RTL.
+  add_test(NAME texture_astc_hdr_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_astc_hdr_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/astc_hdr_rtl")
+  set_tests_properties(texture_astc_hdr_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
