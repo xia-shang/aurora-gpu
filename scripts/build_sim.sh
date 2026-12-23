@@ -65,6 +65,11 @@
 # build/obj_dir_atspr/aurora_sim (separate profile; implies the shared MMU and
 # device-TLB invalidation hierarchy it coordinates with; default unchanged and
 # ATSPRI_CTL resets clear).
+# AURORA_VAIOMMU=1 builds the opt-in G4.4.4d 48-bit/four-level Vaiommu,
+# hardware A/D, nested two-stage, scanout and extended ATS/PRI transport
+# profile into build/rtl-vaiommu, build/rtl-blocks-vaiommu and
+# build/obj_dir_vaiommu/aurora_sim (separate profile; implies sharedMMU,
+# tlbInvalidation and atsPri; default unchanged and VAIOMMU/ATSPRI reset off).
 # AURORA_COH_IO=1 builds the opt-in G4.4.4a bounded cross-engine coherent I/O
 # invalidation and fence broadcast coordinator into build/rtl-cohio,
 # build/rtl-blocks-cohio and build/obj_dir_cohio/aurora_sim (default
@@ -194,6 +199,11 @@ esac
 case "${AURORA_ATS_PRI:-0}" in
   1|true|TRUE|yes|YES) ATS_PRI=1; export AURORA_ATS_PRI=1 ;;
   *) ATS_PRI=0 ;;
+esac
+VAI_MMU=0
+case "${AURORA_VAIOMMU:-0}" in
+  1|true|TRUE|yes|YES) VAI_MMU=1; export AURORA_VAIOMMU=1 ;;
+  *) VAI_MMU=0 ;;
 esac
 # A3.2 opt-in scalar/uniform datapath and scalar export bus profile. It is a
 # separate opt-in build (own rtl/blocks/obj directories) so the default build
@@ -401,6 +411,10 @@ if [[ "$ATS_PRI" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" 
   echo "build_sim.sh: AURORA_ATS_PRI is a separate opt-in build profile (it implies the shared MMU and TLB invalidation hierarchy); do not combine it with other opt-in profiles" >&2
   exit 2
 fi
+if [[ "$VAI_MMU" == 1 && ( "$ATS_PRI" == 1 || "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$L1_X_PROFILE" == 1 || "$WEAK_MEM" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_SECTOR_FILL:-0}" == true || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == true || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == true || "${AURORA_L2_QOS:-0}" == 1 || "${AURORA_L2_QOS:-0}" == true) ]]; then
+  echo "build_sim.sh: AURORA_VAIOMMU is a separate opt-in build profile (it implies shared MMU, TLB invalidation and ATS/PRI page-request/transport); do not combine it with other opt-in profiles" >&2
+  exit 2
+fi
 if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$RF_PROFILE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SHARED_L0I" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1  || "$TEX_MMU" == 1) ]]; then
   echo "build_sim.sh: AURORA_SCALAR_EXPORT is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/RF/TLB_INV/COH_IO/TMU profiles" >&2
   exit 2
@@ -438,7 +452,17 @@ if [[ "$WEAK_MEM" == 1 ]]; then
   # RTL/block/object directories so the default build and every checked-in
   # cycle/ABI contract are untouched.
 fi
-if [[ "$ATS_PRI" == 1 ]]; then
+if [[ "$VAI_MMU" == 1 ]]; then
+  # G4.4.4d opt-in 48-bit/four-level Vaiommu + hardware A/D + nested two-stage
+  # + scanout + extended ATS/PRI transport in its own directories.
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-vaiommu}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_vaiommu}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-vaiommu}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+elif [[ "$ATS_PRI" == 1 ]]; then
   # G4.4.4c opt-in bounded ATS/PRI page-request/invalidation service in its
   # own RTL/block/object directories so the default build and every checked-in
   # cycle/ABI contract are untouched.

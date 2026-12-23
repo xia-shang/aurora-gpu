@@ -1986,6 +1986,41 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G4.4.4d 48-bit/four-level Vaiommu, hardware A/D, nested two-stage and
+  # scanout directed Verilator/model differential. Skips (77) without Verilator.
+  add_test(NAME vaiommu_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/vaiommu/run_vaiommu.py"
+            --skip-if-missing)
+  set_tests_properties(vaiommu_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4d extended ATS/PRI transport/response queue/abort differential.
+  add_test(NAME atspri_vai_unit
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/vaiommu/run_atspri_vai.py"
+            --skip-if-missing)
+  set_tests_properties(atspri_vai_unit PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800)
+  # G4.4.4d full-RTL window/integration check (default build verifies the free
+  # window reads zero/ignores writes; opt-in build verifies CAP/Sv48/A-D/
+  # scanout/fence through the top memory arbiter).
+  add_test(NAME vaiommu_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_vaiommu_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(vaiommu_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME vaiommu_opt_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_vaiommu_sim.py"
+            --sim "${AURORA_ROOT}/build/obj_dir_vaiommu/aurora_sim"
+            --skip-if-missing)
+  set_tests_properties(vaiommu_opt_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 900
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G4.4.4a bounded cross-engine coherent I/O invalidation/fence coordinator
   # directed Verilator bench (`CohIoCoordinator`): host window, ordered
   # CP/CU/MCU/DMA acks, L2 writeback flush ordering, stale epochs,

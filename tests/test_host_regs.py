@@ -2069,6 +2069,24 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ATSPRI_LAST_FAULT": "ATSPRI_LAST_FAULT",
             "REG_ATSPRI_IRQ": "ATSPRI_IRQ",
             "REG_ATSPRI_END": "ATSPRI_END",
+            "REG_VAIOMMU_BASE": "VAIOMMU_BASE",
+            "REG_VAIOMMU_CAP": "VAIOMMU_CAP",
+            "REG_VAIOMMU_CTL": "VAIOMMU_CTL",
+            "REG_VAIOMMU_CMD": "VAIOMMU_CMD",
+            "REG_VAIOMMU_DESC": "VAIOMMU_DESC",
+            "REG_VAIOMMU_VA_LO": "VAIOMMU_VA_LO",
+            "REG_VAIOMMU_VA_HI": "VAIOMMU_VA_HI",
+            "REG_VAIOMMU_SATP1_LO": "VAIOMMU_SATP1_LO",
+            "REG_VAIOMMU_SATP1_HI": "VAIOMMU_SATP1_HI",
+            "REG_VAIOMMU_SATP2_LO": "VAIOMMU_SATP2_LO",
+            "REG_VAIOMMU_SATP2_HI": "VAIOMMU_SATP2_HI",
+            "REG_VAIOMMU_CFG": "VAIOMMU_CFG",
+            "REG_VAIOMMU_RANGE": "VAIOMMU_RANGE",
+            "REG_VAIOMMU_STATUS": "VAIOMMU_STATUS",
+            "REG_VAIOMMU_RESULT_LO": "VAIOMMU_RESULT_LO",
+            "REG_VAIOMMU_GPA_LO": "VAIOMMU_GPA_LO",
+            "REG_VAIOMMU_DIAG": "VAIOMMU_DIAG",
+            "REG_VAIOMMU_END": "VAIOMMU_END",
             "REG_L0I_SHARED_BASE": "L0I_SHARED_BASE",
             "REG_L0I_SHARED_CTL": "L0I_SHARED_CTL",
             "REG_L0I_SHARED_CAPACITY": "L0I_SHARED_CAPACITY",
@@ -2657,6 +2675,29 @@ class TestHostMmioWindows(unittest.TestCase):
             self.assertFalse(win & set(range(lo, hi)),
                              f"TEX_MMU window overlaps {name}")
 
+
+    def test_vaiommu_window_disjoint(self):
+        # G4.4.4d opt-in 48-bit/four-level VA, hardware A/D, nested two-stage
+        # and scanout translation window uses the free disjoint reservation
+        # 0x2a80..0x2abf (16 words, end 0x2ac0).
+        win = set(self.window("VAIOMMU_BASE", "VAIOMMU_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["VAIOMMU_BASE"], 0x2A80)
+        self.assertEqual(self.regs["VAIOMMU_CAP"], 0x2A80)
+        self.assertEqual(self.regs["VAIOMMU_DIAG"], 0x2ABC)
+        self.assertEqual(self.regs["VAIOMMU_END"], 0x2AC0)
+        self.assertEqual(self.regs["VAIOMMU_CAP_VALUE"], 0x014040FF)
+        for name, addr in self.regs.items():
+            if name.startswith("VAIOMMU_") or name.endswith("_END") or                     name.endswith("_VALUE"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps VAIOMMU window")
+        for name, block in {
+            "ATSPRI": set(self.window("ATSPRI_BASE", "ATSPRI_END")),
+            "TS_MMU": set(self.window("TS_MMU_BASE", "TS_MMU_END")),
+            "DTLB": set(self.window("DTLB_BASE", "DTLB_END")),
+            "SH_MMU": set(self.window("SH_MMU_BASE", "SH_MMU_END")),
+        }.items():
+            self.assertFalse(win & block, f"VAIOMMU overlaps {name}")
 
     def test_l1_line128_reuses_existing_windows(self):
         # G4.2g.4 opt-in 128 B L1D line mode reports geometry/evidence through

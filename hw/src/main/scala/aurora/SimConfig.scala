@@ -120,7 +120,9 @@ object SimConfig {
       .exists(v => v == "1" || v == "true" || v == "TRUE")
     val simTexMmu = sys.env.get("AURORA_TEX_MMU")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu ||
+    val simVaiommu = sys.env.get("AURORA_VAIOMMU")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simUseMmu = simSharedMmu || simMcuSharedMmu || simTexMmu || simVaiommu ||
       sys.env.get("AURORA_ATS_PRI")
       .exists(v => v == "1" || v == "true" || v == "TRUE") ||
       sys.env.get("AURORA_USE_MMU")
@@ -208,11 +210,12 @@ object SimConfig {
       rfBanks = simRfBanks, operandCollectorEntries = simRfCollectorEntries,
       scalarExport = simScalarExport,
       useMmu = simUseMmu,
-      sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri,
+      sharedMmu = simSharedMmu || simMcuSharedMmu || simAtsPri || simVaiommu,
       mcuSharedMmu = simMcuSharedMmu,
       textureMmu = simTexMmu,
-      tlbInvalidation = simTlbInv || simAtsPri,
-      atsPri = simAtsPri,
+      tlbInvalidation = simTlbInv || simAtsPri || simVaiommu,
+      atsPri = simAtsPri || simVaiommu,
+      vaiommu = simVaiommu,
       cohIo = simCohIo,
       weakMemory = simWeakMem,
       ropWide = simRopWide,
