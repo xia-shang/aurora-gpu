@@ -818,7 +818,7 @@ bench below. Evidence on the block-flow build:
 |---|---|---|
 | Chisel compile | `scripts/sbt.sh hw compile` | pass |
 | Module partition / port ABI | `python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv --block …/L2.sv --block …/GpuMcu.sv --block …/CP.sv --block …/ROP.sv --block …/CU.sv --monolithic hw/build/rtl-monolithic/AuroraTop.sv` | pass: current default ABI `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`, every instance fully name-connected, no duplicate modules, all five monolithic tables match (historical pilot port counts 76/147/179/35/121 retained in history) |
-| Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (Verilator wall 519.755 s; 75 modules; 339 C++ files; full RC1 metrics in `docs/06` §12) |
+| Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (Verilator wall 519.755 s; 75 modules; 339 C++ files; pre-merge fresh-baseline RC1 metrics in `docs/06` §13; merged fresh rebuild blocked by shared-lock queue) |
 | L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 9 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc, l2_zero), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark/compression as expected |
 | L2 unit bench (MSHRs, hit-under-miss, flush/invalidate, coherence, atomics) | `tests/l2/run.sh` | **PASS**: 44 checks, cycle-identical 349 cycles |
 | Atomics | `python3 tests/run_atomics_sim.py` | **PASS**: 1 344 words match the emulator (RTL 3 066 cycles) |
@@ -848,8 +848,8 @@ the regenerated CU block and fresh-build evidence are recorded in
 `docs/06-verification.md` §9.
 
 Not re-run in this batch, and why: the Vulkan CTest matrix
-(currently 249 configured entries / 151 `SKIP_RETURN_CODE` rows with
-`AURORA_SIM` configured; see `docs/06-verification.md` §12 for the RC
+(currently 270 configured entries / 161 `SKIP_RETURN_CODE` rows with
+`AURORA_SIM` configured; see `docs/06-verification.md` §13 for the RC
 regression evidence) and the `tests/graphics/run_triangle.py` render (a
 128x128 triangle needs over a million modelled cycles in this model, tens of
 minutes). Both exercise the

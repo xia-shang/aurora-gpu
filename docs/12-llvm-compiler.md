@@ -626,7 +626,7 @@ the bounded 64-bit integer slice).
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 249 configured entries / 151 SKIP_RETURN_CODE rows
+ctest --test-dir build/vulkan --output-on-failure        # 270 configured entries / 161 SKIP_RETURN_CODE rows
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -781,8 +781,8 @@ G2.4 evidence run (commands and results recorded together):
 `graphics_breadth_sim` 679.0 s, all pass; this increment adds `storage_images`
 (host) and `storage_images_rtl` (2,025 cycles, exact bytes).
 `PYTHONPATH=sw python3 -m unittest discover -s tests` was **457 tests OK,
-5 skipped** at that historical G2.4 snapshot (current authority: **1,134
-tests / 5 skipped OK** and non-legacy **1,105** in `docs/06` §12);
+5 skipped** at that historical G2.4 snapshot (current authority: **1,252
+tests / 5 skipped OK** and non-legacy **1,223** in `docs/06` §13);
 `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.
@@ -882,8 +882,8 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (currently 249 configured
-  entries / 151 `SKIP_RETURN_CODE` rows with `AURORA_SIM` configured; the
+- Existing Vulkan loader/CTest suite stays green (currently 270 configured
+  entries / 161 `SKIP_RETURN_CODE` rows with `AURORA_SIM` configured; the
   optional simulator/special-build/CTS rows skip when their prerequisite is
   absent).
 - Every new ISA instruction or ABI change introduced for the backend must first

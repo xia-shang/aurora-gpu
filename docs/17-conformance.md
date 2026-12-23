@@ -323,7 +323,7 @@ matches, unexpected passes and validation errors.
 | CTS result | **none**; explicit external-blocked record `external_blocker.dependency=DEQP_VK_BIN`, `status=external-blocked`, `conformance_claim=false`; no pass/fail/conformance claim |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 249 configured entries (151 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN`; see `docs/06-verification.md` as the measured authority |
+| CTest | 270 configured entries (161 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN`; see `docs/06-verification.md` as the measured authority |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |

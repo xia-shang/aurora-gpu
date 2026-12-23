@@ -96,7 +96,7 @@ Authority for the sources of truth:
 | Pass criteria | Every matrix cell PASS or a filed, tracked failure; no hang, no dropped interrupt, no context leak; reset recovers each injected hang. |
 | Can validate | Integration, firmware/hardware ABI, boot/reset, UMA data flow, context isolation, system-level memory model, preemption latency. |
 | Cannot validate | Timing closure, clock frequency, area/power, analog/DRAM PHY, long-term silicon effects. |
-| Current status | Default contracts pass (vecadd **1,018** / saxpy **6,138** / shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles / `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles) with the fresh default build and standalone benches recorded in `docs/06` §12. A bounded deterministic SoC V2 matrix (`tests/soc/run_matrix.py`, 14 rows in `docs/soc.md` §8.1 and `docs/06` §11) drives full-system Verilator `AuroraSoC` with real RV32I firmware for legacy MMIO/ring/triangle fallback, UMA/DRAM shared buffers, Sv39 remap + data/fetch faults + ASID/2-warp, multi-context CP rings with per-context page tables, fault/hang/CU/page-fault isolation, per-context reset recovery and L2 coherent invalidate/repair, mid-grid CP preemption/cursor restore, GPU MCU firmware download/boot + mailbox + CP ownership handoff/handback, `soak-board`, and scripted fault-injection/recovery rows (L2 ECC/scrub/coherence, CP/descriptor/CP-VM/CU, MCU boot/mailbox/update, async DMA, device IOMMU), each ending in a clean legacy rerun with exact cycle/word/fault checks. MISSING: arbitrary hardware fault-injection matrix (AXI bus-error channel, CPU trap/ECC, general queue-overflow), wider system workloads (coalescer/cube/texture/MSAA), 24 h hardware soak and FPGA/board evidence; the SoC memory model remains flat SRAM plus flat UMA/DRAM with maintenance-based coherence. |
+| Current status | Checked-in default contracts are vecadd **1,018** / saxpy **6,138** / shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles / `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles. The pre-merge fresh default build and standalone benches are recorded in `docs/06` §13; the merged-base fresh default/SoC rebuild remained blocked by the shared build-lock queue and is recorded as an honest gap in §13 (no merged fresh-build claim). A bounded deterministic SoC V2 matrix (`tests/soc/run_matrix.py`, 14 rows in `docs/soc.md` §8.1 and `docs/06` §11) drives full-system Verilator `AuroraSoC` with real RV32I firmware for legacy MMIO/ring/triangle fallback, UMA/DRAM shared buffers, Sv39 remap + data/fetch faults + ASID/2-warp, multi-context CP rings with per-context page tables, fault/hang/CU/page-fault isolation, per-context reset recovery and L2 coherent invalidate/repair, mid-grid CP preemption/cursor restore, GPU MCU firmware download/boot + mailbox + CP ownership handoff/handback, `soak-board`, and scripted fault-injection/recovery rows (L2 ECC/scrub/coherence, CP/descriptor/CP-VM/CU, MCU boot/mailbox/update, async DMA, device IOMMU), each ending in a clean legacy rerun with exact cycle/word/fault checks. MISSING: arbitrary hardware fault-injection matrix (AXI bus-error channel, CPU trap/ECC, general queue-overflow), wider system workloads (coalescer/cube/texture/MSAA), 24 h hardware soak and FPGA/board evidence; the SoC memory model remains flat SRAM plus flat UMA/DRAM with maintenance-based coherence. |
 
 ### V3 — Calibrated gem5 timing model
 
@@ -142,7 +142,7 @@ This table is the verification gate around it.
 | Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id). |
 | Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the graphics and compute paths. |
 | Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-workload performance, display/swapchain behaviour. |
-| Current status | Harness and tracked selection exist, but no CTS run: `tests/cts/run_cts.py` runs 43 tracked exact dEQP-VK cases (22 host, 21 sim) against a user-supplied `DEQP_VK_BIN` and SKIPs (exit 77) without it; the self-test uses a fake dEQP stub. The configured Vulkan CTest matrix has 249 entries (151 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured; optional simulator/special-build/`DEQP_VK_BIN` rows still skip), including `cts_deqp_api`; the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); no performance claim. |
+| Current status | Harness and tracked selection exist, but no CTS run: `tests/cts/run_cts.py` runs 43 tracked exact dEQP-VK cases (22 host, 21 sim) against a user-supplied `DEQP_VK_BIN` and SKIPs (exit 77) without it; the self-test uses a fake dEQP stub. The configured Vulkan CTest matrix has 270 entries (161 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured; optional simulator/special-build/`DEQP_VK_BIN` rows still skip), including `cts_deqp_api`; the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); no performance claim. |
 
 ## 3. Cross-cutting methods
 
@@ -255,26 +255,26 @@ verdict: each phase re-runs the gates it depends on at its own revision.
 
 **As of the Batch-15 release-candidate verification revision.** Fresh
 measurements, exact commands, counts and owned files live in
-[`06-verification.md`](06-verification.md) §12 (RC1–RC5) and the per-feature
-evidence rows in §9. The Python suite is **1,134 tests / 5 skipped, OK**; the
-non-legacy release-gate denominator is **1,105 tests, 0 skipped** (the legacy
+[`06-verification.md`](06-verification.md) §13 (RC1–RC5) and the per-feature
+evidence rows in §9. The Python suite is **1,252 tests / 5 skipped, OK**; the
+non-legacy release-gate denominator is **1,223 tests, 0 skipped** (the legacy
 accelerator model module is excluded). The configured Vulkan CTest
-matrix has **249 entries with 151 `SKIP_RETURN_CODE` properties** when
+matrix has **270 entries with 161 `SKIP_RETURN_CODE` properties** when
 `AURORA_SIM` is configured; optional simulator/special-build/LLVM/CTS rows
 still skip when their prerequisite is absent. A SKIP is not a pass. The §9
-rows and §12 RC evidence are the measured authority; the G0 seed history is
+rows and §13 RC evidence are the measured authority; the G0 seed history is
 in [`15-g0-baseline.md`](15-g0-baseline.md).
 
 ### 5.0 Current snapshot
 
 | Item | Current value |
 |---|---|
-| Code base | master `632fc00` (post-batch-13) + Batch-15 RC verification/cleanup branch |
+| Code base | master `bb11b05` (post-batch-14) merged into `feature/rcverify` at `d4abc1e` + Batch-15 RC verification/cleanup |
 | Submodules | gem5 `fed0e07e930fecf1e73dce94dd44e69a5bf70c46`; picorv32 `ef203c2b0a3fb793280f5114941416c425c5b461` |
 | Toolchain | JDK 21, sbt 1.10.7, Chisel 6.7.0, Verilator 5.032, g++ 15.2, Python 3.12+ (`docs/08-build.md` §1) |
 | Verilator config | default `numCU=1`, `warpsPerCU=2`, accelerator unit disabled, 4-way L2, serial ROP; SoC adds `useMmu=true`; 256 MiB flat image, 512-bit ports, 4-cycle abstract latency |
-| Python suite | **1,134 tests, 5 skipped, OK**; non-legacy release-gate **1,105 tests, 0 skipped, OK** |
-| Vulkan CTest | **249 configured rows / 151 `SKIP_RETURN_CODE` properties** with `AURORA_SIM` configured; RC host/targeted-RTL results are in `docs/06` §12 |
+| Python suite | **1,252 tests, 5 skipped, OK**; non-legacy release-gate **1,223 tests, 0 skipped, OK** |
+| Vulkan CTest | **270 configured rows / 161 `SKIP_RETURN_CODE` properties** with `AURORA_SIM` configured; merged RC host results and triaged failures are in `docs/06` §13 |
 | gem5 gate | L0 32 architecture vectors; offline v1–v6 timing models; no full gem5 cache-event/correctness integration claim |
 | Claim status | **partial verification only**; no performance, conformance or total-system claim |
 
@@ -299,8 +299,8 @@ timing result exists.
 
 | Area | Evidence | Level | Honest limits |
 |---|---|---|---|
-| Python assembler/emulator/ISA | **1,134 tests / 5 skipped OK**; release-gate **1,105 / 0 skipped**; `docs/06` §9/§12 | V0 | Emulator vs independent model, not RTL; 5 skips are in the legacy accelerator module and excluded from the release denominator |
-| RTL compute: vecadd | **1,018 cycles**; C[0..31]=0..31; `STATUS.done` (`docs/06` §9/§12) | V2 (partial) | One fixed default config, directed kernel |
+| Python assembler/emulator/ISA | **1,252 tests / 5 skipped OK**; release-gate **1,223 / 0 skipped**; `docs/06` §9/§13 | V0 | Emulator vs independent model, not RTL; 5 skips are in the legacy accelerator module and excluded from the release denominator |
+| RTL compute: vecadd | **1,018 cycles**; C[0..31]=0..31; `STATUS.done` (pre-merge fresh baseline in `docs/06` §9/§13; merged fresh rebuild blocked) | V2 (partial) | One fixed default config, directed kernel |
 | RTL atomics | `atomic_sum` **3,066 cycles**, 1,344/1,344 words vs emulator; 64-bit global/shared atomics too | V2 (partial) | Non-atomic 64-bit slice and bounded SoC atomicity; no general 128-bit/full weak model |
 | RTL coalescer | 10 kernels byte-identical (coalesced vs serialised), including 64-bit same-word and 128-bit contiguous cases | V1/V2 (partial) | 4-byte-aligned groups and bounded 64-bit coalescing; no unaligned/byte/half coalescing |
 | RTL graphics | RTL triangle/cube/textured demos, TEX/TLD differential, MSAA/early-Z/Hi-Z, render-pass secondary/subpasses, bounded ROP breadth, bounded RTL texture formats; host/RefBackend and RTL rows in `docs/06` §9 and CTest | V2 (partial) | Full geometry/tessellation/ray tracing, production 4–8 px/cycle throughput and complete compressed texture breadth remain deferred |
@@ -308,7 +308,7 @@ timing result exists.
 | GPU MCU | `--mcu-test` and directed A2c/A2d/A2e/A2g/G74/NVM/power-fail rows; SoC MCU boot/mailbox/ownership/fault rows; firmware 14,788 B / SHA-256 `4ea36f5b...c33370` | V1/V2 (partial) | Functional control plane, bounded device IOMMU, persistent-register NVM/power model; no hardware root of trust/flash controller/MPU |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by offline timing increments |
 | gem5 calibrated timing | v2/v3 fit & held-out, v4 offline breadth, v5 structural event hierarchy, v5-coherence/v6 event-queue/replay (`docs/10` §§5.4–5.9) | V3 **L1 (v2/v3) + offline v4/v5/v6 models** | No full gem5 cache-event/Ruby integration, no calibrated DRAM protocol/PHY, no generalization claim; v1 snapshot tables retained |
-| Vulkan CTest | **249 configured entries / 151 `SKIP_RETURN_CODE` properties** with `AURORA_SIM`; RC host/selected-RTL results in `docs/06` §12; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` | V5 (partial) | API subset, host graphics/RefBackend + bounded RTL compute/graphics/TMU; long full-RTL CTest rows and real CTS remain gaps |
+| Vulkan CTest | **270 configured entries / 161 `SKIP_RETURN_CODE` properties** with `AURORA_SIM`; merged RC host results and triaged failures in `docs/06` §13; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` | V5 (partial) | API subset, host graphics/RefBackend + bounded RTL compute/graphics/TMU; long full-RTL CTest rows and real CTS remain gaps |
 | SoC | Bounded 14-row full-system Verilator matrix: 8 G8.3a integration rows + 4 G8.3b scripted fault rows + `soak-board` + `fault-iommu`; `tests/soc/run_soak.py` deterministic multi-iteration proxy | V2 (partial) | 4 MiB SRAM + 16 MiB flat UMA/DRAM stand-in with maintenance coherence; scripted MMIO/descriptor fault injection only; no arbitrary hardware/AXI bus-error injection, 24 h hardware soak, FPGA or CTS |
 
 ### 5.2 Not verified today

@@ -1,8 +1,8 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (1169 tests, 5 skipped); the Verilator harness runs
+green (1252 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 262 CTest entries (155 `SKIP_RETURN_CODE` properties with
+the Vulkan suite has 270 CTest entries (161 `SKIP_RETURN_CODE` properties with
 `AURORA_SIM` configured; optional simulator/special-build/LLVM or `DEQP_VK_BIN`
 rows still skip), including the three G6.6q.3 shared-L0 config/unit/raw rows and
 the five G6.6q.4a/q.4c shared-L0I config/unit/raw/window/hierarchy rows,
@@ -41,7 +41,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 
 
 
-| Python unit/ISA tests | 1169, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 1252, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench, A1b packet bench, A1c engine/WAIT_OTHER phases and A5d.2 physical overlap bench), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), A3.4a multi-scheduler warp-shell `SchedulerShellSpec` + `tests/sched/` standalone reference-model bench (plus full-RTL `tests/run_sched_shell_sim.py`), G3.2/G3.1b banked RF/operand-collector `tests/rf/` (plus full-RTL `tests/run_rf_sim.py`), G3.5 L1D v2 (`tests/l1/`), L1I v2 (`tests/l1i/`) and G3.5d sector-fill L1D/L2 (`tests/sector/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, A1b packet ring, A1c graphics/compute engine + kernel-ring control tests, opt-in A5d.2 graphics/compute physical overlap/hazard differential (`tests/run_a5d2_overlap_sim.py`), SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
@@ -51,7 +51,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 
 
 
-| Vulkan tests | 262 CTest entries (155 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured; optional simulators/special builds/LLVM or `DEQP_VK_BIN` still skip); A3.4a opt-in bounded multi-scheduler warp shell (`AURORA_SCHEDULERS=2|4`, config/unit/full-RTL rows, no new MMIO window); G5.xb bounded RTL SimBackend/narrow-address buffer device address path (`bda_host`/`bda_rtl`, RefBackend+RTL byte-exact 568-byte dump); G4.4.4a bounded opt-in cross-engine coherent I/O invalidation/fence broadcast (`COH_IO_*` `0x25a0..0x25ff`, unit/RTL rows); G6.6q.4a opt-in bounded shared read-only L0 instruction-line cache (`L0I_SHARED_*` `0x2840..0x289f`, config/unit/RTL/window rows) and G6.6q.4c opt-in coherent private-L1I plus shared-L0I hierarchy (reuses the same `L0I_SHARED_*` window, hierarchy RTL row); G6.6q.3 opt-in bounded shared read-only L0 texture line cache over shared L1T (`L0T_SHARED_*` `0x2600..0x265f`, config/unit/RTL rows); G4.4.3 bounded opt-in nested two-stage stage-1 PTE GPA->HPA walks (`TS_MMU_CTL` bit1, `CAP_NESTED`, no new MMIO window); G6.6r.3 generic four-partition ASTC decode (shared/dedicated CEM, hash52 d-term, 18-endpoint limit; no new CTest row, covered by shared Python/C++/RTL differential, TMU bench, raw volsurf and host texture/copy rows); G5.4.2 bounded runtime descriptor arrays and non-zero dynamic buffer descriptor offsets; G4.2g.3 opt-in CP COPY/FILL + async DMA request cache-policy hint emission (`MEMHINT_*` `0x28a0..0x28c3`, default zero/ignored, reserved 4..7 loud-faulted by L2); G7.5b bounded firmware live-update/power-fail atomicity protocol (SEC opcodes `0x63..0x67`, existing A2C/G74 windows and persistent slot flags, deterministic boot recovery at header/payload/verify/slot-switch interruption points, no new MMIO window); G7.4 bounded firmware PM/SEC service ownership/access split (`G74_*` `0x2780..0x27df`, control opcodes `0x80..0x84`, one-shot auth, isolated evidence, firmware unchanged); G6.5j.4b bounded opt-in per-fragment atomic colour RMW (`ROP_ATOM_*` `0x2540..0x258c`, `AURORA_ROP_ATOM=1`, RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS, group line buffering/forwarding, strict serial atomic/fallback, reserved fault-3 matrix, default window inert/ABI unchanged); G6.5j.4a bounded opt-in wide 4× MSAA early-Z/Hi-Z grouping (`ROP_WIDE4_*` `0x2720..0x274c`, mode 0 default, pair/quad modes, exact per-sample compaction/fallback, default ABI unchanged); G6.5j.3 bounded opt-in wide early-Z pairing (`ROP_WIDE3_*` `0x2660..0x2684`, mode 0 default, pair/quad modes, 1x non-Hi-Z early-Z only); A5d.3 two-queue bounded asynchronous DMA with independent ring/CQ/fence/IRQ/fault contexts (`DMAQ_*` `0x27e0..0x283f`, legacy `DMA_*` unchanged); G6.9g.3 bounded dynamic-rendering secondary command buffers with `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance, atomic execute validation and inline/secondary byte-exact RTL differential (`dynamic_rendering_secondary_host`/`dynamic_rendering_secondary_rtl`); G6.9g.2 bounded multi-subpass render-pass composition with input/preserve attachments, ordered subpass dependencies and per-subpass secondary command buffers (`multi_subpass_host`/`multi_subpass_rtl`); batch-8 adds A2h protected doorbell + single-vector MSI (`A2H_*` `0x24e0..0x253f`), A3.2 opt-in scalar/uniform ALU + 16-record export bus (`SCALAR_*` `0x2480..0x24dc`), A5d.2 opt-in braided graphics/compute overlap (`A5D2_*` `0x2360..0x23bf`), G4.2g.2 opt-in 128 B L2/compressed backing/policy sideband (`L2X_*` `0x2420..0x247f`) and G6.6r.2 ASTC 1..3 partitions/non-standard footprints/opt-in HDR-profile-to-UNORM8/partial copies; batch-7 breadth includes G6.9g bounded render-pass secondary commands, G5.4 robust access/null descriptors + fixed image descriptor arrays, G4.4 opt-in DTLB invalidation protocol (`DTLB_*` `0x2100..0x215f`), G6.5j opt-in quad ROP continuation (`ROP_WIDE2_*` `0x20e0..0x20fc`), G6.6s opt-in four-slice texture requester contexts (`TMU_SLICE_*` `0x2160..0x21bf`), and G8.4 offline analytical timing v4 breadth; batch-6 breadth includes G4.4 bounded two-stage graphics SV39 (`TS_MMU_*` `0x1d80..0x1def`), G6.5j opt-in dual-lane 1x ROP (`ROP_WIDE_*` `0x1ed8..0x1efc`), G3.2/G3.1b opt-in banked RF/operand collector (`RF_*` `0x20a0..0x20d4`), G4.2g opt-in bounded open-row/refresh/aging memory controller (`MEMCTL_*` `0x19b0..0x19ff`), G6.6r 3D Grad/Lod + all-14 standard 2D ASTC LDR footprints, and A5d async physical COPY/FILL/list DMA with independent master/completion/fence/IRQ and compute overlap (`DMA_*` `0x2200..0x22cf`); Vulkan 1.3 `copy_commands2` copy/blit/resolve (`copy_commands2_host`/`copy_commands2_negative_host`/`copy_commands2_rtl`) with byte-exact 2,336-byte RefBackend/RTL dump, real RTL resolve ROP jobs and copy2↔storage-image compute dispatch; bounded dynamic rendering colour AVERAGE resolves and combined D24S8/D32S8 depth/stencil attachments/resolve modes (`dynamic_rendering_resolve_host`/`dynamic_rendering_resolve_rtl`, 46 attachments/20,480 bytes 0 Ref-vs-RTL diffs); up to four RTL-interpolated smooth/noperspective varying locations (`vary4_host`/`vary4_raw_rtl`/`vary4_rtl`, 3/4-block backward-compatible records, 5+ and third/fourth derivatives loud); complete scalar 64-bit SPIR-V breadth with core `shaderInt64` advertised (`int64_ops`/`int64_vec`/`int64_extended`/`int64_push.*`, 344-check RTL `sim_backend_unit`); bounded 16-byte-aligned 128-bit global vector memory (`LDG/STG/LD/ST.128`, 120.97 s directed plus random seeds, non-atomic four-word contract and 128-bit coalescing); opt-in shared cross-CU read-only L1T cache (`texture_shared_l1t_cache_rtl` 78 checks/6,659 cycles + raw RTL); stencil-aware conservative multi-level Hi-Z and all-eight-compare early-Z (`tests.test_rop_model` 107 tests, standalone ROP 164/164 + 100/100 random, bounded raw 4×/8× RTL); opt-in sector-fill L1D/L2 MSHRs (`l1_sectorfill_rtl` 48/48/600 cycles, `l2_sectorfill_rtl` 79/79/1,615 cycles); A2g 8-entry pending completion-event FIFO/IRQ coalescing/persistence (`EVQ_*`) and opt-in A2f bounded mid-workgroup SIMT+LDS checkpoint/restore via a real per-CU spill master (`A2F_*` at `0x1f80..0x1fff`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 fractional sample-rate and centroid shading (builtins, per-sample depth/colour/resolve, sample masks) plus G6.5h alpha-to-coverage/alpha-to-one (4×/8× ordered threshold masks, format-max source alpha, MRT/blend/sample-shading interactions, negative matrix) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU, scalar 64-bit global/shared memory loads/stores and bounded 64-bit global atomics on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; A5b bounded hardware COPY/FILL command engine with CP/CP-VM integration and `COPY_*` evidence; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers) with G6.6n seamless cross-face cube filtering on host/RTL/raw; G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; G6.6o bounded rotated elliptical anisotropy (derivative covariance/eigenvector, minor-axis LOD, 1/2/4/8 taps) and implicit-LOD cube/cube-array shadow compare (`TEX.CUBE`); G6.6p bounded 3D/volume/W anisotropy and shadow-compare anisotropy; G6.5i rounded averaged-centroid interpolation and bounded 4×/8× MSAA derivatives; A4a/A1e `GfxMemTranslator` per-context/shared-Sv39 rasterizer/ROP/assembler memory translation with `0x5c`/`GFX_VM_*` evidence; G4.4 bounded two-stage graphics `TwoStageMmu` (`TS_MMU_*` window `0x1d80..0x1def`) with stage-attributed faults and stage-2 rejection; A5c COPY/FILL byte-granular memmove, bounded 1..16-entry scatter-gather lists and firmware COPY/FILL/list packet producer; G4.2f L2 ECC scrub-on-read and bounded global cache-policy hints; G2.9b all-selector 64-bit global and shared atomics; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; A2e hardware completion-queue writer/DMA and IRQ/status evidence; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; 1×/4×/8× per-sample stencil-aware early-Z and multi-level Hi-Z; 8/16 hashed L2 slices, banked slice ports and pipelined QoS scheduler; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 270 CTest entries (161 `SKIP_RETURN_CODE` properties with `AURORA_SIM` configured; optional simulators/special builds/LLVM or `DEQP_VK_BIN` still skip); A3.4a opt-in bounded multi-scheduler warp shell (`AURORA_SCHEDULERS=2|4`, config/unit/full-RTL rows, no new MMIO window); G5.xb bounded RTL SimBackend/narrow-address buffer device address path (`bda_host`/`bda_rtl`, RefBackend+RTL byte-exact 568-byte dump); G4.4.4a bounded opt-in cross-engine coherent I/O invalidation/fence broadcast (`COH_IO_*` `0x25a0..0x25ff`, unit/RTL rows); G6.6q.4a opt-in bounded shared read-only L0 instruction-line cache (`L0I_SHARED_*` `0x2840..0x289f`, config/unit/RTL/window rows) and G6.6q.4c opt-in coherent private-L1I plus shared-L0I hierarchy (reuses the same `L0I_SHARED_*` window, hierarchy RTL row); G6.6q.3 opt-in bounded shared read-only L0 texture line cache over shared L1T (`L0T_SHARED_*` `0x2600..0x265f`, config/unit/RTL rows); G4.4.3 bounded opt-in nested two-stage stage-1 PTE GPA->HPA walks (`TS_MMU_CTL` bit1, `CAP_NESTED`, no new MMIO window); G6.6r.3 generic four-partition ASTC decode (shared/dedicated CEM, hash52 d-term, 18-endpoint limit; no new CTest row, covered by shared Python/C++/RTL differential, TMU bench, raw volsurf and host texture/copy rows); G5.4.2 bounded runtime descriptor arrays and non-zero dynamic buffer descriptor offsets; G4.2g.3 opt-in CP COPY/FILL + async DMA request cache-policy hint emission (`MEMHINT_*` `0x28a0..0x28c3`, default zero/ignored, reserved 4..7 loud-faulted by L2); G7.5b bounded firmware live-update/power-fail atomicity protocol (SEC opcodes `0x63..0x67`, existing A2C/G74 windows and persistent slot flags, deterministic boot recovery at header/payload/verify/slot-switch interruption points, no new MMIO window); G7.4 bounded firmware PM/SEC service ownership/access split (`G74_*` `0x2780..0x27df`, control opcodes `0x80..0x84`, one-shot auth, isolated evidence, firmware unchanged); G6.5j.4b bounded opt-in per-fragment atomic colour RMW (`ROP_ATOM_*` `0x2540..0x258c`, `AURORA_ROP_ATOM=1`, RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS, group line buffering/forwarding, strict serial atomic/fallback, reserved fault-3 matrix, default window inert/ABI unchanged); G6.5j.4a bounded opt-in wide 4× MSAA early-Z/Hi-Z grouping (`ROP_WIDE4_*` `0x2720..0x274c`, mode 0 default, pair/quad modes, exact per-sample compaction/fallback, default ABI unchanged); G6.5j.3 bounded opt-in wide early-Z pairing (`ROP_WIDE3_*` `0x2660..0x2684`, mode 0 default, pair/quad modes, 1x non-Hi-Z early-Z only); A5d.3 two-queue bounded asynchronous DMA with independent ring/CQ/fence/IRQ/fault contexts (`DMAQ_*` `0x27e0..0x283f`, legacy `DMA_*` unchanged); G6.9g.3 bounded dynamic-rendering secondary command buffers with `VkCommandBufferInheritanceRenderingInfo` format/sample inheritance, atomic execute validation and inline/secondary byte-exact RTL differential (`dynamic_rendering_secondary_host`/`dynamic_rendering_secondary_rtl`); G6.9g.2 bounded multi-subpass render-pass composition with input/preserve attachments, ordered subpass dependencies and per-subpass secondary command buffers (`multi_subpass_host`/`multi_subpass_rtl`); batch-8 adds A2h protected doorbell + single-vector MSI (`A2H_*` `0x24e0..0x253f`), A3.2 opt-in scalar/uniform ALU + 16-record export bus (`SCALAR_*` `0x2480..0x24dc`), A5d.2 opt-in braided graphics/compute overlap (`A5D2_*` `0x2360..0x23bf`), G4.2g.2 opt-in 128 B L2/compressed backing/policy sideband (`L2X_*` `0x2420..0x247f`) and G6.6r.2 ASTC 1..3 partitions/non-standard footprints/opt-in HDR-profile-to-UNORM8/partial copies; batch-7 breadth includes G6.9g bounded render-pass secondary commands, G5.4 robust access/null descriptors + fixed image descriptor arrays, G4.4 opt-in DTLB invalidation protocol (`DTLB_*` `0x2100..0x215f`), G6.5j opt-in quad ROP continuation (`ROP_WIDE2_*` `0x20e0..0x20fc`), G6.6s opt-in four-slice texture requester contexts (`TMU_SLICE_*` `0x2160..0x21bf`), and G8.4 offline analytical timing v4 breadth; batch-6 breadth includes G4.4 bounded two-stage graphics SV39 (`TS_MMU_*` `0x1d80..0x1def`), G6.5j opt-in dual-lane 1x ROP (`ROP_WIDE_*` `0x1ed8..0x1efc`), G3.2/G3.1b opt-in banked RF/operand collector (`RF_*` `0x20a0..0x20d4`), G4.2g opt-in bounded open-row/refresh/aging memory controller (`MEMCTL_*` `0x19b0..0x19ff`), G6.6r 3D Grad/Lod + all-14 standard 2D ASTC LDR footprints, and A5d async physical COPY/FILL/list DMA with independent master/completion/fence/IRQ and compute overlap (`DMA_*` `0x2200..0x22cf`); Vulkan 1.3 `copy_commands2` copy/blit/resolve (`copy_commands2_host`/`copy_commands2_negative_host`/`copy_commands2_rtl`) with byte-exact 2,336-byte RefBackend/RTL dump, real RTL resolve ROP jobs and copy2↔storage-image compute dispatch; bounded dynamic rendering colour AVERAGE resolves and combined D24S8/D32S8 depth/stencil attachments/resolve modes (`dynamic_rendering_resolve_host`/`dynamic_rendering_resolve_rtl`, 46 attachments/20,480 bytes 0 Ref-vs-RTL diffs); up to four RTL-interpolated smooth/noperspective varying locations (`vary4_host`/`vary4_raw_rtl`/`vary4_rtl`, 3/4-block backward-compatible records, 5+ and third/fourth derivatives loud); complete scalar 64-bit SPIR-V breadth with core `shaderInt64` advertised (`int64_ops`/`int64_vec`/`int64_extended`/`int64_push.*`, 344-check RTL `sim_backend_unit`); bounded 16-byte-aligned 128-bit global vector memory (`LDG/STG/LD/ST.128`, 120.97 s directed plus random seeds, non-atomic four-word contract and 128-bit coalescing); opt-in shared cross-CU read-only L1T cache (`texture_shared_l1t_cache_rtl` 78 checks/6,659 cycles + raw RTL); stencil-aware conservative multi-level Hi-Z and all-eight-compare early-Z (`tests.test_rop_model` 107 tests, standalone ROP 164/164 + 100/100 random, bounded raw 4×/8× RTL); opt-in sector-fill L1D/L2 MSHRs (`l1_sectorfill_rtl` 48/48/600 cycles, `l2_sectorfill_rtl` 79/79/1,615 cycles); A2g 8-entry pending completion-event FIFO/IRQ coalescing/persistence (`EVQ_*`) and opt-in A2f bounded mid-workgroup SIMT+LDS checkpoint/restore via a real per-CU spill master (`A2F_*` at `0x1f80..0x1fff`); dynamic rendering (including 1–4 colour MRT + shared depth), timestamp/occlusion query pools and conditional rendering on host + RTL; G6.5 fractional sample-rate and centroid shading (builtins, per-sample depth/colour/resolve, sample masks) plus G6.5h alpha-to-coverage/alpha-to-one (4×/8× ordered threshold masks, format-max source alpha, MRT/blend/sample-shading interactions, negative matrix) on host + RTL; G6.7 compute geometry staging on host + RTL; bounded 2-D/3-D compute dispatch on host, RTL SimBackend and CP ring; G6.11 wide lines, bounded ASTC 4x4/6x6/8x8 textures and bounded 64-bit integer ALU, scalar 64-bit global/shared memory loads/stores and bounded 64-bit global atomics on host + RTL; A1c dedicated graphics/compute engine classes, cross-engine WAIT_OTHER and firmware kernel command-interface ring; A2b firmware time-slice quantum and host doorbell MMIO; A5b bounded hardware COPY/FILL command engine with CP/CP-VM integration and `COPY_*` evidence; MSAA D24S8/D32S8 stencil and 4x/8x ROP fast-clear; G6.6j bounded 2D array textures (up to 64 layers) on host and RTL; A2c firmware packet producer and SHA-256 verified boot/update rollback; non-RGBA8 MSAA colour targets and depth/stencil resolve breadth; bounded cube/cube-array textures (up to 60 face layers) with G6.6n seamless cross-face cube filtering on host/RTL/raw; G6.6l bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W, integer/shadow formats); 64-bit integer multiply/divide/remainder, negate/not and i64 phi/loop compiler lowering; G6.6o bounded rotated elliptical anisotropy (derivative covariance/eigenvector, minor-axis LOD, 1/2/4/8 taps) and implicit-LOD cube/cube-array shadow compare (`TEX.CUBE`); G6.6p bounded 3D/volume/W anisotropy and shadow-compare anisotropy; G6.5i rounded averaged-centroid interpolation and bounded 4×/8× MSAA derivatives; A4a/A1e `GfxMemTranslator` per-context/shared-Sv39 rasterizer/ROP/assembler memory translation with `0x5c`/`GFX_VM_*` evidence; G4.4 bounded two-stage graphics `TwoStageMmu` (`TS_MMU_*` window `0x1d80..0x1def`) with stage-attributed faults and stage-2 rejection; A5c COPY/FILL byte-granular memmove, bounded 1..16-entry scatter-gather lists and firmware COPY/FILL/list packet producer; G4.2f L2 ECC scrub-on-read and bounded global cache-policy hints; G2.9b all-selector 64-bit global and shared atomics; opt-in shared GPU TLB/PWC hierarchy with VMID/PASID cross-engine shootdown; A2d queue-state persistence and completion records; A2e hardware completion-queue writer/DMA and IRQ/status evidence; bounded wave32 subgroup ops (vote/ballot/shuffle/quad/reductions/scans) on host and RTL; 1×/4×/8× per-sample stencil-aware early-Z and multi-level Hi-Z; 8/16 hashed L2 slices, banked slice ports and pipelined QoS scheduler; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -105,7 +105,7 @@ mkdir -p build
 
 
 
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 1169 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 1252 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -1315,7 +1315,7 @@ source changed).** All H1-H5 slices use the existing clean-room RTL generators
 independent Python models/tests. The new CTest rows are
 `memclose_rtl_unit` and `memclose_negative_matrix` (slice-only configure at
 this run: **229 rows / 139 `SKIP_RETURN_CODE` properties** with `AURORA_SIM`
-set; merged post-batch tree configure: **262 rows / 155** properties); no
+set; merged post-batch tree configure at that batch: **262 rows / 155** properties (current Batch-15 RC configure is **270 rows / 161** in §13)); no
 docs/07 or board-file changes were made.
 
 | Slice / scope | Exact commands | Result / functional contract / owned files |
@@ -1336,7 +1336,264 @@ probes PASS (`atspr_rtl`, `coh_io_rtl`, `memctl default`, `l2 policy/scrub
 MMIO`). No fresh `JOBS=2 scripts/build_sim.sh` was required because no RTL or
 scala source changed on this branch; all builds of new standalone benches ran
 under `/tmp/opencode/aurora-build.lock` with `JOBS=2`. Full Python discover
-at the slice commit: 1070 tests / 5 skipped OK; merged-tree clean run:
-1169 tests / 5 skipped OK. CTest JSON configuration: **229 rows / 139
+at the slice commit: 1070 tests / 5 skipped OK; merged-tree clean run at the batch-14 slice:
+1169 tests / 5 skipped OK (current Batch-15 RC is **1,252 tests / 5 skipped** in §13). CTest JSON configuration: **229 rows / 139
 `SKIP_RETURN_CODE` properties**; targeted new CTest rows were run directly via
 their underlying commands (not a full CTest sweep).
+
+## 13. Batch-15 release-candidate verification (RC1–RC5)
+
+Status: **partial PASS with two merged-base host-test failures and one
+shared-lock verification blocker.** The RC branch started from merged master
+`bb11b05` (`feature/rcverify` merge commit `d4abc1e`) and changed only
+documentation/evidence: no RTL, Chisel/Scala, ISA, `sim/main.cpp`, host
+C++/compiler/CMake, build-script or MMIO source change was made by this
+branch. The merged base itself contains two internal RTL changes relative to
+the pre-merge base `632fc00`: `SIMTCore.scala` now sends word-relative global
+store data/strobes (SharedMem keeps shifted local words) and `TextureUnit.scala`
+accepts BC1..BC5 and ASTC HDR RGBA16F 2D-slice volumes while keeping non-standard
+descriptors loud-rejected. It also contains the merged Batch-14 Vulkan
+ICD/compiler/test breadth. Source-diff review shows no top/block port ABI,
+MMIO map, ISA or default build-profile change in those RTL edits, and
+L1D/L1I/L2 RTL sources are untouched.
+
+**Default contracts:** checked-in exact values remain smoke **1,018 / 6,138 /
+3,066**, G3 `g3_dual_mem` **297 / `max_pending=2`**, L1D **410** / L1I **306** /
+L2 **1,064** cycles, default ABI `L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU
+238`. A clean fresh default build on the pre-merge base `632fc00` (commit
+`1288b7b`) verified these contracts and the ABI (below); the equivalent fresh
+default build **on the merged base** was queued under the shared
+`/tmp/opencode/aurora-build.lock` at `2026-12-23T13:36:32Z`, but the lock's
+FIFO wait queue held ~33 batch-15 jobs (each holder ~20+ min), so it was stopped
+before elaboration and is honestly **not completed** (`docs/07` also records
+this post-merge fresh-build gap). Accordingly the merged-base contract proof is
+**partial/source-invariant plus pre-merge fresh-build baseline**, not a merged
+fresh-build claim. Unsupported combinations remain loud rejects: **36/36**
+invalid opt-in combinations exited rc=2 with exact guard diagnostics on the
+merged `scripts/build_sim.sh` guard block (`/tmp/opencode/rc_guard_matrix_v2.log`).
+
+### RC1 — Full default + opt-in build matrix and default contracts
+
+**Functional contract:** freeze default profile/ABI/build metrics and verify
+opt-in matrix/guards without default behavior or MMIO changes. **Owned files:**
+none in RTL/build/tests; evidence here and RC4 documentation files.
+
+- **Default fresh-build baseline (pre-merge commit `1288b7b`, base `632fc00`):**
+  `JOBS=2 scripts/build_sim.sh` under shared lock `START=2026-12-23T13:02:04Z`,
+  **BUILD_EXIT=0** in 949 s (`/tmp/opencode/rcverify_default_build.log`).
+  Blocks `L2 9,452 ms / GpuMcu 3,164 ms / CP 2,899 ms / ROP 52,804 ms / CU
+  259,219 ms` (sbt 395 s), top 15 s; ABI check `L2 275 / GpuMcu 240 / CP 439 /
+  ROP 134 / CU 238` ports, 1 top instance each, `[abi] OK`; Verilator
+  **519.755 s** (elab 12.748 / cvt 30.775 / bld 460.634; **75 modules**,
+  293.043 MB sources -> 259.757 MB in 339 C++ files, alloc 2,748.684 MB);
+  simulator SHA-256 `c3da343192a47632a217535b94e1d94448ed077f6430e9da5314061a2f557f7c`.
+  Post-build contracts on that fresh simulator: smoke **1,018 / 6,138 /
+  3,066** cycles (1,536 words each; `/tmp/opencode/rc2_smoke.log`), G3
+  `g3_warp_dual`/`g3_smem_bank`/divergence/peel **1,016**, `g3_dual_mem`
+  **297 grid cycles / `max_pending=2`** (fault code 1;
+  `/tmp/opencode/rc2_g3.log`), unchanged-source standalone L1D **410** / L1I
+  **306** / L2 **1,064** cycles
+  (`/tmp/opencode/rc1_l1_prebuilt.log` etc.). **These are pre-merge baseline
+  measurements and are not claimed as merged-RTL fresh-build evidence.**
+- **Merged-base build/proof status:** fresh `JOBS=2 scripts/build_sim.sh` on
+  `d4abc1e` stopped while waiting for `/tmp/opencode/aurora-build.lock`
+  (`/tmp/opencode/rcverify_default_build_v2.log` records only
+  `START=2026-12-23T13:36:32Z`); no merged-base fresh ABI/Verilator/block
+  metrics or merged-base fresh simulator contract rerun is claimed. This is a
+  blocker, not a pass.
+- **Opt-in profile matrix:** accepted selectors remain disjoint directory
+  profiles (or explicit `AURORA_RTL_DIR`/`AURORA_OBJ_DIR`/`AURORA_SIM_NAME`
+  overrides for top-only profiles); profile/scope/release metadata tests are
+  covered inside the merged 1,252-test Python suite. Checked-in per-profile
+  builds remain authority and were not all rebuilt in this RC worktree
+  (honest gap). Recorded exact opt-in witnesses from slice evidence:
+  `AURORA_MEMFABRIC=1` ABI `... / CU 250`, Verilator 510.130 s;
+  `AURORA_ATS_PRI=1` `CP 471 / CU 298`, 337.923 s; `AURORA_COH_IO=1`
+  `... / CU 240`, 640.155 s; `AURORA_VAIOMMU=1`, 648.046 s;
+  `AURORA_SHARED_L0I=1` `... / CU 251`, 532.954 s;
+  `AURORA_SHARED_L0I_HIER=1` `... / CU 255`, 547.797 s;
+  `AURORA_SHARED_L0T=1`/TMU4 `CP 437 / ROP 125 / CU 270`, 497.707 s;
+  `AURORA_PHYS_TMU=4` `... / CU 269`, 482.263 s; `AURORA_TEX_MMU=1`
+  `... / CU 289`, 635.477 s; `AURORA_MCU_SHARED_MMU=1` default-shape ABI,
+  513.576 s; `AURORA_L1_LINE=128` `... / CU 238`, 638.422 s;
+  `AURORA_L2_LINE=128`/backing/sideband `CP 439 / ROP 125 / CU 238`,
+  562.148 s; `AURORA_WEAK_MEM=1` `... / CU 240`, 618.415 s;
+  `AURORA_TLB_INV=1` `L2 266 / GpuMcu 237 / CP 416 / ROP 117 / CU 236`,
+  426.098 s; `AURORA_SCALAR_EXPORT=1` `... / CU 249`, 523.657 s;
+  `AURORA_SCHED_SCALEOUT` `... / CU 269`, 996.5 s; RF/wave64 `CU 246`/`259`;
+  `AURORA_WIDE_SIM=1` `CU 169` (2 top instances); `AURORA_SHARED_HIER=1`
+  keeps `CU 238`.
+- **Loud reject matrix:** **36/36 PASS** (`rc=2`, exact messages,
+  `/tmp/opencode/rc_guard_matrix_v2.log`) covering scheduler geometry, RF
+  GPR/bank/wave64/MMU, uniform-register, scale-out, WIDE/accelerator-build
+  conflicts, shared-MMU/WIDE/L1T/ROP, TMU slice/alias/physical, L1/L2 line and
+  sector rules, MEMFABRIC isolation, COH_IO, WEAK_MEM, ATS_PRI/VAIOMMU, MCU
+  shared MMU, scalar/ROP, L0I hierarchy bounds and scheduler/L2-pipe conflicts.
+  **Gaps:** no merged-base fresh default or opt-in rebuild; per-profile exact
+  metrics remain checked-in slice evidence.
+
+### RC2 — Full Python / CTest / host / RTL / SoC regression
+
+**Functional contract:** execute Python, CTest host/config matrix, targeted
+RTL/SoC rows and record exact pass/skip/failure triage. **Owned files:** none
+in source; logs under `/tmp/opencode/` and this evidence.
+
+- **Python (merged base):** full discover **1,252 tests / 5 skipped, OK** in
+  70.677 s (`/tmp/opencode/rc_base_discover_v2.log`); official release-gate
+  `python-suite` invocation (legacy accelerator model module excluded)
+  **1,223 tests / 0 skipped, OK** in 79.615 s
+  (`/tmp/opencode/rcverify_gate_merge/logs/01-python-suite.log`; clean-tree
+  rerun 1,223 in 58.100 s, 85 modules). Driver mock/transport
+  `make -C sw/driver test-unit` **824 checks PASS**
+  (`/tmp/opencode/rcverify_driver_unit_v2.log`); litmus emulator **54 variants,
+  permitted outcomes only** (`/tmp/opencode/rcverify_litmus_v2.log`); ASTC
+  differential **10,955 cases / 0 mismatches** (4,058 valid / 6,897 rejected;
+  volume 1,844: 418/1,426; HDR F16 908: 481/427;
+  `/tmp/opencode/rcverify_astc_diff_v2.log`); `tests.test_scope_docs` +
+  `tests.test_release_manifest` **16 tests OK**.
+- **CTest configuration (merged base):** fresh
+  `cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
+  -DAURORA_LLVM_DIR=$PWD/.tools/llvm` + `cmake --build build/vulkan -j2`
+  **VULKAN_BUILD_EXIT=0** (13:44:11Z,
+  `/tmp/opencode/rcverify_vulkan_build_v2.log`); `ctest --show-only=json-v1`
+  **270 rows / 161 `SKIP_RETURN_CODE` properties**
+  (`/tmp/opencode/rcverify_ctest_list_v2.json`), 101 host (79 fast + 7 config +
+  15 unit).
+- **Fast host CTests (merged base):** `ctest -E
+  'sim|rtl|_unit$|_config$'` ran **79 rows: 76 PASS + 1 SKIP + 2 FAIL** in
+  13.28 s (`/tmp/opencode/rcverify_host_fast_ctest_v2.log`). The SKIP is
+  `cts_deqp_api` (`DEQP_VK_BIN` absent). The two FAILs are merged-base stale
+  test expectations, triaged:
+  1. `msaa_breadth_host` (`test_msaa_breadth.cpp:1388`) expects
+     `VK_ERROR_FEATURE_NOT_PRESENT` for a 4× `R16G16B16A16_SFLOAT` colour
+     attachment; the merged ICD loudly rejects format 97/usage `0x10` with
+     `VK_ERROR_FORMAT_NOT_SUPPORTED` (`-6`) because RGBA16F is storage-only
+     (`/tmp/opencode/rcverify_msaa_triage.log`). Rejection is correct; the
+     test return-code expectation is stale and left for the hardening task.
+  2. `copy_commands2_negative_host` (`test_copy_commands2.cpp:1864` in
+     `negative` mode) still expects 3D BC1 image creation to be rejected; the
+     merged Batch-14 X1 contract accepts BC1..BC5 3D 2D-slice block volumes, so
+     creation succeeds intentionally (`/tmp/opencode/rcverify_copy2_ctest_verbose.log`).
+  Neither failure is a default-contract regression; both are open triage items.
+- **Config/unit rows (merged base):** 7 config rows and the 14 long standalone
+  sbt/Verilator unit rows were **not rerun** because they invoke
+  `scripts/sbt.sh`/the saturated shared lock; `driver_ioctl_unit` was rerun
+  through `make -C sw/driver test-unit` (824 checks PASS). Pre-merge baseline
+  config run was **7/7 PASS** in 329.86 s
+  (`/tmp/opencode/rcverify_host_config_ctest.log`), retained as historical
+  evidence only.
+- **Pre-merge default-simulator baseline (commit `1288b7b`):** smoke **PASS**
+  (1,018 / 6,138 / 3,066 cycles, 1,536 words each), G3 **PASS** (297 /
+  `max_pending=2`, fault code 1), atomics **PASS** (`atomic_sum` 3,066 cycles,
+  1,344/1,344 words), coalescer **PASS** (10 kernels byte-identical; 64-bit
+  same-word/128-bit off 2,042), fence **PASS** (MP/SB 2,040/2,040, G43
+  MP/CTA 3,064/3,064, legal/illegal raw fence and class-7 rejection), random
+  ISA `int` 1×20 **PASS** (9,938 cycles, 2,048 words), standalone L1D/L1I/L2
+  **410/306/1,064** cycles PASS, targeted RTL CTest **12/12 PASS** in 468.90 s
+  (`/tmp/opencode/rc2_*.log`). These ran before the merged Batch-14 RTL/ICD
+  changes and are **not** quoted as merged-base RTL evidence.
+- **Merged-base RTL/SoC status:** targeted RTL CTests and full SoC build/rows
+  are **NOT COMPLETED** on the merged base: the merged fresh default simulator
+  was lock-blocked and a prior pre-merge SoC build was interrupted on the
+  merge instruction; no merged-base SoC build or matrix row is claimed.
+  `tests/cts/run_cts.py --backend all` and `tests/fpga/run_fpga_trial.py`
+  re-confirmed external-blocked **SKIP exit 77** on the merged base
+  (`DEQP_VK_BIN` absent / no synthesis toolchain or board;
+  `/tmp/opencode/rcverify_cts_v2.log`, `/tmp/opencode/rcverify_fpga_v2.log`).
+- **Failure/skip triage:** every SKIP is prerequisite-driven
+  (`cts_deqp_api`/external `DEQP_VK_BIN`, FPGA toolchain/board, optional opt-in
+  simulators not built, long RTL/SoC/config rows not rerun) and none is counted
+  as PASS. **Honest gaps:** no merged-base fresh default/SoC build, no merged
+  targeted RTL/SoC rerun, no full 270-row CTest run, no 7 config/14 long unit
+  rerun on merged base, no full MCU firmware or gem5 rerun, no CTS/FPGA board
+  evidence; two merged-base host tests fail on stale expectations as triaged.
+
+### RC3 — Clean-tree deterministic release bundle/manifest/archive verification
+
+**Functional contract:** prove a clean tree yields deterministic
+manifest/staged bundle/archive digests verified twice, with negative
+tamper/symlink rejection; no binary/CTS/FPGA conformance claim. **Owned files:**
+no source changes; tooling remains `scripts/release_manifest.py`,
+`tests/test_release_manifest.py`, `docs/17-release-gate.md` §2.4/§4.1.
+
+`PYTHONPATH=sw python3 -m unittest -v tests.test_release_manifest`: **15/15
+tests PASS** on merged base (`/tmp/opencode/rcverify_release_manifest_v2.log`),
+covering determinism, mtime independence, modified/untracked/ignored
+classification, missing artifact/licence/notice, dirty tree, forbidden
+vendor/legacy names/blobs, Apache-2.0-only headers, trailer separation, scope
+check, legacy exclusion, staged-bundle tamper, symlink escape, canonical
+manifest/digest pinning, double archive verification and dirty skip-77. On the
+clean merged merge commit `d4abc1e`,
+`scripts/run_release_gate.sh --only python-suite,release-bundle --out-dir
+/tmp/opencode/rcverify_gate_merge` verdict **PASS** (`python-suite` 1,223
+tests/0 skips; `release-bundle` **1,079 files / 21,975,555 bytes**, manifest
+SHA-256 `cc5c1e59a853d017feced95a608c5d4d212a252ee24aef7403af64b5f50e20bf`,
+archive **1,080 entries**, archive SHA-256
+`9cecaffcf9af4e6c4831312a7de19de04326c7e556513e0559e3dde3dd744505`;
+`/tmp/opencode/rcverify_gate_merge/manifest.json`). Negative real-bundle checks
+on that staged bundle: modified staged `README.md` -> rc 1 sha256/size mismatch
+(`/tmp/opencode/rc3_merged_neg_file.log`), tampered manifest summary -> rc 1
+non-canonical + count mismatch (`.../rc3_merged_neg_manifest.log`), added
+staged symlink escape -> rc 1 unexpected symlink
+(`.../rc3_merged_neg_symlink.log`), tampered archive byte -> rc 1 archive
+digest mismatch (`.../rc3_merged_neg_archive.log`), dirty-tree
+`bundle --skip-if-dirty` -> rc 77 (`.../rc3_merged_dirty.log`). The final clean
+commit containing this evidence is re-verified twice after commit; its
+manifest/archive digests differ by design because doc content is part of the
+manifest (same convention as existing G8.6b).
+
+### RC4 — Documentation/roadmap/evidence consistency audit and stale cleanup
+
+**Functional contract:** remove stale current counts/references without
+changing scope claims or touching `docs/07`/board; keep historical archives
+clearly historical. **Owned files:** `docs/06-verification.md`,
+`docs/08-build.md`, `docs/11-gpu-mcu.md`, `docs/12-llvm-compiler.md`,
+`docs/14-verification-plan.md`, `docs/17-conformance.md`,
+`docs/17-release-gate.md`, `docs/19-sim-regression.md`,
+`docs/20-block-elaboration.md`, `docs/mmu-integration.md` (plus this §13).
+
+Merged-base audit fixes: reconciled current Python counts to **1,252 tests /
+5 skipped** and non-legacy release-gate **1,223 / 0 skipped**; reconciled
+current Vulkan CTest inventories to fresh merged configure **270 rows / 161
+`SKIP_RETURN_CODE` properties** across docs/06 top status, docs/08, docs/12,
+docs/14, docs/17-conformance, docs/17-release-gate, docs/20 and
+docs/mmu-integration; updated docs/14 snapshot base to master `bb11b05` +
+RC merge `d4abc1e`, pointed RC evidence references to §13, and recorded the
+merged fresh-build lock blocker and two host failures instead of claiming
+unqualified fresh/SoC passes; updated docs/17-release-gate current-matrix
+wording and gaps to match merged evidence; marked docs/06 §12 batch-14
+snapshot counts as historical (current configure 270/161 in §13); rewrote
+docs/19 §5/§6 to list merged-base reruns, pre-merge baseline rows explicitly,
+the two failures and gaps. `docs/07-roadmap.md` intentionally left untouched
+per task instruction; docs/13/15/16 remain historical archives. Verification:
+`tests.test_scope_docs` PASS; `git diff --check` clean; no conflict markers;
+counts cross-checked against fresh `ctest --show-only=json-v1` (270/161) and
+Python runs (1,252/5; non-legacy 1,223/0). **Honest gap:** per-slice historical
+rows in docs/06 retain their original snapshot numbers by design and are
+superseded for current counts by this §13 evidence.
+
+### RC5 — Residual gap audit
+
+Merged master `docs/07` §6.3 now carries exactly **one** explicit backlog item,
+with 11 batch-15 active tasks (3 contingency + 8 promoted residual tasks). No
+gap is silently dropped or promoted to a pass:
+
+| # | Merged roadmap/backlog item | Classification | Evidence / disposition |
+|---|---|---|---|
+| 1 | G6.8/G8 tracked dEQP-VK CTS subset on RTL (`docs/07` §6.3) | External-blocked | `tests/cts/run_cts.py` tracked 43 cases (22 host + 21 sim) returns `CTS: SKIP external-blocked` exit 77 with `conformance_claim=false` and `external_blocker.dependency=DEQP_VK_BIN` (`/tmp/opencode/rcverify_cts_v2.log`); operator must supply pinned binary/layers; no conformance claim |
+| 2 | A3.4 scale-out residual (`a3res`, `docs/07` §6.2g) | Active bounded residual | Batch 12/13 RF/wave64/scheduler evidence in `docs/06` §9; full 4-scheduler timing/area and physical RF timing/area remain explicitly deferred |
+| 3 | G6 graphics-v2 residual (`g6res`) | Active bounded residual | ROP/render-pass/dynamic-state breadth in `docs/06` §9; geometry/tessellation/ray tracing, 4–8 px/cycle throughput and full compressed breadth deferred |
+| 4 | G7.5 driver/firmware residual (`drvres`) | Active bounded residual | ioctl ABI v1–v3 + 824-check driver suite, process/IOMMU isolation, NVM/power-loss model, service split/preemption in `docs/06` §9; OS/DRM protection matrix, real NVM/flash and full firmware service closure deferred |
+| 5 | G5 compute residual (`compres`) | Active bounded residual | Compiler/ICD, storage images/atomics, BDA, robustness2, dynamic state, scalar64/128, subgroup rows in `docs/06` §9; broader SPIR-V/format/state matrix and full weak-memory model deferred; CTS external-blocked |
+| 6 | G8 SoC/release residual (`socres`) | Active bounded residual | 14-row SoC matrix, deterministic soak proxy, timing v3–v6, release manifest/gate evidence in `docs/06` §9/§11; merged-base fresh SoC rerun is a recorded RC2 gap; V4 FPGA external-blocked (`tests/fpga/run_fpga_trial.py`, 82-file audit, 6 gaps, exit 77); 24 h hardware soak open |
+| 7 | G6.6q.4 texture cache scale-out residual (`texres`) | Active bounded residual | Physical 4-TMU, shared L0I/hierarchy, shared L1T/L0T slice rows in `docs/06` §9/`docs/20`; combined full-top/wide rebuilds and synthesis remain deferred |
+| 8 | G4.3/G4.4.4 memory/IOMMU residual (`memres`) | Active bounded residual | COH_IO, MEMFABRIC, ATS/PRI, Vaiommu 48-bit/four-level, scanout, A/D, nested two-stage rows in `docs/06` §9; host-IOMMU/PCIe TLP/PASID and complete per-engine parity deferred |
+| 9 | G6.5j.4 ROP throughput/atomic residual (`ropres`) | Active bounded residual | Wide/atomic ROP rows in `docs/06` §9; no guaranteed 4–8 px/cycle or non-integer-float atomic claim; opt-in full-system raw rows remain skip-77 gaps |
+| 10 | Release-candidate verification (`rcverify`, this task) | Complete with blockers recorded | RC1–RC4 evidence in this section; merged-base fresh default/SoC build blocked by shared-lock queue and two merged-base host test expectations triaged; external CTS/FPGA blockers unchanged |
+| 11 | Release-candidate hardening (`rcfix`) | Active (separate task) | Open triage items from this RC: `msaa_breadth_host` return-code expectation and `copy_commands2_negative_host` 3D BC1 expectation; no default-contract regression found |
+| 12 | External blockers/CTS/FPGA/deferred closure (`extclose`) | Active (separate task) | CTS (`DEQP_VK_BIN`) and FPGA toolchain/board remain external-blocked exit 77; no promotion to pass |
+
+No merged backlog item is silently dropped; bounded scopes are recorded in
+their slice rows, deferred items are explicitly named, and both external
+blockers (`DEQP_VK_BIN`, FPGA/board toolchain) remain recorded rather than
+promoted to passes.

@@ -9,16 +9,16 @@ demos, LLVM compiler and the RTL `SimBackend`).  The slow tier adds the RTL
 triangle/cube graphics pipelines, the full generic CTest run and the RV32I SoC.
 The release gate (`docs/17-release-gate.md`) treats the RTL triangle/cube,
 texture differential (`tests/run_tex_sim.py`) and TMU benches (`tests/tmu/run.sh`)
-as required graphics rows; the legacy tensor/LLM/MMA assets below are excluded
+as required graphics rows; the legacy accelerator assets below are excluded
 from its denominator.
 
 This document is the operational counterpart to
 [`06-verification.md`](06-verification.md).  It records the exact commands,
 what each step covers, the measured cycles, and what is deliberately not
-covered.  LLM/MMA work (`VK_KHR_cooperative_matrix`, FP16/int8 tensor-core
-lowering, the GEMV/GEMM LLM demos, the standalone MMA model and the
-`AURORA_MMA_SIM=1` build) is preserved on `feature/llm-mma`; it is excluded
-here and must not be added back to master.
+covered.  Legacy accelerator work (`VK_KHR_cooperative_matrix`, FP16/int8
+accelerator lowering, the legacy accelerator model/demo assets and the
+`AURORA_MMA_SIM=1` build) is preserved on `feature/llm-mma`; it is excluded here
+and must not be added back to master.
 
 ## 1. Prerequisites
 
@@ -114,7 +114,7 @@ it.  "Slow" means the step is only in `--slow`.
 | ROP: depth test, blend, write mask, fault | `rop-unit`; `triangle-rtl` |
 | Rasterizer + VS/FS triangle and cube | `triangle-rtl`, `cube-rtl` (slow tier; required release rows) |
 | Texture sampling (nearest/bilinear, clamp/repeat, TEX/TLD) | `tests/run_tex_sim.py` (RTL-vs-fixed-model differential); `tests/tmu/run.sh` (TextureUnit/TextureCache benches); `demo_textured_cube_rtl` CTest |
-| 4x MSAA | host RefBackend/ICD CTests `msaa_pipeline` and `demo_msaa`; RTL MSAA is not implemented yet |
+| 4x MSAA | host RefBackend/ICD CTests `msaa_pipeline` and `demo_msaa`; RTL MSAA breadth is covered by bounded batching rows in `docs/06` §9, not by this default regression script |
 | Performance counters, workgroup trace, PC hotspots, `--perf-trace` JSON | `perf`, `g3-scoreboard-smem` |
 | UART | `soc-*` (slow; `soc_tb` prints the UART stream) |
 | Fault paths | MMU/IOMMU unit fault cases, MCU IOMMU fault, SoC MMU fault, ROP fault; illegal-instruction/watchdog RTL path is not a separate step (gap) |
@@ -123,20 +123,20 @@ it.  "Slow" means the step is only in `--slow`.
 | RTL `SimBackend` contract (relocation, descriptors, push constants, copy-back, loud rejection) | `sim-backend-unit`; loader sim demos |
 | ICD/loader object lifetime, enumeration, negative compiler cases | `vulkan-api` |
 
-## 4. Legacy exclusions (tensor/LLM/MMA)
+## 4. Legacy exclusions (accelerator-only assets)
 
 The regression deliberately does **not** run or gate on:
 
 - `tests/test_mma_model.py`, `tests/run_mma_f16_sim.py`,
   `tests/run_g5_mma_system.sh` (the release gate excludes
-  `test_mma_model.py` from the required Python denominator and lists the MMA
-  system row as `legacy`);
-- `tests/programs/gemm_mma.s`, `coopmat_gemm_f16.s`, `coopmat_gemm_int8.s`;
+  `test_mma_model.py` from the required Python denominator and lists the
+  accelerator-only system row as `legacy`);
+- the legacy accelerator program/shaders named in `docs/21-graphics-gpu-plan.md`;
 - CTest `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`
   (the release gate excludes them from the required host CTest denominator and
   lists them as `legacy`);
 - the `AURORA_MMA_SIM=1` build (`build/obj_dir_mma/aurora_sim_mma`) and the
-  LLM/coopmat demos/shaders.
+  legacy accelerator demos/shaders.
 
 These assets are legacy/unmaintained per
 [`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md): they must not be
@@ -145,110 +145,93 @@ as a skip in the required release denominator.
 
 The ordinary Vulkan compute shaders (`vecadd`, `saxpy`, the new `matmul`) and
 the LLVM compiler are in scope: plain GEMM is normal Vulkan compute, not
-tensor-core work.  `test_llvm_compiler`/`test_compiler` still compile the
-LLM/MMA category shaders that exist on master as part of their generic
-compiler coverage; the separate cooperative-matrix and LLM execution tests are
+accelerator-only work.  `test_llvm_compiler`/`test_compiler` still compile the
+legacy-category shaders that exist on master as part of their generic compiler
+coverage; the separate cooperative-matrix and legacy execution tests are
 excluded.
 
-## 5. Measured results
+## 5. Measured results (Batch-15 RC2, merged base `d4abc1e`)
 
-See `build/sim-regression/report.md` from the run for the live table.  The
-checked-in numbers below were measured on the current master revision with the
-default 1 CU × 2 warps, MMA-free, L2-enabled build.  Cycle counts are
-functional RTL cycles, not performance claims.
+The authoritative Batch-15 RC2 run table, exact pass/skip/failure counts,
+failure triage and owned files are in
+[`06-verification.md`](06-verification.md) §13. The merged base is master
+`bb11b05` merged into `feature/rcverify` at `d4abc1e`; it contains Batch-14
+RTL/ICD changes beyond the pre-merge base `632fc00`. A fresh default build on
+the merged base remained queued behind the shared build lock
+(`/tmp/opencode/aurora-build.lock`) and was not completed, so pre-merge fresh
+default-build rows below are explicitly labelled **pre-merge baseline** and are
+not claimed as merged-RTL fresh evidence. Cycle counts are functional RTL
+cycles, not performance claims.
 
 | Step | Status | RTL cycles / evidence |
 |---|---|---|
-| python-suite (428 tests; legacy `test_mma_model.py` excluded) | PASS | — |
-| smoke-vecadd | PASS | 1018 |
-| smoke-saxpy | PASS | 7162 |
-| smoke-shared-reduce | PASS | 3066 |
-| atomics | PASS | 3066 |
-| coalescer (9 kernels) | PASS | 1018–2042 per kernel (64-bit sameword off 2042) |
-| l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
-| g3-scoreboard-smem | PASS | 1016 per kernel |
-| g3-unit (6 Chisel benches) | PASS | — |
-| mcu (202 stages, A2/A1c/A2b/A2c/A2d scheduler + kernel ring + doorbell/quantum + packet producer/boot rollback + persistence/CQ records; historical full run on A2d build; A2e firmware bounded 25-stage mcu-a2d subset PASS 259387) | PASS | 1337984 |
-| a2b-sched-rtl (directed script: MMIO doorbell + time-slice + graphics fallback) | PASS | slice_cycles=2754 |
-| a2c-fw-rtl (directed script: firmware packet producer + SHA-256 update/rollback/reboot) | PASS | 309001 |
-| a2d-qpersist-rtl (directed script: persisted queue state across reset + device-memory completion records + wipes; 259629 on A2e firmware) | PASS | 260205 |
-| a2e-hwcq-rtl (directed script: hardware completion-queue writer/DMA window faults/IRQ + exact 32/64-byte records + wipe/reconfig/abort/reset) | PASS | 207187 |
-| cp-unit / cp-context | PASS | 131 / 338 |
-| mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
-| rop-unit | PASS | 10/10 jobs |
-| iommu-unit | PASS | 937 (150 requests, 88 fault cases) |
-| l2-unit | PASS | 1047 (105 checks; incl. compression) |
-| smem-unit | PASS | 240 request cycles (120 requests) |
-| perf (vecadd + triangle) | PASS | vecadd 1016; triangle 219714/240916 grid cycles |
-| vulkan-api (6 CTests) | PASS | — |
-| llvm-compiler | PASS | — |
-| vulkan-demo-vecadd / saxpy / matmul (RefBackend) | PASS | — |
-| vulkan-demo-vecadd-sim / saxpy-sim / matmul-sim | PASS | 10217 / 23529 / 23529 |
-| sim-backend-unit | PASS | — |
-| triangle-rtl (slow) | PASS | 460630 grid cycles (single+depth; validated inside `perf`) |
-| cube-rtl (slow) | PASS | 951223 |
-| soc-vecadd / soc-mmu | PASS | 10697 / 185871 |
-| soc-ring / soc-ring-multi | PASS | 11999 / 20075 |
-| soc-triangle32 | PASS | 104722 (392 fragments/pixels) |
-| vulkan-ctest-full (slow) | SKIP | not run (time); generic CTests are in the fast tier, RTL graphics in triangle/cube |
-
-The fast run took 3565 s wall time on the development host (simulator build
-excluded; it was built once beforehand, 209 s Verilator wall time).  The
-triangle/cube/SoC rows were measured with the same binary in a separate slow
-run; `triangle-rtl` is covered by the `perf` step, which invokes the full
-`tests/graphics/run_triangle.py` (single and depth demos) and validates the
-pixels/ROP through that runner's checks.
-
-## 5.1 Structured coverage/regression matrix (batch 14 G5)
-
-`scripts/coverage_matrix.py` is an offline inventory/reporting tool (not
-structural code coverage).  It discovers Python `def test_*` methods and
-`sw/vulkan/CMakeLists.txt` CTest names, matches them against explicit
-per-feature module/CTest/script selectors, classifies names into
-positive/negative/combo counts, and prints explicit per-feature gaps.
-
-Current checked-in report: **14 features, 1,074 matched test entries** (689
-positive, 224 negative, 161 combo), **20 explicit gaps**, `missing_selectors=0`,
-`matrix_digest=39dd98842d662a24…`.  It covers the G1–G5 batch slices plus ISA,
-memory/L1/L2/controller, MMU/IOMMU/ATS, coherence/atomics/ordering,
-CP/DMA/MCU/driver, ROP/MSAA, TMU/texture/ASTC, Vulkan host/RTL rows.  The
-report honestly records missing category combinations (for example the RTL
-SimBackend entry has no name-matched negative/combo tests in this inventory)
-and opt-in/heavy/external gaps.
-
-```sh
-python3 scripts/coverage_matrix.py --check
-python3 scripts/coverage_matrix.py --check --json-out build/coverage-matrix.json
-PYTHONPATH=sw:tests python3 -m unittest -v tests.test_coverage_matrix
-```
-
-The release gate includes this as `coverage-matrix` (V0/V5).  Counts are
-transparent name-derived inventory labels, not line/branch/toggle coverage;
-no coverage-instrumented rebuild is claimed.
+| python-suite (merged) | PASS | **1,252 tests / 5 skipped OK** (non-legacy release-gate **1,223 / 0 skipped OK**; `/tmp/opencode/rc_base_discover_v2.log`, `/tmp/opencode/rcverify_gate_merge/logs/01-python-suite.log`) |
+| driver-ioctl unit (merged) | PASS | 824 mock/transport checks (`make -C sw/driver test-unit`; `/tmp/opencode/rcverify_driver_unit_v2.log`) |
+| litmus-emulator (merged) | PASS | 54 variants, only permitted outcomes (`/tmp/opencode/rcverify_litmus_v2.log`) |
+| astc-differential (merged) | PASS | 10,955 cases, 0 mismatches (4,058 valid / 6,897 rejected; `/tmp/opencode/rcverify_astc_diff_v2.log`) |
+| scope + release-manifest tests (merged) | PASS | `test_scope_docs` + `tests.test_release_manifest` 16/16 OK; release manifest suite 15/15 OK |
+| Vulkan configure/build (merged) | PASS | 270 CTest rows / 161 `SKIP_RETURN_CODE` properties; `VULKAN_BUILD_EXIT=0` (`/tmp/opencode/rcverify_ctest_list_v2.json`, `/tmp/opencode/rcverify_vulkan_build_v2.log`) |
+| Vulkan fast host CTest (merged) | **FAIL triage** | 79 rows = **76 PASS + 1 SKIP + 2 FAIL** in 13.28 s (`cts_deqp_api` SKIP; `msaa_breadth_host` return-code expectation and `copy_commands2_negative_host` stale 3D BC1 expectation triaged in `docs/06` §13) |
+| Vulkan config CTests (merged) | NOT RERUN | 7 rows invoke `scripts/sbt.sh`/shared lock; pre-merge baseline was 7/7 PASS in 329.86 s (`/tmp/opencode/rcverify_host_config_ctest.log`) |
+| smoke-vecadd / saxpy / shared-reduce | PASS (pre-merge baseline) | 1,018 / 6,138 / 3,066 cycles, 1,536 words each match emulator (`/tmp/opencode/rc2_smoke.log`) |
+| atomics | PASS (pre-merge baseline) | `atomic_sum` 3,066 cycles, 1,344/1,344 words match emulator (`/tmp/opencode/rc2_atomics.log`) |
+| coalescer | PASS (pre-merge baseline) | 10 kernels byte-identical on/off (1,018 cycles each; 64-bit same-word and 128-bit off 2,042 cycles) in 190 s |
+| g3-scoreboard-smem | PASS (pre-merge baseline) | g3_warp_dual 1,016 / g3_dual_mem **297 grid cycles / `max_pending=2`** / g3_smem_bank 1,016 / divergence+peel 1,016 / fault code 1 (`/tmp/opencode/rc2_g3.log`) |
+| l1-unit / l1i-unit / l2-unit | PASS (pre-merge baseline) | 410 cycles / 306 cycles / 1,064 cycles (unchanged-source prebuilt binaries; `/tmp/opencode/rc1_*_prebuilt.log`) |
+| fence (default) | PASS (pre-merge baseline) | litmus MP/SB fence 2,040/2,040 cycles; G43 MP/CTA 3,064/3,064 cycles; legal/illegal raw fence words and default class-7 scoped code-1 rejection PASS (`/tmp/opencode/rc2_fence.log`) |
+| random-isa-int (1 seed × 20 instructions) | PASS (pre-merge baseline) | 9,938 RTL cycles, 2,048 words match emulator; bounded smaller run, full 4×100 not rerun |
+| targeted RTL CTests | PASS 12/12 (pre-merge baseline) | 468.90 s total: `demo_vecadd_sim`, `demo_saxpy_sim`, `demo_matmul_sim`, `atspr_rtl`, `g72_iso_rtl`, `cq_sg_rtl`, `preempt_gfx_rtl`, `l2x_mmio_rtl`, `memhint_mmio_rtl`, `l2_policy_mmio_rtl`, `memfabric_probe_rtl`, `texture_l0i_window_rtl` (`/tmp/opencode/rc2_rtl_ctest.log`) |
+| SoC fresh build + selected rows | **NOT COMPLETED** | merged fresh default/SoC builds blocked by shared-lock queue; pre-merge SoC build was interrupted on merge; no merged-base SoC evidence claimed |
+| dEQP-VK CTS subset (merged) | SKIP external-blocked | exit 77, `DEQP_VK_BIN` absent, `conformance_claim=false`, 43 tracked cases (`/tmp/opencode/rcverify_cts_v2.log`) |
+| FPGA/emulation trial (merged) | SKIP external-blocked | exit 77, no synthesis toolchain/board, 82-file static audit only, 6 gaps (`/tmp/opencode/rcverify_fpga_v2.log`) |
 
 ## 6. Known gaps
 
-- **AISA fault injection is not a dedicated RTL step.**  The MMU/IOMMU and ROP
-  fault cases are covered; illegal instruction, misaligned access, barrier
-  deadlock and watchdog faults are only exercised by the emulator/models.
-- **Trace/waveforms and coverage are off.**  `--trace` is parsed but not wired
+- **Merged-base fresh default build/SoC blocker:** no merged-RTL fresh
+  default simulator or SoC build was completed because the shared build lock
+  queue was saturated by parallel batch-15 jobs (each holder ~20+ min).
+  Pre-merge baseline results are labelled above; `docs/07` also records this
+  post-merge fresh-build gap. Fresh merged default ABI/Verilator/block metrics
+  and merged-base default contracts remain open evidence.
+- **Two merged-base host test failures:** `msaa_breadth_host` expects
+  `VK_ERROR_FEATURE_NOT_PRESENT` while merged ICD returns
+  `VK_ERROR_FORMAT_NOT_SUPPORTED` for a loudly rejected RGBA16F MSAA colour
+  attachment; `copy_commands2_negative_host` still expects 3D BC1 creation
+  rejected although merged Batch-14 X1 intentionally accepts BC1..BC5 3D
+  2D-slice volumes. Neither is a default-contract regression; both are open
+  triage items for the hardening task (`docs/06` §13).
+- **Long RTL CTest rows and full matrix were not rerun on the merged base.**
+  The configured matrix is 270 rows / 161 `SKIP_RETURN_CODE` properties; the
+  merged RC run executed the fast host subset (76 PASS + 1 SKIP + 2 triaged
+  FAIL), while config rows, long standalone unit rows, long full-ICD
+  graphics/texture/SoC rows, and merged targeted RTL rows remain documented
+  gaps.
+- **Heavy standalone unit/config rebuilds:** the long sbt/Verilator unit rows
+  are covered by checked-in slice evidence; merged driver unit passed via
+  `make -C sw/driver test-unit` (824 checks).
+- **SoC matrix:** full 14-row SoC matrix was not rerun on the merged base, and
+  the SoC memory model remains flat 4 MiB SRAM + 16 MiB UMA/DRAM with
+  maintenance-based coherence; no 24 h hardware/board soak or FPGA evidence.
+- **AISA fault injection is not a dedicated RTL step.** MMU/IOMMU/ROP and
+  scripted SoC fault rows cover the documented fault codes; illegal
+  instruction, misaligned access, barrier deadlock and watchdog faults remain
+  emulator/model-level or bounded scripted rows.
+- **Trace/waveforms and coverage are off.** `--trace` is parsed but not wired
   (`VM_TRACE=0`), and Verilator coverage is disabled (`VM_COVERAGE=0`).
-- **Random ISA differential RTL-vs-emulator does not exist**; the regression
-  uses directed kernels plus the unit-level random differentials in the MMU,
-  IOMMU and ROP runners.
-- **The 4-warp RTL config is not simulated here.**  The default model is
-  1 CU × 2 warps; `matmul_f32.s` (128 threads) is emulator-only until a 4-warp
-  build is regressed.
-- **SoC coverage is slow-tier only** and uses the fixed bare-metal firmware;
-  UART is observed through `soc_tb`, not a standalone device test.
-- **Vulkan graphics on RTL is still maturing.** Triangle/cube and TEX/TLD run
-  at the documented 64×64/128×128 subset, and texture sampling plus the
-  TextureUnit/TextureCache benches are in scope. RTL MSAA, mipmaps/LOD,
-  geometry/tessellation and ray tracing are not implemented; 4× MSAA is a host
-  RefBackend/ICD CTest today.
-- **The combined `--slow` CTest invocation was not run end-to-end** in this
-  environment.  Its generic CTests already ran in the fast tier, the RTL
-  triangle/cube graphics ran as separate slow steps, and so did the five SoC
-  modes; only the duplicated `vulkan-ctest-full` umbrella step is marked SKIP
-  in the report.
-- **No CI.**  The script is the CI entry point when one is added.
+- **Random ISA differential is bounded.** `tests/random_isa/run_random_isa.py`
+  covers integer ALU/SETP/MISC, finite FP32, 32/64-bit and bounded 128-bit
+  memory, and 64-bit immediate/divergence paths; unaligned/sub-word, wider
+  atomics, shared/constant/local, cache operators, MMU, coalescing/miss stress,
+  control/fault/coverage corpora remain open.
+- **4-warp/default-profile scope.** The default build is 1 CU × 2 warps with
+  legacy RF pass-through; 4-scheduler/RF/wave64 profiles are opt-in and bounded
+  as recorded in `docs/06` §9 (no timing/area/FPGA claim).
+- **RTL graphics is bounded.** Triangle/cube, textured/TEX/TLD, MSAA/early-Z/
+  Hi-Z, render passes/subpasses, bounded ROP and formatted texture rows are
+  implemented and tested; full geometry/tessellation/ray tracing, production
+  4–8 px/cycle throughput and full compressed-texture breadth remain deferred.
+- **Vulkan CTS is external-blocked.** The tracked harness (43 cases) returns
+  SKIP exit 77 without an operator-pinned `DEQP_VK_BIN`; no conformance claim
+  exists. The full CTest matrix is not a CTS result.
+- **No CI.** `tests/run_all_sim.sh` remains the local CI entry point; there is
+  no hosted CI pipeline yet.

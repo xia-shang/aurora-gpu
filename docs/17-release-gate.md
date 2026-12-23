@@ -342,8 +342,9 @@ changes, and the normalized archive digest verified twice.
 
 This table records the required row inventory and the last known status for
 each row family. Re-run the gate before quoting any status as evidence; the
-fresh Batch-15 release-candidate build/host/RTL/Python regressions are recorded
-separately in [`06-verification.md`](06-verification.md) §12, and a full strict
+Batch-15 release-candidate merged-base host/Python regressions and pre-merge
+fresh-build baseline are recorded separately in
+[`06-verification.md`](06-verification.md) §13, and a full strict
 release-gate run is still not claimed. A previous no-build run on stale
 in-tree artifacts had no fresh artifact provenance for every row, so the
 corresponding RTL rows were `SKIP`s.
@@ -391,11 +392,11 @@ corresponding RTL rows were `SKIP`s.
 | Level | Gate status | What is actually established |
 |---|---|---|
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
-| V1 | SKIP (release gate) | litmus passes 54 permitted variants on the emulator (not RTL memory-model evidence); the RC run re-ran default-profile RTL/standalone contracts recorded in `docs/06` §12; full release-gate RTL subsystem rows and RTL memory-model litmus remain open |
-| V2 | SKIP (release gate) | fresh default build and selected SoC/RC rows pass in `docs/06` §12; full 249-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
+| V1 | SKIP (release gate) | litmus passes 54 permitted variants on the emulator (not RTL memory-model evidence); pre-merge fresh default-profile RTL/standalone contracts are recorded in `docs/06` §12/§13, while merged-base fresh default/RTL rerun is blocked by the shared-lock queue and recorded as a gap in §13; full release-gate RTL subsystem rows and RTL memory-model litmus remain open |
+| V2 | SKIP (release gate) | pre-merge fresh default build contracts and merged-base Python/Vulkan configure/host rows (with two triaged host failures) are in `docs/06` §13; merged-base fresh default/SoC rebuild and selected RTL/SoC rows were lock-blocked (honest gap), and full 270-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP (release gate) | configured CTest **249 rows / 151 `SKIP_RETURN_CODE` properties**; host API/graphics CTest and LLVM compiler rows pass; the dEQP-VK harness exists and SKIPs (exit 77) without `DEQP_VK_BIN`; long full-RTL CTest rows and a real Vulkan 1.3 graphics + general-compute CTS result remain open |
+| V5 | SKIP (release gate) | configured CTest **270 rows / 161 `SKIP_RETURN_CODE` properties**; merged fast host run is **76 PASS + 1 SKIP + 2 triaged FAIL** (stale expectations in `msaa_breadth_host` and `copy_commands2_negative_host`, `docs/06` §13); the dEQP-VK harness exists and SKIPs (exit 77) without `DEQP_VK_BIN`; long full-RTL CTest rows and a real Vulkan 1.3 graphics + general-compute CTS result remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
@@ -405,10 +406,11 @@ authority.
 
 - A previous no-build run had no in-tree RTL/SoC simulator, SoC firmware or
   `thirdparty/gem5`, so the corresponding rows were SKIPs. The Batch-15 RC
-  worktree now has a fresh default build, fresh Vulkan build/CTest config and
-  selected SoC rows recorded in `docs/06` §12, but no complete strict release
-  gate run has been claimed; project artifacts from another checkout remain
-  rejected by default.
+  worktree has a pre-merge fresh default build baseline plus a merged-base fresh
+  Vulkan build/CTest configure and host runs recorded in `docs/06` §13; the
+  merged-base fresh default/SoC rebuild was blocked by the saturated shared
+  build lock (honest gap) and no complete strict release gate run has been
+  claimed; project artifacts from another checkout remain rejected by default.
 - `thirdparty/gem5` source is present in the RC worktree, but no fresh
   `gem5.opt` binary was rebuilt in the RC run; the V3 L0 architecture gate is
   not claimed as re-run here, and full gem5-integrated calibrated timing
