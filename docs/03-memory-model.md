@@ -673,8 +673,10 @@ remain **deferred**.
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
 send a line-aligned address with a 64-bit strobe positioned in the line. The
-L1D per-lane word path and the rasterizer count word send the byte address and
-a 4-bit strobe relative to that address. The L2 shifts the second form by
+L1D per-lane word path (including Batch-14 8/16-bit global stores) and the
+rasterizer count word send the byte address and a 4-bit strobe/data word
+relative to that address; SharedMem uses the shifted word form locally because
+its word array ignores byte strobes. The L2 shifts the word form by
 `addr[5:0]` bytes before merging into a cached line; write-through misses keep
 the original address/strobe because the backing store applies them at the
 unaligned address. The triangle test caught an unshifted merge: the fragment
@@ -1954,8 +1956,10 @@ the footprint or ending at the mip edge, optional block-aligned
 `bufferRowLength`/`bufferImageHeight` padding, edge blocks copied padded, and
 block-aligned image-to-image subrects); G6.6r.5 below extends the same
 block-aligned partial contract to BC1..BC5. Non-aligned/misaligned/overlapping/
-out-of-range copies are rejected loudly, and compressed 3D volumes remain
-rejected (including all BC 3D volumes). Unsupported hooks: no new host MMIO
+out-of-range copies are rejected loudly; compressed 3D volumes were rejected
+at G6.6r.2/r.4 and **Batch 14 X1** now supports BC1..BC5 + standard-footprint
+ASTC 2D-slice volumes while BC6H/BC7, non-standard/HDR ASTC volumes and
+arrayed/cube compressed volumes remain loud rejects. Unsupported hooks: no new host MMIO
 window, no new perf counter (existing TMU/cache counters count these fetches),
 and default smoke/G3/cache cycle contracts are unchanged.
 
@@ -1970,9 +1974,10 @@ depth-halving mips. Each mip packs `depth_i` z-slices at
 `mip_base + z*slice_size_i` and keep every block-row/column fetch inside the
 validated descriptor extent. Non-standard volume footprints 44..59, reserved
 IDs 60..63, HDR-profile volumes/HDR blocks, dual-plane volume blocks, BC
-volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly;
-G6.6r.5 below adds bounded BC1..BC5 partial copies for 2D/array images while
-BC compressed 3D volumes remain rejected.
+volumes and arrayed/cube volume flags fault/reject descriptor code 1 loudly at
+G6.6r.4; **Batch 14 X1** extends the 2D-slice volume contract to BC1..BC5
+(4x4 blocks, 8/16-byte blocks, block grid per slice) and keeps non-standard/HDR
+ASTC, BC6H/BC7 and arrayed/cube compressed volumes loud.
 
 **G6.6r.5 bounded BC1..BC5 block-aligned partial copies.** No new TEX
 descriptor/flag/MMIO word or perf counter is added; the compressed-copy
@@ -1992,7 +1997,8 @@ conversion). Full-mip BC copies keep the existing zero-offset/unpadded
 behavior when requested; non-block-aligned/misaligned offsets, extents or
 strides, buffer-offset misalignment, out-of-range regions, overlaps and
 compressed array layer mismatches reject loudly with no partial mutation. BC
-3D compressed volumes and BC atomics remain unsupported/loud.
+3D compressed volumes were loud at G6.6r.5; **Batch 14 X1** adds supported
+BC1..BC5 2D-slice volumes (BC6H/BC7 and BC atomics remain loud).
 
 **G6.6r.3 generic four-partition ASTC decode.** The shared exact decoder
 (`AstcDecode.scala`, `astc.py`, `astc_decode.h`) now accepts 1, 2, 3 or 4
@@ -2027,15 +2033,17 @@ converts binary16 to binary32 bit-for-bit (signed zero, subnormals, Inf, NaN
 payloads); the TMU/emulator/RefBackend nearest TEX/TLD output for these formats
 is the resulting F32 bit pattern. The bounded slice accepts only 2D
 single-layer descriptors with nearest filtering, one mip, no sRGB/trilinear/
-compare/anisotropy/array/cube/volume flags and TEX/TLD only; dual-plane blocks,
+compare/anisotropy/array/cube/volume flags and TEX/TEX.GRAD/TLD only; dual-plane blocks,
 bit31 HDR-profile flag on additive IDs, reserved/non-standard formats and
 mip/LOD/aniso/array/cube/volume combinations reject or fault descriptor/block
 code 1 loudly. The RTL widens the internal format register to 8 bits and adds
 `texAstcF16` plus 16-bit per-tap half capture; existing UNORM/sRGB/RGBA8 and
 bit31 HDR-profile-to-UNORM8 paths, default cycle contracts and all TMU/cache
-counters are unchanged. Additive IDs are internal descriptor/test formats, not
-Vulkan `VkFormat` tokens; Vulkan ASTC HDR `*_SFLOAT_BLOCK`, RGBA16F render
-targets and 3D ASTC block footprints remain out of scope.
+counters are unchanged. Additive IDs are internal descriptor IDs; **Batch 14 X1**
+maps the 14 Vulkan ASTC HDR `*_SFLOAT_BLOCK` `VkFormat` tokens 1:1 onto them
+(bounded 2D single-layer/single-mip nearest sampled/transfer; format queries
+and invalid use rejected loudly). RGBA16F render targets and 3D ASTC block
+footprints remain out of scope.
 
 ### 3.19 A5d bounded asynchronous COPY/FILL/list DMA engine
 
@@ -2277,6 +2285,68 @@ scheduler/TMU slices and other geometry overrides loudly at Config/build time
 instantiate none of the opt-in additions, keep the FABRIC window zero/ignored,
 and preserve smoke 1,018/6,138/3,066, G3 297/max_pending=2, L1D 410/L1I 306/L2
 1,064 and all default block ABIs.
+
+### 3.23 Batch 14 memory/cache/coherence race closure (H3-H5)
+
+This batch is a bounded verification/hardening closure over the existing
+clean-room RTL contracts; it adds no MMIO window, ISA word, block port or
+RTL/scala source change. Default profiles, ABI and cycle contracts are
+unchanged (smoke 1,018 / 6,138 / 3,066, G3 297 grid cycles / `max_pending=2`,
+L1D 410 / L1I 306 / L2 1,064).
+
+- **H3 DRAM/controller trace calibration.** `tests/memclose/h3_dram_trace_tb.cpp`
+  drives the bounded `MemController` RTL with deterministic directed
+  row-locality, priority/aging, refresh/forced-refresh-deferral and five seeded
+  random request queues and emits JSONL evidence (cycles, row hits/misses,
+  bank conflicts, refreshes/deferral, aging/class grants, queue peak/cycles,
+  active/refresh-active cycles, grant order, memory digest). The independent
+  cycle model `tests/memclose/dram_model.py` reproduces all traces exactly
+  (0% cycle/counter/digest error; deterministic repeat seeds) and conserves
+  `requests = read+write+atomic = row_hits+row_misses` with bounded
+  `max_queue <= 4`. This remains a 64 B-line, 4-bank open-row/refresh/aging
+  model with one external transaction in flight (multiple queued requests),
+  not a bank-group/full-DRAM timing model; QoS/pipe scale-out remains covered
+  by the separate L2 wrapper model.
+- **H4 coherent fabric race matrix.** `tests/memclose/h4_coh_race_tb.cpp`
+  exercises the `CohIoCoordinator` RTL across CP/CU/MCU/DMA ordered acks,
+  L2 writeback-before-invalidate ordering, FENCE sequence publication,
+  duplicate/late/early acks, per-domain epoch races, queue-full backpressure,
+  timeout/retry/terminal faults and clean recovery. The independent
+  `RaceFabric` model over `tests/test_coh_io_model.py` adds host stores, dirty
+  L2 writeback, participant caches (host/device/CP/CU/MCU/DMA), stale-line
+  negatives and epoch/ack/L2 races; it proves that invalidation is applied at
+  the accepted ack edge, stale epochs generate zero traffic/counters, and
+  terminal faults do not advance the applied epoch. This is still the bounded
+  coordinator/participant contract (no per-line sharer protocol or snooping
+  fabric).
+- **H5 cache policy/compression/writeback stress and loud matrix.**
+  `tests/memclose/h5_cache_stress_tb.cpp` stresses the 8-entry
+  `CompressedBacking` RTL with seeded mixed full/partial/compressible writes,
+  reads, add/exchange atomics, LRU eviction, drain, disable-triggered drain,
+  host-coherence gating/expansion and counter clear; the independent model
+  `tests/test_memclose_h5.py` additionally stresses the 128 B L2 model across
+  policy sidebands (inherit/default/evict-first/no-allocate/reserved loud
+  fallback), sector compression, writeback, atomics, host coherence, ECC
+  single-bit scrub and double-bit drop/refill recovery. Unsupported
+  combinations (128 B lines with slices/pipe/banked/QoS/sectorFill/memCtl,
+  128 B L1D with L2 profiles, compressed backing with slices/pipe/banked/QoS/
+  sectorFill/memCtl, sideband without L2, QoS/banked without pipe, separate
+  opt-in profile collisions) reject loudly in `AuroraConfig` and
+  `scripts/build_sim.sh`; the negative matrix script asserts rc 2 with the
+  named diagnostic before elaboration. Bounded zero/constant compression and
+  the 8-entry backing are not lossy/framebuffer compression.
+
+Measured: H3 standalone RTL bench `PASS h3_dram_trace: checks=32 cycles=104`
+and all 8 `H3TRACE` rows byte-exact to the independent cycle model (directed
+81/49/66 cycles + seeded 41/86/82/57/94 cycles, 0.0% error); H4 standalone RTL
+bench `PASS h4_coh_race: checks=54 cycles=240 l2reqs=1 completed=17 timeouts=3
+faults=9`; H5 standalone RTL bench `PASS h5_cache_stress: checks=33
+cycles=1079` with five drained seed digests matching the sequential-reference
+contract and negative matrix `8/8` unsupported combinations rc=2 with explicit
+diagnostics. Evidence details and exact per-slice results are recorded in
+[`06-verification.md`](06-verification.md) §12; the bounded controller
+calibration table is also summarized in [`perf.md`](perf.md) §6.7.2.
+
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
@@ -2751,3 +2821,17 @@ Wide (8/16-byte) accesses *are* checked and fault at decode.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.
+
+
+**Batch 14 X1/X2 note.**  The 48-byte TEX descriptor encoding is unchanged.
+Vulkan ASTC HDR `*_SFLOAT_BLOCK` tokens lower to the existing internal RGBA16F
+format IDs 64..77 (2D single-layer/single-mip nearest TEX/TEX.GRAD/TLD) and BC1..BC5
+formats now accept the same 2D-slice compressed-volume layout as standard ASTC
+LDR volumes (per-slice 4x4 block grids, block bytes 8 for BC1/BC4 and 16 for
+BC2/BC3/BC5, depth-halving mips, padded edge blocks, block-aligned partial
+z-slice transfers).  BC6H/BC7/ETC2, HDR-profile/HDR-SFLOAT volumes, non-standard
+ASTC volume footprints, reserved IDs and arrayed/cube compressed volumes remain
+loud rejects.  The X2 matrix closure and X5 cache bandwidth/format-limit
+conformance rows are verification/scoping additions over the same fixed-point
+Q16.16 filter/tap/LOD/compare contract; no MMIO window or block-ABI port was
+added.

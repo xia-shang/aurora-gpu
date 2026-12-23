@@ -46,6 +46,8 @@ POLICY_SELF_FILES = frozenset({
     "tests/test_release_manifest.py",
     "scripts/clean_room_audit.py",
     "tests/test_clean_room_audit.py",
+    "tests/soc/run_portable.py",
+    "tests/test_soc_portable.py",
 })
 
 REQUIRED_SPDX_PATHS = tuple(sorted(

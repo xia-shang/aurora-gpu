@@ -22,7 +22,7 @@ import os
 import subprocess
 import sys
 
-CASES = 14
+CASES = 17
 SIZE = 16
 INT_BYTES = 4 * 32 * 16
 BYTES = CASES * SIZE * SIZE * 4 + INT_BYTES
@@ -52,6 +52,11 @@ MARKERS = (
     "volume RGBA8_SINT texelFetch",
     "volume RGBA8_UINT nearest Lod-0 sample",
     "volume RGBA8_SINT nearest Lod-0 sample",
+    "BC1 3D layout",
+    "BC1 volume transfer/readback",
+    "BC1 volume nearest z slices",
+    "BC1 volume linear U/V/W blend",
+    "BC1 volume mip level1 selection",
     "ASTC 3D layout",
     "ASTC volume transfer/readback",
     "ASTC 4x4 volume nearest z slices",
@@ -62,7 +67,7 @@ MARKERS = (
     "3D 4x MSAA rejected loudly",
     "3D colour attachment usage rejected loudly",
     "3D storage usage rejected loudly",
-    "3D BC1 compressed rejected loudly",
+    "3D BC6H unsupported compressed rejected loudly",
     "3D ASTC HDR SFLOAT format rejected loudly",
     "3D D24S8 depth format rejected loudly",
     "3D RGB10A2 numeric format rejected loudly",

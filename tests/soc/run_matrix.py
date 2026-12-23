@@ -79,6 +79,8 @@ class Row:
     max_cycles: int
     words: int
     description: str
+    max_wall_seconds: float = 1800.0
+    max_log_bytes: int = 2_000_000
 
 
 ROWS: tuple[Row, ...] = (
@@ -723,25 +725,34 @@ def main(argv: list[str] | None = None) -> int:
                "--firmware", str(fw), *row.args]
         if row.name in ("boot-mcu", "fault-mcu", "fault-iommu"):
             cmd += ["--mcu-fw", str(mcu_fw)]
+        effective_timeout = min(float(args.timeout),
+                                float(row.max_wall_seconds))
         try:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True,
-                                  timeout=args.timeout)
+                                  timeout=effective_timeout)
             output = proc.stdout
         except subprocess.TimeoutExpired as exc:
             failures += 1
-            print(f"FAIL {row.name}: wall timeout after {args.timeout}s",
+            print(f"FAIL {row.name}: wall timeout after {effective_timeout}s",
                   file=sys.stderr)
             output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
             if log_dir is not None:
                 (log_dir / f"{row.name}.log").write_text(output, encoding="utf-8")
             continue
+        log_bytes = len(output.encode("utf-8"))
         if log_dir is not None:
             (log_dir / f"{row.name}.log").write_text(output, encoding="utf-8")
         try:
+            if log_bytes > row.max_log_bytes:
+                raise MatrixError(
+                    f"log bytes {log_bytes} > bound {row.max_log_bytes}")
             if proc.returncode != 0:
                 raise MatrixError(f"simulator exit={proc.returncode}")
             evidence = verify_row(row, output)
+            if int(evidence["cycles"]) > row.max_cycles:
+                raise MatrixError(
+                    f"cycles {evidence['cycles']} > bound {row.max_cycles}")
         except MatrixError as exc:
             failures += 1
             print(f"FAIL {row.name}: {exc}", file=sys.stderr)
@@ -750,6 +761,20 @@ def main(argv: list[str] | None = None) -> int:
             continue
         evidence["sim_sha256"] = sim_sha
         evidence["firmware_sha256"] = _sha256(fw)
+        evidence["log_sha256"] = hashlib.sha256(
+            output.encode("utf-8")).hexdigest()
+        evidence["log_bytes"] = log_bytes
+        evidence["resource_bounds"] = {
+            "max_cycles": row.max_cycles,
+            "max_wall_seconds": effective_timeout,
+            "max_log_bytes": row.max_log_bytes,
+        }
+        stable_evidence = {
+            k: v for k, v in evidence.items() if k != "evidence_sha256"
+        }
+        evidence["evidence_sha256"] = hashlib.sha256(
+            json.dumps(stable_evidence, sort_keys=True,
+                       separators=(",", ":")).encode("utf-8")).hexdigest()
         results.append(evidence)
         print(f"PASS {row.name:17s} cycles={evidence['cycles']:>8d} "
               f"words={evidence['words_checked']:4d} "
@@ -764,6 +789,28 @@ def main(argv: list[str] | None = None) -> int:
                  "scripted fault-injection/recovery rows; not arbitrary "
                  "hardware fault injection, a 24 h hardware/board soak, "
                  "CTS, or FPGA evidence",
+        "resource_bounds": {
+            "per_row_wall_timeout_s": {
+                row.name: min(float(args.timeout), float(row.max_wall_seconds))
+                for row in selected
+            },
+            "per_row_max_cycles": {
+                row.name: row.max_cycles for row in selected
+            },
+            "per_row_max_log_bytes": {
+                row.name: row.max_log_bytes for row in selected
+            },
+            "simulator_sha256": sim_sha,
+        },
+        "evidence": {
+            "row_order": [row.name for row in selected],
+            "per_row_log_sha256": {
+                str(r["row"]): r.get("log_sha256") for r in results
+            },
+            "per_row_evidence_sha256": {
+                str(r["row"]): r.get("evidence_sha256") for r in results
+            },
+        },
         "rows": results,
         "failures": failures,
     }

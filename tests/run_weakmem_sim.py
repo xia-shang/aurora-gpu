@@ -341,6 +341,24 @@ def main(argv: list[str] | None = None) -> int:
                     check(f"{name}_agreement", outcome != (1, 0, 1, 0),
                           f"single-L1/L2 slice forbids disagreement; "
                           f"outcome={outcome}", rows)
+                ref = emulate(src, block=32 * roles)
+                if not ref.ok:
+                    check(f"{name}_emulator", False,
+                          f"emulator fault {ref.fault}", rows)
+                else:
+                    emu_outcome = tuple(
+                        mem32(ref.memory,
+                              weak_cases.RESULT_BASE + 4 * i)
+                        for i in range(case.outcome_words))
+                    emu_permitted = weak_model.permitted_outcomes(case, "sc")
+                    emu_spec = corpus.check_outcome(spec, emu_outcome,
+                                                    model="sc")
+                    check(f"{name}_emulator",
+                          emu_outcome in emu_permitted and
+                          emu_spec is None,
+                          f"emulator SC outcome={emu_outcome} "
+                          f"cycles/steps={ref.instructions} "
+                          f"spec={emu_spec or 'ok'}", rows)
 
     if not args.skip_canonical:
         check("weak-only witness observed", bool(weak_witnesses),
@@ -464,6 +482,19 @@ def main(argv: list[str] | None = None) -> int:
                   outcome in permitted and outcome not in forbidden,
                   f"outcome={outcome} permitted={sorted(permitted)} "
                   f"cycles={result['cycles']}", rows)
+            ref = emulate(src, block=32 * len(case.threads))
+            if not ref.ok:
+                check(f"{name}_emulator", False, f"fault {ref.fault}", rows)
+            else:
+                emu_outcome = tuple(
+                    mem32(ref.memory, weak_cases.RESULT_BASE + 4 * i)
+                    for i in range(case.outcome_words))
+                emu_permitted = weak_model.permitted_outcomes(case, "sc")
+                check(f"{name}_emulator",
+                      emu_outcome in emu_permitted and
+                      emu_outcome not in forbidden,
+                      f"emulator outcome={emu_outcome} "
+                      f"permitted_sc={sorted(emu_permitted)}", rows)
 
     # -- illegal matrix + legal relaxed fence control -----------------------
     illegal = {
@@ -512,6 +543,18 @@ def main(argv: list[str] | None = None) -> int:
         check("illegal_" + name,
               (status & 0x4) != 0 and code == 1,
               f"fault code={code} status=0x{status:x}", rows)
+        # The G1.4 SC reference emulator deliberately accepts sub-word/64-bit/
+        # 128-bit scoped LDG/STG widths (docs/16 §7.3), while the opt-in RTL
+        # weak slice restricts load/store widths to 32 bits.  Compare the
+        # emulator for the scope/order/field/atomic/barrier faults it also
+        # rejects; the RTL still checks the full width matrix in every case.
+        if not name.startswith(("ldg_width_", "stg_width_")):
+            ref = emulate(src, block=32, max_steps=10000)
+            check("illegal_" + name + "_emulator",
+                  (not ref.ok) and ref.fault is not None and
+                  ref.fault.code == 1,
+                  f"emulator ok={ref.ok} fault="
+                  f"{getattr(ref.fault, 'code', -1)}", rows)
 
     # Legal relaxed fence is a no-op ordering point and must complete cleanly.
     legal_fence = isa.encode(
@@ -527,6 +570,9 @@ def main(argv: list[str] | None = None) -> int:
     check("legal_membar_relaxed", result["cycles"] > 0,
           f"legal RELAXED fence completed in {result['cycles']} cycles",
           rows)
+    ref = emulate(src, block=32, max_steps=10000)
+    check("legal_membar_relaxed_emulator", ref.ok,
+          f"emulator legal RELAXED fence ok={ref.ok}", rows)
 
     print(f"\nPASS G5.xd weak-memory RTL slice: {len(rows)} checks, "
           f"{len(weak_witnesses)} weak-only canonical outcome(s)")

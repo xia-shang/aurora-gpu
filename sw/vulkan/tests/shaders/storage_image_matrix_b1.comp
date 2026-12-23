@@ -1,0 +1,92 @@
+// Batch-14 storage-image format matrix B1: packed RGBA8/RGBA16 integers.
+#version 450
+layout(local_size_x = 32) in;
+layout(rgba8ui, set = 0, binding = 0) uniform uimage2D imgRgba8ui;
+layout(rgba8i, set = 0, binding = 1) uniform iimage2D imgRgba8i;
+layout(rgba16ui, set = 0, binding = 2) uniform uimage2D imgRgba16ui;
+layout(rgba16i, set = 0, binding = 3) uniform iimage2D imgRgba16i;
+layout(std430, set = 0, binding = 4) buffer Out {
+    uint old_words[4 * 32 * 4];
+    uint size_words[8];
+    uint oob_old[4 * 4];
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int(i & 7u), int(i >> 3u));
+    ivec2 oob = ivec2(100, 100);
+
+    uvec4 v0 = imageLoad(imgRgba8ui, p);
+    uint b0 = (0u * 32u + i) * 4u;
+    outb.old_words[b0 + 0u] = v0.x;
+    outb.old_words[b0 + 1u] = v0.y;
+    outb.old_words[b0 + 2u] = v0.z;
+    outb.old_words[b0 + 3u] = v0.w;
+    uvec4 o0 = imageLoad(imgRgba8ui, oob);
+    if (i == 0u) {
+        outb.oob_old[0u] = o0.x;
+        outb.oob_old[1u] = o0.y;
+        outb.oob_old[2u] = o0.z;
+        outb.oob_old[3u] = o0.w;
+    }
+    imageStore(imgRgba8ui, p,
+               uvec4((i + 1u) & 255u, (i * 3u + 7u) & 255u, 200u, 255u));
+    imageStore(imgRgba8ui, oob, uvec4(1u));
+
+    ivec4 v1 = imageLoad(imgRgba8i, p);
+    uint b1 = (1u * 32u + i) * 4u;
+    outb.old_words[b1 + 0u] = uint(v1.x);
+    outb.old_words[b1 + 1u] = uint(v1.y);
+    outb.old_words[b1 + 2u] = uint(v1.z);
+    outb.old_words[b1 + 3u] = uint(v1.w);
+    ivec4 o1 = imageLoad(imgRgba8i, oob);
+    if (i == 0u) {
+        outb.oob_old[4u] = uint(o1.x);
+        outb.oob_old[5u] = uint(o1.y);
+        outb.oob_old[6u] = uint(o1.z);
+        outb.oob_old[7u] = uint(o1.w);
+    }
+    imageStore(imgRgba8i, p, ivec4(-int(i) - 1, -128, 127, 0));
+    imageStore(imgRgba8i, oob, ivec4(1));
+
+    uvec4 v2 = imageLoad(imgRgba16ui, p);
+    uint b2 = (2u * 32u + i) * 4u;
+    outb.old_words[b2 + 0u] = v2.x;
+    outb.old_words[b2 + 1u] = v2.y;
+    outb.old_words[b2 + 2u] = v2.z;
+    outb.old_words[b2 + 3u] = v2.w;
+    uvec4 o2 = imageLoad(imgRgba16ui, oob);
+    if (i == 0u) {
+        outb.oob_old[8u] = o2.x;
+        outb.oob_old[9u] = o2.y;
+        outb.oob_old[10u] = o2.z;
+        outb.oob_old[11u] = o2.w;
+    }
+    imageStore(imgRgba16ui, p,
+               uvec4((i * 257u) & 0xffffu, 0x1234u, 0xffffu, i * 100u));
+    imageStore(imgRgba16ui, oob, uvec4(1u));
+
+    ivec4 v3 = imageLoad(imgRgba16i, p);
+    uint b3 = (3u * 32u + i) * 4u;
+    outb.old_words[b3 + 0u] = uint(v3.x);
+    outb.old_words[b3 + 1u] = uint(v3.y);
+    outb.old_words[b3 + 2u] = uint(v3.z);
+    outb.old_words[b3 + 3u] = uint(v3.w);
+    ivec4 o3 = imageLoad(imgRgba16i, oob);
+    if (i == 0u) {
+        outb.oob_old[12u] = uint(o3.x);
+        outb.oob_old[13u] = uint(o3.y);
+        outb.oob_old[14u] = uint(o3.z);
+        outb.oob_old[15u] = uint(o3.w);
+    }
+    imageStore(imgRgba16i, p, ivec4(-int(i) * 100 - 1, -32768, 32767, 0));
+    imageStore(imgRgba16i, oob, ivec4(1));
+
+    ivec2 s2 = imageSize(imgRgba16ui);
+    ivec2 s3 = imageSize(imgRgba16i);
+    if (i == 0u) {
+        outb.size_words[0] = uint(s2.x);
+        outb.size_words[1] = uint(s2.y);
+        outb.size_words[2] = uint(s3.x);
+        outb.size_words[3] = uint(s3.y);
+    }
+}
