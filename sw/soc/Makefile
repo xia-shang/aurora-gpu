@@ -75,6 +75,11 @@ FAULT_DMA_ELF := $(BUILD)/soc_fault_dma.elf
 FAULT_DMA_BIN := $(BUILD)/soc_fault_dma.bin
 FAULT_IOMMU_ELF := $(BUILD)/soc_fault_iommu.elf
 FAULT_IOMMU_BIN := $(BUILD)/soc_fault_iommu.bin
+SHARED_REDUCE_KERNEL_SRC := kernels/shared_reduce_soc.s
+SHARED_REDUCE_KERNEL_BIN := $(BUILD)/shared_reduce_soc.bin
+SHARED_REDUCE_KERNEL_HDR := $(BUILD)/shared_reduce_soc_kernel.h
+SHARED_REDUCE_ELF := $(BUILD)/soc_shared_reduce.elf
+SHARED_REDUCE_BIN := $(BUILD)/soc_shared_reduce.bin
 BOARD_SOAK_ELF := $(BUILD)/soc_board_soak.elf
 BOARD_SOAK_BIN := $(BUILD)/soc_board_soak.bin
 GPU_FW_BIN := $(ROOT)/build/gpu-fw/gpu_fw.bin
@@ -89,7 +94,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_MULTI_BIN) \
      $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN) $(RING_PREEMPT_BIN) \
      $(BOOT_MCU_BIN) $(FAULT_MEM_BIN) $(FAULT_CP_BIN) $(FAULT_MCU_BIN) \
-     $(FAULT_DMA_BIN) $(FAULT_IOMMU_BIN) $(BOARD_SOAK_BIN)
+     $(FAULT_DMA_BIN) $(FAULT_IOMMU_BIN) $(SHARED_REDUCE_BIN) $(BOARD_SOAK_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -317,6 +322,23 @@ $(FAULT_DMA_BIN): $(FAULT_DMA_ELF)
 $(FAULT_IOMMU_BIN): $(FAULT_IOMMU_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_fault_iommu.lst
+	@ls -l $@
+
+$(SHARED_REDUCE_KERNEL_BIN): $(SHARED_REDUCE_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(SHARED_REDUCE_KERNEL_HDR): $(SHARED_REDUCE_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< shared_reduce_soc_kernel > $@
+
+$(SHARED_REDUCE_ELF): start.S link.ld $(SHARED_REDUCE_KERNEL_HDR) \
+                      $(FIXTURE_DIR)/soc_shared_reduce.c \
+                      $(FIXTURE_DIR)/soc_fw_common.h check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -I$(FIXTURE_DIR) -T link.ld -o $@ start.S \
+	    $(FIXTURE_DIR)/soc_shared_reduce.c
+
+$(SHARED_REDUCE_BIN): $(SHARED_REDUCE_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_shared_reduce.lst
 	@ls -l $@
 
 $(BOARD_SOAK_BIN): $(BOARD_SOAK_ELF)

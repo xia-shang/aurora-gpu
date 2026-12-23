@@ -15,6 +15,7 @@ Rows:
   legacy-vecadd       legacy MMIO launch + CPU/GPU vecadd
   legacy-ring         legacy CP ring DISPATCH/TIMESTAMP/FENCE + vecadd
   legacy-triangle32   legacy 32x32 triangle (VS -> raster -> FS -> ROP)
+  legacy-shared       legacy shared-memory reduction with BAR.SYNC + 496 sum
   uma-dram            CPU/GPU shared DRAM/UMA buffers + coherence/alias probe
   mmu-sv39            Sv39 remap, ASID context, data/fetch faults, 2-warp MMU
   ring-multi          two CP contexts, per-context page tables, fault/hang/
@@ -79,6 +80,8 @@ class Row:
     max_cycles: int
     words: int
     description: str
+    max_wall_seconds: float = 1800.0
+    max_log_bytes: int = 8 * 1024 * 1024
 
 
 ROWS: tuple[Row, ...] = (
@@ -96,6 +99,13 @@ ROWS: tuple[Row, ...] = (
         "legacy-triangle32", ("legacy", "graphics"),
         "soc_triangle32.bin", ("--triangle32",), 5_000_000, 1024,
         "legacy 32x32 triangle: 392 fragments/pixels and 1024 fb words",
+    ),
+    Row(
+        "legacy-shared", ("legacy", "compute", "shared_memory",
+                          "workgroup_barrier", "reduction"),
+        "soc_shared_reduce.bin", ("--shared-reduce",), 5_000_000, 9,
+        "legacy shared-memory barrier reduction: sum(0..31)=496, "
+        "8 evidence + 1 output word",
     ),
     Row(
         "uma-dram", ("uma", "dram", "coherence"),
@@ -189,6 +199,7 @@ REQUIRED_COVERAGE = frozenset({
     "iommu_fault_record", "iommu_reset_recovery", "mcu_fault",
     "cpu_gpu_dram_soak", "board_soak_proxy", "coherence",
     "l2_flush_invalidate", "bounded_runtime",
+    "shared_memory", "workgroup_barrier", "reduction",
 })
 
 ROW_BY_NAME = {row.name: row for row in ROWS}
@@ -276,6 +287,22 @@ def verify_legacy_triangle32(output: str, line: str) -> dict[str, object]:
     _need_uart(output, "TRIANGLE OK\n")
     return {"mode": "triangle32", "fragments": 392, "pixels": 392,
             "words": 1024}
+
+
+def verify_legacy_shared(output: str, line: str) -> dict[str, object]:
+    _need(_field(line, "mode") == "shared-reduce", "mode mismatch")
+    _common_600d(line)
+    _need_uart(output, "SHARED REDUCE OK\n")
+    sum_v = _need_int(line, "sum", 496)
+    kernel_words = _int_field(line, "kernel_words")
+    _need(kernel_words > 0, "kernel_words == 0")
+    fence = _need_int(line, "fence", 0x33)
+    _need_int(line, "errors", 0)
+    evidence = _need_int(line, "evidence", 8)
+    _need_int(line, "words", 9)
+    return {"mode": "shared-reduce", "sum": sum_v,
+            "kernel_words": kernel_words, "fence": fence,
+            "evidence_words": evidence, "words": 9}
 
 
 def verify_uma_dram(output: str, line: str) -> dict[str, object]:
@@ -597,6 +624,7 @@ VERIFIERS: dict[str, Callable[[str, str], dict[str, object]]] = {
     "legacy-vecadd": verify_legacy_vecadd,
     "legacy-ring": verify_legacy_ring,
     "legacy-triangle32": verify_legacy_triangle32,
+    "legacy-shared": verify_legacy_shared,
     "uma-dram": verify_uma_dram,
     "mmu-sv39": verify_mmu_sv39,
     "ring-multi": verify_ring_multi,
@@ -651,6 +679,74 @@ def _run_build() -> None:
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
+def canonical_digest(obj: object) -> str:
+    """Deterministic SHA-256 of canonical JSON for evidence records."""
+    blob = json.dumps(obj, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def finalize_row(evidence: dict[str, object]) -> dict[str, object]:
+    out = dict(evidence)
+    out["evidence_sha256"] = canonical_digest(out)
+    return out
+
+
+def _is_hex_digest(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 64 and
+            all(c in "0123456789abcdef" for c in value))
+
+
+def validate_summary(summary: object) -> dict[str, object]:
+    """Re-validate a recorded matrix summary and all row evidence digests."""
+    if not isinstance(summary, dict):
+        raise MatrixError("summary is not a JSON object")
+    if summary.get("schema") != "aurora-soc-v2-matrix/1":
+        raise MatrixError(f"unexpected summary schema {summary.get('schema')!r}")
+    if summary.get("failures") != 0:
+        raise MatrixError(f"summary reports failures={summary.get('failures')!r}")
+    rows = summary.get("rows")
+    if not isinstance(rows, list) or not rows:
+        raise MatrixError("summary has no rows list")
+    seen: set[str] = set()
+    total_cycles = 0
+    total_words = 0
+    for entry in rows:
+        if not isinstance(entry, dict):
+            raise MatrixError("row evidence is not an object")
+        name = entry.get("row")
+        if name not in ROW_BY_NAME:
+            raise MatrixError(f"unknown row {name!r}")
+        if name in seen:
+            raise MatrixError(f"duplicate row {name!r}")
+        seen.add(name)
+        row = ROW_BY_NAME[name]
+        if entry.get("coverage") != list(row.coverage):
+            raise MatrixError(f"{name}: coverage mismatch")
+        if entry.get("firmware") != row.firmware:
+            raise MatrixError(f"{name}: firmware mismatch")
+        if entry.get("args") != list(row.args):
+            raise MatrixError(f"{name}: args mismatch")
+        if entry.get("words_checked") != row.words:
+            raise MatrixError(f"{name}: words_checked mismatch")
+        cycles = entry.get("cycles")
+        if not isinstance(cycles, int) or isinstance(cycles, bool) or cycles <= 0:
+            raise MatrixError(f"{name}: invalid cycles {cycles!r}")
+        for key in ("sim_sha256", "firmware_sha256", "log_sha256",
+                    "evidence_sha256"):
+            if not _is_hex_digest(entry.get(key)):
+                raise MatrixError(f"{name}: missing/invalid {key}")
+        digest = entry.get("evidence_sha256")
+        body = {k: v for k, v in entry.items() if k != "evidence_sha256"}
+        if canonical_digest(body) != digest:
+            raise MatrixError(f"{name}: evidence_sha256 mismatch")
+        total_cycles += cycles
+        total_words += int(entry["words_checked"])
+    if summary.get("rows_sha256") != canonical_digest(rows):
+        raise MatrixError("summary rows_sha256 mismatch")
+    return {"rows": len(rows), "total_cycles": total_cycles,
+            "total_words": total_words}
+
+
 def _selected_rows(names: str | None) -> list[Row]:
     if not names:
         return list(ROWS)
@@ -678,6 +774,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="per-row raw log directory (empty string disables)")
     ap.add_argument("--timeout", type=float, default=1800.0,
                     help="per-row wall-time bound in seconds (default 1800)")
+    ap.add_argument("--max-log-bytes", type=int, default=16 * 1024 * 1024,
+                    help="per-row raw log byte bound (default 16 MiB)")
+    ap.add_argument("--verify-summary", default=None,
+                    help="re-validate a recorded JSON summary and exit")
     args = ap.parse_args(argv)
 
     if args.list:
@@ -685,6 +785,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{row.name:18s} words={row.words:4d} "
                   f"coverage={','.join(row.coverage)}")
         return 0
+
+    if args.verify_summary is not None:
+        path = (ROOT / args.verify_summary).resolve()
+        try:
+            summary = json.loads(path.read_text(encoding="utf-8"))
+            report = validate_summary(summary)
+        except (OSError, json.JSONDecodeError, MatrixError) as exc:
+            print(f"SOC MATRIX SUMMARY FAIL: {exc}", file=sys.stderr)
+            return 1
+        print(f"SOC MATRIX SUMMARY PASS rows={report['rows']} "
+              f"total_cycles={report['total_cycles']} "
+              f"total_words={report['total_words']}")
+        return 0
+
+    if args.timeout <= 0 or args.max_log_bytes <= 0:
+        print("FAIL timeout and max-log-bytes must be positive", file=sys.stderr)
+        return 2
 
     selected = _selected_rows(args.only)
     if args.build:
@@ -723,18 +840,35 @@ def main(argv: list[str] | None = None) -> int:
                "--firmware", str(fw), *row.args]
         if row.name in ("boot-mcu", "fault-mcu", "fault-iommu"):
             cmd += ["--mcu-fw", str(mcu_fw)]
+        eff_timeout = min(args.timeout, row.max_wall_seconds)
+        eff_log_bytes = min(args.max_log_bytes, row.max_log_bytes)
+        if eff_timeout <= 0 or eff_log_bytes <= 0:
+            failures += 1
+            print(f"FAIL {row.name}: invalid resource bound "
+                  f"timeout={eff_timeout} max_log_bytes={eff_log_bytes}",
+                  file=sys.stderr)
+            continue
         try:
             proc = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT, text=True,
-                                  timeout=args.timeout)
+                                  timeout=eff_timeout)
             output = proc.stdout
         except subprocess.TimeoutExpired as exc:
             failures += 1
-            print(f"FAIL {row.name}: wall timeout after {args.timeout}s",
+            print(f"FAIL {row.name}: wall timeout after {eff_timeout}s",
                   file=sys.stderr)
             output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
             if log_dir is not None:
                 (log_dir / f"{row.name}.log").write_text(output, encoding="utf-8")
+            continue
+        log_bytes = len(output.encode("utf-8"))
+        if log_bytes > eff_log_bytes:
+            failures += 1
+            print(f"FAIL {row.name}: raw log {log_bytes} bytes exceeds "
+                  f"bound {eff_log_bytes}", file=sys.stderr)
+            if log_dir is not None:
+                (log_dir / f"{row.name}.log").write_text(
+                    output[:eff_log_bytes], encoding="utf-8")
             continue
         if log_dir is not None:
             (log_dir / f"{row.name}.log").write_text(output, encoding="utf-8")
@@ -750,6 +884,10 @@ def main(argv: list[str] | None = None) -> int:
             continue
         evidence["sim_sha256"] = sim_sha
         evidence["firmware_sha256"] = _sha256(fw)
+        evidence["log_sha256"] = hashlib.sha256(output.encode("utf-8")).hexdigest()
+        evidence["log_bytes"] = log_bytes
+        evidence["timeout_s"] = eff_timeout
+        evidence = finalize_row(evidence)
         results.append(evidence)
         print(f"PASS {row.name:17s} cycles={evidence['cycles']:>8d} "
               f"words={evidence['words_checked']:4d} "
@@ -765,6 +903,12 @@ def main(argv: list[str] | None = None) -> int:
                  "hardware fault injection, a 24 h hardware/board soak, "
                  "CTS, or FPGA evidence",
         "rows": results,
+        "rows_sha256": canonical_digest(results),
+        "resource_bounds": {
+            row.name: {"max_wall_seconds": row.max_wall_seconds,
+                       "max_log_bytes": row.max_log_bytes}
+            for row in ROWS
+        },
         "failures": failures,
     }
     if json_path is not None:

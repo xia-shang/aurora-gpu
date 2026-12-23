@@ -69,6 +69,10 @@ static constexpr uint32_t PREEMPT_GRID_A = 8u;
 static constexpr uint32_t PREEMPT_GRID_B = 6u;
 static constexpr uint32_t PREEMPT_BLOCK = 32u;
 static constexpr uint32_t PREEMPT_EVIDENCE = 0x00003500u;
+static constexpr uint32_t SHARED_OUT = 0x00014000u;
+static constexpr uint32_t SHARED_EVIDENCE = 0x00003500u;
+static constexpr uint32_t SHARED_FENCE = 0x33u;
+static constexpr uint32_t SHARED_SUM = 496u;
 static constexpr uint32_t BOOT_MCU_EVIDENCE = 0x00003500u;
 static constexpr uint32_t BOOT_MCU_INFO = 0x00003040u;
 static constexpr uint32_t BOOT_MCU_PRELOAD = 0x00080000u;
@@ -182,6 +186,7 @@ int main(int argc, char **argv) {
   bool ring = false;
   bool ring_multi = false;
   bool ring_preempt = false;
+  bool shared_reduce = false;
   bool boot_mcu = false;
   bool fault_mem = false;
   bool fault_cp = false;
@@ -213,6 +218,8 @@ int main(int argc, char **argv) {
     } else if (a == "--ring-preempt") {
       ring = true;
       ring_preempt = true;
+    } else if (a == "--shared-reduce") {
+      shared_reduce = true;
     } else if (a == "--boot-mcu") {
       boot_mcu = true;
     } else if (a == "--fault-mem") {
@@ -249,6 +256,8 @@ int main(int argc, char **argv) {
       firmware = "build/soc/soc_ring_multi.bin";
     } else if (ring_preempt) {
       firmware = "build/soc/soc_ring_preempt.bin";
+    } else if (shared_reduce) {
+      firmware = "build/soc/soc_shared_reduce.bin";
     } else if (boot_mcu) {
       firmware = "build/soc/soc_boot_mcu.bin";
     } else if (fault_mem) {
@@ -1097,6 +1106,48 @@ int main(int argc, char **argv) {
                 ev[32], ev[33], ev[34], ev[35], ev[36], ev[37],
                 mem_errors, ev[38], a_errors, b_errors, c_errors, evn,
                 (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (shared_reduce) {
+    const uint32_t evn = 8u;
+    uint32_t ev[8] = {0};
+    for (uint32_t i = 0; i < evn; i += 2) {
+      uint64_t pair = dbg_read_value(SHARED_EVIDENCE + i * 4u);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    uint32_t sum = dbg_read_u32(SHARED_OUT);
+    unsigned ev_errors = 0;
+    auto chk_ev = [&](uint32_t idx, uint32_t want) {
+      if (ev[idx] != want) {
+        if (ev_errors < 8) {
+          std::fprintf(stderr, "soc_tb: shared-reduce ev[%u]=0x%08x want 0x%08x\n",
+                       idx, ev[idx], want);
+        }
+        ++ev_errors;
+      }
+    };
+    chk_ev(0, 0x53485244u); /* 'SHRD' */
+    chk_ev(1, SHARED_SUM);
+    if (ev[2] == 0u) ++ev_errors;
+    chk_ev(3, SHARED_FENCE);
+    chk_ev(4, 0u);
+    if ((ev[5] & 0x2u) == 0u || (ev[5] & 0x4u) != 0u) ++ev_errors;
+    chk_ev(6, 0u);
+    chk_ev(7, 0xc0deu);
+    if (sum != SHARED_SUM) ++ev_errors;
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("SHARED REDUCE OK\n") != std::string::npos &&
+              ev_errors == 0 && (ev[2] > 0u) && (sum == SHARED_SUM);
+    std::printf("soc_tb: %s (mode=shared-reduce exit=0x%08x status=0x%08x "
+                "sum=%u kernel_words=%u fence=0x%x errors=%u evidence=%u "
+                "words=9 cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, sum, ev[2], ev[3],
+                ev[4], evn, (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;
     return ok ? 0 : 1;

@@ -202,6 +202,7 @@ and timeout lines; they are not part of the architectural ABI.
 | `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
 | `kernels/vecadd_uma.s` | vecadd with A/B/C in the 0x4000_0000 UMA aperture (G4.6) |
+| `kernels/shared_reduce_soc.s` | shared-memory reduction with `BAR.SYNC` for the `legacy-shared` SoC row |
 | `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
 | `kernels/triangle_fs.s` | AISA fragment shader; writes shaded RGBA8 to fragment word 6 |
 | `kernels/triangle_fs32.s` | 32×32 variant (now identical apart from the count/buffer addresses) |
@@ -398,7 +399,7 @@ fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
   aggregate checksum and periodic explicit L2 flush/invalidate cycles. It is
   **not** a 24 h hardware/board soak.
 
-The bounded deterministic matrix runner drives all fourteen SoC rows and
+The bounded deterministic matrix runner drives all fifteen SoC rows and
 records per-row exact cycles, checked word/pixel/fault counts, firmware/sim
 hashes and raw logs; `tests/soc/run_soak.py` repeats the matrix rows for a
 bounded number of deterministic iterations under an overall wall-time budget
@@ -563,6 +564,7 @@ cycle evidence in
 | `legacy-vecadd` | legacy MMIO, CPU boot, compute | PASS, **10,695 cycles**, 64 words (32 A + 32 C) and status/exit `0x600d0000` exact; UART `VECADD OK` |
 | `legacy-ring` | legacy CP ring DISPATCH/TIMESTAMP/FENCE | PASS, **11,998 cycles**, 64 words, `CP_IRQ_STATUS=0x5`, head==tail; UART `VECADD OK (ring)` |
 | `legacy-triangle32` | legacy 32×32 triangle (VS→raster→FS→ROP) | PASS, **109,107 cycles**, 392 fragments / 392 pixels, center `0xffff2020`, 1,024 framebuffer words checked |
+| `legacy-shared` | legacy shared-memory reduction with workgroup barrier | PASS, **9 words** (8 evidence + 1 output), `shared[0..31]` reduction sum `496` written to `0x14000`, fence `0x33`, zero errors; bounded fresh-build evidence recorded in [`06-verification.md` §9](06-verification.md#9-measured-bring-up-results-simulator) |
 | `uma-dram` | UMA/DRAM shared memory, coherence, alias probe | PASS, **18,750 cycles**, 74 words; CPU init / GPU compute / CPU read-back in place, second in-place launch `4*i+107`, SRAM/DRAM alias probes `5a5a5a5a`/`a5a5a5a5`, DRAM accesses=440 / writes=193 |
 | `mmu-sv39` | Sv39 remap, ASID/context, data+fetch faults, 2-warp | PASS, **212,132 cycles**, 151 words; data fault `0x03000201` at VA `0x40002000` cleared by `MMU_FLUSH`, fetch faults `0x03020301`/`0x03020701`/`0x03020201`/`0x03020801` at VA `0x40003000`, ASID/context/US+SUM stages, 64-word two-warp output, 7 PTE checks |
 | `ring-multi` | multi-context CP, per-context PT, fault/hang/reset isolation, L2 invalidate/repair | PASS, **489,550 cycles**, 200 words; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang fault 0x48 head=0/opcode=6; CU fault code=6 pc=0x40008 info=0x1; per-context page fault code=3; `coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3` (coherent host-write/L2 invalidate repair active) |
@@ -582,7 +584,7 @@ repeats selected/full matrix rows for bounded iterations under a wall-time
 budget, requires identical per-iteration row evidence/cycle digests, and
 records schema `aurora-soc-board-soak/1` (`evidence_sha256`, per-iteration
 hashes, total cycles/words, deterministic/all_ok). The default two-iteration
-run covers all fourteen rows; a mismatch, non-positive evidence, timeout or
+run covers all fifteen rows; a mismatch, non-positive evidence, timeout or
 budget overrun fails loudly. It is a bounded soak proxy, not a 24 h hardware
 soak or a board/FPGA result.
 

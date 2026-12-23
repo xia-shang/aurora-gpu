@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (1134 tests, 5 skipped); the Verilator harness runs
+green (1147 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 249 CTest entries (151 `SKIP_RETURN_CODE` properties with
 `AURORA_SIM` configured; optional simulator/special-build/LLVM or `DEQP_VK_BIN`
@@ -39,7 +39,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 
 
 
-| Python unit/ISA tests | 1134, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 1147, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench, A1b packet bench, A1c engine/WAIT_OTHER phases and A5d.2 physical overlap bench), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), A3.4a multi-scheduler warp-shell `SchedulerShellSpec` + `tests/sched/` standalone reference-model bench (plus full-RTL `tests/run_sched_shell_sim.py`), G3.2/G3.1b banked RF/operand-collector `tests/rf/` (plus full-RTL `tests/run_rf_sim.py`), G3.5 L1D v2 (`tests/l1/`), L1I v2 (`tests/l1i/`) and G3.5d sector-fill L1D/L2 (`tests/sector/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, A1b packet ring, A1c graphics/compute engine + kernel-ring control tests, opt-in A5d.2 graphics/compute physical overlap/hazard differential (`tests/run_a5d2_overlap_sim.py`), SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
@@ -103,7 +103,7 @@ mkdir -p build
 
 
 
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 1134 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 1147 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img

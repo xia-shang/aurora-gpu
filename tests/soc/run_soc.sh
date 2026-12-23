@@ -14,6 +14,7 @@
 #   tests/soc/run_soc.sh --fault-mcu   # MCU boot trap/mailbox/update faults
 #   tests/soc/run_soc.sh --fault-dma   # async-DMA descriptor fault/isolation/reset
 #   tests/soc/run_soc.sh --fault-iommu # MCU device-IOMMU self-test/fault/clear/reset
+#   tests/soc/run_soc.sh --shared-reduce # legacy shared-memory barrier reduction
 #   tests/soc/run_soc.sh --soak-board  # bounded CPU/GPU/DRAM UMA soak proxy
 #   tests/soc/run_soc.sh --ring --triangle32  # DRAW through the command ring
 #   tests/soc/run_soc.sh --mmu       # vecadd through Sv39 page tables + fault test
