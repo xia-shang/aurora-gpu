@@ -1,6 +1,6 @@
 # Aurora GPU — Building and Running
 Status: the toolchain, Chisel elaboration, Verilator build, assembler, emulator
-and all 1,146 Python tests (1,117 in the non-legacy release-gate denominator,
+and all 1,264 Python tests (1,235 in the non-legacy release-gate denominator,
 5 skipped legacy MMA RTL rows) work in this checkout; the RTL system tests
 (vecadd, atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator.
 See [`docs/06-verification.md`](06-verification.md) for the bring-up commands and
@@ -12,7 +12,7 @@ and do not verify.
 | Toolchain under `.tools/` | Implemented |
 | Chisel compile / RTL emission | Implemented |
 | Verilator simulator build | Implemented |
-| Assembler / emulator / 1,146 tests | Implemented |
+| Assembler / emulator / 1,264 tests | Implemented |
 | RTL system tests | Implemented (vecadd, atomics, coalescer, triangle/cube, CP, SoC/MMU) |
 | Re-bootstrap script | `scripts/bootstrap-toolchain.sh` (rootless, network required) |
 | Optional Bazel host build | Implemented (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core; see [`bazel.md`](bazel.md) |
@@ -133,7 +133,7 @@ MCU SRAM. The host downloads it through `MCU_RAM_ADDR`/`MCU_RAM_DATA`/
 
 ## 3. Assemble, emulate, simulate
 ```sh
-# Python unit tests (1,146 tests; 1,117 non-legacy release-gate denominator)
+# Python unit tests (1,264 tests; 1,235 non-legacy release-gate denominator)
 mkdir -p build
 PYTHONPATH=sw python3 -m unittest discover -s tests
 

@@ -1735,7 +1735,8 @@ def main() -> int:
         ("integer format with trilinear flag", dict(filt=0, fmt=3, flags=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("ASTC unaligned row pitch", dict(filt=0, fmt=16, pitch=20)),
-        ("ASTC unsupported format", dict(filt=0, fmt=44)),
+        ("reserved format 60", dict(filt=0, fmt=60)),
+        ("format 92 outside bounded subset", dict(filt=0, fmt=92)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
         ("reserved descriptor flags", dict(filt=0, flags=1 << 27)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
@@ -2092,7 +2093,7 @@ def main() -> int:
     for label, over in [
         ("volume depth 0 faults code 1", dict(layer_count=0)),
         ("volume depth 257 faults code 1", dict(layer_count=257)),
-        ("volume compressed format faults code 1", dict(fmt=4)),
+        ("volume unsupported format faults code 1", dict(fmt=92)),
         ("volume arrayed flag faults code 1",
          dict(flags=(1 << 28) | (1 << 7))),
         ("volume cube flag faults code 1", dict(flags=(1 << 28) | (1 << 27))),

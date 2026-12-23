@@ -12,6 +12,14 @@ texture differential (`tests/run_tex_sim.py`) and TMU benches (`tests/tmu/run.sh
 as required graphics rows; the legacy tensor/LLM/MMA assets below are excluded
 from its denominator.
 
+Current batch-15 release-candidate snapshot: Python **1,264 tests / 5 skipped**
+(non-legacy release-gate denominator **1,235** PASS), configured Vulkan CTest
+**270 rows / 161 `SKIP_RETURN_CODE` properties**, and fresh default simulator
+plus subsystem/differential evidence in
+[`06-verification.md`](06-verification.md) §9.  The measured table in §5 below
+retains earlier bring-up numbers as historical context; it is not a
+replacement for the current-tree evidence in `docs/06`.
+
 This document is the operational counterpart to
 [`06-verification.md`](06-verification.md).  It records the exact commands,
 what each step covers, the measured cycles, and what is deliberately not
@@ -114,7 +122,7 @@ it.  "Slow" means the step is only in `--slow`.
 | ROP: depth test, blend, write mask, fault | `rop-unit`; `triangle-rtl` |
 | Rasterizer + VS/FS triangle and cube | `triangle-rtl`, `cube-rtl` (slow tier; required release rows) |
 | Texture sampling (nearest/bilinear, clamp/repeat, TEX/TLD) | `tests/run_tex_sim.py` (RTL-vs-fixed-model differential); `tests/tmu/run.sh` (TextureUnit/TextureCache benches); `demo_textured_cube_rtl` CTest |
-| 4x MSAA | host RefBackend/ICD CTests `msaa_pipeline` and `demo_msaa`; RTL MSAA is not implemented yet |
+| 4x/8x MSAA | host RefBackend/ICD CTests `msaa_pipeline`/`demo_msaa` plus bounded RTL rows `mrt_msaa_rtl`, `msaa_breadth_rtl`, `earlyz_msaa_rtl` (throughput remains bounded) |
 | Performance counters, workgroup trace, PC hotspots, `--perf-trace` JSON | `perf`, `g3-scoreboard-smem` |
 | UART | `soc-*` (slow; `soc_tb` prints the UART stream) |
 | Fault paths | MMU/IOMMU unit fault cases, MCU IOMMU fault, SoC MMU fault, ROP fault; illegal-instruction/watchdog RTL path is not a separate step (gap) |
@@ -159,7 +167,7 @@ functional RTL cycles, not performance claims.
 
 | Step | Status | RTL cycles / evidence |
 |---|---|---|
-| python-suite (428 tests; legacy `test_mma_model.py` excluded) | PASS | — |
+| python-suite (1,264 total tests incl. legacy; 1,235 non-legacy release-gate denominator, 5 skipped legacy rows) | PASS | — |
 | smoke-vecadd | PASS | 1018 |
 | smoke-saxpy | PASS | 7162 |
 | smoke-shared-reduce | PASS | 3066 |
