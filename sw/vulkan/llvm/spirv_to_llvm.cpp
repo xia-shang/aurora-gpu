@@ -1420,10 +1420,6 @@ private:
             if (dit != decorations_.end()) dec = &dit->second;
             switch (v.storage) {
                 case StorageStorageBuffer:
-                    if (graphics_)
-                        return fail(error,
-                                    "graphics shaders cannot use storage "
-                                    "buffers");
                     if (!dec || !dec->has_binding || !dec->has_set)
                         return fail(error,
                                     "storage buffer variable '" + label +
@@ -5081,7 +5077,8 @@ private:
         }
         if (rt->kind == Type::Vector &&
             (p.space == Ptr::Space::Storage ||
-             p.space == Ptr::Space::Physical)) {
+             p.space == Ptr::Space::Physical) &&
+            !opts_.robust_buffer_access2) {
             const Type* et = type_of(rt->elem);
             const bool i32 = et && et->kind == Type::Int && et->width == 32;
             const bool f32 = et && et->kind == Type::Float && et->width == 32;
@@ -5370,7 +5367,8 @@ private:
             if (v.count() != vt->count)
                 return fail(error, "vector store width mismatch");
             if ((p.space == Ptr::Space::Storage ||
-                 p.space == Ptr::Space::Physical) && vt->count == 4) {
+                 p.space == Ptr::Space::Physical) && vt->count == 4 &&
+                !opts_.robust_buffer_access2) {
                 const Type* et = type_of(vt->elem);
                 const bool i32 = et && et->kind == Type::Int &&
                                  et->width == 32;

@@ -2370,9 +2370,10 @@ bool test_dynamic_rendering(GfxContext& ctx, VkRenderPass rp) {
             untouched = false;
     EXPECT(untouched, "mismatched dynamic pipelines draw nothing");
 
-    // ---- negative: render area must cover the attachment ---------------------
+    // ---- negative: render area must stay inside the attachment ----------------
     if (!run_commands(ctx)) return false;
-    dynamic_begin(ctx, neg_img, red, true, 32, 32);  // rejected
+    dynamic_begin(ctx, neg_img, red, true, static_cast<int32_t>(kW) + 1,
+                  static_cast<int32_t>(kH) + 1);  // rejected
     vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe);
     vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);  // no active rendering
     vkCmdEndRendering(ctx.cb);                 // no active rendering
@@ -6730,10 +6731,10 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
             ri.pColorAttachments = &bad;
             try_begin(ri);
         }
-        // non-full render area, multiview, layers, flags
+        // render area outside the attachment, multiview, layers, flags
         {
             VkRenderingInfo ri = base;
-            ri.renderArea = {{0, 0}, {W / 2, H}};
+            ri.renderArea = {{0, 0}, {W + 1, H}};
             try_begin(ri);
         }
         {
