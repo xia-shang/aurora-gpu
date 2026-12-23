@@ -39,6 +39,7 @@ sys.path.insert(0, os.path.join(ROOT, "tests", "rop"))
 import run_atom as atom  # noqa: E402
 from test_rop_model import (  # noqa: E402
     ATOM_ADD,
+    ATOM_AND,
     ATOM_CAS,
     ATOM_FORMAT_R32_UINT,
     ATOM_FORMAT_R16_UINT,
@@ -49,6 +50,7 @@ from test_rop_model import (  # noqa: E402
     ATOM_MODE_OFF,
     ATOM_MODE_ON,
     ATOM_MAX,
+    ATOM_MIN,
     ATOM_OR,
     ATOM_XOR,
     COLOR_RGB10A2,
@@ -148,7 +150,7 @@ def is_negative(case: atom.Case) -> bool:
             return True
         if case.atom_op > 7:
             return True
-        if case.atom_format == 5 and case.atom_op not in (6, 7):
+        if case.atom_format == 5 and case.atom_op not in (0, 1, 2, 6, 7):
             return True
         if (case.color_format != 0 or case.color_count != 1 or
                 case.samples != 1 or case.clear_mask or case.early_z or
@@ -222,6 +224,15 @@ def host_cases() -> list[atom.Case]:
     cases.append(atom.Case(
         "cas_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
         atom_op=7, write_mask=0x5))
+    cases.append(atom.Case(
+        "add_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
+        atom_op=ATOM_ADD, write_mask=0xF))
+    cases.append(atom.Case(
+        "min_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
+        atom_op=ATOM_MIN, write_mask=0xA))
+    cases.append(atom.Case(
+        "max_rgba16f_group", f16, atom_format=ATOM_FORMAT_RGBA16F,
+        atom_op=ATOM_MAX, write_mask=0x5))
     # Batch 13: unsupported combinations reject loudly (fault 3, no writes).
     for tag, extra in (
         ("fmt_rgb10a2", dict(color_format=COLOR_RGB10A2)),
@@ -255,8 +266,12 @@ def host_cases() -> list[atom.Case]:
         ("op8", dict(atom_op=8)),
         ("op15", dict(atom_op=15)),
         ("reserved", dict(atom_reserved=True)),
-        ("rgba16f_add", dict(atom_format=ATOM_FORMAT_RGBA16F,
-                             atom_op=ATOM_ADD)),
+        ("rgba16f_and", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_AND)),
+        ("rgba16f_or", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                            atom_op=ATOM_OR)),
+        ("rgba16f_xor", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_XOR)),
     ):
         cases.append(atom.Case(f"neg_{tag}", one, **kw))
     return cases

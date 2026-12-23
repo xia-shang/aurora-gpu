@@ -346,7 +346,8 @@ class TestRopWideConfig(unittest.TestCase):
         frags = [Fragment(0, 0, color=rgba(1, 2, 3, 4))]
         cases = [
             dict(wide_mode=1, full_reserved=True),
-            dict(wide_mode=1, full_group_lanes=3),
+            dict(wide_mode=1, full_group_lanes=3, wide4_normal_mode=1),
+            dict(wide_mode=1, full_group_lanes=3, wide4_mode=1),
             dict(wide_mode=0, full_group_lanes=1),
             dict(wide_mode=1, ext_blend_enable=True,
                  ext_blend=((15, 0, 0, 0, False),) * 4),

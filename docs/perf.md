@@ -677,15 +677,18 @@ three attachments; the per-fragment path costs 8–10 cycles/pixel. The
 default fragment-path throughput is still one pixel per iteration; G6.5j adds
 an opt-in bounded dual-lane/quad profile for normal 1× fragments (§3.19),
 G6.5j.3 adds opt-in 2/4-lane pairing for 1× non-Hi-Z early-Z groups,
-G6.5j.4a adds 2/4-lane grouping for 4× MSAA early-Z/Hi-Z fragment groups,
-G6.5j.4c adds bounded 2/4-lane grouping for 8× MSAA single-target normal
-fragments (shared `ROP_WIDE4_*` control/counters, unique line loads, per-sample
-lane forwarding, union-strobe writes and strict serial fallback),
-G6.5j.4b adds an opt-in bounded per-fragment integer colour atomic RMW slice
-(RGBA8_UINT/R32_UINT ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS with group line
-buffering and strict serial fallback, §3.19), while wide normal MRT pairing,
-non-integer atomic formats and full 4–8 px/cycle throughput remain
-open. With
+G6.5j.4a adds 2/4-lane grouping for 4×/8× MSAA early-Z/Hi-Z fragment groups,
+G6.5j.4c/batch-15 adds bounded 2/4-lane and oct-lane 8-fragment grouping for
+4×/8× MSAA normal/MRT fragments (shared counters, unique line loads,
+per-sample lane forwarding, union-strobe writes and strict serial fallback;
+extended blend/logic runs in the wide paths),
+G6.5j.4b/batch-15 adds an opt-in bounded per-fragment atomic colour RMW slice
+(RGBA8_UINT/R32_UINT/R16_UINT/R32_SINT/R16_SINT and RGBA16F binary16
+ADD/MIN/MAX/EXCH/CAS with group line buffering and strict serial fallback,
+§3.19), while full 8-fragment-lane 4×/8× early-Z/Hi-Z grouping, grouped
+stencil-shadow mutation and a claimed full 4–8 px/cycle throughput rate
+remain open (arbitrary 2D partial clear/resolve rectangles and D32
+colour/depth/stencil resolve breadth landed). With
 `ROP_SAMPLES = 4` or `8` the depth
 array is N × 4 bytes/pixel (N interleaved u32 samples) and each colour target
 stores N samples in its own format: 4 bytes/sample for RGBA8/RGB10A2/sRGB8,
@@ -1657,9 +1660,11 @@ through owner line buffers (later lanes observe earlier same-pixel/same-line
 per-sample updates), whole-group bounds precheck falls back to serial at the
 same index, and 1..3 tails plus ineligible clear/resolve/MRT/alpha/early-Z/
 Hi-Z/1x/4x jobs use the exact serial path with fallback counters. The eight
-per-fragment 8x sample test/blend operations and grouped line I/O reduce
-shared-line traffic but this slice makes no full 4–8 px/cycle throughput
-claim; measured cycle deltas and byte-exact differentials are in
+per-fragment 4×/8× sample test/blend operations and grouped line I/O reduce
+shared-line traffic (oct-lane 4×/8× MSAA normal/MRT at selector-3 fills the
+8-fragment lane breadth) but this slice still makes no guaranteed full
+4–8 px/cycle throughput claim; grouped stencil-shadow mutation remains
+serial fallback; measured cycle deltas and byte-exact differentials are in
 [docs/06-verification.md](06-verification.md) §9. No new MMIO reservation is
 used; `0x2590..0x259f` remains free.
 
@@ -1671,13 +1676,16 @@ format_mask=7 + extended format mask bits[31:24]=0x3f,
 build_supported}` (`0x3fff041f` in the opt-in profile, `0` on a default build). `ROP_ATOM_CTL` bits `[1:0]` select `0` off/serial default
 (reset), `1` atomic RMW, `2/3` reserved; bits `[31:2]` are reserved.
 `ROP_ATOM_OP` bits `[2:0]` select format `0 RGBA8_UINT`, `1 R32_UINT`,
-`2 R16_UINT`, `3 R32_SINT`, `4 R16_SINT`, `5` bounded `RGBA16F` raw 64-bit
-EXCH/CAS, `6/7` reserved; bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`,
+`2 R16_UINT`, `3 R32_SINT`, `4 R16_SINT`, `5` bounded `RGBA16F` (exact
+per-lane binary16 ADD/MIN/MAX plus raw 64-bit EXCH/CAS; AND/OR/XOR reserved),
+`6/7` reserved; bits `[7:4]` select op `0 ADD`, `1 MIN`, `2 MAX`,
 `3 AND`, `4 OR`, `5 XOR`, `6 EXCH`, `7 CAS`, `8..15` reserved; bit 3 and
 `[31:8]` are reserved. Reserved/invalid encodings and unsupported mode-1
 attachment/job combinations (non-RGBA8 marker, MSAA, MRT, clear, early-Z/
-Hi-Z, resolve, alpha, RGBA16F non-EXCH/CAS ops) fault 3 before touching
-memory; mode 0 ignores format/op/reserved selectors. The 17 per-job counters
+Hi-Z, resolve, alpha, RGBA16F AND/OR/XOR ops) fault 3 before touching
+memory; mode 0 ignores format/op/reserved selectors. The RGBA16F arithmetic
+contract is exact integer bit-level IEEE-754 binary16 (RN-even, subnormals,
+canonical NaN `0x7e00`, minNum/maxNum and signed-zero ordering). The 17 per-job counters
 reset at each `ROP_START` and read zero on a default build or mode 0:
 `ROP_ATOM_JOBS`, `ROP_ATOM_FAST_JOBS`, `ROP_ATOM_GROUPS`,
 `ROP_ATOM_FAST_FRAGS`, `ROP_ATOM_SERIAL_FRAGS`, `ROP_ATOM_FALLBACK_JOBS`/
@@ -1697,15 +1705,18 @@ range), gated by the existing opt-in `AURORA_ROP_WIDE` profile. `ROP_FULL_CFG`
 reads `0x00ff0181` on opt-in builds and `0` on default builds; default reads
 of the window are zero and writes are ignored while the ROP block ABI stays
 134 ports. `ROP_FULL_CTL` bits enable extended blend/logic (bit0),
-stencil-shadow early-Z/Hi-Z (bit1), row-band partial clear/resolve (bit2),
-attachment alias rejection (bit3) and the oct-lane 1x selector bits[5:4]
-(1 normal, 2 early-Z/Hi-Z, 3 reserved); reserved bits fault 3.
+stencil-shadow early-Z/Hi-Z (bit1), arbitrary 2D partial clear/resolve (bit2),
+attachment alias rejection (bit3) and the oct-lane selector bits[5:4]
+(1 1× normal, 2 1× early-Z/Hi-Z, 3 4×/8× MSAA normal/MRT; selector 3
+conflicts with ROP_WIDE4 modes and faults 3); reserved bits fault 3.
 `ROP_FULL_BLEND0..3`, `CONST`, `PARTIAL` and `RESOLVE` hold the per-target
-blend/logic matrix, RGBA8 constant, row-band rectangle and resolve sample
-mask/skip-zero bit. Seven per-job counters
+blend/logic matrix, RGBA8 constant, partial rectangle and resolve sample
+mask/skip-zero bit; arbitrary 2D rectangles use `{h,w,y,x}` with bounds
+validation while full-width row bands keep the legacy contiguous path.
+Seven per-job counters
 (`JOBS/GROUPS/FAST_FRAGS/FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS`) report
-the new paths; the 8x MSAA normal MRT path continues to use `ROP_WIDE4_*`
-counters. Exact window fields and semantics are in
+the new paths; the 8×/4× MSAA normal MRT path uses `ROP_WIDE4_*` counters
+(or `ROP_FULL_*` counters for selector-3 oct grouping). Exact window fields and semantics are in
 [docs/03-memory-model.md](03-memory-model.md) §4 and evidence in
 [docs/06-verification.md](06-verification.md) §9.
 
