@@ -268,7 +268,9 @@ graphics-draw CTS on the default `-O0` RTL simulator, validation-layer-clean
 runs, unpatched upstream pin) is documented in `docs/17-conformance.md` with no
 conformance claim.
 
-**Issue tracker (live):** <https://github.com/xia-shang/aurora-gpu/issues>.
+**Issue tracker (live):** <https://github.com/xia-shang/aurora-gpu/issues>;
+project showcase/open discussion is in
+<https://github.com/xia-shang/aurora-gpu/discussions>.
 Issues, reproduction results and newly discovered problems are welcome as
 first-class contributions even without code changes. Every new feature, bug,
 residual gap or deferred item must be filed as a GitHub Issue with the relevant

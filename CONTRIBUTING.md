@@ -17,7 +17,9 @@ an existing issue or open one describing:
 
 Use the repository labels (`cts`, `rtl`, `verification`, `graphics`, `vulkan`,
 `driver`, `memory`, `timing`, `hardware`, `external`, `deferred`, `ci`,
-`roadmap`). Reference the issue from commits and pull requests (for example
+`roadmap`). Project showcases and open-ended discussion belong in
+[GitHub Discussions](https://github.com/xia-shang/aurora-gpu/discussions)
+(`Show and tell`, `General`, `Ideas`, `Q&A`, `Announcements`). Reference the issue from commits and pull requests (for example
 `Closes #12`). The local roadmap is in [`docs/07-roadmap.md`](docs/07-roadmap.md);
 measured evidence belongs in [`docs/06-verification.md`](docs/06-verification.md).
 

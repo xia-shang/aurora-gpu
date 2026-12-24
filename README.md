@@ -28,7 +28,9 @@ verification**; human maintainers review merges and public communications.
 
 **Public repository & collaboration:** <https://github.com/xia-shang/aurora-gpu>.
 Future development is tracked in **GitHub Issues** (use the issue templates/labels
-in the tracker; see [CONTRIBUTING.md](CONTRIBUTING.md)). Contributions from
+in the tracker; see [CONTRIBUTING.md](CONTRIBUTING.md)). Project showcase,
+questions and open discussion live in **GitHub Discussions**
+(<https://github.com/xia-shang/aurora-gpu/discussions>). Contributions from
 humans and AI-agent-assisted workflows are welcome — and so are GitHub Issues,
 reproduction results and new bug/limitation reports (no code contribution
 required). Public posts/outreach and upstream merges require maintainer review.
