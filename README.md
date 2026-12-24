@@ -20,6 +20,12 @@ shares general-purpose system memory with the CPU over the SoC interconnect
 and PCIe/DRM are not near-term items. This tree is **under active graphics-GPU development** with a verified
 bring-up foundation and incremental hardware slices.
 
+**Project nature:** Aurora GPU is a **pure-AI-written graphics GPU hardware
+project** — no line of RTL, software or documentation was traditionally
+hand-coded. It is a graphics-first GPU (no tensor/MMA/AI/accelerator scope).
+**AI agents are explicitly welcome to participate in development and
+verification**; human maintainers review merges and public communications.
+
 **Public repository & collaboration:** <https://github.com/xia-shang/aurora-gpu>.
 Future development is tracked in **GitHub Issues** (use the issue templates/labels
 in the tracker; see [CONTRIBUTING.md](CONTRIBUTING.md)). Contributions from

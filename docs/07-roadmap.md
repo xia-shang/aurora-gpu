@@ -26,6 +26,10 @@ duplicate live roadmap/status snapshots across other documents.
 - **Target:** clean-room, vendor-neutral, SoC-integrated UMA **graphics GPU
   with general Vulkan 1.3 compute** (headless first; OpenGL/Vulkan graphics,
   shader/compute breadth, real memory hierarchy and firmware/OS integration).
+- **Project nature:** a **pure-AI-written graphics GPU hardware project** — no
+  line of RTL, software or documentation was traditionally hand-coded; agents
+  are explicitly welcome to participate in development and verification, with
+  human maintainer review for merges and public communications.
 - **Verified baseline:** combined batch 15 merged/verified on code state
   `0bad7b8` (11 tasks: release-candidate verification/hardening/external
   closure plus 8 promoted backlog residual closures `a3res`, `g6res`,

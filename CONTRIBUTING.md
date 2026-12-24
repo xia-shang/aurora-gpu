@@ -55,7 +55,11 @@ measured evidence belongs in [`docs/06-verification.md`](docs/06-verification.md
 
 ## 4. Human and AI-agent collaboration
 
-- Human and AI-agent-assisted contributions are welcome. **Filing issues is
+- Aurora GPU is a **pure-AI-written graphics GPU hardware project**: no line of
+  RTL, software or documentation was traditionally hand-coded. It is a
+  graphics-first GPU with no tensor/MMA/AI/accelerator scope.
+- **Agents are explicitly welcome to participate in development and
+  verification.** Human and AI-agent-assisted contributions are welcome. **Filing issues is
   equally welcome**: reproduction results, failing commands/logs, environment
   details and newly discovered bugs or limitations are valuable even without a
   code change. Use the issue templates (`bug_report`, `feature_request`,
