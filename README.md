@@ -18,8 +18,16 @@ non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU tha
 shares general-purpose system memory with the CPU over the SoC interconnect
 (UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
 and PCIe/DRM are not near-term items. This tree is **under active graphics-GPU development** with a verified
-bring-up foundation and incremental hardware slices. The **single live
-whole-project roadmap, phase/board snapshot, active queue and backlog** are in
+bring-up foundation and incremental hardware slices.
+
+**Public repository & collaboration:** <https://github.com/xia-shang/aurora-gpu>.
+Future development is tracked in **GitHub Issues** (use the issue templates/labels
+in the tracker; see [CONTRIBUTING.md](CONTRIBUTING.md)). Contributions from
+humans and AI-agent-assisted workflows are welcome; public posts/outreach and
+upstream merges require maintainer review.
+
+The **single live whole-project roadmap, phase/board snapshot and deferred-gap
+tracking** are in
 [`docs/07-roadmap.md`](docs/07-roadmap.md); product scope and the v1 gap matrix
 are in [`docs/21-graphics-gpu-plan.md`](docs/21-graphics-gpu-plan.md), the
 architecture reference is

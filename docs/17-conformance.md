@@ -354,4 +354,6 @@ on host and on the fast RTL sim selection, but they are not a full conformance
 claim; [`17-release-gate.md`](17-release-gate.md) keeps the
 `deqp-vk-api`/`deqp-vk-sim` rows honest about this scope. No board backlog item
 remains; this throughput/validation gap is an explicitly deferred external
-limit.
+limit tracked in GitHub Issues
+[#1](https://github.com/xia-shang/aurora-gpu/issues/1) and
+[#2](https://github.com/xia-shang/aurora-gpu/issues/2).

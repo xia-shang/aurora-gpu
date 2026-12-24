@@ -1,10 +1,10 @@
 # Aurora GPU — Project Roadmap
 
-Status: **single live project roadmap** (last updated 2026-12-24, batch 15
-merged/verified; no open board backlog; deferred external/throughput gaps
-documented). This is the only document that carries the current
-whole-project phase status, board state, active/review queue, backlog and
-next-batch plan. Detailed measured evidence stays in
+Status: **single live project roadmap** (last updated 2026-12-25, batch 15
+merged/verified; local board backlog cleared; future development tracked in
+GitHub Issues at <https://github.com/xia-shang/aurora-gpu/issues>). This is the
+only document that carries the current whole-project phase status, archived
+board/batch history, and the issue-tracker policy; detailed measured evidence stays in
 [`06-verification.md`](06-verification.md) §9; verification levels and evidence
 rules stay in [`14-verification-plan.md`](14-verification-plan.md); product
 scope and the v1 gap matrix stay in
@@ -14,10 +14,12 @@ technique decisions and the historical G0–G8 work-package archive stay in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
 
 **Maintenance rule:** incremental additions are welcome, but they stay
-centralized here (current snapshot/status sections, scenario map, board/queue
-and a concise batch history when useful) plus measured evidence rows in
-[`06-verification.md`](06-verification.md). Do not scatter duplicate live
-roadmap/status snapshots across other documents.
+centralized here (current snapshot/status sections, scenario map, archived
+board/batch history and the issue-tracker policy) plus measured evidence rows in
+[`06-verification.md`](06-verification.md). **All new development is tracked as
+GitHub Issues** in <https://github.com/xia-shang/aurora-gpu/issues>; the local
+Rune board is retained as the completed Batch 8-15 archive only. Do not scatter
+duplicate live roadmap/status snapshots across other documents.
 
 ## 1. Current project snapshot
 
@@ -253,14 +255,43 @@ architecture reference, not a second roadmap.
 | G4.3/G4.4.4 memory/IOMMU residual | `feature/memres` / `memres` | Done (verified/pushed) | none |
 | G6.5j.4 ROP throughput/atomic residual | `feature/ropres` / `ropres` | Done (verified/pushed) | none |
 
-### 6.3 Backlog (0 items)
+### 6.3 Backlog (0 local board items; future work in GitHub Issues)
 
-No open board backlog items remain. The bounded CTS closure (host 22/22
+No open local board backlog items remain. The bounded CTS closure (host 22/22
 including six basic-draw cases; fast RTL sim 21/21; `cts_deqp_api` PASS) is
 recorded in `docs/06` §22; the explicitly deferred residual gap (full 256x256
 graphics-draw CTS on the default `-O0` RTL simulator, validation-layer-clean
 runs, unpatched upstream pin) is documented in `docs/17-conformance.md` with no
 conformance claim.
+
+**Issue tracker (live):** <https://github.com/xia-shang/aurora-gpu/issues>.
+Every new feature, bug, residual gap or deferred item must be filed as a GitHub
+Issue with the relevant labels (`cts`, `rtl`, `verification`, `graphics`,
+`vulkan`, `driver`, `memory`, `timing`, `hardware`, `external`, `deferred`,
+`ci`, `roadmap`) before work starts; see [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
+Initial post-Batch-15 issues (all in
+<https://github.com/xia-shang/aurora-gpu/issues>):
+
+- [#1](https://github.com/xia-shang/aurora-gpu/issues/1) CTS: full dEQP-VK
+  graphics-draw subset on RTL with an optimized/faster simulator.
+- [#2](https://github.com/xia-shang/aurora-gpu/issues/2) CTS:
+  validation-layer-clean runs and unpatched upstream pinned binary.
+- [#3](https://github.com/xia-shang/aurora-gpu/issues/3) FPGA
+  synthesis/place-and-route, bitstream and 24h board soak.
+- [#4](https://github.com/xia-shang/aurora-gpu/issues/4) gem5 full
+  cache/event-hierarchy, coherence/DRAM protocol and timing calibration closure.
+- [#5](https://github.com/xia-shang/aurora-gpu/issues/5) Hardware geometry and
+  tessellation pipeline support.
+- [#6](https://github.com/xia-shang/aurora-gpu/issues/6) Driver/firmware: Linux
+  DRM/kernel module, real `/dev/aurora` ioctl path, NVM and hardware root of trust.
+- [#7](https://github.com/xia-shang/aurora-gpu/issues/7) Vulkan broader
+  format/shader/state breadth, weak-memory model and generic BDA pointer graphs.
+- [#8](https://github.com/xia-shang/aurora-gpu/issues/8) Memory/MMU host
+  IOMMU/PCIe TLP, per-engine nested two-stage, display tiling/YUV and full coherent fabric.
+- [#9](https://github.com/xia-shang/aurora-gpu/issues/9) Timing/area
+  characterization for scale-out profiles and wide combined shared hierarchies.
+- [#10](https://github.com/xia-shang/aurora-gpu/issues/10) CI/release: automated
+  GitHub Actions checks and reproducible release artifacts.
 
 ### 6.4 Batch 13–15 coarse execution plan
 
@@ -270,11 +301,11 @@ promoted backlog residual tasks on the merged post-batch-14 master. The
 automation `auto-open-next-batch` has consumed its final step
 (started15=true); no queued Ready batch remains.
 
-Next batch is not auto-opened: batch 16 only if full hardware
-geometry/tessellation, CTS fixes or FPGA/board evidence expand. Default
-contracts and clean-room/evidence rules remain unchanged; `DEQP_VK_BIN`
-(pinned, passing tracked subset) and FPGA hardware remain named external
-triggers.
+Next development is issue-driven rather than batch-board driven: track
+priorities, milestones and assignees in GitHub Issues; batch 16+ work opens only
+from accepted issues. Default contracts and clean-room/evidence rules remain
+unchanged; `DEQP_VK_BIN` (pinned, passing tracked subset) and FPGA hardware
+remain named external triggers.
 
 ## 7. Verification, build and delivery discipline
 
@@ -308,7 +339,7 @@ triggers.
 
 | Document | Role | Update rule |
 |---|---|---|
-| [`07-roadmap.md`](07-roadmap.md) (this file) | Single live whole-project roadmap, board state, active/backlog/batch queue | Replace current sections coherently per batch; no parallel roadmap copies |
+| [`07-roadmap.md`](07-roadmap.md) (this file) | Single live whole-project roadmap, archived board/batch history and GitHub Issues policy | Replace current sections coherently; all new work tracked in GitHub Issues; no parallel roadmap copies |
 | [`06-verification.md`](06-verification.md) | Measured verification evidence, per-feature rows and exact counts | Append per-feature evidence rows; update summary counts |
 | [`14-verification-plan.md`](14-verification-plan.md) | V0–V5 verification levels, evidence rules, current-stage outline | Update for verification-process changes |
 | [`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md) | Product scope, target architecture, workstreams, v1 gap matrix, conflict rules | Update for product-scope/gap-matrix changes only; no live status |
