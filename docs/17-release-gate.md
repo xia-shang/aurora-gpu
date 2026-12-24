@@ -41,7 +41,7 @@ command-level form of the G8.1 row. On every run it:
    the deterministic release-bundle row (`release_manifest.py bundle
    --verify-twice --skip-if-dirty`; SKIP on a dirty tree) and the V3/V4/V5
    level meta rows;
-5. checks a fixed **count contract** per row (for example Python `1235` tests
+5. checks a fixed **count contract** per row (for example Python `1271` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `9` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -279,7 +279,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1235 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1271 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -398,7 +398,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1235-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1271-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -441,10 +441,10 @@ corresponding RTL rows were `SKIP`s.
 |---|---|---|
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
 | V1 | SKIP (release gate) | litmus passes 54 permitted variants on the emulator (not RTL memory-model evidence); pre-merge fresh default-profile RTL/standalone contracts are recorded in `docs/06` §12/§13, while merged-base fresh default/RTL rerun is blocked by the shared-lock queue and recorded as a gap in §13; full release-gate RTL subsystem rows and RTL memory-model litmus remain open |
-| V2 | SKIP (release gate) | pre-merge fresh default build contracts and merged-base Python/Vulkan configure/host rows (with two triaged host failures) are in `docs/06` §13; merged-base fresh default/SoC rebuild and selected RTL/SoC rows were lock-blocked (honest gap), and full 270-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
+| V2 | SKIP (release gate) | pre-merge fresh default build contracts and merged-base Python/Vulkan configure/host rows (with two triaged host failures) are in `docs/06` §13; merged-base fresh default/SoC rebuild and selected RTL/SoC rows were lock-blocked (honest gap), and full 275-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP (release gate) | configured CTest **270 rows / 161 `SKIP_RETURN_CODE` properties**; merged fast host run is **76 PASS + 1 SKIP + 2 triaged FAIL** (stale expectations in `msaa_breadth_host` and `copy_commands2_negative_host`, `docs/06` §13); the dEQP-VK harness exists and SKIPs (exit 77) without `DEQP_VK_BIN`; long full-RTL CTest rows and a real Vulkan 1.3 graphics + general-compute CTS result remain open |
+| V5 | SKIP (release gate) | configured CTest **275 rows / 165 `SKIP_RETURN_CODE` properties**; merged fast host run is **76 PASS + 1 SKIP + 2 triaged FAIL** (stale expectations in `msaa_breadth_host` and `copy_commands2_negative_host`, `docs/06` §13); the dEQP-VK harness exists and SKIPs (exit 77) without `DEQP_VK_BIN`; long full-RTL CTest rows and a real Vulkan 1.3 graphics + general-compute CTS result remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the

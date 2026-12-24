@@ -608,8 +608,6 @@ if [[ "$PHYS_TMU" == 4 && "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 ]]; then
   echo "build_sim.sh: AURORA_PHYS_TMU=4 supports sharedL0i only as part of AURORA_SHARED_HIER=1 (standalone sharedL0i is a separate opt-in profile)" >&2
   exit 2
 fi
-  exit 2
-fi
 if [[ "$COH_IO" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$SHARED_L0I" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1  || "$TEX_MMU" == 1) ]]; then
   echo "build_sim.sh: AURORA_COH_IO is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/SHARED_L0I/RF/TMU/SCALAR profiles" >&2
   exit 2

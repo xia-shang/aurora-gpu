@@ -12,9 +12,9 @@ texture differential (`tests/run_tex_sim.py`) and TMU benches (`tests/tmu/run.sh
 as required graphics rows; the legacy accelerator assets below are excluded
 from its denominator.
 
-Current batch-15 release-candidate snapshot: Python **1,264 tests / 5 skipped**
-(non-legacy release-gate denominator **1,235** PASS), configured Vulkan CTest
-**270 rows / 161 `SKIP_RETURN_CODE` properties**, and fresh default simulator
+Current batch-15 release-candidate snapshot: Python **1,300 tests / 5 skipped**
+(non-legacy release-gate denominator **1,271** PASS), configured Vulkan CTest
+**275 rows / 165 `SKIP_RETURN_CODE` properties**, and fresh default simulator
 plus subsystem/differential evidence in
 [`06-verification.md`](06-verification.md) §9.  The measured table in §5 below
 retains earlier bring-up numbers as historical context; it is not a
@@ -209,7 +209,7 @@ cycles, not performance claims.
   2D-slice volumes. Neither is a default-contract regression; both are open
   triage items for the hardening task (`docs/06` §13).
 - **Long RTL CTest rows and full matrix were not rerun on the merged base.**
-  The configured matrix is 270 rows / 161 `SKIP_RETURN_CODE` properties; the
+  The configured matrix is 275 rows / 165 `SKIP_RETURN_CODE` properties; the
   merged RC run executed the fast host subset (76 PASS + 1 SKIP + 2 triaged
   FAIL), while config rows, long standalone unit rows, long full-ICD
   graphics/texture/SoC rows, and merged targeted RTL rows remain documented

@@ -71,6 +71,9 @@ ALLOWED_PAIRS = {
     frozenset(("shared_l0t", "shared_hier")),
     frozenset(("shared_l0i", "shared_hier")),
     frozenset(("shared_l0i", "shared_l0i_hier")),
+    frozenset(("phys_tmu", "shared_l1t")),
+    frozenset(("phys_tmu", "shared_l0t")),
+    frozenset(("phys_tmu", "shared_hier")),
     frozenset(("shared_mmu", "tex_mmu")),
     frozenset(("l1_line128", "l2x")),
     frozenset(("scale_uniform", "scale_simd")),
@@ -196,8 +199,8 @@ class TestBuildProfileMatrix(unittest.TestCase):
             "simd_missing_warps": {"AURORA_SCHED_SIMD": "1",
                                    "AURORA_SCHEDULERS": "2"},
             "simd_warps_mismatch": {
-                "AURORA_SCHED_SIMD": "1", "AURORA_SCHEDULERS": "2",
-                "AURORA_WARPS": "4"},
+                "AURORA_SCHED_SIMD": "1", "AURORA_SCHEDULERS": "4",
+                "AURORA_WARPS": "2"},
             "uniform_sched_needs_simd": {
                 "AURORA_UNIFORM_SCHED": "1", "AURORA_SCHEDULERS": "2",
                 "AURORA_WARPS": "2"},

@@ -53,6 +53,7 @@ REQUIRED_CORE_ROWS = {
     "timing-v7-trace",
     "calibration-v7",
     "soc-portable-matrix",
+    "soc-shared-rtl",
     "coverage-matrix",
     "module-tbs",
     "v3-calibrated-timing",
@@ -86,7 +87,7 @@ class TestReleaseGateHardening(unittest.TestCase):
         specs = _specs()
         ids = [spec.id for spec in specs]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(specs), 38)
+        self.assertEqual(len(specs), 39)
         self.assertTrue(REQUIRED_CORE_ROWS.issubset(ids))
         self.assertTrue(LEGACY_ROWS.issubset(ids))
         by_id = _by_id()
@@ -99,7 +100,7 @@ class TestReleaseGateHardening(unittest.TestCase):
     def test_vulkan_ctest_count_contracts_match_cmake(self) -> None:
         names = _cmake_test_names()
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names), 270)
+        self.assertEqual(len(names), 275)
         by_id = _by_id()
         for row in (
             "vulkan-ctest-host",
