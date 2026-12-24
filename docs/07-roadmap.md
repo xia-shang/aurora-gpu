@@ -265,8 +265,10 @@ runs, unpatched upstream pin) is documented in `docs/17-conformance.md` with no
 conformance claim.
 
 **Issue tracker (live):** <https://github.com/xia-shang/aurora-gpu/issues>.
-Every new feature, bug, residual gap or deferred item must be filed as a GitHub
-Issue with the relevant labels (`cts`, `rtl`, `verification`, `graphics`,
+Issues, reproduction results and newly discovered problems are welcome as
+first-class contributions even without code changes. Every new feature, bug,
+residual gap or deferred item must be filed as a GitHub Issue with the relevant
+labels (`cts`, `rtl`, `verification`, `graphics`,
 `vulkan`, `driver`, `memory`, `timing`, `hardware`, `external`, `deferred`,
 `ci`, `roadmap`) before work starts; see [`../CONTRIBUTING.md`](../CONTRIBUTING.md).
 Initial post-Batch-15 issues (all in

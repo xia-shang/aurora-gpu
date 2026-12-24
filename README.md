@@ -23,8 +23,9 @@ bring-up foundation and incremental hardware slices.
 **Public repository & collaboration:** <https://github.com/xia-shang/aurora-gpu>.
 Future development is tracked in **GitHub Issues** (use the issue templates/labels
 in the tracker; see [CONTRIBUTING.md](CONTRIBUTING.md)). Contributions from
-humans and AI-agent-assisted workflows are welcome; public posts/outreach and
-upstream merges require maintainer review.
+humans and AI-agent-assisted workflows are welcome — and so are GitHub Issues,
+reproduction results and new bug/limitation reports (no code contribution
+required). Public posts/outreach and upstream merges require maintainer review.
 
 The **single live whole-project roadmap, phase/board snapshot and deferred-gap
 tracking** are in

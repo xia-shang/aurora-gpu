@@ -55,16 +55,23 @@ measured evidence belongs in [`docs/06-verification.md`](docs/06-verification.md
 
 ## 4. Human and AI-agent collaboration
 
-- Human and AI-agent-assisted contributions are welcome. Agents should work
-  from a GitHub Issue, state their verification evidence and honest gaps, and
-  leave merges to maintainers.
+- Human and AI-agent-assisted contributions are welcome. **Filing issues is
+  equally welcome**: reproduction results, failing commands/logs, environment
+  details and newly discovered bugs or limitations are valuable even without a
+  code change. Use the issue templates (`bug_report`, `feature_request`,
+  `external_deferred`) and include exact reproduction steps where possible.
+- Agents should work from a GitHub Issue, state their verification evidence and
+  honest gaps, and leave merges to maintainers.
 - **Public communications and outreach** (Reddit, Hacker News, social posts,
   mailing lists, etc.) must be reviewed and approved by a maintainer before
   posting. Drafts belong in an issue or local draft file until approved.
 - Do not commit secrets, vendor assets or unverified conformance claims.
 
-## 5. Reporting issues
+## 5. Reporting issues and reproductions
 
-Include reproduction commands, expected/actual behavior, relevant docs/evidence,
-and whether the issue is a bug, bounded feature request, or explicitly deferred
-external dependency.
+Issues, reproduction results and newly found problems are first-class
+contributions. Include reproduction commands, expected/actual behavior,
+relevant docs/evidence, environment/toolchain details, and whether the issue is
+a bug, bounded feature request, or explicitly deferred external dependency. If
+you cannot reduce it to a minimal repro yet, file what you have and label it as
+a preliminary report.
