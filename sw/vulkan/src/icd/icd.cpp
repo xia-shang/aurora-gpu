@@ -11852,6 +11852,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderInt64 = VK_FALSE;
         f.shaderInt16 = VK_FALSE;
         f.shaderStorageImageExtendedFormats = VK_FALSE;
+        f.alphaToOne = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -11893,6 +11894,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderInt64 = VK_FALSE;
                 allowed_features.shaderInt16 = VK_FALSE;
                 allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
+                allowed_features.alphaToOne = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "

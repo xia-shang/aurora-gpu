@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
   dut = new VRfWaveCollectorUnit;
   reset();
 
-  uint32_t regs[WAVE_GPRS][64] = {};
+  uint32_t regs[64][WAVE_GPRS] = {};
   uint32_t uregs[16] = {0};
   uint32_t seed = 0x64c0ffeeu;
   // Initialize enough distinct registers to cover low/high/vector windows and

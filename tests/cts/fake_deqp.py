@@ -40,16 +40,50 @@ def status_for(name: str) -> str:
     }.get(suffix, "Pass")
 
 
+def trie_names(text: str) -> list[str]:
+    def parse_node(i: int) -> tuple[list[str], int]:
+        assert text[i] == "{"
+        i += 1
+        names: list[str] = []
+        while i < len(text) and text[i] != "}":
+            j = i
+            while j < len(text) and text[j] not in "{,}":
+                j += 1
+            segment = text[i:j]
+            if j < len(text) and text[j] == "{":
+                children, j = parse_node(j)
+                names.extend(f"{segment}.{child}" for child in children)
+            else:
+                names.append(segment)
+            i = j
+            if i < len(text) and text[i] == ",":
+                i += 1
+        if i < len(text) and text[i] == "}":
+            i += 1
+        return names, i
+
+    stripped = text.strip()
+    if not stripped:
+        return []
+    names, _ = parse_node(0)
+    return names
+
 def main(argv: list[str]) -> int:
     patterns: list[str] = []
     log_path = None
     for arg in argv:
         if arg.startswith("--deqp-case="):
             patterns.extend(p for p in arg.split("=", 1)[1].split(",") if p)
+        elif arg.startswith("--deqp-caselist-file="):
+            path = Path(arg.split("=", 1)[1])
+            patterns.extend(trie_names(path.read_text()))
+        elif arg.startswith("--deqp-caselist="):
+            patterns.extend(trie_names(arg.split("=", 1)[1]))
         elif arg.startswith("--deqp-log-filename="):
             log_path = Path(arg.split("=", 1)[1])
         elif arg in ("--help", "-h"):
-            print("fake deqp-vk: --deqp-case=... --deqp-log-filename=...")
+            print("fake deqp-vk: --deqp-case=... --deqp-caselist-file=... "
+                  "--deqp-log-filename=...")
             return 0
     # The fake only knows the cases a test asks for.  A wildcard selects the
     # fixed corpus below, which keeps the stub deterministic.

@@ -527,6 +527,10 @@ if [[ "$SF_ACTIVE" == 1 && ( "$L2_LINE" == "128" || "$L2_COMP" == 1 ) ]]; then
   echo "build_sim.sh: AURORA_SECTOR_FILL=1 is unsupported with AURORA_L2_LINE=128 or AURORA_L2_COMP_BACKING=1 (requires 64 B uncompressed L2 path)" >&2
   exit 2
 fi
+if [[ "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1  || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1) ]]; then
+  echo "build_sim.sh: AURORA_SHARED_L0I is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/SCALAR/RF/TMU/L2X/MEMCTL/sectorFill/L2 pipe profiles (or use AURORA_SHARED_HIER=1)" >&2
+  exit 2
+fi
 if [[ "$L2X_PROFILE" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$SHARED_L0I" == 1 || "$ROP_WIDE" == 1 || "$ROP_ATOM" == 1 || "$TLB_INV" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$PHYS_TMU" == 4 || "$COH_IO" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$SCALAR_EXPORT" == 1 || "$SCHED_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$WEAK_MEM" == 1 || "$MEMFABRIC" == 1 || "$SCALE_OUT" == 1 ) ]]; then
   echo "build_sim.sh: the L2 extension profile is a separate opt-in build; do not combine AURORA_L2_LINE/AURORA_L2_COMP_BACKING/AURORA_L2_SIDEBAND with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/RF profiles" >&2
   exit 2
@@ -594,10 +598,6 @@ if [[ "$SCALAR_EXPORT" == 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED
 fi
 if [[ "$SHARED_L0I_HIER" == 1 && "$SHARED_HIER" == 1 ]]; then
   echo "build_sim.sh: AURORA_SHARED_L0I_HIER=1 (private-L1I + shared-L0I) and AURORA_SHARED_HIER=1 (combined shared texture/instruction hierarchy) are separate opt-in profiles; set only one" >&2
-  exit 2
-fi
-if [[ "$SHARED_L0I" == 1 && "$SHARED_HIER" != 1 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$SHARED_L1T" == 1 || "$SHARED_L0T" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$TMU_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "${AURORA_MEMCTL:-0}" == 1 || "${AURORA_MEMCTL:-0}" == true || "${AURORA_SECTOR_FILL:-0}" == 1 || "${AURORA_L2_PIPE:-0}" == 1 || "${AURORA_L2_BANKED:-0}" == 1 || "${AURORA_L2_QOS:-0}" == 1  || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1) ]]; then
-  echo "build_sim.sh: AURORA_SHARED_L0I is a separate opt-in build profile; do not combine it with WIDE/MMA/SHARED_*/ROP_WIDE/TLB_INV/COH_IO/SCALAR/RF/TMU/L2X/MEMCTL/sectorFill/L2 pipe profiles (or use AURORA_SHARED_HIER=1)" >&2
   exit 2
 fi
 if [[ "$PHYS_TMU" == 4 && ( "$WIDE_SIM" == 1 || "$MMA_SIM" == 1 || "$SHARED_MMU" == 1 || "$ROP_WIDE" == 1 || "$TLB_INV" == 1 || "$COH_IO" == 1 || "$ATS_PRI" == 1 || "$VAI_MMU" == 1 || "$L1_X_PROFILE" == 1 || "$WEAK_MEM" == 1 || "$MEMFABRIC" == 1 || "$SCALE_OUT" == 1 || "$SCALAR_EXPORT" == 1 || "$RF_PROFILE" == 1 || "$SCHED_PROFILE" == 1 || "$L2X_PROFILE" == 1 || "$MCU_SHARED_MMU" == 1 || "$TEX_MMU" == 1 || "$ROP_ATOM" == 1 || "$SHARED_L0I_HIER" == 1 ) ]]; then

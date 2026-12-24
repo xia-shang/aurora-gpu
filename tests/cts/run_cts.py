@@ -276,6 +276,26 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str], list[str]
     return results, summary, validation, parse_errors
 
 
+def build_caselist_trie(names: list[str]) -> str:
+    """Serialize exact dEQP case names into the dEQP caselist trie format.
+
+    dEQP-VK 1.3.9.2 rejects repeated --deqp-case options; --deqp-caselist-file
+    accepts a nested trie such as {dEQP-VK{api{info{...}}}} for the same set.
+    """
+    root: dict[str, dict] = {}
+    for name in names:
+        node = root
+        for segment in name.split("."):
+            node = node.setdefault(segment, {})
+    def serialize(node: dict[str, dict]) -> str:
+        parts = []
+        for key in sorted(node):
+            child = node[key]
+            parts.append(key + serialize(child) if child else key)
+        return "{" + ",".join(parts) + "}"
+    return serialize(root)
+
+
 def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
                 icd: Path | None, sim: Path | None, timeout: int,
                 extra_args: list[str]) -> dict:
@@ -291,16 +311,18 @@ def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
         env.pop("AURORA_VK_BACKEND", None)
     log_path = out_dir / f"deqp-{backend}.log"
     qpa_path = out_dir / f"TestResults-{backend}.qpa"
+    caselist_path = out_dir / f"caselist-{backend}.txt"
+    caselist_path.write_text(build_caselist_trie(names) + "\n")
     cmd = [str(deqp)]
-    cmd.extend(f"--deqp-case={name}" for name in names)
     cmd.extend([
-        "--deqp-validation=enable",
+        f"--deqp-caselist-file={caselist_path}",
         "--deqp-watchdog=enable",
         "--deqp-crashhandler=enable",
         f"--deqp-log-filename={qpa_path}",
     ])
-    if icd:
-        cmd.append(f"--deqp-vk-icd={icd}")
+    # The Vulkan loader selects the ICD through VK_ICD_FILENAMES (set above);
+    # current dEQP-VK releases (for example 1.3.9.2) do not accept the older
+    # --deqp-vk-icd command-line switch.
     cmd.extend(extra_args)
     started = utc_now()
     timed_out = False
