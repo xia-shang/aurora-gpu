@@ -20,6 +20,7 @@ LDFLAGS ?=
 BUILD := build
 LIB := $(BUILD)/libaurora_driver.a
 SIM ?= ../../build/obj_dir/aurora_sim
+FW_BIN ?= $(if $(AURORA_GPU_FW),$(AURORA_GPU_FW),../../build/gpu-fw/gpu_fw.bin)
 
 OBJS := $(BUILD)/aurora_shim.o $(BUILD)/aurora_shim_sim.o $(BUILD)/aurora_shim_v3.o $(BUILD)/aurora_uapi.o
 TEST_UNIT := $(BUILD)/test_aurora_ioctl
@@ -69,6 +70,7 @@ test-rtl: $(TEST_RTL) $(FIXTURES)
 	 AURORA_VECADD_IMG="$(abspath $(VECADD_IMG))" \
 	 AURORA_TRIANGLE_VS_BIN="$(abspath $(TRI_VS_BIN))" \
 	 AURORA_TRIANGLE_FS_BIN="$(abspath $(TRI_FS_BIN))" \
+	 AURORA_GPU_FW="$(abspath $(FW_BIN))" \
 	 ./$(TEST_RTL); rc=$$?; \
 	    if [ $$rc -eq 77 ]; then \
 	        echo "ioctl RTL integration test skipped (simulator missing)"; \

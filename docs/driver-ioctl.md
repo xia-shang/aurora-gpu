@@ -238,19 +238,25 @@ this bounded ioctl slice.
   `L2_POLICY_CTL` register in the per-context simulator scripts; the default
   RTL has no per-PTE/per-context cache attribute, and a persistent hardware
   path would need per-context policy arbitration not provided here.
-* **One queue/ring per context** and legacy 16-byte `AuroraCmd` only; packet
-  streams, COPY/FILL/WAIT commands, multiple queues per context and indirect
-  command buffers are rejected with `NOSYS`.
-* **Single A2H MSI vector with 32-bit target only**; multi-vector routing and
-  64-bit/wider MSI targets are rejected with `NOSYS`.
-* **No firmware/mailbox runtime path in the shim**; the equivalent MCU
-  mailbox commands are documented in §3.1 but no new firmware opcode or wire
-  format was added. Direct CP/A2H programming is used so the simulator
-  transport can run without booting firmware for every ioctl.
-* **No NVM/live firmware update, power-fail atomicity, per-process
-  MMIO/IOMMU permission boundary or asynchronous interrupt-driven fence
-  wait**; owner/generation and MSI pending are the existing bounded hardware
-  token/state contracts, not a security boundary.
+* **One hardware queue/ring per context** and legacy 16-byte `AuroraCmd` on
+  the Verilator transport; packet streams, COPY/FILL/WAIT commands, indirect
+  command buffers and multiple hardware rings are rejected with `NOSYS`. The
+  additive v3 multi-queue/NVM/CQ/SVC models are mock/directed-RTL only; see
+  §8–§9 for the exact capability split.
+* **Legacy v1/v2 MSI is one 32-bit vector.** Additive v3 MSI-X (`0xb0..0xb2`)
+  is wired to the existing eight-vector/ten-source `A2H_MV_*` window on real
+  RTL and the mock; 64-bit targets, a separate PBA or interrupt remapping are
+  still rejected.
+* **Firmware mailbox runtime path is one-shot and bounded in v3**:
+  `FW_QUERY` and `FW_UPDATE_VALIDATE` invoke existing MCU mailbox opcodes
+  through a fresh `--gpu-fw` simulator process per call, so mailbox/auth/session
+  state does not persist across ioctls; no new firmware opcode or wire format
+  was added. Update validation never commits or activates a slot.
+* **No persistent NVM/live firmware update, power-fail atomicity, hardware
+  per-process MMIO/IOMMU permission boundary or asynchronous interrupt-driven
+  fence wait**; the NVM model and persistent live-update protocol remain
+  mock/directed-RTL evidence, and owner/generation and MSI pending are bounded
+  hardware token/state contracts, not a security boundary.
 * **Simulator transport replay semantics** above (synchronous submissions,
   per-script state reprogramming, host-accumulated MSI counters, bounded ring
   staging, default-profile CU physical pass-through).
@@ -261,8 +267,8 @@ From the repository root (simulator previously built with `JOBS=2
 scripts/build_sim.sh`):
 
 ```sh
-make -C sw/driver test-unit     # 669 checks, mock transport (no simulator)
-make -C sw/driver test-rtl      # 193 checks, real RTL vecadd + triangle + VM CP-VM mapping
+make -C sw/driver test-unit     # 926 checks, mock transport (no simulator)
+make -C sw/driver test-rtl      # real RTL vecadd/triangle/CP-VM/MSI-X/FW checks
 make driver                     # libaurora tests + bounded ioctl shim tests
 ```
 
@@ -299,7 +305,7 @@ Legacy v1 requests are accepted for every v1 family and rejected with `PROTO`
 for v2/v3-only families; v2 requests are accepted for BO/VM and v1 families and
 rejected for v3-only families; v3 requests require version 3. `tests/
 driver/test_aurora_ioctl.c` covers the capability/version/size matrix, v1/v2
-compatibility, v3 mock semantics and the transport boundary (811 checks).
+compatibility, v3 mock semantics, firmware mailbox/update-validation and the transport boundary (926 checks).
 
 New v3 request families (all structures fixed-width and version-3 stamped):
 
@@ -313,16 +319,179 @@ New v3 request families (all structures fixed-width and version-3 stamped):
 
 **Backend capability matrix and honest limits:** the mock transport implements
 all v3 state machines and advertises all v3 capability bits; the Verilator shim
-transport advertises process-domain and transport capabilities and rejects
-new hardware-facing v3 requests it does not wire with `NOSYS` (no silent
-fallback). Real hardware behavior is verified directly by directed full-RTL
-differentials (`tests/run_g72_iso_sim.py`, `tests/run_g73_nvm_sim.py`,
-`tests/run_cq_sg_sim.py`, `tests/run_preempt_gfx_sim.py`). Flat host MMIO has
-no hardware per-process page-permission boundary: process MMIO/MSI windows and
-queue/vector masks are enforced by the driver/transport boundary, while CP-VM
-page tables provide per-process virtual-memory isolation and A2H hardware
-enforces owner/generation and A2H_MV routing/masks. The NVM signature/root-of-
-trust and torn-write injection are bounded model gates (real firmware verifies
-SHA-256 payload digests and persistent slot/anti-rollback/boot recovery); no
-hardware asymmetric key store, real flash cell/DMA engine or production secure
-boot ROM is claimed.
+transport advertises only the v3 families actually wired to the transport
+(process-domain policy, multi-vector MSI-X, firmware mailbox/update validation,
+and the userspace syscall boundary). Unwired hardware-facing `NVM` (`0xc0`),
+`CQ` (`0xd0`) and `SVC` (`0xe0`) requests reject with `NOSYS` on the Verilator
+transport before any host shadow state is touched; those families remain
+available in the deterministic mock and are exercised on real hardware by the
+directed full-RTL differentials (`tests/run_g72_iso_sim.py`,
+`tests/run_g73_nvm_sim.py`, `tests/run_cq_sg_sim.py`,
+`tests/run_preempt_gfx_sim.py`). Flat host MMIO has no hardware per-process
+page-permission boundary: process MMIO/MSI windows and queue/vector masks are
+enforced by the driver/transport boundary, while CP-VM page tables provide
+per-process virtual-memory isolation and A2H hardware enforces
+owner/generation and A2H_MV routing/masks. The NVM signature/root-of-trust and
+torn-write injection are bounded model gates (real firmware verifies SHA-256
+payload digests and persistent slot/anti-rollback/boot recovery); no hardware
+asymmetric key store, real flash cell/DMA engine or production secure boot ROM
+is claimed.
+
+## 9. Batch-15 residual closure (G7.5 ABI, NVM/update and firmware residual)
+
+Status: **bounded residual closure implemented and verified on real Verilator
+RTL plus the deterministic mock; default ABI and default contracts unchanged.**
+No RTL, Scala, ISA, firmware or new MMIO window was changed. The work reuses
+existing `CP_CTX_*`/`CP_VM_*`/`A2H_*`/`A2H_MV_*` (`0x26c0..0x271f`), and MCU
+mailbox surfaces (`MCU_CMD_*`). Default ABI remains **v3** (`ABI_VERSION == 3`,
+v1/v2 layouts/requests untouched). Additive v3 request numbers `0xf0`
+`AURORA_IOCTL_FW_QUERY` and `0xf1` `AURORA_IOCTL_FW_UPDATE_VALIDATE` (48-byte
+structs) and capability bits `CAP_FW_MAILBOX` `(1u << 19)` /
+`CAP_FW_UPDATE_VALIDATE` `(1u << 20)` were added; no existing request number,
+structure size, flag or capability bit changed.
+
+Owned files: `sw/driver/include/aurora_ioctl.h`,
+`sw/driver/include/aurora_shim.h`,
+`sw/driver/src/{aurora_shim.c,aurora_shim_internal.h,aurora_shim_sim.c,aurora_shim_v3.c}`,
+`sw/driver/Makefile`, `sw/vulkan/CMakeLists.txt`,
+`tests/driver/{test_aurora_ioctl.c,test_aurora_ioctl_rtl.c}`,
+`tests/test_drvres_contract.py`,
+`docs/{driver-ioctl.md,11-gpu-mcu.md,04-driver-api.md,06-verification.md}`.
+
+### 9.1 S1 — real-RTL dual-process/context same-VA CP-VM isolation
+
+Two process domains own separate contexts and private BOs whose Sv39 page
+tables map the **same VA** (`0x6000_0000`) to distinct physical BO pages. The
+real RTL executes each context's CP ring, DISPATCH descriptor and TIMESTAMP
+target through the real CP-VM walker: both vectors execute real vecadd (exact
+32/32 output), each timestamp lands only in its own BO target page, and the
+other process's BO is untouched. Negative checks reject a foreign private BO
+binding (`PERM`) and a queue owner token outside the process owner key
+(`PERM`). Mock coverage repeats the same-VA/private-root/owner/aperture checks.
+Owned: driver shim v3 process/VM integration, `test_aurora_ioctl.c`,
+`test_aurora_ioctl_rtl.c`.
+
+### 9.2 S2 — CP-VM permission/unmapped faults, reset and stale-mapping rejection
+
+Real-RTL integration submits a TIMESTAMP to a read-only mapped page (latches
+CP-VM fault `0x4b`, ring tail/head unchanged, queue faulted flag set, no new
+work while faulted) and a DISPATCH to an unbound page (`0x4a`, ring unchanged).
+Context reset clears only that context's fault while preserving its VM
+mappings; unbinding the old VA and rebinding the same VA to a fresh BO writes
+only the new BO (old sentinel preserved), proving stale mapping/TLB rejection.
+An independent healthy process context continues to submit and complete while
+the first context is faulted and after reset/rebind. Negative checks include
+foreign private-BO bind and wrong-owner queue creation.
+
+### 9.3 S3 — v3 MSI-X ioctl wired to real A2H_MV hardware
+
+`AURORA_IOCTL_MSIX_CONFIG/ACK/QUERY` now drive the existing `A2H_MV_*` window
+through the Verilator transport script interface instead of mutating only host
+shadow state. The transport programs the full validated table/routes/masks/CTL
+and reads back hardware config/status/pending/fault evidence; queue
+submissions and protected doorbell rings program the table and merge per-script
+hardware event deltas (per-vector delivered counts, pending/sent state, fault
+counts). Real-RTL test: two vectors route a queue doorbell and a hardware
+fault event to distinct 32-bit target words, masked vector holds pending with
+no delivery, W1C ack clears pending, unmask delivers the second target, and
+the other target is unchanged. Negative checks reject a vector outside the
+process vector mask, a target outside the process MSI aperture, misaligned
+target and 64-bit target. `CAP_MSI_MULTIVECTOR` is now advertised by the
+simulator backend; mock behavior is unchanged.
+
+### 9.4 S4 — firmware mailbox runtime path and update-image validation
+
+Additive v3 `AURORA_IOCTL_FW_QUERY` maps `query`/`arg` to existing firmware
+mailbox opcodes without new firmware opcodes or windows:
+
+| Query selector | Firmware opcode | Bounded contract |
+|---|---|---|
+| `0 PING` | `0x01` | echo `arg` (`fw_status 0`) |
+| `1 HEARTBEAT` | `0x02` | dynamic nonzero reply, `arg` must be 0 |
+| `2 BOOT_INFO` | `0x1d` | read-only boot/update word (`0x00000074` initial) |
+| `3 IRQ_STATS` | `0x19` | read-only IRQ diagnostics count |
+| `4 SCHED` | `0x43` | `arg = field<<8 | queue`, queue 0..7, field 0..4 (initial `0xF0` state) |
+| `5 SERVICE` | `0x83` | `arg = svc<<24 | field<<16`, PM/SEC svc 0/1, field 0..8 (SEC field 7 `0x00007474`) |
+
+`AURORA_IOCTL_FW_UPDATE_VALIDATE` takes a 4-byte-aligned device-image header
+address (`hi` must be 0; header+64 and valid payload must fit the 256 MiB
+image), reads the existing 16-word `GPUF` header/checksum/version/digest and
+invokes existing firmware opcode `0x61` (`SVC_UPDATE_CHECK`) on a real
+`--gpu-fw` simulator process. It is validation-only: it returns the firmware
+boot-info reply (`version/status/length`) and `fw_status` and does not commit
+or activate a slot. The simulator transport boots the firmware image through
+`--gpu-fw` and parses the existing `MB` reply line (`AURORA_GPU_FW`, default
+relative `build/gpu-fw/gpu_fw.bin`). Mock transport models the same selectors
+and SHA-256 update check deterministically. Real-RTL coverage was minimized to
+one service query, one valid update image and one tampered/payload-rejected
+image (firmware boot per fresh simulator process is slow at `-O0`); full
+selector/header/checksum/magic/reserved/downgrade/tamper matrix is covered by
+the mock suite and `tests/test_drvres_contract.py`, while the directed
+firmware surfaces remain covered by `g73_nvm_rtl`/`fwpwr_rtl`.
+
+### 9.5 S5 — honest simulator capability gating, contract freeze and deferrals
+
+The Verilator transport now rejects the unwired v3 hardware families `NVM`
+(`0xc0`), `CQ` (`0xd0`) and `SVC` (`0xe0`) with `NOSYS` before touching host
+state, and does not advertise `CAP_NVM_ROOT_OF_TRUST`, `CAP_CQ_MULTIRING` or
+`CAP_SERVICE_SPLIT_EXT`; the mock retains those deterministic models. A new
+contract test pins ABI v1/v2/v3 compatibility constants, request numbers,
+capability bits, new struct sizes (48 bytes), clean-room headers/no vendor
+names, no new MMIO window addresses and the simulator gating rule.
+
+**Honest gaps and explicit deferrals (not implemented / not claimed):**
+
+* No Linux kernel module, DRM device, `/dev/aurora` char device or real
+  `ioctl()` syscall handler; the syscall boundary is the userspace
+  `aurora_uapi`/shim dispatcher and Verilator transport.
+* No hardware per-process memory/MMIO protection domain, cgroup, IOMMU
+  translation of BO/mmap or interrupt remapping; same-VA isolation is CP-VM
+  page tables plus shim process policy/masks/ownership; default CU fetch/data
+  remain physical pass-through. The firmware path and process ownership tokens
+  are not cryptographic credentials.
+* No real NVM/flash media, ECC/wear/brownout/power-rail study, asymmetric
+  signature/key/fuse/OTP/measured boot or hardware anti-rollback counter;
+  firmware live-update integrity is SHA-256 payload integrity only, with
+  persistent slot/floor evidence in MCU-surviving registers. The `NVM` v3
+  ioctl remains a mock/directed-hardware validation model, not a persistent
+  NVM ioctl; `FW_UPDATE_VALIDATE` is validation-only and each ioctl starts a
+  fresh simulator/firmware process (no persistent mailbox auth/queue/slot
+  state across ioctls). Multi-step NVM commit/activate/power-cut ioctls,
+  flash/ECC/wear hardware and persistent cross-process firmware state are
+  deferred.
+* `CQ` v3 ioctls remain mock-only and are rejected `NOSYS` on the Verilator
+  transport; real hardware CQ behavior remains the directed `cq_sg_rtl`
+  differential (four rings, bounded 32-byte SG entries, physical addresses).
+* `SVC` extended service ioctls remain mock-only and are rejected `NOSYS` on
+  the Verilator transport; real PM/SEC/NVM/TELEM logical service channels
+  share one MCU/flat MMIO front-end with 8-bit wrapping counters and no
+  hardware protection domain/crypto credentials.
+* MSI-X remains the existing eight 32-bit vectors / ten sources window with
+  no 64-bit target, separate PBA table, interrupt remapping or persistent
+  host IRQ handler; per-script simulator replay accumulates pending/delivered
+  counters host-side. Firmware boot per `FW_QUERY`/`FW_UPDATE_VALIDATE` call
+  is one-shot (no persistent queue/auth state across calls).
+* Existing v2/v3 bounded limits remain: four contexts, max 4 logical
+  queues/context v3 mock / one legacy queue per context on the Verilator
+  transport, legacy 16-byte `AuroraCmd` rings only, packet/COPY/FILL/WAIT
+  rejected `NOSYS`, BO/VM bounded flat-image Sv39 4 KiB pages only and no
+  GEM/VMA/DMA-BUF/page-fault/huge-page/48-bit/IOMMU support. No new MMIO
+  window was allocated (free `0x2c80..` ranges untouched).
+
+### 9.6 Build/test commands and measured result
+
+```sh
+make -C sw/driver test-unit
+make -C sw/driver test-rtl SIM="$PWD/build/obj_dir/aurora_sim" \
+    AURORA_GPU_FW="$PWD/build/gpu-fw/gpu_fw.bin"
+PYTHONPATH=sw:tests python3 -m unittest \
+    tests.test_drvres_contract tests.test_host_regs
+```
+
+`tests/test_drvres_contract.py` **4 tests PASS** (constants/ABI/clean-room/
+gate); host mock suite **926 checks PASS**; real-RTL suite **442
+checks PASS** (two prior slices plus MSI-X wiring, firmware mailbox/update
+validation and capability gating; exact per-check counts in
+`docs/06-verification.md` §13). No RTL/Scala/firmware/MMIO changes: default
+contracts remain smoke `1,018 / 6,138 / 3,066`, G3 `297 / max_pending=2`,
+L1D/L1I/L2 `410 / 306 / 1,064`, default ABI v3 unchanged.

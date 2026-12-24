@@ -594,6 +594,7 @@ static const struct shim_backend_ops mock_ops = {
     .msi_config = mock_msi_config,
     .msi_ack = mock_msi_ack,
     .vm_program = mock_vm_program,
+    .fw_mailbox = aurora_shim_mock_fw_mailbox,
 };
 
 int aurora_shim_backend_mock_open(aurora_shim *s, const char *sim_path,
@@ -1392,7 +1393,8 @@ static uint32_t v3_request_min_abi(uint32_t request) {
         return AURORA_IOCTL_ABI_VERSION_V2;
     }
     if ((nr >= 0xa0u && nr <= 0xa3u) || (nr >= 0xb0u && nr <= 0xb2u) ||
-        nr == 0xc0u || nr == 0xd0u || nr == 0xe0u) {
+        nr == 0xc0u || nr == 0xd0u || nr == 0xe0u ||
+        nr == 0xf0u || nr == 0xf1u) {
         return AURORA_IOCTL_ABI_VERSION;
     }
     return AURORA_IOCTL_ABI_VERSION_V1;
@@ -1440,6 +1442,9 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
             AURORA_IOCTL_CAP_VM_BIND | AURORA_IOCTL_CAP_VM_PT_ROOT;
         if (s->ops == aurora_shim_backend_sim()) {
             caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |
+                AURORA_IOCTL_CAP_MSI_MULTIVECTOR |
+                AURORA_IOCTL_CAP_FW_MAILBOX |
+                AURORA_IOCTL_CAP_FW_UPDATE_VALIDATE |
                 AURORA_IOCTL_CAP_SYS_TRANSPORT;
         } else {
             caps |= AURORA_IOCTL_CAP_PROCESS_DOMAINS |
@@ -1447,6 +1452,8 @@ int aurora_shim_ioctl(aurora_shim *s, uint32_t request, void *arg) {
                 AURORA_IOCTL_CAP_NVM_ROOT_OF_TRUST |
                 AURORA_IOCTL_CAP_CQ_MULTIRING |
                 AURORA_IOCTL_CAP_SERVICE_SPLIT_EXT |
+                AURORA_IOCTL_CAP_FW_MAILBOX |
+                AURORA_IOCTL_CAP_FW_UPDATE_VALIDATE |
                 AURORA_IOCTL_CAP_SYS_TRANSPORT |
                 AURORA_IOCTL_CAP_GRAPHICS_CHECKPOINT;
         }
@@ -3383,6 +3390,32 @@ int aurora_shim_vm_query(aurora_shim *s, uint32_t context_id,
     FILL_HDR(out, struct aurora_ioctl_vm_query);
     out->context_id = context_id;
     return aurora_shim_ioctl(s, AURORA_IOCTL_VM_QUERY, out);
+}
+
+int aurora_shim_fw_query(aurora_shim *s, uint32_t query, uint32_t arg,
+                         struct aurora_ioctl_fw_query *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    out->hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+    out->hdr.size = (uint32_t)sizeof(*out);
+    out->query = query;
+    out->arg = arg;
+    return aurora_shim_ioctl(s, AURORA_IOCTL_FW_QUERY, out);
+}
+
+int aurora_shim_fw_update_validate(aurora_shim *s, uint64_t header_addr,
+                                   struct aurora_ioctl_fw_update_validate *out) {
+    if (out == NULL) {
+        return AURORA_IOCTL_ERR_INVAL;
+    }
+    memset(out, 0, sizeof(*out));
+    out->hdr.abi_version = AURORA_IOCTL_ABI_VERSION;
+    out->hdr.size = (uint32_t)sizeof(*out);
+    out->header_addr_lo = (uint32_t)(header_addr & 0xffffffffu);
+    out->header_addr_hi = (uint32_t)(header_addr >> 32);
+    return aurora_shim_ioctl(s, AURORA_IOCTL_FW_UPDATE_VALIDATE, out);
 }
 
 int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,

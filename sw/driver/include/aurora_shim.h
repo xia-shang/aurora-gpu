@@ -155,6 +155,12 @@ int aurora_shim_mem_write(aurora_shim *s, uint64_t addr, const void *buf,
                           size_t len);
 int aurora_shim_mem_read(aurora_shim *s, uint64_t addr, void *buf, size_t len);
 
+/* Additive ABI v3 firmware mailbox query/update-validation wrappers. */
+int aurora_shim_fw_query(aurora_shim *s, uint32_t query, uint32_t arg,
+                         struct aurora_ioctl_fw_query *out);
+int aurora_shim_fw_update_validate(aurora_shim *s, uint64_t header_addr,
+                                   struct aurora_ioctl_fw_update_validate *out);
+
 #ifdef __cplusplus
 }
 #endif

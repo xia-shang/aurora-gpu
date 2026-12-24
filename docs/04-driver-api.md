@@ -28,10 +28,15 @@ single-vector MSI operations onto the existing CP context bank and A2h
 ProtectedDoorbell registers (or the documented MCU mailbox equivalents),
 while G7.5c's shim builds bounded BO/CPU-mmap metadata and Sv39 page tables in
 the flat device image and programs the existing per-context CP-VM and L2
-policy registers. The mock backend enforces the bounded
-context/queue/fence/doorbell/MSI/BO/VM state deterministically and the
-Verilator transport validates real RTL vecadd/triangle submissions plus a
-CP-VM translated BO/VM vecadd+TIMESTAMP run. Those are G7
+policy registers. The additive v3 surface adds process-domain policy masks,
+A2H_MV multi-vector MSI-X routing/ack/query wired to the existing hardware
+window, and a bounded firmware mailbox/update-validation path over existing
+MCU opcodes; unwired NVM/CQ/SVC v3 ioctls remain mock-only and reject
+`NOSYS` on the Verilator transport. The mock backend enforces the bounded
+context/queue/fence/doorbell/MSI/BO/VM/process/MSIX/FW state
+deterministically and the Verilator transport validates real RTL
+vecadd/triangle submissions, translated CP-VM same-VA isolation/fault/rebind
+flows and hardware A2H_MV routing. Those are G7
 requirements in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 their full-system evidence is V1/V2 in
@@ -47,7 +52,7 @@ their full-system evidence is V1/V2 in
 | Fences / IRQ | Implemented CP sequence fences + level IRQ; host `FENCE_SEQ`/`FENCE_ACK` on the legacy path | SoC interrupt controller |
 | Thread safety | Implemented per-object rules in `docs/driver-impl.md` §5 | Same rules across ioctls |
 | Contexts / VM / queues (G7.5) | Implemented in user space: opaque `aurora_context`, ASID/VMID, per-context VA map, queues, sequence fences, fault/reset query; mock backend only | Kernel shim over `/dev/aurora` + shared GPU page tables |
-| Bounded kernel/driver ioctl ABI + shim (G7.5a/G7.5c) | Implemented clean-room header (`sw/driver/include/aurora_ioctl.h`, ABI v2) and userspace `aurora_shim` over mock + Verilator RTL transports for contexts, one ring/queue per context, legacy `AuroraCmd`, fences, protected doorbell, single-vector MSI, bounded BO alloc/free/query, CPU mmap offset/size tracking and per-context Sv39 VM bind/unbind/query mapped onto existing CP-VM/L2-policy registers; real-RTL vecadd/triangle/CP-VM evidence (`docs/driver-ioctl.md`) | Linux kernel module/DRM ioctl entry + real GEM/IOMMU-backed BO/VM memory + asynchronous IRQ wait |
+| Bounded kernel/driver ioctl ABI + shim (G7.5a/G7.5c/G7.4/G7.5 residual) | Implemented clean-room header (`sw/driver/include/aurora_ioctl.h`, default ABI v3 with v1/v2 layouts preserved) and userspace `aurora_shim` over mock + Verilator RTL transports for contexts, queues (v2 one/context; additive v3 logical/multi-queue model), legacy `AuroraCmd`, fences, protected doorbell, single-vector + A2H_MV multi-vector MSI/MSI-X (v3 ioctl wired to real A2H_MV hardware), bounded BO alloc/free/query, CPU mmap bounds and per-context Sv39 VM bind/unbind/query mapped onto existing CP-VM/L2-policy registers; additive v3 process-domain policy, real-RTL dual-context same-VA CP-VM isolation/fault/rebind evidence, firmware mailbox query/update-validation (`FW_QUERY`/`FW_UPDATE_VALIDATE`, existing MCU opcodes), and honest `NOSYS` gating of unwired NVM/CQ/SVC v3 families on the Verilator transport (`docs/driver-ioctl.md` §8–§9) | Linux kernel module/DRM ioctl entry + real GEM/IOMMU-backed BO/VM memory + persistent NVM/real flash/asymmetric root of trust + asynchronous IRQ wait |
 
 ## 2. Userspace API (target ioctl shape)
 Opaque handles: `aurora_device`, `aurora_bo`, `aurora_cmdbuf`, `aurora_fence`.

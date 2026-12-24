@@ -78,10 +78,37 @@
 #define REG_A2H_MSI_ACK 0x2538u
 #define REG_A2H_MSI_DELIVERED 0x253Cu
 
+/* Existing A2h.2 multi-vector MSI-X table window (0x26c0..0x271f). */
+#define REG_A2H_MV_CAP 0x26C0u
+#define REG_A2H_MV_CTL 0x26C4u
+#define REG_A2H_MV_STATUS 0x26C8u
+#define REG_A2H_MV_FAULTS 0x26CCu
+#define REG_A2H_MV_LAST_FAULT 0x26D0u
+#define REG_A2H_MV_FAULT_ADDR_LO 0x26D4u
+#define REG_A2H_MV_FAULT_ADDR_HI 0x26D8u
+#define REG_A2H_MV_FAULT_DATA 0x26DCu
+#define REG_A2H_MV_VEC_SEL 0x26E0u
+#define REG_A2H_MV_VEC_ADDR_LO 0x26E4u
+#define REG_A2H_MV_VEC_ADDR_HI 0x26E8u
+#define REG_A2H_MV_VEC_DATA 0x26ECu
+#define REG_A2H_MV_VEC_ENABLE 0x26F0u
+#define REG_A2H_MV_VEC_MASK 0x26F4u
+#define REG_A2H_MV_VEC_PENDING 0x26F8u
+#define REG_A2H_MV_VEC_ACK 0x26FCu
+#define REG_A2H_MV_VEC_DELIVERED 0x2700u
+#define REG_A2H_MV_VEC_STATE 0x2704u
+#define REG_A2H_MV_SRC_ROUTE 0x2708u
+#define REG_A2H_MV_SRC_MASK 0x270Cu
+#define REG_A2H_MV_DELIVERED_TOTAL 0x2710u
+#define REG_A2H_MV_LAST_VEC 0x2714u
+#define REG_A2H_MV_LAST_SOURCE 0x2718u
+#define REG_A2H_MV_RESERVED 0x271Cu
+
 #define REG_MAGIC 0x0000u
 #define REG_VERSION 0x0004u
 
 #define AURORA_A2H_CAP_EXPECTED 0x00070801u
+#define AURORA_A2H_MV_CAP_EXPECTED 0x070A0801u
 #define AURORA_MAGIC_EXPECTED 0x4155524Fu
 #define AURORA_SIM_DEFAULT_MAX_CYCLES 2000000ull
 #define AURORA_SIM_WAIT_CYCLES 1000000ull
@@ -347,6 +374,24 @@ struct shim_svc {
     uint32_t last_fault, last_auth;
 };
 
+struct shim_msix_result {
+    uint32_t status;
+    uint32_t pending;
+    uint32_t delivered_vec;
+    uint32_t delivered_total;
+    uint32_t faults_delta;
+    uint32_t last_fault;
+    uint32_t fault_addr_lo;
+    uint32_t fault_addr_hi;
+    uint32_t fault_data;
+    uint32_t address;
+    uint32_t data;
+    uint32_t vec_enable_mask;
+    uint32_t vec_mask;
+    uint32_t src_route;
+    uint32_t src_mask;
+};
+
 struct shim_backend_ops {
     const char *name;
     int (*query_version)(aurora_shim *s, struct aurora_ioctl_version *out);
@@ -367,6 +412,16 @@ struct shim_backend_ops {
     int (*msi_ack)(aurora_shim *s, uint32_t mask,
                    struct shim_msi_result *out);
     int (*vm_program)(aurora_shim *s, struct shim_context *ctx);
+    /* Native A2H_MV multi-vector hardware transport (NULL = host mock). */
+    int (*msix_config)(aurora_shim *s, uint32_t vector, bool clear_fault,
+                       struct shim_msix_result *out);
+    int (*msix_ack)(aurora_shim *s, uint32_t vector, uint32_t ack_mask,
+                    struct shim_msix_result *out);
+    int (*msix_query)(aurora_shim *s, uint32_t vector,
+                      struct shim_msix_result *out);
+    /* Existing MCU mailbox opcode/arg (firmware image configured by env). */
+    int (*fw_mailbox)(aurora_shim *s, uint32_t op, uint32_t arg,
+                      uint32_t *reply, uint32_t *fw_status);
 };
 
 struct aurora_shim {
@@ -425,6 +480,8 @@ struct shim_process *aurora_shim_proc_for_context(aurora_shim *s,
 int aurora_shim_proc_check_queue(aurora_shim *s, uint32_t ctx_id,
                                  uint32_t slot, uint32_t owner);
 void aurora_shim_v3_msix_event(aurora_shim *s, uint32_t source);
+int aurora_shim_mock_fw_mailbox(aurora_shim *s, uint32_t op, uint32_t arg,
+                                uint32_t *reply, uint32_t *fw_status);
 
 /* Backend constructors/destructors. */
 const struct shim_backend_ops *aurora_shim_backend_mock(void);
