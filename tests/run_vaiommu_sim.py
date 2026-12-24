@@ -38,7 +38,29 @@ VAIOMMU_GPA_LO = 0x2AB8
 VAIOMMU_DIAG = 0x2ABC
 VAIOMMU_END = 0x2AC0
 CAP_VALUE = 0x014040FF
+
+ATSPRI_CAP = 0x28C4
+ATSPRI_CTL = 0x28C8
+ATSPRI_DOORBELL = 0x28CC
+ATSPRI_DESC = 0x28D0
+ATSPRI_VA_LO = 0x28D4
+ATSPRI_VA_HI = 0x28D8
+ATSPRI_RANGE_TIMEOUT = 0x28DC
+ATSPRI_STATUS = 0x28E0
+ATSPRI_QUEUE = 0x28E4
+ATSPRI_COMPLETED = 0x28E8
+ATSPRI_COUNTERS = 0x28EC
+ATSPRI_EVENTS = 0x28F0
+ATSPRI_LAST_COMPLETION = 0x28F4
+ATSPRI_LAST_FAULT = 0x28F8
+ATSPRI_IRQ = 0x28FC
+
+SH_MMU_FLUSH_ALL = 0x18D8
+SH_MMU_FAULT_CP = 0x18C8
+L2_CTL = 0x1300
+L2_STATUS = 0x1304
 REG_RE = gfx.REG_RE
+MEM_RE = re.compile(r"mem\[0x([0-9a-fA-F]+)\]=0x([0-9a-fA-F]+)")
 
 
 def run(sim: str, image: str, script_path: str, max_cycles: int = 300000):
@@ -53,9 +75,10 @@ def run(sim: str, image: str, script_path: str, max_cycles: int = 300000):
 
 
 def build_image(path: str) -> None:
-    img = bytearray(0x40000)
-    # Sv48 four-level tree: VA = (1<<39)|(2<<30)|(3<<21)|(4<<12)|0x234 ->
-    # PA 0x20000 + 0x234. PTE starts with A/D clear for hardware A/D proof.
+    img = bytearray(0x80000)
+    # Sv48 four-level tree for the Vaiommu service: VA =
+    # (1<<39)|(2<<30)|(3<<21)|(4<<12)|0x234 -> PA 0x20000 + 0x234. PTE starts
+    # with A/D clear for hardware A/D proof.
     l3, l2, l1, l0 = 0x10000, 0x11000, 0x12000, 0x13000
     def pte(pa, flags):
         return ((pa >> 12) << 10) | flags
@@ -64,6 +87,15 @@ def build_image(path: str) -> None:
     struct.pack_into("<Q", img, l1 + 8 * 3, pte(l0, 0x001))
     struct.pack_into("<Q", img, l0 + 8 * 4,
                      pte(0x20000, 0x001 | 0x002 | 0x004 | 0x008))
+    # Shared GPU MMU Sv48 tree for the PRG translation residual: low-half VA
+    # (VPN3=0) with A/D clear on the translated write leaf.
+    sr3, sr2, sr1, sr0 = 0x40000, 0x41000, 0x42000, 0x43000
+    struct.pack_into("<Q", img, sr3 + 0, pte(sr2, 0x001))
+    struct.pack_into("<Q", img, sr2 + 8 * 2, pte(sr1, 0x001))
+    struct.pack_into("<Q", img, sr1 + 8 * 3, pte(sr0, 0x001))
+    struct.pack_into("<Q", img, sr0 + 8 * 4,
+                     pte(0x60000, 0x001 | 0x002 | 0x004 | 0x008 | 0x010))
+    # l0 index 5 deliberately invalid (translation-fault PRG).
     with open(path, "wb") as f:
         f.write(img)
 
@@ -144,25 +176,93 @@ def main() -> int:
     sc.w(VAIOMMU_CMD, 0x100)  # clear fault
     sc.w(VAIOMMU_CMD, 0x40)   # fence
     sc.read("status_fence", VAIOMMU_STATUS)
+
+    # --- Batch-15 residual: PRG page-request translation through SharedMmu
+    va_prg = (2 << 30) | (3 << 21) | (4 << 12)  # PRG base must be 4 KiB aligned
+    satp_s = (9 << 60) | (0x40000 >> 12)
+    sc.w(VAIOMMU_SATP1_LO, satp_s & 0xFFFFFFFF)
+    sc.w(VAIOMMU_SATP1_HI, (satp_s >> 32) & 0xFFFFFFFF)
+    sc.w(VAIOMMU_CTL, 1 | (1 << 3))  # enable + hw A/D, stage2/nested off
+    # ATSPRI: enable + translate + engine CU=1; PRG write with R/W/U.
+    sc.w(ATSPRI_CTL, 1 | (1 << 7) | (1 << 4))
+    prg_desc = ((1 << 2) | (0b1011 << 5) | (3 << 13) | (4 << 22) | (1 << 30))
+    sc.w(ATSPRI_DESC, prg_desc)
+    sc.w(ATSPRI_VA_LO, va_prg & 0xFFFFFFFF)
+    sc.w(ATSPRI_VA_HI, (va_prg >> 32) & 0xFFFFFFFF)
+    sc.w(ATSPRI_RANGE_TIMEOUT, 1 | (32 << 8) | (1 << 24))
+    sc.w(ATSPRI_DOORBELL, 1)
+    sc.wait_ge(ATSPRI_COMPLETED, 0xFF, 1, 200000)
+    sc.read("prg_completed", ATSPRI_COMPLETED)       # 7
+    sc.read("prg_last_comp", ATSPRI_LAST_COMPLETION) # 8
+    sc.read("prg_counters", ATSPRI_COUNTERS)         # 9
+    sc.read("prg_fault", ATSPRI_LAST_FAULT)          # 10
+    sc.wait_eq(ATSPRI_STATUS, 0x4, 0x4, 200000)
+    sc.read("prg_status_idle", ATSPRI_STATUS)        # 11
+    sc.w(L2_CTL, 0x3)  # keep L2 enabled + flush pulse to backing memory
+    sc.wait_eq(L2_STATUS, 0x4, 0x4, 200000)
+    sc.lines.append("RM 0x43020")                    # leaf PTE backing word
+
+    # Translation fault page (l0 idx 5 invalid) -> response code 1, fault 13.
+    va_bad = va_prg + 0x1000
+    sc.w(ATSPRI_VA_LO, va_bad & 0xFFFFFFFF)
+    sc.w(ATSPRI_VA_HI, (va_bad >> 32) & 0xFFFFFFFF)
+    sc.w(ATSPRI_RANGE_TIMEOUT, 1 | (32 << 8) | (1 << 24))
+    sc.w(ATSPRI_DOORBELL, 1)
+    sc.wait_ge(ATSPRI_COMPLETED, 0xFF, 2, 200000)
+    sc.read("prg2_completed", ATSPRI_COMPLETED)      # 12
+    sc.read("prg2_last_comp", ATSPRI_LAST_COMPLETION) # 13
+    sc.read("prg2_last_fault", ATSPRI_LAST_FAULT)    # 14
+    sc.read("prg2_counters", ATSPRI_COUNTERS)        # 15
+    sc.wait_eq(ATSPRI_STATUS, 0x4, 0x4, 200000)
+    sc.read("prg2_status_idle", ATSPRI_STATUS)       # 16
+
+    # Unsupported translation engine 7 rejects at the doorbell without retire.
+    sc.w(ATSPRI_CTL, 1 | (1 << 7) | (7 << 4))
+    sc.w(ATSPRI_DOORBELL, 1)
+    sc.read("prg_bad_engine_fault", ATSPRI_LAST_FAULT)  # 17
+    sc.read("prg_bad_engine_completed", ATSPRI_COMPLETED)  # 18
     sp = os.path.join(out_dir, "functional.script")
     with open(sp, "w") as f:
         f.write(sc.text() + "E\n")
     out = run(args.sim, image, sp, 400000)
     vals = [int(v, 16) for _a, v in REG_RE.findall(out)]
-    if len(vals) != 7:
+    mems = [int(v, 16) for _a, v in MEM_RE.findall(out)]
+    if len(vals) != 19:
         sys.stderr.write(out)
-        raise SystemExit(f"FAIL expected 7 reads got {len(vals)}")
+        raise SystemExit(f"FAIL expected 19 reads got {len(vals)}")
     def need(c, m):
         if not c:
             raise SystemExit("FAIL " + m)
     need(vals[0] == CAP_VALUE, f"CAP {vals[0]:#x}")
-    need((vals[1] & 0x1F) == 0x10, f"status {vals[1]:#x}")
+    need((vals[1] & 0x30) == 0x10, f"status {vals[1]:#x}")
     need(vals[2] == 0x20234, f"result {vals[2]:#x}")
     need(vals[3] == 0x20234, f"gpa {vals[3]:#x}")
     need((vals[4] >> 20) & 0x3F == 1, f"diag ad count {vals[4]:#x}")
     need(((vals[5] >> 24) & 0xFF) == 15, f"scanout fault {vals[5]:#x}")
     need((vals[6] & 0x30) == 0x10, f"fence status {vals[6]:#x}")
-    print("PASS vaiommu_opt_rtl: CAP/Sv48/A-D/scanout/fence full-RTL checks")
+    # PRG translation success: completed=1, response=0, clean PRG count=1,
+    # no fault, idle status, PTE A|D persisted in backing memory.
+    need(vals[7] == 1, f"prg completed {vals[7]:#x}")
+    need(((vals[8] >> 12) & 3) == 0 and ((vals[8] >> 15) & 1) == 0,
+         f"prg last completion {vals[8]:#x}")
+    need((vals[9] & 0xFF) == 1, f"prg counters {vals[9]:#x}")
+    need(vals[10] == 0, f"prg last fault {vals[10]:#x}")
+    need((vals[11] & 0x4) != 0, f"prg idle status {vals[11]:#x}")
+    need(bool(mems) and (mems[0] & 0xC0) == 0xC0,
+         f"PRG PTE A|D memory {mems[:1]}")
+    # Translation fault: response code 1, faulted, last fault code 13,
+    # clean PRG counter does not increment.
+    need(vals[12] == 2, f"prg2 completed {vals[12]:#x}")
+    need(((vals[13] >> 12) & 3) == 1 and ((vals[13] >> 15) & 1) == 1,
+         f"prg2 last completion {vals[13]:#x}")
+    need((vals[14] & 0xFF) == 13, f"prg2 last fault {vals[14]:#x}")
+    need((vals[15] & 0xFF) == 1, f"prg2 counters {vals[15]:#x}")
+    need((vals[16] & 0x4) != 0, f"prg2 idle status {vals[16]:#x}")
+    # Invalid translate engine 7 rejects at doorbell with code 1, no retire.
+    need((vals[17] & 0xFF) == 1, f"bad engine fault {vals[17]:#x}")
+    need(vals[18] == 2, f"bad engine completed {vals[18]:#x}")
+    print("PASS vaiommu_opt_rtl: CAP/Sv48/A-D/scanout/fence + PRG "
+          "translation success/fault/engine-reject full-RTL checks")
     return 0
 
 

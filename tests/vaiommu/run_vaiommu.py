@@ -156,6 +156,25 @@ class Harness:
         self.check(got == want,
                    f"{what} mem[{addr:#x}]: rtl={got:#018x} model={want:#018x}")
 
+    def sync_beats(self, what: str = "") -> None:
+        self.rtl._write("BEATS")
+        assert self.rtl.proc.stdout is not None
+        head = self.rtl.proc.stdout.readline().split()
+        self.check(bool(head) and head[0] == "BEATS", f"{what} BEATS header")
+        n = int(head[1]) if len(head) > 1 else 0
+        rt = []
+        for _ in range(n):
+            p = self.rtl.proc.stdout.readline().split()
+            self.check(bool(p) and p[0] == "BEAT", f"{what} BEAT line")
+            words = [int(x, 16) for x in p[5:]]
+            data = 0
+            for i, w in enumerate(words):
+                data |= w << (32 * i)
+            rt.append(dict(hpa=int(p[1]), gpa=int(p[2]), page=int(p[3]),
+                           last=int(p[4]), data=data))
+        mt = list(self.model.scan_beats)
+        self.check(rt == mt, f"{what} beats rtl={rt} model={mt}")
+
     def config_xlate(self, *, mode1=9, root1=0x10000, mode2=9, root2=0,
                      s2=False, nested=False, hwad=True, atomic=False,
                      sum_=False, mxr=False, shared=False, hold=False,
@@ -464,8 +483,21 @@ def run_tests() -> int:
             h.write_reg(vm.SATP1_HI, (satp >> 32) & 0xFFFFFFFF)
             h.write_reg(vm.CFG, fmt)
             h.write_reg(vm.RANGE, 2)
-            h.command(2)
+            if fmt == 0:
+                # Backpressure: hold scanBeat.ready low so the fetched line
+                # stalls in sScanReadWait (no beat captured, command busy);
+                # releasing ready drains the same ordered beats.
+                h.rtl._write("SCANREADY 0")
+                h.command(2, wait=False)
+                h.rtl.ticks(20)
+                h.check((h.rtl.rd(vm.STATUS) & 2) != 0,
+                        "scanout backpressure holds busy")
+                h.rtl._write("SCANREADY 1")
+                h.wait_idle()
+            else:
+                h.command(2)
             h.compare_state(f"scanout fmt {fmt}")
+            h.sync_beats(f"scanout fmt {fmt}")
             h.check(h.model.scanout_done, "scanout done")
             h.check(h.model.paddr == 0x29000, f"scanout paddr {h.model.paddr:#x}")
 
@@ -483,6 +515,7 @@ def run_tests() -> int:
             h.write_reg(vm.RANGE, rng)
             h.command(2)
             h.compare_state(f"scanout reject {cfg:#x}/{rng:#x}")
+            h.sync_beats(f"scanout reject {cfg:#x}/{rng:#x}")
             h.check(h.model.fault_code == want,
                     f"want {want} got {h.model.fault_code}")
 
@@ -502,6 +535,7 @@ def run_tests() -> int:
         h.write_reg(vm.RANGE, 2)
         h.command(2)
         h.compare_state("scanout fault")
+        h.sync_beats("scanout fault")
         h.check(h.model.fault_code == vm.FAULT_INVALID_PTE, "page2 pte")
         h.check(h.model.fault_stage == 1, "page2 stage1")
 

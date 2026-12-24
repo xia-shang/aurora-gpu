@@ -72,6 +72,13 @@ static void tick() {
   dut->io_invBusy = invBusy ? 1 : 0;
   dut->io_startBlock = startBlock ? 1 : 0;
   dut->io_invAck = (manualAck || ackCountdown == 0) ? 1 : 0;
+  dut->io_xlateReqReady = 0;
+  dut->io_xlateRespValid = 0;
+  dut->io_xlateRespBits_paddr = 0;
+  dut->io_xlateRespBits_fault = 0;
+  dut->io_xlateRespBits_faultCode = 0;
+  dut->io_vaiSatp1 = 0;
+  dut->io_vaiCtl = 0;
   dut->eval();
 
   if (dut->io_prgValid && dut->io_prgReady && !holdActive) {

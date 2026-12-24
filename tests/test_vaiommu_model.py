@@ -148,6 +148,13 @@ class TestVaiommuModel(unittest.TestCase):
             m.write(vm.CMD, 2)
             self.assertTrue(m.scanout_done, f"format {fmt}")
             self.assertEqual(m.paddr, 0x28000)
+            self.assertEqual(len(m.scan_beats), 1)
+            self.assertEqual(m.scan_beats[0]["hpa"], 0x28000)
+            self.assertEqual(m.scan_beats[0]["gpa"], 0x28000)
+            self.assertEqual(m.scan_beats[0]["page"], 0)
+            self.assertTrue(m.scan_beats[0]["last"])
+            self.assertEqual(m.scan_beats[0]["data"],
+                             mem.read_line(0x28000))
         for cfg, rng, want in (
             (4, 1, vm.FAULT_SCANOUT_FORMAT),
             (1 << 4, 1, vm.FAULT_SCANOUT_FEATURE),
@@ -178,6 +185,11 @@ class TestVaiommuModel(unittest.TestCase):
         m.range = 2
         m.write(vm.CMD, 2)
         self.assertTrue(m.fault)
+        self.assertEqual(m.fault_code, vm.FAULT_INVALID_PTE)
+        self.assertEqual(len(m.scan_beats), 1)
+        self.assertEqual(m.scan_beats[0]["hpa"], 0x28000)
+        self.assertEqual(m.scan_beats[0]["page"], 0)
+        self.assertFalse(m.scan_beats[0]["last"])
         self.assertEqual(m.fault_code, vm.FAULT_INVALID_PTE)
         self.assertEqual(m.fault_stage, 1)
         self.assertEqual(m.translations, 1)

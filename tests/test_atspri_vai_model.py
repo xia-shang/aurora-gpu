@@ -99,6 +99,23 @@ class TestAtsPriVaiModel(unittest.TestCase):
         self.assertEqual(m.last_fault["code"], am.FAULT_ABORTED)
         self.assertEqual(len(m.inv_log), 0)
 
+    def test_translate_control_bits_and_engine_validation(self):
+        m = self.make()
+        m.host_write(am.CTL, 1 | (1 << 7) | (3 << 4))
+        self.assertEqual(m.read(am.CTL), 1 | (1 << 7) | (3 << 4))
+        self.enqueue_prg(m, asid=1, va=0x40000000, timeout=8, retries=1)
+        for _ in range(4):
+            m.tick(None, 0)
+        self.assertEqual(len(m.resp_log), 1)
+        self.assertEqual(m.resp_log[0]["responseCode"], am.RESP_SUCCESS)
+        self.assertEqual(m.resp_log[0]["paddr"], 0)
+        self.assertEqual(m.resp_log[0]["faultCode"], 0)
+        self.assertEqual(m.resp_log[0]["pagesDone"], 0)
+        m.host_write(am.CTL, 1 | (1 << 7) | (7 << 4))
+        self.enqueue_prg(m, asid=2, va=0x40001000)
+        self.assertEqual(m.last_fault["code"], am.FAULT_BAD_DESC)
+        self.assertEqual(m.completed, 1)
+
     def test_terminal_failure_and_validation(self):
         m = self.make()
         m.host_write(am.CTL, 3)

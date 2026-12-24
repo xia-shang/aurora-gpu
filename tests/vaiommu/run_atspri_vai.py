@@ -109,14 +109,60 @@ class Diff:
             self.check(p[0] == "RESP", "RESP line")
             rt.append(dict(seq=int(p[1]), asid=int(p[2]), vmid=int(p[3]),
                            va=int(p[4]), pages=int(p[5]), access=int(p[6]),
-                           perm=int(p[7]), responseCode=int(p[8])))
+                           perm=int(p[7]), responseCode=int(p[8]),
+                           paddr=int(p[9]), faultCode=int(p[10]),
+                           pagesDone=int(p[11])))
         mt = []
         for r in self.m.resp_log[self.resp_seen:]:
             mt.append(dict(seq=r["seq"], asid=r["asid"], vmid=r["vmid"],
                            va=r["va"], pages=r["pages"], access=r["access"],
-                           perm=r["perm"], responseCode=r["code"]))
+                           perm=r["perm"], responseCode=r["code"],
+                           paddr=r.get("paddr", 0),
+                           faultCode=r.get("faultCode", 0),
+                           pagesDone=r.get("pagesDone", 0)))
         self.resp_seen = len(self.m.resp_log)
         self.check(rt == mt, f"{what} responses rtl={rt} model={mt}")
+
+    def raw_w(self, word: int, value: int) -> None:
+        self.rtl.send(f"W {word} {value:#x}")
+
+    def raw_tick(self, n: int) -> None:
+        self.rtl.send(f"T {n}")
+
+    def raw_r(self, word: int) -> int:
+        self.rtl.send(f"R {word}")
+        line = self.rtl.readline().split()
+        self.check(line[0] == "READ", "raw read")
+        return int(line[1], 16)
+
+    def raw_resps(self) -> list[dict]:
+        self.rtl.send("RESPS")
+        head = self.rtl.readline().split()
+        self.check(head[0] == "RESPS", "raw RESPS")
+        out = []
+        for _ in range(int(head[1])):
+            p = self.rtl.readline().split()
+            self.check(p[0] == "RESP", "raw RESP")
+            out.append(dict(seq=int(p[1]), asid=int(p[2]), vmid=int(p[3]),
+                            va=int(p[4]), pages=int(p[5]), access=int(p[6]),
+                            perm=int(p[7]), code=int(p[8]),
+                            paddr=int(p[9]), faultCode=int(p[10]),
+                            pagesDone=int(p[11])))
+        return out
+
+    def raw_xreqs(self) -> list[dict]:
+        self.rtl.send("XREQS")
+        head = self.rtl.readline().split()
+        self.check(head[0] == "XREQS", "raw XREQS")
+        out = []
+        for _ in range(int(head[1])):
+            p = self.rtl.readline().split()
+            self.check(p[0] == "XREQ", "raw XREQ")
+            out.append(dict(va=int(p[1]), satp=int(p[2]), write=int(p[3]),
+                            exec_=int(p[4]), user=int(p[5]), sum_=int(p[6]),
+                            mxr=int(p[7]), vmid=int(p[8]), ctx=int(p[9]),
+                            engine=int(p[10])))
+        return out
 
     def sync_invs(self, what: str) -> None:
         self.rtl.send("INVS")
@@ -366,6 +412,80 @@ def run_tests() -> int:
         d.sync("queue-drained")
         d.sync_resps("queue-drained")
         d.sync_invs("queue-drained")
+
+        # --- Batch-15 residual: PRG translation state machine (fake
+        # SharedMmu responder; full wired SharedMmu proof is in
+        # tests/run_vaiommu_sim.py on the opt-in full simulator) ---
+        d.tag = "prg-xlate"
+        # Start a fresh RTL instance so the xlate state machine is checked
+        # from the reset state without the earlier transport backlog.
+        d.close()
+        d.rtl = Rtl()
+        d.rtl.send("PRGREADY 1")
+        base_completed = d.raw_r(am.COMPLETED)
+        d.rtl.send("XAUTO 1")
+        d.rtl.send("XFAILPAGE 255")
+        d.raw_w(am.CTL, 1 | (1 << 7) | (1 << 4))  # enable+translate+engine1
+        base_va = 0x40000000
+        d.raw_w(am.DESC, am.make_desc(opcode=am.OP_PRG,
+                                      access=am.ACCESS_WRITE, perm=0b1011,
+                                      asid=7, vmid=8, user=1))
+        d.raw_w(am.VA_LO, base_va)
+        d.raw_w(am.VA_HI, 0)
+        d.raw_w(am.RANGE_TIMEOUT,
+                am.make_range_timeout(pages=3, timeout=20, retries=1))
+        d.raw_w(am.DOORBELL, 1)
+        d.raw_tick(40)
+        d.check((d.raw_r(am.STATUS) & 4) != 0, "xlate success idle")
+        lc = d.raw_r(am.LAST_COMPLETION)
+        d.check(((lc >> 12) & 3) == 0 and ((lc >> 15) & 1) == 0,
+                f"xlate success completion {lc:#x}")
+        rr = d.raw_resps()
+        d.check(len(rr) == 1 and rr[0]["code"] == am.RESP_SUCCESS and
+                rr[0]["paddr"] == 0x70000 and rr[0]["pagesDone"] == 3 and
+                rr[0]["faultCode"] == 0, f"xlate success resp {rr}")
+        xr = d.raw_xreqs()
+        d.check(len(xr) == 3 and
+                [x["va"] for x in xr] ==
+                [base_va, base_va + 0x1000, base_va + 0x2000],
+                f"xlate req VA order {xr}")
+        d.check(all(x["satp"] == (7 << 44) and x["write"] == 1 and
+                    x["user"] == 1 and x["vmid"] == 8 and
+                    x["engine"] == 1 for x in xr),
+                f"xlate request fields {xr}")
+
+        # Translation fault on second page (fake responder page index 1):
+        # response code 1 / fault code 2 / pagesDone 1, LAST_FAULT 13.
+        d.rtl.send("XFAILPAGE 1")
+        d.raw_w(am.DESC, am.make_desc(opcode=am.OP_PRG,
+                                      access=am.ACCESS_WRITE, perm=0b1011,
+                                      asid=9, vmid=10, user=1))
+        d.raw_w(am.VA_LO, 0x50000000)
+        d.raw_w(am.VA_HI, 0)
+        d.raw_w(am.RANGE_TIMEOUT,
+                am.make_range_timeout(pages=2, timeout=20, retries=1))
+        d.raw_w(am.DOORBELL, 1)
+        d.raw_tick(30)
+        rr = d.raw_resps()
+        d.check(len(rr) == 1 and rr[0]["code"] == am.RESP_TRANSLATE_FAULT and
+                rr[0]["faultCode"] == 2 and rr[0]["pagesDone"] == 1,
+                f"xlate fault resp {rr}")
+        d.check((d.raw_r(am.LAST_FAULT) & 0xFF) == am.FAULT_TRANSLATION,
+                "xlate fault code 13")
+        d.check((d.raw_r(am.COMPLETED) & 0xFF) ==
+                ((base_completed + 2) & 0xFF), "xlate completed base+2")
+
+        # Invalid engine >5 rejects at the doorbell with code 1/no retire.
+        d.raw_w(am.CTL, 1 | (1 << 7) | (7 << 4))
+        d.raw_w(am.VA_LO, 0x60000000)
+        d.raw_w(am.RANGE_TIMEOUT,
+                am.make_range_timeout(pages=1, timeout=20, retries=1))
+        d.raw_w(am.DOORBELL, 1)
+        d.raw_tick(2)
+        d.check((d.raw_r(am.LAST_FAULT) & 0xFF) == am.FAULT_BAD_DESC,
+                "xlate bad engine fault")
+        d.check((d.raw_r(am.COMPLETED) & 0xFF) ==
+                ((base_completed + 2) & 0xFF), "xlate bad engine no retire")
     finally:
         d.close()
     print(f"PASS atspri_vai differential: {d.checks} checks, "

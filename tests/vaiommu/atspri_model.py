@@ -21,6 +21,7 @@ ACCESS_READ, ACCESS_WRITE, ACCESS_EXEC = 0, 1, 2
 FORM_BOUNDED = 0
 SCOPE_GLOBAL, SCOPE_VMID, SCOPE_ASID, SCOPE_VA = 0, 1, 2, 3
 RESP_SUCCESS, RESP_FAILURE = 0, 2
+RESP_TRANSLATE_FAULT = 1
 RESP_ABORTED = 3
 
 FAULT_NONE = 0
@@ -36,6 +37,8 @@ FAULT_PERMISSION = 9
 FAULT_ACK_TIMEOUT = 10
 FAULT_RETRY_EXHAUSTED = 11
 FAULT_ABORTED = 12
+FAULT_TRANSLATION = 13
+FAULT_XLATE_UNSUPPORTED = 14
 
 CAP_VALUE = 0x01403CFF
 
@@ -80,6 +83,8 @@ class AtsPriModel:
         self.ctl_enable = False
         self.ctl_hold = False
         self.ctl_irq_enable = False
+        self.ctl_engine = 0
+        self.ctl_translate = False
         self.desc = 0
         self.va_lo = 0
         self.va_hi = 0
@@ -145,6 +150,9 @@ class AtsPriModel:
 
     def _validate(self) -> tuple[bool, int, dict]:
         f = self._desc_fields()
+        if self.ctl_translate and f["opcode"] == OP_PRG and \
+                self.ctl_engine > 5:
+            return False, FAULT_BAD_DESC, f
         if f["form"] != FORM_BOUNDED:
             return False, FAULT_UNSUPPORTED_FORM, f
         if f["opcode"] not in (OP_PRG, OP_PRGI):
@@ -265,7 +273,9 @@ class AtsPriModel:
             self.last_prg = dict(
                 seq=r["seq"], asid=r["asid"], vmid=r["vmid"], va=r["va"],
                 pages=r["pages"], access=r["access"], perm=r["perm"],
-                responseCode=r["code"])
+                responseCode=r["code"], paddr=r.get("paddr", 0),
+                faultCode=r.get("faultCode", 0),
+                pagesDone=r.get("pagesDone", 0))
         self.last_inv = None
         if ev["inv_pulse"] and head is not None:
             sc = head["scope"]
@@ -302,6 +312,9 @@ class AtsPriModel:
         if ev["do_pop"] and len(old["resp"]) > 0:
             r = dict(old["resp"][0])
             r["responseCode"] = r["code"]
+            r["paddr"] = r.get("paddr", 0)
+            r["faultCode"] = r.get("faultCode", 0)
+            r["pagesDone"] = r.get("pagesDone", 0)
             self.resp_log.append(r)
         # State transitions (ordered like the RTL when blocks).
         if ev["start_prg"]:
@@ -383,7 +396,8 @@ class AtsPriModel:
             new_resp.append(dict(
                 seq=old["head_seq"], asid=head["asid"], vmid=head["vmid"],
                 va=head["va"], pages=head["pages"], access=head["access"],
-                perm=head["perm"], code=ev["push_code"]))
+                perm=head["perm"], code=ev["push_code"], paddr=0,
+                faultCode=0, pagesDone=0))
         self.resp = new_resp
         if len(self.resp) > self.resp_peak:
             self.resp_peak = len(self.resp)
@@ -437,6 +451,8 @@ class AtsPriModel:
                 self.ctl_enable = bool(host_wdata & 1)
                 self.ctl_hold = bool((host_wdata >> 1) & 1)
                 self.ctl_irq_enable = bool((host_wdata >> 2) & 1)
+                self.ctl_engine = (host_wdata >> 4) & 7
+                self.ctl_translate = bool((host_wdata >> 7) & 1)
             elif host_wr == DESC:
                 self.desc = host_wdata & 0xFFFFFFFF
             elif host_wr == VA_LO:
@@ -469,7 +485,9 @@ class AtsPriModel:
             return CAP_VALUE
         if idx == CTL:
             return ((int(self.ctl_enable)) | (int(self.ctl_hold) << 1) |
-                    (int(self.ctl_irq_enable) << 2))
+                    (int(self.ctl_irq_enable) << 2) |
+                    ((self.ctl_engine & 7) << 4) |
+                    (int(self.ctl_translate) << 7))
         if idx == DOORBELL:
             return 0
         if idx == DESC:

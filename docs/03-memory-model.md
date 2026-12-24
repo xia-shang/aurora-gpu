@@ -2397,6 +2397,51 @@ diagnostics. Evidence details and exact per-slice results are recorded in
 calibration table is also summarized in [`perf.md`](perf.md) §6.7.2.
 
 
+### 3.24 Batch 15 residual memory/MMU/ATS/scanout closure (opt-in `vaiommu`)
+
+This residual closure extends only the existing opt-in `AURORA_VAIOMMU=1`
+profile; no new MMIO window, ISA word, default profile, default block ABI or
+cycle contract is added (smoke 1,018/6,138/3,066, G3 297 grid cycles /
+`max_pending=2`, L1D 410/L1I 306/L2 1,064 stay exact). Owned RTL:
+`SharedMmu.scala`, `Vaiommu.scala`, `AtsPri.scala`, `AtsPriVai.scala`,
+`AuroraTop.scala`, `SharedMmuVaiGen.scala`; tests: `tests/memres/`,
+`tests/vaiommu/`, `tests/run_vaiommu_sim.py`, `tests/test_memres_residual.py`.
+
+- **SharedMmu Sv48/four-level.** Under `vaiommu`, the actual shared GPU
+  MMU/TLB accepts `satp.MODE=9` with 9+9+9+9+12 levels, 28-bit PPN, 4 KiB/
+  2 MiB/1 GiB/512 GiB leaves with alignment checks and 48-bit canonical
+  checks; Sv39 compatibility is unchanged. TLB/PWC entries are mode-tagged so
+  Sv39 and Sv48 mappings with the same VA/ASID/VMID cannot alias. Default
+  shared builds remain Sv39-only with the exact prior ports.
+- **SharedMmu hardware A/D.** `Vaiommu` `CTL.bit3`/`bit4` drive opt-in shared
+  `hwAd`/`hwAdAtomic` inputs. Disabled keeps the fault code 7 / untouched PTE
+  contract; enabled persists leaf `A|D` on walks and TLB hits as a full-line
+  writeback or real 64-bit atomic OR through the shared single memory master,
+  after privilege/permission checks, with `adUpdates` evidence and stale
+  epoch refill suppression.
+- **Precise PWC VA-range invalidation.** Under `vaiommu`, `flushVa` matches
+  PWC entries by their recorded VPN/level span instead of dropping every PWC
+  entry with matching `(ASID, VMID)`; TLB span overlap remains exact and
+  drain/epoch/flush counters are unchanged. Default shared builds retain the
+  conservative PWC drop.
+- **PRG translation through the shared hierarchy.** `AtsPriVai`
+  `ATSPRI_CTL[6:4]` selects the engine tag and `CTL[7]` enables bounded PRG
+  translation over `VAIOMMU_SATP1` root/MODE with the descriptor ASID
+  injected, VMID/access/user from the PRG and SUM/MXR from `VAIOMMU_CTL`.
+  Pages translate sequentially in 4 KiB steps; clean responses return
+  `paddr`/`pagesDone`, translation faults return response code 1 with the
+  underlying shared fault code and `LAST_FAULT=13`; stage-2/nested profiles
+  reject code 14, invalid engine >5 rejects at the doorbell with code 1 and no
+  queue movement; default `CTL.bit7=0` and base `AtsPri` behavior are
+  unchanged.
+- **Scanout line beat stream.** `Vaiommu` exposes a decoupled `scanBeat`
+  output carrying each translated scanout page's 64-byte fetched line, HPA,
+  GPA, page index and last flag; downstream backpressure holds the memory
+  response, abort/faults suppress the failing page's beat, and earlier pages
+  remain ordered. Display tiling/YUV/interlace/panel control remain explicit
+  deferrals (see `docs/mmu-integration.md` §17 and
+  `docs/06-verification.md` §13).
+
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
 

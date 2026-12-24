@@ -44,6 +44,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val ctlEnable = RegInit(false.B)
   val ctlHold = RegInit(false.B)
   val ctlIrqEnable = RegInit(false.B)
+  val ctlTranslate = RegInit(false.B)
+  val ctlEngine = RegInit(0.U(3.W))
   val descReg = RegInit(0.U(32.W))
   val vaLoReg = RegInit(0.U(32.W))
   val vaHiReg = RegInit(0.U(32.W))
@@ -63,6 +65,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val qTimeout = Reg(Vec(QUEUE_DEPTH, UInt(16.W)))
   val qRetries = Reg(Vec(QUEUE_DEPTH, UInt(4.W)))
   val qGlobalEpoch = Reg(Vec(QUEUE_DEPTH, UInt(8.W)))
+  val qTranslate = Reg(Vec(QUEUE_DEPTH, Bool()))
+  val qEngine = Reg(Vec(QUEUE_DEPTH, UInt(3.W)))
 
   val qHeadPtr = RegInit(0.U(2.W))
   val qTailPtr = RegInit(0.U(2.W))
@@ -80,6 +84,9 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val rAccess = Reg(Vec(QUEUE_DEPTH, UInt(3.W)))
   val rPerm = Reg(Vec(QUEUE_DEPTH, UInt(4.W)))
   val rResp = Reg(Vec(QUEUE_DEPTH, UInt(2.W)))
+  val rPaddr = Reg(Vec(QUEUE_DEPTH, UInt(MMU.PA_BITS.W)))
+  val rFaultCode = Reg(Vec(QUEUE_DEPTH, UInt(8.W)))
+  val rPagesDone = Reg(Vec(QUEUE_DEPTH, UInt(8.W)))
   val rHeadPtr = RegInit(0.U(2.W))
   val rTailPtr = RegInit(0.U(2.W))
   val rCount = RegInit(0.U(3.W))
@@ -116,10 +123,20 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val lastCompEpoch = RegInit(0.U(8.W))
 
   // ------------------------------------------------------------- FSM state
-  val sIdle :: sPrgResp :: sInvDispatch :: sInvWait :: Nil = Enum(4)
+  val sIdle :: sPrgResp :: sInvDispatch :: sInvWait :: sPrgXlateReq :: sPrgXlateWait :: Nil = Enum(6)
   val state = RegInit(sIdle)
   val timer = RegInit(0.U(16.W))
   val retryCnt = RegInit(0.U(4.W))
+
+  // Bounded PRG translation state (only used when CTL.bit7 is set).
+  val xlatePageIdx = RegInit(0.U(8.W))
+  val xlateFirstPaddr = RegInit(0.U(MMU.PA_BITS.W))
+  val xlateDonePages = RegInit(0.U(8.W))
+  val xlatePrgFault = RegInit(false.B)
+  val xlatePrgFaultCode = RegInit(0.U(8.W))
+  val xlatePrgPaddr = RegInit(0.U(MMU.PA_BITS.W))
+  val xlatePrgPagesDone = RegInit(0.U(8.W))
+  val xlateAbortPending = RegInit(false.B)
 
   // ------------------------------------------------------ descriptor view
   val descOpcode = descReg(1, 0)
@@ -167,7 +184,10 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
           Mux(permMalformed, FAULT_BAD_PERMISSION.U,
             Mux(!privOk, FAULT_PRIVILEGE.U,
               Mux(!accessPermOk, FAULT_PERMISSION.U, FAULT_NONE.U)))))))
-  val descValid = descFaultCode === FAULT_NONE.U
+  val descXlateEngineOk = !ctlTranslate || (descOpcode =/= OP_PRG.U) ||
+    (ctlEngine <= 5.U)
+  val descValid = (descFaultCode === FAULT_NONE.U) && descXlateEngineOk
+  val descValidCode = Mux(!descXlateEngineOk, FAULT_BAD_DESC.U, descFaultCode)
 
   val hOpcode = qOpcode(qHeadPtr)
   val hAccess = qAccess(qHeadPtr)
@@ -180,6 +200,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val hTimeoutRaw = qTimeout(qHeadPtr)
   val hMaxRetries = qRetries(qHeadPtr)
   val hGlobalEpoch = qGlobalEpoch(qHeadPtr)
+  val hTranslate = qTranslate(qHeadPtr)
+  val hEngine = qEngine(qHeadPtr)
   val headAvail = qCount =/= 0.U
   val headStale = headAvail && (hOpcode === OP_PRGI.U) &&
     (hScope =/= SCOPE_GLOBAL.U) && (hGlobalEpoch =/= globalEpoch)
@@ -191,7 +213,7 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     (qCount < QUEUE_DEPTH.U)
   val enqFault = doorbellWrite && !enqAccept
   val enqFaultCode = Mux(!ctlEnable, FAULT_DISABLED.U,
-    Mux(!descValid, descFaultCode, FAULT_QUEUE_FULL.U))
+    Mux(!descValid, descValidCode, FAULT_QUEUE_FULL.U))
 
   val ctlAbortPulse = io.hostWr && io.hostAddr === 1.U && io.hostWdata(3)
 
@@ -213,10 +235,24 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   io.prgBits.access := rAccess(rHeadPtr)
   io.prgBits.perm := rPerm(rHeadPtr)
   io.prgBits.responseCode := rResp(rHeadPtr)
+  io.prgBits.paddr := rPaddr(rHeadPtr)
+  io.prgBits.faultCode := rFaultCode(rHeadPtr)
+  io.prgBits.pagesDone := rPagesDone(rHeadPtr)
   val respPop = io.prgValid && io.prgReady
   val respSpace = (rCount < QUEUE_DEPTH.U) || respPop
 
-  val prgAbortFire = ctlAbortPulse && (state === sPrgResp) && headAvail
+  val xlateReqFire = (state === sPrgXlateReq) && io.xlateReqValid &&
+    io.xlateReqReady
+  val xlateRespFire = (state === sPrgXlateWait) && io.xlateRespValid &&
+    io.xlateRespReady
+  val xlateUnsupportedStart = startPrg && !ctlAbortPulse && hTranslate &&
+    (io.vaiCtl(5) || io.vaiCtl(6))
+  val xlateRespFaultEvent = xlateRespFire && !xlateAbortPending &&
+    !ctlAbortPulse && io.xlateRespBits.fault
+  val xlateFaultEvent = xlateUnsupportedStart || xlateRespFaultEvent
+
+  val prgAbortFire = (ctlAbortPulse || xlateAbortPending) &&
+    (state === sPrgResp) && headAvail
   val invAbortFire = ctlAbortPulse && headAvail &&
     ((state === sInvDispatch) || (state === sInvWait))
   val abortFire = prgAbortFire || invAbortFire
@@ -241,13 +277,42 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   val cleanFire = prgClean || invClean
   val retire = staleFire || cleanFire || failFire || abortFire
 
-  // Push responses for clean PRG, terminal failed PRG and aborted PRG.
+  // Push responses for clean/failed/aborted PRG and translated PRG results.
   val failPush = failFire && (hOpcode === OP_PRG.U) && respSpace
   val abortPush = prgAbortFire && respSpace
   val doPush = prgClean || failPush || abortPush
   val pushCode = Mux(prgAbortFire, RESP_ABORTED.U,
-    Mux(failFire, RESP_FAILURE.U, RESP_SUCCESS.U))
+    Mux(failFire, RESP_FAILURE.U,
+      Mux(xlatePrgFault, RESP_TRANSLATE_FAULT.U, RESP_SUCCESS.U)))
+  val pushPaddr = Mux(pushCode === RESP_SUCCESS.U, xlatePrgPaddr,
+    0.U(MMU.PA_BITS.W))
+  val pushFaultCode = Mux(pushCode === RESP_TRANSLATE_FAULT.U,
+    xlatePrgFaultCode, 0.U(8.W))
+  val pushPagesDone = Mux(pushCode === RESP_SUCCESS.U && hTranslate,
+    xlatePrgPagesDone,
+    Mux(pushCode === RESP_TRANSLATE_FAULT.U, xlatePrgPagesDone, 0.U(8.W)))
   val doPop = respPop
+
+  // Opt-in PRG translation handshake (uses the Vaiommu host SATP1/mode and
+  // SUM/MXR controls; engine tags map CP/CU/MCU 1:1 and DMA/Raster/ROP to the
+  // shared graphics class).
+  val hVaWithPage = hVa + Cat(0.U(44.W), xlatePageIdx, 0.U(12.W))
+  val hSatp = Cat(io.vaiSatp1(63, 53), hAsid, io.vaiSatp1(43, 0))
+  val hEngineMapped = Mux(hEngine === 0.U, 0.U(2.W),
+    Mux(hEngine === 1.U, 1.U(2.W),
+      Mux(hEngine === 3.U, 3.U(2.W), 2.U(2.W))))
+  io.xlateReqValid := state === sPrgXlateReq
+  io.xlateReqBits.va := hVaWithPage
+  io.xlateReqBits.write := hAccess === ACCESS_WRITE.U
+  io.xlateReqBits.exec := hAccess === ACCESS_EXEC.U
+  io.xlateReqBits.user := hPerm(3)
+  io.xlateReqBits.satp := hSatp
+  io.xlateReqBits.sum := io.vaiCtl(8)
+  io.xlateReqBits.mxr := io.vaiCtl(9)
+  io.xlateReqBits.vmid := hVmid
+  io.xlateReqBits.context := 0.U
+  io.xlateReqBits.engine := hEngineMapped
+  io.xlateRespReady := state === sPrgXlateWait
 
   // One-cycle PRGI invalidation broadcast pulses for the active descriptor.
   io.invAll := invPulse && hScope === SCOPE_GLOBAL.U
@@ -265,9 +330,63 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
 
   // -------------------------------------------------------- sequential FSM
   when(startPrg && !ctlAbortPulse) {
-    state := sPrgResp
     timer := 0.U
     retryCnt := 0.U
+    xlatePageIdx := 0.U
+    xlateFirstPaddr := 0.U
+    xlateDonePages := 0.U
+    xlatePrgFault := false.B
+    xlatePrgFaultCode := 0.U
+    xlatePrgPaddr := 0.U
+    xlatePrgPagesDone := 0.U
+    xlateAbortPending := false.B
+    when(hTranslate) {
+      when(io.vaiCtl(5) || io.vaiCtl(6)) {
+        xlatePrgFault := true.B
+        xlatePrgFaultCode := FAULT_XLATE_UNSUPPORTED.U
+        state := sPrgResp
+      }.otherwise {
+        state := sPrgXlateReq
+      }
+    }.otherwise {
+      state := sPrgResp
+    }
+  }
+  when(state === sPrgXlateReq) {
+    when(ctlAbortPulse) { xlateAbortPending := true.B }
+    when(xlateReqFire) {
+      state := sPrgXlateWait
+    }.elsewhen(ctlAbortPulse) {
+      state := sPrgResp
+    }
+  }
+  when(state === sPrgXlateWait) {
+    when(ctlAbortPulse) { xlateAbortPending := true.B }
+    when(xlateRespFire) {
+      when(xlateAbortPending || ctlAbortPulse) {
+        state := sPrgResp
+      }.elsewhen(io.xlateRespBits.fault) {
+        xlatePrgFault := true.B
+        xlatePrgFaultCode := io.xlateRespBits.faultCode
+        xlatePrgPagesDone := xlateDonePages
+        state := sPrgResp
+      }.otherwise {
+        val doneNext = xlateDonePages + 1.U
+        when(xlateDonePages === 0.U) {
+          xlateFirstPaddr := io.xlateRespBits.paddr
+        }
+        xlateDonePages := doneNext
+        when(doneNext >= hPages) {
+          xlatePrgPaddr := Mux(xlateDonePages === 0.U,
+            io.xlateRespBits.paddr, xlateFirstPaddr)
+          xlatePrgPagesDone := doneNext
+          state := sPrgResp
+        }.otherwise {
+          xlatePageIdx := xlatePageIdx + 1.U
+          state := sPrgXlateReq
+        }
+      }
+    }
   }
   when(startInv && !ctlAbortPulse) {
     state := sInvDispatch
@@ -316,6 +435,11 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     state := sIdle
     timer := 0.U
     retryCnt := 0.U
+    xlateAbortPending := false.B
+    xlatePrgFault := false.B
+    xlatePrgFaultCode := 0.U
+    xlatePrgPaddr := 0.U
+    xlatePrgPagesDone := 0.U
   }
 
   // ------------------------------------------------------- response queue
@@ -328,6 +452,9 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     rAccess(rTailPtr) := hAccess
     rPerm(rTailPtr) := hPerm
     rResp(rTailPtr) := pushCode
+    rPaddr(rTailPtr) := pushPaddr
+    rFaultCode(rTailPtr) := pushFaultCode
+    rPagesDone(rTailPtr) := pushPagesDone
     rTailPtr := rTailPtr + 1.U
   }
   when(doPop) {
@@ -344,9 +471,10 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     lastCompOpcode := hOpcode
     lastCompScope := hScope
     lastCompResponse := Mux(abortFire, RESP_ABORTED.U,
-      Mux(failFire, RESP_FAILURE.U, RESP_SUCCESS.U))
+      Mux(failFire, RESP_FAILURE.U,
+        Mux(xlatePrgFault, RESP_TRANSLATE_FAULT.U, RESP_SUCCESS.U)))
     lastCompStale := staleFire
-    lastCompFault := failFire || abortFire
+    lastCompFault := failFire || abortFire || (!staleFire && xlatePrgFault)
     lastCompExhausted := failFire
     lastCompRetries := Mux(staleFire || abortFire, 0.U, retryCnt)
     lastCompEpoch := Mux(cleanFire, epoch + 1.U, epoch)
@@ -358,7 +486,7 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   when(cleanFire) {
     epoch := epoch + 1.U
     when(prgClean) {
-      prgOkCnt := prgOkCnt + 1.U
+      when(!xlatePrgFault) { prgOkCnt := prgOkCnt + 1.U }
     }.otherwise {
       prgiOkCnt := prgiOkCnt + 1.U
       when(hScope === SCOPE_GLOBAL.U) {
@@ -380,6 +508,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     qTimeout(qTailPtr) := descTimeoutRaw
     qRetries(qTailPtr) := descMaxRetries
     qGlobalEpoch(qTailPtr) := globalEpoch
+    qTranslate(qTailPtr) := ctlTranslate
+    qEngine(qTailPtr) := ctlEngine
     qTailPtr := qTailPtr + 1.U
     tailSeq := tailSeq + 1.U
   }
@@ -392,8 +522,9 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   }
 
   // --------------------------------------------------------- fault latch
-  val faultEvents = Cat(0.U(1.W), enqFault) + Cat(0.U(1.W), timeoutEvent) +
-    Cat(0.U(1.W), abortFire)
+  val faultEvents = Cat(0.U(2.W), enqFault) +
+    Cat(0.U(2.W), timeoutEvent) + Cat(0.U(2.W), abortFire) +
+    Cat(0.U(2.W), xlateFaultEvent)
   when(faultEvents =/= 0.U) { faultCnt := faultCnt + faultEvents }
   when(enqFault) { rejectCnt := rejectCnt + 1.U }
 
@@ -422,6 +553,15 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     lastFaultTerminal := true.B
     lastFaultAttempts := 0.U
   }
+  when(xlateFaultEvent) {
+    lastFaultCode := Mux(xlateUnsupportedStart,
+      FAULT_XLATE_UNSUPPORTED.U, FAULT_TRANSLATION.U)
+    lastFaultSeq := headSeq
+    lastFaultOpcode := hOpcode
+    lastFaultScope := hScope
+    lastFaultTerminal := true.B
+    lastFaultAttempts := 0.U
+  }
 
   // ----------------------------------------------------------- host access
   when(io.hostWr) {
@@ -430,6 +570,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
         ctlEnable := io.hostWdata(0)
         ctlHold := io.hostWdata(1)
         ctlIrqEnable := io.hostWdata(2)
+        ctlEngine := io.hostWdata(6, 4)
+        ctlTranslate := io.hostWdata(7)
       }
       is(3.U) { descReg := io.hostWdata }
       is(4.U) { vaLoReg := io.hostWdata }
@@ -445,7 +587,7 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
     irqClearMask := io.hostWdata(9, 8)
   }
   val irqSetComp = staleFire || cleanFire
-  val irqSetFault = enqFault || timeoutEvent || abortFire
+  val irqSetFault = enqFault || timeoutEvent || abortFire || xlateFaultEvent
   val irqSetMask = WireDefault(0.U(2.W))
   when(irqSetComp && irqSetFault) { irqSetMask := 3.U }
     .elsewhen(irqSetComp) { irqSetMask := 1.U }
@@ -457,7 +599,9 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
   // ------------------------------------------------------------- reads
   val stateBits = Mux(state === sIdle, 0.U(4.W),
     Mux(state === sPrgResp, 1.U(4.W),
-      Mux(state === sInvDispatch, 2.U(4.W), 3.U(4.W))))
+      Mux(state === sInvDispatch, 2.U(4.W),
+        Mux(state === sInvWait, 3.U(4.W),
+          Mux(state === sPrgXlateReq, 4.U(4.W), 5.U(4.W))))))
   val statusWord = Cat(
     0.U(8.W),
     rPeak,
@@ -500,7 +644,8 @@ class AtsPriVai(c: AuroraConfig) extends Module with AtsPriIoProvider {
 
   io.hostRdata := MuxLookup(io.hostAddr, 0.U(32.W))(Seq(
     0.U -> CAP_VALUE_VAI.U(32.W),
-    1.U -> Cat(0.U(29.W), ctlIrqEnable, ctlHold, ctlEnable),
+    1.U -> Cat(0.U(24.W), ctlTranslate, ctlEngine, 0.U(1.W),
+      ctlIrqEnable, ctlHold, ctlEnable),
     2.U -> 0.U(32.W),
     3.U -> descReg,
     4.U -> vaLoReg,

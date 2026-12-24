@@ -19,6 +19,10 @@ class AtsPriPrgResp extends Bundle {
   val access = UInt(3.W)
   val perm = UInt(4.W)
   val responseCode = UInt(2.W)
+  /** Batch-15 residual PRG translation result (zero when translation is off). */
+  val paddr = UInt(MMU.PA_BITS.W)
+  val faultCode = UInt(8.W)
+  val pagesDone = UInt(8.W)
 }
 
 /** Bounded opt-in ATS/PRI-style page-request and invalidation service (G4.4.4c).
@@ -101,6 +105,8 @@ object AtsPri {
 
   val RESP_SUCCESS = 0
   val RESP_FAILURE = 2
+  /** PRG translation response failure (Batch-15 residual extension). */
+  val RESP_TRANSLATE_FAULT = 1
 
   val FAULT_NONE = 0
   /** Reserved bits, PRG scope, unaligned/noncanonical/overflowing VA range. */
@@ -127,6 +133,10 @@ object AtsPri {
   val FAULT_RETRY_EXHAUSTED = 11
   /** Active descriptor aborted by the opt-in VAIOM mu transport extension. */
   val FAULT_ABORTED = 12
+  /** Bounded PRG translation failed (detailed code in the PRG response). */
+  val FAULT_TRANSLATION = 13
+  /** PRG translation requested with an unsupported nested/stage-2 profile. */
+  val FAULT_XLATE_UNSUPPORTED = 14
 
   val RESP_ABORTED = 3
   val CAP_TRANSPORT = 0x800
@@ -150,6 +160,27 @@ object AtsPri {
       (CAP_VERSION.toLong << 24)
 }
 
+/** Request/response sideband used by the opt-in AtsPriVai PRG translation
+  * extension (wired to the shared GPU MMU hierarchy when `vaiommu`). */
+class AtsPriXlateReq extends Bundle {
+  val va = UInt(64.W)
+  val write = Bool()
+  val exec = Bool()
+  val user = Bool()
+  val satp = UInt(64.W)
+  val sum = Bool()
+  val mxr = Bool()
+  val vmid = UInt(8.W)
+  val context = UInt(8.W)
+  val engine = UInt(2.W)
+}
+
+class AtsPriXlateResp extends Bundle {
+  val paddr = UInt(MMU.PA_BITS.W)
+  val fault = Bool()
+  val faultCode = UInt(8.W)
+}
+
 /** Shared structural port type for the base and VAIOM mu extended ATS/PRI
   * service modules. Both expose the same 15-word host window and response /
   * invalidation handshake signals. */
@@ -163,6 +194,16 @@ class AtsPriIo(c: AuroraConfig) extends Bundle {
     val prgValid = Output(Bool())
     val prgReady = Input(Bool())
     val prgBits = Output(new AtsPriPrgResp)
+    /** Batch-15 residual opt-in PRG page-request translation handshake. */
+    val xlateReqValid = Output(Bool())
+    val xlateReqReady = Input(Bool())
+    val xlateReqBits = Output(new AtsPriXlateReq)
+    val xlateRespValid = Input(Bool())
+    val xlateRespReady = Output(Bool())
+    val xlateRespBits = Input(new AtsPriXlateResp)
+    /** Vaiommu host configuration latched for PRG translation. */
+    val vaiSatp1 = Input(UInt(64.W))
+    val vaiCtl = Input(UInt(10.W))
     /** One-cycle PRGI invalidation broadcasts into the existing flush paths. */
     val invAll = Output(Bool())
     val invAsid = Output(Bool())
@@ -375,6 +416,12 @@ class AtsPri(c: AuroraConfig) extends Module with AtsPriIoProvider {
   io.prgBits.access := hAccess
   io.prgBits.perm := hPerm
   io.prgBits.responseCode := Mux(failFire, RESP_FAILURE.U, RESP_SUCCESS.U)
+  io.prgBits.paddr := 0.U
+  io.prgBits.faultCode := 0.U
+  io.prgBits.pagesDone := 0.U
+  io.xlateReqValid := false.B
+  io.xlateReqBits := 0.U.asTypeOf(new AtsPriXlateReq)
+  io.xlateRespReady := false.B
 
   // One-cycle PRGI invalidation broadcast pulses for the active descriptor.
   io.invAll := invPulse && hScope === SCOPE_GLOBAL.U
