@@ -23,17 +23,18 @@ configuration has `rfBanks=1` and `operandCollectorEntries=0` and elaborates
 no collector state.
 
 
-## 64-GPR x 64-lane wave64 bench (A3.4b)
+## 64/128-GPR x 64-lane wave64 bench (A3.4b/A3.4c)
 
 `run_wave.sh` elaborates `aurora.RfWaveCollectorUnit` and builds
-`rf_wave_tb.cpp` with Verilator for the 64-GPR x 64-lane profile (default
-configuration: 2 banks, 2 collector entries, plus a 4-bank/1-entry pass).
-It checks:
+`rf_wave_tb.cpp` with Verilator for the 64-GPR (`b2e2`, `b4e1`) and 128-GPR
+(`g128b2e2`) x 64-lane profiles. It checks:
 
-* per-lane physical storage and 6-bit register addressing across all 64 lanes
-  (`R0` hardwired zero, `R1..R63` read/write, `addr % banks` arbitration);
-* high-register (`R32..R63`) collector reads, same-bank conflict/replay
-  counts/cycles, uniform/R0 bypass and `highReads`/`highWrites` evidence;
+* per-lane physical storage and 6/7-bit register addressing across all 64
+  lanes (`R0` hardwired zero, `R1..R63`/`R1..R127` read/write, `addr % banks`
+  arbitration);
+* high-register (`R32..R63`/`R32..R127`) collector reads, same-bank
+  conflict/replay counts/cycles, uniform/R0 bypass and
+  `highReads`/`highWrites` evidence;
 * collector entry tags (warp, 6-bit lane), back-pressure and ready-output
   holding;
 * 160 seeded randomized requests against an independent C++ reference model.
@@ -42,6 +43,7 @@ It checks:
 tests/rf/run_wave.sh
 SKIP_RTL=1 tests/rf/run_wave.sh
 AURORA_RF_BANKS=4 AURORA_OP_COLLECTOR_ENTRIES=1 tests/rf/run_wave.sh
+AURORA_RF_GPRS=128 tests/rf/run_wave.sh
 ```
 
 The independent Python model is `tests/rf/rfwave_model.py` (unit tests in

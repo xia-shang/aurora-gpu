@@ -186,6 +186,32 @@ def main() -> int:
     print(f"profile: lanes={lanes} gprs={gprs} warps={prof['warps']} "
           f"schedulers={prof['schedulers']} uniform={prof['uniform']} "
           f"uregs={uregs} banks={prof['banks']} entries={prof['entries']}")
+    so_probe = probe["perf"].get("scale_out")
+    if isinstance(so_probe, dict):
+        for k in ("schema", "schedulers", "warps_per_scheduler",
+                  "scheduler_simd", "lanes", "gprs", "wave64",
+                  "uniform_regs"):
+            check(f"scale_out perf schema field {k}", k in so_probe,
+                  str(so_probe.get(k)))
+        check("scale_out perf schema version",
+              so_probe.get("schema") == "aurora.scale_out.v1",
+              str(so_probe.get("schema")))
+        check("scale_out perf geometry",
+              int(so_probe.get("schedulers", 0)) == prof["schedulers"] and
+              int(so_probe.get("warps_per_scheduler", 0)) ==
+              max(1, prof["warps"] // max(1, prof["schedulers"])) and
+              int(so_probe.get("lanes", 0)) == lanes and
+              int(so_probe.get("gprs", 0)) == gprs and
+              bool(so_probe.get("wave64")) == (lanes == 64) and
+              int(so_probe.get("uniform_regs", 0)) == uregs,
+              str({k: so_probe.get(k) for k in (
+                  "schedulers", "warps_per_scheduler", "lanes", "gprs",
+                  "wave64", "uniform_regs")}))
+        check("scale_out perf scheduler_simd flag",
+              bool(so_probe.get("scheduler_simd")) ==
+              (prof["schedulers"] > 1),
+              f"schedulers={prof['schedulers']} "
+              f"scheduler_simd={so_probe.get('scheduler_simd')}")
 
     # 1) Existing corpus on the scale-out profile, exact vs emulator.
     corpus = [
@@ -206,6 +232,8 @@ def main() -> int:
     if prof["warps"] >= 4:
         corpus.append(("cluster_warps", "cluster_warps.s", 2, 128,
                        0x2000, 0x400))
+        corpus.append(("scaleout_simd_warps", "scaleout_simd_warps.s", 1,
+                       128, 0x1000, 0x200))
     results = {}
     for name, src_name, grid, block, base, size in corpus:
         src = os.path.join(ROOT, "tests/programs", src_name)
@@ -226,7 +254,8 @@ def main() -> int:
         s = prof["schedulers"]
         check("scheduler_shell enabled", prof["scheduler_shell"].get("enabled")
               is True, str(prof["scheduler_shell"].get("enabled")))
-        for name in ("g3_warp_dual", "g3_dual_mem", "rf_bank_collector"):
+        for name in ("g3_warp_dual", "g3_dual_mem", "rf_bank_collector",
+                     "scaleout_simd_warps"):
             perf = results[name]["perf"]
             sh = perf["scheduler_shell"]
             ss = int(sh["schedulers"])
@@ -252,8 +281,15 @@ def main() -> int:
             check(f"{name} issue sum == executed",
                   sum(issues) == cu_grant == executed,
                   f"{sum(issues)} == {cu_grant} == {executed}")
-            active = min(prof["warps"], max(1, (64 if "cluster" in name
-                                                else 64) // 32))
+            # Determine the active warp count from the corpus block.
+            block_by_name = {
+                "vecadd": 32, "shared_reduce": 32, "g3_warp_dual": 64,
+                "g3_dual_mem": 64, "g3_divergence": 32,
+                "coalesce_128_contig": 32, "rf_bank_collector": 64,
+                "cluster_warps": 128, "scaleout_simd_warps": 128,
+            }
+            active = min(prof["warps"], max(
+                1, (block_by_name.get(name, 32) + lanes - 1) // lanes))
             active_sched = sorted({w % s for w in range(active)})
             for i in range(ss):
                 if i in active_sched:
@@ -262,8 +298,15 @@ def main() -> int:
                 else:
                     check(f"{name} scheduler {i} idle", issues[i] == 0,
                           f"issues={issues[i]}")
-        # block128 on g3-like four-warp corpus exercises all four slices.
+        # block128 on the multi-warp corpus exercises every active slice;
+        # with N=2 and 4 warps each slice owns two interleaved warps.
         if prof["warps"] >= 4:
+            res = results.get("scaleout_simd_warps")
+            if res:
+                sh = res["perf"]["scheduler_shell"]
+                issues = [int(x) for x in sh["issues"][:s]]
+                check("scaleout_simd_warps all slices issue",
+                      all(x > 0 for x in issues), str(issues))
             res = results.get("cluster_warps")
             if res:
                 sh = res["perf"]["scheduler_shell"]
@@ -292,16 +335,20 @@ def main() -> int:
               f"banked_writes={rf['banked_writes']}")
         if prof["entries"] > 0:
             per_slice = max(1, prof["warps"] // max(1, prof["schedulers"]))
-            # The 64-thread rf_bank_collector corpus has two active warps only
-            # when the slice executes 32 lanes; a 64-lane slice has one active
-            # warp in block64 and therefore uses the collector bypass path.
-            active_two = (per_slice > 1 and lanes == 32)
+            # The block128 multi-warp corpus has two active warps per slice
+            # for N=2/warps=4 (and one per slice for N=4/warps=4); block64
+            # has only two active warps total, so use the dedicated corpus
+            # when it ran.
+            multi = results.get("scaleout_simd_warps")
+            rf_multi = multi["perf"]["register_file"] if multi else rf
+            active_two = (per_slice > 1 and lanes == 32 and
+                          prof["warps"] >= 4 and multi is not None)
             if active_two:
                 check("operand collector evidence exercised",
-                      int(rf["collector_entered"]) > 0 and
-                      int(rf["collector_issued"]) > 0,
-                      f"entered={rf['collector_entered']} "
-                      f"issued={rf['collector_issued']}")
+                      int(rf_multi["collector_entered"]) > 0 and
+                      int(rf_multi["collector_issued"]) > 0,
+                      f"entered={rf_multi['collector_entered']} "
+                      f"issued={rf_multi['collector_issued']}")
             else:
                 check("single-warp-slice collector bypass evidence",
                       int(rf["collector_bypass"]) > 0,
@@ -340,6 +387,35 @@ def main() -> int:
         check("uniform emulator export record",
               ref.exports and ref.exports[0] == (0, 0x1234, 0x1234569D),
               str(ref.exports))
+        if uregs == 128:
+            src128 = os.path.join(ROOT, "tests/programs/scaleout_uniform128.s")
+            im128 = img("scaleout_uniform128.s")
+            ref128 = emulate(src128, 1, 32, lanes, gprs, uregs)
+            res128 = run_sim(
+                args.sim, im128, grid=1, block=32,
+                dump=os.path.join(work, "scaleout_uniform128.out"),
+                trace=os.path.join(work, "scaleout_uniform128.json"),
+                dump_addr=0x2000, dump_size=4,
+                max_cycles=args.max_cycles)
+            compare_words("scaleout_uniform128 vs emulator", res128["dump"],
+                          bytes(ref128.memory[0x2000:0x2004]), 0x2000)
+            so128 = res128["perf"].get("scale_out", {})
+            check("uniform128 profile cfg reports 128",
+                  ((int(so128.get("scalar_cfg", 0)) >> 8) & 0xFF) == 128,
+                  f"cfg=0x{int(so128.get('scalar_cfg', 0)):x}")
+            check("uniform128 instruction/read/export evidence",
+                  int(so128.get("insts", 0)) == 4 and
+                  int(so128.get("reads", 0)) == 4 and
+                  int(so128.get("exports", 0)) == 1,
+                  f"insts={so128.get('insts')} reads={so128.get('reads')} "
+                  f"exports={so128.get('exports')}")
+            check("uniform128 export ring record",
+                  int(so128.get("accepted", 0)) == 1 and
+                  int(so128.get("occupancy", 0)) == 1 and
+                  int(so128.get("rejects", 0)) == 0,
+                  f"accepted={so128.get('accepted')} "
+                  f"occ={so128.get('occupancy')} "
+                  f"rejects={so128.get('rejects')}")
 
     # 4) Wave64/v2-L and 64/128-GPR corpus when the profile supports it.
     if gprs >= 64:

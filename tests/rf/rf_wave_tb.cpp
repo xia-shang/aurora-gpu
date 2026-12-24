@@ -1,6 +1,6 @@
-// Standalone Verilator bench for the A3.4b 64-GPR x 64-lane wave64 RF and
+// Standalone Verilator bench for the A3.4b/A3.4c 64/128-GPR x 64-lane wave64 RF and
 // operand-collector policy unit (aurora.RfWaveCollectorUnit).  Checks per-lane
-// storage across all 64 lanes, 6-bit register addressing with addr % banks
+// storage across all 64 lanes, 6/7-bit register addressing with addr % banks
 // arbitration, high-register read/write evidence, uniform/R0 bypass, output
 // back-pressure, and seeded randomized requests against an independent C++
 // scheduler/reference model.
@@ -12,6 +12,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
+
+#ifndef WAVE_GPRS
+#define WAVE_GPRS 64
+#endif
 
 static VRfWaveCollectorUnit *dut = nullptr;
 static int failures = 0;
@@ -48,7 +53,7 @@ static void writeReg(bool uni, uint32_t lane, uint32_t addr, uint32_t val) {
   dut->io_wrValid = 1;
   dut->io_wrUni = uni ? 1 : 0;
   dut->io_wrLane = lane & 63;
-  dut->io_wrAddr = addr & 63;
+  dut->io_wrAddr = addr & (WAVE_GPRS - 1);
   dut->io_wrData = val;
   tick();
   dut->io_wrValid = 0;
@@ -60,7 +65,7 @@ static void setRole(uint32_t needed, const std::array<uint32_t, 9> &addr,
   dut->io_in_bits_warp = warp;
   dut->io_in_bits_lane = lane & 63;
   dut->io_in_bits_needed = needed;
-#define SETR(i) dut->io_in_bits_addr_##i = addr[i] & 63; \
+#define SETR(i) dut->io_in_bits_addr_##i = addr[i] & (WAVE_GPRS - 1); \
                 dut->io_in_bits_uni_##i = uni[i] ? 1 : 0;
   SETR(0) SETR(1) SETR(2) SETR(3) SETR(4) SETR(5) SETR(6) SETR(7) SETR(8)
 #undef SETR
@@ -151,11 +156,24 @@ int main(int argc, char **argv) {
   dut = new VRfWaveCollectorUnit;
   reset();
 
-  uint32_t regs[64][64] = {};
+  uint32_t regs[WAVE_GPRS][64] = {};
   uint32_t uregs[16] = {0};
   uint32_t seed = 0x64c0ffeeu;
+  // Initialize enough distinct registers to cover low/high/vector windows and
+  // 7-bit bank aliases. For 128 GPRs writing all 8,128 registers through the
+  // one-word-per-cycle test port dominated runtime; untouched registers stay
+  // at their reset zero value (the reference table is zero-initialized too).
+  std::vector<int> init_regs;
+  if (WAVE_GPRS >= 128) {
+    init_regs = {1, 2, 7, 32, 33, 40, 41, 42, 43, 60, 63, 64, 65, 66, 67,
+                 68, 72, 73, 74, 75, 78, 80, 112, 113, 116, 120, 124, 125,
+                 126, 127};
+  } else {
+    for (int r = 1; r < WAVE_GPRS; r++) init_regs.push_back(r);
+  }
   for (int lane = 0; lane < 64; lane++) {
-    for (int r = 1; r < 64; r++) {
+    for (int r : init_regs) {
+      if (r >= WAVE_GPRS) continue;
       regs[lane][r] = (uint32_t)(0x10000000u * (uint32_t)((r % 7) + 1)) ^
                       (uint32_t)(lane * 0x10101u) ^ (uint32_t)(r * 0x10203u);
       writeReg(false, lane, r, regs[lane][r]);
@@ -172,8 +190,13 @@ int main(int argc, char **argv) {
   State st0 = stats();
   check(st0.highWrites > 0, "high-register writes counted across 64 lanes");
 
-  // ---- directed 6-bit high-address bank conflict request -----------------
+  // ---- directed 6/7-bit high-address bank conflict request ----------------
   std::array<uint32_t, 9> addr = {40, 42, 41, 43, 60, 0, 1, 46, 48};
+  if (WAVE_GPRS >= 128) {
+    addr = {72, 74, 73, 75, 120, 0, 1, 78, 80};
+    uint32_t top = (WAVE_GPRS - 1) & ~1u;
+    addr[4] = top;
+  }
   std::array<bool, 9> uni = {false, false, false, false, false, false, true,
                              false, false};
   uint32_t needed = 0x1ff;
@@ -194,7 +217,7 @@ int main(int argc, char **argv) {
     if (needed & (1u << r)) {
       if (uni[r]) want = uregs[addr[r] & 15];
       else if (addr[r] == 0) want = 0;
-      else want = regs[lane][addr[r] & 63];
+      else want = regs[lane][addr[r] & (WAVE_GPRS - 1)];
     }
     char b[64];
     std::snprintf(b, sizeof(b), "directed high role %d captured", r);
@@ -230,7 +253,8 @@ int main(int argc, char **argv) {
   // ---- per-lane distinct storage across all 64 lanes ---------------------
   bool allLanesOk = true;
   for (int l = 0; l < 64; l++) {
-    std::array<uint32_t, 9> a = {40, 41, 60, 63, 0, 0, 0, 0, 0};
+    uint32_t top = WAVE_GPRS - 1;
+    std::array<uint32_t, 9> a = {40, 41, top - 3, top, 0, 0, 0, 0, 0};
     std::array<bool, 9> u = {false, false, false, false, false, false,
                              false, false, false};
     setRole(0xf, a, u, (uint8_t)(l & 15), (uint8_t)l);
@@ -242,7 +266,8 @@ int main(int argc, char **argv) {
     while (!dut->io_out_valid && guard++ < 100) tick();
     if (!dut->io_out_valid || dut->io_out_bits_lane != l ||
         outVal(0) != regs[l][40] || outVal(1) != regs[l][41] ||
-        outVal(2) != regs[l][60] || outVal(3) != regs[l][63] || outVal(4) != 0)
+        outVal(2) != regs[l][top - 3] || outVal(3) != regs[l][top] ||
+        outVal(4) != 0)
       allLanesOk = false;
     dut->io_out_ready = 1; tick(); dut->io_out_ready = 0; dut->eval();
   }
@@ -296,7 +321,7 @@ int main(int argc, char **argv) {
     std::array<uint32_t, 9> a{};
     std::array<bool, 9> u{};
     for (int r = 0; r < 9; r++) {
-      a[r] = lcg(seed) % 64;
+      a[r] = lcg(seed) % WAVE_GPRS;
       u[r] = (lcg(seed) & 3u) == 0;
     }
     uint8_t ln = (uint8_t)(lcg(seed) & 63u);
@@ -318,7 +343,7 @@ int main(int argc, char **argv) {
       if (need & (1u << r)) {
         if (u[r]) v = uregs[a[r] & 15];
         else if (a[r] == 0) v = 0;
-        else v = regs[ln][a[r] & 63];
+        else v = regs[ln][a[r] & (WAVE_GPRS - 1)];
       }
       if (outVal(r) != v) valsOk = false;
     }
@@ -346,13 +371,14 @@ int main(int argc, char **argv) {
     dut->io_out_ready = 1; tick(); dut->io_out_ready = 0; dut->eval();
     okRounds++;
   }
-  check(okRounds == rounds, "160 randomized 64x64 role rounds");
+  check(okRounds == rounds, "160 randomized 64-lane role rounds");
   State fin = stats();
-  std::printf("rf_wave: rounds=%u lanes=64 gprs=64 banks=%d entries=%d "
+  std::printf("rf_wave: rounds=%u lanes=64 gprs=%d banks=%d entries=%d "
               "reads=%u uniform=%u conflicts=%u conflict_cycles=%u "
               "collect_cycles=%u entered=%u issued=%u stalls=%u "
               "high_reads=%u high_writes=%u\n",
-              okRounds, banks, entries, fin.reads, fin.uniform, fin.conflicts,
+              okRounds, WAVE_GPRS, banks, entries, fin.reads, fin.uniform,
+              fin.conflicts,
               fin.conflictCycles, fin.collectCycles, fin.entered, fin.issued,
               fin.stalls, fin.highReads, fin.highWrites);
   if (failures)

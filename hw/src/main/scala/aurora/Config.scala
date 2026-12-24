@@ -420,13 +420,15 @@ case class AuroraConfig(
     /** A3.4c opt-in physical 4-scheduler SIMD issue profile
       * (`AURORA_SCHED_SIMD=1`, separate build profile). When true the CU
       * elaborates one physical [[SIMTCore]] execution slice per scheduler
-      * context (`schedulers` in {2,4}; `warpsPerCU == schedulers`, one
-      * resident warp per slice), each with its own fetch/decode/issue state,
-      * scoreboard, banked-RF/operand collector and SIMD datapath. A wrapper
-      * arbitrates the shared instruction/data/shared/tex ports and coordinates
-      * cross-scheduler barriers and faults. Unsupported combinations reject
-      * loudly; default false keeps the legacy single shared issue slot and
-      * every cycle contract unchanged. */
+      * context (`schedulers` in {2,4}; `warpsPerCU` is a multiple of
+      * `schedulers`, giving one or more resident warps per slice). Each slice
+      * has its own fetch/decode/issue state, local warp scheduler, scoreboard,
+      * banked-RF/operand collector and SIMD datapath; warps are interleaved
+      * across slices (`slice = warp % schedulers`, matching the A3.4a shell).
+      * A wrapper arbitrates the shared instruction/data/shared/tex ports and
+      * coordinates cross-scheduler barriers and faults. Unsupported
+      * combinations reject loudly; default false keeps the legacy single
+      * shared issue slot and every cycle contract unchanged. */
     schedulerSimd: Boolean = false,
     /** A3.2 opt-in scalar/uniform datapath and scalar export bus
       * (`AURORA_SCALAR_EXPORT=1`, separate profile/build directories). Default
@@ -721,8 +723,9 @@ case class AuroraConfig(
     "128-GPR physical RF does not support useMMA (32-lane fragment unit is incompatible)")
   require(!schedulerSimd || (schedulers == 2 || schedulers == 4),
     "schedulerSimd requires schedulers=2 or 4 (physical SIMD issue slices)")
-  require(!schedulerSimd || warpsPerCU == schedulers,
-    "schedulerSimd requires warpsPerCU == schedulers (one resident warp per physical slice)")
+  require(!schedulerSimd || (warpsPerCU >= schedulers &&
+    warpsPerCU % schedulers == 0),
+    "schedulerSimd requires warpsPerCU to be a multiple of schedulers (>= one resident warp per physical slice)")
   require(!schedulerSimd || !useMmu,
     "schedulerSimd does not support useMmu (bounded physical-address profile)")
   require(!schedulerSimd || tmuSlices == 1,

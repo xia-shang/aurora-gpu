@@ -61,8 +61,8 @@ def validate_config(*, gprs: int = 32, lanes: int = 32,
         raise ValueError("collector rejects useMmu")
     if scheduler_simd and schedulers not in (2, 4):
         raise ValueError("scheduler_simd requires schedulers=2 or 4")
-    if scheduler_simd and warps != schedulers:
-        raise ValueError("scheduler_simd requires warps == schedulers")
+    if scheduler_simd and (warps < schedulers or warps % schedulers != 0):
+        raise ValueError("scheduler_simd requires warps to be a multiple of schedulers")
     if scheduler_simd and use_mmu:
         raise ValueError("scheduler_simd rejects useMmu")
     if uniform_scheduler and use_mmu:
@@ -113,51 +113,70 @@ class SliceWarp:
     mem_ops: int = 0
     collector_entries: int = 0
     last_hazard: str | None = None
+    slice_id: int = 0
+    slice_local: int = 0
 
 
 class SimdSchedulerModel:
-    """Physical N-slice issue model: one warp per slice (N in {2,4})."""
+    """Physical N-slice issue model with one or more resident warps per slice.
+
+    Warps are interleaved across slices (`slice = warp_id % slices`), matching
+    the A3.4a shell and the physical wrapper. Each slice issues at most one
+    instruction per cycle via its local RR/GTO picker; the shared memory port
+    still accepts at most one memory instruction across all slices per cycle.
+    """
 
     def __init__(self, slices: int, *, policy: str = "rr", collector: bool = True,
-                 coalesce_ports: int = 1):
+                 coalesce_ports: int = 1, warps_per_slice: int = 1):
         if slices not in (2, 4):
             raise ValueError("slices must be 2 or 4")
         if policy not in ("rr", "gto"):
             raise ValueError("policy must be rr or gto")
+        if warps_per_slice < 1:
+            raise ValueError("warps_per_slice must be >= 1")
         self.slices = slices
+        self.warps_per_slice = warps_per_slice
         self.policy = policy
         self.collector = collector
         self.coalesce_ports = coalesce_ports
-        self.warps = [SliceWarp(i) for i in range(slices)]
-        self.rr = 0
+        self.warps = [SliceWarp(i, slice_id=i % slices,
+                                slice_local=i // slices)
+                      for i in range(slices * warps_per_slice)]
+        self.rr = [0] * slices
+        self.top_rr = 0
         self.cycles = 0
         self.port_rr = 0
         self.port_owner_history: list[int] = []
         self.traces: list[dict] = []
 
-    def _pick_slice(self, eligible: list[int]) -> int | None:
-        if not eligible:
+    def _pick_local(self, slice_id: int, ids: list[int]) -> int | None:
+        if not ids:
             return None
         if self.policy == "rr":
-            for off in range(self.slices):
-                s = (self.rr + off) % self.slices
-                if s in eligible:
-                    return s
+            local_ids = sorted(ids, key=lambda w: self.warps[w].slice_local)
+            cur = self.rr[slice_id]
+            for off in range(self.warps_per_slice):
+                p = (cur + off) % self.warps_per_slice
+                for w in local_ids:
+                    if self.warps[w].slice_local == p:
+                        return w
             return None
-        max_age = max(self.warps[s].age for s in eligible)
-        return min(s for s in eligible if self.warps[s].age == max_age)
+        max_age = max(self.warps[w].age for w in ids)
+        return min(ids, key=lambda w: (self.warps[w].age != max_age, w))
 
-    def _port_arb(self, mem_ready: list[int]) -> int | None:
-        if not mem_ready:
+    def _port_arb(self, mem_slices: list[int]) -> int | None:
+        if not mem_slices:
             return None
         for off in range(self.slices):
             s = (self.port_rr + off) % self.slices
-            if s in mem_ready:
+            if s in mem_slices:
                 return s
         return None
 
     def step(self, program: list[list[str]]) -> dict:
-        """Run one cycle. ``program[i]`` is warp i's instruction stream."""
+        """Run one cycle. ``program[i]`` is global warp i's stream."""
+        if len(program) < len(self.warps):
+            raise ValueError("program needs one stream per global warp")
         self.cycles += 1
         for w in self.warps:
             if w.operands_ready > 0:
@@ -188,18 +207,24 @@ class SimdSchedulerModel:
                 w.last_hazard = "collector"
                 continue
             candidates.append(w)
-        mem_cands = [w for w in candidates if w.decoded in ("M0", "M1")]
+        # One local scheduler pick per physical slice.
+        picked: list[SliceWarp] = []
+        by_slice: dict[int, list[int]] = {s: [] for s in range(self.slices)}
+        for w in candidates:
+            by_slice[w.slice_id].append(w.warp_id)
+        for s in range(self.slices):
+            wid = self._pick_local(s, by_slice[s])
+            if wid is not None:
+                picked.append(self.warps[wid])
+        mem_cands = [w for w in picked if w.decoded in ("M0", "M1")]
         port_s = None
         if mem_cands:
-            ready = [w.warp_id for w in mem_cands]
-            port_s = self._port_arb(ready)
+            port_s = self._port_arb([w.slice_id for w in mem_cands])
             self.port_rr = (port_s + 1) % self.slices
             self.port_owner_history.append(port_s)
         issued: list[int] = []
-        for w in self.warps:
-            if w not in candidates:
-                continue
-            if w.decoded in ("M0", "M1") and w.warp_id != port_s:
+        for w in picked:
+            if w.decoded in ("M0", "M1") and w.slice_id != port_s:
                 w.last_hazard = "port_order"
                 continue
             op = w.decoded
@@ -218,7 +243,13 @@ class SimdSchedulerModel:
                 w.age = min(w.age + 1, 255)
             else:
                 w.age = 0
-        self.rr = (self.rr + 1) % self.slices
+        for s in range(self.slices):
+            locals_issued = [w for w in picked
+                             if w.slice_id == s and w.warp_id in issued]
+            if self.policy == "rr" and locals_issued:
+                p = locals_issued[0].slice_local
+                self.rr[s] = 0 if p + 1 >= self.warps_per_slice else p + 1
+        self.top_rr = (self.top_rr + 1) % self.slices
         rec = {"cycle": self.cycles, "issued": issued, "port_slice": port_s}
         self.traces.append(rec)
         return rec
