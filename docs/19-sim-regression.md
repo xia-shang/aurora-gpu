@@ -202,18 +202,15 @@ cycles, not performance claims.
   post-merge fresh-build gap. Fresh merged default ABI/Verilator/block metrics
   and merged-base default contracts remain open evidence.
 - **Two merged-base host test failures:** `msaa_breadth_host` expects
-  `VK_ERROR_FEATURE_NOT_PRESENT` while merged ICD returns
-  `VK_ERROR_FORMAT_NOT_SUPPORTED` for a loudly rejected RGBA16F MSAA colour
-  attachment; `copy_commands2_negative_host` still expects 3D BC1 creation
-  rejected although merged Batch-14 X1 intentionally accepts BC1..BC5 3D
-  2D-slice volumes. Neither is a default-contract regression; both are open
-  triage items for the hardening task (`docs/06` §13).
+  Both stale expectations (`msaa_breadth_host` and
+  `copy_commands2_negative_host`) were fixed by the batch-15 hardening branch
+  and the final merged host sweep `-E 'sim\|rtl'` reports 102 rows: 97 PASS,
+  4 SKIP and 1 honest FAIL (`cts_deqp_api`, because an ignored local dEQP
+  1.3.9.2 checkout exposes real CTS gaps; see `docs/06` §22).
 - **Long RTL CTest rows and full matrix were not rerun on the merged base.**
   The configured matrix is 275 rows / 165 `SKIP_RETURN_CODE` properties; the
-  merged RC run executed the fast host subset (76 PASS + 1 SKIP + 2 triaged
-  FAIL), while config rows, long standalone unit rows, long full-ICD
-  graphics/texture/SoC rows, and merged targeted RTL rows remain documented
-  gaps.
+  final merged host sweep is recorded above, while long full-ICD
+  graphics/texture/SoC RTL rows remain documented gaps.
 - **Heavy standalone unit/config rebuilds:** the long sbt/Verilator unit rows
   are covered by checked-in slice evidence; merged driver unit passed via
   `make -C sw/driver test-unit` (824 checks).

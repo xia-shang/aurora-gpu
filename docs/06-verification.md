@@ -1829,3 +1829,24 @@ multi-CU fabric sharing beyond the bounded coordinator/participant contract,
 lossy/framebuffer compression, full DRAM bank-group/PHY model and 24h
 board/FPGA/CTS evidence (external-blocked/deferred as recorded in Batch 14
 §12 and roadmap). No host-only claims are made for these deferred items.
+
+## 22. Batch 15 integration closure (11 branches merged and unified verification)
+
+Status: **PASS on the merged default build, Python/host/release-gate rows and
+default contracts; CTS remains an honest FAIL/open backlog item.** All 11
+batch-15 branches were merged onto post-batch-14 master `bb11b05` (merge
+commits `2887faf`..`b9952a6`), followed by integration fixes `e84d80e`
+(profile-matrix/count/docs reconciliation) and `0bad7b8` (host regressions and
+CTS 1.3.9.2 harness compatibility).
+
+| Area | Result |
+|---|---|
+| Merge/conflict resolution | Kept all 11 slice evidence sections; resolved `Config.scala`/`build_sim.sh`/`TmuPhysicalSpec` so `physicalTmus=4` composes with `sharedL1t`/`sharedL0t`/`sharedHier` (and rejects standalone `sharedL0i`, `sharedL0iHier`, texture-MMU and other hardening-forbidden profiles) with the 16-requester-port cap; aligned the profile matrix with the multi-warp scheduler rule (`warpsPerCU` multiple of `schedulers`); cleaned a stray duplicate `exit 2` and a duplicated docs/06 fragment. |
+| Python suite | **1,300 tests / 5 skipped OK**; non-legacy release-gate denominator **1,271**; release-gate row inventory 39 (adds `soc-shared-rtl`); CTS self-tests **18/18 PASS**. |
+| Configured Vulkan CTest | **275 rows / 165 `SKIP_RETURN_CODE` properties** (fresh configure on merged tree). |
+| Host CTest (`-E 'sim\|rtl'`) | **102 rows: 97 PASS, 4 SKIP, 1 FAIL** (`cts_deqp_api`, documented below). Fixed integration regressions: `rfwave_unit` **PASS** 239.90 s after correcting the 128-GPR standalone bench reference array layout (g128: 32/32 checks, `rounds=160 high_reads=741 high_writes=1728`); `memclose_negative_matrix` **PASS** 0.16 s after ordering the `SHARED_L0I` guard before the L2X guard; targeted host rows 9/9 PASS. |
+| Fresh default RTL build | `JOBS=2 scripts/build_sim.sh` **rc=0** under the shared lock: blocks `L2 8,614 ms / GpuMcu 2,442 / CP 3,190 / ROP 87,420 / CU 280,719` (sbt 384 s), top 13 s; ABI **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238` OK**; Verilator **773.871 s** (elab 14.946 / cvt 31.626 / bld 711.009; 75 modules, 293.889 MB -> 260.293 MB in 339 C++ files, 2,757.457 MB alloc). |
+| Default contracts | Smoke vecadd **1,018** / saxpy **6,138** / shared_reduce **3,066** cycles (1,536 words each); G3 `g3_warp_dual` 1,016 / `g3_dual_mem` **297 grid cycles / `max_pending=2`** / `g3_smem_bank` 1,016 / divergence+peel 1,016 / fault code 1; standalone **L1D 410 / L1I 306 / L2 1,064** cycles; default `TMU_ARB_*` window 13 words zero/writes ignored; default `L0I_SHARED_*` window 24 words zero/writes ignored. |
+| Release gate | Clean-tree `python-suite` (1,271 non-legacy) **PASS** 90.3 s and `release-bundle` (verify-twice) **PASS** 3.63 s on `e84d80e`; final docs-closure commit re-run recorded at push. |
+| CTS 1.3.9.2 compatibility / honest gap | Fixed `vkCreateDevice` core-feature whitelist to accept advertised `alphaToOne`; harness now emits a `--deqp-caselist-file` trie (1.3.9.2 rejects repeated `--deqp-case`), selects the ICD via `VK_ICD_FILENAMES` (no unsupported `--deqp-vk-icd`), does not force validation layers, and tracks only official 1.3.9.2 case names (replaced two non-existent names). Local ignored `external/vk-gl-cts` run (`vulkan-cts-1.3.9.2`, SHA-256 `4c297eca...eec6`): host subset **FAIL** — 2 pass (`api.version_check.version`, `api.info.format_properties.undefined`), 1 fail (`format_properties.r8g8b8a8_unorm` missing format feature bits), 1 NotSupported (`single_alloc_callbacks.framebuffer`), 18 not run after a crash at `copy_and_blit.core.buffer_to_buffer.whole`; `conformance_claim=false`; expected-failure list remains empty; the external-blocked CTS backlog item stays open. |
+| Honest residual gaps | CTS subset not passing (crash and feature/extension gaps above); no fresh unified opt-in profile rebuilds beyond the default tree; external FPGA/gem5 toolchain and 24 h board soak remain absent; per-slice deferrals remain as recorded in sections 14-21. |

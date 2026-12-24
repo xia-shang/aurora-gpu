@@ -284,10 +284,14 @@ records `external_blocker = {dependency: DEQP_VK_BIN, status:
 external-blocked, conformance_claim: false}` and exits 77; every report also
 carries top-level `conformance_claim: false` because this is a tracked subset
 harness, never a full conformance verdict. `--deqp-arg` forwards an extra option to
-the pinned binary; the default invocation enables validation, the watchdog and
-the crash handler. If the pinned build does not accept one of those options,
-the run is a FAIL, not a silently narrowed command. A non-zero dEQP process
-exit or duplicate/conflicting per-case result lines are failures, not passes.
+the pinned binary. The default invocation uses a `--deqp-caselist-file` trie
+and selects the ICD through `VK_ICD_FILENAMES`, because dEQP-VK 1.3.9.2
+rejects repeated `--deqp-case` options and the older `--deqp-vk-icd` switch;
+it enables the watchdog and crash handler but does not force validation-layer
+enablement (pass `--deqp-arg=--deqp-validation=enable` when layers are
+installed). If the pinned build does not accept an option, the run is a FAIL,
+not a silently narrowed command. A non-zero dEQP process exit or
+duplicate/conflicting per-case result lines are failures, not passes.
 
 Exit codes: `0` PASS, `1` FAIL, `2` harness/configuration error (including a
 pin mismatch), `77` SKIP (no binary, or a requested backend that could not
@@ -332,12 +336,12 @@ errors.
 
 | Item | Current |
 |---|---|
-| dEQP-VK binary | not present in this environment; not downloaded by the gate; `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
-| CTS harness | `tests/cts/run_cts.py`; tracked 43 cases (22 host, 21 sim); 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
-| CTS result | **none**; explicit external-blocked record `external_blocker.dependency=DEQP_VK_BIN`, `status=external-blocked`, `conformance_claim=false`; no pass/fail/conformance claim |
+| dEQP-VK binary | not vendored or downloaded by the gate; an ignored local `external/vk-gl-cts` checkout (tag `vulkan-cts-1.3.9.2`, commit `24c1b14`) was used only to validate harness compatibility; without a binary `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
+| CTS harness | `tests/cts/run_cts.py`; tracked 43 official 1.3.9.2 cases (22 host, 21 sim); 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
+| CTS result | **FAIL / not conformance-ready** in the local compatibility run: `vkCreateDevice` now accepts advertised optional core features, and the 1.3.9.2 harness invocation runs, but the host subset records 2 pass (`version_check.version`, `format_properties.undefined`), 1 fail (`format_properties.r8g8b8a8_unorm` missing feature bits), 1 NotSupported (`single_alloc_callbacks.framebuffer`), and 18 not run after a crash at `copy_and_blit.core.buffer_to_buffer.whole`; `conformance_claim=false`, expected-failure list remains empty, and the CTS backlog item stays open |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 270 configured entries (161 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN`; see `docs/06-verification.md` as the measured authority |
+| CTest | 275 configured entries (165 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (fails honestly when an unpinned local CTS binary exposes real gaps); see `docs/06-verification.md` as the measured authority |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
