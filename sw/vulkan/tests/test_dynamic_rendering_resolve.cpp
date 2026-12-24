@@ -15,7 +15,8 @@
 //     the equivalent render pass), and clear-only dynamic resolve;
 //   * the loud negative validation matrix (partial/resolve-mode/format/
 //     samples/extent/layout/usage/alias/mismatch cases and combined
-//     depth/stencil pipeline mismatches).
+//     depth/stencil pipeline mismatches), plus GENERAL-layout colour/depth/
+//     stencil dynamic-rendering attachments.
 //
 // Every dump is written to AURORA_VK_DYNRES_OUT for the RefBackend-vs-RTL
 // byte-exact differential driver.
@@ -1298,6 +1299,57 @@ bool run_clear_only_case(GfxContext& ctx) {
     return true;
 }
 
+bool run_general_layout_case(GfxContext& ctx) {
+    Image color{}, depth{};
+    if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+        return false;
+    const float clear[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    if (!begin(ctx)) return false;
+    VkRenderingAttachmentInfo ca{};
+    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    ca.imageView = color.view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    for (int c = 0; c < 4; ++c) ca.clearValue.color.float32[c] = clear[c];
+    VkRenderingAttachmentInfo da{};
+    da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    da.imageView = depth.view;
+    da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    da.clearValue.depthStencil.depth = 1.0f;
+    da.clearValue.depthStencil.stencil = 0x5Au;
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0}, {kW, kH}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    ri.pDepthAttachment = &da;
+    ri.pStencilAttachment = &da;
+    vkCmdBeginRendering(ctx.cb, &ri);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    const Word w = pack_color(VK_FORMAT_R8G8B8A8_UNORM, clear[0], clear[1],
+                              clear[2], clear[3]);
+    std::vector<uint8_t> want(static_cast<size_t>(kW) * kH * 4);
+    for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i)
+        std::memcpy(want.data() + i * 4, &w.lo, 4);
+    std::vector<uint8_t> got;
+    if (!read_image(ctx, color, &got)) return false;
+    EXPECT(got == want,
+           "GENERAL-layout dynamic rendering colour/depth clear matches");
+    write_dump("dyn_general_layout_color.bin", got);
+    std::printf("dynamic_rendering_resolve: GENERAL-layout attachments PASS\n");
+    destroy_image(ctx, &depth);
+    destroy_image(ctx, &color);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Dynamic colour resolve + alpha-to-coverage/alpha-to-one + sample shading
 // ---------------------------------------------------------------------------
@@ -2044,6 +2096,7 @@ int main() {
     ok = run_mix_case(ctx, 4) && ok;
     ok = run_mix_case(ctx, 8) && ok;
     ok = run_clear_only_case(ctx) && ok;
+    ok = run_general_layout_case(ctx) && ok;
     ok = run_alpha_case(ctx) && ok;
     ok = run_centroid_case(ctx) && ok;
     ok = run_1x_ds_case(ctx, VK_FORMAT_D24_UNORM_S8_UINT, "dyn_1x_d24s8") &&

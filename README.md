@@ -22,7 +22,8 @@ bring-up foundation and incremental hardware slices.
 
 **Project nature:** Aurora GPU is a **pure-AI-written graphics GPU hardware
 project** — no line of RTL, software or documentation was traditionally
-hand-coded. It is a graphics-first GPU (no tensor/MMA/AI/accelerator scope).
+hand-coded. It is a graphics-first GPU focused on graphics and general Vulkan
+compute.
 **AI agents are explicitly welcome to participate in development and
 verification**; human maintainers review merges and public communications.
 

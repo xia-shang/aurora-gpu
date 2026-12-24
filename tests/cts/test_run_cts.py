@@ -257,8 +257,8 @@ class CtsHarnessTest(unittest.TestCase):
             env={k: v for k, v in os.environ.items() if k != "DEQP_VK_BIN"})
         self.assertEqual(real.returncode, 0, real.stdout)
         data = json.loads((self.tmp / "real" / "report.json").read_text())
-        self.assertEqual(data["cases_file"]["counts"], {"host": 22, "sim": 21})
-        self.assertEqual(data["cases_file"]["selected"], 43)
+        self.assertEqual(data["cases_file"]["counts"], {"host": 23, "sim": 21})
+        self.assertEqual(data["cases_file"]["selected"], 44)
         text = (ROOT / "tests" / "cts" / "cases.txt").read_text()
         for token in ("cooperative_matrix", ".tensor.", "mma"):
             self.assertNotIn(token, text)

@@ -660,12 +660,17 @@ struct Cmd {
     uint32_t subpass = 0;
     uint32_t next_subpass = 0;
     std::vector<VkImageView_T*> color_views;  // 1..4 colour attachment views
+    std::vector<VkImageLayout> color_layouts;  // requested attachment layouts
     std::vector<VkImageView_T*> color_resolve_views;  // optional 1x resolves
     std::vector<VkImageLayout> color_resolve_layouts;
     VkImageView_T* depth_view = nullptr;
     bool has_depth = false;
+    VkImageLayout depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkImageView_T* stencil_view = nullptr;
     bool has_stencil = false;
+    VkImageLayout stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     std::vector<VkFormat> color_formats;
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
     std::vector<VkAttachmentLoadOp> color_load_ops;
@@ -807,12 +812,17 @@ struct VkCommandBuffer_T {
     bool has_dynamic_line_width = false;
     std::vector<VkImageView_T*> active_color_views;
     std::vector<VkFormat> active_color_formats;
+    std::vector<VkImageLayout> active_color_layouts;
     std::vector<VkImageView_T*> active_color_resolve_views;
     std::vector<VkImageLayout> active_color_resolve_layouts;
     VkImageView_T* active_depth_view = nullptr;
     bool active_has_depth = false;
+    VkImageLayout active_depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkImageView_T* active_stencil_view = nullptr;
     bool active_has_stencil = false;
+    VkImageLayout active_stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkFormat active_depth_format = VK_FORMAT_UNDEFINED;
     VkClearValue active_clear{};
     VkClearValue active_depth_clear{};
@@ -10033,7 +10043,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         if (r != VK_SUCCESS) return r;
                     }
-                    img->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    img->layout =
+                        i < c.color_layouts.size()
+                            ? c.color_layouts[i]
+                            : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 }
                 if (c.has_depth) {
                     if (!c.depth_view ||
@@ -10082,8 +10095,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         if (r != VK_SUCCESS) return r;
                     }
-                    depth_img->layout =
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    depth_img->layout = c.depth_layout;
                 } else if (c.has_stencil) {
                     *error = "vkCmdBeginRendering: stencil attachment requires "
                              "a depth attachment";
@@ -10187,20 +10199,22 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (r != VK_SUCCESS) return r;
                     ddst->layout = rlayout;
                 }
-                for (VkImageView_T* view : c.color_views) {
+                for (size_t i = 0; i < c.color_views.size(); ++i) {
+                    VkImageView_T* view = c.color_views[i];
                     if (view && is_obj(&view->h, ObjType::ImageView) &&
                         view->image &&
                         is_obj(&view->image->h, ObjType::Image)) {
                         view->image->layout =
-                            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                            i < c.color_layouts.size()
+                                ? c.color_layouts[i]
+                                : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                     }
                 }
                 if (c.has_depth && c.depth_view &&
                     is_obj(&c.depth_view->h, ObjType::ImageView) &&
                     c.depth_view->image &&
                     is_obj(&c.depth_view->image->h, ObjType::Image)) {
-                    c.depth_view->image->layout =
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                    c.depth_view->image->layout = c.depth_layout;
                 }
                 exec_dynamic_rendering = false;
                 break;
@@ -10629,13 +10643,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             eff.render_area = c.render_area;
                             eff.color_views = c.color_views;
                             eff.color_formats = c.color_formats;
+                            eff.color_layouts = c.color_layouts;
                             eff.color_resolve_views = c.color_resolve_views;
                             eff.color_resolve_layouts =
                                 c.color_resolve_layouts;
                             eff.depth_view = c.depth_view;
                             eff.has_depth = c.has_depth;
+                            eff.depth_layout = c.depth_layout;
                             eff.stencil_view = c.stencil_view;
                             eff.has_stencil = c.has_stencil;
+                            eff.stencil_layout = c.stencil_layout;
                             eff.depth_format = c.depth_format;
                             if (c.has_render_area) {
                                 eff.has_render_area = true;
@@ -17610,12 +17627,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->has_dynamic_line_width = false;
         cb->active_color_views.clear();
         cb->active_color_formats.clear();
+        cb->active_color_layouts.clear();
         cb->active_color_resolve_views.clear();
         cb->active_color_resolve_layouts.clear();
         cb->active_depth_view = nullptr;
         cb->active_has_depth = false;
+        cb->active_depth_layout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         cb->active_stencil_view = nullptr;
         cb->active_has_stencil = false;
+        cb->active_stencil_layout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         cb->active_depth_resolve_view = nullptr;
         cb->active_depth_resolve_layout =
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -17984,12 +18006,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->has_dynamic_line_width = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
+    cb->active_color_layouts.clear();
     cb->active_color_resolve_views.clear();
     cb->active_color_resolve_layouts.clear();
     cb->active_depth_view = nullptr;
     cb->active_has_depth = false;
+    cb->active_depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     cb->active_stencil_view = nullptr;
     cb->active_has_stencil = false;
+    cb->active_stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     cb->active_depth_resolve_view = nullptr;
     cb->active_depth_resolve_layout =
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -18117,12 +18144,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->secondary_drew = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
+    cb->active_color_layouts.clear();
     cb->active_color_resolve_views.clear();
     cb->active_color_resolve_layouts.clear();
     cb->active_depth_view = nullptr;
     cb->active_has_depth = false;
+    cb->active_depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     cb->active_stencil_view = nullptr;
     cb->active_has_stencil = false;
+    cb->active_stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     cb->active_depth_resolve_view = nullptr;
     cb->active_depth_resolve_layout =
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -18448,14 +18480,17 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     }
     c->color_views = cb->active_color_views;
     c->color_formats = cb->active_color_formats;
+    c->color_layouts = cb->active_color_layouts;
     c->color_resolve_views = cb->active_color_resolve_views;
     c->color_resolve_layouts = cb->active_color_resolve_layouts;
     c->depth_view = cb->active_depth_view;
     c->has_render_area = cb->active_render_area_valid;
     c->render_area = cb->active_render_area;
     c->has_depth = cb->active_has_depth;
+    c->depth_layout = cb->active_depth_layout;
     c->stencil_view = cb->active_stencil_view;
     c->has_stencil = cb->active_has_stencil;
+    c->stencil_layout = cb->active_stencil_layout;
     c->depth_format = cb->active_depth_format;
 }
 
@@ -20674,12 +20709,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         c.render_area = cb->active_render_area;
         c.color_views = cb->active_color_views;
         c.color_formats = cb->active_color_formats;
+        c.color_layouts = cb->active_color_layouts;
         c.color_resolve_views = cb->active_color_resolve_views;
         c.color_resolve_layouts = cb->active_color_resolve_layouts;
         c.depth_view = cb->active_depth_view;
         c.has_depth = cb->active_has_depth;
+        c.depth_layout = cb->active_depth_layout;
         c.stencil_view = cb->active_stencil_view;
         c.has_stencil = cb->active_has_stencil;
+        c.stencil_layout = cb->active_stencil_layout;
         c.depth_format = cb->active_depth_format;
     }
     c.secondary_cmds = std::move(secondary);
@@ -20763,12 +20801,14 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     std::vector<VkImageView_T*> color_views;
     std::vector<VkImage_T*> color_images;
     std::vector<VkFormat> color_formats;
+    std::vector<VkImageLayout> color_layouts;
     std::vector<VkAttachmentLoadOp> color_load_ops;
     std::vector<VkAttachmentStoreOp> color_store_ops;
     std::vector<VkClearValue> color_clears;
     color_views.reserve(color_count);
     color_images.reserve(color_count);
     color_formats.reserve(color_count);
+    color_layouts.reserve(color_count);
     color_load_ops.reserve(color_count);
     color_store_ops.reserve(color_count);
     color_clears.reserve(color_count);
@@ -20813,9 +20853,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "not created with COLOR_ATTACHMENT usage", i);
             return;
         }
-        if (ca.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        if (ca.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+            ca.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
             ICD_ERROR("vkCmdBeginRendering: colour attachment %u layout %d is "
-                      "outside the subset (COLOR_ATTACHMENT_OPTIMAL only)",
+                      "outside the subset (COLOR_ATTACHMENT_OPTIMAL or "
+                      "GENERAL only)",
                       i, static_cast<int>(ca.imageLayout));
             return;
         }
@@ -20882,6 +20924,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         color_views.push_back(color_view);
         color_images.push_back(color_image);
         color_formats.push_back(color_image->info.format);
+        color_layouts.push_back(ca.imageLayout);
         color_load_ops.push_back(ca.loadOp);
         color_store_ops.push_back(ca.storeOp);
         color_clears.push_back(ca.clearValue);
@@ -21036,6 +21079,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         return;
     VkImageView_T* depth_view = nullptr;
     VkImage_T* depth_image = nullptr;
+    VkImageLayout depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
     VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     VkClearValue depth_clear{};
@@ -21217,12 +21262,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         if (da.imageLayout !=
-            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+            da.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
             ICD_ERROR("vkCmdBeginRendering: depth layout %d is outside the "
-                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL only)",
+                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL or GENERAL "
+                      "only)",
                       static_cast<int>(da.imageLayout));
             return;
         }
+        depth_layout = da.imageLayout;
         if (depth_image->info.extent.width !=
                 color_images[0]->info.extent.width ||
             depth_image->info.extent.height !=
@@ -21255,6 +21303,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     // SAMPLE_ZERO/MIN/MAX (AVERAGE rejected loudly).
     VkImageView_T* stencil_view = nullptr;
     VkImage_T* stencil_image = nullptr;
+    VkImageLayout stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     VkAttachmentLoadOp stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     VkAttachmentStoreOp stencil_store_op =
         VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -21305,12 +21355,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         if (sa.imageLayout !=
-            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+            sa.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
             ICD_ERROR("vkCmdBeginRendering: stencil layout %d is outside the "
-                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL only)",
+                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL or GENERAL "
+                      "only)",
                       static_cast<int>(sa.imageLayout));
             return;
         }
+        stencil_layout = sa.imageLayout;
         if (sa.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
             sa.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
             sa.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
@@ -21483,6 +21536,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.has_render_area = true;
     c.render_area = pRenderingInfo->renderArea;
     c.color_views = color_views;
+    c.color_layouts = color_layouts;
     c.color_resolve_views = color_resolve_views;
     c.color_resolve_layouts = color_resolve_layouts;
     c.color_formats = color_formats;
@@ -21492,8 +21546,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.clear_value = color_clears[0];
     c.depth_view = depth_view;
     c.has_depth = depth_image != nullptr;
+    c.depth_layout = depth_layout;
     c.stencil_view = stencil_view;
     c.has_stencil = stencil_image != nullptr;
+    c.stencil_layout = stencil_layout;
     c.depth_format = depth_image ? depth_image->info.format
                                  : VK_FORMAT_UNDEFINED;
     c.depth_load_op = depth_load_op;
@@ -21517,12 +21573,15 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
     commandBuffer->active_color_views = color_views;
     commandBuffer->active_color_formats = color_formats;
+    commandBuffer->active_color_layouts = color_layouts;
     commandBuffer->active_color_resolve_views = color_resolve_views;
     commandBuffer->active_color_resolve_layouts = color_resolve_layouts;
     commandBuffer->active_depth_view = depth_view;
     commandBuffer->active_has_depth = c.has_depth;
+    commandBuffer->active_depth_layout = depth_layout;
     commandBuffer->active_stencil_view = stencil_view;
     commandBuffer->active_has_stencil = c.has_stencil;
+    commandBuffer->active_stencil_layout = stencil_layout;
     commandBuffer->active_depth_format = c.depth_format;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
@@ -21559,12 +21618,15 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     c.render_area = commandBuffer->active_render_area;
     c.color_views = commandBuffer->active_color_views;
     c.color_formats = commandBuffer->active_color_formats;
+    c.color_layouts = commandBuffer->active_color_layouts;
     c.color_resolve_views = commandBuffer->active_color_resolve_views;
     c.color_resolve_layouts = commandBuffer->active_color_resolve_layouts;
     c.depth_view = commandBuffer->active_depth_view;
     c.has_depth = commandBuffer->active_has_depth;
+    c.depth_layout = commandBuffer->active_depth_layout;
     c.stencil_view = commandBuffer->active_stencil_view;
     c.has_stencil = commandBuffer->active_has_stencil;
+    c.stencil_layout = commandBuffer->active_stencil_layout;
     c.depth_format = commandBuffer->active_depth_format;
     c.depth_resolve_view = commandBuffer->active_depth_resolve_view;
     c.depth_resolve_layout = commandBuffer->active_depth_resolve_layout;
@@ -21580,12 +21642,17 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     commandBuffer->active_render_area = VkRect2D{};
     commandBuffer->active_color_views.clear();
     commandBuffer->active_color_formats.clear();
+    commandBuffer->active_color_layouts.clear();
     commandBuffer->active_color_resolve_views.clear();
     commandBuffer->active_color_resolve_layouts.clear();
     commandBuffer->active_depth_view = nullptr;
     commandBuffer->active_has_depth = false;
+    commandBuffer->active_depth_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     commandBuffer->active_stencil_view = nullptr;
     commandBuffer->active_has_stencil = false;
+    commandBuffer->active_stencil_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     commandBuffer->active_depth_resolve_view = nullptr;
     commandBuffer->active_depth_resolve_layout =
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;

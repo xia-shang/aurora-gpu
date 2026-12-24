@@ -43,6 +43,8 @@ dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.1
 dEQP-VK.draw.renderpass.basic_draw.draw.line_list.1
 dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.1
 dEQP-VK.draw.renderpass.basic_draw.draw.point_list.1
+# Dynamic-rendering primary buffer with GENERAL attachment layout.
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1
 
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
