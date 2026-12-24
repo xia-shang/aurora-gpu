@@ -12,6 +12,14 @@ texture differential (`tests/run_tex_sim.py`) and TMU benches (`tests/tmu/run.sh
 as required graphics rows; the legacy accelerator assets below are excluded
 from its denominator.
 
+Current batch-15 release-candidate snapshot: Python **1,264 tests / 5 skipped**
+(non-legacy release-gate denominator **1,235** PASS), configured Vulkan CTest
+**270 rows / 161 `SKIP_RETURN_CODE` properties**, and fresh default simulator
+plus subsystem/differential evidence in
+[`06-verification.md`](06-verification.md) §9.  The measured table in §5 below
+retains earlier bring-up numbers as historical context; it is not a
+replacement for the current-tree evidence in `docs/06`.
+
 This document is the operational counterpart to
 [`06-verification.md`](06-verification.md).  It records the exact commands,
 what each step covers, the measured cycles, and what is deliberately not

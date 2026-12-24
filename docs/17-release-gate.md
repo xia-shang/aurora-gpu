@@ -41,7 +41,7 @@ command-level form of the G8.1 row. On every run it:
    the deterministic release-bundle row (`release_manifest.py bundle
    --verify-twice --skip-if-dirty`; SKIP on a dirty tree) and the V3/V4/V5
    level meta rows;
-5. checks a fixed **count contract** per row (for example Python `1223` tests
+5. checks a fixed **count contract** per row (for example Python `1235` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `9` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -257,7 +257,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1223 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1235 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -351,7 +351,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1223-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1235-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |

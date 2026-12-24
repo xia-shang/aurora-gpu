@@ -43,5 +43,27 @@ class TmuPhysicalSpec extends FunSuite {
       AuroraConfig(tmuSlices = 4, physicalTmus = 4, textureMmu = true,
         useMmu = true)
     }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, ropWide = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, ropAtom = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, tlbInvalidation = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, cohIo = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, scalarExport = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, rfBanks = 2)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, schedulers = 2,
+        warpsPerCU = 4)
+    }
   }
 }

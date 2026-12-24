@@ -534,6 +534,12 @@ case class AuroraConfig(
     "atsPri is a separate opt-in profile; unsupported with mcuSharedMmu")
   require(!atsPri || !scalarExport,
     "atsPri is a separate opt-in profile; unsupported with scalarExport")
+  require(!atsPri ||
+    (l1LineBytes == 64 && l2LineBytes == 64 && !l2CompBacking &&
+      !l2PolicySideband && rfBanks == 1 && operandCollectorEntries == 0 &&
+      schedulers == 1 && tmuSlices == 1 && !schedulerSimd &&
+      !uniformScheduler && !ropWide && !ropAtom),
+    "atsPri is a separate opt-in profile; unsupported with 128 B L1D/L2, L2 extension, banked RF/collector, schedulers, TMU slices or wide/atomic ROP")
   require(!vaiommu || useMmu, "vaiommu requires useMmu=true")
   require(!vaiommu || sharedMmu,
     "vaiommu requires sharedMmu=true (shared translation hierarchy)")
@@ -596,6 +602,8 @@ case class AuroraConfig(
     "sharedHier requires sharedL1t, sharedL0t and sharedL0i together")
   require(sharedHier || !sharedL0i || !sharedL1t,
     "sharedL0i is a separate opt-in profile; unsupported with sharedL1t/sharedL0t (use sharedHier)")
+  require(!sharedHier || !sharedL0iHier,
+    "sharedHier (combined shared texture/instruction hierarchy) and sharedL0iHier (private L1I over shared L0I) are separate opt-in profiles")
   require(!sharedL0i || (rfBanks == 1 && operandCollectorEntries == 0),
     "sharedL0i does not support banked RF or operand collector state")
   require(!sharedL0i || !scalarExport,
@@ -623,9 +631,13 @@ case class AuroraConfig(
     "physicalTmus must be 1 or 4 (bounded physical 4-TMU/SM replication)")
   require(physicalTmus == 1 ||
     (tmuSlices == 4 && !sharedL1t && !sharedL0t && !sharedL0i &&
-      !textureMmu),
+      !textureMmu && !atsPri && !vaiommu && !memFabric && !weakMemory &&
+      !scalarExport && !tlbInvalidation && !cohIo && !ropWide && !ropAtom &&
+      schedulers == 1 && rfBanks == 1 && operandCollectorEntries == 0 &&
+      !schedulerSimd && !uniformScheduler),
     "physicalTmus=4 requires tmuSlices=4 and is unsupported with " +
-      "sharedL1t/sharedL0t/sharedL0i/textureMmu (separate opt-in profiles)")
+      "sharedL1t/sharedL0t/sharedL0i/textureMmu/ATS/Vaiommu/memFabric/" +
+      "weak/scalar/TLB/coherence/ROP/RF/scheduler profiles")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")
@@ -677,7 +689,8 @@ case class AuroraConfig(
       operandCollectorEntries == 0 && l2Slices == 1 && !l2Pipe &&
       !l2Banked && !l2Qos && !sectorFill && !sharedL1t && !sharedL0t &&
       !textureMmu && !useMmu && !sharedMmu && numCU == 1 && clusterCUs == 1 &&
-      warpsPerCU == 2 && lsuSlots == 2 && l2LineBytes == 64),
+      warpsPerCU == 2 && lsuSlots == 2 && l2LineBytes == 64 &&
+      !uniformScheduler && !schedulerSimd),
     "memFabric is a separate coarse opt-in profile; unsupported with ATS-PRI/sharedL0i/weakMemory/scalar/RF-wave64/schedulers/TMU-slices/L2-slices/pipe/banked/QoS/sectorFill/shared-TMU/MMU-or-other-CU-geometry/128B-L2")
   require(l2PipeDepth == 2 || l2PipeDepth == 4,
     "l2PipeDepth must be 2 or 4")

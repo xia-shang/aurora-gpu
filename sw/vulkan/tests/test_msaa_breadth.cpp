@@ -1386,7 +1386,7 @@ void test_validation(GfxContext& ctx) {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
                "unsupported MSAA colour format rejected");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }

@@ -1,8 +1,9 @@
 # Aurora GPU — Building and Running
 Status: the toolchain, Chisel elaboration, Verilator build, assembler, emulator
-and all 1,252 Python tests work in this checkout; the RTL system tests (vecadd,
-atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator. See
-[`docs/06-verification.md`](06-verification.md) for the bring-up commands and
+and all 1,264 Python tests (1,235 in the non-legacy release-gate denominator,
+5 skipped legacy MMA RTL rows) work in this checkout; the RTL system tests
+(vecadd, atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator.
+See [`docs/06-verification.md`](06-verification.md) for the bring-up commands and
 [`docs/14-verification-plan.md`](14-verification-plan.md) for what the tests do
 and do not verify.
 
@@ -11,7 +12,7 @@ and do not verify.
 | Toolchain under `.tools/` | Implemented |
 | Chisel compile / RTL emission | Implemented |
 | Verilator simulator build | Implemented |
-| Assembler / emulator / 1,252 tests (1,223 non-legacy release-gate denominator) | Implemented |
+| Assembler / emulator / 1,264 tests | Implemented |
 | RTL system tests | Implemented (vecadd, atomics, coalescer, triangle/cube, CP, SoC/MMU) |
 | Re-bootstrap script | `scripts/bootstrap-toolchain.sh` (rootless, network required) |
 | Optional Bazel host build | Implemented (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core; see [`bazel.md`](bazel.md) |
@@ -65,6 +66,13 @@ scripts/build_sim.sh
 BLOCK_JOBS=4 scripts/build_sim.sh      # parallel block generation + Verilator
 # result: build/obj_dir/aurora_sim
 
+# Profile validation only: parses every advertised opt-in profile and its
+# unsupported-combination guards, then exits 0 without acquiring the shared
+# build lock, touching .tools or running sbt/Verilator.  Negative cases exit 2
+# with a diagnostic on stderr before the lock.  tests/test_profile_matrix.py
+# runs the complete pairwise matrix through this path.
+AURORA_PROFILE_CHECK=1 scripts/build_sim.sh
+
 SKIP_RTL=1 scripts/build_sim.sh        # reuse the six existing .sv files
 
 # Fallback / A/B: the pre-pilot monolithic top (every block elaborated inside).
@@ -88,7 +96,14 @@ cheap-block caveat.
 `scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 2`
 (override the job count with `JOBS`, the optimization level with
 `VERILATOR_OPT`), top module `AuroraTop`, output directory
-`build/obj_dir`, and several width/latch warnings disabled. In the default
+`build/obj_dir`, and several width/latch warnings disabled. Profile validation
+and `--help`/usage errors run before the shared
+`/tmp/opencode/aurora-build.lock` is acquired; all elaboration and Verilator
+work stays serialized under that lock. Default builds keep the same output
+directory and every checked-in cycle/ABI contract; opt-in profiles use their
+own `rtl-*`/`rtl-blocks-*`/`obj_dir_*` directories (including
+`rtl-shared-hier-tmuN` when the combined hierarchy is built with
+`AURORA_TMU_SLICES`). In the default
 flow it compiles `AuroraTop.sv` plus the five block files (`L2.sv`,
 `GpuMcu.sv`, `CP.sv`, `ROP.sv`, `CU.sv`) and the checked-in L2 set-state
 macro model `hw/rtl/l2_state_array.sv`; `AURORA_MONOLITHIC=1` compiles the
@@ -118,7 +133,7 @@ MCU SRAM. The host downloads it through `MCU_RAM_ADDR`/`MCU_RAM_DATA`/
 
 ## 3. Assemble, emulate, simulate
 ```sh
-# Python unit tests (1,252 tests; legacy accelerator test module excluded)
+# Python unit tests (1,264 tests; 1,235 non-legacy release-gate denominator)
 mkdir -p build
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
