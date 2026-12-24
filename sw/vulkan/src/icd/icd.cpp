@@ -486,6 +486,24 @@ struct GraphicsPipelineState {
     bool dyn_depth_test = false;
     bool dyn_depth_write = false;
     bool dyn_depth_compare = false;
+    // Batch-15 residual dynamic state breadth (same record-time snapshot).
+    bool dyn_stencil_test = false;
+    bool dyn_stencil_ops = false;
+    bool dyn_stencil_compare_mask = false;
+    bool dyn_stencil_write_mask = false;
+    bool dyn_stencil_reference = false;
+    bool dyn_depth_bounds_test = false;
+    bool dyn_depth_bounds = false;
+    bool dyn_depth_bias_enable = false;
+    bool dyn_depth_bias = false;
+    bool dyn_topology = false;
+    bool dyn_primitive_restart = false;
+    bool dyn_vertex_stride = false;
+    bool dyn_viewport_count = false;
+    bool dyn_scissor_count = false;
+    bool depth_bias_enable = false;
+    VkSampleCountFlagBits rasterization_samples =
+        VK_SAMPLE_COUNT_1_BIT;
     // P5: bounded core dynamic state (viewport, scissor, line width).  When a
     // state is dynamic the draw command captures the vkCmdSet* value; the
     // pipeline's static value is only validated/ignored.
@@ -830,6 +848,39 @@ struct VkCommandBuffer_T {
     bool dyn_depth_write = false;
     bool dyn_has_depth_compare = false;
     VkCompareOp dyn_depth_compare = VK_COMPARE_OP_ALWAYS;
+    bool dyn_has_stencil_test = false;
+    bool dyn_stencil_test = false;
+    bool dyn_has_stencil_ops = false;
+    VkStencilOp dyn_stencil_fail = VK_STENCIL_OP_KEEP;
+    VkStencilOp dyn_stencil_pass = VK_STENCIL_OP_KEEP;
+    VkStencilOp dyn_stencil_depth_fail = VK_STENCIL_OP_KEEP;
+    VkCompareOp dyn_stencil_compare = VK_COMPARE_OP_ALWAYS;
+    bool dyn_has_stencil_compare_mask = false;
+    uint32_t dyn_stencil_compare_mask = 0xFF;
+    bool dyn_has_stencil_write_mask = false;
+    uint32_t dyn_stencil_write_mask = 0xFF;
+    bool dyn_has_stencil_reference = false;
+    uint32_t dyn_stencil_reference = 0;
+    bool dyn_has_depth_bounds_test = false;
+    bool dyn_depth_bounds_test = false;
+    bool dyn_has_depth_bounds = false;
+    float dyn_depth_bounds_min = 0.0f;
+    float dyn_depth_bounds_max = 1.0f;
+    bool dyn_has_depth_bias_enable = false;
+    bool dyn_depth_bias_enable = false;
+    bool dyn_has_depth_bias = false;
+    float dyn_depth_bias_constant = 0.0f;
+    bool dyn_has_topology = false;
+    VkPrimitiveTopology dyn_topology =
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    bool dyn_has_primitive_restart = false;
+    bool dyn_primitive_restart = false;
+    bool dyn_has_vertex_strides = false;
+    std::map<uint32_t, uint32_t> dyn_vertex_strides;
+    bool dyn_has_viewport_count = false;
+    VkViewport dyn_viewport_count{};
+    bool dyn_has_scissor_count = false;
+    VkRect2D dyn_scissor_count{};
     std::vector<Cmd> cmds;
 };
 
@@ -2356,6 +2407,39 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer, uint32_t,
 VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer, uint32_t,
                                             uint32_t, const VkRect2D*);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer, float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilTestEnable(VkCommandBuffer,
+                                                     VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilOp(
+    VkCommandBuffer, VkStencilFaceFlags, VkStencilOp, VkStencilOp,
+    VkStencilOp, VkCompareOp);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer,
+                                                      VkStencilFaceFlags,
+                                                      uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer,
+                                                    VkStencilFaceFlags,
+                                                    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer,
+                                                    VkStencilFaceFlags,
+                                                    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBoundsTestEnable(VkCommandBuffer,
+                                                         VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer, float,
+                                               float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBiasEnable(VkCommandBuffer, VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer, float, float,
+                                             float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveTopology(VkCommandBuffer,
+                                                     VkPrimitiveTopology);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveRestartEnable(VkCommandBuffer,
+                                                          VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers2(
+    VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
+    const VkDeviceSize*, const VkDeviceSize*, const VkDeviceSize*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWithCount(VkCommandBuffer,
+                                                     uint32_t,
+                                                     const VkViewport*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCount(VkCommandBuffer, uint32_t,
+                                                    const VkRect2D*);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, uint32_t, uint32_t,
     const VkDescriptorSet*, uint32_t, const uint32_t*);
@@ -2703,6 +2787,20 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetDepthTestEnable),
     AURORA_FN(vkCmdSetDepthWriteEnable),
     AURORA_FN(vkCmdSetDepthCompareOp),
+    AURORA_FN(vkCmdSetStencilTestEnable),
+    AURORA_FN(vkCmdSetStencilOp),
+    AURORA_FN(vkCmdSetStencilCompareMask),
+    AURORA_FN(vkCmdSetStencilWriteMask),
+    AURORA_FN(vkCmdSetStencilReference),
+    AURORA_FN(vkCmdSetDepthBoundsTestEnable),
+    AURORA_FN(vkCmdSetDepthBounds),
+    AURORA_FN(vkCmdSetDepthBiasEnable),
+    AURORA_FN(vkCmdSetDepthBias),
+    AURORA_FN(vkCmdSetPrimitiveTopology),
+    AURORA_FN(vkCmdSetPrimitiveRestartEnable),
+    AURORA_FN(vkCmdBindVertexBuffers2),
+    AURORA_FN(vkCmdSetViewportWithCount),
+    AURORA_FN(vkCmdSetScissorWithCount),
     AURORA_FN(vkCmdDrawMultiEXT),
     AURORA_FN(vkCmdDrawMultiIndexedEXT),
     AURORA_FN(vkCmdBeginRenderPass),
@@ -6713,10 +6811,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImage_T* depth_image = target.has_depth ? target.depth : nullptr;
-    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
+    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable ||
+         p->graphics.depth_bounds_enable) &&
         !depth_image) {
-        *error = "vkCmdDraw: the pipeline enables depth testing but the "
-                 "active rendering has no depth attachment";
+        *error = "vkCmdDraw: the pipeline enables depth testing/bounds but "
+                 "the active rendering has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::vector<uint32_t> color_formats(color_count, 0);
@@ -7369,7 +7468,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // losing that extension, so they defer early-Z/Hi-Z loudly to late-Z.
     const bool ez_eligible =
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
-        (p->graphics.depth_test_enable || stencil_used) &&
+        p->graphics.depth_test_enable &&
         stencil_early_z_safe && !fi.has_derivatives && !rtl_interp3 &&
         !noteq_depth_write_deferred && !alpha_early_z_unsafe &&
         rtl_graphics_early_z();    if (ez_eligible) {
@@ -8493,10 +8592,11 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                  std::to_string(color_count);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
+    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable ||
+         p->graphics.depth_bounds_enable) &&
         !depth_image) {
-        *error = "vkCmdDraw: the pipeline enables depth testing but the "
-                 "active rendering has no depth attachment";
+        *error = "vkCmdDraw: the pipeline enables depth testing/bounds but "
+                 "the active rendering has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::vector<uint32_t> color_formats(color_count, 0);
@@ -16130,6 +16230,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_line_width = false, dyn_cull_mode = false;
         bool dyn_front_face = false, dyn_depth_test = false;
         bool dyn_depth_write = false, dyn_depth_compare = false;
+        bool dyn_stencil_test = false, dyn_stencil_ops = false;
+        bool dyn_stencil_compare_mask = false, dyn_stencil_write_mask = false;
+        bool dyn_stencil_reference = false;
+        bool dyn_depth_bounds_test = false, dyn_depth_bounds = false;
+        bool dyn_depth_bias_enable = false, dyn_depth_bias = false;
+        bool dyn_topology = false, dyn_primitive_restart = false;
+        bool dyn_vertex_stride = false;
+        bool dyn_viewport_count = false, dyn_scissor_count = false;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -16160,10 +16268,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bool* flag = nullptr;
                 switch (ci.pDynamicState->pDynamicStates[i]) {
                     case VK_DYNAMIC_STATE_VIEWPORT:
-                        if (dyn_viewport) { dyn_ok = false; break; }
+                        if (dyn_viewport || dyn_viewport_count) {
+                            dyn_ok = false; break;
+                        }
                         dyn_viewport = true; flag = &dyn_viewport; break;
                     case VK_DYNAMIC_STATE_SCISSOR:
-                        if (dyn_scissor) { dyn_ok = false; break; }
+                        if (dyn_scissor || dyn_scissor_count) {
+                            dyn_ok = false; break;
+                        }
                         dyn_scissor = true; flag = &dyn_scissor; break;
                     case VK_DYNAMIC_STATE_LINE_WIDTH:
                         if (dyn_line_width) { dyn_ok = false; break; }
@@ -16184,11 +16296,73 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         if (dyn_depth_compare) { dyn_ok = false; break; }
                         dyn_depth_compare = true;
                         flag = &dyn_depth_compare; break;
+                    case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:
+                        if (dyn_stencil_test) { dyn_ok = false; break; }
+                        dyn_stencil_test = true;
+                        flag = &dyn_stencil_test; break;
+                    case VK_DYNAMIC_STATE_STENCIL_OP:
+                        if (dyn_stencil_ops) { dyn_ok = false; break; }
+                        dyn_stencil_ops = true;
+                        flag = &dyn_stencil_ops; break;
+                    case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
+                        if (dyn_stencil_compare_mask) { dyn_ok = false; break; }
+                        dyn_stencil_compare_mask = true;
+                        flag = &dyn_stencil_compare_mask; break;
+                    case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
+                        if (dyn_stencil_write_mask) { dyn_ok = false; break; }
+                        dyn_stencil_write_mask = true;
+                        flag = &dyn_stencil_write_mask; break;
+                    case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+                        if (dyn_stencil_reference) { dyn_ok = false; break; }
+                        dyn_stencil_reference = true;
+                        flag = &dyn_stencil_reference; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
+                        if (dyn_depth_bounds_test) { dyn_ok = false; break; }
+                        dyn_depth_bounds_test = true;
+                        flag = &dyn_depth_bounds_test; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
+                        if (dyn_depth_bounds) { dyn_ok = false; break; }
+                        dyn_depth_bounds = true;
+                        flag = &dyn_depth_bounds; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE:
+                        if (dyn_depth_bias_enable) { dyn_ok = false; break; }
+                        dyn_depth_bias_enable = true;
+                        flag = &dyn_depth_bias_enable; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BIAS:
+                        if (dyn_depth_bias) { dyn_ok = false; break; }
+                        dyn_depth_bias = true;
+                        flag = &dyn_depth_bias; break;
+                    case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
+                        if (dyn_topology) { dyn_ok = false; break; }
+                        dyn_topology = true;
+                        flag = &dyn_topology; break;
+                    case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE:
+                        if (dyn_primitive_restart) { dyn_ok = false; break; }
+                        dyn_primitive_restart = true;
+                        flag = &dyn_primitive_restart; break;
+                    case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
+                        if (dyn_vertex_stride) { dyn_ok = false; break; }
+                        dyn_vertex_stride = true;
+                        flag = &dyn_vertex_stride; break;
+                    case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
+                        if (dyn_viewport_count || dyn_viewport) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_viewport_count = true;
+                        flag = &dyn_viewport_count; break;
+                    case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
+                        if (dyn_scissor_count || dyn_scissor) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_scissor_count = true;
+                        flag = &dyn_scissor_count; break;
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
-                                  "is not supported (viewports, scissor, "
-                                  "line width, cull mode, front face, depth "
-                                  "test/write/compare only)",
+                                  "is not supported (viewport/scissor count "
+                                  "and line width, cull/front face, depth "
+                                  "test/write/compare/bounds/bias, stencil "
+                                  "test/op/masks/reference, topology/restart, "
+                                  "vertex stride only)",
                                   static_cast<int>(
                                       ci.pDynamicState->pDynamicStates[i]));
                         dyn_ok = false;
@@ -16354,7 +16528,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 vis.pVertexBindingDescriptions[b];
             if ((bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
                  bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
-                bd.stride == 0 || bd.stride > 2048) {
+                (!dyn_vertex_stride &&
+                 (bd.stride == 0 || bd.stride > 2048))) {
                 ICD_ERROR("vkCreateGraphicsPipelines: binding %u must have "
                           "VERTEX or INSTANCE input rate and a stride in "
                           "1..2048", bd.binding);
@@ -16424,7 +16599,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 vertex_state_ok = false;
                 break;
             }
-            if (static_cast<uint64_t>(ad.offset) + comps * 4ull > bd->stride) {
+            if (!dyn_vertex_stride &&
+                static_cast<uint64_t>(ad.offset) + comps * 4ull >
+                    bd->stride) {
                 ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
                           "overruns binding %u stride",
                           ad.location, ad.binding);
@@ -16438,7 +16615,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineInputAssemblyStateCreateInfo& ias =
             *ci.pInputAssemblyState;
-        if (ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+        if (!dyn_topology &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
             ias.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
@@ -16471,7 +16649,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
             ias.topology ==
                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
-        if (ias.primitiveRestartEnable != VK_FALSE && !strip_topology) {
+        if (!dyn_topology && !dyn_primitive_restart &&
+            ias.primitiveRestartEnable != VK_FALSE && !strip_topology) {
             ICD_ERROR("vkCreateGraphicsPipelines: primitive restart requires "
                       "a strip topology (topology %d)",
                       static_cast<int>(ias.topology));
@@ -16488,8 +16667,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         if (vps.viewportCount != 1 || vps.scissorCount != 1 ||
-            (!dyn_viewport && !vps.pViewports) ||
-            (!dyn_scissor && !vps.pScissors)) {
+            (!dyn_viewport && !dyn_viewport_count && !vps.pViewports) ||
+            (!dyn_scissor && !dyn_scissor_count && !vps.pScissors)) {
             ICD_ERROR("vkCreateGraphicsPipelines: exactly one viewport and "
                       "scissor are required (static or dynamic)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -16497,9 +16676,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         VkViewport vp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
         VkRect2D sc{{0, 0}, {1, 1}};
-        if (!dyn_viewport) vp = vps.pViewports[0];
-        if (!dyn_scissor) sc = vps.pScissors[0];
-        if (!dyn_viewport &&
+        if (!dyn_viewport && !dyn_viewport_count) vp = vps.pViewports[0];
+        if (!dyn_scissor && !dyn_scissor_count) sc = vps.pScissors[0];
+        if (!dyn_viewport && !dyn_viewport_count &&
             (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
              !std::isfinite(vp.x) || !std::isfinite(vp.y))) {
             ICD_ERROR("vkCreateGraphicsPipelines: viewport must have a "
@@ -16507,7 +16686,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (!dyn_scissor &&
+        if (!dyn_scissor && !dyn_scissor_count &&
             (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
              sc.extent.height == 0)) {
             ICD_ERROR("vkCreateGraphicsPipelines: scissor must be a non-empty "
@@ -16521,9 +16700,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ? static_cast<VkCullModeFlags>(VK_CULL_MODE_NONE)
             : rs.cullMode;
         const bool bias_valid =
-            rs.depthBiasEnable == VK_FALSE ||
-            (std::isfinite(rs.depthBiasConstantFactor) &&
-             rs.depthBiasSlopeFactor == 0.0f);
+            (rs.depthBiasEnable == VK_FALSE || dyn_depth_bias_enable ||
+             dyn_depth_bias ||
+             std::isfinite(rs.depthBiasConstantFactor)) &&
+            (dyn_depth_bias || rs.depthBiasSlopeFactor == 0.0f);
         if (rs.rasterizerDiscardEnable != VK_FALSE ||
             rs.polygonMode != VK_POLYGON_MODE_FILL ||
             !bias_valid ||
@@ -16569,14 +16749,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
             ias.topology ==
                 VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
-        if (non_triangle_topology && !dyn_cull_mode &&
+        if (!dyn_topology && non_triangle_topology && !dyn_cull_mode &&
             cull != VK_CULL_MODE_NONE) {
             ICD_ERROR("vkCreateGraphicsPipelines: front/back culling does "
                       "not apply to point/line topologies");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (non_triangle_topology &&
+        if (!dyn_topology && non_triangle_topology &&
             pipeline_samples != VK_SAMPLE_COUNT_1_BIT) {
             ICD_ERROR("vkCreateGraphicsPipelines: point/line rasterization "
                       "supports 1x only (got %d samples)",
@@ -16670,20 +16850,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (ci.pDepthStencilState) {
             const VkPipelineDepthStencilStateCreateInfo& ds =
                 *ci.pDepthStencilState;
-            if (ds.depthBoundsTestEnable != VK_FALSE) {
+            if (ds.depthBoundsTestEnable != VK_FALSE &&
+                !dyn_depth_bounds_test) {
                 if (!pipeline_has_depth ||
-                    !std::isfinite(ds.minDepthBounds) ||
-                    !std::isfinite(ds.maxDepthBounds) ||
-                    ds.minDepthBounds < 0.0f ||
-                    ds.maxDepthBounds > 1.0f ||
-                    ds.minDepthBounds > ds.maxDepthBounds) {
+                    (!dyn_depth_bounds &&
+                     (!std::isfinite(ds.minDepthBounds) ||
+                      !std::isfinite(ds.maxDepthBounds) ||
+                      ds.minDepthBounds < 0.0f ||
+                      ds.maxDepthBounds > 1.0f ||
+                      ds.minDepthBounds > ds.maxDepthBounds))) {
                     ICD_ERROR("vkCreateGraphicsPipelines: depth bounds need a "
                               "depth attachment and 0 <= min <= max <= 1");
                     overall = VK_ERROR_INITIALIZATION_FAILED;
                     continue;
                 }
             }
-            if (ds.stencilTestEnable != VK_FALSE) {
+            if (ds.stencilTestEnable != VK_FALSE &&
+                !dyn_stencil_test) {
                 if (!pipeline_has_depth ||
                     !is_stencil_image_format(pipeline_depth_format)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
@@ -16943,6 +17126,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_depth_test = dyn_depth_test;
         p->graphics.dyn_depth_write = dyn_depth_write;
         p->graphics.dyn_depth_compare = dyn_depth_compare;
+        p->graphics.dyn_stencil_test = dyn_stencil_test;
+        p->graphics.dyn_stencil_ops = dyn_stencil_ops;
+        p->graphics.dyn_stencil_compare_mask = dyn_stencil_compare_mask;
+        p->graphics.dyn_stencil_write_mask = dyn_stencil_write_mask;
+        p->graphics.dyn_stencil_reference = dyn_stencil_reference;
+        p->graphics.dyn_depth_bounds_test = dyn_depth_bounds_test;
+        p->graphics.dyn_depth_bounds = dyn_depth_bounds;
+        p->graphics.dyn_depth_bias_enable = dyn_depth_bias_enable;
+        p->graphics.dyn_depth_bias = dyn_depth_bias;
+        p->graphics.dyn_topology = dyn_topology;
+        p->graphics.dyn_primitive_restart = dyn_primitive_restart;
+        p->graphics.dyn_vertex_stride = dyn_vertex_stride;
+        p->graphics.dyn_viewport_count = dyn_viewport_count;
+        p->graphics.dyn_scissor_count = dyn_scissor_count;
+        p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;
         p->graphics.color_write_mask = cba.colorWriteMask;
@@ -16982,8 +17180,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ms.alphaToCoverageEnable != VK_FALSE;
         p->graphics.alpha_to_one = ms.alphaToOneEnable != VK_FALSE;
         p->graphics.depth_clamp_enable = rs.depthClampEnable != VK_FALSE;
+        p->graphics.depth_bias_enable =
+            !dyn_depth_bias_enable && rs.depthBiasEnable != VK_FALSE;
         p->graphics.depth_bias_constant =
-            rs.depthBiasEnable != VK_FALSE ? rs.depthBiasConstantFactor : 0.0f;
+            (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
+                ? rs.depthBiasConstantFactor
+                : 0.0f;
         if (ci.pDepthStencilState) {
             p->graphics.depth_test_enable =
                 !dyn_depth_test &&
@@ -16995,10 +17197,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 dyn_depth_compare ? VK_COMPARE_OP_ALWAYS
                                   : ci.pDepthStencilState->depthCompareOp;
             p->graphics.depth_bounds_enable =
+                !dyn_depth_bounds_test &&
                 ci.pDepthStencilState->depthBoundsTestEnable != VK_FALSE;
             p->graphics.depth_bounds_min = ci.pDepthStencilState->minDepthBounds;
             p->graphics.depth_bounds_max = ci.pDepthStencilState->maxDepthBounds;
             p->graphics.stencil_test_enable =
+                !dyn_stencil_test &&
                 ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
             p->graphics.stencil = ci.pDepthStencilState->front;
         }
@@ -17626,6 +17830,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_depth_test = false;
     cb->dyn_has_depth_write = false;
     cb->dyn_has_depth_compare = false;
+    cb->dyn_has_stencil_test = false;
+    cb->dyn_has_stencil_ops = false;
+    cb->dyn_has_stencil_compare_mask = false;
+    cb->dyn_has_stencil_write_mask = false;
+    cb->dyn_has_stencil_reference = false;
+    cb->dyn_has_depth_bounds_test = false;
+    cb->dyn_has_depth_bounds = false;
+    cb->dyn_has_depth_bias_enable = false;
+    cb->dyn_has_depth_bias = false;
+    cb->dyn_has_topology = false;
+    cb->dyn_has_primitive_restart = false;
+    cb->dyn_has_vertex_strides = false;
+    cb->dyn_has_viewport_count = false;
+    cb->dyn_has_scissor_count = false;
+    cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -17744,6 +17963,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_depth_test = false;
     cb->dyn_has_depth_write = false;
     cb->dyn_has_depth_compare = false;
+    cb->dyn_has_stencil_test = false;
+    cb->dyn_has_stencil_ops = false;
+    cb->dyn_has_stencil_compare_mask = false;
+    cb->dyn_has_stencil_write_mask = false;
+    cb->dyn_has_stencil_reference = false;
+    cb->dyn_has_depth_bounds_test = false;
+    cb->dyn_has_depth_bounds = false;
+    cb->dyn_has_depth_bias_enable = false;
+    cb->dyn_has_depth_bias = false;
+    cb->dyn_has_topology = false;
+    cb->dyn_has_primitive_restart = false;
+    cb->dyn_has_vertex_strides = false;
+    cb->dyn_has_viewport_count = false;
+    cb->dyn_has_scissor_count = false;
+    cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -18044,10 +18278,44 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->depth_format = cb->active_depth_format;
 }
 
-// S6.5 bounded dynamic-state snapshot: copy the pipeline's static state and
-// apply the command buffer's latest vkCmdSet* values for the states declared
-// dynamic at pipeline creation.  A declared dynamic state that was never set
-// is rejected loudly (no silent fallback to stale pipeline values).
+// Batch-15 residual bounded dynamic-state snapshot: copy the pipeline's
+// static state and apply the command buffer's latest vkCmdSet* values for
+// the states declared dynamic at pipeline creation.  A declared dynamic
+// state that was never set is rejected loudly (no silent fallback).
+static bool supported_topology(VkPrimitiveTopology t) {
+    switch (t) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool strip_topology(VkPrimitiveTopology t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+           t == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+}
+
+static bool point_line_topology(VkPrimitiveTopology t) {
+    return t == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+           t == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+}
+
 bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                          GraphicsPipelineState* gs, const char* what) {
     *gs = p->graphics;
@@ -18115,15 +18383,153 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             return reject("dynamic depth compare op is invalid");
         gs->depth_compare_op = cb->dyn_depth_compare;
     }
-    const bool non_triangle =
-        gs->topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
-        gs->topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-        gs->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
-        gs->topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
-        gs->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+    if (gs->dyn_viewport_count) {
+        if (!cb->dyn_has_viewport_count)
+            return reject("dynamic viewport-with-count state was not set "
+                          "before draw");
+        const VkViewport& vp = cb->dyn_viewport_count;
+        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))
+            return reject("dynamic viewport-with-count has an invalid "
+                          "extent/depth");
+        gs->viewport = vp;
+    }
+    if (gs->dyn_scissor_count) {
+        if (!cb->dyn_has_scissor_count)
+            return reject("dynamic scissor-with-count state was not set "
+                          "before draw");
+        const VkRect2D& sc = cb->dyn_scissor_count;
+        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+            sc.extent.height == 0)
+            return reject("dynamic scissor-with-count is empty or negative");
+        gs->scissor = sc;
+    }
+    if (gs->dyn_stencil_test) {
+        if (!cb->dyn_has_stencil_test)
+            return reject("dynamic stencil test enable was not set before "
+                          "draw");
+        gs->stencil_test_enable = cb->dyn_stencil_test;
+    }
+    if (gs->dyn_stencil_ops) {
+        if (!cb->dyn_has_stencil_ops)
+            return reject("dynamic stencil op state was not set before draw");
+        gs->stencil.failOp = cb->dyn_stencil_fail;
+        gs->stencil.passOp = cb->dyn_stencil_pass;
+        gs->stencil.depthFailOp = cb->dyn_stencil_depth_fail;
+        gs->stencil.compareOp = cb->dyn_stencil_compare;
+    }
+    if (gs->dyn_stencil_compare_mask) {
+        if (!cb->dyn_has_stencil_compare_mask)
+            return reject("dynamic stencil compare mask was not set before "
+                          "draw");
+        gs->stencil.compareMask = cb->dyn_stencil_compare_mask;
+    }
+    if (gs->dyn_stencil_write_mask) {
+        if (!cb->dyn_has_stencil_write_mask)
+            return reject("dynamic stencil write mask was not set before "
+                          "draw");
+        gs->stencil.writeMask = cb->dyn_stencil_write_mask;
+    }
+    if (gs->dyn_stencil_reference) {
+        if (!cb->dyn_has_stencil_reference)
+            return reject("dynamic stencil reference was not set before "
+                          "draw");
+        gs->stencil.reference = cb->dyn_stencil_reference;
+    }
+    if (gs->dyn_depth_bounds_test) {
+        if (!cb->dyn_has_depth_bounds_test)
+            return reject("dynamic depth bounds test enable was not set "
+                          "before draw");
+        gs->depth_bounds_enable = cb->dyn_depth_bounds_test;
+    }
+    if (gs->dyn_depth_bounds) {
+        if (!cb->dyn_has_depth_bounds)
+            return reject("dynamic depth bounds values were not set before "
+                          "draw");
+        gs->depth_bounds_min = cb->dyn_depth_bounds_min;
+        gs->depth_bounds_max = cb->dyn_depth_bounds_max;
+    }
+    if (gs->dyn_depth_bias_enable) {
+        if (!cb->dyn_has_depth_bias_enable)
+            return reject("dynamic depth bias enable was not set before "
+                          "draw");
+        gs->depth_bias_enable = cb->dyn_depth_bias_enable;
+    }
+    if (gs->dyn_depth_bias) {
+        if (!cb->dyn_has_depth_bias)
+            return reject("dynamic depth bias values were not set before "
+                          "draw");
+        gs->depth_bias_constant = cb->dyn_depth_bias_constant;
+    }
+    if (!gs->depth_bias_enable) gs->depth_bias_constant = 0.0f;
+    if (gs->dyn_topology) {
+        if (!cb->dyn_has_topology)
+            return reject("dynamic primitive topology was not set before "
+                          "draw");
+        if (!supported_topology(cb->dyn_topology))
+            return reject("dynamic primitive topology is outside the "
+                          "supported list/strip/fan/point/line/adjacency set");
+        gs->topology = cb->dyn_topology;
+    }
+    if (gs->dyn_primitive_restart) {
+        if (!cb->dyn_has_primitive_restart)
+            return reject("dynamic primitive restart enable was not set "
+                          "before draw");
+        gs->primitive_restart = cb->dyn_primitive_restart;
+    }
+    if (gs->primitive_restart && !strip_topology(gs->topology))
+        return reject("primitive restart requires a strip topology");
+    if (gs->dyn_vertex_stride) {
+        if (!cb->dyn_has_vertex_strides)
+            return reject("dynamic vertex binding stride was not set before "
+                          "draw");
+        for (VkVertexInputBindingDescription& bd : gs->bindings) {
+            auto it = cb->dyn_vertex_strides.find(bd.binding);
+            if (it == cb->dyn_vertex_strides.end())
+                return reject("dynamic vertex stride missing for binding " +
+                              std::to_string(bd.binding));
+            const uint32_t stride = it->second;
+            if (stride == 0 || stride > 2048)
+                return reject("dynamic vertex stride for binding " +
+                              std::to_string(bd.binding) +
+                              " is outside 1..2048");
+            for (const VkVertexInputAttributeDescription& ad :
+                 gs->attributes) {
+                if (ad.binding != bd.binding) continue;
+                const uint32_t comps = vertex_format_components(ad.format);
+                if (comps == 0 ||
+                    static_cast<uint64_t>(ad.offset) + comps * 4ull > stride)
+                    return reject("dynamic vertex stride for binding " +
+                                  std::to_string(bd.binding) +
+                                  " is overrun by attribute " +
+                                  std::to_string(ad.location));
+            }
+            bd.stride = stride;
+        }
+    }
+    if (gs->depth_bounds_enable &&
+        (!std::isfinite(gs->depth_bounds_min) ||
+         !std::isfinite(gs->depth_bounds_max) ||
+         gs->depth_bounds_min < 0.0f || gs->depth_bounds_max > 1.0f ||
+         gs->depth_bounds_min > gs->depth_bounds_max))
+        return reject("effective depth bounds must satisfy 0 <= min <= max "
+                      "<= 1");
+    if (gs->stencil_test_enable) {
+        const VkStencilOpState& st = gs->stencil;
+        if (st.compareOp < VK_COMPARE_OP_NEVER ||
+            st.compareOp > VK_COMPARE_OP_ALWAYS ||
+            st.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+            st.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+            st.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP)
+            return reject("effective stencil compare/op state is invalid");
+    }
+    const bool non_triangle = point_line_topology(gs->topology);
     if (non_triangle && gs->cull_mode != VK_CULL_MODE_NONE)
         return reject("dynamic cull mode does not apply to point/line "
                       "topologies");
+    if (non_triangle && gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
+        return reject("point/line rasterization supports 1x only");
     return true;
 }
 
@@ -21500,6 +21906,236 @@ vkCmdSetDepthCompareOp(VkCommandBuffer commandBuffer,
     }
     commandBuffer->dyn_depth_compare = compareOp;
     commandBuffer->dyn_has_depth_compare = true;
+}
+
+static bool stencil_face_front_back(VkStencilFaceFlags faceMask,
+                                    const char* what) {
+    if (faceMask != VK_STENCIL_FACE_FRONT_AND_BACK) {
+        ICD_ERROR("%s: faceMask 0x%x must be FRONT_AND_BACK (the ROP has one "
+                  "shared stencil state)",
+                  what, static_cast<unsigned>(faceMask));
+        return false;
+    }
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer,
+                          VkBool32 stencilTestEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetStencilTestEnable")) return;
+    commandBuffer->dyn_stencil_test = stencilTestEnable != VK_FALSE;
+    commandBuffer->dyn_has_stencil_test = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetStencilOp(VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
+                  VkStencilOp failOp, VkStencilOp passOp,
+                  VkStencilOp depthFailOp, VkCompareOp compareOp) {
+    if (!check_recording(commandBuffer, "vkCmdSetStencilOp")) return;
+    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilOp")) return;
+    if (failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+        passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+        depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+        compareOp < VK_COMPARE_OP_NEVER ||
+        compareOp > VK_COMPARE_OP_ALWAYS) {
+        ICD_ERROR("vkCmdSetStencilOp: invalid stencil op/compare enum");
+        return;
+    }
+    commandBuffer->dyn_stencil_fail = failOp;
+    commandBuffer->dyn_stencil_pass = passOp;
+    commandBuffer->dyn_stencil_depth_fail = depthFailOp;
+    commandBuffer->dyn_stencil_compare = compareOp;
+    commandBuffer->dyn_has_stencil_ops = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer,
+                           VkStencilFaceFlags faceMask,
+                           uint32_t compareMask) {
+    if (!check_recording(commandBuffer, "vkCmdSetStencilCompareMask")) return;
+    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilCompareMask"))
+        return;
+    commandBuffer->dyn_stencil_compare_mask = compareMask;
+    commandBuffer->dyn_has_stencil_compare_mask = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer,
+                         VkStencilFaceFlags faceMask, uint32_t writeMask) {
+    if (!check_recording(commandBuffer, "vkCmdSetStencilWriteMask")) return;
+    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilWriteMask")) return;
+    commandBuffer->dyn_stencil_write_mask = writeMask;
+    commandBuffer->dyn_has_stencil_write_mask = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetStencilReference(VkCommandBuffer commandBuffer,
+                         VkStencilFaceFlags faceMask, uint32_t reference) {
+    if (!check_recording(commandBuffer, "vkCmdSetStencilReference")) return;
+    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilReference")) return;
+    commandBuffer->dyn_stencil_reference = reference;
+    commandBuffer->dyn_has_stencil_reference = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetDepthBoundsTestEnable(VkCommandBuffer commandBuffer,
+                              VkBool32 depthBoundsTestEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthBoundsTestEnable"))
+        return;
+    commandBuffer->dyn_depth_bounds_test =
+        depthBoundsTestEnable != VK_FALSE;
+    commandBuffer->dyn_has_depth_bounds_test = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetDepthBounds(VkCommandBuffer commandBuffer, float minDepthBounds,
+                    float maxDepthBounds) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthBounds")) return;
+    if (!std::isfinite(minDepthBounds) || !std::isfinite(maxDepthBounds) ||
+        minDepthBounds < 0.0f || maxDepthBounds > 1.0f ||
+        minDepthBounds > maxDepthBounds) {
+        ICD_ERROR("vkCmdSetDepthBounds: bounds must satisfy 0 <= min <= max "
+                  "<= 1 and be finite");
+        return;
+    }
+    commandBuffer->dyn_depth_bounds_min = minDepthBounds;
+    commandBuffer->dyn_depth_bounds_max = maxDepthBounds;
+    commandBuffer->dyn_has_depth_bounds = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetDepthBiasEnable(VkCommandBuffer commandBuffer,
+                        VkBool32 depthBiasEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthBiasEnable")) return;
+    commandBuffer->dyn_depth_bias_enable = depthBiasEnable != VK_FALSE;
+    commandBuffer->dyn_has_depth_bias_enable = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
+                  float depthBiasClamp, float depthBiasSlopeFactor) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthBias")) return;
+    const double c = static_cast<double>(depthBiasConstantFactor);
+    if (!std::isfinite(depthBiasConstantFactor) ||
+        !std::isfinite(depthBiasClamp) ||
+        !std::isfinite(depthBiasSlopeFactor) ||
+        depthBiasSlopeFactor != 0.0f || depthBiasClamp != 0.0f ||
+        c < -2147483648.0 || c > 2147483647.0) {
+        ICD_ERROR("vkCmdSetDepthBias: bounded constant bias only (finite "
+                  "constant factor, slopeFactor 0, clamp 0)");
+        return;
+    }
+    commandBuffer->dyn_depth_bias_constant = depthBiasConstantFactor;
+    commandBuffer->dyn_has_depth_bias = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetPrimitiveTopology(VkCommandBuffer commandBuffer,
+                          VkPrimitiveTopology primitiveTopology) {
+    if (!check_recording(commandBuffer, "vkCmdSetPrimitiveTopology")) return;
+    if (!supported_topology(primitiveTopology)) {
+        ICD_ERROR("vkCmdSetPrimitiveTopology: topology %d is outside the "
+                  "supported list/strip/fan/point/line/adjacency set",
+                  static_cast<int>(primitiveTopology));
+        return;
+    }
+    commandBuffer->dyn_topology = primitiveTopology;
+    commandBuffer->dyn_has_topology = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetPrimitiveRestartEnable(VkCommandBuffer commandBuffer,
+                               VkBool32 primitiveRestartEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetPrimitiveRestartEnable"))
+        return;
+    commandBuffer->dyn_primitive_restart =
+        primitiveRestartEnable != VK_FALSE;
+    commandBuffer->dyn_has_primitive_restart = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer,
+                          uint32_t viewportCount,
+                          const VkViewport* pViewports) {
+    if (!check_recording(commandBuffer, "vkCmdSetViewportWithCount")) return;
+    if (viewportCount != 1 || !pViewports) {
+        ICD_ERROR("vkCmdSetViewportWithCount: exactly one viewport is "
+                  "required (count=%u)", viewportCount);
+        return;
+    }
+    const VkViewport& vp = pViewports[0];
+    if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+        !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+        !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
+        ICD_ERROR("vkCmdSetViewportWithCount: viewport must have a positive "
+                  "finite extent and finite depth range");
+        return;
+    }
+    commandBuffer->dyn_viewport_count = vp;
+    commandBuffer->dyn_has_viewport_count = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissorCount,
+                         const VkRect2D* pScissors) {
+    if (!check_recording(commandBuffer, "vkCmdSetScissorWithCount")) return;
+    if (scissorCount != 1 || !pScissors) {
+        ICD_ERROR("vkCmdSetScissorWithCount: exactly one scissor is required "
+                  "(count=%u)", scissorCount);
+        return;
+    }
+    const VkRect2D& sc = pScissors[0];
+    if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+        sc.extent.height == 0) {
+        ICD_ERROR("vkCmdSetScissorWithCount: scissor must be a non-empty "
+                  "rectangle");
+        return;
+    }
+    commandBuffer->dyn_scissor_count = sc;
+    commandBuffer->dyn_has_scissor_count = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
+                        uint32_t bindingCount, const VkBuffer* pBuffers,
+                        const VkDeviceSize* pOffsets,
+                        const VkDeviceSize* pSizes,
+                        const VkDeviceSize* pStrides) {
+    if (!check_recording(commandBuffer, "vkCmdBindVertexBuffers2")) return;
+    if (bindingCount > 0 && (!pBuffers || !pOffsets)) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: null buffer or offset array");
+        return;
+    }
+    if (pSizes) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: pSizes is not supported "
+                  "(robust vertex fetch is outside the subset)");
+        return;
+    }
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pBuffers[i]);
+        if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+            ICD_ERROR("vkCmdBindVertexBuffers2: binding %u is not a bound "
+                      "buffer", firstBinding + i);
+            return;
+        }
+        if (b->device != commandBuffer->device) {
+            ICD_ERROR("vkCmdBindVertexBuffers2: binding %u belongs to a "
+                      "different device", firstBinding + i);
+            return;
+        }
+        if (pStrides) {
+            if (pStrides[i] == 0 || pStrides[i] > 2048) {
+                ICD_ERROR("vkCmdBindVertexBuffers2: binding %u stride %llu "
+                          "is outside 1..2048", firstBinding + i,
+                          static_cast<unsigned long long>(pStrides[i]));
+                return;
+            }
+            commandBuffer->dyn_vertex_strides[firstBinding + i] =
+                static_cast<uint32_t>(pStrides[i]);
+        }
+        commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
+    }
+    if (pStrides) commandBuffer->dyn_has_vertex_strides = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(
