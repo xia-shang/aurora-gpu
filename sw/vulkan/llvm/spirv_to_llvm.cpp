@@ -140,6 +140,8 @@ enum SpvOp : uint16_t {
     OpLogicalNotEqual = 165,
     OpLogicalOr = 166,
     OpLogicalAnd = 167,
+    OpAll = 154,
+    OpAny = 155,
     OpLogicalNot = 168,
     OpSelect = 169,
     OpIEqual = 170,
@@ -430,6 +432,7 @@ struct Constant {
 struct Decoration {
     bool has_binding = false, has_set = false, has_builtin = false;
     bool has_location = false, has_stride = false, block = false;
+    bool buffer_block = false;
     bool has_flat = false, has_noperspective = false, has_centroid = false,
          has_sample = false;
     bool has_input_attachment_index = false;
@@ -1377,8 +1380,8 @@ private:
         const uint32_t dec = a[1];
         Decoration& d = decorations_[target];
         switch (dec) {
-            case DecBlock:
-            case DecBufferBlock: d.block = true; break;
+            case DecBlock: d.block = true; break;
+            case DecBufferBlock: d.buffer_block = true; break;
             case DecArrayStride:
                 d.has_stride = true;
                 d.array_stride = a.size() >= 3 ? a[2] : 0;
@@ -1436,6 +1439,20 @@ private:
         for (int depth = 0; depth < 4; ++depth) {
             auto dit = decorations_.find(id);
             if (dit != decorations_.end() && dit->second.block) return true;
+            const Type* t = type_of(id);
+            if (!t || (t->kind != Type::Array &&
+                       t->kind != Type::RuntimeArray))
+                return false;
+            id = t->elem;
+        }
+        return false;
+    }
+    bool has_buffer_block_decoration(uint32_t type_id) const {
+        uint32_t id = type_id;
+        for (int depth = 0; depth < 4; ++depth) {
+            auto dit = decorations_.find(id);
+            if (dit != decorations_.end() && dit->second.buffer_block)
+                return true;
             const Type* t = type_of(id);
             if (!t || (t->kind != Type::Array &&
                        t->kind != Type::RuntimeArray))
@@ -1682,6 +1699,19 @@ private:
                 return fail(error,
                             "row-major matrix layout (RowMajor) is not "
                             "supported; declare the block column-major");
+        }
+        // SPIR-V 1.0 glslang emits GLSL `buffer` blocks with the Uniform
+        // storage class and a BufferBlock decoration; normalize them to
+        // StorageBuffer so writes/atomics are allowed and descriptors are
+        // bound as SSBOs.
+        for (auto& kv : variables_) {
+            Variable& v = kv.second;
+            if (v.storage == StorageUniform) {
+                const Type* vt = type_of(v.type);
+                if (vt && vt->kind == Type::Pointer &&
+                    has_buffer_block_decoration(vt->elem))
+                    v.storage = StorageStorageBuffer;
+            }
         }
         if (!assign_bindings(error)) return false;
 
@@ -7157,10 +7187,33 @@ private:
                 case OpBitwiseAnd: iop = "and"; break;
                 case OpBitwiseOr: iop = "or"; break;
                 case OpBitwiseXor: iop = "xor"; break;
-                case OpUDiv: case OpSDiv:
-                case OpUMod: case OpSRem: case OpSMod: case OpFRem:
-                    return fail(error, "integer division/remainder has no "
-                                       "AISA v1 instruction; rewrite the shader");
+                case OpUDiv: case OpSDiv: case OpUMod: case OpSRem: {
+                    const bool signed_op =
+                        op == OpSDiv || op == OpSRem;
+                    const char* ext = signed_op ? "sext" : "zext";
+                    const std::string a64 = tmp_expr(
+                        std::string(ext) + " i32 " + a.text + " to i64");
+                    const std::string b64 = tmp_expr(
+                        std::string(ext) + " i32 " + b.text + " to i64");
+                    const bool quotient = op == OpUDiv || op == OpSDiv;
+                    const char* iop64 = quotient
+                        ? (signed_op ? "sdiv" : "udiv")
+                        : (signed_op ? "srem" : "urem");
+                    const std::string r64 = tmp_expr(
+                        std::string(iop64) + " i64 " + a64 + ", " + b64);
+                    const std::string r32 =
+                        tmp_expr("trunc i64 " + r64 + " to i32");
+                    Emitted e;
+                    e.ty = "i32";
+                    e.uniform = a.uniform && b.uniform;
+                    e.text = r32;
+                    *out = e;
+                    return true;
+                }
+                case OpSMod: case OpFRem:
+                    return fail(error, "integer signed-modulo/float "
+                                       "remainder has no AISA v1 instruction; "
+                                       "rewrite the shader");
                 default:
                     return fail(error, "unsupported arithmetic opcode " +
                                            std::to_string(op));
@@ -7291,28 +7344,54 @@ private:
                 return fail(error, "unsupported comparison opcode " +
                                        std::to_string(ins.op));
         }
-        if (a.is_vector() || b.is_vector())
-            return fail(error, "vector comparisons are not supported");
-        if (a.ty == "i64" || b.ty == "i64") {
-            if (a.ty != "i64" || b.ty != "i64" || is_float)
+        auto scalar_compare = [&](const Emitted& ca, const Emitted& cb,
+                                  Emitted* out) -> bool {
+            if (ca.ty == "i64" || cb.ty == "i64") {
+                if (ca.ty != "i64" || cb.ty != "i64" || is_float)
+                    return fail(error,
+                                "64-bit integer comparisons require both "
+                                "operands to be 64-bit integers");
+            }
+            std::string at = ca.text, bt = cb.text;
+            std::string aty = ca.ty;
+            if (is_float && aty == "i16") {
+                at = tmp_expr("call float @aurora.f16_to_f32(i16 " +
+                              ca.text + ")");
+                bt = tmp_expr("call float @aurora.f16_to_f32(i16 " +
+                              cb.text + ")");
+                aty = "float";
+            }
+            const std::string expr =
+                std::string(is_float ? "fcmp " : "icmp ") + pred + " " + aty +
+                " " + at + ", " + bt;
+            Emitted e;
+            e.ty = "i1";
+            e.uniform = ca.uniform && cb.uniform;
+            e.text = tmp_expr(expr);
+            *out = e;
+            return true;
+        };
+        if (a.is_vector() || b.is_vector()) {
+            if (!a.is_vector() || !b.is_vector() || a.count() != b.count())
                 return fail(error,
-                            "64-bit integer comparisons require both operands "
-                            "to be 64-bit integers");
+                            "vector comparison requires equal vector sizes");
+            Emitted out;
+            out.ty = "i1";
+            out.uniform = a.uniform && b.uniform;
+            for (uint32_t c = 0; c < a.count(); ++c) {
+                Emitted ce;
+                if (!scalar_compare(a.comp(c), b.comp(c), &ce))
+                    return false;
+                out.comps.push_back(ce);
+                out.uniform = out.uniform && ce.uniform;
+            }
+            values_[result_id] = out;
+            return true;
         }
-        std::string at = a.text, bt = b.text;
-        std::string aty = a.ty;
-        if (is_float && aty == "i16") {
-            at = tmp_expr("call float @aurora.f16_to_f32(i16 " + a.text + ")");
-            bt = tmp_expr("call float @aurora.f16_to_f32(i16 " + b.text + ")");
-            aty = "float";
-        }
-        const std::string expr =
-            std::string(is_float ? "fcmp " : "icmp ") + pred + " " + aty +
-            " " + at + ", " + bt;
         Emitted e;
-        e.ty = "i1";
-        e.uniform = a.uniform && b.uniform;
-        return emit_value(result_id, "i1", expr, e.uniform, &e);
+        if (!scalar_compare(a, b, &e)) return false;
+        values_[result_id] = e;
+        return true;
     }
 
     bool select(const Insn& ins, std::string* error) {
@@ -11019,10 +11098,73 @@ private:
             case OpBitwiseOr:
             case OpBitwiseXor:
                 return binary(ins, error);
+            case OpAll:
+            case OpAny: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpAll/OpAny");
+                Emitted v;
+                if (!operand(ins.args[2], &v, error)) return false;
+                if (!v.is_vector())
+                    return fail(error, "OpAll/OpAny requires a bool vector");
+                const char* lop = ins.op == OpAll ? "and" : "or";
+                std::string acc = v.comp(0).text;
+                for (uint32_t c = 1; c < v.count(); ++c)
+                    acc = tmp_expr(std::string(lop) + " i1 " + acc + ", " +
+                                   v.comp(c).text);
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = v.uniform;
+                e.text = acc;
+                values_[ins.args[1]] = e;
+                return true;
+            }
             case OpLogicalAnd:
             case OpLogicalOr:
-                return fail(error, "logical arithmetic on bool values is not "
-                                   "supported");
+            case OpLogicalEqual:
+            case OpLogicalNotEqual: {
+                if (ins.args.size() < 4)
+                    return fail(error, "malformed logical binary op");
+                Emitted a, b;
+                if (!operand(ins.args[2], &a, error) ||
+                    !operand(ins.args[3], &b, error))
+                    return false;
+                auto emit_bool_bin = [&](const Emitted& ca, const Emitted& cb,
+                                         Emitted* out) -> bool {
+                    std::string expr;
+                    if (ins.op == OpLogicalAnd)
+                        expr = "and i1 " + ca.text + ", " + cb.text;
+                    else if (ins.op == OpLogicalOr)
+                        expr = "or i1 " + ca.text + ", " + cb.text;
+                    else
+                        expr = std::string("icmp ") +
+                               (ins.op == OpLogicalEqual ? "eq" : "ne") +
+                               " i1 " + ca.text + ", " + cb.text;
+                    out->ty = "i1";
+                    out->uniform = ca.uniform && cb.uniform;
+                    out->text = tmp_expr(expr);
+                    return true;
+                };
+                Emitted out;
+                if (a.is_vector() || b.is_vector()) {
+                    if (!a.is_vector() || !b.is_vector() ||
+                        a.count() != b.count())
+                        return fail(error,
+                                    "logical vector operands need equal size");
+                    out.ty = "i1";
+                    out.uniform = a.uniform && b.uniform;
+                    for (uint32_t c = 0; c < a.count(); ++c) {
+                        Emitted ce;
+                        if (!emit_bool_bin(a.comp(c), b.comp(c), &ce))
+                            return false;
+                        out.comps.push_back(ce);
+                        out.uniform = out.uniform && ce.uniform;
+                    }
+                } else if (!emit_bool_bin(a, b, &out)) {
+                    return false;
+                }
+                values_[ins.args[1]] = out;
+                return true;
+            }
             case OpBitFieldInsert:
             case OpBitFieldSExtract:
             case OpBitFieldUExtract:
@@ -11062,11 +11204,33 @@ private:
                 values_[ins.args[1]] = e;
                 return true;
             }
-            case OpLogicalNot:
-                return fail(error, "OpLogicalNot is not supported");
-            case OpLogicalEqual:
-            case OpLogicalNotEqual:
-                return fail(error, "logical equality is not supported");
+            case OpLogicalNot: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpLogicalNot");
+                Emitted a;
+                if (!operand(ins.args[2], &a, error)) return false;
+                if (a.is_vector()) {
+                    Emitted out;
+                    out.ty = "i1";
+                    out.uniform = a.uniform;
+                    for (uint32_t c = 0; c < a.count(); ++c) {
+                        Emitted ce;
+                        ce.ty = "i1";
+                        ce.uniform = a.comp(c).uniform;
+                        ce.text = tmp_expr("xor i1 " + a.comp(c).text +
+                                           ", true");
+                        out.comps.push_back(ce);
+                    }
+                    values_[ins.args[1]] = out;
+                    return true;
+                }
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = a.uniform;
+                e.text = tmp_expr("xor i1 " + a.text + ", true");
+                values_[ins.args[1]] = e;
+                return true;
+            }
             case OpIEqual:
             case OpINotEqual:
             case OpUGreaterThan:

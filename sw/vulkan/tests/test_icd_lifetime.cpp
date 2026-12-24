@@ -82,7 +82,7 @@ int main() {
     VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
     EXPECT(dev != VK_NULL_HANDLE, "device created");
 
-    // Unsupported image path fails loudly.
+    // Optimal tiling is accepted as an alias of the linear device layout.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -95,10 +95,9 @@ int main() {
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(dev, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "vkCreateImage rejects optimal tiling with "
-               "VK_ERROR_FEATURE_NOT_PRESENT");
+        EXPECT(vkCreateImage(dev, &ii, nullptr, &img) == VK_SUCCESS,
+               "vkCreateImage accepts optimal tiling");
+        if (img) vkDestroyImage(dev, img, nullptr);
     }
 
     // Requesting an unimplemented optional feature is rejected explicitly

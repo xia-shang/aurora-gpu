@@ -607,6 +607,8 @@ struct Cmd {
         CopyQueryPoolResults,
         BeginConditionalRendering,
         EndConditionalRendering,
+        SetEvent,
+        ResetEvent,
         ExecuteCommands,
         NextSubpass,
     } kind = Kind::Dispatch;
@@ -742,6 +744,8 @@ struct Cmd {
     VkBuffer_T* cond_buffer = nullptr;
     uint64_t cond_offset = 0;
     bool cond_inverted = false;
+    // Event commands recorded in the command buffer.
+    VkEvent_T* event = nullptr;
     // G6.9g render-pass secondary command buffers executed in order.
     std::vector<VkCommandBuffer_T*> secondary_cmds;
 };
@@ -2856,6 +2860,15 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdUpdateBuffer),
     AURORA_FN(vkCmdPipelineBarrier),
     AURORA_FN(vkCmdPipelineBarrier2),
+    AURORA_FN(vkCmdSetEvent),
+    AURORA_FN(vkCmdResetEvent),
+    AURORA_FN(vkCmdWaitEvents),
+    AURORA_FN(vkCmdSetEvent2),
+    AURORA_FN(vkCmdResetEvent2),
+    AURORA_FN(vkCmdWaitEvents2),
+    AURORA_FN(vkCmdSetEvent2KHR),
+    AURORA_FN(vkCmdResetEvent2KHR),
+    AURORA_FN(vkCmdWaitEvents2KHR),
     AURORA_FN(vkCreateFence),
     AURORA_FN(vkDestroyFence),
     AURORA_FN(vkGetFenceStatus),
@@ -9474,6 +9487,14 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     gpu_event("Barrier", start, aurora::trace::Args());
                 }
                 break;
+            case Cmd::Kind::SetEvent:
+                if (c.event && is_obj(&c.event->h, ObjType::Event))
+                    c.event->signaled = true;
+                break;
+            case Cmd::Kind::ResetEvent:
+                if (c.event && is_obj(&c.event->h, ObjType::Event))
+                    c.event->signaled = false;
+                break;
             case Cmd::Kind::Dispatch: {
                 if (cond_skip) break;
                 const uint64_t start = gpu_start();
@@ -10773,15 +10794,34 @@ vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
     return VK_SUCCESS;
 }
 
+const ExtEntry kInstanceExtensions[] = {
+    // Core Vulkan 1.1 functionality exposed under its promoted extension
+    // name for applications/CTS builds that still query it.
+    {"VK_KHR_get_physical_device_properties2", 2},
+};
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkEnumerateInstanceExtensionProperties(const char* pLayerName,
                                        uint32_t* pPropertyCount,
                                        VkExtensionProperties* pProperties) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    *pPropertyCount = 0;
-    (void)pProperties;
-    return VK_SUCCESS;
+    const uint32_t count =
+        sizeof(kInstanceExtensions) / sizeof(kInstanceExtensions[0]);
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t n = *pPropertyCount < count ? *pPropertyCount : count;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        std::snprintf(pProperties[i].extensionName,
+                      sizeof pProperties[i].extensionName, "%s",
+                      kInstanceExtensions[i].name);
+        pProperties[i].specVersion = kInstanceExtensions[i].spec_version;
+    }
+    *pPropertyCount = n;
+    return n < count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -10817,9 +10857,15 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
-        ICD_ERROR("vkCreateInstance: instance extension '%s' is not supported",
-                  pCreateInfo->ppEnabledExtensionNames[i]);
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+        const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+        bool known = false;
+        for (const ExtEntry& e : kInstanceExtensions)
+            if (std::strcmp(name, e.name) == 0) known = true;
+        if (!known) {
+            ICD_ERROR("vkCreateInstance: instance extension '%s' is not "
+                      "supported", name);
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
     }
     uint32_t requested = VK_API_VERSION_1_0;
     if (pCreateInfo->pApplicationInfo &&
@@ -10932,6 +10978,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             pFormatProperties->linearTilingFeatures |=
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         }
+        pFormatProperties->optimalTilingFeatures =
+            pFormatProperties->linearTilingFeatures;
         return;
     }
     if (is_shadow_sample_format(format)) {
@@ -10977,13 +11025,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     } else {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     }
-    pFormatProperties->optimalTilingFeatures = 0;
+    pFormatProperties->optimalTilingFeatures =
+        pFormatProperties->linearTilingFeatures;
     pFormatProperties->bufferFeatures = 0;
 }
 
@@ -11000,7 +11052,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
     if (!is_supported_image_format(format) ||
         (type != VK_IMAGE_TYPE_2D && type != VK_IMAGE_TYPE_3D) ||
-        tiling != VK_IMAGE_TILING_LINEAR ||
+        (tiling != VK_IMAGE_TILING_LINEAR &&
+         tiling != VK_IMAGE_TILING_OPTIMAL) ||
         !is_supported_image_usage(format, usage) ||
         (flags & ~allowed_flags) != 0) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
@@ -12133,6 +12186,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 // The bounded 2D nearest ASTC HDR RGBA16F subset is
                 // implemented on both backends; the feature bit is supported.
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
+                if (f->multiDraw) {
+                    bool enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_multi_draw") == 0)
+                            enabled = true;
+                    if (!enabled) {
+                        ICD_ERROR("vkCreateDevice: multiDraw requires the "
+                                  "VK_EXT_multi_draw extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceConditionalRenderingFeaturesEXT*>(s);
@@ -13197,8 +13268,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->samples));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR) {
-        ICD_ERROR("vkCreateImage: only VK_IMAGE_TILING_LINEAR is supported");
+    if (pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR &&
+        pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL) {
+        ICD_ERROR("vkCreateImage: tiling %d is not supported",
+                  static_cast<int>(pCreateInfo->tiling));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
@@ -13594,11 +13667,18 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         }
     }
     const VkComponentMapping& cm = pCreateInfo->components;
-    if (cm.r != VK_COMPONENT_SWIZZLE_IDENTITY ||
-        cm.g != VK_COMPONENT_SWIZZLE_IDENTITY ||
-        cm.b != VK_COMPONENT_SWIZZLE_IDENTITY ||
-        cm.a != VK_COMPONENT_SWIZZLE_IDENTITY) {
-        ICD_ERROR("vkCreateImageView: component swizzles are not supported");
+    const bool identity_or_rgba =
+        (cm.r == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         cm.r == VK_COMPONENT_SWIZZLE_R) &&
+        (cm.g == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         cm.g == VK_COMPONENT_SWIZZLE_G) &&
+        (cm.b == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         cm.b == VK_COMPONENT_SWIZZLE_B) &&
+        (cm.a == VK_COMPONENT_SWIZZLE_IDENTITY ||
+         cm.a == VK_COMPONENT_SWIZZLE_A);
+    if (!identity_or_rgba) {
+        ICD_ERROR("vkCreateImageView: component swizzles other than identity/"
+                  "RGBA mapping are not supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImageView_T* v = new_obj<VkImageView_T>();
@@ -13826,12 +13906,8 @@ static VkResult create_render_pass_impl(
                       static_cast<int>(ca.storeOp), i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (ca.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
-            ca.stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: colour attachment %u has no "
-                      "stencil aspect; stencil ops must be DONT_CARE", i);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+        // Stencil load/store ops are ignored for colour formats (Vulkan
+        // spec); dEQP commonly fills LOAD/STORE even on RGBA8 attachments.
         if (!is_supported_color_layout(ca.initialLayout) ||
             !is_supported_color_layout(ca.finalLayout)) {
             ICD_ERROR("vkCreateRenderPass: colour attachment %u layouts %d -> "
@@ -13898,13 +13974,9 @@ static VkResult create_render_pass_impl(
                           static_cast<int>(depth_att->stencilStoreOp));
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-        } else if (depth_att->stencilLoadOp !=
-                       VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
-                   depth_att->stencilStoreOp !=
-                       VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: the depth attachment has no "
-                      "stencil aspect; stencil ops must be DONT_CARE");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        } else {
+            // Stencil load/store ops are ignored when the depth format has no
+            // stencil aspect.
         }
         if (!is_supported_depth_layout(depth_att->initialLayout) ||
             !is_supported_depth_layout(depth_att->finalLayout)) {
@@ -14057,7 +14129,8 @@ static VkResult create_render_pass_impl(
         for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i) {
             const VkAttachmentReference& r = sp.pColorAttachments[i];
             if (r.attachment >= color_count ||
-                r.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                (r.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                 r.layout != VK_IMAGE_LAYOUT_GENERAL)) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u colour reference %u "
                           "must point at colour attachment 0..%u with "
                           "COLOR_ATTACHMENT_OPTIMAL layout (got %u/%d)",
@@ -14076,25 +14149,29 @@ static VkResult create_render_pass_impl(
         }
         if (sp.pDepthStencilAttachment) {
             const VkAttachmentReference& dr = *sp.pDepthStencilAttachment;
-            if (!has_depth) {
+            if (dr.attachment == VK_ATTACHMENT_UNUSED) {
+                // VK_ATTACHMENT_UNUSED is a legal "no depth/stencil
+                // attachment for this subpass" reference.
+            } else if (!has_depth) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u references a depth "
                           "attachment but the render pass has none", s);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if (dr.attachment != depth_index ||
-                dr.layout !=
-                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+            } else if (dr.attachment != depth_index ||
+                (dr.layout !=
+                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
+                 dr.layout != VK_IMAGE_LAYOUT_GENERAL)) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u depth reference must "
                           "use attachment index %u with "
                           "DEPTH_STENCIL_ATTACHMENT_OPTIMAL layout (got %u/%d)",
                           s, depth_index, dr.attachment,
                           static_cast<int>(dr.layout));
                 return VK_ERROR_FEATURE_NOT_PRESENT;
+            } else {
+                sub.has_depth = true;
+                sub.depth = dr;
+                used_att[depth_index] = 1;
+                any_depth_ref = true;
             }
-            sub.has_depth = true;
-            sub.depth = dr;
-            used_att[depth_index] = 1;
-            any_depth_ref = true;
         }
         if (sp.pResolveAttachments) {
             if (s + 1 != subpass_count || !has_resolve) {
@@ -15131,10 +15208,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                 free_obj(l);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+        const VkShaderStageFlags supported_stages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_COMPUTE_BIT;
         if (b.stageFlags == 0 ||
-            (b.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT |
-                              VK_SHADER_STAGE_FRAGMENT_BIT |
-                              VK_SHADER_STAGE_COMPUTE_BIT)) != 0) {
+            ((b.stageFlags & ~supported_stages) != 0 &&
+             b.stageFlags != VK_SHADER_STAGE_ALL)) {
             ICD_ERROR("vkCreateDescriptorSetLayout: binding %u has "
                       "unsupported stageFlags 0x%x", b.binding,
                       static_cast<unsigned>(b.stageFlags));
@@ -15828,13 +15907,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
     }
     for (uint32_t i = 0; i < pCreateInfo->pushConstantRangeCount; ++i) {
         const VkPushConstantRange& r = pCreateInfo->pPushConstantRanges[i];
+        const VkShaderStageFlags supported_stages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_COMPUTE_BIT;
         if (r.stageFlags == 0 ||
-            (r.stageFlags & ~(VK_SHADER_STAGE_VERTEX_BIT |
-                              VK_SHADER_STAGE_FRAGMENT_BIT |
-                              VK_SHADER_STAGE_COMPUTE_BIT)) != 0) {
+            ((r.stageFlags & ~supported_stages) != 0 &&
+             r.stageFlags != VK_SHADER_STAGE_ALL)) {
             ICD_ERROR("vkCreatePipelineLayout: push constant range %u has "
-                      "unsupported stageFlags 0x%x (vertex/fragment/compute "
-                      "only)", i, static_cast<unsigned>(r.stageFlags));
+                      "unsupported stageFlags 0x%x", i,
+                      static_cast<unsigned>(r.stageFlags));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -23091,6 +23172,126 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
     Cmd c;
     c.kind = Cmd::Kind::Barrier;
     commandBuffer->cmds.push_back(std::move(c));
+}
+
+namespace {
+VkEvent_T* validate_event_for_command(VkCommandBuffer commandBuffer,
+                                      VkEvent event, const char* who) {
+    if (!check_recording(commandBuffer, who)) return nullptr;
+    if (reject_secondary_command(commandBuffer, who)) return nullptr;
+    VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
+    if (!is_obj(&e->h, ObjType::Event) ||
+        e->device != reinterpret_cast<VkDevice_T*>(commandBuffer->device)) {
+        ICD_ERROR("%s: invalid VkEvent handle", who);
+        return nullptr;
+    }
+    return e;
+}
+}  // namespace
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent(
+    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
+    (void)stageMask;
+    VkEvent_T* e = validate_event_for_command(commandBuffer, event,
+                                              "vkCmdSetEvent");
+    if (!e) return;
+    Cmd c;
+    c.kind = Cmd::Kind::SetEvent;
+    c.event = e;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(
+    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
+    (void)stageMask;
+    VkEvent_T* e = validate_event_for_command(commandBuffer, event,
+                                              "vkCmdResetEvent");
+    if (!e) return;
+    Cmd c;
+    c.kind = Cmd::Kind::ResetEvent;
+    c.event = e;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2(
+    VkCommandBuffer commandBuffer, VkEvent event,
+    const VkDependencyInfo* pDependencyInfo) {
+    if (!pDependencyInfo) {
+        ICD_ERROR("vkCmdSetEvent2: null pDependencyInfo");
+        return;
+    }
+    vkCmdSetEvent(commandBuffer, event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2KHR(
+    VkCommandBuffer commandBuffer, VkEvent event,
+    const VkDependencyInfo* pDependencyInfo) {
+    vkCmdSetEvent2(commandBuffer, event, pDependencyInfo);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2(
+    VkCommandBuffer commandBuffer, VkEvent event,
+    VkPipelineStageFlags2 stageMask) {
+    (void)stageMask;
+    vkCmdResetEvent(commandBuffer, event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2KHR(
+    VkCommandBuffer commandBuffer, VkEvent event,
+    VkPipelineStageFlags2 stageMask) {
+    vkCmdResetEvent2(commandBuffer, event, stageMask);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(
+    VkCommandBuffer commandBuffer, uint32_t eventCount,
+    const VkEvent* pEvents, VkPipelineStageFlags srcStageMask,
+    VkPipelineStageFlags dstStageMask, uint32_t memoryBarrierCount,
+    const VkMemoryBarrier* pMemoryBarriers, uint32_t bufferMemoryBarrierCount,
+    const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+    uint32_t imageMemoryBarrierCount,
+    const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    (void)srcStageMask;
+    (void)dstStageMask;
+    if (eventCount > 0 && !pEvents) {
+        ICD_ERROR("vkCmdWaitEvents: null event array");
+        return;
+    }
+    for (uint32_t i = 0; i < eventCount; ++i)
+        if (!validate_event_for_command(commandBuffer, pEvents[i],
+                                        "vkCmdWaitEvents"))
+            return;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
+                         memoryBarrierCount, pMemoryBarriers,
+                         bufferMemoryBarrierCount, pBufferMemoryBarriers,
+                         imageMemoryBarrierCount, pImageMemoryBarriers);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(
+    VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
+    const VkDependencyInfo* pDependencyInfos) {
+    if (eventCount > 0 && (!pEvents || !pDependencyInfos)) {
+        ICD_ERROR("vkCmdWaitEvents2: null event or dependency array");
+        return;
+    }
+    if (!check_recording(commandBuffer, "vkCmdWaitEvents2")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdWaitEvents2")) return;
+    for (uint32_t i = 0; i < eventCount; ++i) {
+        VkEvent_T* e = reinterpret_cast<VkEvent_T*>(pEvents[i]);
+        if (!is_obj(&e->h, ObjType::Event)) {
+            ICD_ERROR("vkCmdWaitEvents2: invalid event handle");
+            return;
+        }
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::Barrier;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2KHR(
+    VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
+    const VkDependencyInfo* pDependencyInfos) {
+    vkCmdWaitEvents2(commandBuffer, eventCount, pEvents, pDependencyInfos);
 }
 
 // ---------------------------------------------------------------------------

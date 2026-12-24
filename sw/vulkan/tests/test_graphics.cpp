@@ -5283,9 +5283,9 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "optimal tiling rejected");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "optimal tiling accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     // Unsupported format.
     {

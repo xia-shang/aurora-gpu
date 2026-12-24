@@ -861,6 +861,30 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
         return true;
     }
+    if (ty == "i32" &&
+        (op == "udiv" || op == "sdiv" || op == "urem" || op == "srem")) {
+        const bool signed_op = op == "sdiv" || op == "srem";
+        int ra = -1, rb = -1;
+        if (!reg_of(a, kScratchA, &ra) ||
+            !reg_of(b, kScratchB, &rb))
+            return false;
+        int pa = alloc_regs(2), pb = alloc_regs(2), pr = alloc_regs(2);
+        int out = alloc_regs(1);
+        if (pa < 0 || pb < 0 || pr < 0 || out < 0) return false;
+        b_.emit(aisa::make_sys_ext64(signed_op, pa, ra));
+        b_.emit(aisa::make_sys_ext64(signed_op, pb, rb));
+        const bool quotient = op == "udiv" || op == "sdiv";
+        const uint8_t wkind = quotient ? aisa::sys::WIDE_DIV
+                                       : aisa::sys::WIDE_REM;
+        b_.emit(aisa::make_sys_wide64(wkind, pr, pa, pb,
+                                      signed_op ? 0 : 1));
+        b_.emit(aisa::make_mov(out, pr));
+        free_regs(pa, 2);
+        free_regs(pb, 2);
+        free_regs(pr, 2);
+        vals_[lhs] = Val{Val::Reg, "i32", out, 1, 0, 0, 0};
+        return true;
+    }
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     if ((ty == "i8" || ty == "i16") && (op == "ashr" || op == "lshr")) {

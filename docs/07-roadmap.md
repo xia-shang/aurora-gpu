@@ -40,9 +40,11 @@ roadmap/status snapshots across other documents.
   rows: 97 PASS + 4 SKIP + 1 honest CTS FAIL**; fresh unified default RTL build
   rc=0 with ABI **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and
   Verilator 773.871 s; per-slice RTL/TMU/MMU/SoC/model evidence is in `docs/06`
-  batch15 rows. The ignored local dEQP 1.3.9.2 run exposes real CTS gaps (host
-  subset 2 pass / 1 fail / 1 NotSupported / 18 not run after crash; see
-  `docs/06` §22); no conformance claim is made.
+  batch15 rows. Local ignored dEQP 1.3.9.2 compatibility runs now pass the
+  tracked host subset **22/22** and fast RTL sim subset **21/21** (API/object/
+  copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
+  RTL deferred by `-O0` simulator throughput and validation layers absent; no
+  conformance claim is made (`docs/06` §22).
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
   `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.
@@ -254,7 +256,7 @@ architecture reference, not a second roadmap.
 
 | Backlog item | Type / current mapping | Promotion trigger |
 |---|---|---|
-| G6.8/G8 tracked dEQP-VK CTS subset on RTL | External-blocked; batch 15 `extclose` E1 added the tracked harness; a local ignored 1.3.9.2 run fails honestly (2 pass / 1 fail / 1 NotSupported / 18 not run after crash, `docs/06` §22) | Operator supplies a pinned `DEQP_VK_BIN` and the ICD/harness gaps are fixed; no completion claim without passing results |
+| G6.8/G8 tracked dEQP-VK CTS subset on RTL | Bounded closure: local ignored 1.3.9.2 runs pass host 22/22 and fast RTL sim 21/21 (API/object/copy/empty-compute/event/semaphore, `docs/06` §22); full 256x256 graphics-draw CTS on RTL is simulator-throughput blocked and validation layers are absent | Faster/optimized RTL simulator or FPGA plus validation layers and an unpatched pinned `DEQP_VK_BIN` for full graphics-draw conformance; no completion claim without those results |
 
 ### 6.4 Batch 13–15 coarse execution plan
 

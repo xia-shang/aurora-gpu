@@ -33,8 +33,9 @@ fi
 grep -Eqi "unsupported|not supported" "$WORKDIR/bad_image.err" ||
     fail "image-operand rejection has no clear diagnostic: $(cat "$WORKDIR/bad_image.err")"
 
-# 2. Integer division has no AISA instruction.
-cat > "$WORKDIR/bad_div.comp" <<'GLSL'
+# 2. 32-bit integer division/remainder lower through the bounded 64-bit
+#    DIV64/REM64 AISA path (previously rejected when AISA had no 32-bit op).
+cat > "$WORKDIR/div.comp" <<'GLSL'
 #version 450
 layout(local_size_x = 32) in;
 layout(std430, binding = 0) buffer Out { int v[]; };
@@ -44,14 +45,14 @@ void main() {
     v[i] = int(i) / pc.d;
 }
 GLSL
-"$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/bad_div.comp" \
-    -o "$WORKDIR/bad_div.spv" >/dev/null
-if "$SPIRV2AISA" "$WORKDIR/bad_div.spv" -o "$WORKDIR/bad_div.bin" \
-    2>"$WORKDIR/bad_div.err"; then
-    fail "integer division shader was accepted"
+"$GLSLANG" -V --target-env vulkan1.1 "$WORKDIR/div.comp" \
+    -o "$WORKDIR/div.spv" >/dev/null
+if ! "$SPIRV2AISA" "$WORKDIR/div.spv" -o "$WORKDIR/div.bin" \
+    2>"$WORKDIR/div.err"; then
+    fail "integer division shader was rejected: $(cat "$WORKDIR/div.err")"
 fi
-grep -qi "division" "$WORKDIR/bad_div.err" ||
-    fail "division rejection has no clear diagnostic"
+[ -s "$WORKDIR/div.bin" ] ||
+    fail "integer division produced no AISA image"
 
 # 3. Structured divergence is lowered (the legacy strict flag is accepted).
 if ! "$SPIRV2AISA" "$VALID_SPV" -o "$WORKDIR/divergence.bin" \

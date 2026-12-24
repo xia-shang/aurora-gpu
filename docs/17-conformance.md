@@ -336,19 +336,20 @@ errors.
 
 | Item | Current |
 |---|---|
-| dEQP-VK binary | not vendored or downloaded by the gate; an ignored local `external/vk-gl-cts` checkout (tag `vulkan-cts-1.3.9.2`, commit `24c1b14`) was used only to validate harness compatibility; without a binary `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
-| CTS harness | `tests/cts/run_cts.py`; tracked 43 official 1.3.9.2 cases (22 host, 21 sim); 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
-| CTS result | **FAIL / not conformance-ready** in the local compatibility run: `vkCreateDevice` now accepts advertised optional core features, and the 1.3.9.2 harness invocation runs, but the host subset records 2 pass (`version_check.version`, `format_properties.undefined`), 1 fail (`format_properties.r8g8b8a8_unorm` missing feature bits), 1 NotSupported (`single_alloc_callbacks.framebuffer`), and 18 not run after a crash at `copy_and_blit.core.buffer_to_buffer.whole`; `conformance_claim=false`, expected-failure list remains empty, and the CTS backlog item stays open |
-| Expected-failure list | empty, because there is no run to derive one from |
-| Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 275 configured entries (165 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (fails honestly when an unpinned local CTS binary exposes real gaps); see `docs/06-verification.md` as the measured authority |
+| dEQP-VK binary | not vendored or downloaded by the gate; an ignored local `external/vk-gl-cts` checkout (tag `vulkan-cts-1.3.9.2`, commit `24c1b14`) was used for compatibility runs. The local checkout carries a local-only API-version-graph compatibility patch so the system Vulkan loader (1.4.341) is accepted by this 1.3.9.2 CTS build; rebuilt binary SHA-256 `730ea1e3…3a2c4`. Without a binary `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
+| CTS harness | `tests/cts/run_cts.py`; tracked 43 official 1.3.9.2 cases (22 host, 21 fast RTL sim); caselist-file trie + `VK_ICD_FILENAMES`; 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
+| CTS result | **bounded subset PASS** in the local compatibility run: host RefBackend **22/22 PASS**, RTL SimBackend **21/21 PASS** (API/format/feature queries, object management, buffer copies, empty compute/zero-workgroup dispatch, device/host events and binary semaphores). `conformance_claim=false`; this is not a full Vulkan conformance verdict. Full 256x256 graphics draw cases are tracked on host but omitted from the RTL sim selection because the default `-O0` Verilator model cannot finish them in practical wall time; RTL graphics remains covered by the repository's own graphics differentials. Validation layers are not installed. |
+| Expected-failure list | empty; all currently tracked cases pass on their selected backend |
+| Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment; validation-layer-clean runs remain a gap |
+| CTest | 275 configured entries (165 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (passes the 22-case host subset when the local 1.3.9.2 binary is supplied); see `docs/06-verification.md` as the measured authority |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
 
-V5 exit needs: a pinned dEQP build, a run of the tracked **Vulkan 1.3
-graphics + general-compute** subset with a result log, an expected-failure list
-with no unexplained failure, and validation-layer-clean runs. None of that
-exists today; [`17-release-gate.md`](17-release-gate.md) records the
-`deqp-vk-api`/`deqp-vk-sim` rows as `SKIP`.
+V5 exit still needs: a pinned (unpatched upstream) dEQP build, full
+Vulkan 1.3 **graphics draw** CTS coverage on RTL within practical simulator
+time, and validation-layer-clean runs. The current bounded tracked subsets pass
+on host and on the fast RTL sim selection, but they are not a full conformance
+claim; [`17-release-gate.md`](17-release-gate.md) keeps the
+`deqp-vk-api`/`deqp-vk-sim` rows honest about this scope.

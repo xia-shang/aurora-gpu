@@ -3229,16 +3229,24 @@ void test_i64_alu() {
         CHECK(out64(8) == ~uint64_t{100}, "i64 wide IR not result");
     }
 
-    // Rejected cases stay loud: 32-bit division has no AISA v1 op and 64-bit
-    // shared-memory access is outside the RTL narrow-address subset.
+    // 32-bit division/remainder lower through the bounded 64-bit DIV64/REM64
+    // path; 64-bit shared-memory access remains outside the narrow-address
+    // subset and is tested below.
     const std::string div32_ir =
         "define void @main() {\n"
         "entry:\n"
         "  %q = udiv i32 4, 2\n"
+        "  %r = srem i32 7, 3\n"
         "  ret void\n"
         "}\n";
     br = aurora::llvm_backend::llvm_ir_to_aisa(div32_ir, {}, {}, 0);
-    CHECK(!br.ok, "32-bit LLVM IR division rejected");
+    CHECK(br.ok, ("32-bit LLVM IR division: " + br.error).c_str());
+    if (br.ok) {
+        CHECK(br.listing.find("DIV64") != std::string::npos,
+              "32-bit LLVM IR division emits DIV64");
+        CHECK(br.listing.find("REM64") != std::string::npos,
+              "32-bit LLVM IR remainder emits REM64");
+    }
     const std::string sh64_ir =
         "define void @main() {\n"
         "entry:\n"

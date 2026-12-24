@@ -930,11 +930,14 @@ bool test_format_matrix(Ctx& ctx) {
                          static_cast<int>(fmt),
                          static_cast<unsigned>(fp.linearTilingFeatures),
                          static_cast<unsigned>(want));
-        EXPECT(fp.optimalTilingFeatures == 0 && fp.bufferFeatures == 0,
-               (std::string(label) + " no optimal/buffer features").c_str());
+        EXPECT(fp.optimalTilingFeatures == want && fp.bufferFeatures == 0,
+               (std::string(label) + " optimal mirrors linear, no buffer features").c_str());
     };
     expect(VK_FORMAT_R8G8B8A8_UNORM,
-           kColorAttach | kTransfer | kSampled | kStorage | kLinear,
+           kColorAttach | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+               VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+               VK_FORMAT_FEATURE_BLIT_DST_BIT | kTransfer | kSampled |
+               kStorage | kLinear,
            "RGBA8_UNORM feature matrix");
     expect(VK_FORMAT_R8G8B8A8_SRGB,
            kColorAttach | kTransfer | kSampled | kLinear,
@@ -1056,8 +1059,8 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
            "1D query rejected");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-                 VK_IMAGE_TILING_OPTIMAL, sampled, 0, &ifp) != VK_SUCCESS,
-           "optimal tiling query rejected");
+                 VK_IMAGE_TILING_OPTIMAL, sampled, 0, &ifp) == VK_SUCCESS,
+           "optimal tiling query accepted");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, 0, 0, &ifp) != VK_SUCCESS,
            "zero usage query rejected");
@@ -1098,9 +1101,24 @@ bool test_create_negative_matrix(Ctx& ctx) {
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     fail("1D image rejected", VK_IMAGE_TYPE_1D, VK_FORMAT_R8G8B8A8_UNORM,
          8, 8, 1, 1, 1, one, 0, sampled);
-    fail("optimal tiling rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 1, one, 0, sampled,
-         VK_IMAGE_TILING_OPTIMAL);
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = one;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = sampled;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS, "optimal tiling accepted");
+    }
     fail("arrayLayers 0 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 0, one, 0, sampled);
     fail("arrayLayers 65 rejected", VK_IMAGE_TYPE_2D,

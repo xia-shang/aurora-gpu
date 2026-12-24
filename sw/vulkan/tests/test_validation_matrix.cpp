@@ -156,8 +156,8 @@ bool test_device_and_queries(Ctx& ctx) {
                 ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                 VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
                 &ifp),
-            VK_ERROR_FORMAT_NOT_SUPPORTED,
-            "optimal tiling image format query rejected");
+            VK_SUCCESS,
+            "optimal tiling image format query accepted");
         EXPECT_RESULT(
             vkGetPhysicalDeviceImageFormatProperties(
                 ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
@@ -337,9 +337,11 @@ bool test_buffer_image_sampler(Ctx& ctx) {
                       "unsupported image format rejected");
         i = ici;
         i.tiling = VK_IMAGE_TILING_OPTIMAL;
+        img = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "optimal image tiling rejected");
+                      VK_SUCCESS, "optimal image tiling accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        img = VK_NULL_HANDLE;
         i = ici;
         i.sharingMode = VK_SHARING_MODE_CONCURRENT;
         EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),

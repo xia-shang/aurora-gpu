@@ -333,7 +333,11 @@ def run_backend(deqp: Path, names: list[str], backend: str, out_dir: Path,
                 log.write(f"# {key}={env[key]}\n")
         log.write(f"# started: {started}\n\n")
         log.flush()
-        proc = subprocess.Popen(cmd, cwd=str(ROOT), env=env,
+        # dEQP resolves shader/test assets from ./vulkan/... relative to the
+        # process working directory; use the binary's directory when the
+        # built asset tree sits next to it, otherwise the repository root.
+        deqp_cwd = deqp.parent if (deqp.parent / "vulkan").is_dir() else ROOT
+        proc = subprocess.Popen(cmd, cwd=str(deqp_cwd), env=env,
                                 stdout=log, stderr=subprocess.STDOUT,
                                 text=True, start_new_session=True)
         try:
