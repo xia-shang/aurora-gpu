@@ -1,0 +1,88 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, r8ui) uniform uimage2D img_r8ui;
+layout(set = 0, binding = 1, r8i) uniform iimage2D img_r8i;
+layout(set = 0, binding = 2, r16ui) uniform uimage2D img_r16ui;
+layout(set = 0, binding = 3, r16i) uniform iimage2D img_r16i;
+layout(set = 0, binding = 4, r16f) uniform image2D img_r16f;
+layout(set = 0, binding = 5, rg16ui) uniform uimage2D img_rg16ui;
+layout(set = 0, binding = 6, rg16i) uniform iimage2D img_rg16i;
+layout(set = 0, binding = 7, rg16f) uniform image2D img_rg16f;
+layout(set = 0, binding = 8, std430) buffer Out { uint v[32 * 8 + 16]; } outb;
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int(lane & 7u), int(lane >> 3u));
+    {
+        uint a = imageLoad(img_r8ui, p).x;
+        imageStore(img_r8ui, p, uvec4(a + lane + 1u, 7, 8, 9));
+        outb.v[lane * 8u + 0u] = a;
+    }
+    {
+        int b = imageLoad(img_r8i, p).x;
+        imageStore(img_r8i, p, ivec4(b - int(lane) - 2, 7, 8, 9));
+        outb.v[lane * 8u + 1u] = uint(b);
+    }
+    {
+        uint c = imageLoad(img_r16ui, p).x;
+        imageStore(img_r16ui, p, uvec4(c + lane * 3u + 4u, 7, 8, 9));
+        outb.v[lane * 8u + 2u] = c;
+    }
+    {
+        int d = imageLoad(img_r16i, p).x;
+        imageStore(img_r16i, p, ivec4(d - int(lane) * 5 - 6, 7, 8, 9));
+        outb.v[lane * 8u + 3u] = uint(d);
+    }
+    {
+        float e = imageLoad(img_r16f, p).x;
+        imageStore(img_r16f, p, vec4(e + 0.5, 2.0, 3.0, 4.0));
+        outb.v[lane * 8u + 4u] = floatBitsToUint(e);
+    }
+    {
+        uvec2 f = imageLoad(img_rg16ui, p).xy;
+        imageStore(img_rg16ui, p, uvec4(f + uvec2(lane, 2u), 0, 1));
+        outb.v[lane * 8u + 5u] = f.x + (f.y << 16);
+    }
+    {
+        ivec2 g = imageLoad(img_rg16i, p).xy;
+        imageStore(img_rg16i, p, ivec4(g - ivec2(int(lane), 3), 0, 1));
+        outb.v[lane * 8u + 6u] = uint(g.x) + (uint(g.y) << 16);
+    }
+    {
+        vec2 h = imageLoad(img_rg16f, p).xy;
+        imageStore(img_rg16f, p, vec4(h + vec2(1.5, -2.25), 0, 1));
+        outb.v[lane * 8u + 7u] = floatBitsToUint(h.x) ^ floatBitsToUint(h.y);
+    }
+    if (lane == 0u) {
+        ivec2 q = ivec2(-1, -1);
+        uint xsum = 0;
+        uint asum = 0;
+        float fa = 0.0;
+        xsum += imageLoad(img_r8ui, q).x;
+        xsum += uint(imageLoad(img_r8i, q).x);
+        xsum += imageLoad(img_r16ui, q).x;
+        xsum += uint(imageLoad(img_r16i, q).x);
+        xsum += uint(imageLoad(img_r16f, q).x);
+        xsum += imageLoad(img_rg16ui, q).x;
+        xsum += uint(imageLoad(img_rg16i, q).x);
+        xsum += uint(imageLoad(img_rg16f, q).x);
+        asum += imageLoad(img_r8ui, q).w;
+        asum += uint(imageLoad(img_r8i, q).w);
+        asum += imageLoad(img_r16ui, q).w;
+        asum += uint(imageLoad(img_r16i, q).w);
+        fa += imageLoad(img_r16f, q).w;
+        asum += imageLoad(img_rg16ui, q).w;
+        asum += uint(imageLoad(img_rg16i, q).w);
+        fa += imageLoad(img_rg16f, q).w;
+        imageStore(img_r8ui, q, uvec4(9));
+        imageStore(img_r8i, q, ivec4(9));
+        imageStore(img_r16ui, q, uvec4(9));
+        imageStore(img_r16i, q, ivec4(9));
+        imageStore(img_r16f, q, vec4(9.0));
+        imageStore(img_rg16ui, q, uvec4(9));
+        imageStore(img_rg16i, q, ivec4(9));
+        imageStore(img_rg16f, q, vec4(9.0));
+        outb.v[256] = xsum;
+        outb.v[257] = asum;
+        outb.v[258] = floatBitsToUint(fa);
+    }
+}

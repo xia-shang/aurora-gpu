@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <sstream>
@@ -895,12 +896,8 @@ private:
             case OpSpecConstantTrue:
             case OpSpecConstantFalse:
             case OpSpecConstantComposite:
-                return handle_constant(op, a, error);
             case OpSpecConstantOp:
-                return fail(error,
-                            "OpSpecConstantOp is not supported (specialization "
-                            "constants are compiled at their default values; "
-                            "move arithmetic on them into the shader body)");
+                return handle_constant(op, a, error);
             case OpDecorate:
             case OpMemberDecorate:
                 return handle_decoration(op, a, error);
@@ -1072,9 +1069,276 @@ private:
         return true;
     }
 
+    bool handle_spec_constant_op(const std::vector<uint32_t>& a,
+                                 std::string* error) {
+        if (a.size() < 4)
+            return fail(error, "malformed OpSpecConstantOp");
+        const uint32_t result_type = a[0];
+        const uint32_t result_id = a[1];
+        const uint32_t opcode = a[2];
+        const Type* rt = type_of(result_type);
+        if (!rt)
+            return fail(error,
+                        "OpSpecConstantOp result type is unknown (id " +
+                            std::to_string(result_type) + ")");
+        const bool result_bool = rt->kind == Type::Bool;
+        const bool result_int = rt->kind == Type::Int &&
+                                (rt->width == 32 || rt->width == 64);
+        if (!result_bool && !result_int)
+            return fail(error,
+                        "OpSpecConstantOp supports scalar 32/64-bit integer "
+                        "and boolean result types only");
+        auto const_scalar = [&](uint32_t id, uint64_t* value,
+                                const Type** ty_out) -> bool {
+            auto cit = constants_.find(id);
+            if (cit == constants_.end() || cit->second.composite ||
+                cit->second.words.empty())
+                return false;
+            const Constant& c = cit->second;
+            const Type* t = type_of(c.type);
+            if (!t) return false;
+            uint64_t v = 0;
+            if (t->kind == Type::Bool) {
+                v = c.words[0] & 1u;
+            } else if (t->kind == Type::Int &&
+                       (t->width == 32 || t->width == 64)) {
+                v = c.words[0];
+                if (t->width == 64) {
+                    if (c.words.size() < 2) return false;
+                    v |= static_cast<uint64_t>(c.words[1]) << 32;
+                }
+                if (t->width == 32) v &= 0xFFFFFFFFull;
+            } else {
+                return false;
+            }
+            *value = v;
+            if (ty_out) *ty_out = t;
+            return true;
+        };
+        auto operand = [&](size_t idx, uint64_t* value, const Type** ty,
+                           uint32_t* width) -> bool {
+            if (3 + idx >= a.size())
+                return fail(error, "OpSpecConstantOp is missing operand " +
+                                       std::to_string(idx));
+            const uint32_t id = a[3 + idx];
+            if (!const_scalar(id, value, ty))
+                return fail(error,
+                            "OpSpecConstantOp operand %" + std::to_string(id) +
+                                " is not a scalar 32/64-bit integer/boolean "
+                                "constant");
+            *width = ((*ty)->kind == Type::Bool) ? 1u : (*ty)->width;
+            return true;
+        };
+        auto mask_for = [](uint32_t bits) -> uint64_t {
+            return bits == 64 ? ~uint64_t(0)
+                              : (bits == 32 ? 0xFFFFFFFFull : 1ull);
+        };
+        auto sx = [](uint64_t v, uint32_t bits) -> int64_t {
+            if (bits == 32)
+                return static_cast<int64_t>(static_cast<int32_t>(
+                    static_cast<uint32_t>(v)));
+            return static_cast<int64_t>(v);
+        };
+        auto put_result = [&](uint64_t v) {
+            Constant c;
+            c.type = result_type;
+            c.composite = false;
+            if (result_bool) {
+                c.words = {v ? 1u : 0u};
+            } else {
+                c.words.push_back(static_cast<uint32_t>(v & 0xFFFFFFFFull));
+                if (rt->width == 64)
+                    c.words.push_back(static_cast<uint32_t>(v >> 32));
+            }
+            constants_[result_id] = c;
+        };
+        const uint32_t rbits = result_bool ? 1u : rt->width;
+        uint64_t a0 = 0, a1 = 0, a2 = 0;
+        const Type* t0 = nullptr;
+        const Type* t1 = nullptr;
+        const Type* t2 = nullptr;
+        uint32_t w0 = 0, w1 = 0, w2 = 0;
+        auto need2 = [&]() -> bool {
+            return operand(0, &a0, &t0, &w0) &&
+                   operand(1, &a1, &t1, &w1);
+        };
+        switch (opcode) {
+            case OpIAdd:
+                if (!need2()) return false;
+                put_result((a0 + a1) & mask_for(rbits));
+                return true;
+            case OpISub:
+                if (!need2()) return false;
+                put_result((a0 - a1) & mask_for(rbits));
+                return true;
+            case OpIMul:
+                if (!need2()) return false;
+                put_result((a0 * a1) & mask_for(rbits));
+                return true;
+            case OpUDiv:
+            case OpUMod: {
+                if (!need2()) return false;
+                if (a1 == 0)
+                    return fail(error,
+                                "OpSpecConstantOp division by zero");
+                put_result(opcode == OpUDiv ? (a0 / a1) : (a0 % a1));
+                return true;
+            }
+            case OpSDiv:
+            case OpSRem:
+            case OpSMod: {
+                if (!need2()) return false;
+                const uint32_t bits = w0 == 64 ? 64u : 32u;
+                const int64_t sa = sx(a0, bits);
+                const int64_t sb = sx(a1, bits);
+                if (sb == 0)
+                    return fail(error,
+                                "OpSpecConstantOp division by zero");
+                const bool min_neg =
+                    (bits == 32 &&
+                     sa == static_cast<int64_t>(INT32_MIN) && sb == -1) ||
+                    (bits == 64 &&
+                     sa == std::numeric_limits<int64_t>::min() && sb == -1);
+                int64_t r = 0;
+                if (opcode == OpSDiv) {
+                    r = min_neg ? sa : sa / sb;
+                } else if (opcode == OpSRem) {
+                    r = min_neg ? 0 : (sa % sb);
+                } else {
+                    if (min_neg) {
+                        r = 0;
+                    } else {
+                        const int64_t rem = sa % sb;
+                        r = rem;
+                        if (r != 0 && ((r < 0) != (sb < 0))) r += sb;
+                    }
+                }
+                put_result(static_cast<uint64_t>(r) & mask_for(bits));
+                return true;
+            }
+            case OpSNegate:
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                put_result((~a0 + 1ull) & mask_for(rbits));
+                return true;
+            case OpNot:
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                put_result((~a0) & mask_for(rbits));
+                return true;
+            case OpBitwiseAnd:
+            case OpLogicalAnd:
+                if (!need2()) return false;
+                put_result((a0 & a1) & mask_for(rbits));
+                return true;
+            case OpBitwiseOr:
+            case OpLogicalOr:
+                if (!need2()) return false;
+                put_result((a0 | a1) & mask_for(rbits));
+                return true;
+            case OpBitwiseXor:
+                if (!need2()) return false;
+                put_result((a0 ^ a1) & mask_for(rbits));
+                return true;
+            case OpLogicalNot:
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                put_result((a0 & 1u) ? 0u : 1u);
+                return true;
+            case OpLogicalEqual:
+            case OpLogicalNotEqual:
+            case OpIEqual:
+            case OpINotEqual:
+                if (!need2()) return false;
+                if (opcode == OpIEqual || opcode == OpINotEqual) {
+                    const uint32_t bits = w0 == 64 ? 64u : 32u;
+                    const uint64_t m = mask_for(bits);
+                    const bool eq = (a0 & m) == (a1 & m);
+                    put_result((opcode == OpIEqual) == eq ? 1u : 0u);
+                } else {
+                    const bool eq = (a0 & 1u) == (a1 & 1u);
+                    put_result((opcode == OpLogicalEqual) == eq ? 1u : 0u);
+                }
+                return true;
+            case OpUGreaterThan:
+            case OpUGreaterThanEqual:
+            case OpULessThan:
+            case OpULessThanEqual:
+            case OpSGreaterThan:
+            case OpSGreaterThanEqual:
+            case OpSLessThan:
+            case OpSLessThanEqual: {
+                if (!need2()) return false;
+                const uint32_t bits = w0 == 64 ? 64u : 32u;
+                const uint64_t m = mask_for(bits);
+                const uint64_t ua = a0 & m, ub = a1 & m;
+                const int64_t sa = sx(a0, bits), sb = sx(a1, bits);
+                bool truth = false;
+                switch (opcode) {
+                    case OpUGreaterThan: truth = ua > ub; break;
+                    case OpUGreaterThanEqual: truth = ua >= ub; break;
+                    case OpULessThan: truth = ua < ub; break;
+                    case OpULessThanEqual: truth = ua <= ub; break;
+                    case OpSGreaterThan: truth = sa > sb; break;
+                    case OpSGreaterThanEqual: truth = sa >= sb; break;
+                    case OpSLessThan: truth = sa < sb; break;
+                    default: truth = sa <= sb; break;
+                }
+                put_result(truth ? 1u : 0u);
+                return true;
+            }
+            case OpShiftLeftLogical:
+            case OpShiftRightLogical:
+            case OpShiftRightArithmetic: {
+                if (!need2()) return false;
+                const uint32_t bits = rbits == 64 ? 64u : 32u;
+                if (a1 >= bits)
+                    return fail(error,
+                                "OpSpecConstantOp shift amount " +
+                                    std::to_string(a1) +
+                                    " is outside the " +
+                                    std::to_string(bits) + "-bit width");
+                const uint64_t m = mask_for(bits);
+                const uint64_t va = a0 & m;
+                uint64_t res = 0;
+                if (opcode == OpShiftLeftLogical) {
+                    res = (va << a1) & m;
+                } else if (opcode == OpShiftRightLogical) {
+                    res = (va >> a1) & m;
+                } else {
+                    const int64_t sv = sx(va, bits);
+                    res = static_cast<uint64_t>(sv >> a1) & m;
+                }
+                put_result(res);
+                return true;
+            }
+            case OpSelect: {
+                if (!operand(0, &a0, &t0, &w0) ||
+                    !operand(1, &a1, &t1, &w1) ||
+                    !operand(2, &a2, &t2, &w2))
+                    return false;
+                put_result((a0 & 1u) ? a1 : a2);
+                return true;
+            }
+            case OpUConvert:
+            case OpSConvert:
+            case OpBitcast: {
+                if (!operand(0, &a0, &t0, &w0)) return false;
+                put_result(a0 & mask_for(rbits));
+                return true;
+            }
+            default:
+                return fail(error,
+                            "OpSpecConstantOp opcode " +
+                                std::to_string(opcode) +
+                                " is not supported (bounded scalar 32/64-bit "
+                                "integer/boolean arithmetic, bitwise, shift, "
+                                "compare, logical, select and convert ops)");
+        }
+    }
+
     bool handle_constant(uint16_t op, const std::vector<uint32_t>& a,
                          std::string* error) {
         if (a.size() < 2) return fail(error, "malformed constant");
+        if (op == OpSpecConstantOp)
+            return handle_spec_constant_op(a, error);
         Constant c;
         c.type = a[0];
         c.composite = (op == OpConstantComposite ||
@@ -1164,6 +1428,21 @@ private:
     const Type* type_of(uint32_t id) const {
         auto it = types_.find(id);
         return it == types_.end() ? nullptr : &it->second;
+    }
+    // Batch-15 R1: a Uniform storage-class block must point (possibly via
+    // descriptor arrays) at a struct carrying the Block decoration.
+    bool has_uniform_block_decoration(uint32_t type_id) const {
+        uint32_t id = type_id;
+        for (int depth = 0; depth < 4; ++depth) {
+            auto dit = decorations_.find(id);
+            if (dit != decorations_.end() && dit->second.block) return true;
+            const Type* t = type_of(id);
+            if (!t || (t->kind != Type::Array &&
+                       t->kind != Type::RuntimeArray))
+                return false;
+            id = t->elem;
+        }
+        return false;
     }
     bool constant_u32(uint32_t id, uint32_t* out) const {
         auto it = constants_.find(id);
@@ -1426,9 +1705,20 @@ private:
                                         "' is missing DescriptorSet/Binding");
                     break;
                 case StorageUniform:
-                    return fail(error,
-                                "uniform blocks are not supported; use a "
-                                "storage buffer");
+                    if (graphics_)
+                        return fail(error,
+                                    "graphics shaders cannot use uniform "
+                                    "blocks");
+                    if (!dec || !dec->has_binding || !dec->has_set)
+                        return fail(error,
+                                    "uniform block variable '" + label +
+                                        "' is missing DescriptorSet/Binding");
+                    if (!has_uniform_block_decoration(vt->elem))
+                        return fail(error,
+                                    "uniform block variable '" + label +
+                                        "' must reference a struct with the "
+                                        "Block decoration");
+                    break;
                 case StorageUniformConstant: {
                     if (pt->kind == Type::Sampler)
                         return fail(error,
@@ -1862,149 +2152,86 @@ private:
                                         "' must be a non-arrayed, non-MS 2D "
                                         "image");
                     const Type* st = type_of(image->elem);
-                    if (image->image_format == 33) {
-                        // G5.xa bounded R32_UINT integer storage image.
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format R32ui requires a "
-                                            "32-bit unsigned integer sampled "
-                                            "type (`layout(r32ui) uniform "
-                                            "uimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::R32Uint;
-                    } else if (image->image_format == 24) {
-                        // G5.xc / batch-14 signed R32_SINT load/store and
-                        // bounded signed integer image atomics.
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            !st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format R32i requires a "
-                                            "32-bit signed integer sampled "
-                                            "type (`layout(r32i) uniform "
-                                            "iimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::R32Sint;
-                    } else if (image->image_format == 32) {
-                        // S6.1 bounded RGBA8_UINT load/store.
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba8ui requires a "
-                                            "32-bit unsigned integer sampled "
-                                            "type (`layout(rgba8ui) uniform "
-                                            "uimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba8Uint;
-                    } else if (image->image_format == 23) {
-                        // S6.1 bounded RGBA8_SINT load/store.
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            !st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba8i requires a "
-                                            "32-bit signed integer sampled "
-                                            "type (`layout(rgba8i) uniform "
-                                            "iimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba8Sint;
-                    } else if (image->image_format == 2) {
-                        // G5.xc bounded RGBA16F load/store/exact conversion.
-                        if (!st || st->kind != Type::Float || st->width != 32)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba16f requires a "
-                                            "32-bit float sampled type "
-                                            "(`layout(rgba16f) uniform "
-                                            "image2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba16f;
-                    } else if (image->image_format == 3) {
-                        // Batch-14 R32_SFLOAT raw float word load/store.
-                        if (!st || st->kind != Type::Float || st->width != 32)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format R32f requires a 32-bit "
-                                            "float sampled type "
-                                            "(`layout(r32f) uniform image2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::R32Sfloat;
-                    } else if (image->image_format == 32) {
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba8ui requires a "
-                                            "32-bit unsigned integer sampled "
-                                            "type (`layout(rgba8ui) uniform "
-                                            "uimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba8Uint;
-                    } else if (image->image_format == 23) {
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            !st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba8i requires a "
-                                            "32-bit signed integer sampled "
-                                            "type (`layout(rgba8i) uniform "
-                                            "iimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba8Sint;
-                    } else if (image->image_format == 31) {
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba16ui requires a "
-                                            "32-bit unsigned integer sampled "
-                                            "type (`layout(rgba16ui) uniform "
-                                            "uimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba16Uint;
-                    } else if (image->image_format == 22) {
-                        if (!st || st->kind != Type::Int || st->width != 32 ||
-                            !st->is_signed)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' format Rgba16i requires a "
-                                            "32-bit signed integer sampled "
-                                            "type (`layout(rgba16i) uniform "
-                                            "iimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba16Sint;
-                    } else if (image->image_format == 0 ||
-                               image->image_format == 4) {
-                        if (!st || st->kind != Type::Float || st->width != 32)
-                            return fail(error,
-                                        "storage image '" + v.name +
-                                            "' must have a 32-bit float "
-                                            "sampled type for RGBA8_UNORM "
-                                            "(RGBA8 uses `image2D`, not "
-                                            "`uimage2D`/`iimage2D`)");
-                        storage_format =
-                            aurora::BindingSlot::StorageFormat::Rgba8Unorm;
-                    } else {
+                    struct StorageFmtCase {
+                        uint32_t image_format;
+                        aurora::BindingSlot::StorageFormat fmt;
+                        int sampled;  // 0 float, 1 uint, 2 sint
+                        const char* spelling;
+                    };
+                    static const StorageFmtCase kStorageFormats[] = {
+                        {33, aurora::BindingSlot::StorageFormat::R32Uint, 1,
+                         "layout(r32ui) uniform uimage2D"},
+                        {24, aurora::BindingSlot::StorageFormat::R32Sint, 2,
+                         "layout(r32i) uniform iimage2D"},
+                        {32, aurora::BindingSlot::StorageFormat::Rgba8Uint, 1,
+                         "layout(rgba8ui) uniform uimage2D"},
+                        {23, aurora::BindingSlot::StorageFormat::Rgba8Sint, 2,
+                         "layout(rgba8i) uniform iimage2D"},
+                        {2, aurora::BindingSlot::StorageFormat::Rgba16f, 0,
+                         "layout(rgba16f) uniform image2D"},
+                        {3, aurora::BindingSlot::StorageFormat::R32Sfloat, 0,
+                         "layout(r32f) uniform image2D"},
+                        {31, aurora::BindingSlot::StorageFormat::Rgba16Uint, 1,
+                         "layout(rgba16ui) uniform uimage2D"},
+                        {22, aurora::BindingSlot::StorageFormat::Rgba16Sint, 2,
+                         "layout(rgba16i) uniform iimage2D"},
+                        {0, aurora::BindingSlot::StorageFormat::Rgba8Unorm, 0,
+                         "layout(rgba8) uniform image2D"},
+                        {4, aurora::BindingSlot::StorageFormat::Rgba8Unorm, 0,
+                         "layout(rgba8) uniform image2D"},
+                        {39, aurora::BindingSlot::StorageFormat::R8Uint, 1,
+                         "layout(r8ui) uniform uimage2D"},
+                        {29, aurora::BindingSlot::StorageFormat::R8Sint, 2,
+                         "layout(r8i) uniform iimage2D"},
+                        {38, aurora::BindingSlot::StorageFormat::R16Uint, 1,
+                         "layout(r16ui) uniform uimage2D"},
+                        {28, aurora::BindingSlot::StorageFormat::R16Sint, 2,
+                         "layout(r16i) uniform iimage2D"},
+                        {9, aurora::BindingSlot::StorageFormat::R16Sfloat, 0,
+                         "layout(r16f) uniform image2D"},
+                        {36, aurora::BindingSlot::StorageFormat::Rg16Uint, 1,
+                         "layout(rg16ui) uniform uimage2D"},
+                        {26, aurora::BindingSlot::StorageFormat::Rg16Sint, 2,
+                         "layout(rg16i) uniform iimage2D"},
+                        {7, aurora::BindingSlot::StorageFormat::Rg16Sfloat, 0,
+                         "layout(rg16f) uniform image2D"},
+                    };
+                    const StorageFmtCase* sf = nullptr;
+                    for (const StorageFmtCase& fc : kStorageFormats) {
+                        if (fc.image_format == image->image_format) {
+                            sf = &fc;
+                            break;
+                        }
+                    }
+                    if (!sf) {
                         return fail(error,
                                     "storage image '" + v.name + "' format " +
                                         std::to_string(image->image_format) +
-                                        " is not supported (declare "
-                                        "`layout(rgba8) uniform image2D`, "
-                                        "`layout(rgba8ui) uniform uimage2D`, "
-                                        "`layout(rgba8i) uniform iimage2D`, "
-                                        "`layout(rgba16f) uniform image2D`, "
-                                        "`layout(r32f) uniform image2D`, "
-                                        "`layout(r32ui/rgba8ui/rgba16ui) "
-                                        "uniform uimage2D` or "
-                                        "`layout(r32i/rgba8i/rgba16i) "
-                                        "uniform iimage2D`; supported "
-                                        "formats are RGBA8_UNORM/UINT/SINT, "
-                                        "R32_UINT/SINT/SFLOAT, RGBA16F and "
-                                        "RGBA16_UINT/SINT)");
+                                        " is not supported (bounded formats: "
+                                        "RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/"
+                                        "SFLOAT, RGBA16F/UINT/SINT and "
+                                        "R8/R16/RG16 UINT/SINT/SFLOAT)");
                     }
+                    if (sf->sampled == 0) {
+                        if (!st || st->kind != Type::Float || st->width != 32)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format requires a 32-bit "
+                                            "float sampled type (" +
+                                            sf->spelling + ")");
+                    } else {
+                        const bool want_signed = sf->sampled == 2;
+                        if (!st || st->kind != Type::Int || st->width != 32 ||
+                            st->is_signed != want_signed)
+                            return fail(error,
+                                        "storage image '" + v.name +
+                                            "' format requires a 32-bit " +
+                                            (want_signed ? "signed"
+                                                         : "unsigned") +
+                                            " integer sampled type (" +
+                                            sf->spelling + ")");
+                    }
+                    storage_format = sf->fmt;
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
                     kind = aurora::BindingSlot::Kind::SampledImage;
@@ -2024,7 +2251,8 @@ private:
                                    ? aurora::BindingSlot::SampledType::Sint
                                    : aurora::BindingSlot::SampledType::Uint);
                 }
-            } else if (v.storage == StorageStorageBuffer) {
+            } else if (v.storage == StorageStorageBuffer ||
+                       v.storage == StorageUniform) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
                     vt && vt->kind == Type::Pointer ? type_of(vt->elem)
@@ -2073,6 +2301,12 @@ private:
                 }
             } else if (v.storage != StorageUniform) {
                 continue;
+            }
+            if (v.storage == StorageUniform) {
+                if (graphics_)
+                    return fail(error,
+                                "graphics shaders cannot use uniform blocks");
+                kind = aurora::BindingSlot::Kind::UniformBuffer;
             }
             auto dit = decorations_.find(kv.first);
             if (dit == decorations_.end() || !dit->second.has_binding ||
@@ -2794,6 +3028,14 @@ private:
                  "declare void @aurora.storage_image_store_u32(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load_u32_array(i32, i32, i32, i32, i32)",
                  "declare void @aurora.storage_image_store_u32_array(i32, i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_load_b8(i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_b8(i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_load_b8_array(i32, i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_b8_array(i32, i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_load_b16(i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_b16(i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_load_b16_array(i32, i32, i32, i32, i32, i32)",
+                 "declare void @aurora.storage_image_store_b16_array(i32, i32, i32, i32, i32, i32)",
                  "declare i64 @aurora.storage_image_load_rgba16f(i32, i32, i32)",
                  "declare i64 @aurora.storage_image_load_rgba16f_array(i32, i32, i32, i32, i32)",
                  "declare void @aurora.storage_image_store_rgba16f(i32, i32, i32, i32, i32)",
@@ -2933,10 +3175,13 @@ private:
             p.cur_type = vt->elem;
             p.storage = v.storage;
             switch (v.storage) {
-                case StorageStorageBuffer: {
+                case StorageStorageBuffer:
+                case StorageUniform: {
                     // The descriptor base is materialised lazily at first use
                     // so long straight-line shaders with many buffers do not
                     // keep every 64-bit descriptor pair live at once.
+                    // Uniform blocks use the same {base,size} slot with a
+                    // read-only Ptr::storage marker (StorageUniform).
                     p.space = Ptr::Space::Storage;
                     auto cit = descriptor_counts_.find(kv.first);
                     const uint32_t count =
@@ -4222,9 +4467,9 @@ private:
         }
         if (v.ty == "i64" || v.ty == "double")
             return fail(error, "64-bit subgroup operations are not supported "
-                               "(VK_KHR_shader_subgroup_extended_types is "
-                               "not advertised; bounded subgroup values are "
-                               "8/16/32-bit)");
+                               "(VK_KHR_shader_subgroup_extended_types here "
+                               "covers bounded 8/16-bit result types only; "
+                               "subgroup values are 8/16/32-bit)");
         return fail(error, "unsupported subgroup scalar type '" + v.ty + "'");
     }
 
@@ -4263,9 +4508,8 @@ private:
                 return true;
             }
             return fail(error, "subgroup integer results must be 8/16/32-bit "
-                               "(64-bit operand types require "
-                               "VK_KHR_shader_subgroup_extended_types, which "
-                               "is not advertised)");
+                               "(bounded VK_KHR_shader_subgroup_extended_types "
+                               "coverage does not include 64-bit result types)");
         }
         if (rt->kind == Type::Float) {
             if (rt->width != 32)
@@ -5291,6 +5535,40 @@ private:
                              "call i32 @aurora.push_i32(i32 " +
                                  std::to_string(offset) + ")",
                              true, out);
+        if ((t->kind == Type::Int && (t->width == 8 || t->width == 16)) ||
+            (t->kind == Type::Float && t->width == 16)) {
+            // Batch-15 R3: 8/16-bit storage push constants.  The push constant
+            // bank is addressed in aligned 32-bit words; narrow members are
+            // extracted from their containing word by exact shift/truncation
+            // (integers normalize back to sign/zero-extended i32, binary16
+            // stays raw i16 bits matching the rest of the compiler).
+            if (offset < 0)
+                return fail(error, "push constant offset is negative");
+            const int64_t aligned = offset & ~int64_t(3);
+            const uint32_t shift =
+                static_cast<uint32_t>((offset & 3) * 8);
+            const std::string word = tmp_expr(
+                "call i32 @aurora.push_i32(i32 " +
+                std::to_string(aligned) + ")");
+            const std::string shifted =
+                shift == 0 ? word
+                           : tmp_expr("lshr i32 " + word + ", " +
+                                      std::to_string(shift));
+            if (t->kind == Type::Float) {
+                out->ty = "i16";
+                out->uniform = true;
+                out->text = tmp_expr("trunc i32 " + shifted + " to i16");
+                return true;
+            }
+            const std::string raw_ty = t->width == 8 ? "i8" : "i16";
+            const std::string narrow =
+                tmp_expr("trunc i32 " + shifted + " to " + raw_ty);
+            const std::string ext = t->is_signed ? "sext " : "zext ";
+            out->ty = "i32";
+            out->uniform = true;
+            out->text = tmp_expr(ext + raw_ty + " " + narrow + " to i32");
+            return true;
+        }
         if (t->kind == Type::Int && t->width == 64) {
             const std::string lo = tmp_expr(
                 "call i32 @aurora.push_i32(i32 " +
@@ -5306,8 +5584,8 @@ private:
             out->text = tmp_expr("or i64 " + lo64 + ", " + hshift);
             return true;
         }
-        return fail(error, "push constants must be 32/64-bit int or 32-bit "
-                           "float members");
+        return fail(error, "push constants must be 8/16/32/64-bit int or "
+                           "16/32-bit float members");
     }
 
     // G5.4 robust buffer access: select a valid scratch pointer when the
@@ -5407,6 +5685,11 @@ private:
         if (!operand(value_id, &v, error)) return false;
         if (p.space == Ptr::Space::Push || p.space == Ptr::Space::InputBuiltin)
             return fail(error, "store to a read-only storage class");
+        if (p.space == Ptr::Space::Storage &&
+            p.storage == StorageUniform)
+            return fail(error,
+                        "store to a uniform block is not allowed (uniform "
+                        "blocks are read-only; use a storage buffer)");
         const Type* st = type_of(p.cur_type);
         if (st && st->kind == Type::Pointer) {
             // Store a PhysicalStorageBuffer pointer value.  Both the
@@ -5799,6 +6082,11 @@ private:
                 values_[result_id] = e;
                 return true;
             }
+            if (p.space == Ptr::Space::Storage &&
+                p.storage == StorageUniform)
+                return fail(error,
+                            "OpAtomicLoad on a uniform block is not allowed "
+                            "(uniform blocks are read-only)");
             if (p.space != Ptr::Space::Storage &&
                 p.space != Ptr::Space::Shared &&
                 p.space != Ptr::Space::Physical)
@@ -5865,6 +6153,11 @@ private:
                               value.text + ")");
                 return true;
             }
+            if (p.space == Ptr::Space::Storage &&
+                p.storage == StorageUniform)
+                return fail(error,
+                            "OpAtomicStore on a uniform block is not allowed "
+                            "(uniform blocks are read-only)");
             if (p.space != Ptr::Space::Storage &&
                 p.space != Ptr::Space::Shared &&
                 p.space != Ptr::Space::Physical)
@@ -6072,6 +6365,11 @@ private:
             values_[result_id] = e;
             return true;
         }
+        if (p.space == Ptr::Space::Storage &&
+            p.storage == StorageUniform)
+            return fail(error,
+                        "atomics on a uniform block are not allowed (uniform "
+                        "blocks are read-only)");
         if (p.space != Ptr::Space::Storage && p.space != Ptr::Space::Shared &&
             p.space != Ptr::Space::Physical)
             return fail(error,
@@ -8760,6 +9058,24 @@ private:
         return true;
     }
 
+    bool storage_narrow_int_result_type(uint32_t type_id, bool is_signed,
+                                        const char* what, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Vector || t->count != 4)
+            return fail(error, std::string(what) +
+                                   " result must be a 4-component integer "
+                                   "vector (uvec4/ivec4)");
+        const Type* e = type_of(t->elem);
+        if (!e || e->kind != Type::Int || e->width != 32 ||
+            e->is_signed != is_signed)
+            return fail(error, std::string(what) +
+                                   " result must have " +
+                                   (is_signed ? "signed" : "unsigned") +
+                                   " 32-bit integer components (" +
+                                   (is_signed ? "ivec4" : "uvec4") + ")");
+        return true;
+    }
+
     bool image_read_storage(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4)
             return fail(error, "malformed OpImageRead");
@@ -8976,6 +9292,144 @@ private:
             values_[result_id] = out;
             return true;
         }
+        // Batch-15 R2: scalar/2-component 8/16-bit storage formats.
+        {
+            const bool is_r8 =
+                fmt == aurora::BindingSlot::StorageFormat::R8Uint ||
+                fmt == aurora::BindingSlot::StorageFormat::R8Sint;
+            const bool is_r16 =
+                fmt == aurora::BindingSlot::StorageFormat::R16Uint ||
+                fmt == aurora::BindingSlot::StorageFormat::R16Sint;
+            const bool is_rg16 =
+                fmt == aurora::BindingSlot::StorageFormat::Rg16Uint ||
+                fmt == aurora::BindingSlot::StorageFormat::Rg16Sint;
+            const bool is_r16f =
+                fmt == aurora::BindingSlot::StorageFormat::R16Sfloat;
+            const bool is_rg16f =
+                fmt == aurora::BindingSlot::StorageFormat::Rg16Sfloat;
+            if (is_r8 || is_r16 || is_rg16 || is_r16f || is_rg16f) {
+                const bool is_float = is_r16f || is_rg16f;
+                const bool is_signed =
+                    fmt == aurora::BindingSlot::StorageFormat::R8Sint ||
+                    fmt == aurora::BindingSlot::StorageFormat::R16Sint ||
+                    fmt == aurora::BindingSlot::StorageFormat::Rg16Sint;
+                const bool has_g = is_rg16 || is_rg16f;
+                if (is_float) {
+                    if (!image_result_type(result_type, "OpImageRead", error))
+                        return false;
+                } else if (!storage_narrow_int_result_type(
+                               result_type, is_signed, "OpImageRead", error)) {
+                    return false;
+                }
+                std::string raw;
+                if (is_r8 || is_r16 || is_r16f) {
+                    const char* fn = is_r8
+                                         ? "@aurora.storage_image_load_b8"
+                                         : "@aurora.storage_image_load_b16";
+                    const std::string sflag =
+                        (!is_float && is_signed) ? "1" : "0";
+                    raw = tmp_expr(
+                        image.storage_array
+                            ? std::string("call i32 ") + fn +
+                                  "_array(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " +
+                                  std::to_string(image.storage_array_count) +
+                                  ", i32 " + image.storage_array_index +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + sflag + ")"
+                            : std::string("call i32 ") + fn + "(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + sflag + ")");
+                } else {
+                    raw = tmp_expr(
+                        image.storage_array
+                            ? "call i32 @aurora.storage_image_load_u32_array(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " +
+                                  std::to_string(image.storage_array_count) +
+                                  ", i32 " + image.storage_array_index +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ")"
+                            : "call i32 @aurora.storage_image_load_u32(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ")");
+                }
+                Emitted out;
+                out.ty = is_float ? "float" : "i32";
+                out.uniform = false;
+                if (is_float) {
+                    std::string rbits, gbits;
+                    if (is_r16f) {
+                        rbits = storage_f16_to_f32_bits(raw);
+                    } else {
+                        const std::string h0 =
+                            tmp_expr("and i32 " + raw + ", 65535");
+                        const std::string h1 =
+                            tmp_expr("lshr i32 " + raw + ", 16");
+                        rbits = storage_f16_to_f32_bits(h0);
+                        gbits = storage_f16_to_f32_bits(h1);
+                    }
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        Emitted ce;
+                        ce.ty = "float";
+                        ce.uniform = false;
+                        if (c == 0)
+                            ce.text =
+                                tmp_expr("bitcast i32 " + rbits + " to float");
+                        else if (c == 1 && has_g)
+                            ce.text =
+                                tmp_expr("bitcast i32 " + gbits + " to float");
+                        else
+                            ce.text = c == 3
+                                          ? float_literal_bits(0x3F800000u)
+                                          : float_literal_bits(0u);
+                        out.comps.push_back(ce);
+                    }
+                } else {
+                    std::string c0, c1;
+                    if (is_rg16) {
+                        const std::string lo =
+                            tmp_expr("and i32 " + raw + ", 65535");
+                        const std::string hi =
+                            tmp_expr("lshr i32 " + raw + ", 16");
+                        if (is_signed) {
+                            const std::string lo16 =
+                                tmp_expr("trunc i32 " + lo + " to i16");
+                            const std::string hi16 =
+                                tmp_expr("trunc i32 " + hi + " to i16");
+                            c0 = tmp_expr("sext i16 " + lo16 + " to i32");
+                            c1 = tmp_expr("sext i16 " + hi16 + " to i32");
+                        } else {
+                            c0 = lo;
+                            c1 = hi;
+                        }
+                    } else {
+                        c0 = raw;
+                        c1 = "0";
+                    }
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        Emitted ce;
+                        ce.ty = "i32";
+                        ce.uniform = false;
+                        if (c == 0) {
+                            ce.text = c0;
+                        } else if (c == 1 && has_g) {
+                            ce.text = c1;
+                        } else {
+                            ce.integer_constant = true;
+                            ce.integer = c == 3 ? 1 : 0;
+                            ce.text = c == 3 ? "1" : "0";
+                        }
+                        out.comps.push_back(ce);
+                    }
+                }
+                values_[result_id] = out;
+                return true;
+            }
+        }
         if (!image_result_type(result_type, "OpImageRead", error))
             return false;
         const std::string word = tmp_expr(
@@ -9190,6 +9644,98 @@ private:
                           coord.comp(1).text + ", i32 " + word + ")");
             return true;
         }
+        {
+            const auto wfmt = image.storage_format;
+            const bool wr8 =
+                wfmt == aurora::BindingSlot::StorageFormat::R8Uint ||
+                wfmt == aurora::BindingSlot::StorageFormat::R8Sint;
+            const bool wr16 =
+                wfmt == aurora::BindingSlot::StorageFormat::R16Uint ||
+                wfmt == aurora::BindingSlot::StorageFormat::R16Sint;
+            const bool wrg16 =
+                wfmt == aurora::BindingSlot::StorageFormat::Rg16Uint ||
+                wfmt == aurora::BindingSlot::StorageFormat::Rg16Sint;
+            if (wr8 || wr16 || wrg16) {
+                if (!texel.is_vector() || texel.count() != 4)
+                    return fail(error,
+                                "OpImageWrite narrow integer texel must be a "
+                                "4-component 32-bit integer vector");
+                for (uint32_t c = 0; c < 4; ++c)
+                    if (texel.comp(c).ty != "i32")
+                        return fail(error,
+                                    "OpImageWrite narrow integer texel must "
+                                    "have 32-bit integer components");
+                const bool is_signed =
+                    wfmt == aurora::BindingSlot::StorageFormat::R8Sint ||
+                    wfmt == aurora::BindingSlot::StorageFormat::R16Sint ||
+                    wfmt == aurora::BindingSlot::StorageFormat::Rg16Sint;
+                const uint32_t bits = wr8 ? 8u : 16u;
+                auto clamp_to = [&](const std::string& v) -> std::string {
+                    if (is_signed) {
+                        const int64_t hi = (int64_t(1) << (bits - 1)) - 1;
+                        const int64_t lo = -(int64_t(1) << (bits - 1));
+                        const std::string gt = tmp_expr(
+                            "icmp sgt i32 " + v + ", " + std::to_string(hi));
+                        const std::string a = tmp_expr(
+                            "select i1 " + gt + ", i32 " + std::to_string(hi) +
+                            ", i32 " + v);
+                        const std::string lt = tmp_expr(
+                            "icmp slt i32 " + a + ", " + std::to_string(lo));
+                        return tmp_expr("select i1 " + lt + ", i32 " +
+                                        std::to_string(lo) + ", i32 " + a);
+                    }
+                    const uint32_t hi = (1u << bits) - 1u;
+                    const std::string gt = tmp_expr(
+                        "icmp ugt i32 " + v + ", " + std::to_string(hi));
+                    return tmp_expr("select i1 " + gt + ", i32 " +
+                                    std::to_string(hi) + ", i32 " + v);
+                };
+                const std::string v0 = clamp_to(texel.comp(0).text);
+                if (wrg16) {
+                    const std::string v1 = clamp_to(texel.comp(1).text);
+                    const std::string lo =
+                        tmp_expr("and i32 " + v0 + ", 65535");
+                    const std::string hi0 =
+                        tmp_expr("and i32 " + v1 + ", 65535");
+                    const std::string hi =
+                        tmp_expr("shl i32 " + hi0 + ", 16");
+                    const std::string word =
+                        tmp_expr("or i32 " + lo + ", " + hi);
+                    emit_line(
+                        image.storage_array
+                            ? "call void @aurora.storage_image_store_u32_array(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " +
+                                  std::to_string(image.storage_array_count) +
+                                  ", i32 " + image.storage_array_index +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + word + ")"
+                            : "call void @aurora.storage_image_store_u32(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + word + ")");
+                } else {
+                    const char* fn =
+                        wr8 ? "@aurora.storage_image_store_b8"
+                            : "@aurora.storage_image_store_b16";
+                    emit_line(
+                        image.storage_array
+                            ? std::string("call void ") + fn +
+                                  "_array(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " +
+                                  std::to_string(image.storage_array_count) +
+                                  ", i32 " + image.storage_array_index +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + v0 + ")"
+                            : std::string("call void ") + fn + "(i32 " +
+                                  std::to_string(image.storage_desc) +
+                                  ", i32 " + coord.comp(0).text + ", i32 " +
+                                  coord.comp(1).text + ", i32 " + v0 + ")");
+                }
+                return true;
+            }
+        }
         if (!texel.is_vector() || texel.count() != 4)
             return fail(error, "OpImageWrite texel must be a vec4");
         if (image.storage_format ==
@@ -9300,6 +9846,63 @@ private:
                           coord.comp(0).text + ", i32 " +
                           coord.comp(1).text + ", i32 " + lo + ", i32 " + hi +
                           ")");
+            return true;
+        }
+        if (image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R16Sfloat ||
+            image.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rg16Sfloat) {
+            if (!texel.is_vector() || texel.count() != 4)
+                return fail(error,
+                            "OpImageWrite half-float texel must be a "
+                            "4-component float vector");
+            for (uint32_t c = 0; c < 4; ++c)
+                if (texel.comp(c).ty != "float")
+                    return fail(error,
+                                "OpImageWrite half-float texel must have "
+                                "32-bit float components");
+            const std::string fbits = tmp_expr(
+                "bitcast float " + texel.comp(0).text + " to i32");
+            const std::string h0 =
+                tmp_expr("and i32 " +
+                         storage_f32_to_f16_bits(fbits) + ", 65535");
+            if (image.storage_format ==
+                aurora::BindingSlot::StorageFormat::R16Sfloat) {
+                emit_line(
+                    image.storage_array
+                        ? "call void @aurora.storage_image_store_b16_array(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              std::to_string(image.storage_array_count) +
+                              ", i32 " + image.storage_array_index + ", i32 " +
+                              coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + h0 + ")"
+                        : "call void @aurora.storage_image_store_b16(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + h0 + ")");
+            } else {
+                const std::string fbits1 = tmp_expr(
+                    "bitcast float " + texel.comp(1).text + " to i32");
+                const std::string h1_0 =
+                    tmp_expr("and i32 " +
+                             storage_f32_to_f16_bits(fbits1) + ", 65535");
+                const std::string h1 =
+                    tmp_expr("shl i32 " + h1_0 + ", 16");
+                const std::string word =
+                    tmp_expr("or i32 " + h0 + ", " + h1);
+                emit_line(
+                    image.storage_array
+                        ? "call void @aurora.storage_image_store_u32_array(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              std::to_string(image.storage_array_count) +
+                              ", i32 " + image.storage_array_index + ", i32 " +
+                              coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + word + ")"
+                        : "call void @aurora.storage_image_store_u32(i32 " +
+                              std::to_string(image.storage_desc) + ", i32 " +
+                              coord.comp(0).text + ", i32 " +
+                              coord.comp(1).text + ", i32 " + word + ")");
+            }
             return true;
         }
         // RGBA8_UNORM write: clamp to [0,1], scale by 255 and round to

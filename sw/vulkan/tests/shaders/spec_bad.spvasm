@@ -1,0 +1,14 @@
+OpCapability Shader
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+%void = OpTypeVoid
+%fnty = OpTypeFunction %void
+%float = OpTypeFloat 32
+%f1 = OpConstant %float 1.0
+%sc = OpSpecConstantOp %float FAdd %f1 %f1
+%main = OpFunction %void None %fnty
+%lbl = OpLabel
+OpReturn
+OpFunctionEnd

@@ -959,6 +959,16 @@ constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_SINT = 6;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_R32_SFLOAT = 7;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16_UINT = 8;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA16_SINT = 9;
+// Batch-15 residual R2: scalar/packed 8/16-bit storage formats.  IDs 10..17
+// extend the same 32-byte descriptor without changing its layout.
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R8_UINT = 10;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R8_SINT = 11;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R16_UINT = 12;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R16_SINT = 13;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R16_SFLOAT = 14;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_UINT = 15;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_SINT = 16;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_SFLOAT = 17;
 
 // Descriptor offset for the storage-image binding at descriptor-table slot
 // `const_bank_offset` (the value returned in CompileResult::bindings).

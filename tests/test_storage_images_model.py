@@ -33,6 +33,8 @@ MASK32 = 0xFFFFFFFF
 SUPPORTED_FORMATS = frozenset({
     "RGBA8_UNORM", "RGBA8_UINT", "RGBA8_SINT", "R32F",
     "R32_UINT", "R32_SINT", "RGBA16F", "RGBA16_UINT", "RGBA16_SINT",
+    "R8_UINT", "R8_SINT", "R16_UINT", "R16_SINT", "R16F",
+    "RG16_UINT", "RG16_SINT", "RG16F",
 })
 ATOMIC_FORMATS = frozenset({"R32_UINT", "R32_SINT"})
 UNSIGNED_ATOMIC_OPS = frozenset({
@@ -43,8 +45,8 @@ SIGNED_ATOMIC_OPS = frozenset({
 })
 SUPPORTED_ATOMIC_OPS = UNSIGNED_ATOMIC_OPS | SIGNED_ATOMIC_OPS
 UNSUPPORTED_FORMATS = (
-    "RGBA32F", "RGBA8_SNORM", "RGBA32UI", "R8_UINT",
-    "R16G16B16A16_UNORM", "R32F64",
+    "RGBA32F", "RGBA8_SNORM", "RGBA32UI", "R16_UNORM",
+    "R16G16_UNORM", "R8G8_UINT", "R16G16B16A16_UNORM", "R32F64",
 )
 UNSUPPORTED_ATOMIC_OPS = (
     "UMIN_ON_SIGNED", "SMAX_ON_UNSIGNED", "FADD", "EXCH64", "LOAD", "STORE",
@@ -60,7 +62,7 @@ def validate_storage_format(fmt: str) -> None:
         raise ValueError(
             f"storage image format {fmt} is not supported "
             "(supported: RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/F, "
-            "RGBA16F/UINT/SINT)")
+            "RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT)")
 
 
 def validate_atomic_op(op: str, fmt: str = "R32_UINT",
@@ -81,8 +83,8 @@ def validate_texel_pointer(fmt: str, sample: int = 0) -> None:
     if fmt not in ATOMIC_FORMATS:
         raise ValueError(
             "storage image atomics require R32_UINT or R32_SINT; "
-            "floating-point RGBA8_UNORM/RGBA16F, packed RGBA8_UINT/"
-            "RGBA8_SINT and 64-bit image atomics are not supported")
+            "floating-point RGBA8_UNORM/RGBA16F, packed RGBA8/R8/R16/RG16 "
+            "integer and 64-bit image atomics are not supported")
     if sample != 0:
         raise ValueError(
             "OpImageTexelPointer sample must be constant 0 for "
@@ -854,7 +856,7 @@ class PackedIntImage:
 
 class R32SintFloatAtomicModelTest(unittest.TestCase):
     def test_registry_and_validation(self) -> None:
-        self.assertEqual(len(SUPPORTED_FORMATS), 9)
+        self.assertEqual(len(SUPPORTED_FORMATS), 17)
         self.assertIn("R32_SINT", ATOMIC_FORMATS)
         self.assertNotIn("RGBA16F", ATOMIC_FORMATS)
         with self.assertRaises(ValueError):
@@ -919,6 +921,155 @@ class R32SintFloatAtomicModelTest(unittest.TestCase):
                          (0, 0, 0, 0x3F800000))
 
 
+class NarrowStorageImage:
+    """Independent scalar/2-component 8/16-bit storage image model."""
+
+    def __init__(self, fmt: str, width: int, height: int, raw=None):
+        if fmt not in ("R8_UINT", "R8_SINT", "R16_UINT", "R16_SINT",
+                       "R16F", "RG16_UINT", "RG16_SINT", "RG16F"):
+            raise ValueError(f"unsupported narrow storage format {fmt}")
+        if width <= 0 or height <= 0:
+            raise ValueError("image dimensions must be positive")
+        self.fmt = fmt
+        self.width = width
+        self.height = height
+        self.bpp = (1 if fmt in ("R8_UINT", "R8_SINT") else
+                    2 if fmt in ("R16_UINT", "R16_SINT", "R16F") else 4)
+        self.row_pitch = width * self.bpp
+        if raw is None:
+            self.raw = bytearray(width * height * self.bpp)
+        else:
+            raw = bytes(raw)
+            if len(raw) != width * height * self.bpp:
+                raise ValueError("raw byte count mismatch")
+            self.raw = bytearray(raw)
+
+    def _off(self, x: int, y: int) -> int:
+        return (y * self.width + x) * self.bpp
+
+    def load(self, x: int, y: int):
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            if self.fmt in ("R16F", "RG16F"):
+                return (0.0, 0.0 if self.fmt == "RG16F" else 0.0, 0.0, 1.0)
+            return (0, 0, 0, 1)
+        o = self._off(x, y)
+        b = self.raw
+        if self.fmt == "R8_UINT":
+            return (b[o], 0, 0, 1)
+        if self.fmt == "R8_SINT":
+            v = b[o] - 256 if b[o] & 0x80 else b[o]
+            return (v, 0, 0, 1)
+        if self.fmt in ("R16_UINT",):
+            return (int.from_bytes(b[o:o + 2], "little"), 0, 0, 1)
+        if self.fmt == "R16_SINT":
+            v = int.from_bytes(b[o:o + 2], "little")
+            if v & 0x8000:
+                v -= 0x10000
+            return (v, 0, 0, 1)
+        if self.fmt == "R16F":
+            h = int.from_bytes(b[o:o + 2], "little")
+            return (f32_bits_to_float(f16_to_f32_bits(h)), 0.0, 0.0, 1.0)
+        if self.fmt == "RG16_UINT":
+            return (int.from_bytes(b[o:o + 2], "little"),
+                    int.from_bytes(b[o + 2:o + 4], "little"), 0, 1)
+        if self.fmt == "RG16_SINT":
+            a = int.from_bytes(b[o:o + 2], "little")
+            c = int.from_bytes(b[o + 2:o + 4], "little")
+            if a & 0x8000:
+                a -= 0x10000
+            if c & 0x8000:
+                c -= 0x10000
+            return (a, c, 0, 1)
+        a = int.from_bytes(b[o:o + 2], "little")
+        c = int.from_bytes(b[o + 2:o + 4], "little")
+        return (f32_bits_to_float(f16_to_f32_bits(a)),
+                f32_bits_to_float(f16_to_f32_bits(c)), 0.0, 1.0)
+
+    def store(self, x: int, y: int, texel) -> None:
+        if len(texel) != 4:
+            raise ValueError("store texel must have 4 components")
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return
+        o = self._off(x, y)
+        b = self.raw
+        if self.fmt == "R8_UINT":
+            b[o] = max(0, min(255, int(texel[0])))
+        elif self.fmt == "R8_SINT":
+            b[o] = max(-128, min(127, int(texel[0]))) & 0xFF
+        elif self.fmt == "R16_UINT":
+            v = max(0, min(0xFFFF, int(texel[0])))
+            b[o:o + 2] = v.to_bytes(2, "little")
+        elif self.fmt == "R16_SINT":
+            v = max(-0x8000, min(0x7FFF, int(texel[0]))) & 0xFFFF
+            b[o:o + 2] = v.to_bytes(2, "little")
+        elif self.fmt == "R16F":
+            b[o:o + 2] = f32_to_f16_bits(
+                float_to_f32_bits(float(texel[0]))).to_bytes(2, "little")
+        elif self.fmt == "RG16_UINT":
+            for i in range(2):
+                v = max(0, min(0xFFFF, int(texel[i])))
+                b[o + 2 * i:o + 2 * i + 2] = v.to_bytes(2, "little")
+        elif self.fmt == "RG16_SINT":
+            for i in range(2):
+                v = max(-0x8000, min(0x7FFF, int(texel[i]))) & 0xFFFF
+                b[o + 2 * i:o + 2 * i + 2] = v.to_bytes(2, "little")
+        else:
+            for i in range(2):
+                h = f32_to_f16_bits(float_to_f32_bits(float(texel[i])))
+                b[o + 2 * i:o + 2 * i + 2] = h.to_bytes(2, "little")
+
+    def bytes(self) -> bytes:
+        return bytes(self.raw)
+
+
+class TestNarrowStorageImageModel(unittest.TestCase):
+    def test_layout_guards_and_saturation(self) -> None:
+        for fmt, bpp in (("R8_UINT", 1), ("R8_SINT", 1),
+                         ("R16_UINT", 2), ("R16_SINT", 2),
+                         ("R16F", 2), ("RG16_UINT", 4),
+                         ("RG16_SINT", 4), ("RG16F", 4)):
+            img = NarrowStorageImage(fmt, 3, 2)
+            self.assertEqual(img.bpp, bpp)
+            self.assertEqual(img.row_pitch, 3 * bpp)
+            before = img.bytes()
+            img.store(99, 99, (1, 2, 3, 4))
+            self.assertEqual(img.bytes(), before)
+            self.assertEqual(img.load(99, 99)[-1], 1 if "F" not in fmt else 1.0)
+        u = NarrowStorageImage("R8_UINT", 2, 1)
+        s = NarrowStorageImage("R8_SINT", 2, 1)
+        u.store(0, 0, (300, 0, 0, 1))
+        s.store(0, 0, (-200, 0, 0, 1))
+        self.assertEqual(u.load(0, 0), (255, 0, 0, 1))
+        self.assertEqual(s.load(0, 0), (-128, 0, 0, 1))
+        u16 = NarrowStorageImage("R16_UINT", 2, 1)
+        s16 = NarrowStorageImage("R16_SINT", 2, 1)
+        u16.store(1, 0, (70000, 0, 0, 1))
+        s16.store(1, 0, (-40000, 0, 0, 1))
+        self.assertEqual(u16.load(1, 0), (65535, 0, 0, 1))
+        self.assertEqual(s16.load(1, 0), (-32768, 0, 0, 1))
+        rg = NarrowStorageImage("RG16_UINT", 1, 1)
+        rg.store(0, 0, (0x1234, 0xFFFF, 0, 1))
+        self.assertEqual(rg.load(0, 0), (0x1234, 0xFFFF, 0, 1))
+        self.assertEqual(rg.bytes(), bytes([0x34, 0x12, 0xFF, 0xFF]))
+        rgs = NarrowStorageImage("RG16_SINT", 1, 1)
+        rgs.store(0, 0, (-1, -32768, 0, 1))
+        self.assertEqual(rgs.load(0, 0), (-1, -32768, 0, 1))
+        rgs.store(0, 0, (40000, -40000, 0, 1))
+        self.assertEqual(rgs.load(0, 0), (32767, -32768, 0, 1))
+
+    def test_half_conversions(self) -> None:
+        for fmt in ("R16F", "RG16F"):
+            img = NarrowStorageImage(fmt, 1, 1)
+            img.store(0, 0, (1.5, -2.25, 2.0, 1.0))
+            a, b, c, d = img.load(0, 0)
+            self.assertEqual(a, 1.5)
+            self.assertEqual(b, -2.25 if fmt == "RG16F" else 0.0)
+            self.assertEqual(c, 0.0)
+            self.assertEqual(d, 1.0)
+            self.assertEqual(img.bytes()[:2],
+                             (0x3E00).to_bytes(2, "little"))
+
+
 class TestStorageImagePolicy(unittest.TestCase):
     def test_loud_unsupported_matrix(self) -> None:
         for fmt in UNSUPPORTED_FORMATS:
@@ -940,7 +1091,9 @@ class TestStorageImagePolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_texel_pointer("R32_UINT", sample=1)
         for fmt in ("RGBA8_UNORM", "RGBA8_UINT", "RGBA8_SINT",
-                    "RGBA16F", "RGBA16_UINT", "RGBA16_SINT", "R32F"):
+                    "RGBA16F", "RGBA16_UINT", "RGBA16_SINT", "R32F",
+                    "R8_UINT", "R8_SINT", "R16_UINT", "R16_SINT",
+                    "R16F", "RG16_UINT", "RG16_SINT", "RG16F"):
             with self.subTest(texel_pointer_format=fmt):
                 with self.assertRaises(ValueError):
                     validate_texel_pointer(fmt, sample=0)

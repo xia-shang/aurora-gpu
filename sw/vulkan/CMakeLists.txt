@@ -893,7 +893,8 @@ endforeach()
 
 # Batch-14 shader breadth: 16/8-bit arithmetic, subgroup negative, barrier
 # scope lowering and conformance update-after-bind kernel.
-foreach(shader int16_ops subgroup_bad_i16 memory_barrier conformance_update)
+foreach(shader int16_ops subgroup_bad_i16 memory_barrier conformance_update
+        uniform_block uniform_robust storage_residual push_constants spec_const_op)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -924,6 +925,25 @@ if(SPIRV_AS)
 else()
   add_custom_target(shader_bda_ptr_ops)
 endif()
+
+# Batch-15 R1/R5 hand-written SPIR-V negatives (uniform read-only/no-Block and
+# unsupported float OpSpecConstantOp).
+foreach(shader spec_bad uniform_write uniform_no_block)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (spv1.5)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+endforeach()
 
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
@@ -1589,6 +1609,30 @@ add_test(NAME conformance_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/conformance_rtl" "${AURORA_ROOT}")
 set_tests_properties(conformance_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Batch-15 residual G5 compute breadth (R1-R5): uniform blocks, R8/R16/RG16
+# storage formats, 8/16-bit push constants, subgroup extended types and
+# bounded OpSpecConstantOp.
+add_executable(test_g5_residual tests/test_g5_residual.cpp)
+target_include_directories(test_g5_residual PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_g5_residual PRIVATE vulkan_aurora)
+target_compile_definitions(test_g5_residual PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_g5_residual
+  shader_uniform_block shader_uniform_robust shader_storage_residual
+  shader_push_constants shader_spec_const_op shader_spec_bad
+  shader_uniform_write shader_uniform_no_block shader_subgroup_ext16
+  shader_subgroup_bad_i64 shader_subgroup_clustered)
+add_test(NAME g5_residual_host COMMAND test_g5_residual)
+add_test(NAME g5_residual_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_g5_residual_rtl.py"
+          "$<TARGET_FILE:test_g5_residual>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/g5_residual_rtl" "${AURORA_ROOT}")
+set_tests_properties(g5_residual_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

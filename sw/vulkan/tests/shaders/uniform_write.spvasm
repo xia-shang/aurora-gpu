@@ -1,0 +1,24 @@
+OpCapability Shader
+%1 = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %Block Block
+OpMemberDecorate %Block 0 Offset 0
+OpDecorate %var DescriptorSet 0
+OpDecorate %var Binding 0
+%void = OpTypeVoid
+%fnty = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%Block = OpTypeStruct %uint
+%ptr_block = OpTypePointer Uniform %Block
+%ptr_uint = OpTypePointer Uniform %uint
+%uint_0 = OpConstant %uint 0
+%uint_1 = OpConstant %uint 1
+%var = OpVariable %ptr_block Uniform
+%main = OpFunction %void None %fnty
+%lbl = OpLabel
+%p = OpAccessChain %ptr_uint %var %uint_0
+OpStore %p %uint_1
+OpReturn
+OpFunctionEnd

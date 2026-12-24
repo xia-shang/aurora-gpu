@@ -62,8 +62,8 @@ accelerator path is legacy and out of product scope (see
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`/`vkCmdCopyBuffer2` (+KHR aliases), `vkCmdCopyImage`/`vkCmdCopyImage2`, `vkCmdCopyBufferToImage`/`vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer`/`vkCmdCopyImageToBuffer2`, `vkCmdBlitImage`/`vkCmdBlitImage2`, `vkCmdResolveImage`/`vkCmdResolveImage2`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with feature-gated creation, monotonic host/queue signals, host `vkWaitSemaphores` (ALL/ANY, timeout, threaded wake), and a real CP `FENCE` acknowledgement on the RTL path; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
-| Device extensions | 16 product extensions on both the host RefBackend and the RTL SimBackend (including the bounded G5.xb BDA path), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
-| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT16/INT8 arithmetic (`shaderInt16`, `shaderInt8`), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **nine-format storage images** (`RGBA8_UNORM/UINT/SINT`, `R32_UINT/SINT/SFLOAT`, `RGBA16F/UINT/SINT`, fixed/runtime descriptor arrays, R32_UINT unsigned and R32_SINT signed integer image atomics); **bounded BDA pointer graphs/atomics/barriers**; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
+| Device extensions | 19 product extensions on both the host RefBackend and the RTL SimBackend (including the bounded G5.xb BDA path and Batch-15 bounded subgroup extended types), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
+| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access and **8/16-bit storage push constants** (`storagePushConstant16/8`), INT16/INT8 arithmetic (`shaderInt16`, `shaderInt8`), `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` folding**, bounded 8/16-bit `VK_KHR_shader_subgroup_extended_types`; **seventeen-format storage images** (`RGBA8_UNORM/UINT/SINT`, `R32_UINT/SINT/SFLOAT`, `RGBA16F/UINT/SINT`, and narrow `R8/R16/RG16_UINT/SINT/SFLOAT`, fixed/runtime descriptor arrays, R32_UINT unsigned and R32_SINT signed integer image atomics); **bounded BDA pointer graphs/atomics/barriers**; **robustBufferAccess/nullDescriptor** guarded scalar/64/128-bit buffer accesses and null buffer/image reads-zero/discard; 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage**, storage-only `R32_UINT/SINT/SFLOAT`, `R8G8B8A8_UINT/SINT`, `R16G16B16A16_SFLOAT/UINT/SINT` and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`; storage-only formats limited to `UNDEFINED`/`GENERAL`/transfer layouts and GENERAL storage descriptors with bounded alias rules) |
@@ -538,10 +538,10 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Category | Supported | Rejected (with diagnostic) |
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
-| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model` | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities and subgroup extended types |
-| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D` with RGBA8/R32_UINT/R32_SINT/RGBA16F) | matrices, 64-bit int/float, other storage-image formats, cube/3D/array/MS images |
-| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
-| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
+| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`, `GroupNonUniform`, `GroupNonUniformVote/Arithmetic/Ballot/Shuffle/ShuffleRelative/Quad`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model`; bounded 8/16-bit subgroup extended result types | everything else (named in the diagnostic), including `GroupNonUniformClustered`/partitioned subgroup capabilities and 64-bit subgroup forms |
+| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D` with RGBA8/R32/RGBA16/R8/R16/RG16 bounded formats) | matrices, 64-bit int/float, other storage-image formats, cube/3D/array/MS images |
+| Storage | StorageBuffer, Uniform (read-only `Block` uniform buffers and std430/std140 offsets including packed 8/16-bit elements), PushConstant (32-bit plus 8/16-bit fields), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 16-bit workgroup memory, graphics stage records and uniform-block writes |
+| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` (narrow stores via guarded 32-bit `ATOM` AND/OR RMW) | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
 | Integer | 8/16/32-bit add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, `OpSConvert`/`OpUConvert`; `OpSDot`/`OpUDot`/`OpSUDot` and `Op*AccSat` for packed 4×8-bit and i8 vectors | div/mod/rem, 64-bit ops, `OpSUDotAccSat` beyond 32-bit accumulation, bitfield ops |
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
@@ -559,7 +559,10 @@ run time (n = 1024 = 16×64).  `--reject-divergent-branches` turns the warning
 into an error.  If-conversion of single-block `if` bodies is a TODO.
 
 Other compiler limits: one entry point per module (the module's `OpEntryPoint`
-is used, `pName` is recorded but not matched); no specialization constants;
+is used, `pName` is recorded but not matched); specialization constants use
+their declared defaults (no specialization-info override map) and scalar
+32/64-bit integer/boolean `OpSpecConstantOp` folding is supported; float/
+vector/composite `OpSpecConstantOp` remains rejected;
 live SSA registers must fit in R1–R23 (the legacy matrix path has a narrower
 window; see [Legacy](#legacy-out-of-product-scope)); clear diagnostic
 otherwise; dynamic push-constant indexing is rejected.  FP16
@@ -580,11 +583,12 @@ claim.
 
 | Extension | Advertised | Implemented behaviour | Honest limits |
 |---|---|---|---|
-| core `VkPhysicalDeviceFeatures::shaderInt16` | yes | bounded 16-bit signed/unsigned integer arithmetic, shifts, compares and conversions (widened to 32-bit AISA with per-op truncate/sign- or zero-extension), explicit 16/8-bit storage loads/stores, RefBackend and RTL | 16-bit push constants, 16-bit workgroup memory, 16-bit graphics stage I/O and 16-bit subgroup extended types are rejected loudly |
+| core `VkPhysicalDeviceFeatures::shaderInt16` | yes | bounded 16-bit signed/unsigned integer arithmetic, shifts, compares and conversions (widened to 32-bit AISA with per-op truncate/sign- or zero-extension), explicit 16/8-bit storage loads/stores and 8/16-bit storage push constants, RefBackend and RTL | 16-bit workgroup memory and 16-bit graphics stage I/O are rejected loudly; subgroup 8/16-bit result types are advertised separately via `VK_KHR_shader_subgroup_extended_types` |
 | core `VkPhysicalDeviceFeatures::shaderInt64` | yes | scalar 64-bit integer SPIR-V (`int64_t`/`uint64_t`): add/sub/mul/div/rem, bitwise/shifts, compares/select, negate/not, extend/trunc, bitfield insert/extract, bitreverse/bitcount, carry/borrow, extended multiply, rotates, GLSL min/max/clamp/abs/sign and find-bit builtins, exact i64↔f32 conversions, 64-bit push constants, scalar/`u64vec2` storage and shared layout, atomics, compute + vertex/fragment staging | 64-bit graphics stage inputs/outputs and `Float64` conversions are rejected loudly; 16-byte atomics, 128-bit/saturating results, shared/constant 128-bit vector memory, vector `OpPhi` and scoped class-7 forms remain outside the contract (bounded global 128-bit vector memory landed separately in G2.10). `VK_EXT_shader_atomic_int64` is not advertised as an extension; 64-bit atomics execute through the existing `ATOM`/`RED`/`ATOMS` lowering |
 | `VK_KHR_shader_float16_int8` | yes (`shaderFloat16`, `shaderInt8`) | FP16 add/sub/mul/div, negate, compares, F16↔F32 conversion; INT8 storage, arithmetic and conversions | FP16 arithmetic is emulated by widening to FP32 and rounding back (F2F.F16/F2F.F32); INT8 arithmetic runs on 32-bit ALU with truncation; `shaderInt16` is advertised separately with bounded 16-bit arithmetic |
-| `VK_KHR_16bit_storage` | yes (`storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | packed `f16`/`i16`/`u16` scalars and vectors in storage/uniform buffers (std430 `ArrayStride` honoured) | `storagePushConstant16` and `storageInputOutput16` are false; no 16-bit workgroup memory |
-| `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers | `storagePushConstant8` is false; no 8-bit workgroup memory |
+| `VK_KHR_16bit_storage` | yes (`storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`, `storagePushConstant16`) | packed `f16`/`i16`/`u16` scalars and vectors in storage/uniform buffers (std430 `ArrayStride` honoured) and 16-bit compute push constants (half bit-pattern exact) | `storageInputOutput16` is false; no 16-bit workgroup memory or graphics stage I/O |
+| `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`, `storagePushConstant8`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers and 8-bit compute push constants | no 8-bit workgroup memory or graphics stage I/O |
+| `VK_KHR_shader_subgroup_extended_types` | yes (bounded 8/16-bit result types; flat and Vulkan 1.2 `shaderSubgroupExtendedTypes`) | wave32 compute subgroup reductions/scans/broadcasts/shuffles/quad forms over signed/unsigned 8/16-bit values | 64-bit subgroup forms, clustered/partitioned ops and non-compute subgroup use reject loudly; variable subgroup size is not advertised (`VK_EXT_subgroup_size_control` absent) |
 | `VK_KHR_storage_buffer_storage_class` | yes | the StorageBuffer storage class is what the compiler already uses; extension is a compatibility alias | none |
 | `VK_KHR_shader_float_controls` | yes | properties report the host IEEE-754 default: RTE rounding, denormals preserved, independence `NONE` | no execution-mode control (`DenormPreserve` etc. are not lowered); only the default mode is guaranteed |
 | `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a matrix unit |
@@ -592,7 +596,7 @@ claim.
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
 | `VK_KHR_copy_commands2` | yes (no feature struct; promoted to Vulkan 1.3 core) | Vulkan 1.3 core + KHR aliases for `vkCmdCopyBuffer2`, `vkCmdCopyImage2`, `vkCmdCopyBufferToImage2`, `vkCmdCopyImageToBuffer2`, `vkCmdBlitImage2`, `vkCmdResolveImage2` (plus core `vkCmdCopyImage`/`vkCmdBlitImage`): multi-region buffer copy, 2D/array/3D mip/layer/z-slice buffer↔image and image↔image copies with padded row/height pitches, block-aligned partial compressed BC1..BC5/ASTC copies and full-mip compressed copies, nearest RGBA8 UNORM/SRGB/UINT/SINT blits, linear RGBA8_UNORM Q16.16 bilinear blit, full-image 4×/8×→1× colour resolve (real RTL ROP resolve on `AURORA_VK_BACKEND=sim`), full offset/stride/aspect/usage/sample/overlap/sType validation | non-null pNext chains (copy transforms/extensions), format conversion, 2D↔3D copy mixing, depth/stencil copies or resolves, multisampled copies, non-block-aligned/misaligned/out-of-range/overlapping compressed copies, compressed 3D BC volumes, and blits outside 2D 4-byte RGBA8 are rejected loudly at record time. Copy/blit moves execute in the ICD UMA memory glue on both backends; `copy_commands2_rtl` proves interop with a real RTL storage-image dispatch and two RTL ROP resolve jobs |
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
-| `VK_EXT_descriptor_indexing` | yes, storage-buffer + fixed/runtime sampled/storage-image slice (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingStorageImageUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`, `shaderStorageImageArrayNonUniformIndexing`; core `shaderSampledImageArrayDynamicIndexing`/`shaderStorageImageArrayDynamicIndexing`) | fixed/runtime 1..32 storage/uniform-buffer and 2..32 sampled/storage image descriptor arrays in consecutive constant-bank slots (runtime `OpTypeRuntimeArray` length comes from the pipeline-layout `descriptorCount`, 1..32 buffers / 2..32 images); dynamic buffer/storage-image indices lower to bounded `LDC`+`SETP`+predicated `MOV`; sampled-image arrays use a warp-uniform dynamic TEX descriptor offset with a trailing null slot; variable count allocated 1..layoutCount and unwritten slots stay zero/null; `dstArrayElement` updates and update-after-bind observed at submit; fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar or array bindings consume aligned `pDynamicOffsets` and apply them to base+range with submit-time bounds validation | separate-sampler arrays, 1-element image arrays, image/texel-buffer update-unused-while-pending, non-uniform sampled-image arrays, variable-count dynamic buffers, missing layout runtime bound, wrong/misaligned/out-of-range dynamic offsets; all rejected loudly (uniform block shaders remain outside the compiler subset) |
+| `VK_EXT_descriptor_indexing` | yes, storage-buffer + fixed/runtime sampled/storage-image slice (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `descriptorBindingSampledImageUpdateAfterBind`, `descriptorBindingStorageImageUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`, `shaderStorageImageArrayNonUniformIndexing`; core `shaderSampledImageArrayDynamicIndexing`/`shaderStorageImageArrayDynamicIndexing`) | fixed/runtime 1..32 storage/uniform-buffer and 2..32 sampled/storage image descriptor arrays in consecutive constant-bank slots (runtime `OpTypeRuntimeArray` length comes from the pipeline-layout `descriptorCount`, 1..32 buffers / 2..32 images); dynamic buffer/storage-image indices lower to bounded `LDC`+`SETP`+predicated `MOV`; sampled-image arrays use a warp-uniform dynamic TEX descriptor offset with a trailing null slot; variable count allocated 1..layoutCount and unwritten slots stay zero/null; `dstArrayElement` updates and update-after-bind observed at submit; fixed-count `STORAGE_BUFFER_DYNAMIC`/`UNIFORM_BUFFER_DYNAMIC` scalar or array bindings consume aligned `pDynamicOffsets` and apply them to base+range with submit-time bounds validation | separate-sampler arrays, 1-element image arrays, image/texel-buffer update-unused-while-pending, non-uniform sampled-image arrays, variable-count dynamic buffers, missing layout runtime bound, wrong/misaligned/out-of-range dynamic offsets; all rejected loudly; compute uniform block shaders are supported read-only (Batch-15 R1) |
 | core `robustBufferAccess` + `VK_EXT_robustness2` + core `robustImageAccess` | yes (`robustBufferAccess`; `VK_EXT_robustness2` spec 1 with `nullDescriptor=TRUE`, `robustBufferAccess2=TRUE`, `robustImageAccess2=TRUE`; Vulkan 1.3 `robustImageAccess=TRUE`) | core buffer guards check `offset <= range && range-offset >= size` all-or-nothing; `robustBufferAccess2` guards 32-bit vector components independently (partial vec4 load/stores zero/discard only OOB components; scalar 64-bit/atomic widths stay natural-width); storage-image OOB guards clamp/predicate reads zero and discard stores/atomics in compute and fragment stages; null buffer/storage-image/sampled-image descriptors read zero/discard, storage `imageSize=(0,0)`, sampled uses a valid 1x1 zero device page descriptor matching sampled type and array/cube/volume shape | unsupported image formats/multisample and misaligned 128-bit references remain rejected loudly; null sampled volume/layer out-of-range coordinates retain the deterministic code-3 fault; nullDescriptor/robustness2 request without the extension rejected loudly |
 | Graphics dynamic state (core) | yes (`VK_DYNAMIC_STATE_VIEWPORT`, `SCISSOR`, `VIEWPORT_WITH_COUNT`, `SCISSOR_WITH_COUNT`, `LINE_WIDTH`, `CULL_MODE`, `FRONT_FACE`, `DEPTH_TEST_ENABLE`, `DEPTH_WRITE_ENABLE`, `DEPTH_COMPARE_OP`, `DEPTH_BOUNDS_TEST_ENABLE`, `DEPTH_BOUNDS`, `DEPTH_BIAS_ENABLE`, `DEPTH_BIAS`, `STENCIL_TEST_ENABLE`, `STENCIL_OP`, `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`, `PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE`, `VERTEX_INPUT_BINDING_STRIDE`) | bounded setters validate arguments, store per-command snapshots and work across inline/secondary paths on RefBackend and RTL; depth bias is constant-only (slope/clamp 0), stencil face mask is `FRONT_AND_BACK`, topology is restricted to the ten list/strip/fan/point/line/adjacency topologies (patch list rejects), vertex stride comes from `vkCmdBindVertexBuffers2::pStrides` (`pSizes` rejects), missing/invalid state rejects loudly | blend/logic constants, extended-dynamic-state3 colour-write/blend-enable/sample-mask forms, rasterizer discard, depth-clamp extension, patch-control points, general dynamic vertex-input layout, multiple viewports/scissors, transform feedback and geometry/tessellation stages remain rejected loudly |
 | `VK_KHR_buffer_device_address` | yes on both RefBackend and RTL SimBackend (`bufferDeviceAddress`, Vulkan 1.2 aggregate too; G5.xb bounded path) | `vkGetBufferDeviceAddress` (16-byte aligned, feature-gated), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer`/`buffer_reference` compute scalar/vector loads/stores via `OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`LDG.128`/`STG.128`/`IMAD.WIDE`/`IADD64` lowering, pointer load/store, natural-alignment + live-allocation-window guard (`BDA_VALID_BASE`/`BDA_VALID_LIMIT` constant-bank offsets, no MMIO), RTL image-address allocation when enabled | capture replay and multi-device false; graphics BDA, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain` and pointer compare/diff, pointer phis, `PhysicalStorageBuffer` atomics, misaligned constant offsets, and query/pipeline use without the enabled `bufferDeviceAddress` feature are rejected loudly; no full generic BDA pointer graph/loop/barrier/atomic or `robustBufferAccess2` claim |
@@ -604,7 +608,7 @@ extension enablement failing:
 | Feature | Why not | Status / next |
 |---|---|---|
 | `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float` | not implemented | not claimed |
-| `VK_KHR_shader_subgroup_extended_types`, `VK_EXT_subgroup_size_control`, clustered/partitioned subgroup ops | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; 64-bit/8/16-bit subgroup forms and clustered/partitioned ops are rejected loudly |
+| `VK_EXT_subgroup_size_control`, clustered/partitioned subgroup ops, 64-bit subgroup forms | not implemented; subgroup size is fixed at 32 and wave32 only | not claimed; 64-bit and clustered/partitioned forms are rejected loudly (8/16-bit result types are advertised via `VK_KHR_shader_subgroup_extended_types`) |
 
 ### Subgroup operations (wave32 compute)
 
@@ -768,20 +772,23 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_textured_cube build/vulkan/textured_cube.png
 ```
 
-### Storage images (G5 compute increment + G5.xa/G5.xc + Batch-14 matrix)
+### Storage images (G5 compute increment + G5.xa/G5.xc + Batch-14 matrix + Batch-15 R2)
 
 Compute shaders can read and write a **single-layer 2D storage image** with
-`imageLoad`, `imageStore` and `imageSize` for nine formats:
+`imageLoad`, `imageStore` and `imageSize` for seventeen formats:
 `layout(rgba8/rgba8ui/rgba8i)` (RGBA8_UNORM/UINT/SINT),
-`layout(r32ui/r32i/r32f)` (R32_UINT/SINT/SFLOAT) and
-`layout(rgba16f/rgba16ui/rgba16i)` (RGBA16F/UINT/SINT).  The ICD accepts
+`layout(r32ui/r32i/r32f)` (R32_UINT/SINT/SFLOAT),
+`layout(rgba16f/rgba16ui/rgba16i)` (RGBA16F/UINT/SINT) and the narrow
+storage-only group `layout(r8ui/r8i/r16ui/r16i/r16f/rg16ui/rg16i/rg16f)`
+(R8/R16/RG16 UINT/SINT/SFLOAT).  The ICD accepts
 `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` only for a 1×, `mipLevels=1`,
 `arrayLayers=1` image created with `VK_IMAGE_USAGE_STORAGE_BIT` and bound in
-`VK_IMAGE_LAYOUT_GENERAL`; storage-only formats (`R32_*`, `RGBA16F/UINT/SINT`)
-accept only `STORAGE | TRANSFER_SRC | TRANSFER_DST` with STORAGE required and
-restrict transitions to `UNDEFINED`/`GENERAL`/transfer layouts, while
-RGBA8_UNORM/UINT/SINT are dual-use and keep their sampled/colour/transfer
-paths.  A sampler is forbidden on storage descriptors.  Pipeline creation
+`VK_IMAGE_LAYOUT_GENERAL`; storage-only formats (`R32_*`, `RGBA16F/UINT/SINT`
+and the narrow R8/R16/RG16 group) accept only `STORAGE | TRANSFER_SRC |
+TRANSFER_DST` with STORAGE required and restrict transitions to
+`UNDEFINED`/`GENERAL`/transfer layouts, while RGBA8_UNORM/UINT/SINT are
+dual-use and keep their sampled/colour/transfer paths.  Narrow images require
+a 4-byte-multiple total byte size (odd tails reject loudly).  A sampler is forbidden on storage descriptors.  Pipeline creation
 checks the shader uses the binding as a storage image; dispatch validation
 checks format agreement, live layout GENERAL and rejects storage-vs-sampled
 aliasing in one dispatch.
@@ -790,7 +797,10 @@ There is no new instruction class: the compiler emits the constant-bank
 storage descriptor offset, and the AISA backend turns `imageLoad` into
 guarded predicated 32-bit `LDG` of `base + y*rowPitch + x*4` (or two 32-bit
 words at +0/+4 with stride 8 for RGBA16 formats) and `imageStore` into
-guarded 32-bit `STG`.  RGBA8_UNORM expands bytes with `uitofp`/`fmul(1/255)`
+guarded 32-bit `STG`.  Batch-15 R2 narrow formats load with guarded
+`LDG.U8/S8/U16/S16` and store through two guarded existing 32-bit global
+`ATOM` AND/OR operations on the containing aligned word (disjoint lane byte
+masks commute; no new ISA word).  RGBA8_UNORM expands bytes with `uitofp`/`fmul(1/255)`
 and writes clamp → `×255` → `+0.5` → `F2I.U32`; R32_INT load returns
 `(word,0,0,1)` and R32F returns `(float(word),+0,+0,1)`; packed RGBA8/RGBA16
 integer lanes zero/sign-extend on load and pack low bits on store.  RGBA16F
@@ -843,8 +853,9 @@ checks the count and 16-byte alignment (a rejected bind leaves the previous
 valid binding intact), and submission adds the offset to the descriptor base
 and verifies `descriptor offset + dynamic offset + range <= buffer size`
 before executing any shader.  Dynamic offsets are snapshotted with the command
-and observe update-after-bind descriptor updates at submission.  Uniform block
-shaders remain outside the compiler subset.
+and observe update-after-bind descriptor updates at submission.  Compute
+uniform block shaders are supported read-only by Batch-15 R1 (std140/std430,
+static/dynamic offsets, robust guards).
 
 A SIMTCore fix latches the uniform TEX/TXL/TLD descriptor-bank address from
 the active lane when the instruction issues, so blocks smaller than the
@@ -1142,10 +1153,10 @@ implemented for multi-subpass render passes), aliased attachment storage across
 framebuffer slots, unsupported subpass dependency flags/stages/accesses or
 external-to-external/backwards/base-invalid edges, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing,
-geometry/tessellation stages, RGBA32F/RGBA8_UINT/SINT/R32F/other storage-image
-formats, mipmapped/arrayed/3D/cube storage images, signed/float/64-bit image
-atomics, sparse binding, specialization
-constants, separate-sampler arrays, 1-element image descriptor arrays,
+geometry/tessellation stages, storage-image formats outside the
+seventeen-format matrix (e.g. RGBA32F/RGBA8_SNORM), mipmapped/arrayed/3D/cube
+storage images, float/64-bit/16-byte image atomics, sparse binding,
+specialization-info overrides, separate-sampler arrays, 1-element image descriptor arrays,
 variable-count dynamic buffers, non-uniform sampled-image descriptor arrays,
 uniform/storage texel buffers,
 pipeline-statistics query pools (creation is rejected loudly because no
@@ -1162,8 +1173,8 @@ storage aliases, mismatched resolve views, combined depth/stencil without a
 matching stencil attachment or invalid render areas, and queue-family ownership transfers.  Descriptor arrays are limited to bounded 1..32 storage/uniform-buffer and
 2..32 sampled/storage-image arrays, fixed or runtime-sized with a layout
 `descriptorCount`; separate-sampler arrays and variable-count dynamic buffers
-stay rejected.  Uniform block shader compilation remains unsupported (storage
-buffer dynamic offsets execute on both backends).  Buffer device address is
+stay rejected.  Compute uniform block shaders are supported read-only
+(Batch-15 R1; storage/uniform dynamic offsets execute on both backends).  Buffer device address is
 implemented on both the host RefBackend and the bounded RTL SimBackend compute
 path (G5.xb): the extension and `bufferDeviceAddress` feature are advertised,
 queries/pipelines are gated on the enabled feature, and the RTL path uses

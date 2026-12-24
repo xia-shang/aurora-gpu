@@ -190,6 +190,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_EXT_robustness2",
         "VK_KHR_buffer_device_address",
         "VK_KHR_cooperative_matrix",
+        "VK_KHR_shader_subgroup_extended_types",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -197,7 +198,6 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         dump_word(dump, found ? 1u : 0u);
     }
     const char* absent[] = {
-        "VK_KHR_shader_subgroup_extended_types",
         "VK_EXT_subgroup_size_control",
         "VK_EXT_shader_atomic_float",
         "VK_KHR_shader_subgroup_clustered",
@@ -226,9 +226,13 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     VkPhysicalDeviceVulkan13Features v13{};
     v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subsg{};
+    subsg.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
-    s8.pNext = &di;
+    s8.pNext = &subsg;
+    subsg.pNext = &di;
     di.pNext = &r2;
     r2.pNext = &bda;
     bda.pNext = &v12;
@@ -247,6 +251,7 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         s16.uniformAndStorageBuffer16BitAccess,
         s16.storagePushConstant16, s16.storageInputOutput16,
         s8.storageBuffer8BitAccess, s8.storagePushConstant8,
+        subsg.shaderSubgroupExtendedTypes,
         di.shaderStorageBufferArrayNonUniformIndexing,
         di.shaderStorageImageArrayNonUniformIndexing,
         di.descriptorBindingStorageBufferUpdateAfterBind,
@@ -269,15 +274,18 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     EXPECT(f2.features.shaderInt64 == VK_TRUE &&
                f2.features.shaderFloat64 == VK_FALSE,
            "core int64/float64 feature consistency");
-    EXPECT(s16.storagePushConstant16 == VK_FALSE &&
-               s8.storagePushConstant8 == VK_FALSE,
-           "16/8-bit push-constant features false");
+    EXPECT(s16.storagePushConstant16 == VK_TRUE &&
+               s16.storageInputOutput16 == VK_FALSE &&
+               s8.storagePushConstant8 == VK_TRUE,
+           "16/8-bit push-constant features true, stage I/O false");
+    EXPECT(subsg.shaderSubgroupExtendedTypes == VK_TRUE,
+           "flat subgroup extended types feature true");
     EXPECT(r2.nullDescriptor == VK_TRUE &&
                r2.robustBufferAccess2 == VK_TRUE &&
                r2.robustImageAccess2 == VK_TRUE,
            "robustness2 feature consistency");
-    EXPECT(v12.shaderSubgroupExtendedTypes == VK_FALSE,
-           "subgroup extended types feature false");
+    EXPECT(v12.shaderSubgroupExtendedTypes == VK_TRUE,
+           "subgroup extended types feature true");
 
     VkPhysicalDeviceSubgroupProperties sg{};
     sg.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
@@ -360,6 +368,17 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         {VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_SAMPLED_BIT},
         {VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT},
         {VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT},
+        {VK_FORMAT_R8_UINT,
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+             VK_IMAGE_USAGE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8_SINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16_UINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16_SINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16G16_UINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16G16_SINT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R16G16_SFLOAT, VK_IMAGE_USAGE_STORAGE_BIT},
+        {VK_FORMAT_R8_UINT, VK_IMAGE_USAGE_SAMPLED_BIT},
     };
     for (const Case& c : cases) {
         VkImageFormatProperties ifp{};
@@ -457,7 +476,7 @@ bool test_device_validation(Ctx& ctx) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "unsupported core feature refused");
         if (d) vkDestroyDevice(d, nullptr);
-        const char* bad_ext[] = {"VK_KHR_shader_subgroup_extended_types"};
+        const char* bad_ext[] = {"VK_EXT_shader_atomic_float"};
         dci.pEnabledFeatures = nullptr;
         dci.enabledExtensionCount = 1;
         dci.ppEnabledExtensionNames = bad_ext;
@@ -773,8 +792,8 @@ const VkFormat kUnsupported[] = {
     VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
     VK_FORMAT_R32G32_SFLOAT,
-    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8_UINT, VK_FORMAT_R8G8_UINT,
-    VK_FORMAT_R8_SINT, VK_FORMAT_R16_UINT, VK_FORMAT_R32G32_SINT,
+    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8_UINT,
+    VK_FORMAT_R16G16_UNORM, VK_FORMAT_R32G32_SINT,
 };
 
 bool test_limits_and_features(Ctx& ctx) {
@@ -936,6 +955,11 @@ bool test_format_matrix(Ctx& ctx) {
            "R32_SINT feature matrix");
     expect(VK_FORMAT_R16G16B16A16_SFLOAT, kStorage | kTransfer,
            "RGBA16F storage feature matrix");
+    for (VkFormat f : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
+                       VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
+                       VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_UINT,
+                       VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT})
+        expect(f, kStorage | kTransfer, "narrow storage feature matrix");
     for (VkFormat f : kCompressed)
         expect(f, kTransfer | kSampled | kLinear,
                "BC compressed feature matrix");

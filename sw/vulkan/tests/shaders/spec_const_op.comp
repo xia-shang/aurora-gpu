@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(constant_id = 0) const uint K = 4u;
+layout(constant_id = 1) const uint SHIFT = 2u;
+const uint M = (K * 3u + 1u) << SHIFT;
+const uint N = (K > 2u) ? M : 7u;
+layout(set = 0, binding = 0) buffer Out { uint v[32]; } outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    outb.v[i] = (i + M) ^ N;
+}

@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std140) uniform Params {
+    vec4 scale;
+    uint base;
+    uint pad[3];
+    vec4 offsets[8];
+} pc;
+layout(set = 0, binding = 1, std430) buffer Out {
+    vec4 v[32];
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 o = pc.offsets[i & 7u];
+    outb.v[i] = pc.scale * float(pc.base + i) + o;
+}

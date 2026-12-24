@@ -54,6 +54,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_timeline_semaphore",
     "VK_KHR_synchronization2",
     "VK_KHR_copy_commands2",
+    "VK_KHR_shader_subgroup_extended_types",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",
@@ -101,8 +102,8 @@ int main() {
                "robustness2 nullDescriptor is advertised");
         EXPECT(has_extension(exts, "VK_KHR_buffer_device_address"),
                "buffer device address is advertised");
-        EXPECT(!has_extension(exts, "VK_KHR_shader_subgroup_extended_types"),
-               "64-bit subgroup extended types are not advertised");
+        EXPECT(has_extension(exts, "VK_KHR_shader_subgroup_extended_types"),
+               "bounded 8/16-bit subgroup extended types are advertised");
         EXPECT(!has_extension(exts, "VK_EXT_subgroup_size_control"),
                "variable subgroup size control is not advertised");
         std::printf("  device extensions: %u advertised\n", n);
@@ -157,12 +158,15 @@ int main() {
                "storageBuffer16BitAccess advertised");
         EXPECT(s16.uniformAndStorageBuffer16BitAccess == VK_TRUE,
                "uniformAndStorageBuffer16BitAccess advertised");
-        EXPECT(s16.storagePushConstant16 == VK_FALSE,
-               "storagePushConstant16 is not claimed");
+        EXPECT(s16.storagePushConstant16 == VK_TRUE &&
+                   s16.storageInputOutput16 == VK_FALSE,
+               "storagePushConstant16 claimed, stage I/O rejected");
         EXPECT(s8.storageBuffer8BitAccess == VK_TRUE,
                "storageBuffer8BitAccess advertised");
         EXPECT(s8.uniformAndStorageBuffer8BitAccess == VK_TRUE,
                "uniformAndStorageBuffer8BitAccess advertised");
+        EXPECT(s8.storagePushConstant8 == VK_TRUE,
+               "storagePushConstant8 advertised");
         EXPECT(dot.shaderIntegerDotProduct == VK_TRUE,
                "shaderIntegerDotProduct advertised");
         EXPECT(timeline.timelineSemaphore == VK_TRUE,
@@ -260,6 +264,27 @@ int main() {
         std::printf("  cooperative matrix entries: %u\n", n);
     }
 
+    // Batch-15 R4: flat subgroup extended-types feature struct is filled.
+    {
+        VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sf{};
+        sf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &sf;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(sf.shaderSubgroupExtendedTypes == VK_TRUE,
+               "flat shaderSubgroupExtendedTypes feature advertised");
+    }
+    {
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f12;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(f12.shaderSubgroupExtendedTypes == VK_TRUE,
+               "Vulkan 1.2 shaderSubgroupExtendedTypes advertised");
+    }
     // Aggregate feature structs must be filled without truncating the chain.
     {
         VkPhysicalDeviceVulkan11Features a11{};
@@ -274,12 +299,16 @@ int main() {
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &a11;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
-        EXPECT(a11.storageBuffer16BitAccess == VK_TRUE,
-               "1.1 aggregate fills storageBuffer16BitAccess");
+        EXPECT(a11.storageBuffer16BitAccess == VK_TRUE &&
+                   a11.storagePushConstant16 == VK_TRUE,
+               "1.1 aggregate fills storageBuffer16BitAccess/push16");
         EXPECT(a12.timelineSemaphore == VK_TRUE &&
                    a12.shaderFloat16 == VK_TRUE &&
-                   a12.storageBuffer8BitAccess == VK_TRUE,
-               "1.2 aggregate fills timeline/fp16/8-bit storage");
+                   a12.storageBuffer8BitAccess == VK_TRUE &&
+                   a12.storagePushConstant8 == VK_TRUE &&
+                   a12.shaderSubgroupExtendedTypes == VK_TRUE,
+               "1.2 aggregate fills timeline/fp16/8-bit storage/push8/"
+               "subgroupExtendedTypes");
         EXPECT(a12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE &&
                    a12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
                    a12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
@@ -330,8 +359,8 @@ int main() {
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(f12.subgroupBroadcastDynamicId == VK_TRUE,
                "dynamic subgroup broadcast/shuffle ids are supported");
-        EXPECT(f12.shaderSubgroupExtendedTypes == VK_FALSE,
-               "64-bit subgroup extended types are not advertised");
+        EXPECT(f12.shaderSubgroupExtendedTypes == VK_TRUE,
+               "bounded 8/16-bit subgroup extended types are advertised");
     }
 
     {
@@ -412,10 +441,16 @@ int main() {
     s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
     s16.storageBuffer16BitAccess = VK_TRUE;
     s16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+    s16.storagePushConstant16 = VK_TRUE;
     VkPhysicalDevice8BitStorageFeatures s8{};
     s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
     s8.storageBuffer8BitAccess = VK_TRUE;
     s8.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+    s8.storagePushConstant8 = VK_TRUE;
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures subsg{};
+    subsg.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+    subsg.shaderSubgroupExtendedTypes = VK_TRUE;
     VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
     dot.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
@@ -458,7 +493,8 @@ int main() {
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
-    s8.pNext = &dot;
+    s8.pNext = &subsg;
+    subsg.pNext = &dot;
     dot.pNext = &tl;
     tl.pNext = &sync2;
     sync2.pNext = &coop;
