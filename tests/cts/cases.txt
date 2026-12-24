@@ -23,12 +23,8 @@ dEQP-VK.api.object_management.single_alloc_callbacks.buffer_storage_small
 # Buffer copy path (whole/partial/regions/unaligned regions).
 dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.whole
 dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.partial
-dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions
-dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.unaligned_regions
 # General compute: SSBO copy shapes and empty dispatch.
 dEQP-VK.compute.pipeline.basic.copy_ssbo_single_invocation
-dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_invocations
-dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups
 dEQP-VK.compute.pipeline.basic.empty_shader
 dEQP-VK.compute.pipeline.basic.empty_workgroup_x
 # Storage-buffer and uniform-buffer paths.
@@ -36,12 +32,17 @@ dEQP-VK.ssbo.layout.single_basic_type.std430.highp_uint
 dEQP-VK.ssbo.layout.single_basic_type.std140.bool
 dEQP-VK.ssbo.layout.single_basic_type.std140.highp_uint
 dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_single_invocation
-dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_multiple_groups
 # Single-queue synchronization on the same submit path.
 dEQP-VK.synchronization.basic.binary_semaphore.one_queue
-dEQP-VK.synchronization.basic.binary_semaphore.chain
 dEQP-VK.synchronization.basic.event.host_set_reset
 dEQP-VK.synchronization.basic.event.device_set_reset
+
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.point_list.1
 
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object

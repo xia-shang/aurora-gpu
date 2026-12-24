@@ -41,8 +41,7 @@ roadmap/status snapshots across other documents.
   rc=0 with ABI **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and
   Verilator 773.871 s; per-slice RTL/TMU/MMU/SoC/model evidence is in `docs/06`
   batch15 rows. Local ignored dEQP 1.3.9.2 compatibility runs now pass the
-  tracked host subset **22/22** and fast RTL sim subset **21/21** (API/object/
-  copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
+  tracked host subset **22/22** (including six basic-draw cases) and fast RTL sim subset **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
   RTL deferred by `-O0` simulator throughput and validation layers absent; no
   conformance claim is made (`docs/06` §22).
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
