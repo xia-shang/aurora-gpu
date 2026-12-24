@@ -48,9 +48,9 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertEqual(len(names), len(set(names)))
         self.assertEqual(set(names), {
             "legacy-vecadd", "legacy-ring", "legacy-triangle32",
-            "uma-dram", "mmu-sv39", "ring-multi", "ring-preempt",
-            "boot-mcu", "fault-mem-l2", "fault-cp", "fault-mcu",
-            "fault-dma", "fault-iommu", "soak-board",
+            "legacy-shared", "uma-dram", "mmu-sv39", "ring-multi",
+            "ring-preempt", "boot-mcu", "fault-mem-l2", "fault-cp",
+            "fault-mcu", "fault-dma", "fault-iommu", "soak-board",
         })
         covered = {tag for row in matrix.ROWS for tag in row.coverage}
         self.assertEqual(matrix.REQUIRED_COVERAGE - covered, set())
@@ -65,6 +65,8 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         for needle in ("preempt_grid_soc.s", "soc_ring_preempt.c",
                        "soc_boot_mcu.c", "soc_ring_preempt.bin",
                        "soc_boot_mcu.bin", "preempt_grid_kernel.h",
+                       "shared_reduce_soc.s", "shared_reduce_soc_kernel.h",
+                       "soc_shared_reduce.c", "soc_shared_reduce.bin",
                        "soc_fault_mem.c", "soc_fault_cp.c",
                        "soc_fault_mcu.c", "soc_fault_dma.c",
                        "soc_fault_iommu.c", "soc_board_soak.c",
@@ -75,6 +77,7 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         fixture_dir = ROOT / "tests/soc/fixtures"
         for name in ("soc_fw_common.h", "preempt_grid_soc.s",
                      "soc_ring_preempt.c", "soc_boot_mcu.c",
+                     "soc_shared_reduce.c",
                      "soc_fault_mem.c", "soc_fault_cp.c",
                      "soc_fault_mcu.c", "soc_fault_dma.c",
                      "soc_fault_iommu.c", "soc_board_soak.c"):
@@ -137,6 +140,13 @@ class SocMatrixDefinitionTest(unittest.TestCase):
             ROOT / "tests/soc/fixtures/soc_fault_iommu.c")
         soak_board = c_defines(
             ROOT / "tests/soc/fixtures/soc_board_soak.c")
+        shared_reduce = c_defines(
+            ROOT / "tests/soc/fixtures/soc_shared_reduce.c")
+        self.assertEqual(shared_reduce["SHARED_OUT_ADDR"], tb["SHARED_OUT"])
+        self.assertEqual(shared_reduce["SHARED_EVIDENCE_ADDR"],
+                         tb["SHARED_EVIDENCE"])
+        self.assertEqual(shared_reduce["EXPECTED_SUM"], tb["SHARED_SUM"])
+        self.assertEqual(shared_reduce["LAUNCH_FENCE"], tb["SHARED_FENCE"])
         self.assertEqual(fault_iommu["FAULT_IOMMU_EVIDENCE_ADDR"],
                          tb["FAULT_EVIDENCE"])
         self.assertEqual(fault_iommu["IOMMU_PROBE_ADDR"], 0x00036000)
@@ -146,6 +156,12 @@ class SocMatrixDefinitionTest(unittest.TestCase):
         self.assertEqual(soak_board["SOAK_EVIDENCE_ADDR"],
                          tb["FAULT_EVIDENCE"])
         self.assertEqual(soak_board["SOAK_ITERS"], 8)
+        kernel = (ROOT / "sw/soc/kernels/shared_reduce_soc.s").read_text(
+            encoding="utf-8")
+        self.assertIn("BAR.SYNC", kernel)
+        self.assertIn("LDS R14, [R13+0]", kernel)
+        self.assertIn("STS [R4+0], R1", kernel)
+        self.assertIn("MOV R6, 0x14000", kernel)
 
     def test_ring_preempt_kernel_uses_disjoint_output_regions(self) -> None:
         src = (ROOT / "tests/soc/fixtures/preempt_grid_soc.s").read_text(
@@ -276,6 +292,234 @@ class SocMatrixParserTest(unittest.TestCase):
             matrix.verify_row(row, good.replace("info=0x1", "info=0x0"))
         with self.assertRaises(matrix.MatrixError):
             matrix.verify_row(row, good.replace("coh w=100", "coh w=0"))
+
+    def test_legacy_shared_accepts_exact_sum_and_rejects_bad_evidence(
+            self) -> None:
+        row = matrix.ROW_BY_NAME["legacy-shared"]
+        good = (
+            "shared-reduce: copying kernel\nSHARED REDUCE OK\n"
+            "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
+            "cycles=12345)\n"
+        )
+        ev = matrix.verify_row(row, good)
+        self.assertEqual(ev["sum"], 496)
+        self.assertEqual(ev["fence"], 0x33)
+        self.assertEqual(ev["words_checked"], 9)
+        self.assertEqual(ev["evidence_words"], 8)
+        for old, new in (
+            ("sum=496", "sum=495"),
+            ("kernel_words=36", "kernel_words=0"),
+            ("fence=0x33", "fence=0x32"),
+            ("errors=0", "errors=1"),
+            ("evidence=8", "evidence=7"),
+            ("words=9", "words=8"),
+        ):
+            bad = good.replace(old, new)
+            with self.assertRaises(matrix.MatrixError, msg=f"{old}->{new}"):
+                matrix.verify_row(row, bad)
+        with self.assertRaises(matrix.MatrixError):
+            matrix.verify_row(row, good.replace("SHARED REDUCE OK\n", ""))
+
+    def test_legacy_shared_kernel_assembles_to_expected_words(self) -> None:
+        out = ROOT / "build" / "test_shared_reduce_soc.bin"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        proc = subprocess.run(
+            [sys.executable, "-m", "aurora_asm.assembler",
+             str(ROOT / "sw/soc/kernels/shared_reduce_soc.s"),
+             "--bin", str(out), "--quiet"],
+            cwd=ROOT, env={"PYTHONPATH": str(ROOT / "sw")},
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            timeout=60,
+        )
+        try:
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            data = out.read_bytes()
+            self.assertEqual(len(data), 36 * 4)
+        finally:
+            out.unlink(missing_ok=True)
+
+    def _summary_fixture(self, entry: dict, row, sim_sha: str = "0" * 64):
+        bounds = matrix.summary_resource_bounds(
+            [row], 1800.0, 16 * 1024 * 1024, sim_sha)
+        fixed = dict(entry)
+        fixed.update({
+            "sim_sha256": sim_sha,
+            "firmware_sha256": "1" * 64,
+            "log_sha256": "2" * 64,
+            "log_bytes": 400,
+            "resource_bounds": {
+                "max_cycles": row.max_cycles,
+                "max_wall_seconds": bounds["per_row_wall_timeout_s"][row.name],
+                "max_log_bytes": bounds["per_row_max_log_bytes"][row.name],
+            },
+        })
+        fixed = matrix.finalize_row(fixed)
+        return {
+            "schema": "aurora-soc-v2-matrix/1",
+            "rows": [fixed],
+            "rows_sha256": matrix.canonical_digest([fixed]),
+            "resource_bounds": bounds,
+            "evidence": {
+                "row_order": [row.name],
+                "per_row_log_sha256": {row.name: fixed["log_sha256"]},
+                "per_row_evidence_sha256": {
+                    row.name: fixed["evidence_sha256"]},
+            },
+            "failures": 0,
+        }
+
+    def test_matrix_summary_digest_rejects_tampering_and_bad_rows(self) -> None:
+        row = matrix.ROW_BY_NAME["legacy-shared"]
+        good = (
+            "SHARED REDUCE OK\n"
+            "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
+            "cycles=12345)\n"
+        )
+        evidence = matrix.verify_row(row, good)
+        summary = self._summary_fixture(evidence, row)
+        entry = summary["rows"][0]
+        report = matrix.validate_summary(summary)
+        self.assertEqual(report, {"rows": 1, "total_cycles": 12345,
+                                  "total_words": 9})
+        # Every tamper category must be rejected loudly.
+        cases = {
+            "schema": {**summary, "schema": "bad"},
+            "failures": {**summary, "failures": 1},
+            "empty": {**summary, "rows": [], "rows_sha256":
+                      matrix.canonical_digest([])},
+            "rows_sha": {**summary, "rows_sha256": "f" * 64},
+            "missing_sha": {**summary, "rows": [
+                {k: v for k, v in entry.items() if k != "log_sha256"}
+            ]},
+            "bounds": {**summary, "resource_bounds": {}},
+            "evidence": {**summary, "evidence": {}},
+        }
+        for name, bad in cases.items():
+            with self.assertRaises(matrix.MatrixError, msg=name):
+                matrix.validate_summary(bad)
+        for field, value in (
+            ("cycles", 0), ("cycles", True), ("cycles", row.max_cycles + 1),
+            ("words_checked", 10),
+            ("coverage", ["legacy"]), ("firmware", "other.bin"),
+            ("args", ["--other"]), ("evidence_sha256", "f" * 64),
+            ("sim_sha256", "xyz"), ("resource_bounds", {}),
+        ):
+            tampered = dict(entry)
+            tampered[field] = value
+            bad = {**summary, "rows": [tampered],
+                   "rows_sha256": matrix.canonical_digest([tampered])}
+            with self.assertRaises(matrix.MatrixError, msg=f"{field}={value!r}"):
+                matrix.validate_summary(bad)
+        unknown = dict(entry)
+        unknown["row"] = "no-such-row"
+        bad = {**summary, "rows": [unknown],
+               "rows_sha256": matrix.canonical_digest([unknown])}
+        with self.assertRaises(matrix.MatrixError):
+            matrix.validate_summary(bad)
+        duplicate = {**summary, "rows": [entry, dict(entry)],
+                     "rows_sha256": matrix.canonical_digest([entry, entry])}
+        with self.assertRaises(matrix.MatrixError):
+            matrix.validate_summary(duplicate)
+
+    def test_cli_verify_summary_accepts_valid_and_rejects_tamper(self) -> None:
+        import json
+        import tempfile
+        row = matrix.ROW_BY_NAME["legacy-shared"]
+        good = (
+            "SHARED REDUCE OK\n"
+            "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 status=0x600d0000 "
+            "sum=496 kernel_words=36 fence=0x33 errors=0 evidence=8 words=9 "
+            "cycles=12345)\n"
+        )
+        evidence = matrix.verify_row(row, good)
+        summary = self._summary_fixture(evidence, row)
+        entry = summary["rows"][0]
+        tool = ROOT / "tests/soc/run_matrix.py"
+        with tempfile.TemporaryDirectory(prefix="aurora-soc-summary-") as tmp:
+            path = Path(tmp) / "summary.json"
+            path.write_text(json.dumps(summary), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(tool), "--verify-summary", str(path)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("SOC MATRIX SUMMARY PASS rows=1", proc.stdout)
+            tampered = dict(summary)
+            tampered["rows"] = [dict(entry, cycles=12346)]
+            path.write_text(json.dumps(tampered), encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, str(tool), "--verify-summary", str(path)],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, timeout=60,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("SOC MATRIX SUMMARY FAIL", proc.stdout)
+
+    def test_run_matrix_enforces_log_and_wall_bounds(self) -> None:
+        import os
+        import stat
+        import tempfile
+        tool = ROOT / "tests/soc/run_matrix.py"
+        good = (
+            "SHARED REDUCE OK\n"
+            "soc_tb: PASS (mode=shared-reduce exit=0x600d0000 "
+            "status=0x600d0000 sum=496 kernel_words=36 fence=0x33 errors=0 "
+            "evidence=8 words=9 cycles=12345)\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="aurora-soc-bounds-") as tmp:
+            tmp_path = Path(tmp)
+            fw_dir = tmp_path / "fw"
+            fw_dir.mkdir()
+            (fw_dir / "soc_shared_reduce.bin").write_bytes(b"\x00" * 8)
+            sim = tmp_path / "fake_sim.py"
+            sim.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                f"sys.stdout.write({good!r})\n", encoding="utf-8")
+            sim.chmod(sim.stat().st_mode | stat.S_IXUSR)
+            out_json = tmp_path / "summary.json"
+            base = [sys.executable, str(tool), "--sim", str(sim),
+                    "--firmware-dir", str(fw_dir), "--only", "legacy-shared",
+                    "--json", str(out_json), "--log-dir", str(tmp_path / "logs")]
+            proc = subprocess.run(
+                [*base, "--timeout", "5"], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("SOC MATRIX PASS rows=1", proc.stdout)
+            self.assertIn("resource_bounds", out_json.read_text(encoding="utf-8"))
+            # Reject a log over the byte bound without recording a row.
+            proc = subprocess.run(
+                [*base, "--timeout", "5", "--max-log-bytes", "32"], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("raw log", proc.stdout)
+            self.assertIn("exceeds bound", proc.stdout)
+            # Reject a wall-time overrun.
+            sim.write_text(
+                f"#!{sys.executable}\nimport sys, time\n"
+                f"time.sleep(2)\nsys.stdout.write({good!r})\n",
+                encoding="utf-8")
+            proc = subprocess.run(
+                [*base, "--timeout", "0.2"], cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertIn("wall timeout", proc.stdout)
+            # Invalid bounds fail at CLI entry (rc 2).
+            for flag in ("--timeout", "--max-log-bytes"):
+                proc = subprocess.run(
+                    [*base, flag, "0"], cwd=ROOT, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, timeout=30,
+                )
+                self.assertEqual(proc.returncode, 2, proc.stdout)
+                self.assertIn("must be positive", proc.stdout)
 
     def test_uma_and_triangle_rows_check_exact_tokens(self) -> None:
         uma = matrix.ROW_BY_NAME["uma-dram"]

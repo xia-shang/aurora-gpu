@@ -202,6 +202,7 @@ and timeout lines; they are not part of the architectural ABI.
 | `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
 | `kernels/vecadd_uma.s` | vecadd with A/B/C in the 0x4000_0000 UMA aperture (G4.6) |
+| `kernels/shared_reduce_soc.s` | shared-memory reduction with `BAR.SYNC` for the `legacy-shared` SoC row |
 | `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
 | `kernels/triangle_fs.s` | AISA fragment shader; writes shaded RGBA8 to fragment word 6 |
 | `kernels/triangle_fs32.s` | 32×32 variant (now identical apart from the count/buffer addresses) |
@@ -356,6 +357,14 @@ The G8.3a bounded SoC V2 matrix adds two firmware fixtures built by the same
   `CP_STATUS`/`CP_HEAD`), hands ownership back to the host, and re-runs the
   legacy MMIO path. Run with `tests/soc/run_soc.sh --boot-mcu` or the matrix.
 
+The batch-15 residual `legacy-shared` row adds `soc_shared_reduce.bin`
+(`tests/soc/fixtures/soc_shared_reduce.c` plus
+`sw/soc/kernels/shared_reduce_soc.s`): one 32-lane workgroup writes lane ids
+to shared memory, synchronises with `BAR.SYNC`, reduces the 32 shared words to
+496, and lane 0 stores the result at `0x14000`.  The testbench independently
+re-reads the result word and eight evidence words.  It uses the existing legacy
+MMIO launch path and adds no RTL/ISA/MMIO register.
+
 The G8.3b increment extends the same bounded matrix with four scripted
 fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
 
@@ -398,7 +407,7 @@ fault-injection/recovery firmware fixtures (again no new RTL/MMIO/ISA scope):
   aggregate checksum and periodic explicit L2 flush/invalidate cycles. It is
   **not** a 24 h hardware/board soak.
 
-The bounded deterministic matrix runner drives all fourteen SoC rows and
+The bounded deterministic matrix runner drives all fifteen SoC rows and
 records per-row exact cycles, checked word/pixel/fault counts, firmware/sim
 hashes and raw logs; `tests/soc/run_soak.py` repeats the matrix rows for a
 bounded number of deterministic iterations under an overall wall-time budget
@@ -563,6 +572,7 @@ cycle evidence in
 | `legacy-vecadd` | legacy MMIO, CPU boot, compute | PASS, **10,695 cycles**, 64 words (32 A + 32 C) and status/exit `0x600d0000` exact; UART `VECADD OK` |
 | `legacy-ring` | legacy CP ring DISPATCH/TIMESTAMP/FENCE | PASS, **11,998 cycles**, 64 words, `CP_IRQ_STATUS=0x5`, head==tail; UART `VECADD OK (ring)` |
 | `legacy-triangle32` | legacy 32×32 triangle (VS→raster→FS→ROP) | PASS, **109,107 cycles**, 392 fragments / 392 pixels, center `0xffff2020`, 1,024 framebuffer words checked |
+| `legacy-shared` | legacy shared-memory reduction with workgroup barrier | PASS, **6,775 cycles / 9 words** (8 evidence + 1 output), `shared[0..31]` reduction sum `496` written to `0x14000`, fence `0x33`, kernel blob 36 u32 words (18 AISA instructions), zero errors; fresh-build evidence in [`06-verification.md` §9](06-verification.md#9-measured-bring-up-results-simulator) |
 | `uma-dram` | UMA/DRAM shared memory, coherence, alias probe | PASS, **18,750 cycles**, 74 words; CPU init / GPU compute / CPU read-back in place, second in-place launch `4*i+107`, SRAM/DRAM alias probes `5a5a5a5a`/`a5a5a5a5`, DRAM accesses=440 / writes=193 |
 | `mmu-sv39` | Sv39 remap, ASID/context, data+fetch faults, 2-warp | PASS, **212,132 cycles**, 151 words; data fault `0x03000201` at VA `0x40002000` cleared by `MMU_FLUSH`, fetch faults `0x03020301`/`0x03020701`/`0x03020201`/`0x03020801` at VA `0x40003000`, ASID/context/US+SUM stages, 64-word two-warp output, 7 PTE checks |
 | `ring-multi` | multi-context CP, per-context PT, fault/hang/reset isolation, L2 invalidate/repair | PASS, **489,550 cycles**, 200 words; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang fault 0x48 head=0/opcode=6; CU fault code=6 pc=0x40008 info=0x1; per-context page fault code=3; `coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3` (coherent host-write/L2 invalidate repair active) |
@@ -582,7 +592,7 @@ repeats selected/full matrix rows for bounded iterations under a wall-time
 budget, requires identical per-iteration row evidence/cycle digests, and
 records schema `aurora-soc-board-soak/1` (`evidence_sha256`, per-iteration
 hashes, total cycles/words, deterministic/all_ok). The default two-iteration
-run covers all fourteen rows; a mismatch, non-positive evidence, timeout or
+run covers all fifteen rows; a mismatch, non-positive evidence, timeout or
 budget overrun fails loudly. It is a bounded soak proxy, not a 24 h hardware
 soak or a board/FPGA result.
 
@@ -634,20 +644,20 @@ contained faults through the existing MCU device-IOMMU; it is not a general
 system IOMMU or arbitrary DMA fault-injection model. The `soak-board` row and
 `run_soak.py` are bounded deterministic proxies, not a 24 h board run.
 
-## 8.2 Portable/board/fault/24h-plan/FPGA-lint runner (batch 14 G3)
+## 8.3 Portable/board/fault/24h-plan/FPGA-lint runner (batch 14 G3)
 
 `tests/soc/run_portable.py` is the host-side deterministic companion to the
-12-row full-system matrix.  It does **not** substitute for RTL/board/FPGA
+15-row full-system matrix.  It does **not** substitute for RTL/board/FPGA
 evidence; its rows are explicitly scoped contracts with per-row wall/log
 bounds and SHA-256 log/evidence digests:
 
 | Row | Coverage | Evidence |
 |---|---|---|
-| `portable-matrix-contract` | 12 matrix rows / 31 coverage tags / 12 verifiers / bounds | PASS; all rows have positive cycle/word/wall/log bounds |
-| `portable-board` | firmware/testbench/fixture address agreement, RV32I flags, clean-room scan | PASS; 8 fixtures, 6,682 source lines, 0 host-absolute paths, 0 vendor tokens; `board_evidence=false` |
+| `portable-matrix-contract` | 15 matrix rows / 43 coverage tags / 15 verifiers / bounds | PASS; all rows have positive cycle/word/wall/log bounds |
+| `portable-board` | firmware/testbench/fixture address agreement, RV32I flags, clean-room scan | PASS; 9 fixtures, 6,994 source lines, 0 host-absolute paths, 0 vendor tokens; `board_evidence=false` |
 | `portable-fault` | fault rows/tags/verifiers and malformed-evidence rejection | PASS; 4 fault rows / 22 tags, 8/8 negative rejections; host contract only |
 | `portable-soak-24h` | deterministic 24 h schedule/resource-bound plan | PASS; 24 buckets / 1,440 slots, cycle bound 15,000,000,000, log bound 2,880,000,000 B, wall bound 86,400 s; `executed=false`, `claims_24h_soak=false` |
-| `portable-fpga` | static SoC/top-level portability lint | PASS; 6,669 source lines, 0 vendor tokens, 0 external blackboxes, 5 internal block-elaboration stubs; `synthesis_claim=false`, `board_claim=false` |
+| `portable-fpga` | static SoC/top-level portability lint | PASS; 6,921 source lines, 0 vendor tokens, 0 external blackboxes, 5 internal block-elaboration stubs; `synthesis_claim=false`, `board_claim=false` |
 
 `tests/soc/run_matrix.py` now also enforces per-row `max_wall_seconds` and
 `max_log_bytes`, checks the cycle bound, records raw-log/evidence SHA-256

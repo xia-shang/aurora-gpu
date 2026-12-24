@@ -118,7 +118,7 @@ ARTIFACT_FILES = {
         "vulkan/test_llvm_compiler",
     ],
     "soc_sim": ["soc_obj/aurora_soc_sim"],
-    "soc_fw": ["soc/soc_firmware.bin"],
+    "soc_fw": ["soc/soc_firmware.bin", "soc/soc_shared_reduce.bin"],
     "soc_ring": ["soc/soc_ring.bin"],
     "soc_mmu": ["soc/soc_mmu.bin"],
     "gpu_fw": ["gpu-fw/gpu_fw.bin"],
@@ -562,6 +562,36 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             expect_min={"cycles": 1},
             expect_text=("soc_tb: PASS",),
         ))
+    specs.append(Spec(
+        "soc-shared-rtl",
+        "SoC V2 boundary shared-memory barrier reduction full-system RTL row "
+        "(legacy-shared; 8 evidence + 1 output word, SKIP when absent)",
+        ("V2",),
+        cmd=('if [ ! -f "$BUILD/soc/soc_shared_reduce.bin" ]; then '
+             'msg="SOC SHARED"; '
+             'echo "$msg SKIP missing build/soc/soc_shared_reduce.bin"; '
+             'exit 77; fi; '
+             f'{py} tests/soc/run_matrix.py --only legacy-shared '
+             '--sim "$SOC_SIM" --firmware-dir "$BUILD/soc" '
+             '--json "$OUT/soc-shared/matrix.json" '
+             '--log-dir "$OUT/soc-shared/logs" && '
+             f'{py} tests/soc/run_matrix.py '
+             '--verify-summary "$OUT/soc-shared/matrix.json"'),
+        requires=("soc_sim", "soc_fw"),
+        timeout=900,
+        skip_return_codes=(77,),
+        skip_markers=("SOC SHARED SKIP",),
+        parse=(
+            ("rows", r"SOC MATRIX PASS rows=(\d+)", int),
+            ("total_cycles", r"SOC MATRIX PASS rows=\d+ total_cycles=(\d+)", int),
+            ("total_words", r"SOC MATRIX PASS rows=\d+ total_cycles=\d+ "
+                            r"total_words=(\d+)", int),
+        ),
+        expect={"rows": 1},
+        expect_min={"total_cycles": 1, "total_words": 9},
+        expect_text=("PASS legacy-shared", "SOC MATRIX SUMMARY PASS rows=1"),
+        collect=("build/release/*/soc-shared/matrix.json",),
+    ))
     specs.append(Spec(
         "gem5-arch-gate", "gem5 architecture gate L0 (32 golden vectors)",
         ("V3",),

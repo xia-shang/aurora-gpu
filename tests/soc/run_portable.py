@@ -9,7 +9,7 @@ Instead it provides deterministic, resource-bounded rows that check the
 portable contracts needed before those external steps:
 
 * ``portable-matrix-contract`` -- row/coverage/verifier/bounds completeness of
-  the 14-row full-system matrix;
+  the 15-row full-system matrix;
 * ``portable-board`` -- bare-metal RV32I firmware/testbench/fixture address
   agreement, portability flags (no host-only paths) and clean-room token scan;
 * ``portable-fault`` -- fault-row coverage/tag/verifier presence and loud
@@ -139,8 +139,8 @@ def row_matrix_contract() -> dict:
     names = [row.name for row in matrix.ROWS]
     if len(names) != len(set(names)):
         raise PortableError("duplicate matrix row name")
-    if len(names) != 14:
-        raise PortableError(f"expected 14 matrix rows, found {len(names)}")
+    if len(names) != 15:
+        raise PortableError(f"expected 15 matrix rows, found {len(names)}")
     if matrix.REQUIRED_COVERAGE - {
             tag for row in matrix.ROWS for tag in row.coverage}:
         raise PortableError("matrix required coverage missing tags")
@@ -178,7 +178,7 @@ def row_board_portable() -> dict:
     fixtures = [
         "soc_fw_common.h", "preempt_grid_soc.s", "soc_ring_preempt.c",
         "soc_boot_mcu.c", "soc_fault_mem.c", "soc_fault_cp.c",
-        "soc_fault_mcu.c", "soc_fault_dma.c",
+        "soc_fault_mcu.c", "soc_fault_dma.c", "soc_shared_reduce.c",
     ]
     fixture_paths = [ROOT / "tests/soc/fixtures" / name for name in fixtures]
     for path in [tb, main_c, makefile, *fixture_paths]:
@@ -194,6 +194,10 @@ def row_board_portable() -> dict:
     boot = _c_defines(ROOT / "tests/soc/fixtures/soc_boot_mcu.c")
     if boot.get("BOOT_MCU_EVIDENCE_ADDR") != tb_const.get("BOOT_MCU_EVIDENCE"):
         raise PortableError("boot-mcu/tb evidence address mismatch")
+    shared = _c_defines(ROOT / "tests/soc/fixtures/soc_shared_reduce.c")
+    if shared.get("SHARED_EVIDENCE_ADDR") != tb_const.get("SHARED_EVIDENCE") or \
+            shared.get("SHARED_OUT_ADDR") != tb_const.get("SHARED_OUT"):
+        raise PortableError("shared/tb evidence or output address mismatch")
     mk = _read(makefile)
     for flag in ("-march=rv32i", "-mabi=ilp32", "-mno-relax", "RISCV ?="):
         if flag not in mk:
@@ -220,7 +224,7 @@ def row_board_portable() -> dict:
         "sources_checked": len(sources),
         "source_lines": total_lines,
         "fixtures_checked": len(fixture_paths),
-        "address_pairs_checked": 3,
+        "address_pairs_checked": 4,
         "absolute_path_hits": 0,
         "vendor_hits": 0,
         "isa_flags_ok": True,
@@ -404,7 +408,7 @@ ROWS: tuple[PortableRow, ...] = (
         "portable-matrix-contract",
         ("matrix", "bounds", "determinism"),
         20.0, 200_000,
-        "14-row matrix row/coverage/verifier/resource-bound contract",
+        "15-row matrix row/coverage/verifier/resource-bound contract",
         row_matrix_contract,
     ),
     PortableRow(

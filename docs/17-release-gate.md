@@ -301,6 +301,7 @@ same change.
 | `rtl-tex` | 5 positive TEX/TLD cases exact + 3 fault cases |
 | `tmu-unit` | `tmu-tb summary:` + `cache-tb summary:` |
 | `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
+| `soc-shared-rtl` | `PASS legacy-shared` + `SOC MATRIX SUMMARY PASS rows=1` (8 evidence + 1 output word; SKIP 77 if firmware/SoC artifacts absent or stale) |
 | `gem5-arch-gate` | 32 golden vectors (`0x20`) |
 | `deqp-vk-api` | 22 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
 | `deqp-vk-sim` | 21 tracked sim cases when `DEQP_VK_BIN` and `aurora_sim` exist; SKIP otherwise |
@@ -360,6 +361,30 @@ escapes, forbidden vendor/legacy names and blobs, Apache-2.0-only headers,
 scope/trailer checks, deterministic ordering and reproducibility across mtime
 changes, and the normalized archive digest verified twice.
 
+### 4.2 External-evidence closure ledger
+
+`scripts/evidence_closure.py` (schema `aurora-g8-external-closure/1`) writes
+a deterministic offline closure record for the G8 residual scope. It never
+runs CTS/FPGA/gem5/board soak and never upgrades a missing prerequisite into a
+pass: every `claims.*` flag (`conformance_claim`, `hardware_claim`,
+`synthesis_claim`, `board_claim`, `soak_24h_claim`) stays `false`, and each
+external item is `external-blocked` when its prerequisite is absent or
+`available-not-run` when merely present. The fixed deferred/bounded records
+cover the 24 h board-soak proxy (`deferred-bounded-proxy`), flat DRAM/controller
+model, scripted-only fault injection and maintenance-based coherence fabric.
+The ledger also pins the checked-in default-contract anchors (`1018 / 6138 /
+3066`, G3 `297 / max_pending=2`, L1D `410` / L1I `306` / L2 `1064`) and audits
+the harness honesty markers in `tests/cts`, `tests/fpga`, `tests/soc` and
+`docs/soc.md`. Tampered claim flags, forged statuses, changed counts or missing
+referenced evidence are rejected loudly by `--verify-report` and the unit
+tests.
+
+```sh
+python3 scripts/evidence_closure.py --out build/release/evidence-closure.json
+python3 scripts/evidence_closure.py --verify-report build/release/evidence-closure.json
+PYTHONPATH=sw:tests python3 -m unittest tests.test_evidence_closure
+```
+
 ## 5. Current matrix
 
 This table records the required row inventory and the last known status for
@@ -394,6 +419,7 @@ corresponding RTL rows were `SKIP`s.
 | `soc-default` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `soc-ring` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
 | `soc-mmu` | V2 | core | `soc_tb: PASS` (no in-tree SoC build in the last run) |
+| `soc-shared-rtl` | V2 | core | full-system Verilator `legacy-shared` shared-memory/barrier row + summary digest verification; explicit SKIP with `SOC SHARED SKIP` when the fresh firmware/SoC artifacts are absent or stale |
 | `gem5-arch-gate` | V3 | core | 32/32 golden vectors; external `gem5.opt` tool, SHA-256 recorded, build revision not provable here |
 | `timing-v7-trace` | V3 | core | PASS: offline gem5-style event-queue trace/replay + 16/16 adapter checks (no gem5 binary run) |
 | `calibration-v7` | V3 | core | PASS: CPU/CU/L2/DRAM/ROP/TMU fitted/exact bounds + structural CU/DMA/MCU annotations + 5-seed stability |
