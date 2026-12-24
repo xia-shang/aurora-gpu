@@ -110,7 +110,7 @@ class TestProtectedDoorbellModel(unittest.TestCase):
         self.assertEqual(self.decode_fault(self.m.read(pdm.LAST_FAULT))[3],
                          pdm.CFG_RESERVED_BITS)
         self.m.write(pdm.CTL, 4)
-        # Arm command malformed bits.
+        # Arming command malformed bits.
         self.m.write(pdm.Q_ARM, 3)
         self.assertEqual(self.decode_fault(self.m.read(pdm.LAST_FAULT))[3],
                          pdm.CFG_BAD_ARM_BITS)

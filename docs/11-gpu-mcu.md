@@ -172,10 +172,9 @@ rejected (`0x5d`).
 
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
 "GPU MCU") that runs GPU firmware, owns the GPU context and scheduler state,
-and drives/observes the command processor (CP) ring. This is the same role
-Imagination GPUs give their firmware processors and Arm GPUs give their
-firmware/controller MCUs; it is **not** a host CPU and not a replacement for
-the RV32I `AuroraSoC` bring-up CPU.
+and drives/observes the command processor (CP) ring. This is a typical role
+for an integrated GPU's internal firmware/control processor; it is **not** a
+host CPU and not a replacement for the RV32I `AuroraSoC` bring-up CPU.
 
 ## 1. Core choice
 

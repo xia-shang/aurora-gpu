@@ -47,6 +47,9 @@ class CtsHarnessTest(unittest.TestCase):
         env.pop("DEQP_VK_BIN", None)
         env.pop("AURORA_SIM", None)
         env.pop("FAKE_DEQP_VALIDATION", None)
+        env.pop("FAKE_DEQP_EXIT", None)
+        env.pop("FAKE_DEQP_DUPLICATE", None)
+        env.pop("DEQP_VK_BIN_SHA256", None)
         if env_extra:
             env.update(env_extra)
         cmd = [
@@ -188,6 +191,59 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertEqual(report["verdict"], "DRYRUN")
         self.assertEqual(report["counts"], {})
         self.assertIn("CTS: DRYRUN", proc.stdout)
+
+    def test_pinned_sha256_match_passes_and_mismatch_is_config_error(self) -> None:
+        import hashlib
+        expected = hashlib.sha256(FAKE.read_bytes()).hexdigest()
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "",
+            "--deqp-sha256", expected)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["deqp"]["sha256"], expected)
+        self.assertEqual(report["deqp"]["expected_sha256"], expected)
+        self.assertTrue(report["deqp"]["pin_checked"])
+        self.assertTrue(report["deqp"]["pin_match"])
+        self.assertFalse(report["conformance_claim"])
+
+        wrong = "0" * 64
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "",
+            "--deqp-sha256", wrong)
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["exit_code"], 2)
+        self.assertFalse(report["deqp"]["pin_match"])
+        self.assertIn("SHA-256 mismatch", report["error"])
+        self.assertFalse(report["conformance_claim"])
+
+    def test_invalid_pin_format_is_rejected(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "",
+            env_extra={"DEQP_VK_BIN_SHA256": "not-a-sha256"})
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertIn("64 hex characters", report["error"])
+
+    def test_nonzero_deqp_exit_fails_even_when_cases_pass(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "",
+            env_extra={"FAKE_DEQP_EXIT": "3"})
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["counts"]["passed"], 1)
+        self.assertTrue(any("exited with status 3" in error
+                            for error in report["policy_errors"]))
+
+    def test_duplicate_conflicting_result_line_fails(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "",
+            env_extra={"FAKE_DEQP_DUPLICATE": "1"})
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["counts"]["parse_errors"], 1)
+        self.assertTrue(any("conflicting result" in item["error"]
+                            for item in report["parse_errors"]))
 
     def test_repo_tracked_list_is_bounded_and_in_scope(self) -> None:
         proc, report = self._run("", "", "--dry-run")

@@ -38,7 +38,7 @@ from typing import Any, Iterable, Sequence
 
 SCHEMA = "aurora.perf.v1"
 
-# Metric names follow NVIDIA Nsight Compute conventions.  The RTL definition of
+# Metric names follow common GPU profiler conventions.  The RTL definition of
 # every counter is in docs/perf.md §2; keep this table in sync with the docs.
 METRIC_DEFS: dict[str, str] = {
     "sm__cycles_active": "SM-cycles with a live workgroup (sum over CUs).",
@@ -793,7 +793,7 @@ _HTML = """<!DOCTYPE html>
           --muted:#8b95a8; --grid:#2a3140; --accent:#4cc9f0; --gap:#40232b; }
   * { box-sizing: border-box; }
   body { margin:0; padding:24px; background:var(--bg); color:var(--fg);
-         font:13px/1.45 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif; }
+         font:13px/1.45 system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif; }
   h1 { font-size:18px; margin:0 0 4px; }
   h2 { font-size:14px; margin:22px 0 8px; color:var(--accent); }
   .muted { color:var(--muted); }

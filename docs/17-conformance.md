@@ -3,7 +3,8 @@
 Status: **tracked harness exists; no CTS run exists.** This document defines
 the dEQP-VK subset for the Vulkan 1.3 **graphics + general-compute** product
 scope, the expected-failure policy, and the checked-in harness that runs the
-subset against a user-supplied pinned `deqp-vk`. It does **not** contain a CTS
+subset against a user-supplied pinned `deqp-vk` (optionally SHA-256-pinned
+with `--deqp-sha256`/`DEQP_VK_BIN_SHA256`). It does **not** contain a CTS
 pass, a subset pass or a conformance claim. The release gate records the CTS
 rows as `SKIP` without a real result log; a skip is not a pass. The current
 Vulkan evidence is the CTest suite and the LLVM-compiler gate described in
@@ -212,6 +213,9 @@ These rules are enforced by `tests/cts/run_cts.py`, not by convention:
 | tracked `Fail` / `NotSupported` / `QualityWarning` / `InternalError` / `Timeout` / `Crash` | `unexpected-failure` → FAIL |
 | the same status with a valid expected-failure entry | `expected-failure` → does not fail |
 | tracked case missing from dEQP output | `not_run` → FAIL |
+| duplicate/conflicting result line for a tracked case | `parse_errors` → FAIL |
+| dEQP process exits non-zero even if reported cases passed | policy error → FAIL |
+| pinned SHA-256 does not match supplied `deqp-vk` | harness/configuration error (exit 2) before cases run |
 | expected entry matches no run case | reported as unused |
 | expected entry matches a passing case | `unexpected-pass` reported; `--strict` fails |
 | validation-layer error | FAIL even if every case passed |
@@ -252,6 +256,8 @@ did not exist" pass.
 
 ```sh
 export DEQP_VK_BIN=/path/to/pinned/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk
+# Optional strict binary pin (64 hex SHA-256); a mismatch exits 2 without running:
+export DEQP_VK_BIN_SHA256=<pinned-sha256>
 ICD="$PWD/build/vulkan/aurora_icd.x86_64.json"
 
 # Tier A: host RefBackend (22 tracked cases)
@@ -267,8 +273,10 @@ python3 tests/cts/run_cts.py --backend sim --sim build/obj_dir/aurora_sim \
 python3 tests/cts/run_cts.py --backend all --out build/cts/all
 ```
 
-`--deqp PATH` overrides `DEQP_VK_BIN`. The runner also accepts the documented
-external checkout path as a last resort
+`--deqp PATH` overrides `DEQP_VK_BIN`. `--deqp-sha256 HASH` (or
+`DEQP_VK_BIN_SHA256`) pins the supplied binary: a malformed pin or a SHA-256
+mismatch is a harness/configuration error (exit 2) and no dEQP case runs. The
+runner also accepts the documented external checkout path as a last resort
 (`external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk`), but an
 explicit `--deqp`/`DEQP_VK_BIN` is authoritative: a typo is a SKIP, not a
 silent fallback to another CTS build.  When no binary is supplied the report
@@ -278,12 +286,16 @@ carries top-level `conformance_claim: false` because this is a tracked subset
 harness, never a full conformance verdict. `--deqp-arg` forwards an extra option to
 the pinned binary; the default invocation enables validation, the watchdog and
 the crash handler. If the pinned build does not accept one of those options,
-the run is a FAIL, not a silently narrowed command.
+the run is a FAIL, not a silently narrowed command. A non-zero dEQP process
+exit or duplicate/conflicting per-case result lines are failures, not passes.
 
-Exit codes: `0` PASS, `1` FAIL, `2` harness/configuration error, `77` SKIP
-(no binary, or a requested backend that could not run).
+Exit codes: `0` PASS, `1` FAIL, `2` harness/configuration error (including a
+pin mismatch), `77` SKIP (no binary, or a requested backend that could not
+run).
 
-The self-test proves the parser and policy without a real CTS binary:
+The 18 harness self-tests prove the parser and policy without a real CTS
+binary (including pin match/mismatch, invalid pin format, non-zero exit and
+duplicate conflicting results):
 
 ```sh
 python3 -m unittest tests.cts.test_run_cts
@@ -295,9 +307,11 @@ ctest --test-dir build/vulkan -R '^cts_deqp_api$'
 
 The harness writes `report.json` (`aurora-cts-report/1`) plus the raw
 `deqp-<backend>.log` and `TestResults-<backend>.qpa` under `--out`. The report
-contains the binary path/SHA-256, cases-file and expected-failure hashes, the
-exact command and environment, per-case status, counts, expected-failure
-matches, unexpected passes and validation errors.
+contains the binary path/SHA-256, `deqp.expected_sha256`/`pin_checked`/
+`pin_match`, cases-file and expected-failure hashes, the exact command and
+environment, per-case status, counts (including `validation_errors`/
+`parse_errors`), expected-failure matches, unexpected passes and validation
+errors.
 
 1. Keep the report, QPA log and exact command line under
    `build/cts/<timestamp>/` (git-ignored). Record the path, SHA-256, dEQP
@@ -319,7 +333,7 @@ matches, unexpected passes and validation errors.
 | Item | Current |
 |---|---|
 | dEQP-VK binary | not present in this environment; not downloaded by the gate; `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
-| CTS harness | `tests/cts/run_cts.py`; tracked 43 cases (22 host, 21 sim); self-test passes with the fake stub |
+| CTS harness | `tests/cts/run_cts.py`; tracked 43 cases (22 host, 21 sim); 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
 | CTS result | **none**; explicit external-blocked record `external_blocker.dependency=DEQP_VK_BIN`, `status=external-blocked`, `conformance_claim=false`; no pass/fail/conformance claim |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |

@@ -223,6 +223,28 @@ both twice (`--verify-twice`).  Generated bundle output/archives are git-ignored
 and never checked in.  A successful bundle manifest does not claim a
 pinned dEQP-VK CTS result, FPGA/board evidence or a full SoC artifact matrix.
 
+### 2.5 Clean-room/licence/vendor-name/security audit
+
+`scripts/clean_room_audit.py` is a deterministic static audit over every
+git-tracked deliverable and document (schema `aurora-clean-room-audit/1`). It
+checks Apache-2.0 licence/notices and that every present SPDX header is
+Apache-2.0-only (new audit tooling must carry the header), forbids vendor
+tokens in tracked paths/content while allowing generic `bare-metal`/lowercase
+`arm`, rejects tracked symlinks and binary blobs outside `docs/images/*.png`,
+and flags private-key/credential-shaped secrets. Legacy out-of-product
+accelerator assets are counted and path/SPDX-checked; older baseline source
+files without SPDX headers are reported as the honest
+`spdx_missing_source_files` coverage gap. Policy definitions and intentional
+negative-fixture scanner tests are declared `policy_self_files` (including the
+release-manifest policy and portable-matrix vendor scanner/tests), while all
+other tracked paths/content are scanned. The audit is not legal review or
+conformance evidence and does not turn a bundle into a release verdict.
+
+```bash
+python3 scripts/clean_room_audit.py --out build/clean-room-audit.json
+PYTHONPATH=sw:tests python3 -m unittest tests.test_clean_room_audit
+```
+
 ## 3. Gate policy
 
 ### 3.1 Freshness and provenance
@@ -384,8 +406,8 @@ corresponding RTL rows were `SKIP`s.
 | `v3-calibrated-timing` | V3 | meta | v1/v2/v3/v4/v5/v6 recorded-table and offline event-queue/coherence timing evidence exists (v5 structural traces, v6 engine/CQ event ordering and recorded-trace replay); full gem5 cache-event integration, DRAM protocol and generalization remain open |
 | `fpga-emulation` | V4 | meta | explicit external-blocked record: no synthesis toolchain/board supplied; `tests/fpga/run_fpga_trial.py` records portable constraints audit (82 product files, legacy excluded; `source_tree_sha256=d22853dd5f70def522501e3fe9b9f9d600c2281e4714b0a420bb691109d4bbc3`) and 6-item gap list; no synthesis/bitstream/timing/board-soak evidence |
 | `release-bundle` | V5 | core | deterministic manifest + archive digests verified twice; SKIP (77) on dirty tree; `--verify-twice --skip-if-dirty` |
-| `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`) |
-| `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN` or `aurora_sim`; no conformance claim |
+| `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); explicit external-blocked SKIP without a user-supplied `DEQP_VK_BIN` (`conformance_claim=false`); optional SHA-256 pin via `--deqp-sha256`/`DEQP_VK_BIN_SHA256`; non-zero exit/duplicate results fail |
+| `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); explicit external-blocked SKIP without `DEQP_VK_BIN`/`aurora_sim`; same SHA-256 pin/exit/duplicate policy; no conformance claim |
 
 ### 5.1 Level status
 
@@ -417,8 +439,7 @@ authority.
   remains open.
 - The legacy MMA model suite is excluded from the Python denominator; no MMA
   skip is counted as evidence.
-- Full gem5-integrated calibrated timing (offline v1–v6 recorded-table/event-queue evidence exists), V4 FPGA (external-blocked static feasibility audit only) and a real V5 CTS result (explicit external-blocked SKIP) are absent; the CTS
-  harness is present and SKIPs without a user-supplied `DEQP_VK_BIN`.
+- Full gem5-integrated calibrated timing (offline v1–v7 recorded-table/event-queue/trace/calibration evidence exists, with an explicit deferred-external integration record), V4 FPGA (external-blocked static feasibility audit + 5-item requirements/missing list) and a real V5 CTS result (explicit external-blocked SKIP) are absent. The CTS harness is hash-pinnable and fails loudly on pin mismatch, non-zero dEQP exit or duplicate/conflicting result lines, but still SKIPs without a user-supplied `DEQP_VK_BIN`; `python3 scripts/clean_room_audit.py` provides the deterministic clean-room/licence/vendor-name/security audit over all tracked deliverables (documented SPDX coverage gap remains for older baseline source files).
 - A development diagnostic against the shared main-checkout `build/` executed
   stale rows. The gate now (a) rejects foreign project artifacts unless
   `--allow-external-artifacts` is passed and (b) fails the run if any
@@ -451,9 +472,9 @@ authority.
 | V0 | Module TBs in the default gate, formal properties, coverage, ALU/FPU/L1/L2/scheduler benches, random ISA differential (RTL vs emulator) |
 | V1 | CU pipeline, L2 and IOMMU/TMU subsystem TBs, constrained-random, formal arbiters/MMU/ring invariants, RTL litmus (MEMBAR is a no-op today) |
 | V2 | Full-system UMA/DRAM, IOMMU, contexts/preemption, fault matrix (AXI/ECC/IOMMU/hang), 24 h soak; the current SoC is 4 MiB on-chip SRAM and a bring-up rasterizer |
-| V3 | L1/L2 timing model, calibration report `model vN ↔ RTL commit`, held-out benchmark error table; no performance claim is possible from L0 |
-| V4 | External-blocked: synthesis toolchain/board/emulator not supplied; static portable constraints audit + gap list recorded (`tests/fpga/run_fpga_trial.py`); no bitstream/frequency/utilization/power or 24 h board soak |
-| V5 | A real run of the tracked dEQP-VK **Vulkan 1.3 graphics + general-compute** subset with no unexplained failure, a validation-layer-clean result, and RTL graphics/texture/MSAA coverage beyond the current ICD demos; the harness and expected-failure policy exist, the result does not |
+| V3 | Wire the event-queue/coherence model into gem5 C++/Python and classic/Ruby caches, build/run pinned gem5 with Aurora overlay and record integrated calibration/held-out error tables; offline v6/v7 models + deferred-external record only (`tests/gem5/run_external_record.py`) |
+| V4 | External-blocked: synthesis toolchain/board/emulator not supplied; static portable constraints audit + 5-item resource/flow requirements (`tests/fpga/run_fpga_trial.py`); no bitstream/frequency/utilization/power or 24 h board soak |
+| V5 | A real pinned run of the tracked dEQP-VK **Vulkan 1.3 graphics + general-compute** subset with no unexplained failure, a validation-layer-clean result, and RTL graphics/texture/MSAA coverage beyond the current ICD demos; the harness (SHA-256 pin + exit/duplicate checks) and expected-failure policy exist, the result does not |
 
 G8.2–G8.7 remain open. This increment only makes the current evidence
 executable, count-checked, provenance-checked and honest about its gaps. The

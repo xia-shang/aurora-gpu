@@ -681,20 +681,23 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
                "coherence/write-back DRAM protocol, bank-aware shared timing "
                "(the RTL probe is observational), divergent-branch coverage, "
                "direction checks and the wider coverage matrix "
-               "(docs/10 sections 5.4-5.9)",
+               "(docs/10 sections 5.4-5.12); tests/gem5/run_external_record.py "
+               "records the explicit deferred-external integration scope and "
+               "exits 77 without a built/wired gem5",
     ))
     specs.append(Spec(
         "fpga-emulation", "V4 FPGA/emulation feasibility trial", ("V4",),
         kind="meta",
         reason="external-blocked: no synthesis/place-and-route toolchain or "
                "FPGA board supplied; tests/fpga/run_fpga_trial.py records the "
-               "portable SoC/RTL constraints audit and explicit gap list; no "
-               "synthesis, bitstream, timing, power or board-soak evidence",
+               "portable SoC/RTL constraints audit, 5-item resource/flow "
+               "requirements/missing list and 6-item gap list; no synthesis, "
+               "bitstream, timing, power or board-soak evidence",
     ))
     specs.append(Spec(
         "deqp-vk-api",
         "V5 dEQP-VK tracked API/general-compute subset (host RefBackend); "
-        "SKIP without a user-supplied DEQP_VK_BIN",
+        "SKIP without user-supplied DEQP_VK_BIN (optional SHA-256 pin)",
         ("V5",),
         cmd=(f'{py} tests/cts/run_cts.py --backend host '
              '--icd "$BUILD/vulkan/aurora_icd.x86_64.json" '
@@ -715,7 +718,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     specs.append(Spec(
         "deqp-vk-sim",
         "V5 dEQP-VK tracked graphics/compute subset (RTL SimBackend); SKIP "
-        "without DEQP_VK_BIN or aurora_sim",
+        "without DEQP_VK_BIN/aurora_sim (optional SHA-256 pin)",
         ("V5",),
         cmd=(f'{py} tests/cts/run_cts.py --backend sim '
              '--sim "$SIM" '
@@ -1662,16 +1665,22 @@ def main(argv=None) -> int:
                     "timing (the RTL bank probe is observational), "
                     "divergent-branch coverage, fitted engine-stage error "
                     "bounds and the wider coverage matrix "
-                    "(docs/10 sections 5.4-5.8)")
+                    "(docs/10 sections 5.4-5.12); tests/gem5/"
+                    "run_external_record.py records the deferred-external "
+                    "integration scope")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: external-blocked - no synthesis/place-and-route "
                     "toolchain or FPGA board supplied; tests/fpga/"
-                    "run_fpga_trial.py records portable constraints audit "
-                    "and gap list; no synthesis/bitstream/board-soak evidence")
+                    "run_fpga_trial.py records portable constraints audit, "
+                    "5-item resource/flow requirements/missing list and gap "
+                    "list; no synthesis/bitstream/board-soak evidence")
     if levels["V5"]["status"] != "PASS":
         gaps.append("V5: no dEQP-VK CTS result; the tracked harness reports "
                     "an explicit external-blocked SKIP (exit 77, "
-                    "conformance_claim=false) without DEQP_VK_BIN; see "
+                    "conformance_claim=false) without DEQP_VK_BIN, supports "
+                    "optional SHA-256 pinning (--deqp-sha256/"
+                    "DEQP_VK_BIN_SHA256) and fails on non-zero dEQP exit or "
+                    "duplicate/conflicting case lines; see "
                     "docs/17-conformance.md")
 
     manifest = {

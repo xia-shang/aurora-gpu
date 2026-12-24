@@ -54,6 +54,16 @@ class FpgaTrialTest(unittest.TestCase):
         self.assertTrue(data["gaps"])
         self.assertTrue(any("no FPGA synthesis" in g for g in data["gaps"]))
         self.assertTrue(any("no target board" in g for g in data["gaps"]))
+        requirements = data["requirements"]
+        self.assertEqual(len(requirements["items"]), 5)
+        self.assertFalse(requirements["supplied"]["synthesis_command"])
+        self.assertFalse(requirements["supplied"]["target_identifier"])
+        self.assertIn("synthesis-flow", requirements["missing"])
+        self.assertIn("target-hardware", requirements["missing"])
+        self.assertIn("memory-constraints", requirements["missing"])
+        self.assertIn("timing-power-report", requirements["missing"])
+        self.assertIn("board-validation", requirements["missing"])
+        self.assertFalse(requirements["physical_evidence_claimed"])
         audit = data["constraints_audit"]
         self.assertTrue(audit["portable_source_ok"])
         self.assertGreater(audit["file_count"], 0)
@@ -89,6 +99,11 @@ class FpgaTrialTest(unittest.TestCase):
         self.assertTrue(data["all_ok"])
         self.assertTrue(data["synthesis"]["marker_ok"])
         self.assertEqual(data["synthesis"]["exit_code"], 0)
+        self.assertTrue(data["requirements"]["supplied"]["synthesis_command"])
+        self.assertTrue(data["requirements"]["supplied"]["target_identifier"])
+        self.assertNotIn("synthesis-flow", data["requirements"]["missing"])
+        self.assertNotIn("target-hardware", data["requirements"]["missing"])
+        self.assertIn("board-validation", data["requirements"]["missing"])
         self.assertFalse(any("no target board" in g for g in data["gaps"]))
 
         bad, bad_data = self.run_trial(

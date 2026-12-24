@@ -533,8 +533,8 @@ C/D = 4 regs/lane (FP32) or 2 (INT32 packed).
 **Implementation note.** Op 0 (INT8) is implemented by the assembler,
 reference emulator and RTL; op 1 (FP16) by the assembler and emulator only
 (the RTL raises an illegal-instruction fault). The implemented K=16 fragment
-ABI is lane-linear rather than the row/column layout used by NVIDIA tensor
-cores, and the INT8 result is always four INT32 registers per lane. See
+ABI is lane-linear rather than a row/column matrix-core layout, and the INT8
+result is always four INT32 registers per lane. See
 [`docs/mma.md`](mma.md) for the authoritative layout, semantics and timing;
 ops 2–5 remain reserved.
 

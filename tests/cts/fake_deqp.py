@@ -18,6 +18,8 @@ outcome without a table:
   anything else                      -> Pass
 
 Set ``FAKE_DEQP_VALIDATION=1`` to emit a validation-layer error line.
+Set ``FAKE_DEQP_EXIT=<n>`` to return a non-zero process status after printing.
+Set ``FAKE_DEQP_DUPLICATE=1`` to emit a conflicting duplicate result line.
 """
 
 from __future__ import annotations
@@ -88,12 +90,14 @@ def main(argv: list[str]) -> int:
     )
     if os.environ.get("FAKE_DEQP_VALIDATION") == "1":
         print("Validation Error: VUID-vkCmdDraw-None-00000 fake validation error")
+    if os.environ.get("FAKE_DEQP_DUPLICATE") == "1" and selected:
+        print(f"Test case '{selected[0]}'..Fail")
     if log_path:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         log_path.write_text(
             "<?xml version=\"1.0\"?><FakeDeqpLog cases=\"%d\"/>\n" % total
         )
-    return 0
+    return int(os.environ.get("FAKE_DEQP_EXIT", "0"))
 
 
 if __name__ == "__main__":
