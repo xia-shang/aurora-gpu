@@ -298,6 +298,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "TMU_SLICE_PORT_REQS", "TMU_SLICE_PORT_RESPS",
             "TMU_SLICE_PORT_TEXELS", "TMU_SLICE_PORT_FAULTS",
             "TMU_SLICE_END",
+            "TMU_ARB_BASE", "TMU_ARB_CTL", "TMU_ARB_GRANT_CYCLES",
+            "TMU_ARB_CONTENTION_CYCLES", "TMU_ARB_STARVATION_CYCLES",
+            "TMU_ARB_MAX_WAIT_AGE", "TMU_ARB_GRANTS_BASE",
+            "TMU_ARB_GRANTS_STRIDE", "TMU_ARB_GRANTS_END",
+            "TMU_ARB_WAITS_BASE", "TMU_ARB_WAITS_STRIDE",
+            "TMU_ARB_WAITS_END", "TMU_ARB_END",
             "L0T_SHARED_BASE", "L0T_SHARED_CTL", "L0T_SHARED_CAPACITY",
             "L0T_SHARED_SETS", "L0T_SHARED_WAYS", "L0T_SHARED_MSHRS",
             "L0T_SHARED_REQS", "L0T_SHARED_HITS", "L0T_SHARED_MISSES",
@@ -466,6 +472,35 @@ class TestHostMmioWindows(unittest.TestCase):
         ):
             self.assertFalse(win & set(range(lo, hi)),
                              f"TMU slice window overlaps {label}")
+
+    def test_tmu_arb_window_disjoint(self):
+        # G6.9g physical 4-TMU arbitration window occupies the assigned free
+        # 0x2a40..0x2a7f range (16 words, end 0x2a80), disjoint from ROP_FULL
+        # below and VAIOMMU above.
+        win = set(self.window("TMU_ARB_BASE", "TMU_ARB_END"))
+        self.assertEqual(len(win), 0x40)
+        self.assertEqual(self.regs["TMU_ARB_BASE"], 0x2A40)
+        self.assertEqual(self.regs["TMU_ARB_CTL"], 0x2A40)
+        self.assertEqual(self.regs["TMU_ARB_GRANT_CYCLES"], 0x2A44)
+        self.assertEqual(self.regs["TMU_ARB_CONTENTION_CYCLES"], 0x2A48)
+        self.assertEqual(self.regs["TMU_ARB_STARVATION_CYCLES"], 0x2A4C)
+        self.assertEqual(self.regs["TMU_ARB_MAX_WAIT_AGE"], 0x2A50)
+        self.assertEqual(self.regs["TMU_ARB_GRANTS_BASE"], 0x2A54)
+        self.assertEqual(self.regs["TMU_ARB_GRANTS_STRIDE"], 0x4)
+        self.assertEqual(self.regs["TMU_ARB_GRANTS_END"], 0x2A64)
+        self.assertEqual(self.regs["TMU_ARB_WAITS_BASE"], 0x2A64)
+        self.assertEqual(self.regs["TMU_ARB_WAITS_STRIDE"], 0x4)
+        self.assertEqual(self.regs["TMU_ARB_WAITS_END"], 0x2A74)
+        self.assertEqual(self.regs["TMU_ARB_END"], 0x2A80)
+        self.assertTrue(all(0x2A40 <= a < 0x2A80 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("TMU_ARB") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps TMU_ARB window")
+        self.assertFalse(win & set(self.window("ROP_FULL_BASE",
+                                               "ROP_FULL_END")))
+        self.assertFalse(win & set(self.window("VAIOMMU_BASE",
+                                               "VAIOMMU_END")))
 
     def test_recent_windows_are_disjoint(self):
         # Four hashed L2 slices, the G6.3 early-Z block and the G7.4 MCU
@@ -1434,6 +1469,19 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_TMU_SLICE_PORT_TEXELS": "TMU_SLICE_PORT_TEXELS",
             "REG_TMU_SLICE_PORT_FAULTS": "TMU_SLICE_PORT_FAULTS",
             "REG_TMU_SLICE_END": "TMU_SLICE_END",
+            "REG_TMU_ARB_BASE": "TMU_ARB_BASE",
+            "REG_TMU_ARB_CTL": "TMU_ARB_CTL",
+            "REG_TMU_ARB_GRANT_CYCLES": "TMU_ARB_GRANT_CYCLES",
+            "REG_TMU_ARB_CONTENTION_CYCLES": "TMU_ARB_CONTENTION_CYCLES",
+            "REG_TMU_ARB_STARVATION_CYCLES": "TMU_ARB_STARVATION_CYCLES",
+            "REG_TMU_ARB_MAX_WAIT_AGE": "TMU_ARB_MAX_WAIT_AGE",
+            "REG_TMU_ARB_GRANTS_BASE": "TMU_ARB_GRANTS_BASE",
+            "REG_TMU_ARB_GRANTS_STRIDE": "TMU_ARB_GRANTS_STRIDE",
+            "REG_TMU_ARB_GRANTS_END": "TMU_ARB_GRANTS_END",
+            "REG_TMU_ARB_WAITS_BASE": "TMU_ARB_WAITS_BASE",
+            "REG_TMU_ARB_WAITS_STRIDE": "TMU_ARB_WAITS_STRIDE",
+            "REG_TMU_ARB_WAITS_END": "TMU_ARB_WAITS_END",
+            "REG_TMU_ARB_END": "TMU_ARB_END",
             "REG_SCALAR_BASE": "SCALAR_BASE",
             "REG_SCALAR_CAP": "SCALAR_CAP",
             "REG_SCALAR_CFG": "SCALAR_CFG",

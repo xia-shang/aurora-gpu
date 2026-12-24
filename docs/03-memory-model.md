@@ -1393,8 +1393,9 @@ with the per-CU cache contract. Aggregate and up to four per-requester
 counters live in the disjoint `L1T_SHARED_*` windows (`0x1e80..0x1ed7`,
 `0x1f40..0x1f7f`; see `docs/perf.md`). The service supports up to 16
 requester ports and is integrated for every CU's single TMU (fast 1-CU and
-wide 2-CU models); physical 4-TMU sampler replication remains open (G6.6s
-instead adds an opt-in bounded four-slice requester front-end over one
+wide 2-CU models), and the opt-in physical 4-TMU profile can compose four
+tagged physical-TMU requester ports per CU into the shared L0/L1T hierarchy
+(G6.6s adds an opt-in bounded four-slice requester front-end over one
 sampler/cache; G6.6q.3 adds a bounded shared read-only L0 texture line cache
 over shared L1T; G6.6q.4b adds an opt-in translated texture tap path), while
 the shared read-only L0 instruction-line cache landed opt-in in G6.6q.4a and
@@ -2168,29 +2169,51 @@ included). `TEXTURE_FORMAT_MAX` is 91; the default RGBA8/BC/ASTC-LDR contract
 and descriptor layout are unchanged.
 
 **S3.4** (`AuroraConfig.physicalTmus`/`AURORA_PHYS_TMU=4`) instantiates four
-independent `TextureUnit` samplers with private 4 KiB caches and four requester
-contexts, arbitrating their line reads through one deterministic round-robin,
-single-outstanding memory port (`TmuPhysicalUnit`, `hw/src/main/scala/aurora/
-TmuPhysical.scala`). The existing four-slot `TMU_SLICE_*` counters (`0x2160..
-0x21bf`) expose exact per-TMU request/response/texel/fault and stall counts
-(slot `i` == physical TMU `i`); no new host window is allocated. Per-TMU
-arbiter grants/wait/contention/grant/starvation/max-wait-age evidence is an
-optional CU output (`physTmuStats`) used by the standalone bench. The default
-`physicalTmus=1` profile is unchanged, and `physicalTmus=4` requires
-`tmuSlices=4` and rejects shared-cache/texture-MMU combinations.
+independent `TextureUnit` samplers with four requester contexts. By default
+they own private 4 KiB caches and arbitrate their line reads through one
+deterministic round-robin, single-outstanding memory port
+(`TmuPhysicalUnit`, `hw/src/main/scala/aurora/TmuPhysical.scala`). With
+`sharedL1t` (and optionally `sharedL0t`/`sharedHier`) each physical TMU
+bypasses its private cache and drives one tagged requester port (four ports
+per CU) into the shared L0/L1T hierarchy; `physicalTmus=4` still requires
+`tmuSlices=4` and rejects `textureMmu` and the private-L1I-over-shared-L0I
+hierarchy. The existing four-slot `TMU_SLICE_*` counters (`0x2160..0x21bf`)
+expose exact per-TMU request/response/texel/fault and stall counts (slot `i`
+== physical TMU `i`). Per-TMU grants/wait/contention/grant/starvation/
+max-wait-age evidence is exposed via the disjoint read-only `TMU_ARB_*`
+window (`0x2a40..0x2a7f`, see `docs/perf.md` §3.18d; default/non-physical
+builds read zero) as well as the optional CU output (`physTmuStats`). The
+default `physicalTmus=1` profile is unchanged.
 
 **S3.5** adds `AuroraConfig.sharedHier`/`AURORA_SHARED_HIER=1` to elaborate the
 combined shared L0T/L1T texture hierarchy and shared L0I instruction hierarchy
 in one build (default separate profiles still reject cross-combination). The
 8-requester `SharedTextureCache8`/`SharedL0TextureCache8`/
 `SharedL0InstructionCache8` wrappers preserve the default 4-port module names
-and contracts. Multi-requester capacity/backpressure/FIFO ordering,
-cross-port same-line merges, host/device/global invalidation, in-flight fill
-poisoning and exact cache/requester counter sums are covered by the 8-port
-standalone L1T bench and the 8/16-requester Python transaction models. Default
-profile (`sharedHier=false`, 4-port caches, single TMU, 64 B L2, cycle
-contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410/L1I 306/
-L2 1,064) is unchanged.
+and contracts, and 16-requester wrappers (`*16`) are defined in `TmuGen` for the bounded maximum-port scale-out contract (source/model checked; standalone elaboration not rerun). Multi-requester capacity/backpressure/FIFO
+ordering, cross-port same-line merges, host/device/global invalidation,
+in-flight fill poisoning and exact cache/requester counter sums are covered by
+the 8-port standalone L1T bench and the 8/16-requester Python transaction
+models. Default profile (`sharedHier=false`, 4-port caches, single TMU, 64 B
+L2, cycle contracts smoke 1,018/6,138/3,066, G3 297/`max_pending=2`, L1D 410/
+L1I 306/L2 1,064) is unchanged.
+
+**Batch-15 residual closure (G6.6q.4).** The combined
+`AURORA_PHYS_TMU=4 AURORA_SHARED_HIER=1` profile (separate
+`rtl-phys-tmu-shared-hier`/`rtl-blocks-phys-tmu-shared-hier`/
+`obj_dir_phys_tmu_shared_hier` directories) connects four physical TMUs per CU
+to four tagged ports of the shared L0T-over-L1T texture hierarchy while the
+shared L0I instruction hierarchy remains active; `AURORA_SHARED_L1T=1` and
+`AURORA_SHARED_L0T=1` with `PHYS_TMU=4` also map into distinct combined
+profiles. The shared caches accept the per-CU port count (`numCU *
+physicalTmus <= 16`), per-port stats map slot `i` to physical TMU `i`, and
+`TMU_ARB_*` reports arbitration/contention evidence. Default and pre-existing
+single-TMU profiles keep their original ABIs, window behavior and cycle
+contracts. Honest limits remain: one physical fast CU, fixed four TMUs per CU,
+flat shared caches with explicit maintenance/snoop coherence (no hardware
+directory/writeback coherence), and wide 2-CU physical/shared top builds are
+deferred to configuration/model/standalone evidence rather than a built
+Verilator wide simulator.
 ### 3.22 Coarse memory/coherence/DRAM fabric slices (S5.1–S5.5, opt-in)
 
 The coarse `memfabric` profile (`AuroraConfig.memFabric` /

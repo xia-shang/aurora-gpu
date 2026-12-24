@@ -11,7 +11,7 @@ class TmuPhysicalSpec extends FunSuite {
     assertEquals(c.sharedL1t, false)
   }
 
-  test("physicalTmus=4 requires four requester slots and independent caches") {
+  test("physicalTmus=4 requires four requester slots and supports private or shared caches") {
     val c = AuroraConfig(tmuSlices = 4, warpsPerCU = 4, physicalTmus = 4)
     assertEquals(c.physicalTmus, 4)
     assertEquals(c.tmuSlices, 4)
@@ -20,6 +20,20 @@ class TmuPhysicalSpec extends FunSuite {
       tmuSlices = 4, physicalTmus = 4)
     assertEquals(twoCu.physicalTmus, 4)
     assertEquals(twoCu.numCU, 2)
+    val sharedL1 = AuroraConfig(tmuSlices = 4, warpsPerCU = 4, physicalTmus = 4,
+      sharedL1t = true)
+    assertEquals(sharedL1.sharedL1t, true)
+    assertEquals(sharedL1.sharedL0t, false)
+    val sharedL0 = AuroraConfig(tmuSlices = 4, warpsPerCU = 4, physicalTmus = 4,
+      sharedL1t = true, sharedL0t = true)
+    assertEquals(sharedL0.sharedL0t, true)
+    val sharedHier = AuroraConfig(tmuSlices = 4, warpsPerCU = 4,
+      physicalTmus = 4, sharedL1t = true, sharedL0t = true, sharedL0i = true,
+      sharedHier = true)
+    assertEquals(sharedHier.sharedHier, true)
+    val twoCuShared = AuroraConfig(numCU = 2, clusterCUs = 2, warpsPerCU = 4,
+      tmuSlices = 4, physicalTmus = 4, sharedL1t = true, sharedL0t = true)
+    assertEquals(twoCuShared.numCU * twoCuShared.physicalTmus, 8)
   }
 
   test("negative physical 4-TMU configurations reject loudly") {
@@ -31,13 +45,6 @@ class TmuPhysicalSpec extends FunSuite {
     }
     intercept[IllegalArgumentException] {
       AuroraConfig(tmuSlices = 2, physicalTmus = 4)
-    }
-    intercept[IllegalArgumentException] {
-      AuroraConfig(tmuSlices = 4, physicalTmus = 4, sharedL1t = true)
-    }
-    intercept[IllegalArgumentException] {
-      AuroraConfig(tmuSlices = 4, physicalTmus = 4, sharedL1t = true,
-        sharedL0t = true)
     }
     intercept[IllegalArgumentException] {
       AuroraConfig(tmuSlices = 4, physicalTmus = 4, textureMmu = true,
@@ -64,6 +71,21 @@ class TmuPhysicalSpec extends FunSuite {
     intercept[IllegalArgumentException] {
       AuroraConfig(tmuSlices = 4, physicalTmus = 4, schedulers = 2,
         warpsPerCU = 4)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, sharedL0t = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, sharedL0i = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(tmuSlices = 4, physicalTmus = 4, sharedL1t = true,
+        sharedL0t = true, sharedL0i = true, sharedHier = true,
+        sharedL0iHier = true)
+    }
+    intercept[IllegalArgumentException] {
+      AuroraConfig(numCU = 5, clusterCUs = 1, warpsPerCU = 4,
+        tmuSlices = 4, physicalTmus = 4, sharedL1t = true)
     }
   }
 }

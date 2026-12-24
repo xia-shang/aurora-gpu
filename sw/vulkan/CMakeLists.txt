@@ -1799,6 +1799,15 @@ if(AURORA_PHYS_TMU_SIM)
 else()
   set(AURORA_PHYS_TMU_SIM_BIN "${AURORA_ROOT}/build/obj_dir_phys_tmu/aurora_sim")
 endif()
+# G6.9g/rptmux physical 4-TMU plus shared L0/L1T/L0I hierarchy simulator
+# (combined opt-in profile; default build/obj_dir_phys_tmu_shared_hier).
+set(AURORA_PHYS_TMU_SHARED_SIM "" CACHE FILEPATH
+    "Path to the opt-in physical 4-TMU shared-hierarchy aurora_sim (optional)")
+if(AURORA_PHYS_TMU_SHARED_SIM)
+  set(AURORA_PHYS_TMU_SHARED_SIM_BIN "${AURORA_PHYS_TMU_SHARED_SIM}")
+else()
+  set(AURORA_PHYS_TMU_SHARED_SIM_BIN "${AURORA_ROOT}/build/obj_dir_phys_tmu_shared_hier/aurora_sim")
+endif()
 # G6.6q.3 opt-in shared read-only L0 texture cache simulator (layered over the
 # shared L1T hierarchy; default build combines it with four requester slices).
 set(AURORA_TMU_L0_SIM "" CACHE FILEPATH
@@ -3542,6 +3551,31 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(texture_tmu_l0_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+  # G6.6q.4 closure: physical 4-TMU shared-L0/L1T/L0I hierarchy differential
+  # (four tagged TMU requester ports, TMU_ARB contention window) and the
+  # default TMU_ARB window inert check.
+  add_test(NAME texture_tmu_physical_shared_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_l0_sim.py"
+            --sim "${AURORA_PHYS_TMU_SHARED_SIM_BIN}" --expect-physical)
+  set_tests_properties(texture_tmu_physical_shared_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+  add_test(NAME texture_tmu_physical_shared_l0i_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_l0i_sim.py"
+            --sim "${AURORA_PHYS_TMU_SHARED_SIM_BIN}" --mode opt
+            --skip-if-missing)
+  set_tests_properties(texture_tmu_physical_shared_l0i_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+  add_test(NAME texture_tmu_arb_window_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_tex_l0_sim.py"
+            --sim "${AURORA_SIM_BIN}" --mode window)
+  set_tests_properties(texture_tmu_arb_window_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600)
 
   # G6.6q.4a opt-in shared read-only L0 instruction-line cache: config
   # negative matrix, standalone four-port bench, full-RTL differential and

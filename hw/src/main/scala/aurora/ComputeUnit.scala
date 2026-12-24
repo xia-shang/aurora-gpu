@@ -199,10 +199,12 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   }
   if (c.physicalTmus > 1) {
     // G6.9g/rptmux opt-in physical 4-TMU/SM sampler replication: each
-    // requester slot drives an independent TextureUnit sampler/private cache
-    // and the four cache line reads arbitrate through one round-robin memory
-    // port. The existing TMU_SLICE_* per-slot counters expose exact per-TMU
-    // request/response/texel/fault totals.
+    // requester slot drives an independent TextureUnit sampler.  The default
+    // profile uses four private caches behind a round-robin memory arbiter;
+    // the shared-cache profile (`sharedL1t`/`sharedL0t`) bypasses those
+    // private caches and exposes four tagged requester ports to the top-level
+    // shared L0/L1T hierarchy.  The existing TMU_SLICE_* per-slot counters
+    // expose exact per-TMU request/response/texel/fault totals.
     val unit = Module(new TmuPhysicalUnit(c))
     for (s <- 0 until c.tmuSlices) {
       core.io.tmuReqVec.get(s) <> unit.io.req(s)
@@ -211,7 +213,29 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     core.io.treq.ready := false.B
     core.io.tresp.valid := false.B
     core.io.tresp.bits := 0.U.asTypeOf(new TexResp(c))
-    arb.io.in(2) <> unit.io.mem
+    if (c.sharedL1t) {
+      for (s <- 0 until c.physicalTmus) {
+        val creq = unit.io.sharedReq.get(s)
+        val cureq = io.physSharedTexReq.get(s)
+        cureq.valid := creq.valid
+        cureq.bits := creq.bits
+        creq.ready := cureq.ready
+        val tresp = unit.io.sharedResp.get(s)
+        val curesp = io.physSharedTexResp.get(s)
+        tresp.valid := curesp.valid
+        tresp.bits := curesp.bits
+        curesp.ready := tresp.ready
+        unit.io.sharedStats.get(s) := io.physSharedTexStats.get(s)
+      }
+      unit.io.mem.req.ready := false.B
+      unit.io.mem.resp.valid := false.B
+      unit.io.mem.resp.bits := 0.U.asTypeOf(new AuroraMemResp(c))
+      arb.io.in(2).req.valid := false.B
+      arb.io.in(2).req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+      arb.io.in(2).resp.ready := false.B
+    } else {
+      arb.io.in(2) <> unit.io.mem
+    }
     val unitFlushNow =
       if (c.textureMmu) cuMmuCfg.get.flush || cuMmuCfg.get.flushAsid
       else false.B

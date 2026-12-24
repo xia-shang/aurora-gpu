@@ -487,6 +487,7 @@ Files:
 | `build/obj_dir_wide/aurora_sim` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` |
 | `hw/build/rtl-tmu<S>`, `hw/build/rtl-blocks-tmu<S>`, `build/obj_dir_tmu<S>/aurora_sim` | `AURORA_TMU_SLICES=2|4` / `AURORA_TMU4=1 scripts/build_sim.sh` (G6.6s opt-in requester slices) |
 | `hw/build/rtl-shared-l1t-l0t[-tmu<S>]`, `hw/build/rtl-blocks-shared-l1t-l0t[-tmu<S>]`, `build/obj_dir_shared_l1t_l0t[_tmu<S>]/aurora_sim` | `AURORA_SHARED_L0T=1 [AURORA_TMU_SLICES=4] scripts/build_sim.sh` (G6.6q.3 opt-in shared L0 over shared L1T) |
+| `hw/build/rtl-phys-tmu[-shared-{l1t,l0t,hier}]`, `hw/build/rtl-blocks-phys-tmu[-shared-{l1t,l0t,hier}]`, `build/obj_dir_phys_tmu[_shared_{l1t,l0t,hier}]/aurora_sim` | `AURORA_PHYS_TMU=4 [AURORA_SHARED_L1T=1|AURORA_SHARED_L0T=1|AURORA_SHARED_HIER=1] scripts/build_sim.sh` (G6.9g/rptmux + Batch-15 G6.6q.4 physical 4-TMU shared hierarchy) |
 | `hw/build/rtl-shared-l0i`, `hw/build/rtl-blocks-shared-l0i`, `build/obj_dir_shared_l0i/aurora_sim` | `AURORA_SHARED_L0I=1 scripts/build_sim.sh` (G6.6q.4a opt-in shared L0 instruction-line cache) |
 | `hw/build/rtl-shared-l0i-hier`, `hw/build/rtl-blocks-shared-l0i-hier`, `build/obj_dir_shared_l0i_hier/aurora_sim` | `AURORA_SHARED_L0I_HIER=1 scripts/build_sim.sh` (G6.6q.4c opt-in private-L1I plus shared-L0I hierarchy; implies `AURORA_SHARED_L0I=1`) |
 
@@ -1089,18 +1090,27 @@ Batch-13 rptmux S3.1/S3.2 (dynamic viewport/scissor, partial render areas,
 1..8 subpasses, partial/multi-rectangle colour resolves, aliasing rejection)
 are ICD command-recording/validation and copyback changes only: they add no
 RTL block, port, configuration or MMIO window, and the free tail
-`0x22d0..0x22ff` plus `0x2a40..0x2a7f` remain unused. S3.3 extends the existing
+`0x22d0..0x22ff` remain unused (Batch-15 G6.6q.4 assigns `0x2a40..0x2a7f` to the
+physical 4-TMU `TMU_ARB_*` evidence window). S3.3 extends the existing
 ASTC decoder in `AstcDecode.scala`/`TextureUnit.scala` with additive internal
 RGBA16F IDs `64..91` and 8-bit `texFormat` handling; it does not change the
 default block ports or ABI. S3.4 adds the opt-in `TmuPhysicalUnit` module
 (emitted by `TmuGen` as `TmuPhysicalUnit.sv` for the standalone bench and
 synthesized inside `ComputeUnit` only when `physicalTmus=4`; default builds
 instantiate no new module and keep `CU 238` ports). Its private per-TMU arbiter
-evidence bundle is an optional CU output (`physTmuStats`) and is not wired to
-a new host MMIO window; the existing `TMU_SLICE_*` window reports per-slot
-counts. S3.5 adds `sharedHier` configuration (combining the already-present
-shared L0T/L1T and L0I paths) and `TmuGen` emits distinct 8-requester wrappers
-`SharedTextureCache8.sv`, `SharedL0TextureCache8.sv` and
-`SharedL0InstructionCache8.sv` for the standalone scale-out benches while
+evidence bundle is an optional CU output (`physTmuStats`) wired to the
+disjoint read-only `TMU_ARB_*` window (`0x2a40..0x2a7f`, docs/perf.md §3.18d;
+default/non-physical builds read zero); the existing `TMU_SLICE_*` window
+reports per-slot counts. Batch-15 G6.6q.4 composes `physicalTmus=4` with
+`sharedL1t`/`sharedL0t`/`sharedHier`: the opt-in combined profile exposes
+four tagged shared-TMU ports per CU in the CU block ABI (absent from default
+and single-TMU shared profiles) and maps them to the shared L0/L1T cache
+ports; combined profile directories are
+`hw/build/rtl-phys-tmu-shared-hier`, `rtl-phys-tmu-shared-l0t` and
+`rtl-phys-tmu-shared-l1t` with matching `rtl-blocks-` and `obj_dir_` names.
+S3.5 adds `sharedHier` configuration (combining the already-present shared
+L0T/L1T and L0I paths) and `TmuGen` emits distinct 8-requester and 16-requester
+wrappers `SharedTextureCache8/16.sv`, `SharedL0TextureCache8/16.sv` and
+`SharedL0InstructionCache8/16.sv` for the standalone scale-out benches while
 preserving the default 4-port SV module names. Exact default/opt-in ABI and
-module-count results are recorded in docs/06 §9.
+module-count results are recorded in docs/06 §9 and §13.

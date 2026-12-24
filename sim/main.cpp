@@ -1458,6 +1458,20 @@ static constexpr uint16_t REG_TMU_SLICE_PORT_RESPS = 0x2184;
 static constexpr uint16_t REG_TMU_SLICE_PORT_TEXELS = 0x2188;
 static constexpr uint16_t REG_TMU_SLICE_PORT_FAULTS = 0x218c;
 static constexpr uint16_t REG_TMU_SLICE_END = 0x21c0;
+// Physical 4-TMU arbitration/contention evidence (0x2a40..0x2a7f, 16 words).
+static constexpr uint16_t REG_TMU_ARB_BASE = 0x2a40;
+static constexpr uint16_t REG_TMU_ARB_CTL = 0x2a40;
+static constexpr uint16_t REG_TMU_ARB_GRANT_CYCLES = 0x2a44;
+static constexpr uint16_t REG_TMU_ARB_CONTENTION_CYCLES = 0x2a48;
+static constexpr uint16_t REG_TMU_ARB_STARVATION_CYCLES = 0x2a4c;
+static constexpr uint16_t REG_TMU_ARB_MAX_WAIT_AGE = 0x2a50;
+static constexpr uint16_t REG_TMU_ARB_GRANTS_BASE = 0x2a54;
+static constexpr uint16_t REG_TMU_ARB_GRANTS_STRIDE = 0x4;
+static constexpr uint16_t REG_TMU_ARB_GRANTS_END = 0x2a64;
+static constexpr uint16_t REG_TMU_ARB_WAITS_BASE = 0x2a64;
+static constexpr uint16_t REG_TMU_ARB_WAITS_STRIDE = 0x4;
+static constexpr uint16_t REG_TMU_ARB_WAITS_END = 0x2a74;
+static constexpr uint16_t REG_TMU_ARB_END = 0x2a80;
 // A3.2 opt-in scalar/uniform datapath and export-bus window
 // (Host.scala SCALAR_* at the disjoint 0x2480..0x24dc reservation).
 static constexpr uint16_t REG_SCALAR_BASE = 0x2480;

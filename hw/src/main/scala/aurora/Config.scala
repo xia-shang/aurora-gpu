@@ -352,9 +352,11 @@ case class AuroraConfig(
       * (`AURORA_PHYS_TMU=4`). `1` (the default) keeps the single shared
       * sampler path and every checked-in cycle/ABI contract. `4` requires
       * `tmuSlices = 4` requester slots and instantiates four independent
-      * [[TextureUnit]] samplers with private caches and a deterministic
-      * round-robin downstream memory arbiter. Unsupported with the shared
-      * L0/L1T or texture-MMU profiles (separate opt-in builds). */
+      * [[TextureUnit]] samplers. By default they own private caches behind a
+      * deterministic single-outstanding memory arbiter; with `sharedL1t` (and
+      * optionally `sharedL0t`/`sharedHier`) they bypass the private caches and
+      * drive four tagged ports into the shared L0/L1T hierarchy. Unsupported
+      * with the texture-MMU or private-L1I-over-shared-L0I profiles. */
     physicalTmus: Int = 1,
     /** Instantiate the conservative lane coalescer in the SIMT global LSU
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
@@ -632,14 +634,16 @@ case class AuroraConfig(
   require(physicalTmus == 1 || physicalTmus == 4,
     "physicalTmus must be 1 or 4 (bounded physical 4-TMU/SM replication)")
   require(physicalTmus == 1 ||
-    (tmuSlices == 4 && !sharedL1t && !sharedL0t && !sharedL0i &&
+    (tmuSlices == 4 && (!sharedL0i || sharedHier) && !sharedL0iHier &&
       !textureMmu && !atsPri && !vaiommu && !memFabric && !weakMemory &&
       !scalarExport && !tlbInvalidation && !cohIo && !ropWide && !ropAtom &&
       schedulers == 1 && rfBanks == 1 && operandCollectorEntries == 0 &&
       !schedulerSimd && !uniformScheduler),
     "physicalTmus=4 requires tmuSlices=4 and is unsupported with " +
-      "sharedL1t/sharedL0t/sharedL0i/textureMmu/ATS/Vaiommu/memFabric/" +
+      "sharedL0i/sharedL0iHier/textureMmu/ATS/Vaiommu/memFabric/" +
       "weak/scalar/TLB/coherence/ROP/RF/scheduler profiles")
+  require(physicalTmus == 1 || !sharedL1t || numCU * physicalTmus <= 16,
+    "shared physical 4-TMU hierarchy supports up to 16 texture requester ports")
   require(l2Slices >= 1 && l2Slices <= 16 &&
     (l2Slices & (l2Slices - 1)) == 0,
     "l2Slices must be a power of two in 1..16")

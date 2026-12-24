@@ -212,6 +212,22 @@ class TestSharedHierarchyScaleOut(unittest.TestCase):
             with self.assertRaises(ValueError):
                 L0InstructionCacheModel(ports=bad)
 
+    def test_sixteen_port_wrappers_elaborated_and_models_bounded(self) -> None:
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[1]
+        gen = (root / "hw/src/main/scala/aurora/TmuGen.scala").read_text()
+        for name in ("SharedTextureCache16", "SharedL0TextureCache16",
+                     "SharedL0InstructionCache16"):
+            self.assertIn(f"class {name}", gen)
+            self.assertIn(f"new {name}(", gen)
+        # 16 is the exact upper bound accepted by the shared-cache RTL models.
+        L0CacheModel(ports=16)
+        L0InstructionCacheModel(ports=16)
+        with self.assertRaises(ValueError):
+            L0CacheModel(ports=17)
+        with self.assertRaises(ValueError):
+            L0InstructionCacheModel(ports=17)
+
 
 if __name__ == "__main__":
     unittest.main()
