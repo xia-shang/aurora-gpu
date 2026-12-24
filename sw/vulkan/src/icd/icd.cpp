@@ -16869,10 +16869,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         if (!dyn_scissor && !dyn_scissor_count &&
-            (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-             sc.extent.height == 0)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: scissor must be a non-empty "
-                      "rectangle inside the framebuffer");
+            (sc.offset.x < 0 || sc.offset.y < 0)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: scissor offset must be "
+                      "non-negative");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
@@ -22004,9 +22003,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
         return;
     }
     const VkRect2D& sc = pScissors[0];
-    if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-        sc.extent.height == 0) {
-        ICD_ERROR("vkCmdSetScissor: scissor must be a non-empty rectangle");
+    if (sc.offset.x < 0 || sc.offset.y < 0) {
+        ICD_ERROR("vkCmdSetScissor: scissor offset must be non-negative");
         return;
     }
     cb->dyn_scissor = sc;
