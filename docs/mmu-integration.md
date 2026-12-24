@@ -113,7 +113,7 @@ Verification status (this branch):
 | G4.4 two-stage unit | `python3 tests/two_stage/run_two_stage.py` | PASS, 22 requests / 371 cycles, stage1 hit=5 miss=14 walk=14, stage2 hit=2 miss=10 walk=10, lines=43, translations=9, stage1 faults=4, stage2 faults=3, rejects=4 |
 | G4.4 two-stage model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_two_stage_mmu_model` | 10 tests pass (stage attribution, config/range rejection, seeded random) |
 | G4.4 two-stage full RTL | `python3 tests/run_two_stage_sim.py --sim build/obj_dir/aurora_sim` | PASS, raw graphics job byte-exact baseline vs VA->GPA->HPA; stage-2 remap+flush; counters/status; see §9.4 |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK (host-register layout test updated for the `CP_VM_*` window) |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 1,252 tests, 5 skipped, OK (non-legacy release-gate denominator 1,223; `docs/06` §13) |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--uma` / `--triangle32` / `--ring --triangle32` | PASS: default 10,700 cycles (`VECADD OK`), `--ring` 11,998 (`VECADD OK (ring)`), `--ring-multi` 489,466 (`CP RING MULTI OK`, two contexts + private page tables), `--uma` 18,795 (`UMA OK`), `--triangle32` 111,014 (`TRIANGLE OK`), `--ring --triangle32` 108,258 (`TRIANGLE OK (ring)`) |
