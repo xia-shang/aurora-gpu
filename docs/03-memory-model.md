@@ -2596,10 +2596,14 @@ mode/group is selected, with the opt-in zero-write-mask colour-RMW skip
 job finishes, so resolve, query and clear jobs observe coherent attachments.
 The 64-bit occlusion-query RMW remains the existing single line read/modify/
 write at the end of the fragment loop; query accumulation over wide pairs and
-quads is exact. The profile is bounded to two/four lanes on the normal 1×
-path; 4–8 fragment/cycle throughput, wide MSAA pairing, wide Hi-Z/MRT
-pairing and non-integer atomic formats remain open (G6.5j.4b adds a bounded
-opt-in per-fragment integer colour atomic RMW slice below). Evidence is in
+quads is exact. The profile covers pair/quad 1× normal, oct-lane 1× normal and
+early-Z/Hi-Z, 4×/8× MSAA early-Z/Hi-Z pair/quad grouping, 4×/8× MSAA
+normal/MRT 2/4-lane (and selector-3 oct-lane 8-fragment) grouping, and
+extended blend/logic matrix execution in those wide paths; non-integer
+RGBA16F binary16 ADD/MIN/MAX atomics land in the opt-in atom profile. Full
+8-fragment-lane 4×/8× early-Z/Hi-Z grouping, guaranteed 8 px/cycle
+throughput claims and grouped stencil-shadow mutation remain open (shadow
+mutation uses the exact serial path with fallback evidence). Evidence is in
 `docs/06-verification.md` §9 and the `ROP_WIDE_*`/`ROP_WIDE2_*` windows in
 `docs/perf.md` §3.19.
 
@@ -2629,7 +2633,7 @@ checked-in cycle contracts stay exact; the opt-in build keeps the same
 The G6.5j.4a continuation adds `ROP_WIDE4_CTL` (`0x2724`) under
 `ROP_WIDE_CTL` mode 1: bits `[1:0]` select `0` serial fallback (default), `1`
 2-lane pair, `2` 4-lane quad, and `3` reserved faults 3 before touching memory
-(ignored when wide mode is 0). Eligibility is bounded to in-bounds 4× MSAA
+(ignored when wide mode is 0). Eligibility is bounded to in-bounds 4×/8× MSAA
 early-Z fragment jobs (optional conservative Hi-Z) with single target and no
 clear/resolve/query; two or four consecutive 128-byte records (line 0 plus
 side line) are loaded into lane registers, whole-group bounds precheck falls
@@ -2640,9 +2644,12 @@ against the current tile masks, updating the same skip/tile-rejected counters
 as serial before any depth read. Each unique depth line and optional separate
 D32 stencil line is read once per group for active lanes, all lanes' per-sample
 depth/stencil/bounds/bias tests evaluate together, and survivors compact both
-64-byte lines in exact stream order at `fragBase`. Clear, resolve, MRT, 8×,
-non-early-Z jobs, out-of-range groups and 1–3 trailing records stay on the
-exact serial path. The disjoint 12-register `ROP_WIDE4_*` window at
+64-byte lines in exact stream order at `fragBase`. The per-sample depth/stencil
+layout is selected from `samples` (4× 16 B/pixel depth and 4 B/pixel separate
+stencil, 8× 32 B/pixel and 8 B/pixel). Clear, resolve, MRT, non-early-Z jobs,
+out-of-range groups and 1–3 trailing records stay on the exact serial path
+(stencil-shadow early-Z uses the exact serial path too, with fallback evidence).
+The disjoint 12-register `ROP_WIDE4_*` window at
 `0x2720..0x274c` (inside the assigned `0x2720..0x277f` reservation) exposes
 CFG/CTL plus per-job jobs/fast-jobs/groups/fast-fragments/passed-fragments/
 rejected-fragments/fallback/hazard-groups/collisions/Hi-Z-skips so
@@ -2653,37 +2660,38 @@ list, preserving the checked-in default ABI, cycles and pixels exactly. The
 existing `ROP_WIDE_*`/`ROP_WIDE2_*`/`ROP_WIDE3_*` windows are unchanged.
 Evidence is in `docs/06-verification.md` §9 and `docs/perf.md` §3.19.
 
-The G6.5j.4c continuation extends the same opt-in `AURORA_ROP_WIDE` profile
-through the existing `ROP_WIDE4_CTL` (`0x2724`) register without a new MMIO
-reservation: bits `[3:2]` select `0` serial fallback/off (default), `1` 2-lane
-pair, `2` 4-lane quad and `3` reserved for in-bounds 8x MSAA single-target
-normal fragment jobs; bits `[31:4]` are reserved control and any reserved bit,
-mode 3, or simultaneous 4x early-Z/8x normal selectors faults 3 before memory
-under wide mode 1 (all selectors are ignored in wide mode 0). Eligibility is
-bounded to in-bounds 8x MSAA single-target (`colorCount=1`) normal fragment
-jobs with no clear, resolve, early-Z/Hi-Z, alpha-to-coverage/one or MRT; clear,
-resolve, MRT, alpha, early-Z/Hi-Z, 1x/4x, out-of-range groups and 1..3 tails
-stay on the exact serial path with fallback evidence. Two or four consecutive
-128-byte records (record plus side line) are fetched, whole-group bounds are
-prechecked before any write, and lanes 0..N-1 evaluate their eight samples in
-strict stream order through owner-lane depth/optional-separate-stencil line
-buffers: each unique active depth/stencil line is loaded once, later lanes
-sharing a pixel/line observe earlier lanes' per-sample depth and stencil
-updates, and each unique dirty line is written once with the union of all
-lanes' byte strobes. After the test/write phase, each unique active-passing
-colour line is loaded once, per-sample colour blends update the owner line in
-lane order with exact forwarding, and each unique dirty colour line is written
-once with the union strobes. The ten existing per-job `ROP_WIDE4_*` counters
-are shared between the two job classes (jobs/fast-jobs/groups/fast-fragments/
-passed-fragments/rejected-fragments/fallback/hazard-groups/collisions; Hi-Z
-skips remain 0 for the normal path) and reset at each `ROP_START`; passed and
-rejected count fragments in wide groups so passed+rejected equals
-fast-fragments, and hazards cover shared pixels plus active depth/separate-
-stencil/passing-colour lines. The default build omits the new
-`wide4NormalMode`/`wide4Reserved` config inputs so the checked-in default ROP
-ABI, cycles and pixels are unchanged; opt-in `AURORA_ROP_WIDE=1` builds grow
-the ROP block port list by two inputs while misleading host writes on default
-builds remain inert/zero.
+The G6.5j.4c/batch-15 continuation extends the same opt-in `AURORA_ROP_WIDE`
+profile through the existing `ROP_WIDE4_CTL` (`0x2724`) register without a new
+MMIO reservation: bits `[3:2]` select `0` serial fallback/off (default), `1`
+2-lane pair, `2` 4-lane quad and `3` reserved for in-bounds 4×/8× MSAA
+single-target normal fragment jobs; bits `[31:4]` are reserved control and any
+reserved bit, mode 3, or simultaneous 4x early-Z/8x normal selectors faults 3
+before memory under wide mode 1 (all selectors are ignored in wide mode 0).
+Eligibility is bounded to in-bounds 4×/8× MSAA single-target (`colorCount=1`)
+normal fragment jobs with no clear, resolve, early-Z/Hi-Z, alpha-to-coverage/
+one or MRT; clear, resolve, MRT, alpha, early-Z/Hi-Z, 1x, out-of-range groups
+and 1..3 tails stay on the exact serial path with fallback evidence. Two or
+four consecutive 128-byte records (record plus side line) are fetched,
+whole-group bounds are prechecked before any write, and lanes 0..N-1 evaluate
+their four/eight samples in strict stream order through owner-lane
+depth/optional-separate-stencil line buffers: each unique active depth/stencil
+line is loaded once, later lanes sharing a pixel/line observe earlier lanes'
+per-sample depth and stencil updates, and each unique dirty line is written
+once with the union of all lanes' byte strobes. After the test/write phase,
+each unique active-passing colour line is loaded once, per-sample colour
+blends (including the opt-in extended blend/logic matrix) update the owner
+line in lane order with exact forwarding, and each unique dirty colour line is
+written once with the union strobes. The ten existing per-job `ROP_WIDE4_*`
+counters are shared between the job classes (jobs/fast-jobs/groups/
+fast-fragments/passed-fragments/rejected-fragments/fallback/hazard-groups/
+collisions; Hi-Z skips remain 0 for the normal path) and reset at each
+`ROP_START`; passed and rejected count fragments in wide groups so
+passed+rejected equals fast-fragments, and hazards cover shared pixels plus
+active depth/separate-stencil/passing-colour lines. The default build omits
+the new `wide4NormalMode`/`wide4Reserved` config inputs so the checked-in
+default ROP ABI, cycles and pixels are unchanged; opt-in `AURORA_ROP_WIDE=1`
+builds grow the ROP block port list by two inputs while misleading host
+writes on default builds remain inert/zero.
 
 **G6.5j.4b/batch-13 opt-in bounded per-fragment atomic colour RMW (`ropAtom`,
 `AURORA_ROP_ATOM=1`).** A separate opt-in profile (`AuroraConfig.ropAtom`,
@@ -2700,8 +2708,8 @@ frags/group=4, op mask 0xff, extended format mask bits[31:24]=0x3f, value
 `0x3fff041f`), `ROP_ATOM_CTL` (RW: mode bits[1:0] 0 off/serial default, 1 atomic RMW,
 2/3 reserved; upper bits reserved), `ROP_ATOM_OP` (RW: format bits[2:0] 0
 `RGBA8_UINT`, 1 `R32_UINT`, 2 `R16_UINT`, 3 `R32_SINT`, 4 `R16_SINT`, 5
-bounded `RGBA16F` raw 64-bit EXCH/CAS, 6/7 reserved; op bits[7:4] 0 ADD, 1
-MIN, 2 MAX, 3 AND, 4 OR, 5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bit 3 and
+bounded `RGBA16F`, 6/7 reserved; op bits[7:4] 0 ADD, 1 MIN, 2 MAX, 3 AND, 4 OR,
+5 XOR, 6 EXCH, 7 CAS, 8..15 reserved; bit 3 and
 [31:8] reserved), plus 17 per-job counters reset at each `ROP_START` (jobs,
 fast jobs, groups, fast fragments, serial atomic fragments, fallback
 jobs/fragments, line loads/hits/writes, hazard groups, same-pixel collisions,
@@ -2715,8 +2723,10 @@ aligned), and `RGBA16F` 8 bytes/pixel (8-byte aligned). Fragment word 6 is the
 32-bit operation source (low 16 bits for R16 formats); word 4 is the compare
 value (low 16 bits for R16, full 32-bit word for 32-bit formats). `RGBA16F`
 uses words 7/8 as the 64-bit source payload and `{word5, word4}` as the 64-bit
-compare value, and supports only EXCH and CAS on the raw 64-bit payload (no
-float arithmetic, rounding, NaN or canonicalisation is performed). `RGBA8_UINT`
+compare value. It supports raw 64-bit EXCH/CAS and exact per-16-bit-lane
+IEEE-754 binary16 ADD/MIN/MAX (round-to-nearest-even, subnormals preserved,
+canonical NaN `0x7e00`, minNum/maxNum ignore one NaN and order `-0 < +0`);
+AND/OR/XOR remain reserved fault 3 for RGBA16F. `RGBA8_UINT`
 applies unsigned 8-bit ops per byte with wrapping ADD; `R32_UINT`/`R16_UINT`
 apply unsigned word ops; `R32_SINT`/`R16_SINT` use signed MIN/MAX and wrapping
 ADD (AND/OR/XOR/CAS are bitwise/full-width). `writeMask` selects enabled bytes
@@ -2742,7 +2752,7 @@ preserving earlier partial effects and fault 2; 1..3 trailing records and
 depth/stencil-enabled accepted jobs use the strict serial per-fragment atomic
 path (one read/modify/write per passing fragment, exact existing depth/stencil
 test/write ordering). Reserved modes 2/3, formats 6/7, ops 8..15, RGBA16F
-ADD/MIN/MAX/AND/OR/XOR, or reserved CTL/OP bits in mode 1 fault code 3 before
+AND/OR/XOR, or reserved CTL/OP bits in mode 1 fault code 3 before
 touching memory and set `atom_rejects=1`; mode 0 ignores the format/op/reserved
 selectors and stays the unchanged serial default. Occlusion query accumulation
 uses the same passed-fragment rule after the atomic writes (not on a faulted
@@ -2756,10 +2766,13 @@ gated by the opt-in `AURORA_ROP_WIDE` profile; default builds read zero and
 ignore writes and keep the ROP block ABI at 134 ports. `ROP_FULL_CFG` is
 `0x00ff0181` on opt-in builds (supported, max lanes 8, ver 1, feature mask
 0xff). `ROP_FULL_CTL`: bit0 extended per-target blend/logic matrix, bit1
-stencil-shadow early-Z/Hi-Z write-through, bit2 row-band partial clear/resolve
+stencil-shadow early-Z/Hi-Z write-through, bit2 arbitrary 2D partial clear/resolve
 with resolve sample mask and zero-base skip, bit3 attachment alias check,
-bits[5:4] oct-lane (8-fragment) 1x selector (0 legacy, 1 normal, 2
-early-Z/Hi-Z, 3 reserved); bits[31:6] reserved fault 3. `ROP_FULL_BLEND0..3`
+bits[5:4] oct-lane (8-fragment) selector (0 legacy, 1 1x normal, 2 1x
+early-Z/Hi-Z, 3 4×/8× MSAA normal/MRT; selector 3 conflicts with
+`ROP_WIDE4_CTL` modes and faults 3; ineligible jobs use the serial fallback
+with `FALLBACK_FRAGS` evidence; every selector faults 3 when wide mode is 0);
+bits[31:6] reserved fault 3. `ROP_FULL_BLEND0..3`
 carry per-target `{logicEnable bit15, logicOp bits14:11, blendOp bits10:8,
 dstFactor bits7:4, srcFactor bits3:0}` (factors 0..14: ZERO/ONE/SRC_COLOR/
 ONE_MINUS_SRC_COLOR/DST_COLOR/ONE_MINUS_DST_COLOR/SRC_ALPHA/
@@ -2769,28 +2782,62 @@ SRC_ALPHA_SATURATE; blend ops 0 ADD, 1 SUBTRACT, 2 REVERSE_SUBTRACT, 3 MIN,
 4 MAX; logic ops 0..15 standard raw-bit ops; factor 15, op 5..7 or reserved
 bits fault 3). `ROP_FULL_CONST` is the RGBA8 constant expanded exactly to the
 target channel maximum; logic ops bypass sRGB decode/encode and operate on
-stored raw bits. `ROP_FULL_PARTIAL` packs `{h[31:24],w[23:16],y[15:8],x[7:0]}`
-and supports full-width row bands only (`x=0`, `w=width`, `y+h<=height`; any
-other non-zero rect faults 3). `ROP_FULL_RESOLVE` carries the 8-bit partial
+stored raw bits. `ROP_FULL_PARTIAL` packs `{h[31:24],w[23:16],y[15:8],x[7:0]}` and supports
+arbitrary 2D sub-rectangles (`w,h>0`, `x+w<=width`, `y+h<=height`; row-band
+`x=0,w=width` retains the contiguous linear fast path/cycles and arbitrary
+rectangles clear/resolve rows in order); any other non-zero rect faults 3.
+`ROP_FULL_RESOLVE` carries the 8-bit partial
 resolve sample mask (0 = all samples; bits outside the active sample count
 fault 3) and bit8 skip-zero-resolve-base. `ROP_FULL_JOBS/GROUPS/FAST_FRAGS/
 FALLBACK_FRAGS/HAZARDS/COLLISIONS/REJECTS` report per-job evidence. Alias
 checking rejects overlapping colour targets, depth/stencil source arrays,
 resolve outputs and source attachments with fault 3 before memory.
 
+The batch-15 residual closure extends the same opt-in profiles without any new
+MMIO window or default ABI change:
+* `ROP_FULL_CTL` bits[5:4]=3 adds 8-fragment-lane (oct-lane) 4×/8× MSAA normal
+  and 1..4 target MRT grouping, sharing the 8-lane owner-line/union-strobe
+  test, unique depth/separate-stencil/colour line loads, lane-order
+  forwarding, exact fallback for tails/out-of-range/ineligible jobs and the
+  seven `ROP_FULL_*` counters. Selector-3 ineligible jobs (1×, early-Z/Hi-Z,
+  clear, resolve, alpha) run the exact serial path with fallback evidence.
+* `ROP_WIDE4_CTL` pair/quad normal grouping now accepts 4× and 8× MSAA
+  single-target normal jobs; `ROP_WIDE4_CTL` early-Z/Hi-Z pair/quad grouping
+  accepts 4× and 8× MSAA (including stencil-aware D24S8/D32 and conservative
+  Hi-Z), with the same 128-byte record loads, whole-group bounds precheck,
+  per-sample survivor compaction and fallback evidence. Stencil-mutating
+  shadow early-Z/Hi-Z remains on the exact serial path for 1×/4×/8× (proven
+  byte-exact with counters) rather than grouped mutation.
+* The extended blend/logic matrix (`ROP_FULL_BLEND0..3`, `ROP_FULL_CONST`) is
+  now executed inside wide pair/quad/oct/4×-8× MRT paths instead of forcing
+  serial fallback; per-target format/sRGB/constant/write-mask semantics match
+  the serial path byte-exactly.
+* `ROP_ATOM_OP` format 5 (`RGBA16F`) accepts exact binary16 ADD/MIN/MAX in
+  addition to raw 64-bit EXCH/CAS, lane-masked; AND/OR/XOR remain loud fault-3
+  rejects. This closes the integer-only atomic format gap honestly within a
+  bounded 64-bit half-float contract (no FP32/RGBA32F, NaN canonicalization
+  beyond canonical `0x7e00` or FP rounding modes beyond nearest-even).
+* Arbitrary 2D partial clear and colour/depth/stencil resolve rectangles plus
+  sample masks and zero-base skip replace the row-band-only restriction; all
+  targets share the same rect/mask in one job (per-target unmatched rects are
+  not a hardware feature). Row-band/full-width jobs retain exact legacy
+  cycles.
+
 The 8x MSAA normal wide path (`ROP_WIDE4_CTL` bits[3:2]) now supports 1..4
 MRT colour targets with per-target bases/formats/blends/masks and per-sample
 line-buffered RMW/forwarding (secondary RGBA16 targets remain loud-faulted).
-Oct-lane 1x grouping loads 8 consecutive records, prechecks bounds, uses
-per-owner line buffers with exact lane-order forwarding and union strobes for
-normal jobs, and compacts survivors in stream order for early-Z/Hi-Z jobs;
+Oct-lane (8-fragment) grouping loads 8 consecutive records, prechecks bounds,
+uses per-owner line buffers with exact lane-order forwarding and union strobes
+for normal jobs, and compacts survivors in stream order for early-Z/Hi-Z jobs;
 unsupported oct jobs, tails and out-of-range groups fall back to the exact
 serial path with fallback evidence. Stencil-shadow early-Z writes stencil
 mutations through in stream order while leaving depth/colour untouched and
 compacting survivors; shadow Hi-Z requires sfail/zfail KEEP (only zpass may
 mutate) and disables stencil tile rejection so depth-only skips lose no
-mutation. Partial clear/resolve apply the row-band rectangle and sample mask
-with exact rounding; resolve/clear output outside the band is preserved.
+mutation; 4×/8× MSAA shadow early-Z uses the same serial mutation path with
+wide grouping fallback evidence. Partial clear/resolve apply arbitrary 2D
+rectangles and sample masks with exact rounding; output outside the rectangle
+is preserved.
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.

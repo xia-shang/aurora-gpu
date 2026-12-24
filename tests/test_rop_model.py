@@ -471,7 +471,7 @@ class RopConfig:
     # logicOp, logicEnable). Factors 0..14, ops 0..4, logic ops 0..15.
     ext_blend: tuple = ((0, 0, 0, 0, False),) * 4
     ext_const_color: int = 0xFFFFFFFF
-    full_group_lanes: int = 0  # 0 legacy, 1 oct normal, 2 oct early-Z/Hi-Z, 3 reserved
+    full_group_lanes: int = 0  # 0 legacy, 1 oct normal, 2 oct early-Z/Hi-Z, 3 oct MSAA normal/MRT
     full_reserved: bool = False
     stencil_shadow: bool = False
     partial_enable: bool = False
@@ -575,15 +575,17 @@ def _resolve_base_list(cfg: RopConfig):
 
 
 def _partial_rect(cfg: RopConfig):
-    """Decode the row-band partial rect into (y0, rows); full when disabled."""
+    """Decode the partial rect into (x0, y0, w, h); full when disabled/zero."""
     if not getattr(cfg, "partial_enable", False):
-        return 0, cfg.height
+        return 0, 0, cfg.width, cfg.height
     raw = getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF
     if raw == 0:
-        return 0, cfg.height
+        return 0, 0, cfg.width, cfg.height
+    x = raw & 0xFF
     y = (raw >> 8) & 0xFF
+    w = (raw >> 16) & 0xFF
     h = (raw >> 24) & 0xFF
-    return y, h
+    return x, y, w, h
 
 
 def _partial_bad(cfg: RopConfig) -> bool:
@@ -597,9 +599,9 @@ def _partial_bad(cfg: RopConfig) -> bool:
         y = (raw >> 8) & 0xFF
         w = (raw >> 16) & 0xFF
         h = (raw >> 24) & 0xFF
-        if w == 0 or h == 0 or x != 0 or w != cfg.width:
+        if w == 0 or h == 0:
             return True
-        if y + h > cfg.height:
+        if x + w > cfg.width or y + h > cfg.height:
             return True
     samples = cfg.samples
     mask = getattr(cfg, "resolve_sample_mask", 0) & 0xFF
@@ -733,9 +735,12 @@ def _full_bad(cfg: RopConfig) -> bool:
     if getattr(cfg, "full_reserved", False):
         return True
     gl = getattr(cfg, "full_group_lanes", 0)
-    if gl not in (0, 1, 2):
+    if gl not in (0, 1, 2, 3):
         return True
     if gl != 0 and getattr(cfg, "wide_mode", 0) != 1:
+        return True
+    if gl == 3 and (getattr(cfg, "wide4_mode", 0) != 0 or
+                    getattr(cfg, "wide4_normal_mode", 0) != 0):
         return True
     if _ext_blend_bad(cfg):
         return True
@@ -1600,53 +1605,66 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
     pixels = cfg.width * cfg.height
     samples = getattr(cfg, "samples", 1)
     s_mult = samples if samples >= 4 else 1
-    y0, rows = _partial_rect(cfg)
+    x0, y0, w, h = _partial_rect(cfg)
     partial = (getattr(cfg, "partial_enable", False) and
                (getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF) != 0)
-    count_pixels = cfg.width * rows if partial else pixels
+    rect2d = partial and (x0 != 0 or w != cfg.width)
+    count_pixels = w * h if partial else pixels
     values = count_pixels * s_mult
-    base_pix = cfg.width * y0
-    lines = 0
-    if cfg.clear_mask & 0x1:
-        targets = _color_target_list(cfg)
-        clears = _clear_color_list(cfg)
-        for t, ((base, fmt, _mode, _mask), c0) in enumerate(zip(targets,
-                                                               clears)):
-            stride = color_stride(fmt)
-            off = base_pix * s_mult * stride
-            if samples >= 4:
-                for i in range(values):
+
+    def rect_pixels():
+        return [((y0 + dy) * cfg.width + (x0 + dx))
+                for dy in range(h) for dx in range(w)]
+
+    def write_color_rows(base, fmt, c0, stride):
+        lines = 0
+        if not rect2d:
+            off = (y0 * cfg.width if partial else 0) * s_mult * stride
+            for i in range(values):
+                if samples >= 4:
                     if fmt == COLOR_RGBA16:
                         _put_u32(mem, base + off + 8 * i, c0)
                         _put_u32(mem, base + off + 8 * i + 4,
                                  cfg.clear_color1)
                     else:
                         _put_u32(mem, base + off + 4 * i, c0)
-                lines += _clear_lines_for(
-                    base + off, values * stride)
-            else:
-                for i in range(count_pixels):
+                else:
                     addr = base + off + i * stride
                     if stride == 8:
                         _put_u32(mem, addr, c0)
                         _put_u32(mem, addr + 4, cfg.clear_color1)
                     else:
                         _put_u32(mem, addr, c0)
-                lines += _clear_lines_for(base + off, count_pixels * stride)
-    if cfg.clear_mask & 0x2:
-        if samples >= 4:
-            off = base_pix * s_mult * 4
-            for i in range(values):
-                _put_u32(mem, cfg.depth_base + off + 4 * i,
-                         (_get_u32(mem, cfg.depth_base + off + 4 * i) &
-                          (0xFF000000 if cfg.depth_format != DEPTH_D32 else 0)) |
-                         (cfg.clear_depth & (0xFFFFFFFF if cfg.depth_format ==
-                                             DEPTH_D32 else 0xFFFFFF)))
-            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+            lines += _clear_lines_for(base + off,
+                                      count_pixels * s_mult * stride)
         else:
-            off = base_pix * 4
-            for i in range(count_pixels):
-                addr = cfg.depth_base + off + i * 4
+            for dy in range(h):
+                row_start = (y0 + dy) * cfg.width + x0
+                row_bytes = w * s_mult * stride
+                off = row_start * s_mult * stride
+                for dx in range(w):
+                    for si in range(s_mult):
+                        addr = base + off + (dx * s_mult + si) * stride
+                        if stride == 8:
+                            _put_u32(mem, addr, c0)
+                            _put_u32(mem, addr + 4, cfg.clear_color1)
+                        else:
+                            _put_u32(mem, addr, c0)
+                lines += _clear_lines_for(base + off, row_bytes)
+        return lines
+
+    lines = 0
+    if cfg.clear_mask & 0x1:
+        targets = _color_target_list(cfg)
+        clears = _clear_color_list(cfg)
+        for t, ((base, fmt, _mode, _mask), c0) in enumerate(zip(targets,
+                                                               clears)):
+            lines += write_color_rows(base, fmt, c0, color_stride(fmt))
+    if cfg.clear_mask & 0x2:
+        if not rect2d:
+            off = (y0 * cfg.width if partial else 0) * s_mult * 4
+            for i in range(values):
+                addr = cfg.depth_base + off + 4 * i
                 old = _get_u32(mem, addr)
                 val = cfg.clear_depth & (0xFFFFFFFF if cfg.depth_format ==
                                          DEPTH_D32 else 0xFFFFFF)
@@ -1654,21 +1672,60 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                     _put_u32(mem, addr, val)
                 else:
                     _put_u32(mem, addr, (old & 0xFF000000) | val)
-            lines += _clear_lines_for(cfg.depth_base + off, count_pixels * 4)
+            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+        else:
+            for dy in range(h):
+                row_start = (y0 + dy) * cfg.width + x0
+                off = row_start * s_mult * 4
+                for i in range(w * s_mult):
+                    addr = cfg.depth_base + off + 4 * i
+                    old = _get_u32(mem, addr)
+                    val = cfg.clear_depth & (
+                        0xFFFFFFFF if cfg.depth_format == DEPTH_D32
+                        else 0xFFFFFF)
+                    if cfg.depth_format == DEPTH_D32:
+                        _put_u32(mem, addr, val)
+                    else:
+                        _put_u32(mem, addr, (old & 0xFF000000) | val)
+                lines += _clear_lines_for(cfg.depth_base + off,
+                                          w * s_mult * 4)
     if cfg.clear_mask & 0x4:
         if cfg.depth_format == DEPTH_D24S8:
-            off = base_pix * s_mult * 4
-            for i in range(values):
-                addr = cfg.depth_base + off + 4 * i
-                word = _get_u32(mem, addr)
-                _put_u32(mem, addr,
-                         (word & 0xFFFFFF) | ((cfg.clear_stencil & 0xFF) << 24))
-            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+            if not rect2d:
+                off = (y0 * cfg.width if partial else 0) * s_mult * 4
+                for i in range(values):
+                    addr = cfg.depth_base + off + 4 * i
+                    word = _get_u32(mem, addr)
+                    _put_u32(mem, addr,
+                             (word & 0xFFFFFF) |
+                             ((cfg.clear_stencil & 0xFF) << 24))
+                lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+            else:
+                for dy in range(h):
+                    row_start = (y0 + dy) * cfg.width + x0
+                    off = row_start * s_mult * 4
+                    for i in range(w * s_mult):
+                        addr = cfg.depth_base + off + 4 * i
+                        word = _get_u32(mem, addr)
+                        _put_u32(mem, addr,
+                                 (word & 0xFFFFFF) |
+                                 ((cfg.clear_stencil & 0xFF) << 24))
+                    lines += _clear_lines_for(cfg.depth_base + off,
+                                              w * s_mult * 4)
         elif cfg.depth_format == DEPTH_D32:
-            base = cfg.stencil_base + base_pix * s_mult
-            for i in range(values):
-                mem[base + i] = cfg.clear_stencil & 0xFF
-            lines += _clear_lines_for(base, values)
+            base = cfg.stencil_base
+            if not rect2d:
+                off = (y0 * cfg.width if partial else 0) * s_mult
+                for i in range(values):
+                    mem[base + off + i] = cfg.clear_stencil & 0xFF
+                lines += _clear_lines_for(base + off, values)
+            else:
+                for dy in range(h):
+                    row_start = (y0 + dy) * cfg.width + x0
+                    off = row_start * s_mult
+                    for i in range(w * s_mult):
+                        mem[base + off + i] = cfg.clear_stencil & 0xFF
+                    lines += _clear_lines_for(base + off, w * s_mult)
     return count_pixels, lines
 
 
@@ -1713,12 +1770,15 @@ def _resolve_sample_indices(cfg: RopConfig, samples: int) -> list[int]:
     return list(range(samples))
 
 
-def _resolve_pixel_range(cfg: RopConfig) -> range:
+def _resolve_pixel_range(cfg: RopConfig):
     if (getattr(cfg, "partial_enable", False) and
             (getattr(cfg, "partial_rect", 0) & 0xFFFFFFFF) != 0):
-        y0, rows = _partial_rect(cfg)
-        start = y0 * cfg.width
-        return range(start, start + rows * cfg.width)
+        x0, y0, w, h = _partial_rect(cfg)
+        if x0 == 0 and w == cfg.width:
+            start = y0 * cfg.width
+            return range(start, start + h * cfg.width)
+        return [((y0 + dy) * cfg.width + (x0 + dx))
+                for dy in range(h) for dx in range(w)]
     return range(cfg.width * cfg.height)
 
 
@@ -1874,9 +1934,116 @@ def _atom_bad(cfg: RopConfig) -> bool:
     op = getattr(cfg, "atom_op", 0)
     if not (0 <= op <= ATOM_CAS):
         return True
-    if fmt == ATOM_FORMAT_RGBA16F and op not in (ATOM_EXCH, ATOM_CAS):
+    if fmt == ATOM_FORMAT_RGBA16F and op not in (
+            ATOM_ADD, ATOM_MIN, ATOM_MAX, ATOM_EXCH, ATOM_CAS):
         return True
     return False
+
+
+# ---------------------------------------------------------------------------
+# Bounded IEEE-754 binary16 arithmetic shared by the RGBA16F atomic path.
+# Values are exact integer multiples of 2^-24 (the smallest binary16
+# subnormal), so addition and comparison are done without host floating point.
+# NaN handling is canonical: any NaN result is 0x7e00; min/max ignore a single
+# NaN operand (minNum/maxNum), with signed-zero ordering min(-0,+0)=-0 and
+# max(-0,+0)=+0. Round-to-nearest-even is used on overflow to normal.
+# ---------------------------------------------------------------------------
+def _fp16_add(a: int, b: int) -> int:
+    a &= 0xFFFF
+    b &= 0xFFFF
+    a_sign = (a >> 15) & 1
+    b_sign = (b >> 15) & 1
+    a_exp = (a >> 10) & 0x1F
+    b_exp = (b >> 10) & 0x1F
+    a_frac = a & 0x3FF
+    b_frac = b & 0x3FF
+    a_nan = a_exp == 0x1F and a_frac != 0
+    b_nan = b_exp == 0x1F and b_frac != 0
+    if a_nan or b_nan:
+        return 0x7E00
+    a_inf = a_exp == 0x1F and a_frac == 0
+    b_inf = b_exp == 0x1F and b_frac == 0
+    if a_inf and b_inf:
+        if a_sign != b_sign:
+            return 0x7E00
+        return (a_sign << 15) | 0x7C00
+    if a_inf:
+        return (a_sign << 15) | 0x7C00
+    if b_inf:
+        return (b_sign << 15) | 0x7C00
+
+    def mag(exp: int, frac: int) -> int:
+        if exp == 0:
+            return frac
+        return (1024 + frac) << (exp - 1)
+
+    av = mag(a_exp, a_frac)
+    bv = mag(b_exp, b_frac)
+    sa = -av if a_sign else av
+    sb = -bv if b_sign else bv
+    total = sa + sb
+    if total == 0:
+        return 0x8000 if (av == 0 and bv == 0 and a_sign and b_sign) else 0
+    neg = total < 0
+    m = -total if neg else total
+    p = m.bit_length() - 1
+    exp = p - 9
+    if exp <= 0:
+        # Exact subnormal (both half operands are multiples of 2^-24).
+        return (0x8000 if neg else 0) | (m & 0x3FF)
+    if exp > 30:
+        return (0x8000 if neg else 0) | 0x7C00
+    shift = p - 10
+    k = m >> shift
+    if shift > 0:
+        rem = m & ((1 << shift) - 1)
+        half = 1 << (shift - 1)
+        if rem > half or (rem == half and (k & 1)):
+            k += 1
+            if k == 2048:
+                k = 1024
+                exp += 1
+    if exp > 30:
+        return (0x8000 if neg else 0) | 0x7C00
+    return (0x8000 if neg else 0) | ((exp & 0x1F) << 10) | ((k - 1024) & 0x3FF)
+
+
+def _fp16_minmax(a: int, b: int, is_max: bool) -> int:
+    a &= 0xFFFF
+    b &= 0xFFFF
+    a_exp = (a >> 10) & 0x1F
+    b_exp = (b >> 10) & 0x1F
+    a_frac = a & 0x3FF
+    b_frac = b & 0x3FF
+    a_nan = a_exp == 0x1F and a_frac != 0
+    b_nan = b_exp == 0x1F and b_frac != 0
+    if a_nan and b_nan:
+        return 0x7E00
+    if a_nan:
+        return b
+    if b_nan:
+        return a
+    a_zero = a_exp == 0 and a_frac == 0
+    b_zero = b_exp == 0 and b_frac == 0
+    if a_zero and b_zero:
+        a_neg = (a >> 15) & 1
+        b_neg = (b >> 15) & 1
+        if is_max:
+            return 0 if (not a_neg or not b_neg) else 0x8000
+        return 0x8000 if (a_neg or b_neg) else 0
+    a_neg = (a >> 15) & 1
+    b_neg = (b >> 15) & 1
+    if a_neg != b_neg:
+        a_less = bool(a_neg)
+    elif a_neg:
+        a_less = (a & 0x7FFF) > (b & 0x7FFF)
+    else:
+        a_less = (a & 0x7FFF) < (b & 0x7FFF)
+    if a == b:
+        return a
+    if is_max:
+        return a if not a_less else b
+    return a if a_less else b
 
 
 ATOM_FORMAT_BYTES = {
@@ -2051,14 +2218,28 @@ def atom_apply_word(dst: int, src: int, cmp_value: int, atom_format: int,
             else:
                 out |= ((d >> (8 * i)) & 0xFF) << (8 * i)
         return out & _M32
-    # RGBA16F bounded raw 64-bit EXCH/CAS, mask selects 16-bit lanes.
+    # RGBA16F bounded 64-bit payload, mask selects 16-bit lanes. EXCH/CAS are
+    # raw 64-bit element operations; ADD/MIN/MAX use exact binary16 arithmetic
+    # per 16-bit lane (canonical NaN 0x7e00, RN-even, minNum/maxNum).
     mask &= 0xF
     d = dst & _M64
     s = src & _M64
     if atom_op == ATOM_EXCH:
         res = s
-    else:
+    elif atom_op == ATOM_CAS:
         res = s if d == (cmp_value & _M64) else d
+    else:
+        res = 0
+        for i in range(4):
+            dl = (d >> (16 * i)) & 0xFFFF
+            sl = (s >> (16 * i)) & 0xFFFF
+            if atom_op == ATOM_ADD:
+                vl = _fp16_add(dl, sl)
+            elif atom_op == ATOM_MIN:
+                vl = _fp16_minmax(dl, sl, False)
+            else:
+                vl = _fp16_minmax(dl, sl, True)
+            res |= vl << (16 * i)
     out = 0
     for i in range(4):
         if (mask >> i) & 1:
@@ -5072,6 +5253,7 @@ class TestRopAtom(unittest.TestCase):
                     else:
                         self.assertEqual(res.atom_updates, 0)
                         self.assertEqual(res.atom_mask_skips, 2)
+        self._check_rgba16f_arithmetic_and_raw_ops()
 
     def test_cas_compare_and_counters(self):
         mem, cfg = self._scene([
@@ -5212,9 +5394,11 @@ class TestRopAtom(unittest.TestCase):
             dict(atom_mode=1, atom_op=15),
             dict(atom_mode=1, atom_reserved=True),
             dict(atom_mode=1, atom_format=ATOM_FORMAT_RGBA16F,
-                 atom_op=ATOM_ADD),
+                 atom_op=ATOM_AND),
             dict(atom_mode=1, atom_format=ATOM_FORMAT_RGBA16F,
-                 atom_op=ATOM_MIN),
+                 atom_op=ATOM_OR),
+            dict(atom_mode=1, atom_format=ATOM_FORMAT_RGBA16F,
+                 atom_op=ATOM_XOR),
         ]
         for kw in bad:
             with self.subTest(kw=kw):
@@ -5238,6 +5422,80 @@ class TestRopAtom(unittest.TestCase):
                                        "atom_op": 0, "atom_reserved": False}))
         self.assertEqual(bytes(mem), bytes(mem2))
         self.assertEqual(r0.passed, res.passed)
+
+    def _check_rgba16f_arithmetic_and_raw_ops(self):
+        # Exact IEEE-754 binary16 lane arithmetic (ADD/MIN/MAX) with RN-even,
+        # canonical NaN 0x7e00, minNum/maxNum NaN handling and signed-zero
+        # ordering; EXCH/CAS remain raw 64-bit operations. Lane mask keeps
+        # disabled lanes and CAS compares the full 64-bit element.
+        frag = Fragment(2, 1,
+                        color64=0x3C003C00BC00B400,
+                        vertex_color=0x3C00BC00, invw=0x3C004000)
+        dst = 0x7BFFFC00C0003800
+        # lanes: dst [0x3800=0.5,0xc000=-2,0xfc00=-inf,0x7bff=max]
+        # src:  [0xb400=-0.25,0xbc00=-1,0x3c00=1,0x3c00=1]
+        self.assertEqual(_fp16_add(0x3800, 0xB400), 0x3400)
+        self.assertEqual(_fp16_add(0x7BFF, 0x3C00), 0x7BFF)  # rounds to max
+        self.assertEqual(_fp16_add(0x7BFF, 0x5000), 0x7C00)  # overflow
+        self.assertEqual(_fp16_add(0xFC00, 0x3C00), 0xFC00)  # -inf
+        self.assertEqual(_fp16_add(0x7C00, 0xFC00), 0x7E00)  # inf-inf NaN
+        self.assertEqual(_fp16_add(0x7E01, 0x3C00), 0x7E00)
+        self.assertEqual(_fp16_add(0x8000, 0x8000), 0x8000)  # -0+-0=-0
+        self.assertEqual(_fp16_add(0x8000, 0x0000), 0x0000)  # -0+0=+0
+        self.assertEqual(_fp16_add(0x0001, 0x0001), 0x0002)  # subnormal
+        self.assertEqual(_fp16_add(0x03FF, 0x0001), 0x0400)  # min normal
+        # RN-even tie: 1.0 + 2^-11 -> 1.0 (even), 1.0+3*2^-11 -> 1.0+2^-10.
+        self.assertEqual(_fp16_add(0x3C00, 0x1000), 0x3C00)
+        self.assertEqual(_fp16_add(0x3C00, 0x1400), 0x3C01)
+        # min/max ignore one NaN and order -0 < +0.
+        self.assertEqual(_fp16_minmax(0x7E00, 0x3C00, False), 0x3C00)
+        self.assertEqual(_fp16_minmax(0x7E00, 0x3C00, True), 0x3C00)
+        self.assertEqual(_fp16_minmax(0x8000, 0x0000, False), 0x8000)
+        self.assertEqual(_fp16_minmax(0x8000, 0x0000, True), 0x0000)
+        self.assertEqual(_fp16_minmax(0x7C00, 0x7BFF, True), 0x7C00)
+        self.assertEqual(_fp16_minmax(0xFC00, 0xFBFF, False), 0xFC00)
+        self.assertEqual(atom_apply_word(dst, frag.color64,
+                                         (frag.invw << 32) | frag.vertex_color,
+                                         ATOM_FORMAT_RGBA16F, ATOM_ADD, 0xF),
+                         0x7BFFFC00C2003400)
+        self.assertEqual(atom_apply_word(dst, frag.color64,
+                                         (frag.invw << 32) | frag.vertex_color,
+                                         ATOM_FORMAT_RGBA16F, ATOM_MIN, 0x5),
+                         0x7BFFFC00C000B400)
+        self.assertEqual(atom_apply_word(dst, frag.color64,
+                                         (frag.invw << 32) | frag.vertex_color,
+                                         ATOM_FORMAT_RGBA16F, ATOM_MAX, 0xA),
+                         0x7BFFFC00BC003800)
+        self.assertEqual(atom_apply_word(dst, frag.color64,
+                                         (frag.invw << 32) | frag.vertex_color,
+                                         ATOM_FORMAT_RGBA16F, ATOM_EXCH, 0x6),
+                         0x7BFF3C00BC003800)
+        # CAS compares the full 64-bit destination element; lanes selected by
+        # the mask then take source values on equality.
+        self.assertEqual(atom_apply_word(dst, frag.color64, dst,
+                                         ATOM_FORMAT_RGBA16F, ATOM_CAS, 0x1),
+                         0x7BFFFC00C000B400)
+        frags = [
+            Fragment(2, 1, color64=0x3C003C00BC00B400,
+                     vertex_color=0x3C00BC00, invw=0x3C004000),
+            Fragment(2, 1, color64=0x4000C0003C003C00,
+                     vertex_color=0, invw=0),
+        ]
+        mem, cfg = self._scene(
+            frags, atom_format=ATOM_FORMAT_RGBA16F, atom_op=ATOM_ADD,
+            write_mask=0xF)
+        addr = cfg.color_base + 8 * (cfg.width * 1 + 2)
+        orig = int.from_bytes(mem[addr:addr + 8], "little")
+        expected = orig
+        for f in frags:
+            expected = atom_apply_word(expected, f.color64, 0,
+                                       ATOM_FORMAT_RGBA16F, ATOM_ADD, 0xF)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.passed), (FAULT_NONE, 2))
+        self.assertEqual(res.atom_updates, 2)
+        self.assertEqual(res.atom_serial_frags, 2)
+        self.assertEqual(int.from_bytes(mem[addr:addr + 8], "little"),
+                         expected)
 
     def test_depth_stencil_serial_atomic(self):
         frags = [
@@ -5330,7 +5588,8 @@ class TestRopFullBreadth(unittest.TestCase):
                             (ATOM_FORMAT_R16_SINT, 2),
                             (ATOM_FORMAT_R32_SINT, 4),
                             (ATOM_FORMAT_RGBA16F, 8)):
-            ops = (ATOM_EXCH, ATOM_CAS) if fmt == ATOM_FORMAT_RGBA16F else range(8)
+            ops = ((ATOM_ADD, ATOM_MIN, ATOM_MAX, ATOM_EXCH, ATOM_CAS)
+                   if fmt == ATOM_FORMAT_RGBA16F else range(8))
             for op in ops:
                 for mask in ((0xF, 0x5) if fmt == ATOM_FORMAT_RGBA16F else
                              ((0x3, 0x1) if stride == 2 else (0xF, 0x5))):
@@ -5592,13 +5851,76 @@ class TestRopFullBreadth(unittest.TestCase):
                         resolve_base=0x4000, alias_check=True)
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
         self.assertEqual(bytes(mem), before)
-        # Invalid partial rect (x != 0) rejects loudly.
+        # Invalid partial rect (zero width / out of bounds) rejects loudly.
+        for raw in (1,
+                    (3 | (1 << 8) | (4 << 16) | (2 << 24)),
+                    (0 | (3 << 8) | (4 << 16) | (2 << 24))):
+            cfg = RopConfig(color_base=0x4000, depth_base=0x8000,
+                            width=4, height=4, clear_mask=1,
+                            partial_enable=True, partial_rect=raw)
+            self.assertEqual(run_rop(bytearray(0x10000), cfg).fault,
+                             FAULT_UNSUPPORTED)
+        # Arbitrary 2D partial clear and colour/depth/stencil resolve.
+        mem = bytearray(0x10000)
+        for i in range(0x10000 // 4):
+            struct.pack_into("<I", mem, i * 4, 0xA5A5A5A5)
+        # x=1,y=1,w=2,h=2 on a 4x4 image.
+        rect = 1 | (1 << 8) | (2 << 16) | (2 << 24)
         cfg = RopConfig(color_base=0x4000, depth_base=0x8000,
-                        width=4, height=4, clear_mask=1,
-                        partial_enable=True,
-                        partial_rect=(1 | (1 << 8) | (4 << 16) | (2 << 24)))
-        self.assertEqual(run_rop(bytearray(0x10000), cfg).fault,
-                         FAULT_UNSUPPORTED)
+                        stencil_base=0xC000, width=4, height=4,
+                        clear_mask=0x7, clear_color0=0x11223344,
+                        clear_depth=0x123456, clear_stencil=0x5A,
+                        depth_format=DEPTH_D32, partial_enable=True,
+                        partial_rect=rect)
+        res = run_rop(mem, cfg)
+        self.assertEqual((res.fault, res.cleared), (0, 4))
+        for y in range(4):
+            for x in range(4):
+                p = y * 4 + x
+                inside = 1 <= x <= 2 and 1 <= y <= 2
+                want = 0x11223344 if inside else 0xA5A5A5A5
+                self.assertEqual(struct.unpack_from(
+                    "<I", mem, 0x4000 + 4 * p)[0], want, (x, y))
+                dw = struct.unpack_from("<I", mem, 0x8000 + 4 * p)[0]
+                self.assertEqual(dw, 0x123456 if inside else 0xA5A5A5A5)
+                self.assertEqual(mem[0xC000 + p],
+                                 0x5A if inside else 0xA5)
+        # Partial 2D resolve (colour + depth + stencil) only updates rect.
+        mem = bytearray(0x18000)
+        for p in range(16):
+            for s in range(4):
+                struct.pack_into("<I", mem, 0x4000 + 4 * (p * 4 + s),
+                                 (p * 10 + s) & 0xFF)
+                struct.pack_into("<I", mem, 0x8000 + 4 * (p * 4 + s),
+                                 0x100 + p * 4 + s)
+                mem[0xC000 + p * 4 + s] = (p * 4 + s) & 0xFF
+        cfg = RopConfig(frag_base=0, color_base=0x4000,
+                        depth_base=0x8000, stencil_base=0xC000,
+                        width=4, height=4, samples=4, sample_mask=0xF,
+                        frag_count=0, resolve_enable=True, depth_format=DEPTH_D32,
+                        resolve_base=0x10000, partial_enable=True,
+                        partial_rect=rect, resolve_sample_mask=0x5,
+                        resolve_depth_mode=2, resolve_depth_base=0x12000,
+                        resolve_stencil_mode=4,
+                        resolve_stencil_base=0x14000)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, 0)
+        for y in range(4):
+            for x in range(4):
+                p = y * 4 + x
+                inside = 1 <= x <= 2 and 1 <= y <= 2
+                if inside:
+                    want = (((p * 10) & 0xFF) + ((p * 10 + 2) & 0xFF) + 1) // 2
+                    dvals = [0x100 + p * 4 + s for s in (0, 2)]
+                    dout = (sum(dvals) + 1) // 2
+                    sout = max((p * 4 + s) & 0xFF for s in (0, 2))
+                else:
+                    want = dout = sout = 0
+                self.assertEqual(struct.unpack_from(
+                    "<I", mem, 0x10000 + 4 * p)[0], want, (x, y))
+                self.assertEqual(struct.unpack_from(
+                    "<I", mem, 0x12000 + 4 * p)[0], dout, (x, y))
+                self.assertEqual(mem[0x14000 + p], sout, (x, y))
 
     def test_oct_lane_and_reserved_controls(self):
         frags = [Fragment(i % 4, i // 4, depth=0x100 + i,
@@ -5634,8 +5956,10 @@ class TestRopFullBreadth(unittest.TestCase):
                                    full_group_lanes=2))
         self.assertEqual(bytes(m0), bytes(m1))
         self.assertEqual(r1.passed, r0.passed)
-        # Reserved group selector and group selector without wide mode fault.
-        for kw in (dict(wide_mode=1, full_group_lanes=3),
+        # Conflict/control without wide mode fault; selector 3 is oct MSAA.
+        for kw in (dict(wide_mode=1, full_group_lanes=3,
+                        wide4_normal_mode=1),
+                   dict(wide_mode=1, full_group_lanes=3, wide4_mode=1),
                    dict(wide_mode=0, full_group_lanes=1),
                    dict(wide_mode=1, full_reserved=True)):
             mem = bytearray(0x4000)
@@ -5643,6 +5967,29 @@ class TestRopFullBreadth(unittest.TestCase):
             self.assertEqual(run_rop(mem, RopConfig(**base, **kw)).fault,
                              FAULT_UNSUPPORTED)
             self.assertEqual(bytes(mem), before)
+        # Oct-lane MSAA 4x/8x normal/MRT equivalence (selector 3).
+        for samples, cov in ((4, 0x0F), (8, 0xFF)):
+            frags = [Fragment(i % 4, i // 4, depth=0x100 + i * 3,
+                              color=rgba(10 + i, 20 + i, 30 + i, 0x80))
+                     for i in range(9)]
+            m0 = bytearray(0x20000)
+            m1 = bytearray(0x20000)
+            write_msaa_fragments(m0, 0, frags, samples)
+            write_msaa_fragments(m1, 0, frags, samples)
+            kw = dict(frag_base=0, color_base=0x4000, depth_base=0x10000,
+                      stencil_base=0x18000, frag_count=len(frags),
+                      width=4, height=4, samples=samples, sample_mask=cov,
+                      depth_enable=True, depth_write=True,
+                      depth_func=DEPTH_LESS, blend_mode=BLEND_SRC_ALPHA,
+                      write_mask=0xF, color_count=2, color_base1=0x8000,
+                      color_format1=COLOR_RGB10A2, blend_mode1=BLEND_ADDITIVE,
+                      write_mask1=0xF)
+            r0 = run_rop(m0, RopConfig(**kw))
+            r1 = run_rop(m1, RopConfig(**kw, wide_mode=1,
+                                       full_group_lanes=3))
+            self.assertEqual(r1.fault, 0)
+            self.assertEqual(bytes(m0), bytes(m1), samples)
+            self.assertEqual(r1.passed, r0.passed)
 
 
 if __name__ == "__main__":

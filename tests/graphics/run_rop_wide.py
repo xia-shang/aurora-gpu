@@ -159,9 +159,12 @@ def is_negative(case: wide.Case) -> bool:
              case.wide4_normal_mode != 0) or
             (case.early_z and case.query_addr != 0)):
         return True
-    if case.full_reserved or case.full_group_lanes not in (0, 1, 2):
+    if case.full_reserved or case.full_group_lanes not in (0, 1, 2, 3):
         return True
     if case.full_group_lanes != 0 and case.wide_mode != 1:
+        return True
+    if (case.full_group_lanes == 3 and
+            (case.wide4_mode != 0 or case.wide4_normal_mode != 0)):
         return True
     if case.ext_blend_enable:
         for t in range(case.color_count):
@@ -173,7 +176,7 @@ def is_negative(case: wide.Case) -> bool:
         x = raw & 0xFF; y = (raw >> 8) & 0xFF
         w = (raw >> 16) & 0xFF; h = (raw >> 24) & 0xFF
         if not (w == 0 and h == 0):
-            if w == 0 or h == 0 or x != 0 or w != case.width or y + h > case.height:
+            if w == 0 or h == 0 or x + w > case.width or y + h > case.height:
                 return True
         if case.resolve_sample_mask:
             full = (1 << case.samples) - 1 if case.samples >= 4 else 0xFF

@@ -300,12 +300,32 @@ def make_cases() -> list[Case]:
                 f"rgba16f_op{op}_mask{mask:02x}", f16frags,
                 atom_format=ATOM_FORMAT_RGBA16F, atom_op=op,
                 write_mask=mask))
+    # Batch-15 residual: bounded IEEE-754 binary16 ADD/MIN/MAX per lane with
+    # masks, NaNs, infinities, subnormals, signed zeros and RN-even rounding.
+    f16arith = [
+        Fragment(2, 1, color64=0x3C003C00BC00B400, invw=0x4000,
+                 vertex_color=0x3C003C00),
+        Fragment(2, 1, color64=0x7E007C00FC000001, invw=0x8000,
+                 vertex_color=0x3C008000),
+        Fragment(2, 1, color64=0x0000FFFF80003C00, invw=0x3C00,
+                 vertex_color=0x7C00FC00),
+        Fragment(3, 1, color64=0x7BFF4000C0003800, invw=0x1400,
+                 vertex_color=0x3C00BC00),
+    ]
+    for op in (ATOM_ADD, ATOM_MIN, ATOM_MAX):
+        for mask in (0xF, 0x5, 0x3, 0xA):
+            cases.append(Case(
+                f"rgba16f_op{op}_mask{mask:02x}", f16arith,
+                atom_format=ATOM_FORMAT_RGBA16F, atom_op=op,
+                write_mask=mask))
     f16line = [Fragment(x, 0, color64=(0x3C00 * (x + 1)) |
                         (0x4000 * (x + 1) << 32),
                         invw=0x4000, vertex_color=0x3C003C00)
                for x in range(8)]
-    cases.append(Case("rgba16f_line_buffer", f16line,
+    cases.append(Case("rgba16f_line_buffer_exch", f16line,
                       atom_format=ATOM_FORMAT_RGBA16F, atom_op=ATOM_EXCH))
+    cases.append(Case("rgba16f_line_buffer_add", f16line,
+                      atom_format=ATOM_FORMAT_RGBA16F, atom_op=ATOM_ADD))
     # Batch 13: unsupported attachment/job combinations are rejected loudly
     # (fault 3, no memory writes) instead of silently falling back.
     rej_frags = grouped_frags(4, seed=11)
@@ -342,10 +362,12 @@ def make_cases() -> list[Case]:
         ("op8", dict(atom_op=8)),
         ("op15", dict(atom_op=15)),
         ("reserved", dict(atom_reserved=True)),
-        ("rgba16f_add", dict(atom_format=ATOM_FORMAT_RGBA16F,
-                             atom_op=ATOM_ADD)),
-        ("rgba16f_min", dict(atom_format=ATOM_FORMAT_RGBA16F,
-                             atom_op=ATOM_MIN)),
+        ("rgba16f_and", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_AND)),
+        ("rgba16f_or", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                            atom_op=ATOM_OR)),
+        ("rgba16f_xor", dict(atom_format=ATOM_FORMAT_RGBA16F,
+                             atom_op=ATOM_XOR)),
     ):
         cases.append(Case(f"neg_{tag}", one, **kw))
     cases.append(Case("mode0_ignores_selectors", one, atom_mode=0,
@@ -360,7 +382,8 @@ def make_cases() -> list[Case]:
                            ATOM_FORMAT_R32_SINT,
                            ATOM_FORMAT_R16_SINT,
                            ATOM_FORMAT_RGBA16F))
-        rop = rng.choice((6, 7)) if rfmt == ATOM_FORMAT_RGBA16F else rng.randrange(8)
+        rop = (rng.choice((ATOM_ADD, ATOM_MIN, ATOM_MAX, ATOM_EXCH, ATOM_CAS))
+               if rfmt == ATOM_FORMAT_RGBA16F else rng.randrange(8))
         cases.append(Case(
             f"rand{seed:02d}_n{n}", grouped_frags(n, seed=seed + 100),
             atom_format=rfmt, atom_op=rop,
