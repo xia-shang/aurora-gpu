@@ -1940,3 +1940,19 @@ now **357**, total **378**).
 | Pipeline/cache/layout breadth | Pipeline cache flags/data/merge validation, externally synchronized cache create, ignored image-info sampler for non-sampler image descriptors, sampler limit advertisement (`maxPerStageDescriptorSamplers=16`, `maxDescriptorSetSamplers=32`), disjoint/non-zero push-constant ranges, shader-accessed push-constant span validation, derivative/creation-feedback pNext validation, independent graphics/compute bound pipelines, execution-time image layout transitions. **18** new host CTS cases passed; remaining push-constant overlap/128-byte IR and early-destroy cases documented as gaps. |
 | CTS/gate result | CTest targeted set **13/13 PASS** after merging both slices; new CTS probe **85/85 PASS**; tracked host CTS selection **357/357 PASS** (`CTS: PASS selected=357 passed=357 failed=0`); RTL sim selection unchanged **21/21**. `tests.cts.test_run_cts` counts updated to 357/21/378; `scripts/release_gate.py` expected selected count 357. Harness self-tests 19/19; `conformance_claim=false`. |
 | Full stage verification | Full Python suite, release gate (`python-suite,release-bundle`), complete tracked host CTS run and host CTest sweep are recorded after this stage integration. |
+
+## 29. Core Vulkan 1.2/1.3 API feature slice (386-case host subset)
+
+Status: **PASS for the bounded host compatibility run and targeted host tests;
+no conformance claim.** This stage adds **29** verified host cases (tracked host
+now **386**, total **407**).
+
+| Slice | Result |
+|---|---|
+| Maintenance4 and 1.3 API | Advertise `maintenance4` + 1 GiB `maxBufferSize`, enforce buffer-size limits, validate device memory requirement create-info queries and sparse requirement queries; add promoted-feature/extension consistency coverage and `VK_KHR_maintenance4` limit validation. |
+| Host query reset and availability | Enable Vulkan 1.2/standalone `hostQueryReset`, gate `vkResetQueryPool`, reset device-memory query slots/availability, and implement `vkGetQueryPoolResults` unavailable-query semantics (`VK_NOT_READY`, availability write, `PARTIAL` result-write rule). |
+| Private data and cache control | Add `VkPrivateDataSlot` create/destroy/set/get with bounded storage, feature gating, type/device validation and cleanup; enable `pipelineCreationCacheControl` with cache-validation, compile-required, early-return and derivative-base validation. |
+| Separate depth/stencil layouts | Enable `separateDepthStencilLayouts` with aspect-specific image/barrier/clear/render-pass/dynamic-rendering layouts and validation. |
+| Tests | New `test_core13_api` plus `validation_matrix_host`, `conformance_host`, `occlusion_host`, `queries_host`, `graphics_pipeline` targeted rows: **6/6 PASS**; fixed the secondary-command incompatible-pass fixture to use a differing sample count (**20/20 PASS**). |
+| CTS result | Local 1.3.9.2 host compatibility selection **386/386 PASS** (`CTS: PASS selected=386 passed=386 failed=0`); RTL sim selection unchanged **21/21**. Counts updated in `tests/cts/test_run_cts.py` (386/21/407) and `scripts/release_gate.py` (386). |
+| Honest gaps | Pipeline cache stays header-only (two cache-control CompatibilityWarnings); graphics creation-cache-control leaves remain unsupported due existing `PRESENT_SRC_KHR`/single-stage-path gaps; sparse binding stays unadvertised and rejects loudly; remaining private-data leaves exercise unsupported object types (1D/cube/texel-buffer/immutable-sampler); some memory-requirement leaves hit existing X8_D24 4x/buffer-usage limits; separate-layout split stencil front/back and geometry-shader resolve leaves remain unsupported. These are host-side API/validation/metadata paths with no RTL/ISA/MMIO/firmware or default-contract change. |
