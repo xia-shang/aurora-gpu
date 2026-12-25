@@ -257,9 +257,9 @@ bool test_device_and_queries(Ctx& ctx) {
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &m4;
         vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
-        EXPECT(m4.maintenance4 == VK_FALSE &&
+        EXPECT(m4.maintenance4 == VK_TRUE &&
                    ir.robustImageAccess == VK_TRUE,
-               "maintenance4 false and imageRobustness true are deterministic");
+               "maintenance4 and imageRobustness are deterministic and enabled");
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -274,7 +274,7 @@ bool test_device_and_queries(Ctx& ctx) {
         VkDevice d = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
                       VK_SUCCESS,
-                      "all-false maintenance4 pNext struct accepted");
+                      "maintenance4 feature pNext struct accepted");
         if (d) vkDestroyDevice(d, nullptr);
         VkPhysicalDeviceMaintenance4Features m4_true{};
         m4_true.sType =
@@ -283,8 +283,8 @@ bool test_device_and_queries(Ctx& ctx) {
         f2.pNext = &m4_true;
         d = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "maintenance4 true rejected loudly");
+                      VK_SUCCESS,
+                      "maintenance4 true accepted");
         if (d) vkDestroyDevice(d, nullptr);
         VkPhysicalDeviceInlineUniformBlockFeatures iub{};
         iub.sType =
@@ -1422,11 +1422,20 @@ bool test_pipelines(Ctx& ctx) {
             vkDestroyPipeline(ctx.device, base_pipe, nullptr);
         }
         c = cpi;
+        c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
+        VkPipeline derivative = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &derivative),
+                      VK_SUCCESS,
+                      "compute ALLOW_DERIVATIVES flag accepted");
+        if (derivative) vkDestroyPipeline(ctx.device, derivative, nullptr);
+        c = cpi;
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
         c.basePipelineIndex = 1;
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
                                                &c, nullptr, &pipe),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "compute pipeline base index rejected");
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "invalid derivative base index rejected");
         c = cpi;
         c.pNext = reinterpret_cast<const void*>(&cpi);
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
@@ -1943,13 +1952,10 @@ bool test_pipelines(Ctx& ctx) {
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "graphics pipeline flags rejected");
         c = gpi;
-        c.basePipelineHandle = reinterpret_cast<VkPipeline>(0x1);
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "graphics pipeline base handle rejected");
-        c = gpi;
-        c.basePipelineIndex = 1;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "graphics pipeline base index rejected");
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        c.basePipelineIndex = 5;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics pipeline invalid derivative base rejected");
         // ALLOW_DERIVATIVES and valid DERIVATIVE base are bounded accepts.
         VkPipeline base_gfx = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,

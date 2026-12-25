@@ -97,6 +97,28 @@ struct Ctx {
         di.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
         di.descriptorBindingPartiallyBound = VK_TRUE;
         di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        VkPhysicalDeviceMaintenance4Features m4{};
+        m4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+        m4.maintenance4 = VK_TRUE;
+        VkPhysicalDevicePrivateDataFeatures pd{};
+        pd.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+        pd.privateData = VK_TRUE;
+        VkPhysicalDevicePipelineCreationCacheControlFeatures pccc{};
+        pccc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+        pccc.pipelineCreationCacheControl = VK_TRUE;
+        VkPhysicalDeviceHostQueryResetFeatures hqr{};
+        hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+        hqr.hostQueryReset = VK_TRUE;
+        VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures sds{};
+        sds.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+        sds.separateDepthStencilLayouts = VK_TRUE;
+        di.pNext = &m4;
+        m4.pNext = &pd;
+        pd.pNext = &pccc;
+        pccc.pNext = &hqr;
+        hqr.pNext = &sds;
         f2.pNext = &di;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -990,11 +1012,11 @@ bool test_query_consistency_breadth(Ctx& ctx) {
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &m4;
         vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
-        EXPECT(m4.maintenance4 == VK_FALSE &&
+        EXPECT(m4.maintenance4 == VK_TRUE &&
                    iub.inlineUniformBlock == VK_FALSE &&
                    iub.descriptorBindingInlineUniformBlockUpdateAfterBind ==
                        VK_FALSE &&
-                   pd.privateData == VK_FALSE &&
+                   pd.privateData == VK_TRUE &&
                    ir.robustImageAccess == VK_TRUE &&
                    mv.multiview == VK_FALSE &&
                    tb.texelBufferAlignment == VK_FALSE,
@@ -1026,8 +1048,12 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                    v13.robustImageAccess == VK_TRUE &&
                    v13.textureCompressionASTC_HDR == VK_TRUE &&
                    astc.textureCompressionASTC_HDR == VK_TRUE &&
-                   v13.inlineUniformBlock == VK_FALSE &&
-                   v13.maintenance4 == VK_FALSE,
+                   v12.separateDepthStencilLayouts == VK_TRUE &&
+                   v12.hostQueryReset == VK_TRUE &&
+                   v13.maintenance4 == VK_TRUE &&
+                   v13.privateData == VK_TRUE &&
+                   v13.pipelineCreationCacheControl == VK_TRUE &&
+                   v13.inlineUniformBlock == VK_FALSE,
                "promoted 1.2/1.3 feature bits match standalone queries");
     }
 
@@ -1887,7 +1913,7 @@ bool test_entry_points_and_opaque_addresses(Ctx& ctx) {
     VkDeviceImageMemoryRequirements dimr{};
     dimr.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
     dimr.pCreateInfo = &ici;
-    dimr.planeAspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    dimr.planeAspect = VK_IMAGE_ASPECT_NONE;
     VkMemoryRequirements2 dimr_out{};
     dimr_out.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
     vkGetDeviceImageMemoryRequirements(ctx.device, &dimr, &dimr_out);
@@ -1916,14 +1942,29 @@ bool test_entry_points_and_opaque_addresses(Ctx& ctx) {
            "device sparse image requirements count is zero");
     vkDestroyImage(ctx.device, img, nullptr);
 
-    // Unsupported feature slices reject loudly rather than silently succeeding.
+    // Private data slots store per-object values and reject invalid handles.
     VkPrivateDataSlotCreateInfo pdsci{};
     pdsci.sType = VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO;
     VkPrivateDataSlot slot = VK_NULL_HANDLE;
     EXPECT(vkCreatePrivateDataSlot(ctx.device, &pdsci, nullptr, &slot) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "private data slot create rejected loudly");
-    EXPECT(slot == VK_NULL_HANDLE, "private data slot handle stays null");
+               VK_SUCCESS && slot != VK_NULL_HANDLE,
+           "private data slot created with privateData enabled");
+    if (slot) {
+        uint64_t value = 123;
+        vkGetPrivateData(ctx.device, VK_OBJECT_TYPE_DEVICE,
+                         reinterpret_cast<uint64_t>(ctx.device), slot, &value);
+        EXPECT(value == 0, "private data defaults to zero");
+        EXPECT(vkSetPrivateData(ctx.device, VK_OBJECT_TYPE_DEVICE,
+                                reinterpret_cast<uint64_t>(ctx.device), slot,
+                                0x123456789ull) == VK_SUCCESS,
+               "private data set succeeds");
+        value = 0;
+        vkGetPrivateData(ctx.device, VK_OBJECT_TYPE_DEVICE,
+                         reinterpret_cast<uint64_t>(ctx.device), slot, &value);
+        EXPECT(value == 0x123456789ull, "private data reads back");
+        vkDestroyPrivateDataSlot(ctx.device, slot, nullptr);
+    }
+    // Unsupported feature slices reject loudly rather than silently succeeding.
     VkSamplerYcbcrConversionCreateInfo yci{};
     yci.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
     VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;

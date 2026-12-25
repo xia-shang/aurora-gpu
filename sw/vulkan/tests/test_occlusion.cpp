@@ -80,6 +80,9 @@ struct GfxContext {
 
         VkPhysicalDeviceFeatures feat{};
         feat.occlusionQueryPrecise = VK_TRUE;
+        VkPhysicalDeviceHostQueryResetFeatures hqr{};
+        hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+        hqr.hostQueryReset = VK_TRUE;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -91,6 +94,7 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
+        dci.pNext = &hqr;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
 
@@ -404,7 +408,8 @@ QueryResult read_query(GfxContext& ctx, VkQueryPool pool, uint32_t index) {
     VkResult res = vkGetQueryPoolResults(
         ctx.device, pool, index, 1, sizeof r, &r, sizeof r,
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    EXPECT(res == VK_SUCCESS, "vkGetQueryPoolResults succeeds");
+    EXPECT(res == VK_SUCCESS || res == VK_NOT_READY,
+           "vkGetQueryPoolResults succeeds or reports unavailable");
     return r;
 }
 

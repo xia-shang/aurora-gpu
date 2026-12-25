@@ -1413,6 +1413,14 @@ add_dependencies(test_dynamic_state shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME dynamic_state_host COMMAND test_dynamic_state)
 
+add_executable(test_core13_api tests/test_core13_api.cpp)
+target_include_directories(test_core13_api PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_core13_api PRIVATE vulkan_aurora)
+target_compile_definitions(test_core13_api PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_core13_api shader_conformance_update)
+add_test(NAME core13_api_host COMMAND test_core13_api)
+
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
   "${VULKAN_INCLUDE_DIR}")

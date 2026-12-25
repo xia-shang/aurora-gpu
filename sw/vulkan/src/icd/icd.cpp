@@ -63,6 +63,15 @@ constexpr uint32_t kMagic = 0x4155524Fu;  // "AURO"
 constexpr uint32_t kMaxPushConstantBytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
+// Vulkan's VkPhysicalDeviceMaintenance4Properties::maxBufferSize has a 1 GiB
+// minimum.  Buffer creation is metadata-only until memory is bound, so the
+// driver can honestly accept buffers up to that size while device-memory
+// allocations remain bounded by kHeapSize.
+constexpr uint64_t kMaxBufferSize = 1ull << 30;
+// Bounded host-side private-data storage.  The implementation guarantees at
+// least this many concurrent VkPrivateDataSlot objects per device.
+constexpr uint32_t kMaxPrivateDataSlots = 65536;
+constexpr size_t kMaxPrivateDataEntries = 1u << 20;
 
 // Core vkCmdDrawIndirect/vkCmdDrawIndexedIndirect and the bounded
 // VK_KHR_draw_indirect_count entry points execute one draw at a time through
@@ -124,6 +133,7 @@ enum class ObjType : uint32_t {
     Semaphore,
     Event,
     QueryPool,
+    PrivateDataSlot,
 };
 
 struct ObjHeader {
@@ -133,15 +143,20 @@ struct ObjHeader {
     VK_LOADER_DATA loader_data;
     uint32_t magic = kMagic;
     ObjType type = ObjType::Instance;
+    // Monotonic identity for private-data association.  Reusing a heap
+    // address for a newly created object must never expose stale private data.
+    uint64_t object_id = 0;
 };
 
 std::atomic<int> g_live_objects{0};
+std::atomic<uint64_t> g_next_object_id{1};
 
 template <typename T, typename... Args>
 T* new_obj(Args&&... args) {
     T* p = new T(std::forward<Args>(args)...);
     set_loader_magic_value(p);
     p->h.magic = kMagic;
+    p->h.object_id = g_next_object_id.fetch_add(1, std::memory_order_relaxed);
     ++g_live_objects;
     return p;
 }
@@ -1003,6 +1018,15 @@ struct QueryExecuteState {
     VkQueryControlFlags flags = 0;
 };
 
+// VkPrivateDataSlot stores an opaque uint64_t per (object, slot).  The slot
+// carries a device-unique id so destroying and recreating a slot cannot
+// observe values associated with the old handle.
+struct VkPrivateDataSlot_T {
+    ObjHeader h;
+    VkDevice_T* device = nullptr;
+    uint64_t slot_id = 0;
+};
+
 struct VkDevice_T {
     ObjHeader h;
     VkInstance_T* instance = nullptr;
@@ -1035,6 +1059,18 @@ struct VkDevice_T {
     // Pipelines using PhysicalStorageBuffer are rejected unless it is enabled;
     // on the RTL SimBackend it also selects the image-address device space.
     bool buffer_device_address = false;
+    // Vulkan 1.2/1.3 core features enabled at device creation.
+    bool separate_depth_stencil_layouts = false;
+    bool host_query_reset = false;
+    bool maintenance4 = false;
+    bool private_data = false;
+    bool pipeline_creation_cache_control = false;
+    // VkPrivateDataSlot bookkeeping: map keyed by (object id, slot id).
+    std::mutex private_data_mutex;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t> private_data_values;
+    uint64_t next_private_data_slot_id = 1;
+    uint32_t private_data_slot_count = 0;
+    uint32_t private_data_reserved_slots = 0;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
     // image descriptors.  Released in vkDestroyDevice.
@@ -1053,6 +1089,8 @@ VkPhysicalDevice_T* physical_device() {
         set_loader_magic_value(&g_physical);
         g_physical.h.magic = kMagic;
         g_physical.h.type = ObjType::PhysicalDevice;
+        g_physical.h.object_id =
+            g_next_object_id.fetch_add(1, std::memory_order_relaxed);
         VkPhysicalDeviceProperties& p = g_physical.props;
         p.apiVersion = kApiVersion;
         p.driverVersion = 1;
@@ -1848,11 +1886,14 @@ bool is_supported_color_layout(VkImageLayout layout) {
     }
 }
 
-bool is_supported_depth_layout(VkImageLayout layout) {
+// Combined depth/stencil layouts apply to both aspects of a depth/stencil
+// image (and remain usable without VK_KHR_separate_depth_stencil_layouts).
+bool is_combined_depth_layout(VkImageLayout layout) {
     switch (layout) {
         case VK_IMAGE_LAYOUT_UNDEFINED:
         case VK_IMAGE_LAYOUT_GENERAL:
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
             return true;
@@ -1861,19 +1902,54 @@ bool is_supported_depth_layout(VkImageLayout layout) {
     }
 }
 
+// Aspect-specific layouts introduced with VK_KHR_separate_depth_stencil_layouts
+// (promoted to Vulkan 1.2): only legal when the device enabled the feature.
+bool is_depth_only_layout(VkImageLayout layout) {
+    return layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL ||
+           layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
+}
+bool is_stencil_only_layout(VkImageLayout layout) {
+    return layout == VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL ||
+           layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL;
+}
+
+bool is_supported_depth_layout(VkImageLayout layout, bool separate = false) {
+    return is_combined_depth_layout(layout) ||
+           (separate && (is_depth_only_layout(layout) ||
+                         is_stencil_only_layout(layout)));
+}
+
 // Depth/stencil image layout transitions may pass through the transfer
 // layouts for aspect-aware buffer<->image copies/clears.
-bool is_supported_depth_transfer_layout(VkImageLayout layout) {
-    switch (layout) {
-        case VK_IMAGE_LAYOUT_UNDEFINED:
-        case VK_IMAGE_LAYOUT_GENERAL:
-        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
-        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
-        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
-            return true;
-        default:
-            return false;
-    }
+bool is_supported_depth_transfer_layout(VkImageLayout layout,
+                                        bool separate = false) {
+    return is_combined_depth_layout(layout) ||
+           (separate && (is_depth_only_layout(layout) ||
+                         is_stencil_only_layout(layout)));
+}
+
+// Validates that a layout is usable for the given depth/stencil aspect mask.
+// Aspect-specific layouts require the matching single aspect in a barrier;
+// combined layouts are valid for either or both aspects.
+bool depth_layout_valid_for_aspects(VkImageLayout layout,
+                                    VkImageAspectFlags aspects,
+                                    bool separate) {
+    if (is_combined_depth_layout(layout)) return true;
+    if (!separate) return false;
+    const bool has_depth = (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+    const bool has_stencil = (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+    if (is_depth_only_layout(layout)) return has_depth && !has_stencil;
+    if (is_stencil_only_layout(layout)) return has_stencil && !has_depth;
+    return false;
+}
+
+bool is_depth_aspect_layout(VkImageLayout layout, bool separate) {
+    return is_combined_depth_layout(layout) ||
+           (separate && is_depth_only_layout(layout));
+}
+bool is_stencil_aspect_layout(VkImageLayout layout, bool separate) {
+    return is_combined_depth_layout(layout) ||
+           (separate && is_stencil_only_layout(layout));
 }
 
 bool is_supported_image_layout(VkImageLayout layout) {
@@ -2472,6 +2548,14 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_cooperative_matrix", 2},
     // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
     {"VK_EXT_texture_compression_astc_hdr", 1},
+    // Promoted core 1.2/1.3 features implemented by this ICD.  Advertising
+    // the extension names lets applications enable either the extension or
+    // the promoted core feature structure.
+    {"VK_KHR_separate_depth_stencil_layouts", 1},
+    {"VK_EXT_host_query_reset", 1},
+    {"VK_EXT_private_data", 1},
+    {"VK_EXT_pipeline_creation_cache_control", 3},
+    {"VK_KHR_maintenance4", 2},
 };
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
@@ -10978,8 +11062,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (c.depth_resolve_mode != 0 &&
                         c.stencil_resolve_mode != 0 &&
                         (c.depth_resolve_view != c.stencil_resolve_view ||
-                         c.depth_resolve_layout !=
-                             c.stencil_resolve_layout)) {
+                         (!device->separate_depth_stencil_layouts &&
+                          c.depth_resolve_layout !=
+                              c.stencil_resolve_layout))) {
                         *error = "vkCmdEndRendering: depth and stencil resolve "
                                  "must share one resolve attachment";
                         return VK_ERROR_INITIALIZATION_FAILED;
@@ -12100,6 +12185,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // advertised; 64-bit/clustered subgroup operations stay loud
                 // compile rejections.
                 f->shaderSubgroupExtendedTypes = VK_TRUE;
+                // Vulkan 1.2 promoted features implemented by the ICD:
+                // separate depth/stencil layouts and host-side query reset.
+                f->separateDepthStencilLayouts = VK_TRUE;
+                f->hostQueryReset = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -12116,6 +12205,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // S6.4: storage-image out-of-range loads return zero and
                 // writes/atomics are discarded on both backends.
                 f->robustImageAccess = VK_TRUE;
+                // Vulkan 1.3 promoted features implemented by the ICD.
+                f->maintenance4 = VK_TRUE;
+                f->privateData = VK_TRUE;
+                f->pipelineCreationCacheControl = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -12348,12 +12441,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+                f->separateDepthStencilLayouts = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceHostQueryResetFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+                f->hostQueryReset = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
@@ -12372,12 +12467,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDevicePrivateDataFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+                f->privateData = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+                f->pipelineCreationCacheControl = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
@@ -12402,6 +12499,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceMaintenance4Features*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+                f->maintenance4 = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
@@ -12561,6 +12659,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
                 p->uniformTexelBufferOffsetAlignmentBytes = 16;
                 p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                // Mirror VkPhysicalDeviceMaintenance4Properties.
+                p->maxBufferSize = kMaxBufferSize;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
@@ -12681,6 +12781,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VkPhysicalDeviceMaintenance4Properties*>(s);
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+                p->maxBufferSize = kMaxBufferSize;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
@@ -13093,6 +13194,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     };
     bool timeline_enabled = false;
     bool conditional_enabled = false;
+    bool separate_ds_layouts_requested = false;
+    bool host_query_reset_requested = false;
+    bool maintenance4_requested = false;
+    bool private_data_requested = false;
+    bool pipeline_cache_control_requested = false;
+    uint64_t private_data_reserved = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -13172,6 +13279,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->bufferDeviceAddress) bda_requested = true;
                 allowed.subgroupBroadcastDynamicId = VK_TRUE;
                 allowed.shaderSubgroupExtendedTypes = VK_TRUE;
+                allowed.separateDepthStencilLayouts = VK_TRUE;
+                if (f->separateDepthStencilLayouts)
+                    separate_ds_layouts_requested = true;
+                allowed.hostQueryReset = VK_TRUE;
+                if (f->hostQueryReset) host_query_reset_requested = true;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -13198,6 +13310,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.robustImageAccess = VK_TRUE;
                 if (f->robustImageAccess)
                     robust_image_access_requested = true;
+                allowed.maintenance4 = VK_TRUE;
+                if (f->maintenance4) maintenance4_requested = true;
+                allowed.privateData = VK_TRUE;
+                if (f->privateData) private_data_requested = true;
+                allowed.pipelineCreationCacheControl = VK_TRUE;
+                if (f->pipelineCreationCacheControl)
+                    pipeline_cache_control_requested = true;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->robustImageAccess);
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -13449,20 +13568,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
-                if (nonzero(&f->separateDepthStencilLayouts,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures, separateDepthStencilLayouts))) {
-                    ICD_ERROR("vkCreateDevice: separate depth/stencil layouts is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->separateDepthStencilLayouts)
+                    separate_ds_layouts_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceHostQueryResetFeatures*>(s);
-                if (nonzero(&f->hostQueryReset,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceHostQueryResetFeatures, hostQueryReset))) {
-                    ICD_ERROR("vkCreateDevice: host query reset is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->hostQueryReset) host_query_reset_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
@@ -13485,20 +13597,24 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDevicePrivateDataFeatures*>(s);
-                if (nonzero(&f->privateData,
-                            sizeof(*f) - offsetof(VkPhysicalDevicePrivateDataFeatures, privateData))) {
-                    ICD_ERROR("vkCreateDevice: private data is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->privateData) private_data_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
-                if (nonzero(&f->pipelineCreationCacheControl,
-                            sizeof(*f) - offsetof(VkPhysicalDevicePipelineCreationCacheControlFeatures, pipelineCreationCacheControl))) {
-                    ICD_ERROR("vkCreateDevice: pipeline creation cache control is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->pipelineCreationCacheControl)
+                    pipeline_cache_control_requested = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_DEVICE_PRIVATE_DATA_CREATE_INFO: {
+                // VkDevicePrivateDataCreateInfo reserves private-data slots.
+                // The ICD dynamically creates slots up to kMaxPrivateDataSlots,
+                // so the request is recorded but never required for allocation.
+                const auto* f = reinterpret_cast<
+                    const VkDevicePrivateDataCreateInfo*>(s);
+                private_data_reserved += f->privateDataSlotRequestCount;
+                if (private_data_reserved > kMaxPrivateDataSlots)
+                    private_data_reserved = kMaxPrivateDataSlots;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
@@ -13530,11 +13646,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(s);
-                if (nonzero(&f->maintenance4,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceMaintenance4Features, maintenance4))) {
-                    ICD_ERROR("vkCreateDevice: maintenance4 is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->maintenance4) maintenance4_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
@@ -13617,6 +13729,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->inherited_conditional_rendering = inherited_conditional_requested;
     dev->null_descriptor = null_requested;
     dev->buffer_device_address = bda_requested;
+    dev->separate_depth_stencil_layouts = separate_ds_layouts_requested;
+    dev->host_query_reset = host_query_reset_requested;
+    dev->maintenance4 = maintenance4_requested;
+    dev->private_data = private_data_requested;
+    dev->pipeline_creation_cache_control = pipeline_cache_control_requested;
+    dev->private_data_reserved_slots =
+        static_cast<uint32_t>(private_data_reserved);
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -13651,6 +13770,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     set_loader_magic_value(&dev->queue);
     dev->queue.h.magic = kMagic;
     dev->queue.h.type = ObjType::Queue;
+    dev->queue.h.object_id =
+        g_next_object_id.fetch_add(1, std::memory_order_relaxed);
     dev->queue.device = dev;
     *pDevice = reinterpret_cast<VkDevice>(dev);
     trace_span.arg(aurora::trace::Args()
@@ -14368,7 +14489,9 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (pCreateInfo->pNext != nullptr || pCreateInfo->flags != 0) {
-        ICD_ERROR("vkCreateBuffer: buffer flags/pNext are not supported");
+        ICD_ERROR("vkCreateBuffer: buffer flags/pNext are not supported "
+                  "(sparseBinding is not advertised; flags 0x%x)",
+                  static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->sharingMode != VK_SHARING_MODE_EXCLUSIVE) {
@@ -14397,6 +14520,13 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     if (pCreateInfo->size == 0) {
         ICD_ERROR("vkCreateBuffer: zero-sized buffer");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->size > kMaxBufferSize) {
+        ICD_ERROR("vkCreateBuffer: size %llu exceeds the maintenance4 "
+                  "maxBufferSize %llu",
+                  static_cast<unsigned long long>(pCreateInfo->size),
+                  static_cast<unsigned long long>(kMaxBufferSize));
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkBuffer_T* b = new_obj<VkBuffer_T>();
     b->h.type = ObjType::Buffer;
@@ -14897,7 +15027,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     } else if (depth_format
-            ? !is_supported_depth_layout(pCreateInfo->initialLayout)
+            ? !is_supported_depth_layout(
+                  pCreateInfo->initialLayout,
+                  reinterpret_cast<VkDevice_T*>(device)
+                      ->separate_depth_stencil_layouts)
             : !is_supported_color_layout(pCreateInfo->initialLayout)) {
         ICD_ERROR("vkCreateImage: initialLayout %d is not supported",
                   static_cast<int>(pCreateInfo->initialLayout));
@@ -15183,6 +15316,8 @@ static VkResult create_render_pass_impl(
     VkRenderPass* pRenderPass) {
     if (!valid_device(device) || !pCreateInfo || !pRenderPass)
         return VK_ERROR_INITIALIZATION_FAILED;
+    const bool separate_ds =
+        reinterpret_cast<VkDevice_T*>(device)->separate_depth_stencil_layouts;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO) {
         ICD_ERROR("vkCreateRenderPass: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -15442,11 +15577,10 @@ static VkResult create_render_pass_impl(
             // Stencil load/store ops are ignored when the depth format has no
             // stencil aspect.
         }
-        if (!is_supported_depth_layout(depth_att->initialLayout) ||
-            !is_supported_depth_layout(depth_att->finalLayout)) {
+        if (!is_supported_depth_layout(depth_att->initialLayout, separate_ds) ||
+            !is_supported_depth_layout(depth_att->finalLayout, separate_ds)) {
             ICD_ERROR("vkCreateRenderPass: depth attachment layouts %d -> %d "
-                      "are outside the graphics subset (UNDEFINED, GENERAL, "
-                      "DEPTH_STENCIL_ATTACHMENT_OPTIMAL)",
+                      "are outside the supported depth/stencil layouts",
                       static_cast<int>(depth_att->initialLayout),
                       static_cast<int>(depth_att->finalLayout));
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15475,11 +15609,44 @@ static VkResult create_render_pass_impl(
         }
         const VkAttachmentReference2* dref =
             ds_resolve->pDepthStencilResolveAttachment;
-        if (dref->attachment != ds_resolve_index ||
-            dref->layout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+        const bool dref_layout_ok =
+            dref->layout == VK_IMAGE_LAYOUT_GENERAL ||
+            dref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+            (separate_ds &&
+             (is_depth_only_layout(dref->layout) ||
+              is_stencil_only_layout(dref->layout) ||
+              dref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+        bool dref_stencil_ok = true;
+        if (dref->pNext) {
+            const VkBaseInStructure* b =
+                reinterpret_cast<const VkBaseInStructure*>(dref->pNext);
+            if (!separate_ds ||
+                b->sType !=
+                    VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT ||
+                b->pNext) {
+                ICD_ERROR("vkCreateRenderPass: unsupported depth/stencil "
+                          "resolve reference pNext (requires "
+                          "separateDepthStencilLayouts and a single "
+                          "VkAttachmentReferenceStencilLayout)");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const auto* sl =
+                reinterpret_cast<const VkAttachmentReferenceStencilLayout*>(b);
+            dref_stencil_ok =
+                sl->stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+                is_stencil_aspect_layout(sl->stencilLayout, true);
+            if (!dref_stencil_ok) {
+                ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                          "reference stencilLayout %d is not a valid stencil "
+                          "layout", static_cast<int>(sl->stencilLayout));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (dref->attachment != ds_resolve_index || !dref_layout_ok ||
+            !dref_stencil_ok) {
             ICD_ERROR("vkCreateRenderPass: depth/stencil resolve reference "
-                      "must point at attachment %u with "
-                      "DEPTH_STENCIL_ATTACHMENT_OPTIMAL layout (got %u/%d)",
+                      "must point at attachment %u with a valid depth/stencil "
+                      "layout (got %u/%d)",
                       ds_resolve_index, dref->attachment,
                       static_cast<int>(dref->layout));
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15531,10 +15698,11 @@ static VkResult create_render_pass_impl(
                       "attachment load/store ops");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!is_supported_depth_layout(dr.initialLayout) ||
-            !is_supported_depth_layout(dr.finalLayout)) {
+        if (!is_supported_depth_layout(dr.initialLayout, separate_ds) ||
+            !is_supported_depth_layout(dr.finalLayout, separate_ds)) {
             ICD_ERROR("vkCreateRenderPass: depth/stencil resolve attachment "
-                      "layouts %d -> %d are outside the graphics subset",
+                      "layouts %d -> %d are outside the supported "
+                      "depth/stencil layouts",
                       static_cast<int>(dr.initialLayout),
                       static_cast<int>(dr.finalLayout));
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15642,12 +15810,17 @@ static VkResult create_render_pass_impl(
                           "attachment but the render pass has none", s);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             } else if (dr.attachment != depth_index ||
-                (dr.layout !=
-                     VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
-                 dr.layout != VK_IMAGE_LAYOUT_GENERAL)) {
+                !(dr.layout == VK_IMAGE_LAYOUT_GENERAL ||
+                  dr.layout ==
+                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                  (separate_ds &&
+                   (is_depth_only_layout(dr.layout) ||
+                    is_stencil_only_layout(dr.layout) ||
+                    dr.layout ==
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)))) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u depth reference must "
-                          "use attachment index %u with "
-                          "DEPTH_STENCIL_ATTACHMENT_OPTIMAL layout (got %u/%d)",
+                          "use attachment index %u with a valid depth/stencil "
+                          "layout (got %u/%d)",
                           s, depth_index, dr.attachment,
                           static_cast<int>(dr.layout));
                 return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15876,6 +16049,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pRenderPass)
         return VK_ERROR_INITIALIZATION_FAILED;
+    const bool separate_ds =
+        reinterpret_cast<VkDevice_T*>(device)->separate_depth_stencil_layouts;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2) {
         ICD_ERROR("vkCreateRenderPass2: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -15915,9 +16090,46 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (a.pNext) {
-            ICD_ERROR("vkCreateRenderPass2: attachment %u pNext chains are "
-                      "not supported", i);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            const VkBaseInStructure* b =
+                reinterpret_cast<const VkBaseInStructure*>(a.pNext);
+            if (!separate_ds ||
+                b->sType !=
+                    VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_STENCIL_LAYOUT ||
+                b->pNext) {
+                ICD_ERROR("vkCreateRenderPass2: attachment %u pNext is not "
+                          "supported (only a single "
+                          "VkAttachmentDescriptionStencilLayout with "
+                          "separateDepthStencilLayouts)", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const auto* sl =
+                reinterpret_cast<const VkAttachmentDescriptionStencilLayout*>(
+                    b);
+            if (!is_stencil_image_format(a.format) ||
+                !is_stencil_aspect_layout(sl->stencilInitialLayout, true) ||
+                !is_stencil_aspect_layout(sl->stencilFinalLayout, true)) {
+                ICD_ERROR("vkCreateRenderPass2: attachment %u stencil layouts "
+                          "%d -> %d are invalid for format %d",
+                          i, static_cast<int>(sl->stencilInitialLayout),
+                          static_cast<int>(sl->stencilFinalLayout),
+                          static_cast<int>(a.format));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (is_depth_image_format(a.format)) {
+            if ((format_has_depth_aspect(a.format) &&
+                 (!is_depth_aspect_layout(a.initialLayout, separate_ds) ||
+                  !is_depth_aspect_layout(a.finalLayout, separate_ds))) ||
+                (format_has_stencil_aspect(a.format) &&
+                 (!is_supported_depth_layout(a.initialLayout, separate_ds) ||
+                  !is_supported_depth_layout(a.finalLayout, separate_ds)))) {
+                ICD_ERROR("vkCreateRenderPass2: attachment %u depth/stencil "
+                          "layouts %d -> %d are invalid for format %d",
+                          i, static_cast<int>(a.initialLayout),
+                          static_cast<int>(a.finalLayout),
+                          static_cast<int>(a.format));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         atts[i].flags = a.flags;
         atts[i].format = a.format;
@@ -15987,15 +16199,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                       "references", s);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        auto ref_pnext_ok = [&](const VkAttachmentReference2& r,
+                                const char* what, uint32_t idx) {
+            if (!r.pNext) return true;
+            ICD_ERROR("vkCreateRenderPass2: subpass %u %s reference %u pNext "
+                      "is not supported", s, what, idx);
+            return false;
+        };
         color_storage[s].resize(sp2.colorAttachmentCount);
         for (uint32_t i = 0; i < sp2.colorAttachmentCount; ++i) {
             const VkAttachmentReference2& r = sp2.pColorAttachments[i];
+            if (!ref_pnext_ok(r, "colour", i))
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             color_storage[s][i] = {r.attachment, r.layout};
         }
         if (sp2.pResolveAttachments) {
             resolve_storage[s].resize(sp2.colorAttachmentCount);
             for (uint32_t i = 0; i < sp2.colorAttachmentCount; ++i) {
                 const VkAttachmentReference2& r = sp2.pResolveAttachments[i];
+                if (!ref_pnext_ok(r, "resolve", i))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 resolve_storage[s][i] = {r.attachment, r.layout};
             }
         }
@@ -16008,6 +16231,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
             input_storage[s].resize(sp2.inputAttachmentCount);
             for (uint32_t i = 0; i < sp2.inputAttachmentCount; ++i) {
                 const VkAttachmentReference2& r = sp2.pInputAttachments[i];
+                if (!ref_pnext_ok(r, "input", i))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 input_storage[s][i] = {r.attachment, r.layout};
             }
         }
@@ -16022,8 +16247,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                                            sp2.preserveAttachmentCount);
         }
         if (sp2.pDepthStencilAttachment) {
-            depth_storage[s] = {sp2.pDepthStencilAttachment->attachment,
-                                sp2.pDepthStencilAttachment->layout};
+            const VkAttachmentReference2& dr =
+                *sp2.pDepthStencilAttachment;
+            if (dr.pNext) {
+                const VkBaseInStructure* b =
+                    reinterpret_cast<const VkBaseInStructure*>(dr.pNext);
+                if (!separate_ds ||
+                    b->sType !=
+                        VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT ||
+                    b->pNext) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u depth/stencil "
+                              "reference pNext is not supported (requires "
+                              "separateDepthStencilLayouts and a single "
+                              "VkAttachmentReferenceStencilLayout)", s);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* sl =
+                    reinterpret_cast<const VkAttachmentReferenceStencilLayout*>(
+                        b);
+                if (sl->stencilLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                    !is_stencil_aspect_layout(sl->stencilLayout, true)) {
+                    ICD_ERROR("vkCreateRenderPass2: subpass %u depth/stencil "
+                              "reference stencilLayout %d is not a valid "
+                              "stencil layout", s,
+                              static_cast<int>(sl->stencilLayout));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            depth_storage[s] = {dr.attachment, dr.layout};
         }
         VkSubpassDescription& sub = subs[s];
         sub.flags = sp2.flags;
@@ -17473,6 +17724,95 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
     if (is_obj(&l->h, ObjType::PipelineLayout)) free_obj(l);
 }
 
+namespace {
+
+constexpr VkPipelineCreateFlags kPipelineDerivativeFlags =
+    VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
+    VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+constexpr VkPipelineCreateFlags kPipelineCacheControlFlags =
+    VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+    VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
+
+// Validates the common pipeline-create flags and derivative/base pair.  The
+// implementation compiles every cache miss from scratch, so derivative flags
+// are accepted as legal specialization hints (the base pipeline may be
+// ignored for optimization) while unsupported flags fail loudly.
+bool validate_pipeline_create_flags(VkDevice_T* d,
+                                    VkPipelineCreateFlags flags,
+                                    const char* api, VkResult* error) {
+    const VkPipelineCreateFlags allowed =
+        kPipelineDerivativeFlags | kPipelineCacheControlFlags;
+    if ((flags & ~allowed) != 0) {
+        ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
+                  static_cast<unsigned>(flags));
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if ((flags & kPipelineCacheControlFlags) != 0 &&
+        !d->pipeline_creation_cache_control) {
+        ICD_ERROR("%s: FAIL_ON_PIPELINE_COMPILE_REQUIRED and "
+                  "EARLY_RETURN_ON_FAILURE require the "
+                  "pipelineCreationCacheControl feature", api);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    return true;
+}
+
+bool validate_derivative_base(VkDevice_T* d, PipelineKind kind,
+                              VkPipelineCreateFlags flags,
+                              VkPipeline basePipelineHandle,
+                              int32_t basePipelineIndex,
+                              const VkPipeline* created, uint32_t index,
+                              const char* api, VkResult* error) {
+    if ((flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) == 0) {
+        // Per the specification, basePipelineHandle/basePipelineIndex are
+        // ignored unless VK_PIPELINE_CREATE_DERIVATIVE_BIT is set.
+        return true;
+    }
+    const bool has_handle = basePipelineHandle != VK_NULL_HANDLE;
+    const bool has_index = basePipelineIndex != -1;
+    if (has_handle == has_index) {
+        ICD_ERROR("%s: VK_PIPELINE_CREATE_DERIVATIVE_BIT requires exactly one "
+                  "of basePipelineHandle or basePipelineIndex", api);
+        *error = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    if (has_index) {
+        if (basePipelineIndex < 0 ||
+            static_cast<uint32_t>(basePipelineIndex) >= index ||
+            created[basePipelineIndex] == VK_NULL_HANDLE) {
+            ICD_ERROR("%s: basePipelineIndex %d does not refer to an earlier "
+                      "valid pipeline in this batch", api, basePipelineIndex);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+    } else {
+        VkPipeline_T* base =
+            reinterpret_cast<VkPipeline_T*>(basePipelineHandle);
+        if (!is_obj(&base->h, ObjType::Pipeline) || base->device != d ||
+            base->kind != kind) {
+            ICD_ERROR("%s: invalid base pipeline handle", api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+    }
+    return true;
+}
+
+VkResult validate_pipeline_cache(VkDevice_T* d, VkPipelineCache cache,
+                                 const char* api) {
+    if (cache == VK_NULL_HANDLE) return VK_SUCCESS;
+    VkPipelineCache_T* c = reinterpret_cast<VkPipelineCache_T*>(cache);
+    if (!is_obj(&c->h, ObjType::PipelineCache) || c->device != d) {
+        ICD_ERROR("%s: invalid pipeline cache handle", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkComputePipelineCreateInfo* pCreateInfos,
@@ -17485,18 +17825,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
-    if (pipelineCache != VK_NULL_HANDLE) {
-        VkPipelineCache_T* cache =
-            reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
-        if (!is_obj(&cache->h, ObjType::PipelineCache) ||
-            cache->device != d) {
-            ICD_ERROR("vkCreateComputePipelines: invalid pipeline cache");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
+    {
+        VkResult cache_result =
+            validate_pipeline_cache(d, pipelineCache, "vkCreateComputePipelines");
+        if (cache_result != VK_SUCCESS) return cache_result;
     }
+    for (uint32_t i = 0; i < createInfoCount; ++i)
+        pPipelines[i] = VK_NULL_HANDLE;
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
-        pPipelines[i] = VK_NULL_HANDLE;
         const VkComputePipelineCreateInfo& ci = pCreateInfos[i];
         const VkPipelineShaderStageCreateInfo& stage = ci.stage;
         if (ci.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) {
@@ -17504,50 +17841,29 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        const VkPipelineCreateFlags supported_flags =
-            VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
-            VK_PIPELINE_CREATE_DERIVATIVE_BIT;
-        if ((ci.flags & ~supported_flags) != 0) {
-            ICD_ERROR("vkCreateComputePipelines: pipeline create flags 0x%x "
-                      "are not supported", static_cast<unsigned>(ci.flags));
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+        VkResult flag_error = VK_SUCCESS;
+        if (!validate_pipeline_create_flags(
+                d, ci.flags, "vkCreateComputePipelines", &flag_error)) {
+            overall = flag_error;
             continue;
         }
-        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0) {
-            const bool has_handle = ci.basePipelineHandle != VK_NULL_HANDLE;
-            const bool has_index = ci.basePipelineIndex >= 0;
-            if (has_handle == has_index) {
-                ICD_ERROR("vkCreateComputePipelines: a derivative pipeline "
-                          "needs exactly one of basePipelineHandle or "
-                          "basePipelineIndex");
-                overall = VK_ERROR_INITIALIZATION_FAILED;
-                continue;
-            }
-            if (has_handle) {
-                VkPipeline_T* base =
-                    reinterpret_cast<VkPipeline_T*>(ci.basePipelineHandle);
-                if (!is_obj(&base->h, ObjType::Pipeline) ||
-                    base->device != d ||
-                    base->kind != PipelineKind::Compute) {
-                    ICD_ERROR("vkCreateComputePipelines: invalid compute "
-                              "base pipeline handle");
-                    overall = VK_ERROR_INITIALIZATION_FAILED;
-                    continue;
-                }
-            } else if (static_cast<uint32_t>(ci.basePipelineIndex) >=
-                           createInfoCount ||
-                       static_cast<uint32_t>(ci.basePipelineIndex) == i) {
-                ICD_ERROR("vkCreateComputePipelines: basePipelineIndex %d is "
-                          "outside this batch or refers to itself",
-                          ci.basePipelineIndex);
-                overall = VK_ERROR_INITIALIZATION_FAILED;
-                continue;
-            }
-        } else if (ci.basePipelineHandle != VK_NULL_HANDLE ||
-                   (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
-            ICD_ERROR("vkCreateComputePipelines: base pipeline handle/index "
-                      "requires VK_PIPELINE_CREATE_DERIVATIVE_BIT");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!validate_derivative_base(
+                d, PipelineKind::Compute, ci.flags, ci.basePipelineHandle,
+                ci.basePipelineIndex, pPipelines, i, "vkCreateComputePipelines",
+                &flag_error)) {
+            overall = flag_error;
+            continue;
+        }
+        if ((ci.flags &
+             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
+            // The bounded pipeline cache stores no serialized pipeline blobs,
+            // so every pipeline create requires compilation and must report
+            // VK_PIPELINE_COMPILE_REQUIRED without creating an object.
+            if (overall == VK_SUCCESS)
+                overall = VK_PIPELINE_COMPILE_REQUIRED;
+            if ((ci.flags &
+                 VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+                break;
             continue;
         }
         const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
@@ -17774,68 +18090,41 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                   d->backend->name());
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pipelineCache != VK_NULL_HANDLE) {
-        VkPipelineCache_T* cache =
-            reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
-        if (!is_obj(&cache->h, ObjType::PipelineCache) ||
-            cache->device != d) {
-            ICD_ERROR("vkCreateGraphicsPipelines: invalid pipeline cache");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
+    {
+        VkResult cache_result = validate_pipeline_cache(
+            d, pipelineCache, "vkCreateGraphicsPipelines");
+        if (cache_result != VK_SUCCESS) return cache_result;
     }
+    for (uint32_t i = 0; i < createInfoCount; ++i)
+        pPipelines[i] = VK_NULL_HANDLE;
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
-        pPipelines[i] = VK_NULL_HANDLE;
         const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
         if (ci.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
             ICD_ERROR("vkCreateGraphicsPipelines: bad sType");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        const VkPipelineCreateFlags supported_flags =
-            VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
-            VK_PIPELINE_CREATE_DERIVATIVE_BIT;
-        if ((ci.flags & ~supported_flags) != 0) {
-            ICD_ERROR("vkCreateGraphicsPipelines: pipeline create flags 0x%x "
-                      "are not supported", static_cast<unsigned>(ci.flags));
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+        VkResult flag_error = VK_SUCCESS;
+        if (!validate_pipeline_create_flags(
+                d, ci.flags, "vkCreateGraphicsPipelines", &flag_error)) {
+            overall = flag_error;
             continue;
         }
-        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0) {
-            const bool has_handle = ci.basePipelineHandle != VK_NULL_HANDLE;
-            const bool has_index = ci.basePipelineIndex >= 0;
-            if (has_handle == has_index) {
-                ICD_ERROR("vkCreateGraphicsPipelines: a derivative pipeline "
-                          "needs exactly one of basePipelineHandle or "
-                          "basePipelineIndex");
-                overall = VK_ERROR_INITIALIZATION_FAILED;
-                continue;
-            }
-            if (has_handle) {
-                VkPipeline_T* base =
-                    reinterpret_cast<VkPipeline_T*>(ci.basePipelineHandle);
-                if (!is_obj(&base->h, ObjType::Pipeline) ||
-                    base->device != d ||
-                    base->kind != PipelineKind::Graphics) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: invalid graphics "
-                              "base pipeline handle");
-                    overall = VK_ERROR_INITIALIZATION_FAILED;
-                    continue;
-                }
-            } else if (static_cast<uint32_t>(ci.basePipelineIndex) >=
-                           createInfoCount ||
-                       static_cast<uint32_t>(ci.basePipelineIndex) == i) {
-                ICD_ERROR("vkCreateGraphicsPipelines: basePipelineIndex %d is "
-                          "outside this batch or refers to itself",
-                          ci.basePipelineIndex);
-                overall = VK_ERROR_INITIALIZATION_FAILED;
-                continue;
-            }
-        } else if (ci.basePipelineHandle != VK_NULL_HANDLE ||
-                   (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: base pipeline handle/index "
-                      "requires VK_PIPELINE_CREATE_DERIVATIVE_BIT");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!validate_derivative_base(
+                d, PipelineKind::Graphics, ci.flags, ci.basePipelineHandle,
+                ci.basePipelineIndex, pPipelines, i, "vkCreateGraphicsPipelines",
+                &flag_error)) {
+            overall = flag_error;
+            continue;
+        }
+        if ((ci.flags &
+             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
+            if (overall == VK_SUCCESS)
+                overall = VK_PIPELINE_COMPILE_REQUIRED;
+            if ((ci.flags &
+                 VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+                break;
             continue;
         }
         if (ci.stageCount != 2 || !ci.pStages) {
@@ -22958,6 +23247,9 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   pRenderingInfo->colorAttachmentCount);
         return;
     }
+    const bool separate_ds =
+        reinterpret_cast<VkDevice_T*>(commandBuffer->device)
+            ->separate_depth_stencil_layouts;
     const uint32_t color_count = pRenderingInfo->colorAttachmentCount;
     std::vector<VkImageView_T*> color_views;
     std::vector<VkImage_T*> color_images;
@@ -23413,7 +23705,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 return;
             }
             if (da.resolveImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-                !is_supported_depth_layout(da.resolveImageLayout)) {
+                !is_depth_aspect_layout(da.resolveImageLayout, separate_ds)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve layout "
                           "%d is outside the supported depth layouts",
                           static_cast<int>(da.resolveImageLayout));
@@ -23448,13 +23740,13 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "4x or 8x depth attachment");
             return;
         }
-        if (da.imageLayout !=
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
-            da.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
-            ICD_ERROR("vkCmdBeginRendering: depth layout %d is outside the "
-                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL or GENERAL "
-                      "only)",
-                      static_cast<int>(da.imageLayout));
+        if (da.imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            !is_depth_aspect_layout(da.imageLayout, separate_ds)) {
+            ICD_ERROR("vkCmdBeginRendering: depth layout %d is not a valid "
+                      "depth attachment layout%s",
+                      static_cast<int>(da.imageLayout),
+                      separate_ds ? "" : " (enable separateDepthStencilLayouts "
+                                         "for depth-only layouts)");
             return;
         }
         depth_layout = da.imageLayout;
@@ -23541,13 +23833,13 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "bound");
             return;
         }
-        if (sa.imageLayout !=
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL &&
-            sa.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
-            ICD_ERROR("vkCmdBeginRendering: stencil layout %d is outside the "
-                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL or GENERAL "
-                      "only)",
-                      static_cast<int>(sa.imageLayout));
+        if (sa.imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+            !is_stencil_aspect_layout(sa.imageLayout, separate_ds)) {
+            ICD_ERROR("vkCmdBeginRendering: stencil layout %d is not a valid "
+                      "stencil attachment layout%s",
+                      static_cast<int>(sa.imageLayout),
+                      separate_ds ? "" : " (enable separateDepthStencilLayouts "
+                                         "for stencil-only layouts)");
             return;
         }
         stencil_layout = sa.imageLayout;
@@ -23636,15 +23928,16 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 return;
             }
             if (sa.resolveImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-                !is_supported_depth_layout(sa.resolveImageLayout)) {
+                !is_stencil_aspect_layout(sa.resolveImageLayout, separate_ds)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve layout "
-                          "%d is outside the supported depth layouts",
+                          "%d is outside the supported stencil layouts",
                           static_cast<int>(sa.resolveImageLayout));
                 return;
             }
             if (depth_resolve_mode != 0 &&
                 (srv != depth_resolve_view ||
-                 sa.resolveImageLayout != depth_resolve_layout)) {
+                 (!separate_ds &&
+                  sa.resolveImageLayout != depth_resolve_layout))) {
                 ICD_ERROR("vkCmdBeginRendering: simultaneous depth and stencil "
                           "resolve must share one resolveImageView and layout");
                 return;
@@ -24771,11 +25064,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
         ICD_ERROR("vkCmdClearDepthStencilImage: null clear value or ranges");
         return;
     }
-    if (!is_supported_depth_transfer_layout(imageLayout) ||
+    const bool separate_ds =
+        reinterpret_cast<VkDevice_T*>(commandBuffer->device)
+            ->separate_depth_stencil_layouts;
+    if (!is_supported_depth_transfer_layout(imageLayout, separate_ds) ||
         imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
         ICD_ERROR("vkCmdClearDepthStencilImage: layout %d is not usable for "
-                  "clears",
-                  static_cast<int>(imageLayout));
+                  "clears", static_cast<int>(imageLayout));
         return;
     }
     const VkImageAspectFlags allowed_aspects = image_allowed_aspect_mask(img);
@@ -24783,12 +25078,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
         const VkImageSubresourceRange& r = pRanges[i];
         if (r.aspectMask == 0 ||
             (r.aspectMask & ~allowed_aspects) != 0 ||
+            !depth_layout_valid_for_aspects(imageLayout, r.aspectMask,
+                                            separate_ds) ||
             r.baseMipLevel != 0 || r.levelCount != 1 ||
             r.baseArrayLayer != 0 || r.layerCount != 1) {
             ICD_ERROR("vkCmdClearDepthStencilImage: only the full depth/"
                       "stencil subresource matching the image aspects is "
-                      "supported (aspect 0x%x, format %d)",
+                      "supported (aspect 0x%x, layout %d, format %d)",
                       static_cast<unsigned>(r.aspectMask),
+                      static_cast<int>(imageLayout),
                       static_cast<int>(img->info.format));
             return;
         }
@@ -25346,12 +25644,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
         const bool depth_image = image_uses_depth_aspect(img);
         const bool storage_only = is_storage_only_format(img->info.format) &&
             !is_integer_sampled_format(img->info.format);
+        const bool separate_ds =
+            reinterpret_cast<VkDevice_T*>(commandBuffer->device)
+                ->separate_depth_stencil_layouts;
         const bool layouts_ok = storage_only
             ? (is_storage_image_layout(ib.oldLayout) &&
                is_storage_image_layout(ib.newLayout))
             : (depth_image
-                ? (is_supported_depth_transfer_layout(ib.oldLayout) &&
-                   is_supported_depth_transfer_layout(ib.newLayout))
+                ? (is_supported_depth_transfer_layout(ib.oldLayout, separate_ds) &&
+                   is_supported_depth_transfer_layout(ib.newLayout, separate_ds))
                 : (is_supported_color_layout(ib.oldLayout) &&
                    is_supported_color_layout(ib.newLayout)));
         if (!layouts_ok) {
@@ -25379,6 +25680,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       "1/all %u mips or REMAINING_MIP_LEVELS, base layer 0 "
                       "and 1/all %u layers or REMAINING_ARRAY_LAYERS",
                       bar_mips, bar_layers);
+            return;
+        }
+        if (depth_image &&
+            (!depth_layout_valid_for_aspects(ib.oldLayout, r.aspectMask,
+                                             separate_ds) ||
+             !depth_layout_valid_for_aspects(ib.newLayout, r.aspectMask,
+                                             separate_ds))) {
+            ICD_ERROR("vkCmdPipelineBarrier: depth/stencil layouts %d -> %d "
+                      "are not valid for aspect mask 0x%x",
+                      static_cast<int>(ib.oldLayout),
+                      static_cast<int>(ib.newLayout),
+                      static_cast<unsigned>(r.aspectMask));
             return;
         }
         // Layout transitions are deferred to execution: every supported
@@ -25474,12 +25787,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
         const bool depth_image = image_uses_depth_aspect(img);
         const bool storage_only = is_storage_only_format(img->info.format) &&
             !is_integer_sampled_format(img->info.format);
+        const bool separate_ds =
+            reinterpret_cast<VkDevice_T*>(commandBuffer->device)
+                ->separate_depth_stencil_layouts;
         const bool layouts_ok = storage_only
             ? (is_storage_image_layout(ib.oldLayout) &&
                is_storage_image_layout(ib.newLayout))
             : (depth_image
-                ? (is_supported_depth_transfer_layout(ib.oldLayout) &&
-                   is_supported_depth_transfer_layout(ib.newLayout))
+                ? (is_supported_depth_transfer_layout(ib.oldLayout, separate_ds) &&
+                   is_supported_depth_transfer_layout(ib.newLayout, separate_ds))
                 : (is_supported_color_layout(ib.oldLayout) &&
                    is_supported_color_layout(ib.newLayout)));
         if (!layouts_ok) {
@@ -25508,6 +25824,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                       "1/all %u mips or REMAINING_MIP_LEVELS, base layer 0 "
                       "and 1/all %u layers or REMAINING_ARRAY_LAYERS",
                       bar2_mips, bar2_layers);
+            return;
+        }
+        if (depth_image &&
+            (!depth_layout_valid_for_aspects(ib.oldLayout, r.aspectMask,
+                                             separate_ds) ||
+             !depth_layout_valid_for_aspects(ib.newLayout, r.aspectMask,
+                                             separate_ds))) {
+            ICD_ERROR("vkCmdPipelineBarrier2: depth/stencil layouts %d -> %d "
+                      "are not valid for aspect mask 0x%x",
+                      static_cast<int>(ib.oldLayout),
+                      static_cast<int>(ib.newLayout),
+                      static_cast<unsigned>(r.aspectMask));
             return;
         }
         barrier2_transitions.push_back({img, ib.newLayout});
@@ -26060,8 +26388,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
     uint32_t queryCount) {
     if (!valid_device(device)) return;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->host_query_reset) {
+        ICD_ERROR("vkResetQueryPool: the hostQueryReset feature was not "
+                  "enabled on this device");
+        return;
+    }
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
-    if (!is_obj(&q->h, ObjType::QueryPool)) {
+    if (!is_obj(&q->h, ObjType::QueryPool) || q->device != d) {
         ICD_ERROR("vkResetQueryPool: invalid query pool");
         return;
     }
@@ -26071,6 +26405,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
                   firstQuery, firstQuery + queryCount, q->count);
         return;
     }
+    // Host query reset writes the same device-memory result slots and
+    // availability state that vkCmdResetQueryPool resets: queries become
+    // unavailable with a zero result.  SimBackend mirrors device memory into
+    // the RTL image for subsequent commands, so the device-visible reset is
+    // coherent on both backends.
     std::string err;
     std::vector<uint64_t> zero(queryCount, 0);
     if (queryCount &&
@@ -26126,6 +26465,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
                   static_cast<unsigned>(flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
     bool any_available = false;
     bool all_available = true;
     for (uint32_t i = 0; i < queryCount; ++i) {
@@ -26135,36 +26475,42 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
         const bool avail = q->available[index] != 0;
         any_available = any_available || avail;
         all_available = all_available && avail;
-        uint64_t value = 0;
         if (avail) {
+            uint64_t value = 0;
             std::string err;
             if (!q->device->memory.read(q->base + static_cast<uint64_t>(index) * 8,
                                         &value, sizeof value, &err)) {
                 ICD_ERROR("vkGetQueryPoolResults: %s", err.c_str());
                 return VK_ERROR_DEVICE_LOST;
             }
-        }
-        if (wide) {
-            std::memcpy(out, &value, 8);
+            if (wide) {
+                std::memcpy(out, &value, 8);
+            } else {
+                const uint32_t lo = static_cast<uint32_t>(value);
+                std::memcpy(out, &lo, 4);
+            }
+            if (with_availability) {
+                const uint32_t a = 1u;
+                std::memcpy(out + value_bytes, &a, 4);
+            }
         } else {
-            const uint32_t lo = static_cast<uint32_t>(value);
-            std::memcpy(out, &lo, 4);
-        }
-        if (with_availability) {
-            const uint32_t a = avail ? 1u : 0u;
-            std::memcpy(out + value_bytes, &a, 4);
+            // Spec: result values of unavailable queries are not written
+            // unless PARTIAL is set; availability is always written when
+            // requested.
+            if (partial) {
+                uint64_t zero = 0;
+                if (wide)
+                    std::memcpy(out, &zero, 8);
+                else
+                    std::memcpy(out, &zero, 4);
+            }
+            if (with_availability) {
+                const uint32_t a = 0u;
+                std::memcpy(out + value_bytes, &a, 4);
+            }
         }
     }
-    if (with_availability) {
-        // The availability flag itself reports unwritten queries; the call
-        // still succeeds, as required for this flag.
-        if (!all_available && (flags & VK_QUERY_RESULT_WAIT_BIT))
-            ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
-                     "yet written; reporting availability 0 instead of "
-                     "blocking forever");
-        return VK_SUCCESS;
-    }
-    if (!all_available && !(flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+    if (!all_available) {
         if (flags & VK_QUERY_RESULT_WAIT_BIT) {
             // Submission is synchronous, so an unwritten query can only mean
             // the writer has not been submitted yet.  Report it instead of
@@ -26172,10 +26518,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
             ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
                      "yet written; returning VK_NOT_READY");
         }
+        if (partial) return any_available ? VK_SUCCESS : VK_NOT_READY;
         return VK_NOT_READY;
-    }
-    if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
-        return any_available ? VK_SUCCESS : VK_NOT_READY;
     }
     return VK_SUCCESS;
 }
@@ -26719,12 +27063,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     if (!valid_device(device) || !pMemoryRequirements) return;
     std::memset(&pMemoryRequirements->memoryRequirements, 0,
                 sizeof pMemoryRequirements->memoryRequirements);
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->maintenance4) {
+        ICD_ERROR("vkGetDeviceBufferMemoryRequirements: the maintenance4 "
+                  "feature was not enabled on this device");
+        return;
+    }
     if (!pInfo ||
         pInfo->sType != VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS ||
         pInfo->pNext || !pInfo->pCreateInfo) {
         ICD_ERROR("vkGetDeviceBufferMemoryRequirements: bad or null pInfo");
         return;
     }
+    // Maintenance4 requires the result to be identical to querying a buffer
+    // created with pCreateInfo without actually creating a buffer object.
+    // Buffer requirements are pure metadata in this UMA model, so validate
+    // through the same creation path on a temporary metadata object.
     VkBuffer tmp = VK_NULL_HANDLE;
     if (vkCreateBuffer(device, pInfo->pCreateInfo, nullptr, &tmp) !=
         VK_SUCCESS)
@@ -26740,10 +27094,24 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
     if (!valid_device(device) || !pMemoryRequirements) return;
     std::memset(&pMemoryRequirements->memoryRequirements, 0,
                 sizeof pMemoryRequirements->memoryRequirements);
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->maintenance4) {
+        ICD_ERROR("vkGetDeviceImageMemoryRequirements: the maintenance4 "
+                  "feature was not enabled on this device");
+        return;
+    }
     if (!pInfo ||
         pInfo->sType != VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS ||
         pInfo->pNext || !pInfo->pCreateInfo) {
         ICD_ERROR("vkGetDeviceImageMemoryRequirements: bad or null pInfo");
+        return;
+    }
+    // None of the supported formats are multi-planar, so planeAspect must be
+    // zero (VkDeviceImageMemoryRequirements valid usage).
+    if (pInfo->planeAspect != VK_IMAGE_ASPECT_NONE) {
+        ICD_ERROR("vkGetDeviceImageMemoryRequirements: non-zero planeAspect "
+                  "0x%x for a non-multi-planar format",
+                  static_cast<unsigned>(pInfo->planeAspect));
         return;
     }
     VkImage tmp = VK_NULL_HANDLE;
@@ -26762,6 +27130,12 @@ vkGetDeviceImageSparseMemoryRequirements(
     (void)pSparseMemoryRequirements;
     if (!valid_device(device) || !pSparseMemoryRequirementCount) return;
     *pSparseMemoryRequirementCount = 0;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->maintenance4) {
+        ICD_ERROR("vkGetDeviceImageSparseMemoryRequirements: the maintenance4 "
+                  "feature was not enabled on this device");
+        return;
+    }
     if (!pInfo || pInfo->sType !=
                      VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS ||
         pInfo->pNext || !pInfo->pCreateInfo) {
@@ -26769,6 +27143,20 @@ vkGetDeviceImageSparseMemoryRequirements(
                   "pInfo");
         return;
     }
+    if (pInfo->planeAspect != VK_IMAGE_ASPECT_NONE) {
+        ICD_ERROR("vkGetDeviceImageSparseMemoryRequirements: non-zero "
+                  "planeAspect 0x%x for a non-multi-planar format",
+                  static_cast<unsigned>(pInfo->planeAspect));
+        return;
+    }
+    // Validate the image create info through the normal creation path.  A
+    // valid non-sparse image has no sparse memory requirements; sparse image
+    // creation remains rejected loudly while sparseBinding is unsupported.
+    VkImage tmp = VK_NULL_HANDLE;
+    if (vkCreateImage(device, pInfo->pCreateInfo, nullptr, &tmp) != VK_SUCCESS)
+        return;
+    vkDestroyImage(device, tmp, nullptr);
+    *pSparseMemoryRequirementCount = 0;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(
@@ -27016,6 +27404,148 @@ vkGetDeviceMemoryOpaqueCaptureAddressKHR(
     return vkGetDeviceMemoryOpaqueCaptureAddress(device, pInfo);
 }
 
+namespace {
+
+bool object_type_to_objtype(VkObjectType type, ObjType* out) {
+    switch (type) {
+        case VK_OBJECT_TYPE_DEVICE: *out = ObjType::Device; return true;
+        case VK_OBJECT_TYPE_QUEUE: *out = ObjType::Queue; return true;
+        case VK_OBJECT_TYPE_COMMAND_BUFFER:
+            *out = ObjType::CommandBuffer;
+            return true;
+        case VK_OBJECT_TYPE_DEVICE_MEMORY:
+            *out = ObjType::DeviceMemory;
+            return true;
+        case VK_OBJECT_TYPE_BUFFER: *out = ObjType::Buffer; return true;
+        case VK_OBJECT_TYPE_IMAGE: *out = ObjType::Image; return true;
+        case VK_OBJECT_TYPE_IMAGE_VIEW:
+            *out = ObjType::ImageView;
+            return true;
+        case VK_OBJECT_TYPE_RENDER_PASS:
+            *out = ObjType::RenderPass;
+            return true;
+        case VK_OBJECT_TYPE_FRAMEBUFFER:
+            *out = ObjType::Framebuffer;
+            return true;
+        case VK_OBJECT_TYPE_SAMPLER: *out = ObjType::Sampler; return true;
+        case VK_OBJECT_TYPE_BUFFER_VIEW:
+            *out = ObjType::BufferView;
+            return true;
+        case VK_OBJECT_TYPE_SHADER_MODULE:
+            *out = ObjType::ShaderModule;
+            return true;
+        case VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT:
+            *out = ObjType::DescriptorSetLayout;
+            return true;
+        case VK_OBJECT_TYPE_DESCRIPTOR_POOL:
+            *out = ObjType::DescriptorPool;
+            return true;
+        case VK_OBJECT_TYPE_DESCRIPTOR_SET:
+            *out = ObjType::DescriptorSet;
+            return true;
+        case VK_OBJECT_TYPE_PIPELINE_LAYOUT:
+            *out = ObjType::PipelineLayout;
+            return true;
+        case VK_OBJECT_TYPE_PIPELINE: *out = ObjType::Pipeline; return true;
+        case VK_OBJECT_TYPE_PIPELINE_CACHE:
+            *out = ObjType::PipelineCache;
+            return true;
+        case VK_OBJECT_TYPE_COMMAND_POOL:
+            *out = ObjType::CommandPool;
+            return true;
+        case VK_OBJECT_TYPE_FENCE: *out = ObjType::Fence; return true;
+        case VK_OBJECT_TYPE_SEMAPHORE: *out = ObjType::Semaphore; return true;
+        case VK_OBJECT_TYPE_EVENT: *out = ObjType::Event; return true;
+        case VK_OBJECT_TYPE_QUERY_POOL: *out = ObjType::QueryPool; return true;
+        case VK_OBJECT_TYPE_PRIVATE_DATA_SLOT:
+            *out = ObjType::PrivateDataSlot;
+            return true;
+        default:
+            return false;
+    }
+}
+
+VkDevice_T* obj_owner_device(ObjHeader* h) {
+    switch (h->type) {
+        case ObjType::Device:
+            return reinterpret_cast<VkDevice_T*>(h);
+        case ObjType::Queue:
+            return reinterpret_cast<VkQueue_T*>(h)->device;
+        case ObjType::CommandBuffer:
+            return reinterpret_cast<VkCommandBuffer_T*>(h)->device;
+        case ObjType::DeviceMemory:
+            return reinterpret_cast<VkDeviceMemory_T*>(h)->device;
+        case ObjType::Buffer:
+            return reinterpret_cast<VkBuffer_T*>(h)->device;
+        case ObjType::Image:
+            return reinterpret_cast<VkImage_T*>(h)->device;
+        case ObjType::ImageView:
+            return reinterpret_cast<VkImageView_T*>(h)->device;
+        case ObjType::RenderPass:
+            return reinterpret_cast<VkRenderPass_T*>(h)->device;
+        case ObjType::Framebuffer:
+            return reinterpret_cast<VkFramebuffer_T*>(h)->device;
+        case ObjType::Sampler:
+            return reinterpret_cast<VkSampler_T*>(h)->device;
+        case ObjType::BufferView:
+            return reinterpret_cast<VkBufferView_T*>(h)->device;
+        case ObjType::ShaderModule:
+            return reinterpret_cast<VkShaderModule_T*>(h)->device;
+        case ObjType::DescriptorSetLayout:
+            return reinterpret_cast<VkDescriptorSetLayout_T*>(h)->device;
+        case ObjType::DescriptorPool:
+            return reinterpret_cast<VkDescriptorPool_T*>(h)->device;
+        case ObjType::DescriptorSet:
+            return reinterpret_cast<VkDescriptorSet_T*>(h)->device;
+        case ObjType::PipelineLayout:
+            return reinterpret_cast<VkPipelineLayout_T*>(h)->device;
+        case ObjType::Pipeline:
+            return reinterpret_cast<VkPipeline_T*>(h)->device;
+        case ObjType::PipelineCache:
+            return reinterpret_cast<VkPipelineCache_T*>(h)->device;
+        case ObjType::CommandPool:
+            return reinterpret_cast<VkCommandPool_T*>(h)->device;
+        case ObjType::Fence: return reinterpret_cast<VkFence_T*>(h)->device;
+        case ObjType::Semaphore:
+            return reinterpret_cast<VkSemaphore_T*>(h)->device;
+        case ObjType::Event: return reinterpret_cast<VkEvent_T*>(h)->device;
+        case ObjType::QueryPool:
+            return reinterpret_cast<VkQueryPool_T*>(h)->device;
+        case ObjType::PrivateDataSlot:
+            return reinterpret_cast<VkPrivateDataSlot_T*>(h)->device;
+        default:
+            return nullptr;
+    }
+}
+
+ObjHeader* resolve_private_data_object(VkDevice_T* d, VkObjectType type,
+                                       uint64_t handle, const char* who) {
+    ObjType expected = ObjType::Instance;
+    if (!object_type_to_objtype(type, &expected)) {
+        ICD_ERROR("%s: unsupported objectType %d", who,
+                  static_cast<int>(type));
+        return nullptr;
+    }
+    if (handle == 0) {
+        ICD_ERROR("%s: null object handle", who);
+        return nullptr;
+    }
+    ObjHeader* h =
+        reinterpret_cast<ObjHeader*>(static_cast<uintptr_t>(handle));
+    if (!is_obj(h, expected)) {
+        ICD_ERROR("%s: object handle does not match objectType %d", who,
+                  static_cast<int>(type));
+        return nullptr;
+    }
+    if (obj_owner_device(h) != d) {
+        ICD_ERROR("%s: object does not belong to this device", who);
+        return nullptr;
+    }
+    return h;
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
     VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
@@ -27028,7 +27558,32 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
         ICD_ERROR("vkCreatePrivateDataSlot: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return unsupported("vkCreatePrivateDataSlot");
+    if (pCreateInfo->pNext || pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreatePrivateDataSlot: unsupported pNext or flags 0x%x",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->private_data) {
+        ICD_ERROR("vkCreatePrivateDataSlot: the privateData feature was not "
+                  "enabled on this device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (d->private_data_slot_count >= kMaxPrivateDataSlots) {
+        ICD_ERROR("vkCreatePrivateDataSlot: device slot limit %u reached",
+                  kMaxPrivateDataSlots);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    VkPrivateDataSlot_T* s = new_obj<VkPrivateDataSlot_T>();
+    s->h.type = ObjType::PrivateDataSlot;
+    s->device = d;
+    {
+        std::lock_guard<std::mutex> lock(d->private_data_mutex);
+        s->slot_id = d->next_private_data_slot_id++;
+        ++d->private_data_slot_count;
+    }
+    *pPrivateDataSlot = reinterpret_cast<VkPrivateDataSlot>(s);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(
@@ -27036,30 +27591,90 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(
     const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
     if (!valid_device(device) || !privateDataSlot) return;
-    ICD_ERROR("vkDestroyPrivateDataSlot: invalid slot handle (private data "
-              "slots are not supported)");
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkPrivateDataSlot_T* s =
+        reinterpret_cast<VkPrivateDataSlot_T*>(privateDataSlot);
+    if (!is_obj(&s->h, ObjType::PrivateDataSlot) || s->device != d) {
+        ICD_ERROR("vkDestroyPrivateDataSlot: invalid or foreign slot handle");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(d->private_data_mutex);
+        for (auto it = d->private_data_values.begin();
+             it != d->private_data_values.end();) {
+            if (it->first.second == s->slot_id)
+                it = d->private_data_values.erase(it);
+            else
+                ++it;
+        }
+        if (d->private_data_slot_count > 0)
+            --d->private_data_slot_count;
+    }
+    free_obj(s);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateData(
     VkDevice device, VkObjectType objectType, uint64_t objectHandle,
     VkPrivateDataSlot privateDataSlot, uint64_t data) {
-    (void)objectType;
-    (void)objectHandle;
-    (void)privateDataSlot;
-    (void)data;
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    return unsupported("vkSetPrivateData");
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->private_data) {
+        ICD_ERROR("vkSetPrivateData: the privateData feature was not enabled "
+                  "on this device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkPrivateDataSlot_T* s =
+        reinterpret_cast<VkPrivateDataSlot_T*>(privateDataSlot);
+    if (!is_obj(&s->h, ObjType::PrivateDataSlot) || s->device != d) {
+        ICD_ERROR("vkSetPrivateData: invalid or foreign private data slot");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    ObjHeader* obj = resolve_private_data_object(d, objectType, objectHandle,
+                                                 "vkSetPrivateData");
+    if (!obj) return VK_ERROR_INITIALIZATION_FAILED;
+    const std::pair<uint64_t, uint64_t> key(obj->object_id, s->slot_id);
+    std::lock_guard<std::mutex> lock(d->private_data_mutex);
+    if (data == 0) {
+        d->private_data_values.erase(key);
+        return VK_SUCCESS;
+    }
+    if (d->private_data_values.find(key) == d->private_data_values.end() &&
+        d->private_data_values.size() >= kMaxPrivateDataEntries) {
+        ICD_ERROR("vkSetPrivateData: device private-data storage limit %zu "
+                  "reached", kMaxPrivateDataEntries);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    d->private_data_values[key] = data;
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(
     VkDevice device, VkObjectType objectType, uint64_t objectHandle,
     VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
-    (void)objectType;
-    (void)objectHandle;
-    (void)privateDataSlot;
     if (pData) *pData = 0;
-    if (!valid_device(device)) return;
-    ICD_ERROR("vkGetPrivateData: private data slots are not supported");
+    if (!valid_device(device) || !pData) {
+        if (!pData) ICD_ERROR("vkGetPrivateData: pData is null");
+        return;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->private_data) {
+        ICD_ERROR("vkGetPrivateData: the privateData feature was not enabled "
+                  "on this device");
+        return;
+    }
+    VkPrivateDataSlot_T* s =
+        reinterpret_cast<VkPrivateDataSlot_T*>(privateDataSlot);
+    if (!is_obj(&s->h, ObjType::PrivateDataSlot) || s->device != d) {
+        ICD_ERROR("vkGetPrivateData: invalid or foreign private data slot");
+        return;
+    }
+    ObjHeader* obj = resolve_private_data_object(d, objectType, objectHandle,
+                                                 "vkGetPrivateData");
+    if (!obj) return;
+    const std::pair<uint64_t, uint64_t> key(obj->object_id, s->slot_id);
+    std::lock_guard<std::mutex> lock(d->private_data_mutex);
+    const auto it = d->private_data_values.find(key);
+    *pData = it == d->private_data_values.end() ? 0 : it->second;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(
