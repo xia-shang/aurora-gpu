@@ -1693,8 +1693,12 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     };
     const uint64_t color_bpp = msaa_bpp(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
+    // Early-Z is a test-only depth/stencil compaction pass and never
+    // accesses colour attachments, so it needs no colour mappings (MRT
+    // early-Z jobs carry the target count for the later shade/ROP job).
     const bool color_mapped =
-        job.color_count > 0 && (!clear || (job.clear_mask & 1u));
+        !job.early_z && job.color_count > 0 &&
+        (!clear || (job.clear_mask & 1u));
     if (color_mapped &&
         !map_address(rel, job.color_base, pixels * color_bpp * sample_count,
                      &color_img, &err))
