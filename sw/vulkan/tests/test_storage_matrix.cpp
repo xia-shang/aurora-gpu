@@ -1102,8 +1102,8 @@ void test_format_negatives(Ctx& ctx) {
         EXPECT(create_image(ctx, kW, kH, f,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            1, &bad) != VK_SUCCESS,
-               (nm + " transfer-only usage rejected").c_str());
+                            1, &bad) == VK_SUCCESS,
+               (nm + " transfer-only usage accepted").c_str());
         destroy_image(ctx, &bad);
         EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 2, &bad) ==
                    VK_ERROR_FORMAT_NOT_SUPPORTED,

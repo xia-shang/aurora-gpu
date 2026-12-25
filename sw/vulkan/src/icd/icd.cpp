@@ -1870,9 +1870,10 @@ bool is_supported_image_layout(VkImageLayout layout) {
 
 // G6.9g.4 bounded subpass-dependency validation.  The synchronous host/RTL
 // render-pass path supports graphics stages that can take part in the bounded
-// attachment flow (plus the standard pipe-boundary stages) and attachment
-// access bits; broad compute/transfer/geometry/tessellation/host stages and
-// unknown flags are rejected loudly at vkCreateRenderPass(2).
+// attachment flow (plus pipe-boundary stages and TRANSFER for copy/resolve
+// interop) and attachment/transfer access bits; broad compute/geometry/
+// tessellation/host stages and unknown flags are rejected loudly at
+// vkCreateRenderPass(2).
 bool is_supported_subpass_stage_mask(VkPipelineStageFlags mask) {
     const VkPipelineStageFlags supported =
         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT |
@@ -1882,6 +1883,7 @@ bool is_supported_subpass_stage_mask(VkPipelineStageFlags mask) {
         VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
         VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_TRANSFER_BIT |
         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT |
         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT;
     return (mask & ~supported) == 0;
@@ -1894,6 +1896,8 @@ bool is_supported_subpass_access_mask(VkAccessFlags mask) {
         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_TRANSFER_READ_BIT |
+        VK_ACCESS_TRANSFER_WRITE_BIT |
         VK_ACCESS_MEMORY_READ_BIT |
         VK_ACCESS_MEMORY_WRITE_BIT;
     return (mask & ~supported) == 0;
@@ -2026,6 +2030,15 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         return (usage & ~storage_only_allowed) == 0;
     }
+    if (is_storage_only_format(format) && !is_integer_sampled_format(format)) {
+        // Storage-only formats also support bounded transfer-only images
+        // (no STORAGE descriptor/usage required) so size-compatible image
+        // copies such as RGBA8_UINT <-> R32_UINT can use them as copy
+        // endpoints.  Sampling/attachment usage remains rejected.
+        const VkImageUsageFlags transfer_only_allowed =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return usage != 0 && (usage & ~transfer_only_allowed) == 0;
+    }
     if (is_shadow_sample_format(format) &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
         // G6.6e: shadow-sampled scalar images may be uploaded, sampled and
@@ -2083,7 +2096,8 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         const VkImageUsageFlags srgb_allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         return usage != 0 && (usage & ~srgb_allowed) == 0;
     }
     if (is_rgba32f_image_format(format)) {
@@ -2111,7 +2125,8 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                       VK_IMAGE_USAGE_SAMPLED_BIT |
-                                      VK_IMAGE_USAGE_STORAGE_BIT;
+                                      VK_IMAGE_USAGE_STORAGE_BIT |
+                                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     if (!is_color_image_format(format)) return false;
     return usage != 0 && (usage & ~allowed) == 0;
 }
@@ -9059,7 +9074,8 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
     }
     const VkFormat fmt = src->info.format;
     const bool compressed = is_compressed_image_format(fmt);
-    const uint32_t bpp = format_bytes_per_pixel(fmt);
+    const uint32_t samples = image_sample_count(src);
+    const uint32_t bpp = format_bytes_per_pixel(fmt) * samples;
     const uint32_t src_mip = r.src_subresource.mipLevel;
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     const uint32_t layers = r.src_subresource.layerCount;
@@ -9160,64 +9176,86 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     const uint64_t src_pitch = image_mip_pitch(src, src_mip);
     const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
-    const uint32_t sx0 = static_cast<uint32_t>(r.src_offsets[0].x);
-    const uint32_t sy0 = static_cast<uint32_t>(r.src_offsets[0].y);
-    const uint32_t sw = static_cast<uint32_t>(r.src_offsets[1].x -
-                                             r.src_offsets[0].x);
-    const uint32_t sh = static_cast<uint32_t>(r.src_offsets[1].y -
-                                             r.src_offsets[0].y);
-    const uint32_t dx0 = static_cast<uint32_t>(r.dst_offsets[0].x);
-    const uint32_t dy0 = static_cast<uint32_t>(r.dst_offsets[0].y);
-    const uint32_t dw = static_cast<uint32_t>(r.dst_offsets[1].x -
-                                             r.dst_offsets[0].x);
-    const uint32_t dh = static_cast<uint32_t>(r.dst_offsets[1].y -
-                                             r.dst_offsets[0].y);
+    const int64_t s0x = r.src_offsets[0].x;
+    const int64_t s0y = r.src_offsets[0].y;
+    const int64_t s1x = r.src_offsets[1].x;
+    const int64_t s1y = r.src_offsets[1].y;
+    const int64_t d0x = r.dst_offsets[0].x;
+    const int64_t d0y = r.dst_offsets[0].y;
+    const int64_t d1x = r.dst_offsets[1].x;
+    const int64_t d1y = r.dst_offsets[1].y;
+    const int64_t s_min_x = std::min(s0x, s1x);
+    const int64_t s_min_y = std::min(s0y, s1y);
+    const int64_t s_max_x = std::max(s0x, s1x);
+    const int64_t s_max_y = std::max(s0y, s1y);
+    const int64_t d_min_x = std::min(d0x, d1x);
+    const int64_t d_min_y = std::min(d0y, d1y);
+    const int64_t d_max_x = std::max(d0x, d1x);
+    const int64_t d_max_y = std::max(d0y, d1y);
+    const int64_t d_span_x = d1x - d0x;
+    const int64_t d_span_y = d1y - d0y;
+    const int64_t s_span_x = s1x - s0x;
+    const int64_t s_span_y = s1y - s0y;
+    const int64_t dw = d_max_x - d_min_x;
+    const int64_t dh = d_max_y - d_min_y;
+    // Mathematical floor division (denominator is never zero for a valid
+    // blit region).  Needed for mirrored coordinates where the ratio is
+    // negative.
+    auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+        int64_t q = a / b;
+        const int64_t rem = a % b;
+        if (rem != 0 && ((rem < 0) != (b < 0))) --q;
+        return q;
+    };
     const uint32_t layers = r.src_subresource.layerCount;
     for (uint32_t layer = 0; layer < layers; ++layer) {
         const uint64_t src_base = image_subresource_offset(
             src, r.src_subresource.baseArrayLayer + layer, src_mip);
         const uint64_t dst_base = image_subresource_offset(
             dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
-        for (uint32_t y = 0; y < dh; ++y) {
-            for (uint32_t x = 0; x < dw; ++x) {
+        for (int64_t y = 0; y < dh; ++y) {
+            const int64_t abs_y = d_min_y + y;
+            const int64_t ry2 = 2 * abs_y + 1 - 2 * d0y;
+            for (int64_t x = 0; x < dw; ++x) {
+                const int64_t abs_x = d_min_x + x;
+                const int64_t rx2 = 2 * abs_x + 1 - 2 * d0x;
                 uint8_t out[4] = {0, 0, 0, 0};
                 if (filter == VK_FILTER_NEAREST) {
-                    const uint32_t sx =
-                        sx0 + static_cast<uint32_t>(
-                                  (static_cast<uint64_t>(2 * x + 1) * sw) /
-                                  (2ull * dw));
-                    const uint32_t sy =
-                        sy0 + static_cast<uint32_t>(
-                                  (static_cast<uint64_t>(2 * y + 1) * sh) /
-                                  (2ull * dh));
+                    int64_t ix = s0x + floor_div(rx2 * s_span_x,
+                                                 2 * d_span_x);
+                    int64_t iy = s0y + floor_div(ry2 * s_span_y,
+                                                 2 * d_span_y);
+                    ix = std::max(s_min_x, std::min(ix, s_max_x - 1));
+                    iy = std::max(s_min_y, std::min(iy, s_max_y - 1));
                     const uint64_t off =
-                        src_base + static_cast<uint64_t>(sy) * src_pitch +
-                        static_cast<uint64_t>(sx) * 4;
+                        src_base + static_cast<uint64_t>(iy) * src_pitch +
+                        static_cast<uint64_t>(ix) * 4;
                     std::memcpy(out, sp + off, 4);
                 } else {
-                    // Bounded linear blit for RGBA8_UNORM: Q16.16
+                    // Bounded linear blit for RGBA8 UNORM: Q16.16
                     // destination-centre sampling with CLAMP_TO_EDGE and
-                    // rounded 32-bit-weighted bilinear filtering.
-                    const int64_t ux_raw =
-                        (static_cast<int64_t>(2 * x + 1) * sw * 32768) / dw -
+                    // rounded 32-bit-weighted bilinear filtering.  Signed
+                    // endpoints handle mirrored source/destination axes.
+                    const int64_t ux_q =
+                        s0x * 65536 +
+                        floor_div(rx2 * s_span_x * 65536, 2 * d_span_x) -
                         32768;
-                    const int64_t uy_raw =
-                        (static_cast<int64_t>(2 * y + 1) * sh * 32768) / dh -
+                    const int64_t uy_q =
+                        s0y * 65536 +
+                        floor_div(ry2 * s_span_y * 65536, 2 * d_span_y) -
                         32768;
-                    const int64_t max_x =
-                        static_cast<int64_t>(sw - 1) * 65536;
-                    const int64_t max_y =
-                        static_cast<int64_t>(sh - 1) * 65536;
+                    const int64_t min_x_q = s_min_x * 65536;
+                    const int64_t max_x_q = (s_max_x - 1) * 65536;
+                    const int64_t min_y_q = s_min_y * 65536;
+                    const int64_t max_y_q = (s_max_y - 1) * 65536;
                     const int64_t ux = std::max<int64_t>(
-                        0, std::min<int64_t>(ux_raw, max_x));
+                        min_x_q, std::min<int64_t>(ux_q, max_x_q));
                     const int64_t uy = std::max<int64_t>(
-                        0, std::min<int64_t>(uy_raw, max_y));
-                    const uint32_t ix0 = static_cast<uint32_t>(ux / 65536);
-                    const uint32_t iy0 = static_cast<uint32_t>(uy / 65536);
-                    const uint32_t ix1 =
-                        std::min<uint32_t>(ix0 + 1, sw - 1);
-                    const uint32_t iy1 =
-                        std::min<uint32_t>(iy0 + 1, sh - 1);
+                        min_y_q, std::min<int64_t>(uy_q, max_y_q));
+                    const int64_t ix0 = ux / 65536;
+                    const int64_t iy0 = uy / 65536;
+                    const int64_t ix1 = std::min<int64_t>(ix0 + 1, s_max_x - 1);
+                    const int64_t iy1 = std::min<int64_t>(iy0 + 1, s_max_y - 1);
                     const uint32_t fx = static_cast<uint32_t>(ux - ix0 * 65536);
                     const uint32_t fy = static_cast<uint32_t>(uy - iy0 * 65536);
                     const uint64_t w00 =
@@ -9228,21 +9266,17 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                         static_cast<uint64_t>(65536 - fx) * fy;
                     const uint64_t w11 = static_cast<uint64_t>(fx) * fy;
                     const uint8_t* p00 = sp + src_base +
-                                         static_cast<uint64_t>(sy0 + iy0) *
-                                             src_pitch +
-                                         static_cast<uint64_t>(sx0 + ix0) * 4;
+                                         static_cast<uint64_t>(iy0) * src_pitch +
+                                         static_cast<uint64_t>(ix0) * 4;
                     const uint8_t* p10 = sp + src_base +
-                                         static_cast<uint64_t>(sy0 + iy0) *
-                                             src_pitch +
-                                         static_cast<uint64_t>(sx0 + ix1) * 4;
+                                         static_cast<uint64_t>(iy0) * src_pitch +
+                                         static_cast<uint64_t>(ix1) * 4;
                     const uint8_t* p01 = sp + src_base +
-                                         static_cast<uint64_t>(sy0 + iy1) *
-                                             src_pitch +
-                                         static_cast<uint64_t>(sx0 + ix0) * 4;
+                                         static_cast<uint64_t>(iy1) * src_pitch +
+                                         static_cast<uint64_t>(ix0) * 4;
                     const uint8_t* p11 = sp + src_base +
-                                         static_cast<uint64_t>(sy0 + iy1) *
-                                             src_pitch +
-                                         static_cast<uint64_t>(sx0 + ix1) * 4;
+                                         static_cast<uint64_t>(iy1) * src_pitch +
+                                         static_cast<uint64_t>(ix1) * 4;
                     for (int c = 0; c < 4; ++c) {
                         const uint64_t sum =
                             static_cast<uint64_t>(p00[c]) * w00 +
@@ -9255,8 +9289,8 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                 }
                 const uint64_t dst_off =
                     dst_base +
-                    static_cast<uint64_t>(dy0 + y) * dst_pitch +
-                    static_cast<uint64_t>(dx0 + x) * 4;
+                    static_cast<uint64_t>(abs_y) * dst_pitch +
+                    static_cast<uint64_t>(abs_x) * 4;
                 std::memcpy(dp + dst_off, out, 4);
             }
         }
@@ -14518,8 +14552,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "+COLOR_ATTACHMENT; RGB10A2/RGBA16: COLOR_ATTACHMENT "
                   "only; RGBA8_UINT/SINT also SAMPLED|TRANSFER; R32_UINT/SINT/"
                   "SFLOAT, RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT: STORAGE|TRANSFER_SRC|"
-                  "TRANSFER_DST with STORAGE required; depth: "
-                  "DEPTH_STENCIL_ATTACHMENT only)",
+                  "TRANSFER_DST (STORAGE or transfer-only copy endpoint); "
+                  "depth: DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         if (is_storage_only_format(pCreateInfo->format) &&
@@ -14624,15 +14658,38 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       static_cast<int>(pCreateInfo->format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        const bool depth_msaa = is_depth_image_format(pCreateInfo->format);
         const VkImageUsageFlags attachment_usage =
-            is_depth_image_format(pCreateInfo->format)
-                ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (pCreateInfo->usage != attachment_usage) {
+            depth_msaa ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        // Colour MSAA images support the resolve/copy setup usage set:
+        // COLOR_ATTACHMENT (when rendered) plus TRANSFER_SRC/DST and
+        // INPUT_ATTACHMENT on the bounded explicit-resolve/ms-to-ms-copy
+        // path.  Transfer usage without INPUT_ATTACHMENT stays rejected for
+        // plain colour attachments (no general multisampled readback).
+        // Depth/stencil MSAA stays attachment-only.
+        const VkImageUsageFlags msaa_color_allowed =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        const bool msaa_transfer =
+            (pCreateInfo->usage &
+             (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0;
+        const bool msaa_bad =
+            depth_msaa
+                ? pCreateInfo->usage != attachment_usage
+                : (pCreateInfo->usage == 0 ||
+                   (pCreateInfo->usage & ~msaa_color_allowed) != 0 ||
+                   (msaa_transfer &&
+                    !(pCreateInfo->usage &
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)));
+        if (msaa_bad) {
             ICD_ERROR("vkCreateImage: 4x/8x images are render-pass "
-                      "attachments only (usage 0x%x; no transfer or sampled "
-                      "usage)",
-                      static_cast<unsigned>(pCreateInfo->usage));
+                      "attachments (colour resolve/copy setups may add "
+                      "TRANSFER_SRC/DST with INPUT_ATTACHMENT); got usage "
+                      "0x%x", static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -21056,14 +21113,21 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
         sp.b0 = r.bufferOffset;
         sp.b1 = r.bufferOffset + footprint;
         for (uint32_t j = 0; j < spans.size(); ++j) {
-            if (buffer_ranges_overlap(sp.b0, sp.b1, spans[j].b0, spans[j].b1)) {
-                ICD_ERROR("%s: region %u buffer range overlaps region %u",
-                          what, i, j);
+            // Only the destination side has a non-overlap rule: image->buffer
+            // regions write the buffer (source image rectangles may overlap),
+            // while buffer->image regions write the image (source buffer
+            // ranges may be shared).  Overlapping writes stay rejected.
+            if (image_to_buffer &&
+                buffer_ranges_overlap(sp.b0, sp.b1, spans[j].b0,
+                                      spans[j].b1)) {
+                ICD_ERROR("%s: region %u destination buffer range overlaps "
+                          "region %u", what, i, j);
                 return false;
             }
-            if (spans_overlap(sp.image, spans[j].image)) {
-                ICD_ERROR("%s: region %u image subresource overlaps region %u",
-                          what, i, j);
+            if (!image_to_buffer &&
+                spans_overlap(sp.image, spans[j].image)) {
+                ICD_ERROR("%s: region %u destination image subresource "
+                          "overlaps region %u", what, i, j);
                 return false;
             }
         }
@@ -21080,6 +21144,21 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     return true;
 }
 
+// Two uncompressed colour/depth images with the same texel block size are
+// size-compatible for vkCmdCopyImage (raw texel-block copies): for example
+// RGBA8_UNORM/BGRA8_UNORM/R32_UINT/R16G16_* are all 4-byte color formats.
+bool image_copy_formats_compatible(const VkImage_T* src,
+                                   const VkImage_T* dst) {
+    if (src->info.format == dst->info.format) return true;
+    if (is_compressed_image_format(src->info.format) ||
+        is_compressed_image_format(dst->info.format))
+        return false;
+    if (image_uses_depth_aspect(src) != image_uses_depth_aspect(dst))
+        return false;
+    return format_bytes_per_pixel(src->info.format) ==
+           format_bytes_per_pixel(dst->info.format);
+}
+
 bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                        VkImageLayout src_layout, VkImage_T* dst,
                        VkImageLayout dst_layout,
@@ -21090,10 +21169,20 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
         ICD_ERROR("%s: invalid or unbound source/destination image", what);
         return false;
     }
-    if (image_sample_count(src) != 1 || image_sample_count(dst) != 1) {
-        ICD_ERROR("%s: multisampled images cannot be copied directly; use a "
-                  "resolve", what);
+    const uint32_t copy_samples = image_sample_count(src);
+    if (copy_samples != image_sample_count(dst)) {
+        ICD_ERROR("%s: source and destination sample counts differ (%u vs %u)",
+                  what, copy_samples, image_sample_count(dst));
         return false;
+    }
+    if (copy_samples != 1) {
+        if (!is_color_attachment_format(src->info.format) ||
+            image_uses_depth_aspect(src) ||
+            is_compressed_image_format(src->info.format)) {
+            ICD_ERROR("%s: multisampled image copy is supported only between "
+                      "matching uncompressed colour-attachment images", what);
+            return false;
+        }
     }
     if ((src_layout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
          src_layout != VK_IMAGE_LAYOUT_GENERAL) ||
@@ -21109,9 +21198,9 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "TRANSFER_DST usage", what);
         return false;
     }
-    if (src->info.format != dst->info.format) {
-        ICD_ERROR("%s: source format %d and destination format %d differ; "
-                  "format conversion is not implemented", what,
+    if (!image_copy_formats_compatible(src, dst)) {
+        ICD_ERROR("%s: source format %d and destination format %d are not "
+                  "size-compatible for an image copy", what,
                   static_cast<int>(src->info.format),
                   static_cast<int>(dst->info.format));
         return false;
@@ -21235,14 +21324,21 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "TRANSFER_DST usage", what);
         return false;
     }
-    if (src->info.format != dst->info.format) {
+    const bool bgra_rgba_alias =
+        (src->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
+         dst->info.format == VK_FORMAT_B8G8R8A8_UNORM) ||
+        (src->info.format == VK_FORMAT_B8G8R8A8_UNORM &&
+         dst->info.format == VK_FORMAT_R8G8B8A8_UNORM);
+    if (src->info.format != dst->info.format && !bgra_rgba_alias) {
         ICD_ERROR("%s: source format %d and destination format %d differ; "
-                  "format conversion is not implemented", what,
+                  "only identical formats and the RGBA8/BGRA8 UNORM alias "
+                  "are supported", what,
                   static_cast<int>(src->info.format),
                   static_cast<int>(dst->info.format));
         return false;
     }
-    if (!blit_format_supported(src->info.format, filter)) {
+    if (!blit_format_supported(src->info.format, filter) ||
+        !blit_format_supported(dst->info.format, filter)) {
         ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
                   "blit: uncompressed RGBA8 UNORM/SRGB/UINT/SINT images, "
                   "NEAREST for all and LINEAR only for RGBA8_UNORM)", what,
@@ -21287,26 +21383,30 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                       sub.layerCount, layers);
             return false;
         }
-        if (offsets[0].x < 0 || offsets[0].y < 0 || offsets[1].x <= 0 ||
-            offsets[1].y <= 0 || offsets[0].z != 0 || offsets[1].z != 1) {
-            ICD_ERROR("%s: region %u %s offsets must have non-negative "
-                      "lower/positive upper x/y and z=(0,1)", what, index,
-                      side);
+        if (offsets[0].x < 0 || offsets[0].y < 0 || offsets[1].x < 0 ||
+            offsets[1].y < 0 || offsets[0].z != 0 || offsets[1].z != 1) {
+            ICD_ERROR("%s: region %u %s offsets must have non-negative x/y "
+                      "and z=(0,1)", what, index, side);
             return false;
         }
-        if (offsets[1].x <= offsets[0].x || offsets[1].y <= offsets[0].y) {
-            ICD_ERROR("%s: region %u %s reversed/mirrored blit extents are "
-                      "not supported (upper offsets must exceed lower "
-                      "offsets)", what, index, side);
+        // Reversed (lower > upper) x/y endpoints mirror the blit axis; the
+        // rectangle is the normalized min..max bounding box.
+        const int32_t x0 = std::min(offsets[0].x, offsets[1].x);
+        const int32_t x1 = std::max(offsets[0].x, offsets[1].x);
+        const int32_t y0 = std::min(offsets[0].y, offsets[1].y);
+        const int32_t y1 = std::max(offsets[0].y, offsets[1].y);
+        if (x1 <= x0 || y1 <= y0) {
+            ICD_ERROR("%s: region %u %s blit rectangle has a zero x or y "
+                      "span", what, index, side);
             return false;
         }
-        if (static_cast<uint64_t>(offsets[1].x) >
+        if (static_cast<uint64_t>(x1) >
                 image_mip_width(image, sub.mipLevel) ||
-            static_cast<uint64_t>(offsets[1].y) >
+            static_cast<uint64_t>(y1) >
                 image_mip_height(image, sub.mipLevel)) {
             ICD_ERROR("%s: region %u %s blit rectangle %d,%d..%d,%d is "
                       "outside mip %u (%ux%u)", what, index, side,
-                      offsets[0].x, offsets[0].y, offsets[1].x, offsets[1].y,
+                      x0, y0, x1, y1,
                       sub.mipLevel, image_mip_width(image, sub.mipLevel),
                       image_mip_height(image, sub.mipLevel));
             return false;
@@ -21316,10 +21416,10 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
         span->layer1 = sub.baseArrayLayer + sub.layerCount;
         span->z0 = 0;
         span->z1 = 1;
-        span->x0 = offsets[0].x;
-        span->y0 = offsets[0].y;
-        span->x1 = offsets[1].x;
-        span->y1 = offsets[1].y;
+        span->x0 = x0;
+        span->y0 = y0;
+        span->x1 = x1;
+        span->y1 = y1;
         return true;
     };
     for (uint32_t i = 0; i < regions.size(); ++i) {
@@ -21415,9 +21515,15 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "rendering resolve attachment with VkResolveMode", what);
         return false;
     }
-    if (!(src->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
-        !(dst->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-        ICD_ERROR("%s: source and destination images must be created with "
+    const bool src_usage_ok =
+        (src->info.usage & (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) != 0;
+    const bool dst_usage_ok =
+        (dst->info.usage & (VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) != 0;
+    if (!src_usage_ok || !dst_usage_ok) {
+        ICD_ERROR("%s: source image needs TRANSFER_SRC/COLOR_ATTACHMENT "
+                  "usage and destination image needs TRANSFER_DST/"
                   "COLOR_ATTACHMENT usage", what);
         return false;
     }

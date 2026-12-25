@@ -1443,10 +1443,10 @@ bool test_validation(GfxContext& ctx) {
         d.dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT;
         expect_rp_fail(ctx, rpi, "DEVICE_GROUP dependency flag rejected");
         d.dependencyFlags = 0;
-        // Unsupported graphics/compute/transfer stages.
+        // Unsupported graphics/compute stages (transfer dependencies are
+        // accepted for copy/resolve interop).
         const VkPipelineStageFlags bad_stages[] = {
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT,
             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
         };
@@ -1462,12 +1462,21 @@ bool test_validation(GfxContext& ctx) {
         // Unsupported access bits.
         d.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
         d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        d.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        d.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
         d.dstAccessMask = 0;
         expect_rp_fail(ctx, rpi, "unsupported source dependency access rejected");
         d.srcAccessMask = 0;
         d.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         expect_rp_fail(ctx, rpi, "unsupported destination dependency access rejected");
+        // Transfer stage/access in a subpass dependency (used by copy/resolve
+        // setups) is accepted.
+        d.srcStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        d.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        d.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        d.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        expect_rp_ok(ctx, rpi, "transfer dependency stage/access accepted");
+        d.srcAccessMask = 0;
+        d.dstAccessMask = 0;
         // Self dependency: valid with framebuffer-space stages + BY_REGION.
         d.srcSubpass = 1;
         d.dstSubpass = 1;
@@ -1622,8 +1631,10 @@ bool test_validation(GfxContext& ctx) {
         dep2.srcStageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
         rp2_fail("render pass2 dependency compute stage rejected");
         dep2.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep2.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        rp2_fail("render pass2 dependency shader access rejected");
         dep2.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        rp2_fail("render pass2 dependency transfer access rejected");
+        rp2_ok("render pass2 dependency transfer access accepted");
         dep2.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         dep2.srcSubpass = VK_SUBPASS_EXTERNAL;
         dep2.dstSubpass = VK_SUBPASS_EXTERNAL;

@@ -667,8 +667,8 @@ constexpr size_t kF16OutBytes = kF16OutWords * 4;
 constexpr size_t kF16DumpBytes = kF16ImageBytes + kF16OutBytes;
 
 // Feature/usage visibility for a storage-image-only format plus the common
-// negative create matrix (sampled, transfer-only, mipmapped, colour
-// attachment).
+// create matrix (transfer-only accepted as a size-compatible copy endpoint;
+// sampled/mipmapped/colour-attachment usage rejected).
 void check_storage_only_format(Ctx& ctx, VkFormat fmt, const char* name,
                                bool atomic, VkImageUsageFlags usage,
                                bool sampled_path = false) {
@@ -721,16 +721,11 @@ void check_storage_only_format(Ctx& ctx, VkFormat fmt, const char* name,
             ctx, kS32W, kS32H, fmt,
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             1, &img);
-        if (sampled_path)
-            EXPECT(r == VK_SUCCESS,
-                   (std::string(name) +
-                    " transfer-only usage is accepted on the sampled path")
-                       .c_str());
-        else
-            EXPECT(r != VK_SUCCESS,
-                   (std::string(name) +
-                    " without STORAGE usage is rejected")
-                       .c_str());
+        EXPECT(r == VK_SUCCESS,
+               (std::string(name) +
+                " transfer-only usage is accepted (size-compatible copy "
+                "endpoint)")
+                   .c_str());
         destroy_image(ctx, &img);
     }
     {
@@ -801,13 +796,14 @@ bool test_r32_storage_images(Ctx& ctx) {
         destroy_image(ctx, &bad);
     }
     {
-        Image bad{};
+        Image xfer{};
         EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                            1, &bad) != VK_SUCCESS,
-               "R32_UINT without STORAGE usage is rejected");
-        destroy_image(ctx, &bad);
+                            1, &xfer) == VK_SUCCESS,
+               "R32_UINT transfer-only image accepted for size-compatible "
+               "copies");
+        destroy_image(ctx, &xfer);
     }
     {
         Image bad{};

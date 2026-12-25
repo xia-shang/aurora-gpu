@@ -7,9 +7,11 @@
 //   * vkCmdCopyBufferToImage2 / vkCmdCopyImageToBuffer2 with padded
 //     bufferRowLength/bufferImageHeight and non-zero offsets, mip/layer
 //     subresources, 3D z slices, and a compressed full-mip image copy;
-//   * vkCmdCopyImage2 subregions across mip/layers and 3D depth slices;
+//   * vkCmdCopyImage2 subregions across mip/layers and 3D depth slices,
+//     size-compatible formats (RGBA8_UINT <-> R32_UINT, RGBA8/BGRA8 alias)
+//     and same-sample-count MSAA regions;
 //   * vkCmdBlitImage2 bounded NEAREST (raw RGB(A) word) and LINEAR
-//     (RGBA8_UNORM Q16.16 clamped bilinear) scaling/offset paths;
+//     (RGBA8_UNORM Q16.16 clamped bilinear) scaling/offset/mirrored paths;
 //   * vkCmdResolveImage2 4x/8x RGBA8 exact average (same RTL ROP resolve job
 //     as the render-pass resolve path);
 //   * storage-image compute dispatch between copy2 upload/readback so the RTL
@@ -1234,6 +1236,319 @@ bool test_blit_image2(Ctx& ctx, std::vector<uint8_t>& dump) {
     return true;
 }
 
+// Copy/blit breadth extensions: allowed overlapping source regions in both
+// buffer/image directions, size-compatible format aliases (RGBA8_UINT ->
+// R32_UINT, RGBA8 <-> BGRA8), same-sample-count MSAA image copy regions and
+// mirrored nearest/linear blits.  No dump bytes are appended so the RTL
+// differential dump-size contract is unchanged.
+bool test_copy_breadth_extras(Ctx& ctx) {
+    const VkImageUsageFlags xfer =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool ok = true;
+
+    // ---- overlapping source regions (source side may overlap) -----------
+    {
+        Buffer buf{};
+        Image img{};
+        bool setup =
+            make_buffer(ctx, 256, xfer, &buf) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &img);
+        if (!setup) return false;
+        std::vector<uint8_t> want(64);
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    want[(y * 4 + x) * 4 + c] =
+                        static_cast<uint8_t>((x * 41 + y * 23 + c * 7 + 9) & 0xFF);
+        std::memcpy(buf.mapped, want.data(), 64);
+        std::memset(img.mapped, 0xEE, img.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkBufferImageCopy2 regs[2]{};
+        for (auto& r : regs) {
+            r.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+            r.bufferOffset = 0;  // same source bytes read twice
+            r.bufferRowLength = 4;
+            r.bufferImageHeight = 4;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {4, 4, 1};
+        }
+        regs[0].imageOffset = {0, 0, 0};
+        regs[1].imageOffset = {4, 0, 0};
+        VkCopyBufferToImageInfo2 b2i{};
+        b2i.sType = VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2;
+        b2i.srcBuffer = buf.buffer;
+        b2i.dstImage = img.image;
+        b2i.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        b2i.regionCount = 2;
+        b2i.pRegions = regs;
+        vkCmdCopyBufferToImage2(ctx.cb, &b2i);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        bool exact = cmd_ok;
+        for (uint32_t half = 0; half < 2 && exact; ++half)
+            for (uint32_t y = 0; y < 4 && exact; ++y)
+                for (uint32_t x = 0; x < 4 && exact; ++x)
+                    if (std::memcmp(img.mapped +
+                                        (y * 8 + half * 4 + x) * 4,
+                                    want.data() + (y * 4 + x) * 4, 4) != 0)
+                        exact = false;
+        if (exact)
+            for (uint32_t y = 4; y < 8; ++y)
+                for (uint32_t x = 0; x < 8; ++x)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        if (img.mapped[(y * 8 + x) * 4 + c] != 0xEE)
+                            exact = false;
+        EXPECT(exact, "buffer->image overlapping source buffer regions exact");
+        // Now image->buffer with overlapping source image rectangles (same
+        // 4x4 source region written to two disjoint buffer ranges).
+        std::memset(buf.mapped, 0xA5, 256);
+        VkBufferImageCopy2 out[2]{};
+        for (auto& r : out) {
+            r.sType = VK_STRUCTURE_TYPE_BUFFER_IMAGE_COPY_2;
+            r.bufferRowLength = 4;
+            r.bufferImageHeight = 4;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageOffset = {0, 0, 0};
+            r.imageExtent = {4, 4, 1};
+        }
+        out[0].bufferOffset = 0;
+        out[1].bufferOffset = 64;
+        VkCopyImageToBufferInfo2 i2b{};
+        i2b.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2;
+        i2b.srcImage = img.image;
+        i2b.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        i2b.dstBuffer = buf.buffer;
+        i2b.regionCount = 2;
+        i2b.pRegions = out;
+        cmd_ok = begin_cb(ctx);
+        vkCmdCopyImageToBuffer2(ctx.cb, &i2b);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        const uint8_t* bm = static_cast<const uint8_t*>(buf.mapped);
+        const bool out_exact =
+            cmd_ok && std::memcmp(bm, want.data(), 64) == 0 &&
+            std::memcmp(bm + 64, want.data(), 64) == 0 &&
+            bm[128] == 0xA5 && bm[255] == 0xA5;
+        EXPECT(out_exact, "image->buffer overlapping source image regions exact");
+        ok = ok && exact && out_exact;
+        if (exact && out_exact)
+            ::printf("ok   copy overlap sources: shared buffer/image source "
+                     "regions accepted in both directions\n");
+        destroy_image(ctx, &img);
+        destroy_buffer(ctx, &buf);
+    }
+
+    // ---- size-compatible formats and RGBA8/BGRA8 alias -------------------
+    {
+        Image u8{}, r32{}, rgba{}, bgra{}, bgra_blit{};
+        bool setup =
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UINT,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &u8) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, 8, 8, 1,
+                         1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &r32) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &rgba) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_B8G8R8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &bgra) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_B8G8R8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer,
+                         &bgra_blit);
+        if (!setup) return false;
+        for (size_t i = 0; i < 256; ++i)
+            u8.mapped[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+        for (size_t i = 0; i < 256; ++i)
+            rgba.mapped[i] = static_cast<uint8_t>((i * 53 + 7) & 0xFF);
+        std::memset(r32.mapped, 0xCC, 256);
+        std::memset(bgra.mapped, 0xCC, 256);
+        std::memset(bgra_blit.mapped, 0xCC, 256);
+        auto copy_full = [&](VkImage src, VkImage dst) -> bool {
+            if (!begin_cb(ctx)) return false;
+            VkImageCopy2 r{};
+            r.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.extent = {8, 8, 1};
+            VkCopyImageInfo2 ci{};
+            ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+            ci.srcImage = src;
+            ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.dstImage = dst;
+            ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.regionCount = 1;
+            ci.pRegions = &r;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            return end_submit(ctx);
+        };
+        const bool c1 = copy_full(u8.image, r32.image);
+        const bool c2 = copy_full(rgba.image, bgra.image);
+        // BGRA8 <-> RGBA8 alias blit (both internally canonical RGBA8).
+        bool c3 = begin_cb(ctx);
+        VkImageBlit2 br{};
+        br.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+        br.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        br.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        br.srcOffsets[0] = {0, 0, 0};
+        br.srcOffsets[1] = {8, 8, 1};
+        br.dstOffsets[0] = {0, 0, 0};
+        br.dstOffsets[1] = {8, 8, 1};
+        VkBlitImageInfo2 bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+        bi.srcImage = rgba.image;
+        bi.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bi.dstImage = bgra_blit.image;
+        bi.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bi.regionCount = 1;
+        bi.pRegions = &br;
+        bi.filter = VK_FILTER_NEAREST;
+        vkCmdBlitImage2(ctx.cb, &bi);
+        c3 = c3 && end_submit(ctx);
+        const bool alias_ok =
+            c1 && c2 && c3 && std::memcmp(u8.mapped, r32.mapped, 256) == 0 &&
+            std::memcmp(rgba.mapped, bgra.mapped, 256) == 0 &&
+            std::memcmp(rgba.mapped, bgra_blit.mapped, 256) == 0;
+        EXPECT(alias_ok,
+               "size-compatible RGBA8_UINT->R32_UINT and RGBA8/BGRA8 alias "
+               "copy/blit exact");
+        if (alias_ok)
+            ::printf("ok   format alias: RGBA8_UINT->R32_UINT copy and "
+                     "RGBA8<->BGRA8 copy/blit exact\n");
+        ok = ok && alias_ok;
+        destroy_image(ctx, &bgra_blit);
+        destroy_image(ctx, &bgra);
+        destroy_image(ctx, &rgba);
+        destroy_image(ctx, &r32);
+        destroy_image(ctx, &u8);
+    }
+
+    // ---- same-sample-count MSAA image copy subregions --------------------
+    {
+        const VkImageUsageFlags msaa_usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        Image ms_src{}, ms_dst{};
+        bool setup =
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, msaa_usage,
+                         &ms_src) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, msaa_usage,
+                         &ms_dst);
+        if (!setup) return false;
+        for (size_t i = 0; i < ms_src.size; ++i)
+            ms_src.mapped[i] = static_cast<uint8_t>((i * 29 + 3) & 0xFF);
+        std::memset(ms_dst.mapped, 0xCC, ms_dst.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkImageCopy2 r{};
+        r.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffset = {1, 2, 0};
+        r.dstOffset = {2, 1, 0};
+        r.extent = {3, 2, 1};
+        VkCopyImageInfo2 ci{};
+        ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+        ci.srcImage = ms_src.image;
+        ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.dstImage = ms_dst.image;
+        ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.regionCount = 1;
+        ci.pRegions = &r;
+        vkCmdCopyImage2(ctx.cb, &ci);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        const uint32_t pixel_bytes = 4 * 4;
+        const uint32_t pitch = 8 * pixel_bytes;
+        bool exact = cmd_ok;
+        for (uint32_t dy = 0; dy < 8 && exact; ++dy)
+            for (uint32_t dx = 0; dx < 8 && exact; ++dx) {
+                const bool in = dx >= 2 && dx < 5 && dy >= 1 && dy < 3;
+                for (uint32_t b = 0; b < pixel_bytes && exact; ++b) {
+                    const uint8_t got =
+                        ms_dst.mapped[dy * pitch + dx * pixel_bytes + b];
+                    const uint8_t want =
+                        in ? ms_src.mapped[(dy - 1 + 2) * pitch +
+                                           (dx - 2 + 1) * pixel_bytes + b]
+                           : 0xCC;
+                    if (got != want) exact = false;
+                }
+            }
+        EXPECT(exact, "same-sample-count MSAA partial image copy exact");
+        if (exact)
+            ::printf("ok   msaa image copy: 4x 8x8 partial region exact, "
+                     "outside untouched\n");
+        ok = ok && exact;
+        destroy_image(ctx, &ms_dst);
+        destroy_image(ctx, &ms_src);
+    }
+
+    // ---- mirrored nearest/linear blits ----------------------------------
+    {
+        Image src{}, dn{}, dl{};
+        bool setup =
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         4, 4, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &src) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         4, 4, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &dn) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         4, 4, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &dl);
+        if (!setup) return false;
+        for (uint32_t y = 0; y < 4; ++y)
+            for (uint32_t x = 0; x < 4; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    src.mapped[(y * 4 + x) * 4 + c] =
+                        static_cast<uint8_t>((x * 31 + y * 47 + c * 11 + 5) & 0xFF);
+        std::memset(dn.mapped, 0xEE, dn.size);
+        std::memset(dl.mapped, 0xEE, dl.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkImageBlit2 rn{};
+        rn.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+        rn.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rn.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        rn.srcOffsets[0] = {0, 0, 0};
+        rn.srcOffsets[1] = {4, 4, 1};
+        rn.dstOffsets[0] = {4, 4, 0};
+        rn.dstOffsets[1] = {0, 0, 1};
+        VkBlitImageInfo2 infn{};
+        infn.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+        infn.srcImage = src.image;
+        infn.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        infn.dstImage = dn.image;
+        infn.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        infn.regionCount = 1;
+        infn.pRegions = &rn;
+        infn.filter = VK_FILTER_NEAREST;
+        vkCmdBlitImage2(ctx.cb, &infn);
+        VkImageBlit2 rl = rn;
+        rl.dstOffsets[0] = {4, 0, 0};
+        rl.dstOffsets[1] = {0, 4, 1};
+        VkBlitImageInfo2 infl = infn;
+        infl.dstImage = dl.image;
+        infl.pRegions = &rl;
+        infl.filter = VK_FILTER_LINEAR;
+        vkCmdBlitImage2(ctx.cb, &infl);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        bool exact = cmd_ok;
+        for (uint32_t y = 0; y < 4 && exact; ++y)
+            for (uint32_t x = 0; x < 4 && exact; ++x)
+                for (uint32_t c = 0; c < 4 && exact; ++c) {
+                    const uint8_t want_xy =
+                        src.mapped[((3 - y) * 4 + (3 - x)) * 4 + c];
+                    const uint8_t want_x =
+                        src.mapped[(y * 4 + (3 - x)) * 4 + c];
+                    if (dn.mapped[(y * 4 + x) * 4 + c] != want_xy) exact = false;
+                    if (dl.mapped[(y * 4 + x) * 4 + c] != want_x) exact = false;
+                }
+        EXPECT(exact, "mirrored nearest/linear blits exact");
+        if (exact)
+            ::printf("ok   blit mirror: nearest xy and linear x 4x4 exact\n");
+        ok = ok && exact;
+        destroy_image(ctx, &dl);
+        destroy_image(ctx, &dn);
+        destroy_image(ctx, &src);
+    }
+    return ok;
+}
+
 // ---------------- resolve image2 -------------------------------------------
 bool test_resolve_image2(Ctx& ctx, uint32_t samples,
                          std::vector<uint8_t>& dump) {
@@ -1241,7 +1556,8 @@ bool test_resolve_image2(Ctx& ctx, uint32_t samples,
         samples == 8 ? VK_SAMPLE_COUNT_8_BIT : VK_SAMPLE_COUNT_4_BIT;
     Image src{}, dst{};
     if (!create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1,
-                      1, 1, sample_bits, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      1, 1, sample_bits,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                       &src) ||
         !create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1,
                       1, 1, VK_SAMPLE_COUNT_1_BIT,
@@ -1323,7 +1639,8 @@ bool test_resolve_partial_formats(Ctx& ctx, std::vector<uint8_t>& dump) {
         Image src{}, dst{};
         if (!create_image(ctx, VK_IMAGE_TYPE_2D, cse.fmt, 8, 8, 1, 1, 1,
                           VK_SAMPLE_COUNT_4_BIT,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, &src) ||
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                          &src) ||
             !create_image(ctx, VK_IMAGE_TYPE_2D, cse.fmt, 8, 8, 1, 1, 1,
                           VK_SAMPLE_COUNT_1_BIT,
                           VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
@@ -1638,6 +1955,7 @@ bool run_positive() {
     ok = test_copy_buffer2(ctx, dump) && ok;
     ok = test_copy_image2(ctx, dump) && ok;
     ok = test_blit_image2(ctx, dump) && ok;
+    ok = test_copy_breadth_extras(ctx) && ok;
     ok = test_resolve_image2(ctx, 4, dump) && ok;
     ok = test_resolve_image2(ctx, 8, dump) && ok;
     ok = test_resolve_partial_formats(ctx, dump) && ok;
@@ -2137,6 +2455,14 @@ bool run_negative() {
             r2.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
             i2b.srcImage = bad_usage_img.image;
             vkCmdCopyImageToBuffer2(ctx.cb, &i2b);
+            // overlapping destination buffer regions stay rejected
+            i2b.srcImage = img2.image;
+            VkBufferImageCopy2 ov[2] = {bc, bc};
+            ov[0].imageExtent = {4, 4, 1};
+            ov[1].imageExtent = {4, 4, 1};
+            i2b.regionCount = 2;
+            i2b.pRegions = ov;
+            vkCmdCopyImageToBuffer2(ctx.cb, &i2b);
         }
         // Image->image negatives.
         {
@@ -2427,9 +2753,9 @@ bool run_negative() {
         info.filter = VK_FILTER_NEAREST;
         VkImageBlit2 reversed = r;
         reversed.dstOffsets[0] = {4, 0, 0};
-        reversed.dstOffsets[1] = {0, 8, 1};
+        reversed.dstOffsets[1] = {4, 8, 1};
         info.pRegions = &reversed;
-        vkCmdBlitImage2(ctx.cb, &info);  // mirrored/reversed
+        vkCmdBlitImage2(ctx.cb, &info);  // zero-width reversed span
         VkImageBlit2 oob = r;
         oob.dstOffsets[0] = {4, 4, 0};
         oob.dstOffsets[1] = {10, 10, 1};
@@ -2471,7 +2797,7 @@ bool run_negative() {
                                            dst.size) == 0;
         EXPECT(untouched, "blit image2 negative matrix left target untouched");
         if (untouched)
-            ::printf("ok   negative blit2: format/filter/3D/reversed/bounds/"
+            ::printf("ok   negative blit2: format/filter/3D/zero-span/bounds/"
                      "overlap/layer/pNext rejected\n");
         any_ok = any_ok && untouched;
         destroy_image(ctx, &compressed_dst);
