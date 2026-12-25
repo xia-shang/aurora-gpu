@@ -1,0 +1,46 @@
+#version 450
+// GLSL.std.450 / SPIR-V op breadth kernel: pack/unpack (unorm/snorm 2x16 and
+// 4x8, half2x16), OpIsNan/OpIsInf vector forms, OpFMod (mod), Fma, Sign, Mix,
+// Step and SmoothStep.  Inputs live in a single storage buffer so the host
+// test can drive deterministic values per invocation.
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B {
+    vec4 fin[32];
+    uvec4 uin[32];
+    uint uout[256];
+    vec4 fout[288];
+} b;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 f = b.fin[i];
+    uvec4 u = b.uin[i];
+
+    b.uout[0 * 32 + i] = packUnorm2x16(f.xy);
+    b.uout[1 * 32 + i] = packSnorm2x16(f.xy);
+    b.uout[2 * 32 + i] = packUnorm4x8(f);
+    b.uout[3 * 32 + i] = packSnorm4x8(f);
+    b.uout[4 * 32 + i] = packHalf2x16(f.zw);
+
+    b.fout[0 * 32 + i] = vec4(unpackUnorm2x16(u.y), 0.0, 0.0);
+    b.fout[1 * 32 + i] = vec4(unpackSnorm2x16(u.y), 0.0, 0.0);
+    b.fout[2 * 32 + i] = unpackUnorm4x8(u.z);
+    b.fout[3 * 32 + i] = unpackSnorm4x8(u.z);
+    b.fout[4 * 32 + i] = vec4(unpackHalf2x16(u.w), 0.0, 0.0);
+
+    float a = float(i) * 0.125 - 1.5;
+    float c = 1.25;
+    b.fout[5 * 32 + i] =
+        vec4(mod(a, c), fma(a, c, 0.25), sign(a), mix(a, c, 0.25));
+    b.fout[6 * 32 + i] =
+        vec4(step(0.5, a), smoothstep(-1.0, 2.0, a), 0.0, 0.0);
+
+    vec4 sp = uintBitsToFloat(u);
+    bvec4 nb = isnan(sp);
+    b.fout[7 * 32 + i] = vec4(nb.x ? 1.0 : 0.0, nb.y ? 1.0 : 0.0,
+                              nb.z ? 1.0 : 0.0, nb.w ? 1.0 : 0.0);
+    bvec4 ib = isinf(sp);
+    b.fout[8 * 32 + i] = vec4(ib.x ? 1.0 : 0.0, ib.y ? 1.0 : 0.0,
+                              ib.z ? 1.0 : 0.0, ib.w ? 1.0 : 0.0);
+}

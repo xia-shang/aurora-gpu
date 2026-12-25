@@ -1,0 +1,48 @@
+#version 450
+// Vector-wide and matrix GLSL.std.450 / SPIR-V breadth: length/distance,
+// normalize/cross/reflect/refract/faceforward, round/roundEven,
+// radians/degrees, inverseSqrt, outerProduct, determinant and matrix inverse.
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B {
+    vec4 a[32];
+    vec4 b[32];
+    vec4 outv[512];
+} buf;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 va = buf.a[i];
+    vec4 vb = buf.b[i];
+    float x = float(i) * 0.125 - 1.5;
+
+    buf.outv[0 * 32 + i] =
+        vec4(length(va), distance(va, vb), round(x), roundEven(x));
+    buf.outv[1 * 32 + i] =
+        vec4(radians(x), degrees(x), inversesqrt(abs(x) + 0.5), 0.0);
+    buf.outv[2 * 32 + i] = vec4(cross(va.xyz, vb.xyz), 0.0);
+    buf.outv[3 * 32 + i] =
+        vec4(reflect(va.xyz, normalize(vb.xyz)), 0.0);
+    buf.outv[4 * 32 + i] =
+        vec4(faceforward(va.xyz, vb.xyz, normalize(va.xyz)), 0.0);
+    buf.outv[5 * 32 + i] =
+        vec4(refract(va.xyz, normalize(vb.xyz), 0.5), 0.0);
+    buf.outv[6 * 32 + i] = vec4(normalize(va.xyz), 0.0);
+    buf.outv[7 * 32 + i] = normalize(va);
+
+    float p = 2.0 + float(i & 1u);
+    mat3 m = mat3(p, 0.1, 0.0,
+                  0.0, 3.0, 0.2,
+                  0.1, 0.0, 4.0);
+    buf.outv[8 * 32 + i] =
+        vec4(determinant(m), transpose(m) * va.xyz);
+    mat3 outm = outerProduct(va.xyz, vb.xyz);
+    buf.outv[12 * 32 + i] = vec4(outm[0], 0.0);
+    buf.outv[13 * 32 + i] = vec4(outm[1], 0.0);
+    buf.outv[14 * 32 + i] = vec4(outm[2], 0.0);
+    mat3 inv = inverse(m);
+    buf.outv[9 * 32 + i] = vec4(inv[0], 0.0);
+    buf.outv[10 * 32 + i] = vec4(inv[1], 0.0);
+    buf.outv[11 * 32 + i] = vec4(inv[2], 0.0);
+    buf.outv[15 * 32 + i] = vec4(0.0);
+}

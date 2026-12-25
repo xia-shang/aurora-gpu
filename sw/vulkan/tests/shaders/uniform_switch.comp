@@ -1,0 +1,21 @@
+#version 450
+// Uniform-buffer selector switch: the UBO load is warp-uniform, so the
+// front-end's uniform-buffer intrinsic must keep OpSwitch on the uniform path.
+layout(local_size_x = 1) in;
+layout(std140, set = 0, binding = 0) uniform U {
+    int sel;
+} u;
+layout(std430, set = 0, binding = 1) buffer O {
+    int outv[1];
+} o;
+
+void main() {
+    int r;
+    switch (u.sel) {
+        case 0: r = 10; break;
+        case 1: r = 20; break;
+        case 2: r = 30; break;
+        default: r = 99; break;
+    }
+    o.outv[0] = r;
+}

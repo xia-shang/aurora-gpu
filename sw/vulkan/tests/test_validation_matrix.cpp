@@ -2247,6 +2247,54 @@ bool test_pipelines(Ctx& ctx) {
         c.pVertexInputState = &vis2;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "zero vertex stride rejected");
+        // A static INSTANCE-rate binding may use stride 0 (all instances
+        // fetch element 0), as used by dEQP shader-library cases.
+        c = gpi;
+        VkVertexInputBindingDescription inst0 = vbind;
+        inst0.inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+        inst0.stride = 0;
+        VkVertexInputAttributeDescription inst_attr[2] = {
+            {0, 0, VK_FORMAT_R32G32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32_SFLOAT, 0}};
+        vis2 = vis;
+        vis2.pVertexBindingDescriptions = &inst0;
+        vis2.pVertexAttributeDescriptions = inst_attr;
+        c.pVertexInputState = &vis2;
+        {
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE,
+                                                    1, &c, nullptr, &p),
+                          VK_SUCCESS,
+                          "instance-rate zero-stride binding accepted");
+            if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        }
+        // 32-bit signed/unsigned integer vertex attribute formats are part of
+        // the bounded vertex-input subset.
+        c = gpi;
+        VkVertexInputAttributeDescription int_attr[2] = {
+            {0, 0, VK_FORMAT_R32G32_SINT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_UINT, 8}};
+        vis2 = vis;
+        vis2.pVertexAttributeDescriptions = int_attr;
+        c.pVertexInputState = &vis2;
+        {
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE,
+                                                    1, &c, nullptr, &p),
+                          VK_SUCCESS,
+                          "integer vertex attribute formats accepted");
+            if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        }
+        // Unsupported narrow integer formats stay loudly rejected.
+        c = gpi;
+        VkVertexInputAttributeDescription bad_int_attr[2] = {
+            {0, 0, VK_FORMAT_R16G16B16A16_SINT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        vis2 = vis;
+        vis2.pVertexAttributeDescriptions = bad_int_attr;
+        c.pVertexInputState = &vis2;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "16-bit integer vertex format rejected");
         c = gpi;
         VkVertexInputAttributeDescription bad_attr[2] = {vattr[0], vattr[1]};
         bad_attr[1].location = 16;

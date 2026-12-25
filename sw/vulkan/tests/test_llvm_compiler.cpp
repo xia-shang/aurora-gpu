@@ -6477,6 +6477,582 @@ void test_compute_pipeline_breadth() {
     }
 }
 
+// Raw SPIR-V module for 32-bit OpFRem: v[2] = OpFRem(v[0], v[1]).
+std::vector<uint8_t> frem_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 22u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 13, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
+    ins(16, {13, 17, 1, 1, 1});         // OpExecutionMode LocalSize 1 1 1
+    ins(71, {4, 6, 4});                 // OpDecorate %arr ArrayStride 4
+    ins(72, {5, 0, 35, 0});             // OpMemberDecorate %block 0 Offset 0
+    ins(71, {12, 34, 0});               // DescriptorSet 0
+    ins(71, {12, 33, 0});               // Binding 0
+    ins(19, {1});                       // void
+    ins(33, {2, 1});                    // function type
+    ins(22, {3, 32});                   // float
+    ins(21, {8, 32, 0});                // uint (access-chain index type)
+    ins(29, {4, 3});                    // runtime array float
+    ins(30, {5, 4});                    // block struct
+    ins(32, {6, 12, 5});                // ptr StorageBuffer block
+    ins(32, {7, 12, 3});                // ptr StorageBuffer float
+    ins(43, {8, 9, 0});                 // constant uint 0
+    ins(43, {8, 10, 1});                // constant uint 1
+    ins(43, {8, 11, 2});                // constant uint 2
+    ins(59, {6, 12, 12});               // OpVariable %buf StorageBuffer
+    ins(54, {1, 13, 0, 2});             // OpFunction main
+    ins(248, {14});                     // OpLabel
+    ins(65, {7, 15, 12, 9, 9});         // %p0 = &v[0]
+    ins(61, {3, 16, 15});               // %a = load %p0
+    ins(65, {7, 17, 12, 9, 10});        // %p1 = &v[1]
+    ins(61, {3, 18, 17});               // %b = load %p1
+    ins(65, {7, 19, 12, 9, 11});        // %p2 = &v[2]
+    ins(140, {3, 20, 16, 18});          // OpFRem %r = %a, %b
+    ins(62, {19, 20});                  // store %p2, %r
+    ins(253, {});                       // OpReturn
+    ins(56, {});                        // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+// Raw SPIR-V module exercising the core float-classification ops
+// OpIsFinite/OpIsNormal/OpSignBitSet on v[0], writing float 0/1 results to
+// v[1..3].
+std::vector<uint8_t> float_class_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 40u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 17, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
+    ins(16, {17, 17, 1, 1, 1});         // LocalSize 1 1 1
+    ins(71, {4, 6, 4});                 // ArrayStride 4
+    ins(72, {5, 0, 35, 0});             // Member 0 Offset 0
+    ins(71, {16, 34, 0});               // DescriptorSet 0
+    ins(71, {16, 33, 0});               // Binding 0
+    ins(19, {1});                       // void
+    ins(33, {2, 1});                    // function type
+    ins(22, {3, 32});                   // float
+    ins(21, {8, 32, 0});                // uint
+    ins(20, {9});                       // bool
+    ins(29, {4, 3});                    // runtime array float
+    ins(30, {5, 4});                    // block struct
+    ins(32, {6, 12, 5});                // ptr StorageBuffer block
+    ins(32, {7, 12, 3});                // ptr StorageBuffer float
+    ins(43, {8, 10, 0});                // uint 0
+    ins(43, {8, 11, 1});                // uint 1
+    ins(43, {8, 12, 2});                // uint 2
+    ins(43, {8, 13, 3});                // uint 3
+    ins(43, {3, 14, 0});                // float 0.0
+    ins(43, {3, 15, 0x3f800000u});      // float 1.0
+    ins(59, {6, 16, 12});               // OpVariable %buf StorageBuffer
+    ins(54, {1, 17, 0, 2});             // OpFunction main
+    ins(248, {18});                     // OpLabel
+    ins(65, {7, 20, 16, 10, 10});       // &v[0]
+    ins(61, {3, 21, 20});               // load x
+    ins(158, {9, 22, 21});              // OpIsFinite
+    ins(159, {9, 23, 21});              // OpIsNormal
+    ins(160, {9, 24, 21});              // OpSignBitSet
+    ins(169, {3, 25, 22, 15, 14});      // select finite ? 1 : 0
+    ins(169, {3, 26, 23, 15, 14});      // select normal ? 1 : 0
+    ins(169, {3, 27, 24, 15, 14});      // select sign ? 1 : 0
+    ins(65, {7, 28, 16, 10, 11});       // &v[1]
+    ins(62, {28, 25});
+    ins(65, {7, 29, 16, 10, 12});       // &v[2]
+    ins(62, {29, 26});
+    ins(65, {7, 30, 16, 10, 13});       // &v[3]
+    ins(62, {30, 27});
+    ins(253, {});
+    ins(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_glsl_ops() {
+    // OpFRem raw SPIR-V path (GLSL has no direct operator for it).
+    {
+        const std::vector<uint8_t> blob = frem_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("OpFRem: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const float cases[][3] = {
+                {5.5f, 2.0f, 1.5f},
+                {-5.5f, 2.0f, -1.5f},
+                {5.5f, -2.0f, 1.5f},
+                {-5.5f, -2.0f, -1.5f},
+            };
+            int bad = 0;
+            for (const auto& c : cases) {
+                std::vector<uint8_t> in(12, 0), out;
+                std::memcpy(in.data(), &c[0], 4);
+                std::memcpy(in.data() + 4, &c[1], 4);
+                CHECK(run_buffer_kernel(lr.result, in, &out, nullptr, 1),
+                      "OpFRem dispatch");
+                float got = 0.0f;
+                if (out.size() >= 12) std::memcpy(&got, out.data() + 8, 4);
+                if (got != c[2]) ++bad;
+            }
+            CHECK(bad == 0,
+                  ("OpFRem mismatches: " + std::to_string(bad)).c_str());
+        }
+    }
+
+    // Core float classification ops on normal, subnormal, zero, inf and NaN.
+    {
+        const std::vector<uint8_t> blob = float_class_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("float_class: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            struct Case {
+                uint32_t bits;
+                float fin, nor, sgn;
+            } cases[] = {
+                {0x3f800000u, 1.0f, 1.0f, 0.0f},   // 1.0 normal
+                {0x00000000u, 1.0f, 0.0f, 0.0f},   // +0
+                {0x80000000u, 1.0f, 0.0f, 1.0f},   // -0
+                {0x00000001u, 1.0f, 0.0f, 0.0f},   // subnormal
+                {0x7f800000u, 0.0f, 0.0f, 0.0f},   // +inf
+                {0xff800000u, 0.0f, 0.0f, 1.0f},   // -inf
+                {0x7fc00000u, 0.0f, 0.0f, 0.0f},   // qNaN
+                {0xbf000000u, 1.0f, 1.0f, 1.0f},   // -0.5 normal
+            };
+            int bad = 0;
+            for (const auto& c : cases) {
+                std::vector<uint8_t> in(16, 0), out;
+                std::memcpy(in.data(), &c.bits, 4);
+                CHECK(run_buffer_kernel(lr.result, in, &out, nullptr, 1),
+                      "float_class dispatch");
+                float got[3] = {0.0f, 0.0f, 0.0f};
+                if (out.size() >= 16) std::memcpy(got, out.data() + 4, 12);
+                if (got[0] != c.fin || got[1] != c.nor || got[2] != c.sgn)
+                    ++bad;
+            }
+            CHECK(bad == 0,
+                  ("float_class mismatches: " + std::to_string(bad)).c_str());
+        }
+    }
+
+    // Uniform-buffer selector load + OpSwitch stays on the uniform path and
+    // executes on the RefBackend.
+    {
+        aurora::LlvmCompileResult us =
+            llvm_compile(shader("uniform_switch.spv"));
+        CHECK(us.result.ok, ("uniform_switch: " + us.result.error).c_str());
+        if (us.result.ok) {
+            CHECK(us.spirv_ir.find("@aurora.uniform_buffer") !=
+                      std::string::npos,
+                  "uniform block lowers through @aurora.uniform_buffer");
+            int bad = 0;
+            const struct { int sel; int want; } cases[] = {
+                {0, 10}, {1, 20}, {2, 30}, {7, 99}};
+            for (const auto& c : cases) {
+                std::vector<uint8_t> in(4, 0), out;
+                std::memcpy(in.data(), &c.sel, 4);
+                CHECK(run_buffer_kernel(us.result, in, &out, nullptr, 1),
+                      "uniform switch dispatch");
+                int got = -1;
+                if (out.size() >= 4) std::memcpy(&got, out.data(), 4);
+                if (got != c.want) ++bad;
+            }
+            CHECK(bad == 0,
+                  ("uniform switch mismatches: " + std::to_string(bad)).c_str());
+        }
+    }
+
+    // Full GLSL op breadth kernel: pack/unpack, isnan/isinf, mod/fma/sign/
+    // mix/step/smoothstep.
+    aurora::LlvmCompileResult ops = llvm_compile(shader("glsl_ops.spv"));
+    CHECK(ops.result.ok, ("glsl_ops: " + ops.result.error).c_str());
+    if (!ops.result.ok) return;
+    {
+        auto clampf = [](float x, float lo, float hi) {
+            return x < lo ? lo : (x > hi ? hi : x);
+        };
+        auto round_away = [](float x) -> int32_t {
+            return x >= 0.0f ? static_cast<int32_t>(x + 0.5f)
+                             : static_cast<int32_t>(x - 0.5f);
+        };
+        auto pack_unorm = [&](float x, float scale) -> uint32_t {
+            const float c = clampf(x, 0.0f, 1.0f) * scale;
+            return static_cast<uint32_t>(clampf(c + 0.5f, 0.0f, scale));
+        };
+        auto pack_snorm = [&](float x, float scale) -> uint32_t {
+            const float c = clampf(x, -1.0f, 1.0f) * scale;
+            return static_cast<uint32_t>(round_away(c)) & 0xFFFFu;
+        };
+        auto half_bits = [](float v) -> uint16_t {
+            if (v == -1.0f) return 0xBC00u;
+            if (v == -0.5f) return 0xB800u;
+            if (v == 0.0f) return 0x0000u;
+            if (v == 0.5f) return 0x3800u;
+            if (v == 1.0f) return 0x3C00u;
+            if (v == 2.0f) return 0x4000u;
+            return 0xFFFFu;
+        };
+        auto half_value = [](uint16_t h) -> float {
+            if (h == 0xBC00u) return -1.0f;
+            if (h == 0xB800u) return -0.5f;
+            if (h == 0x0000u) return 0.0f;
+            if (h == 0x3800u) return 0.5f;
+            if (h == 0x3C00u) return 1.0f;
+            if (h == 0x4000u) return 2.0f;
+            return 0.0f;
+        };
+        const float fvals[5] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
+        const uint32_t spats[6] = {0x7FC00000u, 0x7F800000u, 0xFF800000u,
+                                   0x3F800000u, 0x00000000u, 0x7FC00001u};
+        const uint16_t hvals[6] = {0x0000u, 0x3800u, 0xB800u,
+                                   0x3C00u, 0xBC00u, 0x4000u};
+        const size_t buf_size = 8192;
+        std::vector<uint8_t> in(buf_size, 0);
+        uint32_t uin[32][4]{};
+        for (uint32_t i = 0; i < 32; ++i) {
+            float f[4];
+            for (int j = 0; j < 4; ++j) {
+                f[j] = fvals[(i + j) % 5];
+                std::memcpy(in.data() + i * 16 + j * 4, &f[j], 4);
+            }
+            uin[i][0] = spats[i % 6];
+            uin[i][1] = 0x7FFF8000u ^ (i * 0x01010101u);
+            uin[i][2] = 0x80007FFFu ^ (i * 0x00010001u);
+            const uint16_t lo = hvals[i % 6];
+            const uint16_t hi = hvals[(i + 2) % 6];
+            uin[i][3] = (static_cast<uint32_t>(hi) << 16) | lo;
+            std::memcpy(in.data() + 512 + i * 16, uin[i], 16);
+        }
+        std::vector<uint8_t> out;
+        uint64_t insns = 0;
+        CHECK(run_buffer_kernel(ops.result, in, &out, &insns, 1),
+              "glsl_ops dispatch");
+        if (out.size() < buf_size) return;
+        auto read_u32 = [&](size_t off) {
+            uint32_t v = 0;
+            std::memcpy(&v, out.data() + off, 4);
+            return v;
+        };
+        auto read_f32 = [&](size_t off) {
+            float v = 0.0f;
+            std::memcpy(&v, out.data() + off, 4);
+            return v;
+        };
+        auto close = [](float a, float b, float eps) {
+            return std::fabs(a - b) <= eps;
+        };
+        int bad = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const float f[4] = {fvals[(i + 0) % 5], fvals[(i + 1) % 5],
+                                fvals[(i + 2) % 5], fvals[(i + 3) % 5]};
+            const uint32_t hi = uin[i][1] >> 16, lo = uin[i][1] & 0xFFFFu;
+            // Packed uint outputs.
+            const uint32_t unorm2 =
+                pack_unorm(f[0], 65535.0f) |
+                (pack_unorm(f[1], 65535.0f) << 16);
+            const uint32_t snorm2 =
+                pack_snorm(f[0], 32767.0f) |
+                (pack_snorm(f[1], 32767.0f) << 16);
+            uint32_t unorm4 = 0, snorm4 = 0;
+            for (int c = 0; c < 4; ++c) {
+                unorm4 |= pack_unorm(f[c], 255.0f) << (8 * c);
+                snorm4 |= (pack_snorm(f[c], 127.0f) & 0xFFu) << (8 * c);
+            }
+            const uint32_t halfp =
+                static_cast<uint32_t>(half_bits(f[2])) |
+                (static_cast<uint32_t>(half_bits(f[3])) << 16);
+            const uint32_t exp_u[5] = {unorm2, snorm2, unorm4, snorm4, halfp};
+            for (int k = 0; k < 5; ++k) {
+                const uint32_t got =
+                    read_u32(1024 + (static_cast<uint32_t>(k) * 32 + i) * 4);
+                if (got != exp_u[k]) ++bad;
+            }
+            auto read_fout = [&](int k, int c) {
+                return read_f32(2048 + (static_cast<size_t>(k) * 32 + i) * 16 +
+                                static_cast<size_t>(c) * 4);
+            };
+            // Unpack outputs.
+            if (!close(read_fout(0, 0), lo / 65535.0f, 1e-6f) ||
+                !close(read_fout(0, 1), hi / 65535.0f, 1e-6f)) ++bad;
+            auto snorm_val = [&](uint32_t bits16) {
+                int16_t sv = static_cast<int16_t>(bits16 & 0xFFFFu);
+                return clampf(sv / 32767.0f, -1.0f, 1.0f);
+            };
+            if (!close(read_fout(1, 0), snorm_val(lo), 1e-6f) ||
+                !close(read_fout(1, 1), snorm_val(hi), 1e-6f)) ++bad;
+            const uint32_t uz = uin[i][2];
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t byte = (uz >> (8 * c)) & 0xFFu;
+                const float eu = byte / 255.0f;
+                const float es =
+                    clampf(static_cast<int8_t>(byte) / 127.0f, -1.0f, 1.0f);
+                if (!close(read_fout(2, c), eu, 1e-6f)) ++bad;
+                if (!close(read_fout(3, c), es, 1e-6f)) ++bad;
+            }
+            const uint32_t uw = uin[i][3];
+            if (!close(read_fout(4, 0), half_value(uw & 0xFFFFu), 0.0f) ||
+                !close(read_fout(4, 1), half_value(uw >> 16), 0.0f)) ++bad;
+            const float a = static_cast<float>(i) * 0.125f - 1.5f;
+            const float c = 1.25f;
+            const float e_mod = a - c * std::floor(a / c);
+            if (!close(read_fout(5, 0), e_mod, 1e-5f) ||
+                !close(read_fout(5, 1), std::fma(a, c, 0.25f), 1e-5f) ||
+                !close(read_fout(5, 2), (a > 0.0f ? 1.0f : (a < 0.0f ? -1.0f : 0.0f)), 0.0f) ||
+                !close(read_fout(5, 3), a * 0.75f + c * 0.25f, 1e-5f)) ++bad;
+            const float e_step = a >= 0.5f ? 1.0f : 0.0f;
+            const float t = clampf((a + 1.0f) / 3.0f, 0.0f, 1.0f);
+            const float e_smooth = t * t * (3.0f - 2.0f * t);
+            if (!close(read_fout(6, 0), e_step, 0.0f) ||
+                !close(read_fout(6, 1), e_smooth, 1e-5f)) ++bad;
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t bits = uin[i][c];
+                const bool isnan = (bits & 0x7F800000u) == 0x7F800000u &&
+                                   (bits & 0x007FFFFFu) != 0;
+                const bool isinf = (bits & 0x7FFFFFFFu) == 0x7F800000u;
+                if (!close(read_fout(7, c), isnan ? 1.0f : 0.0f, 0.0f))
+                    ++bad;
+                if (!close(read_fout(8, c), isinf ? 1.0f : 0.0f, 0.0f))
+                    ++bad;
+            }
+        }
+        CHECK(bad == 0,
+              ("glsl_ops mismatches: " + std::to_string(bad)).c_str());
+        std::printf("  glsl_ops/LLVM: %zu AISA words, %llu warp "
+                    "instructions, pack/unpack+isnan+isinf+math ok\n",
+                    ops.result.code.size(),
+                    static_cast<unsigned long long>(insns));
+    }
+}
+
+void test_glsl_vector_ops() {
+    aurora::LlvmCompileResult lr =
+        llvm_compile(shader("glsl_vector_ops.spv"));
+    CHECK(lr.result.ok, ("glsl_vector_ops: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    const size_t kBuf = 12288;
+    std::vector<uint8_t> in(kBuf, 0);
+    float av[32][4]{};
+    float bv[32][4]{};
+    for (uint32_t i = 0; i < 32; ++i) {
+        av[i][0] = 0.5f + static_cast<float>(i % 4) * 0.5f;
+        av[i][1] = 0.25f + static_cast<float>(i % 3) * 0.25f;
+        av[i][2] = 0.75f;
+        av[i][3] = 1.0f;
+        bv[i][0] = 1.0f;
+        bv[i][1] = 0.5f;
+        bv[i][2] = 0.25f + static_cast<float>(i % 3) * 0.25f;
+        bv[i][3] = 1.0f;
+        std::memcpy(in.data() + i * 16, av[i], 16);
+        std::memcpy(in.data() + 512 + i * 16, bv[i], 16);
+    }
+    std::vector<uint8_t> out;
+    uint64_t insns = 0;
+    CHECK(run_buffer_kernel(lr.result, in, &out, &insns, 1),
+          "glsl_vector_ops dispatch");
+    if (out.size() < kBuf) return;
+    auto fo = [&](int block, uint32_t lane, int comp) {
+        float v = 0.0f;
+        std::memcpy(&v,
+                    out.data() + 1024 +
+                        (static_cast<size_t>(block) * 32 + lane) * 16 +
+                        static_cast<size_t>(comp) * 4,
+                    4);
+        return v;
+    };
+    auto close = [](float a, float b, float eps) {
+        return std::fabs(a - b) <= eps;
+    };
+    int bad = 0;
+    int bad_blocks[16] = {};
+    auto ck = [&](int block, float got, float want, float eps,
+                  uint32_t lane) {
+        if (close(got, want, eps)) return;
+        ++bad;
+        ++bad_blocks[block];
+        if (bad <= 8)
+            std::fprintf(stderr,
+                         "glsl_vector_ops mismatch lane %u block %d got "
+                         "%.9g want %.9g\n",
+                         lane, block, got, want);
+    };
+    const float pi = 3.14159265358979323846f;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const float* va = av[i];
+        const float* vb = bv[i];
+        float la = 0.0f, lb = 0.0f, dist = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            la += va[c] * va[c];
+            lb += vb[c] * vb[c];
+            const float d = va[c] - vb[c];
+            dist += d * d;
+        }
+        la = std::sqrt(la);
+        lb = std::sqrt(lb);
+        dist = std::sqrt(dist);
+        const float x = static_cast<float>(i) * 0.125f - 1.5f;
+        const float rnd = std::round(x);
+        const float fl = std::floor(x);
+        const float frac = x - fl;
+        const int fli = static_cast<int>(fl);
+        const float re = (frac > 0.5f ||
+                          (frac == 0.5f && (fli % 2) != 0))
+                             ? fl + 1.0f
+                             : fl;
+        ck(0, fo(0, i, 0), la, 1e-4f, i);
+        ck(0, fo(0, i, 1), dist, 1e-4f, i);
+        ck(0, fo(0, i, 2), rnd, 0.0f, i);
+        ck(0, fo(0, i, 3), re, 0.0f, i);
+        ck(1, fo(1, i, 0), x * (pi / 180.0f), 1e-5f, i);
+        ck(1, fo(1, i, 1), x * (180.0f / pi), 1e-4f, i);
+        ck(1, fo(1, i, 2), 1.0f / std::sqrt(std::fabs(x) + 0.5f), 1e-4f,
+           i);
+        const float cr[3] = {
+            va[1] * vb[2] - va[2] * vb[1],
+            va[2] * vb[0] - va[0] * vb[2],
+            va[0] * vb[1] - va[1] * vb[0]};
+        for (int c = 0; c < 3; ++c)
+            ck(2, fo(2, i, c), cr[c], 1e-5f, i);
+        const float la3 =
+            std::sqrt(va[0] * va[0] + va[1] * va[1] + va[2] * va[2]);
+        const float lb3 =
+            std::sqrt(vb[0] * vb[0] + vb[1] * vb[1] + vb[2] * vb[2]);
+        float nb[3] = {vb[0] / lb3, vb[1] / lb3, vb[2] / lb3};
+        float na[3] = {va[0] / la3, va[1] / la3, va[2] / la3};
+        const float dn = nb[0] * va[0] + nb[1] * va[1] + nb[2] * va[2];
+        for (int c = 0; c < 3; ++c) {
+            const float refl = va[c] - 2.0f * dn * nb[c];
+            ck(3, fo(3, i, c), refl, 1e-4f, i);
+            const float ff =
+                (na[0] * vb[0] + na[1] * vb[1] + na[2] * vb[2]) < 0.0f
+                    ? va[c]
+                    : -va[c];
+            ck(4, fo(4, i, c), ff, 1e-5f, i);
+            const float eta = 0.5f;
+            const float dnn = nb[0] * va[0] + nb[1] * va[1] +
+                              nb[2] * va[2];
+            const float k = 1.0f - eta * eta * (1.0f - dnn * dnn);
+            const float refr =
+                k < 0.0f
+                    ? 0.0f
+                    : eta * va[c] -
+                          (eta * dnn + std::sqrt(k)) * nb[c];
+            ck(5, fo(5, i, c), refr, 1e-4f, i);
+            ck(6, fo(6, i, c), na[c], 1e-4f, i);
+        }
+        for (int c = 0; c < 4; ++c)
+            ck(7, fo(7, i, c), va[c] / la, 1e-4f, i);
+
+        const float p = 2.0f + static_cast<float>(i & 1u);
+        const float M[3][3] = {
+            {p, 0.0f, 0.1f}, {0.1f, 3.0f, 0.0f}, {0.0f, 0.2f, 4.0f}};
+        const float det = M[0][0] * (M[1][1] * M[2][2] - M[1][2] * M[2][1]) -
+                          M[0][1] * (M[1][0] * M[2][2] - M[1][2] * M[2][0]) +
+                          M[0][2] * (M[1][0] * M[2][1] - M[1][1] * M[2][0]);
+        ck(8, fo(8, i, 0), det, 1e-4f, i);
+        for (int r = 0; r < 3; ++r) {
+            const float tv = M[0][r] * va[0] + M[1][r] * va[1] +
+                             M[2][r] * va[2];
+            ck(8, fo(8, i, 1 + r), tv, 1e-4f, i);
+        }
+        float inv[3][3];
+        inv[0][0] = (M[1][1] * M[2][2] - M[1][2] * M[2][1]) / det;
+        inv[0][1] = (M[0][2] * M[2][1] - M[0][1] * M[2][2]) / det;
+        inv[0][2] = (M[0][1] * M[1][2] - M[0][2] * M[1][1]) / det;
+        inv[1][0] = (M[1][2] * M[2][0] - M[1][0] * M[2][2]) / det;
+        inv[1][1] = (M[0][0] * M[2][2] - M[0][2] * M[2][0]) / det;
+        inv[1][2] = (M[0][2] * M[1][0] - M[0][0] * M[1][2]) / det;
+        inv[2][0] = (M[1][0] * M[2][1] - M[1][1] * M[2][0]) / det;
+        inv[2][1] = (M[0][1] * M[2][0] - M[0][0] * M[2][1]) / det;
+        inv[2][2] = (M[0][0] * M[1][1] - M[0][1] * M[1][0]) / det;
+        for (int c = 0; c < 3; ++c) {
+            for (int r = 0; r < 3; ++r)
+                ck(9 + c, fo(9 + c, i, r), inv[r][c], 1e-4f, i);
+            for (int r = 0; r < 3; ++r)
+                ck(12 + c, fo(12 + c, i, r), va[r] * vb[c], 1e-5f, i);
+        }
+    }
+    if (bad) {
+        std::fprintf(stderr, "glsl_vector_ops bad blocks:");
+        for (int b = 0; b < 16; ++b)
+            if (bad_blocks[b]) std::fprintf(stderr, " %d:%d", b, bad_blocks[b]);
+        std::fprintf(stderr, "\n");
+    }
+    CHECK(bad == 0,
+          ("glsl_vector_ops mismatches: " + std::to_string(bad)).c_str());
+    std::printf("  glsl_vector_ops/LLVM: %zu AISA words, %llu warp "
+                "instructions, vector/matrix ops ok\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+    aurora::LlvmCompileResult rops =
+        llvm_compile(shader("glsl_rtl_ops.spv"));
+    CHECK(rops.result.ok, ("glsl_rtl_ops: " + rops.result.error).c_str());
+    if (rops.result.ok)
+        CHECK(rops.result.listing.find("FFMA") != std::string::npos &&
+                  rops.result.listing.find("FMIN") != std::string::npos,
+              "glsl_rtl_ops lowers RTL-supported FP ops");
+}
+
+void test_glsl_vec_index() {
+    aurora::LlvmCompileResult lr = llvm_compile(shader("glsl_vec_index.spv"));
+    CHECK(lr.result.ok, ("glsl_vec_index: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    const size_t kBuf = 4096;
+    std::vector<uint8_t> in(kBuf, 0);
+    float av[32][4]{}, bv[32][4]{};
+    for (uint32_t i = 0; i < 32; ++i) {
+        av[i][0] = 0.5f + static_cast<float>(i % 4) * 0.5f;
+        av[i][1] = 0.25f + static_cast<float>(i % 3) * 0.25f;
+        av[i][2] = 0.75f;
+        av[i][3] = 1.0f;
+        bv[i][0] = 1.0f;
+        bv[i][1] = 0.5f;
+        bv[i][2] = 0.25f + static_cast<float>(i % 3) * 0.25f;
+        bv[i][3] = 1.0f;
+        std::memcpy(in.data() + i * 16, av[i], 16);
+        std::memcpy(in.data() + 512 + i * 16, bv[i], 16);
+        const int32_t idx = static_cast<int32_t>((i % 7) - 3);
+        std::memcpy(in.data() + 1024 + i * 16, &idx, 4);
+    }
+    std::vector<uint8_t> out;
+    CHECK(run_buffer_kernel(lr.result, in, &out, nullptr, 1),
+          "glsl_vec_index dispatch");
+    if (out.size() < kBuf) return;
+    auto fo = [&](size_t base, uint32_t lane, int comp) {
+        float v = 0.0f;
+        std::memcpy(&v, out.data() + base + lane * 16 + comp * 4, 4);
+        return v;
+    };
+    auto close = [](float a, float b) { return std::fabs(a - b) <= 1e-5f; };
+    int bad = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const int idx = static_cast<int32_t>((i % 7) - 3);
+        const uint32_t k = static_cast<uint32_t>(idx) & 3u;
+        float ev[4], ew[4];
+        std::memcpy(ev, av[i], 16);
+        std::memcpy(ew, bv[i], 16);
+        ev[k] = ev[k] + static_cast<float>(k) + 1.0f;
+        ew[k] = ew[k] + 2.0f;
+        for (int c = 0; c < 4; ++c) {
+            if (!close(fo(1536, i, c), ev[c])) ++bad;
+            if (!close(fo(2048, i, c), ew[c])) ++bad;
+        }
+        if (!close(fo(2560, i, 0), av[i][k] + bv[i][k])) ++bad;
+    }
+    CHECK(bad == 0,
+          ("glsl_vec_index mismatches: " + std::to_string(bad)).c_str());
+    std::printf("  glsl_vec_index/LLVM: %zu AISA words, dynamic vector "
+                "component indexing ok\n",
+                lr.result.code.size());
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -6532,6 +7108,9 @@ int main() {
     test_bda_ptr_ops();
     test_cache_policy_metadata();
     test_compute_pipeline_breadth();
+    test_glsl_ops();
+    test_glsl_vector_ops();
+    test_glsl_vec_index();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

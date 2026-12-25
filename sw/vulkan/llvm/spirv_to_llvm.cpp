@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -107,6 +108,8 @@ enum SpvOp : uint16_t {
     OpImageQuerySamples = 107,
     OpDecorate = 71,
     OpMemberDecorate = 72,
+    OpVectorExtractDynamic = 77,
+    OpVectorInsertDynamic = 78,
     OpVectorShuffle = 79,
     OpCompositeConstruct = 80,
     OpCompositeExtract = 81,
@@ -137,12 +140,18 @@ enum SpvOp : uint16_t {
     OpSRem = 138,
     OpSMod = 139,
     OpFRem = 140,
+    OpFMod = 141,
     OpLogicalEqual = 164,
     OpLogicalNotEqual = 165,
     OpLogicalOr = 166,
     OpLogicalAnd = 167,
     OpAll = 154,
     OpAny = 155,
+    OpIsNan = 156,
+    OpIsInf = 157,
+    OpIsFinite = 158,
+    OpIsNormal = 159,
+    OpSignBitSet = 160,
     OpLogicalNot = 168,
     OpSelect = 169,
     OpIEqual = 170,
@@ -156,11 +165,17 @@ enum SpvOp : uint16_t {
     OpULessThanEqual = 178,
     OpSLessThanEqual = 179,
     OpFOrdEqual = 180,
+    OpFUnordEqual = 181,
     OpFOrdNotEqual = 182,
+    OpFUnordNotEqual = 183,
     OpFOrdLessThan = 184,
+    OpFUnordLessThan = 185,
     OpFOrdGreaterThan = 186,
+    OpFUnordGreaterThan = 187,
     OpFOrdLessThanEqual = 188,
+    OpFUnordLessThanEqual = 189,
     OpFOrdGreaterThanEqual = 190,
+    OpFUnordGreaterThanEqual = 191,
     OpIAddCarry = 149,
     OpISubBorrow = 150,
     OpUMulExtended = 151,
@@ -188,6 +203,7 @@ enum SpvOp : uint16_t {
     OpDPdyCoarse = 214,
     OpFwidthCoarse = 215,
     OpVectorTimesScalar = 142,
+    OpOuterProduct = 147,
     OpMatrixTimesScalar = 143,
     OpVectorTimesMatrix = 144,
     OpMatrixTimesVector = 145,
@@ -331,14 +347,22 @@ enum SpvBuiltIn : uint32_t {
 
 // GLSL.std.450 extended-instruction opcodes used by the supported subset.
 enum GlslStd450 : uint32_t {
+    GlslRound = 1,
+    GlslRoundEven = 2,
     GlslTrunc = 3,
     GlslFAbs = 4,
     GlslSAbs = 5,
+    GlslFSign = 6,
     GlslSSign = 7,
     GlslFloor = 8,
     GlslCeil = 9,
     GlslFract = 10,
+    GlslRadians = 11,
+    GlslDegrees = 12,
     GlslSqrt = 31,
+    GlslInverseSqrt = 32,
+    GlslDeterminant = 33,
+    GlslMatrixInverse = 34,
     GlslFMin = 37,
     GlslUMin = 38,
     GlslSMin = 39,
@@ -348,6 +372,27 @@ enum GlslStd450 : uint32_t {
     GlslFClamp = 43,
     GlslUClamp = 44,
     GlslSClamp = 45,
+    GlslFMix = 46,
+    GlslStep = 48,
+    GlslSmoothStep = 49,
+    GlslFma = 50,
+    GlslPackSnorm4x8 = 54,
+    GlslPackUnorm4x8 = 55,
+    GlslPackSnorm2x16 = 56,
+    GlslPackUnorm2x16 = 57,
+    GlslPackHalf2x16 = 58,
+    GlslUnpackSnorm2x16 = 60,
+    GlslUnpackUnorm2x16 = 61,
+    GlslUnpackHalf2x16 = 62,
+    GlslUnpackSnorm4x8 = 63,
+    GlslUnpackUnorm4x8 = 64,
+    GlslLength = 66,
+    GlslDistance = 67,
+    GlslCross = 68,
+    GlslNormalize = 69,
+    GlslFaceForward = 70,
+    GlslReflect = 71,
+    GlslRefract = 72,
     GlslFindILsb = 73,
     GlslFindSMsb = 74,
     GlslFindUMsb = 75,
@@ -626,6 +671,12 @@ struct Ptr {
     // list of scalar allocas; `scalar_element` is the flattened element index.
     std::vector<std::string> scalars;
     uint32_t scalar_element = 0;
+    // Dynamic vector-component indexing of Function-storage aggregates:
+    // the selected per-component alloca is resolved with a select chain.
+    bool dynamic_scalar = false;
+    std::string dynamic_index;
+    uint32_t dynamic_count = 0;
+    uint32_t dynamic_base = 0;
     // This pointer came from a vector/matrix helper parameter.  Reads are
     // fine; writes would only update the caller's copy, so they are rejected.
     bool helper_aggregate = false;
@@ -3206,7 +3257,9 @@ private:
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
                  "declare ptr @aurora.buffer(i32)",
+                 "declare ptr @aurora.uniform_buffer(i32)",
                  "declare ptr @aurora.buffer_array(i32, i32, i32)",
+                 "declare ptr @aurora.uniform_buffer_array(i32, i32, i32)",
                  "declare ptr @aurora.shared(i32)",
                  "declare ptr @aurora.stage_in(i32)",
                  "declare ptr @aurora.stage_out(i32)",
@@ -3336,6 +3389,7 @@ private:
                  "declare ptr @aurora.null_store_ptr()",
                  "declare float @aurora.fabs(float)",
                  "declare float @aurora.fsqrt(float)",
+                 "declare float @aurora.ffma(float, float, float)",
                  "declare float @aurora.fmin(float, float)",
                  "declare float @aurora.fmax(float, float)",
                  "declare float @aurora.ftrunc(float)",
@@ -3524,6 +3578,32 @@ private:
                     break;
                 case StoragePrivate: {
                     p.space = Ptr::Space::Function;
+                    if (pt->kind == Type::Vector ||
+                        pt->kind == Type::Matrix) {
+                        const Type* st = scalar_of(pt);
+                        const std::string sty =
+                            st ? promoted_ty(*st) : "";
+                        if (sty.empty() || sty == "ptr")
+                            return fail(error,
+                                        "unsupported private variable type");
+                        const uint32_t n = value_scalars(pt);
+                        std::vector<std::string> slots;
+                        slots.reserve(n);
+                        for (uint32_t k = 0; k < n; ++k) {
+                            const std::string name =
+                                "%priv" + std::to_string(kv.first) + "_" +
+                                std::to_string(k);
+                            slots.push_back(name);
+                            os_ << "  " << name << " = alloca " << sty
+                                << ", align " << align_of(sty) << "\n";
+                            os_ << "  store " << sty << " "
+                                << zero_literal(sty) << ", ptr " << name
+                                << ", align " << align_of(sty) << "\n";
+                        }
+                        aggregate_slots_[kv.first] = std::move(slots);
+                        p.scalars = aggregate_slots_[kv.first];
+                        break;
+                    }
                     const std::string ty = promoted_ty(*pt);
                     if (ty.empty() || ty == "ptr")
                         return fail(error,
@@ -3642,7 +3722,10 @@ private:
             case OpCompositeConstruct:
             case OpCompositeExtract:
             case OpVectorShuffle:
+            case OpVectorExtractDynamic:
+            case OpVectorInsertDynamic:
             case OpTranspose:
+            case OpOuterProduct:
             case OpMatrixTimesScalar:
             case OpMatrixTimesVector:
             case OpVectorTimesMatrix:
@@ -3663,9 +3746,15 @@ private:
             case OpUGreaterThanEqual: case OpSGreaterThanEqual:
             case OpULessThan: case OpSLessThan:
             case OpULessThanEqual: case OpSLessThanEqual:
-            case OpFOrdEqual: case OpFOrdNotEqual: case OpFOrdLessThan:
-            case OpFOrdGreaterThan: case OpFOrdLessThanEqual:
-            case OpFOrdGreaterThanEqual:
+            case OpFOrdEqual: case OpFUnordEqual:
+            case OpFOrdNotEqual: case OpFUnordNotEqual:
+            case OpFOrdLessThan: case OpFUnordLessThan:
+            case OpFOrdGreaterThan: case OpFUnordGreaterThan:
+            case OpFOrdLessThanEqual: case OpFUnordLessThanEqual:
+            case OpFOrdGreaterThanEqual: case OpFUnordGreaterThanEqual:
+            case OpIsNan: case OpIsInf: case OpIsFinite:
+            case OpIsNormal: case OpSignBitSet:
+            case OpFMod:
             case OpNot: case OpSNegate: case OpFNegate:
             case OpBitFieldInsert: case OpBitFieldSExtract:
             case OpBitFieldUExtract: case OpBitReverse: case OpBitCount:
@@ -3949,7 +4038,10 @@ private:
         if (p->space == Ptr::Space::Storage) {
             auto it = buffer_slots_.find(p->var_id);
             if (it != buffer_slots_.end()) {
-                p->llvm = tmp_expr("call ptr @aurora.buffer(i32 " +
+                const char* fn = p->storage == StorageUniform
+                                     ? "aurora.uniform_buffer"
+                                     : "aurora.buffer";
+                p->llvm = tmp_expr(std::string("call ptr @") + fn + "(i32 " +
                                    std::to_string(it->second) + ")");
                 p->base_llvm = p->llvm;
                 if (opts_.robust_buffer_access) {
@@ -4222,8 +4314,11 @@ private:
                 if (sit == buffer_slots_.end())
                     return fail(error,
                                 "descriptor array has no constant-bank slot");
+                const char* array_fn = p.storage == StorageUniform
+                                           ? "aurora.uniform_buffer_array"
+                                           : "aurora.buffer_array";
                 p.llvm = tmp_expr(
-                    "call ptr @aurora.buffer_array(i32 " +
+                    std::string("call ptr @") + array_fn + "(i32 " +
                     std::to_string(sit->second) + ", " + idx.ty + " " +
                     idx.text + ", i32 " +
                     std::to_string(p.descriptor_count) + ")");
@@ -4369,10 +4464,57 @@ private:
             }
             if (cur->kind == Type::Vector) {
                 uint32_t idx = 0;
-                if (!constant_u32(idx_id, &idx))
+                if (!constant_u32(idx_id, &idx)) {
+                    if (!p.scalars.empty()) {
+                        if (p.dynamic_scalar)
+                            return fail(error,
+                                        "nested dynamic vector component "
+                                        "indexing is not supported");
+                        if (p.space != Ptr::Space::Function)
+                            return fail(error,
+                                        "dynamic vector component indexing "
+                                        "of an aggregate is only supported "
+                                        "for Function storage");
+                        Emitted ie;
+                        if (!operand(idx_id, &ie, error)) return false;
+                        if (ie.is_vector() ||
+                            (ie.ty != "i32" && ie.ty != "i64"))
+                            return fail(error,
+                                        "vector component index must be a "
+                                        "32/64-bit integer");
+                        p.dynamic_scalar = true;
+                        p.dynamic_index =
+                            ie.ty == "i64"
+                                ? tmp_expr("trunc i64 " + ie.text +
+                                           " to i32")
+                                : ie.text;
+                        p.dynamic_count = cur->count;
+                        p.dynamic_base = p.scalar_element;
+                        p.cur_type = cur->elem;
+                        continue;
+                    }
+                    if (p.space == Ptr::Space::Push ||
+                        p.space == Ptr::Space::InputBuiltin ||
+                        p.space == Ptr::Space::Coop ||
+                        p.space == Ptr::Space::SampledImage ||
+                        p.space == Ptr::Space::StorageImage)
+                        return fail(error,
+                                    "dynamic vector component indexing is "
+                                    "not supported for this storage class");
+                    const uint32_t stride = size_bytes(cur->elem);
+                    if (stride == 0)
+                        return fail(error,
+                                    "vector component stride is unknown");
+                    if ((stride % 16) != 0) p.aligned16 = false;
+                    if (!append_dynamic_index(&p, idx_id, stride, error))
+                        return false;
+                    p.cur_type = cur->elem;
+                    continue;
+                }
+                if (p.dynamic_scalar)
                     return fail(error,
-                                "dynamic vector component indexing is not "
-                                "supported");
+                                "constant vector component indexing after a "
+                                "dynamic component is not supported");
                 if (idx >= cur->count)
                     return fail(error, "vector component out of range");
                 if (p.space == Ptr::Space::InputBuiltin)
@@ -5986,6 +6128,33 @@ private:
             return true;
         }
         if (!p.scalars.empty()) {
+            if (p.dynamic_scalar) {
+                if (p.dynamic_count == 0 ||
+                    p.dynamic_base + p.dynamic_count > p.scalars.size())
+                    return fail(error,
+                                "dynamic vector load range is out of bounds");
+                Emitted cur;
+                if (!load_slot(p, p.dynamic_base, result_type, &cur, error))
+                    return false;
+                for (uint32_t k = 1; k < p.dynamic_count; ++k) {
+                    Emitted part;
+                    if (!load_slot(p, p.dynamic_base + k, result_type, &part,
+                                   error))
+                        return false;
+                    const std::string eq = tmp_expr(
+                        "icmp eq i32 " + p.dynamic_index + ", " +
+                        std::to_string(k));
+                    Emitted sel;
+                    sel.ty = cur.ty;
+                    sel.uniform = false;
+                    sel.text = tmp_expr("select i1 " + eq + ", " + part.ty +
+                                        " " + part.text + ", " + cur.ty +
+                                        " " + cur.text);
+                    cur = sel;
+                }
+                values_[result_id] = cur;
+                return true;
+            }
             Emitted e;
             if (!load_slot(p, p.scalar_element, result_type, &e, error))
                 return false;
@@ -6312,8 +6481,34 @@ private:
             }
             return true;
         }
-        if (!p.scalars.empty())
+        if (!p.scalars.empty()) {
+            if (p.dynamic_scalar) {
+                if (p.dynamic_count == 0 ||
+                    p.dynamic_base + p.dynamic_count > p.scalars.size())
+                    return fail(error,
+                                "dynamic vector store range is out of bounds");
+                for (uint32_t k = 0; k < p.dynamic_count; ++k) {
+                    Emitted old;
+                    if (!load_slot(p, p.dynamic_base + k, p.cur_type, &old,
+                                   error))
+                        return false;
+                    const std::string eq = tmp_expr(
+                        "icmp eq i32 " + p.dynamic_index + ", " +
+                        std::to_string(k));
+                    Emitted sel;
+                    sel.ty = old.ty;
+                    sel.uniform = false;
+                    sel.text = tmp_expr("select i1 " + eq + ", " + v.ty +
+                                        " " + v.text + ", " + old.ty + " " +
+                                        old.text);
+                    if (!store_slot(p, p.dynamic_base + k, p.cur_type, sel,
+                                    error))
+                        return false;
+                }
+                return true;
+            }
             return store_slot(p, p.scalar_element, p.cur_type, v, error);
+        }
         return store_scalar(p, p.cur_type, v, error);
     }
 
@@ -7714,8 +7909,30 @@ private:
                     return true;
                 }
                 case OpFRem:
-                    return fail(error, "float remainder has no AISA v1 "
-                                       "instruction; rewrite the shader");
+                case OpFMod: {
+                    if (t->width != 32)
+                        return fail(error, "float remainder/modulo supports "
+                                           "only 32-bit floats");
+                    if (a.ty != "float" || b.ty != "float")
+                        return fail(error, "float remainder/modulo requires "
+                                           "32-bit float operands");
+                    // No dedicated fmod instruction in AISA v1: lower
+                    // x - y*trunc(x/y) (OpFRem) or x - y*floor(x/y)
+                    // (OpFMod) through the existing FP divide/truncate/floor.
+                    const std::string q =
+                        tmp_expr("fdiv float " + a.text + ", " + b.text);
+                    const std::string qi = tmp_expr(
+                        std::string("call float @aurora.") +
+                        (op == OpFRem ? "ftrunc" : "ffloor") + "(float " + q +
+                        ")");
+                    const std::string prod =
+                        tmp_expr("fmul float " + b.text + ", " + qi);
+                    out->ty = "float";
+                    out->uniform = a.uniform && b.uniform;
+                    out->text =
+                        tmp_expr("fsub float " + a.text + ", " + prod);
+                    return true;
+                }
                 default:
                     return fail(error, "unsupported arithmetic opcode " +
                                            std::to_string(op));
@@ -7825,6 +8042,14 @@ private:
             return false;
         const char* pred = nullptr;
         bool is_float = false;
+        // Ordered/unordered IEEE predicates lowered through the ordered AISA
+        // FSETP forms (plus boolean inversion) so NaN behaves per SPIR-V:
+        // `ueq` = false only when strictly less or greater; `une` = !(oeq);
+        // `one` = strictly less or greater; unordered <,<=,>,>= are negations
+        // of the complementary ordered relation.
+        bool invert = false;
+        bool ordered_ne = false;
+        bool unordered_eq = false;
         switch (ins.op) {
             case OpIEqual: pred = "eq"; break;
             case OpINotEqual: pred = "ne"; break;
@@ -7837,11 +8062,22 @@ private:
             case OpULessThanEqual: pred = "ule"; break;
             case OpSLessThanEqual: pred = "sle"; break;
             case OpFOrdEqual: pred = "oeq"; is_float = true; break;
-            case OpFOrdNotEqual: pred = "one"; is_float = true; break;
+            case OpFOrdNotEqual: is_float = true; ordered_ne = true; break;
             case OpFOrdLessThan: pred = "olt"; is_float = true; break;
             case OpFOrdGreaterThan: pred = "ogt"; is_float = true; break;
             case OpFOrdLessThanEqual: pred = "ole"; is_float = true; break;
             case OpFOrdGreaterThanEqual: pred = "oge"; is_float = true; break;
+            case OpFUnordEqual: is_float = true; unordered_eq = true; break;
+            case OpFUnordNotEqual:
+                pred = "oeq"; is_float = true; invert = true; break;
+            case OpFUnordLessThan:
+                pred = "oge"; is_float = true; invert = true; break;
+            case OpFUnordGreaterThan:
+                pred = "ole"; is_float = true; invert = true; break;
+            case OpFUnordLessThanEqual:
+                pred = "ogt"; is_float = true; invert = true; break;
+            case OpFUnordGreaterThanEqual:
+                pred = "olt"; is_float = true; invert = true; break;
             default:
                 return fail(error, "unsupported comparison opcode " +
                                        std::to_string(ins.op));
@@ -7863,13 +8099,31 @@ private:
                               cb.text + ")");
                 aty = "float";
             }
-            const std::string expr =
-                std::string(is_float ? "fcmp " : "icmp ") + pred + " " + aty +
-                " " + at + ", " + bt;
+            std::string expr;
+            if (ordered_ne) {
+                const std::string lt = tmp_expr(
+                    "fcmp olt " + aty + " " + at + ", " + bt);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt " + aty + " " + at + ", " + bt);
+                expr = tmp_expr("or i1 " + lt + ", " + gt);
+            } else if (unordered_eq) {
+                const std::string lt = tmp_expr(
+                    "fcmp olt " + aty + " " + at + ", " + bt);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt " + aty + " " + at + ", " + bt);
+                const std::string any = tmp_expr("or i1 " + lt + ", " + gt);
+                expr = tmp_expr("xor i1 " + any + ", true");
+            } else {
+                const std::string raw =
+                    std::string(is_float ? "fcmp " : "icmp ") + pred + " " +
+                    aty + " " + at + ", " + bt;
+                const std::string r = tmp_expr(raw);
+                expr = invert ? tmp_expr("xor i1 " + r + ", true") : r;
+            }
             Emitted e;
             e.ty = "i1";
             e.uniform = ca.uniform && cb.uniform;
-            e.text = tmp_expr(expr);
+            e.text = expr;
             *out = e;
             return true;
         };
@@ -7893,6 +8147,82 @@ private:
         Emitted e;
         if (!scalar_compare(a, b, &e)) return false;
         values_[result_id] = e;
+        return true;
+    }
+
+    bool float_class_insn(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpIsNan/OpIsInf");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "OpIsNan/OpIsInf has an unknown type");
+        Emitted v;
+        if (!operand(ins.args[2], &v, error)) return false;
+        auto scalar = [&](const Emitted& in, Emitted* out) -> bool {
+            if (in.ty != "float" && in.ty != "i16")
+                return fail(error, "OpIsNan/OpIsInf needs 32-bit float "
+                                   "operands");
+            std::string f = in.text;
+            if (in.ty == "i16")
+                f = tmp_expr("call float @aurora.f16_to_f32(i16 " + in.text +
+                             ")");
+            // IEEE-754 binary32 classification from the exponent/mantissa
+            // fields (avoids a magnitude mask that LLVM folds into FP fabs).
+            const std::string bits =
+                tmp_expr("bitcast float " + f + " to i32");
+            const std::string exp = tmp_expr(
+                "and i32 " +
+                tmp_expr("lshr i32 " + bits + ", 23") + ", 255");
+            const std::string mant =
+                tmp_expr("and i32 " + bits + ", 8388607");
+            out->ty = "i1";
+            out->uniform = in.uniform;
+            if (ins.op == OpIsNan) {
+                const std::string ff =
+                    tmp_expr("icmp eq i32 " + exp + ", 255");
+                const std::string nz =
+                    tmp_expr("icmp ne i32 " + mant + ", 0");
+                out->text = tmp_expr("and i1 " + ff + ", " + nz);
+            } else if (ins.op == OpIsInf) {
+                const std::string ff =
+                    tmp_expr("icmp eq i32 " + exp + ", 255");
+                const std::string z =
+                    tmp_expr("icmp eq i32 " + mant + ", 0");
+                out->text = tmp_expr("and i1 " + ff + ", " + z);
+            } else if (ins.op == OpIsFinite) {
+                out->text = tmp_expr("icmp ne i32 " + exp + ", 255");
+            } else if (ins.op == OpIsNormal) {
+                const std::string nz =
+                    tmp_expr("icmp ne i32 " + exp + ", 0");
+                const std::string ni =
+                    tmp_expr("icmp ne i32 " + exp + ", 255");
+                out->text = tmp_expr("and i1 " + nz + ", " + ni);
+            } else {
+                out->text = tmp_expr("icmp slt i32 " + bits + ", 0");
+            }
+            return true;
+        };
+        if (rt->kind == Type::Vector) {
+            if (!v.is_vector() || v.count() != rt->count)
+                return fail(error, "OpIsNan/OpIsInf vector width mismatch");
+            Emitted out;
+            out.ty = "i1";
+            out.uniform = v.uniform;
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                Emitted ce;
+                if (!scalar(v.comp(c), &ce)) return false;
+                out.comps.push_back(ce);
+                out.uniform = out.uniform && ce.uniform;
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (rt->kind != Type::Bool)
+            return fail(error, "OpIsNan/OpIsInf result must be bool");
+        Emitted out;
+        if (!scalar(v, &out)) return false;
+        values_[result_id] = out;
         return true;
     }
 
@@ -8453,6 +8783,72 @@ private:
     // for swizzles such as `.xyz` and for vector construction from mixed
     // sources; a 0xFFFFFFFF selector is an undefined component and becomes
     // zero (the shader must not branch on it).
+    // OpVectorExtractDynamic / OpVectorInsertDynamic: scalarised vectors use
+    // a select chain over the components; an out-of-range index leaves the
+    // original vector (SPIR-V leaves this undefined).
+    bool vector_dynamic_index(const Insn& ins, std::string* error) {
+        const bool insert = ins.op == OpVectorInsertDynamic;
+        if (ins.args.size() < (insert ? 5u : 4u))
+            return fail(error, "malformed dynamic vector instruction");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "dynamic vector has an unknown type");
+        Emitted vec, idx;
+        if (!operand(ins.args[2], &vec, error) ||
+            !operand(ins.args[insert ? 4 : 3], &idx, error))
+            return false;
+        if (!vec.is_vector())
+            return fail(error, "dynamic vector operand is not a vector");
+        if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
+            return fail(error, "dynamic vector index must be 32/64-bit "
+                               "integer");
+        const std::string i32 =
+            idx.ty == "i64"
+                ? tmp_expr("trunc i64 " + idx.text + " to i32")
+                : idx.text;
+        if (!insert) {
+            Emitted cur = vec.comp(0);
+            for (uint32_t k = 1; k < vec.count(); ++k) {
+                const std::string eq =
+                    tmp_expr("icmp eq i32 " + i32 + ", " +
+                             std::to_string(k));
+                Emitted sel;
+                sel.ty = cur.ty;
+                sel.uniform = vec.uniform && idx.uniform;
+                sel.text = tmp_expr(
+                    "select i1 " + eq + ", " + vec.comp(k).ty + " " +
+                    vec.comp(k).text + ", " + cur.ty + " " + cur.text);
+                cur = sel;
+            }
+            values_[result_id] = cur;
+            return true;
+        }
+        if (rt->kind != Type::Vector || rt->count != vec.count())
+            return fail(error, "dynamic vector insert result width mismatch");
+        Emitted comp;
+        if (!operand(ins.args[3], &comp, error)) return false;
+        if (comp.is_vector() || comp.ty != vec.comp(0).ty)
+            return fail(error, "dynamic vector insert component type "
+                               "mismatch");
+        Emitted out;
+        out.ty = vec.ty;
+        out.uniform = vec.uniform && comp.uniform && idx.uniform;
+        for (uint32_t k = 0; k < vec.count(); ++k) {
+            const std::string eq =
+                tmp_expr("icmp eq i32 " + i32 + ", " + std::to_string(k));
+            Emitted ce;
+            ce.ty = vec.comp(k).ty;
+            ce.uniform = out.uniform;
+            ce.text = tmp_expr(
+                "select i1 " + eq + ", " + comp.ty + " " + comp.text +
+                ", " + vec.comp(k).ty + " " + vec.comp(k).text);
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     bool vector_shuffle(const Insn& ins, std::string* error) {
         if (ins.args.size() < 5)
             return fail(error, "malformed OpVectorShuffle");
@@ -10680,6 +11076,38 @@ private:
             return true;
         }
 
+        if (ins.op == OpOuterProduct) {
+            if (rt->kind != Type::Matrix || !a.is_vector() ||
+                !b.is_vector())
+                return fail(error,
+                            "OpOuterProduct needs two vectors and a matrix "
+                            "result");
+            const uint32_t rows = a.count();
+            const uint32_t cols = b.count();
+            if (matrix_rows(result_type) != rows ||
+                matrix_cols(result_type) != cols)
+                return fail(error, "OpOuterProduct shape mismatch");
+            if (a.ty != "float" || b.ty != "float")
+                return fail(error, "OpOuterProduct needs 32-bit float "
+                                   "vectors");
+            Emitted out;
+            out.matrix = true;
+            out.rows = rows;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = fmul(a.comp(r), b.comp(c));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
         if (ins.op == OpMatrixTimesScalar) {
             if (!a.is_matrix() || rt->kind != Type::Matrix)
                 return fail(error,
@@ -10944,6 +11372,14 @@ private:
         const uint32_t words =
             mat ? cols * (stride / 4) : static_cast<uint32_t>(v.comps.size());
         const std::string elem_ty = v.ty.empty() ? "float" : v.ty;
+        const Type* st = scalar_of(t);
+        const uint32_t elem_bytes =
+            st && st->kind == Type::Bool
+                ? 1u
+                : (st && (st->kind == Type::Int || st->kind == Type::Float) &&
+                           st->width >= 8
+                       ? st->width / 8u
+                       : 4u);
         const std::string slot = new_tmp();
         os_ << "  " << slot << " = alloca [" << words << " x " << elem_ty
             << "], align 16\n";
@@ -10952,7 +11388,8 @@ private:
                 mat ? (k / rows) * (stride / 4) + (k % rows) : k;
             const std::string at = new_tmp();
             os_ << "  " << at << " = getelementptr i8, ptr " << slot
-                << ", i64 " << (word * 4u) << "\n";
+                << ", i64 " << (mat ? word * 4u : word * elem_bytes)
+                << "\n";
             os_ << "  store " << elem_ty << " " << v.comps[k].text
                 << ", ptr " << at << ", align 4\n";
         }
@@ -10982,11 +11419,541 @@ private:
         return true;
     }
 
-    // ----- GLSL.std.450 extended instructions ------------------------------
-    //
-    // Only the operations that map directly onto an AISA instruction (or a
-    // two-instruction FP conversion/select sequence) are accepted.  The
-    // front-end scalarises vectors exactly like the arithmetic paths.
+    // Vector-wide and matrix GLSL.std.450 operations (length/distance/cross/
+    // normalize/faceforward/reflect/refract and square-matrix determinant/
+    // inverse).  These need whole-operand access rather than the componentwise
+    // scalariser used for ordinary unary/binary extended instructions.
+    bool glsl_vector_op(uint32_t op, uint32_t result_type,
+                        const std::vector<Emitted>& args, uint32_t result_id,
+                        std::string* error) {
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "GLSL.std.450 op has an unknown type");
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        auto fbin = [&](const char* name, const std::string& x,
+                        const std::string& y) {
+            return tmp_expr(std::string(name) + " float " + x + ", " + y);
+        };
+        auto require_vec = [&](const Emitted& e, uint32_t n) -> bool {
+            if (!e.is_vector() || e.count() != n)
+                return fail(error, "GLSL.std.450 vector operand width "
+                                   "mismatch");
+            for (const Emitted& c : e.comps)
+                if (c.ty != "float")
+                    return fail(error, "GLSL.std.450 vector operand must be "
+                                       "32-bit float");
+            return true;
+        };
+        auto dot_of = [&](const Emitted& a, const Emitted& b,
+                          std::string* out) -> bool {
+            if (a.count() != b.count() || a.count() == 0)
+                return fail(error, "GLSL.std.450 dot operand width mismatch");
+            for (uint32_t i = 0; i < a.count(); ++i)
+                if (a.comp(i).ty != "float" || b.comp(i).ty != "float")
+                    return fail(error, "GLSL.std.450 dot needs 32-bit float "
+                                       "operands");
+            std::string acc =
+                fbin("fmul", a.comp(0).text, b.comp(0).text);
+            for (uint32_t i = 1; i < a.count(); ++i) {
+                const std::string term =
+                    fbin("fmul", a.comp(i).text, b.comp(i).text);
+                acc = fbin("fadd", acc, term);
+            }
+            *out = acc;
+            return true;
+        };
+
+        if (op == GlslDeterminant || op == GlslMatrixInverse) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 matrix op expects one "
+                                   "operand");
+            const Emitted& m = args[0];
+            if (!m.is_matrix())
+                return fail(error, "GLSL.std.450 determinant/inverse needs a "
+                                   "matrix operand");
+            const uint32_t rows = m.rows;
+            if (rows == 0 || rows > 4 || m.comps.size() != rows * rows)
+                return fail(error, "GLSL.std.450 determinant/inverse supports "
+                                   "square 1x1..4x4 matrices only");
+            std::vector<std::string> ent(rows * rows);
+            for (uint32_t r = 0; r < rows; ++r)
+                for (uint32_t c = 0; c < rows; ++c)
+                    ent[r * rows + c] = m.comps[c * rows + r].text;
+            std::function<std::string(int, const std::vector<std::string>&)>
+                det = [&](int n, const std::vector<std::string>& e) {
+                    if (n == 1) return e[0];
+                    if (n == 2)
+                        return fbin("fsub", fbin("fmul", e[0], e[3]),
+                                    fbin("fmul", e[1], e[2]));
+                    std::string acc;
+                    for (int c = 0; c < n; ++c) {
+                        std::vector<std::string> sub;
+                        for (int r = 1; r < n; ++r)
+                            for (int cc = 0; cc < n; ++cc)
+                                if (cc != c) sub.push_back(e[r * n + cc]);
+                        const std::string term =
+                            fbin("fmul", e[c], det(n - 1, sub));
+                        if (c == 0) acc = term;
+                        else if (c & 1) acc = fbin("fsub", acc, term);
+                        else acc = fbin("fadd", acc, term);
+                    }
+                    return acc;
+                };
+            const std::string d = det(static_cast<int>(rows), ent);
+            if (op == GlslDeterminant) {
+                if (rt->kind != Type::Float || rt->width != 32)
+                    return fail(error, "GLSL.std.450 Determinant result must "
+                                       "be a 32-bit float");
+                Emitted out;
+                out.ty = "float";
+                out.uniform = m.uniform;
+                out.text = d;
+                values_[result_id] = out;
+                return true;
+            }
+            if (rt->kind != Type::Matrix ||
+                matrix_rows(result_type) != rows ||
+                matrix_cols(result_type) != rows)
+                return fail(error, "GLSL.std.450 MatrixInverse result shape "
+                                   "mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = rows;
+            out.ty = "float";
+            out.uniform = m.uniform;
+            const std::string invdet = fbin("fdiv", flit(1.0f), d);
+            for (uint32_t c = 0; c < rows; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    std::string cof;
+                    if (rows == 1) {
+                        cof = flit(1.0f);
+                    } else {
+                        std::vector<std::string> sub;
+                        for (uint32_t rr = 0; rr < rows; ++rr) {
+                            if (rr == c) continue;
+                            for (uint32_t cc = 0; cc < rows; ++cc)
+                                if (cc != r)
+                                    sub.push_back(ent[rr * rows + cc]);
+                        }
+                        cof = det(static_cast<int>(rows - 1), sub);
+                    }
+                    if ((r + c) & 1u)
+                        cof = fbin("fsub", flit(0.0f), cof);
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = fbin("fmul", cof, invdet);
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (op == GlslLength) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 Length expects one operand");
+            if (rt->kind != Type::Float || rt->width != 32)
+                return fail(error, "GLSL.std.450 Length result must be float");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform;
+            if (args[0].is_vector()) {
+                if (!require_vec(args[0], args[0].count())) return false;
+                std::string dot;
+                if (!dot_of(args[0], args[0], &dot)) return false;
+                out.text =
+                    tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
+            } else {
+                if (args[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Length needs a float "
+                                       "operand");
+                out.text =
+                    tmp_expr("call float @aurora.fabs(float " +
+                             args[0].text + ")");
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslDistance) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Distance expects two "
+                                   "operands");
+            if (rt->kind != Type::Float || rt->width != 32)
+                return fail(error, "GLSL.std.450 Distance result must be "
+                                   "float");
+            const bool vec = args[0].is_vector() || args[1].is_vector();
+            std::string sum;
+            const uint32_t count = vec ? args[0].count() : 1u;
+            if (vec && (!require_vec(args[0], count) ||
+                        !require_vec(args[1], count)))
+                return false;
+            if (!vec && (args[0].ty != "float" || args[1].ty != "float"))
+                return fail(error, "GLSL.std.450 Distance needs float "
+                                   "operands");
+            for (uint32_t i = 0; i < count; ++i) {
+                const std::string a0 =
+                    vec ? args[0].comp(i).text : args[0].text;
+                const std::string b0 =
+                    vec ? args[1].comp(i).text : args[1].text;
+                const std::string d = fbin("fsub", a0, b0);
+                const std::string sq = fbin("fmul", d, d);
+                sum = i == 0 ? sq : fbin("fadd", sum, sq);
+            }
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform;
+            out.text =
+                tmp_expr("call float @aurora.fsqrt(float " + sum + ")");
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslCross) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Cross expects two operands");
+            if (rt->kind != Type::Vector || rt->count != 3)
+                return fail(error, "GLSL.std.450 Cross result must be vec3");
+            if (!require_vec(args[0], 3) || !require_vec(args[1], 3))
+                return false;
+            const Emitted& a = args[0];
+            const Emitted& b = args[1];
+            Emitted out;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            const uint32_t idx[3][2][2] = {
+                {{1, 2}, {2, 1}}, {{2, 0}, {0, 2}}, {{0, 1}, {1, 0}}};
+            for (int k = 0; k < 3; ++k) {
+                const std::string p0 = fbin(
+                    "fmul", a.comp(idx[k][0][0]).text,
+                    b.comp(idx[k][0][1]).text);
+                const std::string p1 = fbin(
+                    "fmul", a.comp(idx[k][1][0]).text,
+                    b.comp(idx[k][1][1]).text);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fsub", p0, p1);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslNormalize) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 Normalize expects one "
+                                   "operand");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Normalize result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count)) return false;
+            std::string dot;
+            if (!dot_of(args[0], args[0], &dot)) return false;
+            const std::string len =
+                tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fdiv", args[0].comp(i).text, len);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslFaceForward) {
+            if (args.size() != 3)
+                return fail(error, "GLSL.std.450 FaceForward expects three "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 FaceForward result must be "
+                                   "a vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count) ||
+                !require_vec(args[2], rt->count))
+                return false;
+            std::string dot;
+            if (!dot_of(args[2], args[1], &dot)) return false;
+            const std::string neg = tmp_expr(
+                "fcmp olt float " + dot + ", " + flit(0.0f));
+            Emitted out;
+            out.ty = "float";
+            out.uniform =
+                args[0].uniform && args[1].uniform && args[2].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string n = args[0].comp(i).text;
+                const std::string nn = fbin("fsub", flit(0.0f), n);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = tmp_expr("select i1 " + neg + ", float " + n +
+                                   ", float " + nn);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslReflect) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Reflect expects two "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Reflect result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count))
+                return false;
+            std::string dot;
+            if (!dot_of(args[1], args[0], &dot)) return false;
+            const std::string two = fbin("fmul", flit(2.0f), dot);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string p =
+                    fbin("fmul", two, args[1].comp(i).text);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fsub", args[0].comp(i).text, p);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslRefract) {
+            if (args.size() != 3)
+                return fail(error, "GLSL.std.450 Refract expects three "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Refract result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count))
+                return false;
+            if (args[2].ty != "float" || args[2].is_vector())
+                return fail(error, "GLSL.std.450 Refract eta must be a float");
+            const std::string eta = args[2].text;
+            std::string dot;
+            if (!dot_of(args[1], args[0], &dot)) return false;
+            const std::string eta2 = fbin("fmul", eta, eta);
+            const std::string dot2 = fbin("fmul", dot, dot);
+            const std::string omd = fbin("fsub", flit(1.0f), dot2);
+            const std::string k =
+                fbin("fsub", flit(1.0f), fbin("fmul", eta2, omd));
+            const std::string under =
+                tmp_expr("fcmp olt float " + k + ", " + flit(0.0f));
+            const std::string sk =
+                tmp_expr("call float @aurora.fsqrt(float " + k + ")");
+            const std::string coef =
+                fbin("fadd", fbin("fmul", eta, dot), sk);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform &&
+                          args[2].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string ei =
+                    fbin("fmul", eta, args[0].comp(i).text);
+                const std::string cn =
+                    fbin("fmul", coef, args[1].comp(i).text);
+                const std::string val = fbin("fsub", ei, cn);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = tmp_expr("select i1 " + under + ", float " +
+                                   flit(0.0f) + ", float " + val);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        return fail(error, "GLSL.std.450 op " + std::to_string(op) +
+                               " is not a vector/matrix operation");
+    }
+
+    // Bounded GLSL.std.450 pack/unpack family (2x16 and 4x8 snorm/unorm,
+    // plus half2x16).  Every step lowers to existing AISA integer/FP
+    // operations and the existing f16 conversion intrinsics.
+    bool glsl_pack_unpack(uint32_t op, uint32_t result_type,
+                          const std::vector<Emitted>& args, uint32_t result_id,
+                          std::string* error) {
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "GLSL.std.450 pack/unpack has an unknown "
+                                   "result type");
+        if (args.size() != 1)
+            return fail(error, "GLSL.std.450 pack/unpack expects one operand");
+        const Emitted& a = args[0];
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const bool packing = op == GlslPackSnorm4x8 ||
+                             op == GlslPackUnorm4x8 ||
+                             op == GlslPackSnorm2x16 ||
+                             op == GlslPackUnorm2x16 ||
+                             op == GlslPackHalf2x16;
+        if (packing) {
+            if (rt->kind != Type::Int || rt->width != 32)
+                return fail(error, "GLSL.std.450 pack result must be a "
+                                   "32-bit integer");
+            const bool half = op == GlslPackHalf2x16;
+            const bool lanes16 = op == GlslPackSnorm2x16 ||
+                                 op == GlslPackUnorm2x16 || half;
+            const bool snorm = op == GlslPackSnorm4x8 ||
+                               op == GlslPackSnorm2x16;
+            const uint32_t count = lanes16 ? 2u : 4u;
+            if (!a.is_vector() || a.count() != count)
+                return fail(error, "GLSL.std.450 pack operand width does not "
+                                   "match the instruction");
+            for (uint32_t c = 0; c < count; ++c)
+                if (a.comp(c).ty != "float")
+                    return fail(error, "GLSL.std.450 pack needs 32-bit float "
+                                       "components");
+            const uint32_t width = lanes16 ? 16u : 8u;
+            const uint32_t mask = (1u << width) - 1u;
+            const float scale = snorm ? (lanes16 ? 32767.0f : 127.0f)
+                                      : (lanes16 ? 65535.0f : 255.0f);
+            std::string acc;
+            for (uint32_t c = 0; c < count; ++c) {
+                std::string part;
+                if (half) {
+                    const std::string h = tmp_expr(
+                        "call i16 @aurora.f32_to_f16(float " +
+                        a.comp(c).text + ")");
+                    part = tmp_expr("zext i16 " + h + " to i32");
+                } else {
+                    std::string x = a.comp(c).text;
+                    if (snorm) {
+                        x = tmp_expr("call float @aurora.fmax(float " + x +
+                                     ", float " + flit(-1.0f) + ")");
+                        x = tmp_expr("call float @aurora.fmin(float " + x +
+                                     ", float " + flit(1.0f) + ")");
+                    } else {
+                        x = tmp_expr("call float @aurora.fmax(float " + x +
+                                     ", float " + flit(0.0f) + ")");
+                        x = tmp_expr("call float @aurora.fmin(float " + x +
+                                     ", float " + flit(1.0f) + ")");
+                    }
+                    const std::string scaled = tmp_expr(
+                        "fmul float " + x + ", " + flit(scale));
+                    std::string rounded;
+                    if (snorm) {
+                        const std::string neg = tmp_expr(
+                            "fcmp olt float " + scaled + ", " +
+                            flit(0.0f));
+                        const std::string adj = tmp_expr(
+                            "select i1 " + neg + ", float " + flit(-0.5f) +
+                            ", float " + flit(0.5f));
+                        const std::string adjv =
+                            tmp_expr("fadd float " + scaled + ", " + adj);
+                        rounded =
+                            tmp_expr("fptosi float " + adjv + " to i32");
+                    } else {
+                        const std::string adjv =
+                            tmp_expr("fadd float " + scaled + ", " +
+                                     flit(0.5f));
+                        rounded =
+                            tmp_expr("fptoui float " + adjv + " to i32");
+                    }
+                    part = tmp_expr("and i32 " + rounded + ", " +
+                                    std::to_string(mask));
+                }
+                if (c > 0)
+                    part = tmp_expr("shl i32 " + part + ", " +
+                                    std::to_string(width * c));
+                acc = c == 0 ? part
+                             : tmp_expr("or i32 " + acc + ", " + part);
+            }
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = a.uniform;
+            out.text = acc;
+            values_[result_id] = out;
+            return true;
+        }
+        const bool unpacking = op == GlslUnpackSnorm2x16 ||
+                               op == GlslUnpackUnorm2x16 ||
+                               op == GlslUnpackHalf2x16 ||
+                               op == GlslUnpackSnorm4x8 ||
+                               op == GlslUnpackUnorm4x8;
+        if (!unpacking)
+            return fail(error, "GLSL.std.450 pack/unpack opcode " +
+                                   std::to_string(op) + " is not supported");
+        if (a.ty != "i32" || a.is_vector())
+            return fail(error, "GLSL.std.450 unpack operand must be a scalar "
+                               "32-bit integer");
+        if (rt->kind != Type::Vector)
+            return fail(error, "GLSL.std.450 unpack result must be a vector");
+        const Type* et = type_of(rt->elem);
+        if (!et || et->kind != Type::Float || et->width != 32)
+            return fail(error, "GLSL.std.450 unpack result must be a 32-bit "
+                               "float vector");
+        const bool half = op == GlslUnpackHalf2x16;
+        const bool lanes16 = op == GlslUnpackSnorm2x16 ||
+                             op == GlslUnpackUnorm2x16 || half;
+        const bool snorm = op == GlslUnpackSnorm2x16 ||
+                           op == GlslUnpackSnorm4x8;
+        const uint32_t count = lanes16 ? 2u : 4u;
+        if (rt->count != count)
+            return fail(error, "GLSL.std.450 unpack result width does not "
+                               "match the instruction");
+        const uint32_t width = lanes16 ? 16u : 8u;
+        const uint32_t mask = (1u << width) - 1u;
+        const float scale = snorm ? (lanes16 ? 32767.0f : 127.0f)
+                                  : (lanes16 ? 65535.0f : 255.0f);
+        Emitted out;
+        out.ty = "float";
+        out.uniform = a.uniform;
+        for (uint32_t c = 0; c < count; ++c) {
+            std::string raw = a.text;
+            if (width * c > 0)
+                raw = tmp_expr("lshr i32 " + a.text + ", " +
+                               std::to_string(width * c));
+            if (width < 32)
+                raw = tmp_expr("and i32 " + raw + ", " +
+                               std::to_string(mask));
+            std::string f;
+            if (half) {
+                const std::string h =
+                    tmp_expr("trunc i32 " + raw + " to i16");
+                f = tmp_expr("call float @aurora.f16_to_f32(i16 " + h + ")");
+            } else if (snorm) {
+                const std::string sh = std::to_string(32 - width);
+                const std::string sx = tmp_expr(
+                    "ashr i32 " + tmp_expr("shl i32 " + raw + ", " + sh) +
+                    ", " + sh);
+                const std::string ff =
+                    tmp_expr("sitofp i32 " + sx + " to float");
+                // Scale by the pre-rounded reciprocal rather than emitting
+                // FDIV, which the bounded AISA FPU does not implement.
+                std::string v = tmp_expr("fmul float " + ff + ", " +
+                                         flit(1.0f / scale));
+                v = tmp_expr("call float @aurora.fmax(float " + v +
+                             ", float " + flit(-1.0f) + ")");
+                f = tmp_expr("call float @aurora.fmin(float " + v +
+                             ", float " + flit(1.0f) + ")");
+            } else {
+                const std::string ff =
+                    tmp_expr("uitofp i32 " + raw + " to float");
+                f = tmp_expr("fmul float " + ff + ", " +
+                             flit(1.0f / scale));
+            }
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = a.uniform;
+            ce.text = f;
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     bool glsl_scalar(uint32_t op, uint32_t type_id,
                      const std::vector<Emitted>& a, Emitted* out,
                      std::string* error) {
@@ -10998,6 +11965,11 @@ private:
                                        " expects " + std::to_string(n) +
                                        " operand(s)");
             return true;
+        };
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
         };
         auto float_unary = [&](const char* fn) -> bool {
             if (!need(1)) return false;
@@ -11158,6 +12130,179 @@ private:
         switch (op) {
             case GlslFAbs:
                 return float_unary("fabs");
+            case GlslRound: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Round needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string neg = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(0.0f));
+                const std::string adj = tmp_expr(
+                    "select i1 " + neg + ", float " + flit(-0.5f) +
+                    ", float " + flit(0.5f));
+                const std::string shifted =
+                    tmp_expr("fadd float " + x + ", " + adj);
+                const std::string fl = tmp_expr(
+                    "call float @aurora.ffloor(float " + shifted + ")");
+                const std::string ce = tmp_expr(
+                    "call float @aurora.fceil(float " + shifted + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("select i1 " + neg + ", float " + ce +
+                                     ", float " + fl);
+                return true;
+            }
+            case GlslRoundEven: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 RoundEven needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string fl = tmp_expr(
+                    "call float @aurora.ffloor(float " + x + ")");
+                const std::string frac = tmp_expr("fsub float " + x + ", " +
+                                                  fl);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + frac + ", " + flit(0.5f));
+                const std::string eq = tmp_expr(
+                    "fcmp oeq float " + frac + ", " + flit(0.5f));
+                const std::string ni =
+                    tmp_expr("fptosi float " + fl + " to i32");
+                const std::string odd = tmp_expr(
+                    "icmp ne i32 " + tmp_expr("and i32 " + ni + ", 1") +
+                    ", 0");
+                const std::string tie =
+                    tmp_expr("and i1 " + eq + ", " + odd);
+                const std::string bump =
+                    tmp_expr("or i1 " + gt + ", " + tie);
+                const std::string inc =
+                    tmp_expr("fadd float " + fl + ", " + flit(1.0f));
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("select i1 " + bump + ", float " + inc +
+                                     ", float " + fl);
+                return true;
+            }
+            case GlslRadians:
+            case GlslDegrees: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Radians/Degrees needs a "
+                                       "32-bit float operand");
+                const float pi = 3.14159265358979323846f;
+                const float k = op == GlslRadians ? pi / 180.0f
+                                                  : 180.0f / pi;
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fmul float " + a[0].text + ", " +
+                                     flit(k));
+                return true;
+            }
+            case GlslInverseSqrt: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 InverseSqrt needs a "
+                                       "32-bit float operand");
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + a[0].text + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fdiv float " + flit(1.0f) + ", " + sq);
+                return true;
+            }
+            case GlslFSign: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 FSign needs a 32-bit "
+                                       "float operand");
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + a[0].text + ", " + flit(0.0f));
+                const std::string lt = tmp_expr(
+                    "fcmp olt float " + a[0].text + ", " + flit(0.0f));
+                const std::string one =
+                    tmp_expr("select i1 " + gt + ", float " + flit(1.0f) +
+                             ", float " + flit(0.0f));
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text =
+                    tmp_expr("select i1 " + lt + ", float " + flit(-1.0f) +
+                             ", float " + one);
+                return true;
+            }
+            case GlslFMix: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 FMix needs 32-bit "
+                                           "float operands");
+                const std::string inv = tmp_expr(
+                    "fsub float " + flit(1.0f) + ", " + a[2].text);
+                const std::string p0 =
+                    tmp_expr("fmul float " + a[0].text + ", " + inv);
+                const std::string p1 =
+                    tmp_expr("fmul float " + a[1].text + ", " + a[2].text);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr("fadd float " + p0 + ", " + p1);
+                return true;
+            }
+            case GlslStep: {
+                if (!need(2)) return false;
+                if (a[0].ty != "float" || a[1].ty != "float")
+                    return fail(error, "GLSL.std.450 Step needs 32-bit float "
+                                       "operands");
+                const std::string ge = tmp_expr(
+                    "fcmp oge float " + a[1].text + ", " + a[0].text);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = tmp_expr("select i1 " + ge + ", float " +
+                                     flit(1.0f) + ", float " + flit(0.0f));
+                return true;
+            }
+            case GlslSmoothStep: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 SmoothStep needs "
+                                           "32-bit float operands");
+                const std::string span =
+                    tmp_expr("fsub float " + a[1].text + ", " + a[0].text);
+                const std::string dx =
+                    tmp_expr("fsub float " + a[2].text + ", " + a[0].text);
+                const std::string q = tmp_expr("fdiv float " + dx + ", " +
+                                               span);
+                const std::string lo = tmp_expr(
+                    "call float @aurora.fmax(float " + q + ", float " +
+                    flit(0.0f) + ")");
+                const std::string t = tmp_expr(
+                    "call float @aurora.fmin(float " + lo + ", float " +
+                    flit(1.0f) + ")");
+                const std::string t2 = tmp_expr("fmul float " + t + ", " + t);
+                const std::string two_t =
+                    tmp_expr("fmul float " + flit(2.0f) + ", " + t);
+                const std::string c = tmp_expr(
+                    "fsub float " + flit(3.0f) + ", " + two_t);
+                out->ty = "float";
+                out->uniform =
+                    a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr("fmul float " + t2 + ", " + c);
+                return true;
+            }
+            case GlslFma: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 Fma needs 32-bit "
+                                           "float operands");
+                out->ty = "float";
+                out->uniform =
+                    a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    "call float @aurora.ffma(float " + a[0].text +
+                    ", float " + a[1].text + ", float " + a[2].text + ")");
+                return true;
+            }
             case GlslSqrt:
                 return float_unary("fsqrt");
             case GlslTrunc:
@@ -11314,6 +12459,17 @@ private:
             if (!operand(ins.args[k], &e, error)) return false;
             args.push_back(std::move(e));
         }
+        if (op == GlslLength || op == GlslDistance || op == GlslCross ||
+            op == GlslNormalize || op == GlslFaceForward ||
+            op == GlslReflect || op == GlslRefract ||
+            op == GlslDeterminant || op == GlslMatrixInverse)
+            return glsl_vector_op(op, result_type, args, result_id, error);
+        if (op == GlslPackSnorm4x8 || op == GlslPackUnorm4x8 ||
+            op == GlslPackSnorm2x16 || op == GlslPackUnorm2x16 ||
+            op == GlslPackHalf2x16 || op == GlslUnpackSnorm2x16 ||
+            op == GlslUnpackUnorm2x16 || op == GlslUnpackHalf2x16 ||
+            op == GlslUnpackSnorm4x8 || op == GlslUnpackUnorm4x8)
+            return glsl_pack_unpack(op, result_type, args, result_id, error);
         if (rt->kind == Type::Vector) {
             Emitted out;
             out.ty = llvm_scalar(*type_of(rt->elem));
@@ -11602,6 +12758,7 @@ private:
             case OpSRem:
             case OpSMod:
             case OpFRem:
+            case OpFMod:
             case OpShiftLeftLogical:
             case OpShiftRightLogical:
             case OpShiftRightArithmetic:
@@ -11742,6 +12899,12 @@ private:
                 values_[ins.args[1]] = e;
                 return true;
             }
+            case OpIsNan:
+            case OpIsInf:
+            case OpIsFinite:
+            case OpIsNormal:
+            case OpSignBitSet:
+                return float_class_insn(ins, error);
             case OpIEqual:
             case OpINotEqual:
             case OpUGreaterThan:
@@ -11753,11 +12916,17 @@ private:
             case OpULessThanEqual:
             case OpSLessThanEqual:
             case OpFOrdEqual:
+            case OpFUnordEqual:
             case OpFOrdNotEqual:
+            case OpFUnordNotEqual:
             case OpFOrdLessThan:
+            case OpFUnordLessThan:
             case OpFOrdGreaterThan:
+            case OpFUnordGreaterThan:
             case OpFOrdLessThanEqual:
+            case OpFUnordLessThanEqual:
             case OpFOrdGreaterThanEqual:
+            case OpFUnordGreaterThanEqual:
                 return comparison(ins, error);
             case OpSelect:
                 return select(ins, error);
@@ -11777,7 +12946,11 @@ private:
                 return composite_extract(ins, error);
             case OpVectorShuffle:
                 return vector_shuffle(ins, error);
+            case OpVectorExtractDynamic:
+            case OpVectorInsertDynamic:
+                return vector_dynamic_index(ins, error);
             case OpTranspose:
+            case OpOuterProduct:
             case OpMatrixTimesScalar:
             case OpMatrixTimesVector:
             case OpVectorTimesMatrix:

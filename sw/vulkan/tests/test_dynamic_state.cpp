@@ -302,7 +302,11 @@ VkShaderModule module(Ctx& ctx, const std::string& name) {
 }
 
 struct PipeSpec {
+    const char* vert = "depth_tri.vert.spv";
     const char* frag = "depth_tri.frag.spv";
+    VkFormat attr0_format = VK_FORMAT_R32G32B32_SFLOAT;
+    VkFormat attr1_format = VK_FORMAT_R32G32B32_SFLOAT;
+    bool instance_binding_stride0 = false;
     VkViewport vp{0, 0, kW, kH, 0, 1};
     VkRect2D sc{{0, 0}, {kW, kH}};
     float line_width = 1.0f;
@@ -329,7 +333,7 @@ struct PipeSpec {
 };
 VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkPipeline* out) {
     *out = VK_NULL_HANDLE;
-    VkShaderModule vs = module(ctx, "depth_tri.vert.spv");
+    VkShaderModule vs = module(ctx, spec.vert);
     VkShaderModule fs = module(ctx, spec.frag);
     if (!vs || !fs) return VK_ERROR_INITIALIZATION_FAILED;
     VkPipelineLayoutCreateInfo pli{};
@@ -346,15 +350,18 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkPipeline* out) {
     st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st[1].module = fs;
     st[1].pName = "main";
-    VkVertexInputBindingDescription bind{0, spec.binding_stride,
-                                         VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputBindingDescription bindings[2] = {
+        {0, spec.binding_stride, VK_VERTEX_INPUT_RATE_VERTEX},
+        {1, 0, VK_VERTEX_INPUT_RATE_INSTANCE}};
     VkVertexInputAttributeDescription attrs[2] = {
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        {0, 0, spec.attr0_format, 0},
+        {1, spec.instance_binding_stride0 ? 1u : 0u, spec.attr1_format,
+         12}};
     VkPipelineVertexInputStateCreateInfo vis{};
     vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vis.vertexBindingDescriptionCount = 1;
-    vis.pVertexBindingDescriptions = &bind;
+    vis.vertexBindingDescriptionCount =
+        spec.instance_binding_stride0 ? 2u : 1u;
+    vis.pVertexBindingDescriptions = bindings;
     vis.vertexAttributeDescriptionCount = 2;
     vis.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ias{};
@@ -1452,6 +1459,44 @@ bool test_geometry_decision_boundary(Ctx& ctx) {
     return true;
 }
 
+// Vertex-fetch defaults: a vec2 attribute feeding a vec4 shader input must
+// supply the missing z/w components as (0,1), and a static INSTANCE-rate
+// binding with stride 0 must fetch element 0 repeatedly.
+bool test_vertex_fetch_defaults(Ctx& ctx) {
+    Image target;
+    if (!create_color(ctx, &target)) return false;
+    Buffer vb;
+    if (!make_quad_color_depth(ctx, 0.0f, 1.0f, 0.0f, 0.0f, &vb))
+        return false;
+    PipeSpec spec;
+    spec.vert = "vec4_default.vert.spv";
+    spec.attr0_format = VK_FORMAT_R32G32_SFLOAT;
+    spec.instance_binding_stride0 = true;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, &pipe) != VK_SUCCESS) return false;
+    VkRenderingAttachmentInfo ca{};
+    VkRenderingInfo ri{};
+    reset(ctx);
+    if (!begin(ctx)) return false;
+    begin_rendering(ctx.cb, target.view, 0, &ca, &ri);
+    vkCmdBeginRendering(ctx.cb, &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkBuffer bufs[2] = {vb.buffer, vb.buffer};
+    VkDeviceSize offs[2] = {0, 0};
+    vkCmdBindVertexBuffers(ctx.cb, 0, 2, bufs, offs);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    EXPECT(all_pixels_are(read_image(ctx, target), 255, 0, 0, 255),
+           "vec2 attribute defaults vec4 z/w to 0/1 and instance-rate "
+           "stride 0 reads element 0");
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_buffer(ctx, &vb);
+    destroy_image(ctx, &target);
+    std::printf("vertex fetch defaults: PASS\n");
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1465,6 +1510,7 @@ int main() {
     ok = test_dynamic_stride_viewport_count(ctx) && ok;
     ok = test_dynamic_blend_constants(ctx) && ok;
     ok = test_geometry_decision_boundary(ctx) && ok;
+    ok = test_vertex_fetch_defaults(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

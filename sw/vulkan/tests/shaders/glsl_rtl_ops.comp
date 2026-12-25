@@ -1,0 +1,62 @@
+#version 450
+// RTL-compatible GLSL op breadth: pack/unpack unorm/snorm (2x16 and 4x8),
+// isnan/isinf, fma/sign/mix/step, round/roundEven, cross/reflect/faceforward,
+// determinant and outerProduct.  Operations whose AISA encoding the current
+// RTL FPU does not implement (FDIV/FSQRT/F16 conversion) are covered by the
+// host RefBackend glsl_ops/glsl_vector_ops tests instead.
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B {
+    vec4 fin[32];
+    uvec4 uin[32];
+    uint uout[256];
+    vec4 fout[512];
+} buf;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    vec4 f = buf.fin[i];
+    uvec4 u = buf.uin[i];
+    vec4 g = vec4(f.y, f.z, f.w, f.x);
+
+    buf.uout[0 * 32 + i] = packUnorm2x16(f.xy);
+    buf.uout[1 * 32 + i] = packSnorm2x16(f.xy);
+    buf.uout[2 * 32 + i] = packUnorm4x8(f);
+    buf.uout[3 * 32 + i] = packSnorm4x8(f);
+
+    buf.fout[0 * 32 + i] = vec4(unpackUnorm2x16(u.y), 0.0, 0.0);
+    buf.fout[1 * 32 + i] = vec4(unpackSnorm2x16(u.y), 0.0, 0.0);
+    buf.fout[2 * 32 + i] = unpackUnorm4x8(u.z);
+    buf.fout[3 * 32 + i] = unpackSnorm4x8(u.z);
+
+    float a = float(i) * 0.125 - 1.5;
+    float c = 1.25;
+    buf.fout[4 * 32 + i] =
+        vec4(fma(a, c, 0.25), sign(a), mix(a, c, 0.25), step(0.5, a));
+    buf.fout[5 * 32 + i] = vec4(round(a), roundEven(a), 0.0, 0.0);
+
+    vec4 sp = uintBitsToFloat(u);
+    bvec4 nb = isnan(sp);
+    buf.fout[6 * 32 + i] = vec4(nb.x ? 1.0 : 0.0, nb.y ? 1.0 : 0.0,
+                                nb.z ? 1.0 : 0.0, nb.w ? 1.0 : 0.0);
+    bvec4 ib = isinf(sp);
+    buf.fout[7 * 32 + i] = vec4(ib.x ? 1.0 : 0.0, ib.y ? 1.0 : 0.0,
+                                ib.z ? 1.0 : 0.0, ib.w ? 1.0 : 0.0);
+
+    buf.fout[8 * 32 + i] = vec4(cross(f.xyz, g.xyz), 0.0);
+    buf.fout[9 * 32 + i] = vec4(reflect(f.xyz, vec3(0.0, 1.0, 0.0)), 0.0);
+    buf.fout[10 * 32 + i] =
+        vec4(faceforward(f.xyz, g.xyz, vec3(0.0, 1.0, 0.0)), 0.0);
+
+    float p = 2.0 + float(i & 1u);
+    mat3 m = mat3(p, 0.1, 0.0,
+                  0.0, 3.0, 0.2,
+                  0.1, 0.0, 4.0);
+    buf.fout[11 * 32 + i] =
+        vec4(determinant(m), transpose(m) * f.xyz);
+    mat3 outm = outerProduct(f.xyz, g.xyz);
+    buf.fout[12 * 32 + i] = vec4(outm[0], 0.0);
+    buf.fout[13 * 32 + i] = vec4(outm[1], 0.0);
+    buf.fout[14 * 32 + i] = vec4(outm[2], 0.0);
+    buf.fout[15 * 32 + i] = vec4(0.0);
+}

@@ -1187,15 +1187,24 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
         return fail("LLVM backend: malformed " + op);
     const std::string from_part = trim(rest.substr(0, to_pos));
     const std::string to_ty = trim(rest.substr(to_pos + 4));
-    const std::vector<std::string> fw = words(from_part);
-    size_t fi = 0;
-    while (fi < fw.size() && (fw[fi] == "nneg" || fw[fi] == "nuw" ||
-                              fw[fi] == "nsw"))
-        ++fi;
-    if (fw.size() < fi + 2) return fail("LLVM backend: malformed " + op);
-    const std::string from_ty = fw[fi];
+    std::string from_ty;
+    std::string from_val;
+    if (!from_part.empty() && from_part[0] == '<') {
+        if (!parse_typed(from_part, &from_ty, &from_val))
+            return fail("LLVM backend: malformed " + op);
+    } else {
+        const std::vector<std::string> fw = words(from_part);
+        size_t fi = 0;
+        while (fi < fw.size() && (fw[fi] == "nneg" || fw[fi] == "nuw" ||
+                                  fw[fi] == "nsw"))
+            ++fi;
+        if (fw.size() < fi + 2)
+            return fail("LLVM backend: malformed " + op);
+        from_ty = fw[fi];
+        from_val = fw[fi + 1];
+    }
     Val v;
-    if (!resolve(fw[fi + 1], from_ty, &v)) return false;
+    if (!resolve(from_val, from_ty, &v)) return false;
     // PhysicalStorageBuffer pointers are carried as full 64-bit addresses.
     // The front-end inserts inttoptr/ptrtoint at the Vulkan BDA boundary; AISA
     // already represents a global address as an (lo,hi) GPR pair.  This is
@@ -2546,7 +2555,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                          Val::Space::Global};
         return true;
     }
-    if (name == "@aurora.buffer") {
+    if (name == "@aurora.buffer" || name == "@aurora.uniform_buffer") {
         int64_t slot = 0;
         if (!int_arg(0, &slot)) return false;
         if (slot < 0 || slot + 8 > 0x800)
@@ -2565,7 +2574,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = v;
         return true;
     }
-    if (name == "@aurora.buffer_array") {
+    if (name == "@aurora.buffer_array" || name == "@aurora.uniform_buffer_array") {
         // Dynamic descriptor-array selection.  AISA LDC has an immediate
         // offset, so the compiler selects the pair for `index` from the
         // compile-time-known descriptorCount slots.  This works on both the
@@ -3787,7 +3796,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         int rd = alloc_regs(1);
         if (rd < 0) return false;
         if (name == "@aurora.fabs") {
-            b_.emit(aisa::make_fp1(aisa::fp::FABS, rd, ra));
+            // FABS consumes the abs source modifier: setting abs_a makes the
+            // documented |ra| result explicit on the bounded FPU as well.
+            aisa::Instr f = aisa::make_fp1(aisa::fp::FABS, rd, ra);
+            f.abs_a = true;
+            b_.emit(f);
         } else if (name == "@aurora.fsqrt") {
             b_.emit(aisa::make_fp1(aisa::fp::FSQRT, rd, ra));
         } else if (name == "@aurora.ftrunc") {
@@ -3926,7 +3939,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (!reg_arg(0, kScratchA, &ra)) return false;
         int rd = alloc_regs(1);
         if (rd < 0) return false;
-        b_.emit(aisa::make_fp1(aisa::fp::FABS, rd, ra));
+        aisa::Instr f = aisa::make_fp1(aisa::fp::FABS, rd, ra);
+        f.abs_a = true;
+        b_.emit(f);
         vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0};
         return true;
     }
@@ -3939,6 +3954,22 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_fp(name == "@aurora.fmin" ? aisa::fp::FMIN
                                                      : aisa::fp::FMAX,
                              rd, ra, rb));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.ffma") {
+        if (args.size() != 3)
+            return fail("LLVM backend: aurora.ffma expects 3 arguments");
+        int ra = -1, rb = -1, rc = -1;
+        if (!reg_arg(0, kScratchA, &ra) ||
+            !reg_arg(1, kScratchB, &rb) ||
+            !reg_arg(2, kScratchC, &rc))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        aisa::Instr f = aisa::make_fp(aisa::fp::FFMA, rd, ra, rb);
+        f.rc = static_cast<uint8_t>(rc);
+        b_.emit(f);
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
@@ -5198,6 +5229,33 @@ bool Backend::analyze_cfg(const std::string& ir) {
         if (!v.empty() && v[0] == '%') v = v.substr(1);
         return v;
     };
+    auto uniform_buffer_ptr = [&](const std::string& raw) -> bool {
+        std::string v = trim(raw);
+        for (int depth = 0; depth < 64 && !v.empty() && v[0] == '%'; ++depth) {
+            auto dit = defs_.find(v);
+            if (dit == defs_.end()) return false;
+            const std::string t = trim(dit->second.text);
+            if (t.rfind("call ptr @aurora.uniform_buffer(", 0) == 0 ||
+                t.rfind("call ptr @aurora.uniform_buffer_array(", 0) == 0)
+                return true;
+            if (t.rfind("getelementptr ", 0) == 0 ||
+                t.rfind("bitcast ", 0) == 0 ||
+                t.rfind("addrspacecast ", 0) == 0) {
+                const size_t p = t.find("ptr %");
+                if (p == std::string::npos) return false;
+                size_t s = p + 4;
+                size_t e = s + 1;
+                while (e < t.size() &&
+                       (std::isalnum(static_cast<unsigned char>(t[e])) ||
+                        t[e] == '_' || t[e] == '.'))
+                    ++e;
+                v = t.substr(s, e - s);
+                continue;
+            }
+            return false;
+        }
+        return false;
+    };
     auto expr_uniform = [&](const std::string& text, const std::string& block,
                             const std::string& name) -> bool {
         const std::string s = trim(text);
@@ -5237,7 +5295,21 @@ bool Backend::analyze_cfg(const std::string& ir) {
             }
             return true;
         }
-        if (op == "load" || op == "alloca") return false;
+        if (op == "alloca") return false;
+        if (op == "load") {
+            // A load from a lane-uniform address in a uniform buffer is
+            // immutable for the whole draw/dispatch, so it is warp-uniform.
+            const size_t p = s.find(", ptr %");
+            if (p == std::string::npos) return false;
+            const size_t st = p + 6;
+            size_t e = st + 1;
+            while (e < s.size() &&
+                   (std::isalnum(static_cast<unsigned char>(s[e])) ||
+                    s[e] == '_' || s[e] == '.'))
+                ++e;
+            const std::string ptr = s.substr(st, e - st);
+            return operand_uniform(ptr) && uniform_buffer_ptr(ptr);
+        }
         if (op == "call") {
             const size_t at = s.find('@');
             if (at == std::string::npos) return false;
@@ -5251,6 +5323,12 @@ bool Backend::analyze_cfg(const std::string& ir) {
                 fn.rfind("aurora.workgroup_id_", 0) == 0 ||
                 fn.rfind("aurora.num_workgroups_", 0) == 0)
                 return true;
+            if (fn == "aurora.uniform_buffer") return true;
+            if (fn == "aurora.uniform_buffer_array") {
+                for (const std::string& v : ssa_operands(s))
+                    if (!operand_uniform(v)) return false;
+                return true;
+            }
             return false;
         }
         // Arithmetic, compares, selects, conversions and GEP depend only on

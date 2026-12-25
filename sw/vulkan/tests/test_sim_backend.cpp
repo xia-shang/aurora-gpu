@@ -652,7 +652,173 @@ void run_int16_rtl(aurora::AuroraBackend* backend,
 
 }  // namespace
 
-int main() {
+bool run_glsl_kernel_one(aurora::AuroraBackend* be,
+                         const aurora::CompileResult& cr,
+                         const std::vector<uint8_t>& in,
+                         std::vector<uint8_t>* out, uint64_t* cycles,
+                         const char* name, std::string* err) {
+    if (cr.bindings.empty()) return false;
+    aurora::Memory mem;
+    const uint64_t buf = mem.allocate(in.size(), 16, err);
+    if (!buf) return false;
+    if (!mem.write(buf, in.data(), in.size(), err)) return false;
+    aurora::Kernel k;
+    k.name = name;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = cr.local_size[0];
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+    put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+    put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+    put(&k.constants, aurora::abi::HEADER_BLOCK, k.launch.block[0]);
+    put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+    put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+    put(&k.constants, aurora::abi::HEADER_SMEM, k.smem_bytes);
+    const uint64_t range = in.size();
+    for (const aurora::BindingSlot& slot : cr.bindings) {
+        put(&k.constants, slot.const_bank_offset, buf);
+        put(&k.constants, slot.const_bank_offset + 8, range);
+    }
+    const aurora::DispatchResult r = be->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "test_sim_backend: glsl %s: %s\n", name,
+                     r.fault.message.c_str());
+        return false;
+    }
+    if (cycles) *cycles = r.cycles;
+    out->assign(in.size(), 0);
+    return mem.read(buf, out->data(), out->size(), err);
+}
+
+void run_glsl_ops_rtl(aurora::AuroraBackend* backend,
+                      const aurora::CompileOptions& opts, std::string* err) {
+    struct ShaderCase {
+        const char* name;
+        size_t bytes;
+        size_t uint_start, uint_end;     // exact integer-output byte range
+        size_t float_start, float_end;   // tolerance-compared float range
+    };
+    const ShaderCase cases[] = {
+        {"glsl_rtl_ops.spv", 12288, 1024, 2048, 2048, 2048 + 512 * 16},
+        {"glsl_vec_index.spv", 4096, 0, 0, 1536, 3072},
+        {"uniform_switch.spv", 16, 0, 4, 0, 0},
+    };
+    auto ref = aurora::make_ref_backend();
+    for (const ShaderCase& c : cases) {
+        std::vector<uint8_t> spv;
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + c.name;
+        CHECK(read_file(path.c_str(), &spv));
+        if (spv.empty()) continue;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: glsl %s compile: %s\n",
+                         c.name, cr.error.c_str());
+            continue;
+        }
+        std::vector<uint8_t> in(c.bytes, 0);
+        if (std::string(c.name) == "uniform_switch.spv") {
+            const int32_t sel = 2;
+            std::memcpy(in.data(), &sel, 4);
+        } else if (std::string(c.name) == "glsl_rtl_ops.spv") {
+            const float fvals[5] = {-1.0f, -0.5f, 0.0f, 0.5f, 1.0f};
+            const uint32_t spats[6] = {0x7FC00000u, 0x7F800000u,
+                                       0xFF800000u, 0x3F800000u,
+                                       0x00000000u, 0x7FC00001u};
+            const uint16_t hvals[6] = {0x0000u, 0x3800u, 0xB800u,
+                                       0x3C00u, 0xBC00u, 0x4000u};
+            for (uint32_t i = 0; i < 32; ++i) {
+                for (int j = 0; j < 4; ++j) {
+                    const float v = fvals[(i + j) % 5];
+                    std::memcpy(in.data() + i * 16 + j * 4, &v, 4);
+                }
+                uint32_t u[4] = {
+                    spats[i % 6], 0x7FFF8000u ^ (i * 0x01010101u),
+                    0x80007FFFu ^ (i * 0x00010001u),
+                    (static_cast<uint32_t>(hvals[(i + 2) % 6]) << 16) |
+                        hvals[i % 6]};
+                std::memcpy(in.data() + 512 + i * 16, u, 16);
+            }
+        } else if (std::string(c.name) == "glsl_vector_ops.spv") {
+            for (uint32_t i = 0; i < 32; ++i) {
+                const float av[4] = {0.5f + static_cast<float>(i % 4) * 0.5f,
+                                     0.25f + static_cast<float>(i % 3) * 0.25f,
+                                     0.75f, 1.0f};
+                const float bv[4] = {1.0f, 0.5f,
+                                     0.25f + static_cast<float>(i % 3) * 0.25f,
+                                     1.0f};
+                std::memcpy(in.data() + i * 16, av, 16);
+                std::memcpy(in.data() + 512 + i * 16, bv, 16);
+            }
+        } else {
+            for (uint32_t i = 0; i < 32; ++i) {
+                const float av[4] = {0.5f + static_cast<float>(i % 4) * 0.5f,
+                                     0.25f + static_cast<float>(i % 3) * 0.25f,
+                                     0.75f, 1.0f};
+                const float bv[4] = {1.0f, 0.5f,
+                                     0.25f + static_cast<float>(i % 3) * 0.25f,
+                                     1.0f};
+                std::memcpy(in.data() + i * 16, av, 16);
+                std::memcpy(in.data() + 512 + i * 16, bv, 16);
+                const int32_t idx = static_cast<int32_t>((i % 7) - 3);
+                std::memcpy(in.data() + 1024 + i * 16, &idx, 4);
+            }
+        }
+        std::vector<uint8_t> rtl, cpu;
+        uint64_t rtl_cycles = 0, cpu_cycles = 0;
+        CHECK(run_glsl_kernel_one(backend, cr, in, &rtl, &rtl_cycles,
+                                  c.name, err));
+        CHECK(run_glsl_kernel_one(ref.get(), cr, in, &cpu, &cpu_cycles,
+                                  c.name, err));
+        if (rtl.size() != cpu.size()) continue;
+        uint32_t bad = 0;
+        for (size_t off = 0; off + 4 <= rtl.size(); off += 4) {
+            float f_rtl = 0.0f, f_cpu = 0.0f;
+            std::memcpy(&f_rtl, rtl.data() + off, 4);
+            std::memcpy(&f_cpu, cpu.data() + off, 4);
+            bool equal = true;
+            uint32_t rbits = 0, cbits = 0;
+            std::memcpy(&rbits, rtl.data() + off, 4);
+            std::memcpy(&cbits, cpu.data() + off, 4);
+            if (off >= c.uint_start && off < c.uint_end) {
+                equal = rbits == cbits;
+            } else if (off >= c.float_start && off < c.float_end) {
+                if (std::isnan(f_rtl) && std::isnan(f_cpu))
+                    equal = true;
+                else if (std::isnan(f_rtl) || std::isnan(f_cpu))
+                    equal = false;
+                else
+                    equal = std::fabs(f_rtl - f_cpu) <=
+                            5e-3f * std::max(1.0f, std::fabs(f_cpu));
+            }
+            if (!equal) {
+                if (bad < 6)
+                    std::fprintf(stderr,
+                                 "test_sim_backend: glsl %s off %zu RTL %g "
+                                 "(0x%08x) Ref %g (0x%08x)\n",
+                                 c.name, off, f_rtl, rbits, f_cpu, cbits);
+                ++bad;
+            }
+        }
+        CHECK(bad == 0);
+        if (bad == 0)
+            std::printf("glsl RTL %s: %llu cycles, %zu bytes match "
+                        "RefBackend\n",
+                        c.name,
+                        static_cast<unsigned long long>(rtl_cycles), rtl.size());
+    }
+}
+
+int main(int argc, char** argv) {
     std::string err;
     // The backend resolves AURORA_SIM or the documented default paths.
     std::unique_ptr<aurora::AuroraBackend> backend =
@@ -676,6 +842,16 @@ int main() {
 
     aurora::CompileOptions opts;
     opts.narrow_addresses = backend->requires_narrow_addresses();
+    if (argc > 1 && std::string(argv[1]) == "--glsl-rtl") {
+        run_glsl_ops_rtl(backend.get(), opts, &err);
+        if (failures) {
+            std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",
+                         failures, checks);
+            return 1;
+        }
+        std::printf("test_sim_backend(glsl): PASS (%d checks)\n", checks);
+        return 0;
+    }
     aurora::CompileResult cr =
         aurora::compile_spirv(spv.data(), spv.size(), opts);
     if (!cr.ok) {
@@ -2952,6 +3128,7 @@ int main() {
 
     run_i64_breadth_rtl(backend.get(), opts, &err);
     run_int16_rtl(backend.get(), opts, &err);
+    run_glsl_ops_rtl(backend.get(), opts, &err);
 
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",

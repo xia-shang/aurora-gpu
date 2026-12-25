@@ -6945,6 +6945,13 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                 return VK_ERROR_DEVICE_LOST;
             }
             std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
+            // Vulkan vertex-input defaults: components missing from the
+            // attribute format are (0,0,0,1), so a vec2/vec3 attribute bound
+            // to a vec4 shader input still yields a clip-space w of 1.
+            if (comps < 4) {
+                const float one = 1.0f;
+                std::memcpy(rec + 16ull * ad.location + 12, &one, 4);
+            }
         }
     }
     return VK_SUCCESS;
@@ -18758,10 +18765,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             if ((bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
                  bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
                 (!dyn_vertex_stride &&
-                 (bd.stride == 0 || bd.stride > 2048))) {
+                 (bd.stride > 2048 ||
+                  (bd.stride == 0 &&
+                   bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)))) {
                 ICD_ERROR("vkCreateGraphicsPipelines: binding %u must have "
-                          "VERTEX or INSTANCE input rate and a stride in "
-                          "1..2048", bd.binding);
+                          "VERTEX rate with stride 1..2048 or INSTANCE "
+                          "rate with stride 0..2048",
+                          bd.binding);
                 vertex_state_ok = false;
                 break;
             }

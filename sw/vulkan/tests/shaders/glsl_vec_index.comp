@@ -1,0 +1,32 @@
+#version 450
+// Dynamic vector component indexing of Function variables, storage-buffer
+// vector elements and rvalue OpVectorExtractDynamic values.
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B {
+    vec4 a[32];
+    vec4 b[32];
+    ivec4 iv[32];
+    vec4 outv[32];
+    vec4 outw[32];
+    vec4 oute[32];
+} buf;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int lane_idx = buf.iv[i].x & 3;
+    uint k = uint(lane_idx);
+
+    vec4 v = buf.a[i];
+    float picked = v[k];
+    v[k] = picked + float(k) + 1.0;
+    buf.outv[i] = v;
+
+    vec4 w = buf.b[i];
+    float wp = w[k];
+    w[k] = wp + 2.0;
+    buf.outw[i] = w;
+
+    float expr = (buf.a[i] + buf.b[i])[k];
+    buf.oute[i] = vec4(expr, 0.0, 0.0, 0.0);
+}

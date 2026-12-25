@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
+foreach(shader glsl_math glsl_math_rtl glsl_int glsl_ops glsl_vector_ops glsl_vec_index glsl_rtl_ops uniform_switch switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -465,6 +465,18 @@ foreach(pair "vert:vertex" "frag:fragment")
   add_custom_target(shader_depth_tri_${ext} ALL
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
+
+# Vertex-fetch default-component / instance-rate zero-stride shader.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/vec4_default.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/vec4_default.vert"
+          -o "${DEMO_SPV_DIR}/vec4_default.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/vec4_default.vert"
+  COMMENT "glslangValidator vec4_default.vert (vertex)"
+  VERBATIM)
+add_custom_target(shader_vec4_default_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/vec4_default.vert.spv")
 
 # G6.9g.2/G6.9g.4 multi-subpass input-attachment and dependency/attachment
 # breadth shaders.
@@ -1087,6 +1099,8 @@ target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
+  shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
+  shader_glsl_rtl_ops shader_uniform_switch
   shader_switch shader_atomic shader_atomic64 shader_atomic64_breadth
   shader_int64_alu shader_int64_wide shader_int64_mem shader_int64_shared
   shader_vec128_mem
@@ -1410,7 +1424,7 @@ target_link_libraries(test_dynamic_state PRIVATE vulkan_aurora)
 target_compile_definitions(test_dynamic_state PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_dynamic_state shader_depth_tri_vert
-  shader_depth_tri_frag)
+  shader_depth_tri_frag shader_vec4_default_vert)
 add_test(NAME dynamic_state_host COMMAND test_dynamic_state)
 
 add_executable(test_core13_api tests/test_core13_api.cpp)
@@ -1880,6 +1894,8 @@ target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
+  shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
+  shader_glsl_rtl_ops shader_uniform_switch
   shader_glsl_math_rtl shader_switch shader_atomic shader_atomic64
   shader_atomic64_breadth shader_int64_alu shader_int64_wide shader_int64_mem
   shader_int64_shared shader_vec128_mem
