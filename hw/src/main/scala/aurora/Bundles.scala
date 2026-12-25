@@ -164,13 +164,12 @@ class KernelLaunch(c: AuroraConfig) extends Bundle {
   val blockY = UInt(10.W)
   val blockZ = UInt(10.W)
   val entryPc = UInt(32.W)
-  /** A2f: this dispatch resumes a mid-workgroup checkpoint spilled to the
-    * context's configured spill window. When set the CU restores the full
-    * SIMT checkpoint from memory before executing the same workgroup again. */
-  val checkpointRestore = Bool()
-  /** Pipeline-statistics launch kind (0 none, 1 compute, 2 vertex,
-    * 3 fragment) for the hardware CU-launch counter path. */
-  val kind = UInt(2.W)
+  /** A2f: bit0 is the mid-workgroup checkpoint-restore flag: when set the CU
+    * restores the full SIMT checkpoint from memory before executing the same
+    * workgroup again. Bits 2:1 carry the pipeline-statistics launch kind
+    * (0 none, 1 compute, 2 vertex, 3 fragment). Keeping the kind packed in
+    * this existing field preserves the default CP/CU block port ABI. */
+  val checkpointRestore = UInt(3.W)
 }
 
 /** One workgroup's completion.

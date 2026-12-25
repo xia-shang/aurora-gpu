@@ -386,7 +386,7 @@ static void step() {
   // its cursor on the same edge, so sampling afterwards would name the next WG.
   const uint32_t launchWgNow = dut->io_launch_bits_wgId;
   const uint32_t launchCtxNow = dut->io_activeCtx;
-  const bool launchCkptNow = dut->io_launch_bits_checkpointRestore;
+  const bool launchCkptNow = (dut->io_launch_bits_checkpointRestore & 1);
   const bool ckptReqNow = dut->io_ckptReq;
   const uint64_t ckptBaseNow = dut->io_ckptSpillBase;
   const uint32_t ckptSizeNow = dut->io_ckptSpillSize;

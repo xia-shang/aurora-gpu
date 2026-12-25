@@ -3661,8 +3661,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   hostLaunch.bits.blockY := launchBlockY
   hostLaunch.bits.blockZ := launchBlockZ
   hostLaunch.bits.entryPc := launchEntry
-  hostLaunch.bits.checkpointRestore := false.B
-  hostLaunch.bits.kind := psKind
+  hostLaunch.bits.checkpointRestore := Cat(psKind, false.B)
 
   val launchSrc = Wire(Decoupled(new KernelLaunch(c)))
   launchSrc.valid := Mux(cpEnableSrc, cp.io.launch.valid, hostLaunch.valid)
@@ -3679,9 +3678,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   launchSrc.bits.blockZ := Mux(cpEnableSrc, cp.io.launch.bits.blockZ, hostLaunch.bits.blockZ)
   launchSrc.bits.entryPc := Mux(cpEnableSrc, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
   launchSrc.bits.checkpointRestore := Mux(cpEnableSrc,
-    cp.io.launch.bits.checkpointRestore, false.B)
-  launchSrc.bits.kind := Mux(cpEnableSrc, cp.io.launch.bits.kind,
-    hostLaunch.bits.kind)
+    cp.io.launch.bits.checkpointRestore, hostLaunch.bits.checkpointRestore)
 
   // Workgroup dispatch: at most one new workgroup per cycle, lowest idle CU.
   val idle = VecInit((0 until c.numCU).map(i => !cuBusy(i)))
@@ -4014,7 +4011,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   psLaunchLanes :=
     launchSrc.bits.blockX.pad(64) * launchSrc.bits.blockY.pad(64) *
       launchSrc.bits.blockZ.pad(64)
-  val psLaunchKind = launchSrc.bits.kind
+  val psLaunchKind = launchSrc.bits.checkpointRestore(2, 1)
   val psAsmDone = asm.io.done && asm.io.fault === 0.U
   val psCpRasterStart = cpEnableSrc && raster.io.start && !raster.io.busy
   val psCpTriCount = cp.io.raster.triCount.pad(64)

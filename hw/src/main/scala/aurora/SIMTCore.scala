@@ -777,7 +777,7 @@ class SIMTCore(c: AuroraConfig, val warpBase: Int = 0,
     ckptLineIdx := 0.U
     ckptWordInLine := 0.U
     ckptCycleCnt := 0.U
-    when(io.launch.bits.checkpointRestore) {
+    when(io.launch.bits.checkpointRestore(0)) {
       ckptFsm := cfRstHeaderReq
       ckptActive := false.B
       ckptHalted := false.B
