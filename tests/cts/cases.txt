@@ -593,6 +593,35 @@ dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment
 dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.vertex.single_descriptor.offset_view_nonzero
 dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment.single_descriptor.offset_view_nonzero
 
+# Core Vulkan 1.1 multiview: masks, vertex/fragment ViewIndex/Layer, depth,
+# clear/load, dynamic rendering, secondary commands, queries and indexed draws.
+dEQP-VK.multiview.masks.no_queries.15
+dEQP-VK.multiview.masks.no_queries.1_2_4_8
+dEQP-VK.multiview.masks.no_queries.5_10_5_10
+dEQP-VK.multiview.masks.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.renderpass2.masks.no_queries.8_1_1_8
+dEQP-VK.multiview.renderpass2.masks.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.dynamic_rendering.masks.no_queries.15_15_15_15
+dEQP-VK.multiview.index.vertex_shader.no_queries.1_2_4_8
+dEQP-VK.multiview.index.fragment_shader.no_queries.5_10_5_10
+dEQP-VK.multiview.renderpass2.index.vertex_shader.no_queries.1_2_4_8
+dEQP-VK.multiview.dynamic_rendering.index.fragment_shader.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.depth.no_queries.3_6_12_9_6_12_9_3_6_12_9_3
+dEQP-VK.multiview.dynamic_rendering.depth.no_queries.3_6_12_9_6_12_9_3_6_12_9_3
+dEQP-VK.multiview.readback_implicit_clear.no_queries.1_2_4_8
+dEQP-VK.multiview.readback_explicit_clear.no_queries.5_10_5_10
+dEQP-VK.multiview.dynamic_rendering.readback_implicit_clear.no_queries.15
+dEQP-VK.multiview.clear_attachments.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.dynamic_rendering.clear_attachments.no_queries.1_2_4_8
+dEQP-VK.multiview.secondary_cmd_buffer.no_queries.5_10_5_10
+dEQP-VK.multiview.dynamic_rendering.secondary_cmd_buffer.no_queries.1_2_4_8
+dEQP-VK.multiview.queries.get_query_pool_results.1_2_4_8
+dEQP-VK.multiview.queries.cmd_copy_query_pool_results.15
+dEQP-VK.multiview.input_instance.no_queries.5_10_5_10
+dEQP-VK.multiview.draw_indexed.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.draw_indirect.no_queries.8_1_1_8
+dEQP-VK.multiview.draw_indirect_indexed.no_queries.1_2_4_8
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
