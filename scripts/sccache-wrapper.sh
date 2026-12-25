@@ -70,6 +70,18 @@ fi
 
 args=()
 for arg in "$@"; do
+  # Runtime path macros are compiled into binaries and may be used from an
+  # arbitrary working directory. Only normalize the test shader dir macro
+  # when it lives under <worktree>/build (tests run from the worktree root or
+  # build directory where .aurora-root exists there), and leave all other -D
+  # values untouched.
+  if [[ "$arg" == -D* ]]; then
+    if [[ "$arg" == -DAURORA_SPV_DIR=* && "$arg" == *"$ROOT/build/"* ]]; then
+      arg="${arg//"$ROOT/build/"/.aurora-root/build/}"
+    fi
+    args+=("$arg")
+    continue
+  fi
   arg="${arg//"$ROOT"/.aurora-root}"
   if [[ "$MAIN_ROOT" != "$ROOT" ]]; then
     arg="${arg//"$MAIN_ROOT/.tools"/.aurora-root/.tools}"
