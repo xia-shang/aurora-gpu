@@ -475,8 +475,13 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     for (int64_t px = bx0; px <= bx1; ++px) {
                         const double dx = static_cast<double>(px) + 0.5;
                         const double dy = static_cast<double>(py) + 0.5;
-                        if (std::fabs(dx - sv.x) > half ||
-                            std::fabs(dy - sv.y) > half)
+                        // Half-open square [-half, +half): a size-1 point
+                        // centred exactly on an integer pixel corner selects
+                        // exactly one pixel (the lower-left sample), matching
+                        // the Vulkan CTS point-occlusion count expectation and
+                        // the RTL pointCoveredAt contract.
+                        if (dx < sv.x - half || dx >= sv.x + half ||
+                            dy < sv.y - half || dy >= sv.y + half)
                             continue;
                         if (!emit(px, py, depth, invw, p.vary,
                                   varying_count))

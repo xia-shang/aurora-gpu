@@ -419,9 +419,9 @@ def main() -> int:
              indices=[0, 1, 2, 3, 0xFFFFFFFF],
              payloads=[0x11, 0x22, 0x33, 0x44]),
         # G6.11 points: a point at a pixel centre covers exactly that pixel for
-        # PointSize 1; a point on an integer pixel coordinate is centred on the
-        # shared corner and covers the four adjacent pixel centres (the square
-        # boundary is inclusive). A size-4 point is a 4x4 square on pixel
+        # PointSize 1; a point on an integer pixel coordinate uses the
+        # half-open square [-half, +half) and selects the single lower-left
+        # adjacent pixel centre. A size-4 point is a 4x4 square on pixel
         # boundaries. Near/far clip drops the point, the exact plane is kept.
         dict(name="point_center", topology="point",
              verts=[(-0.46875, -0.46875, 0.5, 1.0)], payloads=[0x11]),
@@ -935,8 +935,8 @@ def main() -> int:
           "the segment's first index is the new fan origin")
     # G6.11 point/line directed evidence beyond the record/pixel equality.
     point_edge_px = {(x, y) for x, y, _ in expected["point_edge"][1]}
-    check("point on a pixel corner covers four adjacent centres",
-          point_edge_px == {(7, 7), (8, 7), (7, 8), (8, 8)},
+    check("point on a pixel corner covers the lower-left pixel",
+          point_edge_px == {(7, 7)},
           f"{len(point_edge_px)} pixels around (8,8)")
     point4 = {(x, y) for x, y, _ in expected["point_size4"][1]}
     check("PointSize 4.0 covers a 4x4 square",

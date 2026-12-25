@@ -385,7 +385,9 @@ def line_bbox(v0: Vertex, v1: Vertex, width: int, height: int,
 def point_covered(v0: Vertex, x: int, y: int, point_size: int) -> bool:
     px, py = pixel_center(x, y)
     half = point_size >> 1
-    return abs(v0.sx - px) <= half and abs(v0.sy - py) <= half
+    dx = v0.sx - px
+    dy = v0.sy - py
+    return (-half < dx <= half) and (-half < dy <= half)
 
 
 def line_diamond(v0: Vertex, v1: Vertex, x: int, y: int) -> tuple[bool, int]:
@@ -1825,11 +1827,10 @@ class TestPointsLines(unittest.TestCase):
         result = rasterize([(p, p, p)], 16, 16, prim_kind=1)
         self.assertEqual(_pixels(result), [(8, 8)])
 
-    def test_point_on_pixel_corner_covers_four(self) -> None:
+    def test_point_on_pixel_corner_covers_lower_left_pixel(self) -> None:
         p = _v(8.0, 8.0)
         result = rasterize([(p, p, p)], 16, 16, prim_kind=1)
-        self.assertEqual(set(_pixels(result)),
-                         {(7, 7), (8, 7), (7, 8), (8, 8)})
+        self.assertEqual(set(_pixels(result)), {(7, 7)})
 
     def test_point_size_4(self) -> None:
         p = _v(8.0, 8.0)

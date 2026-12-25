@@ -972,10 +972,12 @@ bool test_format_matrix(Ctx& ctx) {
                "ASTC LDR feature matrix");
     for (VkFormat f : kAstcHdr)
         expect(f, kTransfer | kSampled, "ASTC HDR feature matrix");
-    for (VkFormat f : {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UNORM,
-                       VK_FORMAT_D16_UNORM})
+    for (VkFormat f : {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UNORM})
         expect(f, kTransfer | kSampled | kLinear,
-               "R8/R16/D16 shadow feature matrix");
+               "R8/R16 shadow feature matrix");
+    expect(VK_FORMAT_D16_UNORM,
+           kTransfer | kSampled | kLinear | kDepthAttach,
+           "D16_UNORM shadow+depth feature matrix");
     expect(VK_FORMAT_D32_SFLOAT, kTransfer | kSampled | kLinear | kDepthAttach,
            "D32_SFLOAT shadow+depth feature matrix");
     for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT,
@@ -1018,6 +1020,18 @@ bool test_image_query_matrix(Ctx& ctx) {
                ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 1 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
            "2D storage+sampled RGBA8 query limits");
+    EXPECT(query(VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+                 &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 1 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "D16 depth-attachment query is 1x single-mip single-layer");
+    EXPECT(query(VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 64 && ifp.sampleCounts ==
+                                              VK_SAMPLE_COUNT_1_BIT,
+           "D16 shadow sampled/transfer query preserved");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled,
                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) == VK_SUCCESS &&
@@ -1142,6 +1156,16 @@ bool test_create_negative_matrix(Ctx& ctx) {
          sampled);
     fail("depth with sampled usage rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_D24_UNORM_S8_UINT, 8, 8, 1, 1, 1, one, 0, sampled);
+    fail("D16 depth+sampled usage rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_D16_UNORM, 8, 8, 1, 1, 1, one, 0,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+             VK_IMAGE_USAGE_SAMPLED_BIT);
+    fail("D16 depth attachment mip2 rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_D16_UNORM, 8, 8, 1, 2, 1, one, 0,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    fail("D16 depth MSAA 4x rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_D16_UNORM, 8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
     fail("BC6H create rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_BC6H_UFLOAT_BLOCK, 8, 8, 1, 1, 1, one, 0, sampled);
     fail("BC7 create rejected", VK_IMAGE_TYPE_2D,

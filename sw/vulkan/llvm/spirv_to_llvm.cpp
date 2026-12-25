@@ -299,6 +299,7 @@ enum SpvDecoration : uint32_t {
 
 enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
+    BuiltInPointSize = 1,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInSampleId = 18,
@@ -2680,6 +2681,16 @@ private:
             if (has_position_)
                 return fail(error, "multiple gl_Position outputs");
             has_position_ = true;
+            // gl_PerVertex commonly also carries gl_PointSize (member 1,
+            // offset 16).  The bounded rasterizer has no PointSize output and
+            // uses the Vulkan default 1.0, but reserve its output slot so a
+            // shader that writes gl_PointSize = 1.0 does not overwrite the
+            // next invocation's stage-out record.
+            if (sdit != decorations_.end()) {
+                for (const auto& mb : sdit->second.member_builtins)
+                    if (mb.second == BuiltInPointSize)
+                        vertex_point_size_output_ = true;
+            }
             return true;
         }
         if (!dec || !dec->has_location)
@@ -2709,6 +2720,8 @@ private:
             graphics_out_stride_ =
                 16 + 16 * (output_locations_.empty() ? 0
                                                     : max_out_location_ + 1);
+            if (vertex_point_size_output_ && graphics_out_stride_ < 32u)
+                graphics_out_stride_ = 32u;
         } else {
             // G6.2e: the RTL/graphics pipeline interpolates at most four
             // non-flat (smooth/noperspective) fragment input locations; flat
@@ -11660,6 +11673,7 @@ private:
     uint32_t deriv_base_ = 0;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;
+    bool vertex_point_size_output_ = false;
     uint32_t discard_offset_ = 16;
     uint32_t max_in_location_ = 0;
     uint32_t max_out_location_ = 0;

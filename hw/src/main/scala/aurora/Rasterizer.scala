@@ -524,15 +524,15 @@ class Rasterizer(c: AuroraConfig) extends Module {
   }
 
   // ---- point coverage ---------------------------------------------------
-  // A point is a pointSize-square centred on the vertex. Sample points on the
-  // square boundary are covered (the spec tests whether the sample intersects
-  // the region), which also makes a size-1.0 point at an integer pixel
-  // coordinate cover the two/four adjacent pixel centres. Point centres in
-  // the tests land on pixel centres or edges.
-  def abs64(a: SInt): SInt = Mux(a < 0.S, (0.S(64.W) - a)(63, 0).asSInt, a)
+  // A point is a pointSize-square centred on the vertex, tested as the
+  // half-open interval [-half, +half) so a size-1.0 point centred on an
+  // integer pixel corner selects exactly one pixel (lower-left sample) rather
+  // than four; pixel-centre points and larger sizes keep their full square.
+  def pointAxisCovered(delta: SInt): Bool =
+    (delta <= psHalf) && (delta > -psHalf)
   def pointCoveredAt(x: UInt, y: UInt): Bool = {
-    (abs64(v0x - pixelCenterX(x)) <= psHalf) &&
-    (abs64(v0y - pixelCenterY(y)) <= psHalf)
+    pointAxisCovered(v0x - pixelCenterX(x)) &&
+    pointAxisCovered(v0y - pixelCenterY(y))
   }
 
   // ---- line coverage: Vulkan diamond-exit rule, width 1 -----------------

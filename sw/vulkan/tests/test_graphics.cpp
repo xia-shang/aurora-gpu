@@ -158,10 +158,13 @@ struct Image {
 };
 
 uint32_t test_format_bpp(VkFormat format) {
-    return format == VK_FORMAT_R16G16B16A16_UNORM ||
-                   format == VK_FORMAT_D32_SFLOAT_S8_UINT
-               ? 8u
-               : 4u;
+    if (format == VK_FORMAT_R16G16B16A16_UNORM ||
+        format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+        return 8u;
+    if (format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_R16_UNORM ||
+        format == VK_FORMAT_R8_UNORM)
+        return format == VK_FORMAT_R8_UNORM ? 1u : 2u;
+    return 4u;
 }
 
 bool create_image_format(GfxContext& ctx, Image* out, uint32_t w, uint32_t h,
@@ -199,9 +202,14 @@ bool create_image_format(GfxContext& ctx, Image* out, uint32_t w, uint32_t h,
     EXPECT((ifp.sampleCounts & samples) != 0,
            "image format properties report the requested sample count");
     if (samples == VK_SAMPLE_COUNT_1_BIT &&
-        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT &&
+        format != VK_FORMAT_D16_UNORM)
         EXPECT((ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0,
                "depth attachment format properties report 4x support");
+    if (format == VK_FORMAT_D16_UNORM &&
+        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        EXPECT(ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "D16 depth attachment properties report 1x only");
 
     const uint64_t sample_count =
         samples == VK_SAMPLE_COUNT_8_BIT ? 8u
@@ -1277,7 +1285,8 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
         verts.push_back(v);
     };
     // Point list: centres (8.5,8.5), (20.5,8.5), a shared pixel corner
-    // (8.0,20.0) that covers four centres, and an interior point.
+    // (8.0,20.0) whose half-open size-1 square selects the lower-left pixel,
+    // and an interior point.
     add(8.5f, 8.5f, 1.0f, 0.0f, 0.0f);
     add(20.5f, 8.5f, 1.0f, 0.0f, 0.0f);
     add(8.0f, 20.0f, 1.0f, 0.0f, 0.0f);
@@ -1396,9 +1405,9 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     };
     EXPECT(at(8, 8, 0) == 255 && at(8, 8, 1) == 0,
            "point at a pixel centre covers that pixel");
-    EXPECT(at(7, 19, 0) == 255 && at(8, 19, 0) == 255 &&
-               at(7, 20, 0) == 255 && at(8, 20, 0) == 255,
-           "point on a pixel corner covers the four adjacent centres");
+    EXPECT(at(7, 19, 0) == 255 && at(8, 19, 0) == 0 &&
+               at(7, 20, 0) == 0 && at(8, 20, 0) == 0,
+           "point on a pixel corner selects the lower-left pixel");
     EXPECT(at(10, 30, 1) == 255 && at(10, 30, 0) == 0,
            "horizontal line covers its span");
     EXPECT(at(30, 10, 1) == 255, "vertical line covers its span");
@@ -5269,6 +5278,127 @@ bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
     return ok;
 }
 
+// Host RefBackend D16_UNORM depth attachment: 2-byte storage, 16-bit UNORM
+// clear/write/readback, and depth test with the full 0..65535 domain.
+bool test_d16_depth(GfxContext& ctx) {
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_image_format(ctx, &depth, kW, kH, VK_FORMAT_D16_UNORM,
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                             VK_IMAGE_ASPECT_DEPTH_BIT))
+        return false;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!create_ds_render_pass(ctx, VK_FORMAT_D16_UNORM, &rp)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_depth_pipeline(ctx, rp, &pipeline, true, true,
+                               VK_COMPARE_OP_LESS))
+        return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kDepthVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, static_cast<VkDeviceSize>(kW) * kH * 4,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kDepthVertices, sizeof(kDepthVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+    if (!run_commands(ctx)) return false;
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 2;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    // Far first then near: near must win the LESS test.
+    vkCmdDraw(ctx.cb, 3, 1, 3, 0);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, color.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                           &region);
+    if (!submit(ctx)) return false;
+    std::vector<uint8_t> px;
+    if (!read_color_buffer(ctx, rb_mem, &px)) return false;
+    const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2) * 4;
+    EXPECT(px[center + 1] > 200 && px[center + 0] < 40,
+           "D16 depth test keeps near green triangle");
+
+    VkSubresourceLayout layout{};
+    VkImageSubresource sub{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0};
+    vkGetImageSubresourceLayout(ctx.device, depth.image, &sub, &layout);
+    EXPECT(layout.rowPitch == kW * 2,
+           "D16 depth row pitch is width*2");
+    void* depth_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                         &depth_map));
+    const uint8_t* dp = static_cast<const uint8_t*>(depth_map);
+    auto raw_at = [&](uint32_t x, uint32_t y) -> uint16_t {
+        uint16_t v = 0;
+        std::memcpy(&v, dp + static_cast<size_t>(y) * layout.rowPitch +
+                            static_cast<size_t>(x) * 2,
+                    2);
+        return v;
+    };
+    const uint16_t center_raw =
+        raw_at(static_cast<uint32_t>(kW / 2), static_cast<uint32_t>(kH / 2));
+    const uint16_t corner_raw = raw_at(0, 0);
+    EXPECT(corner_raw == 65535u,
+           "D16 depth clear 1.0 stores 0xFFFF");
+    EXPECT(center_raw >= 16383u && center_raw <= 16385u,
+           "D16 depth near 0.25 stores 16-bit UNORM");
+    std::printf("d16 depth: centre raw=%u corner raw=%u rowPitch=%llu\n",
+                static_cast<unsigned>(center_raw),
+                static_cast<unsigned>(corner_raw),
+                static_cast<unsigned long long>(layout.rowPitch));
+    vkUnmapMemory(ctx.device, depth.memory);
+
+    // vkCmdClearDepthStencilImage packs 0.5 as round(0.5*65535)=32768.
+    if (!run_commands(ctx)) return false;
+    VkClearDepthStencilValue clear_depth{};
+    clear_depth.depth = 0.5f;
+    VkImageSubresourceRange depth_range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+    vkCmdClearDepthStencilImage(
+        ctx.cb, depth.image, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        &clear_depth, 1, &depth_range);
+    if (!submit(ctx)) return false;
+    if (!depth_map) {
+        vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0, &depth_map);
+    }
+    dp = static_cast<const uint8_t*>(depth_map);
+    EXPECT(raw_at(0, 0) == 32768u && raw_at(kW - 1, kH - 1) == 32768u,
+           "D16 vkCmdClearDepthStencilImage stores 16-bit 0.5");
+    vkUnmapMemory(ctx.device, depth.memory);
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return true;
+}
+
 bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
     // Optimal tiling.
     {
@@ -5354,7 +5484,7 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         if (out) vkDestroyRenderPass(ctx.device, out, nullptr);
     }
     // G6.8: D24_UNORM_S8_UINT and D32_SFLOAT_S8_UINT are ROP v2 depth/
-    // stencil attachments; D16 is still rejected.
+    // stencil attachments; D16_UNORM is a host-backed 1x depth attachment.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -5372,9 +5502,23 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         if (img) vkDestroyImage(ctx.device, img, nullptr);
         ii.format = VK_FORMAT_D16_UNORM;
         img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "D16_UNORM depth rejected (ROPs support D24/D24S8/D32S8)");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "D16_UNORM 1x depth image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        // D16 depth is bounded to 1x: MSAA and mixed depth+sampled usage
+        // reject loudly rather than falling into an unsupported path.
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) != VK_SUCCESS,
+               "D16_UNORM MSAA depth image rejected");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT;
+        img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) != VK_SUCCESS,
+               "D16_UNORM combined depth+sampled usage rejected");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     // A depth format with colour-attachment usage is rejected.
     {
@@ -8653,6 +8797,7 @@ int main() {
         ok = ok && test_draw_and_readback(ctx, rp);
         ok = ok && test_shader_breadth(ctx, rp);
         ok = ok && test_depth_draw(ctx, depth_rp);
+        ok = ok && test_d16_depth(ctx);
         ok = ok && test_dynamic_rendering(ctx, rp);
         ok = ok && test_queries(ctx);
         ok = ok && test_unsupported(ctx, rp);
