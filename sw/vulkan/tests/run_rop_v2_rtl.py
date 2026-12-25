@@ -99,6 +99,21 @@ def main() -> int:
         if diff:
             failures.append(f"{name}: {diff} ref/RTL byte differences")
 
+    # Bounded 128-bit RGBA32F colour attachment differential (render-pass and
+    # dynamic-rendering clears/draws/readback, write masks, explicit clear and
+    # the loud negative matrix). Reuse this existing CTest row so the frozen
+    # CTest inventory count stays unchanged.
+    rgba_out = os.path.join(outdir, "rgba32f")
+    rgba_script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "run_rgba32f_rtl.py")
+    rgba = subprocess.run([sys.executable, rgba_script, test, icd, rgba_out],
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, timeout=TIMEOUT)
+    if rgba.stdout:
+        sys.stdout.write(rgba.stdout)
+    if rgba.returncode != 0:
+        failures.append(f"RGBA32F differential failed (exit {rgba.returncode})")
+
     if failures:
         for message in failures:
             print(f"FAIL: {message}", file=sys.stderr)

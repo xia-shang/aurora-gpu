@@ -1688,8 +1688,8 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     // 8 bytes/sample for RGBA16). Every active attachment is mapped; the ROP
     // script receives each base address and format.
     auto msaa_bpp = [&](uint32_t fmt) -> uint64_t {
-        return job_msaa ? (fmt == 3u ? 8u : 4u)
-                        : (fmt == 3u ? 8u : 4u);
+        if (fmt == 4u) return 16u;
+        return fmt == 3u ? 8u : 4u;
     };
     const uint64_t color_bpp = msaa_bpp(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
@@ -1747,13 +1747,12 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                                  &resolve_img3};
     if (job.resolve_enable) {
         for (uint32_t t = 0; t < job.color_count; ++t) {
-            const uint64_t rbpp =
-                (t == 0 ? job.color_format
-                        : (t == 1 ? job.color_format1
-                                  : (t == 2 ? job.color_format2
-                                            : job.color_format3))) == 3u
-                    ? 8u
-                    : 4u;
+            const uint32_t rfmt =
+                t == 0 ? job.color_format
+                       : (t == 1 ? job.color_format1
+                                 : (t == 2 ? job.color_format2
+                                           : job.color_format3));
+            const uint64_t rbpp = rfmt == 4u ? 16u : (rfmt == 3u ? 8u : 4u);
             if (!map_address(rel, resolve_bases[t], pixels * rbpp,
                              resolve_imgs[t], &err))
                 return failure(FaultCode::PageFault,
@@ -1787,7 +1786,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         " " + std::to_string(job.depth_func & 7u) + " " +
         std::to_string(job.blend_mode & 0xFu) + " " +
         std::to_string(job.write_mask & 0xFu) + " " +
-        std::to_string(job.color_format & 3u) + " " +
+        std::to_string(job.color_format & 7u) + " " +
         std::to_string(job.depth_format & 3u) + " " +
         (job.stencil_enable ? "1" : "0") + " " +
         std::to_string(job.stencil_func & 7u) + " " +
@@ -1816,15 +1815,15 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         (job.hiz_enable ? "1" : "0") + " " +
         std::to_string(job.color_count) + " " +
         hex64(job.color_count > 1 ? color_img1 : 0) + " " +
-        std::to_string(job.color_format1 & 3u) + " " +
+        std::to_string(job.color_format1 & 7u) + " " +
         std::to_string(job.blend_mode1 & 0xFu) + " " +
         std::to_string(job.write_mask1 & 0xFu) + " " +
         hex64(job.color_count > 2 ? color_img2 : 0) + " " +
-        std::to_string(job.color_format2 & 3u) + " " +
+        std::to_string(job.color_format2 & 7u) + " " +
         std::to_string(job.blend_mode2 & 0xFu) + " " +
         std::to_string(job.write_mask2 & 0xFu) + " " +
         hex64(job.color_count > 3 ? color_img3 : 0) + " " +
-        std::to_string(job.color_format3 & 3u) + " " +
+        std::to_string(job.color_format3 & 7u) + " " +
         std::to_string(job.blend_mode3 & 0xFu) + " " +
         std::to_string(job.write_mask3 & 0xFu) + " " +
         hex64(job.resolve_enable && job.color_count > 1 ? resolve_img1 : 0) +
@@ -1842,7 +1841,12 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         hex64(resolve_depth_img) + " " +
         hex64(resolve_stencil_img) + " " +
         (job.alpha_to_coverage ? "1" : "0") + " " +
-        (job.alpha_to_one ? "1" : "0") + "\n";
+        (job.alpha_to_one ? "1" : "0") + " " +
+        // Optional tokens 64..79 (wide/atom/full controls) stay zero on the
+        // ICD SimBackend path; RGBA32F clear high words land at 80/81.
+        "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " +
+        std::to_string(job.clear_color0_hi) + " " +
+        std::to_string(job.clear_color1_hi) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))

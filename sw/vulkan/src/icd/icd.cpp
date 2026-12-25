@@ -1544,15 +1544,16 @@ bool is_color_image_format(VkFormat format) {
            is_bgra8_image_format(format);
 }
 
-// Bounded host colour attachment: 128-bit RGBA32F render target clear/draw
-// /copy/readback only. Sampled/storage/input-attachment/array/mip/MSAA/blend
+// Bounded 128-bit RGBA32F colour attachment: render-target clear/draw
+// /copy/readback only on both the host RefBackend and the RTL ROP (format
+// code 4). Sampled/storage/input-attachment/array/mip/MSAA/blend/resolve
 // combinations stay loud rejections.
 bool is_rgba32f_image_format(VkFormat format) {
     return format == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 
-// G6.8: the ROP v2 colour formats a render pass / pipeline can select. The
-// RGBA32F attachment is a host-reference-only format beyond the ROP encodings.
+// G6.8: the ROP v2 colour formats a render pass / pipeline can select,
+// including the bounded 128-bit RGBA32F target (format code 4).
 bool is_color_attachment_format(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
@@ -2008,8 +2009,11 @@ bool rtl_graphics_hiz() {
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
-// ROP v2 colour-format encoding (hw/src/main/scala/aurora/ROP.scala).
-bool rtl_color_format(VkFormat format, uint32_t* out) {    switch (format) {
+// ROP v2 colour-format encoding shared by the host RefBackend and the RTL
+// ROP (hw/src/main/scala/aurora/ROP.scala). Code 4 is the bounded 128-bit
+// RGBA32F render target (raw IEEE-754 float bits, replace/write-mask at 1x).
+bool rtl_color_format(VkFormat format, uint32_t* out) {
+    switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_UNORM:  // canonical RGBA8 storage
             *out = 0;
@@ -2023,19 +2027,17 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {    switch (format) {
         case VK_FORMAT_R16G16B16A16_UNORM:
             *out = 3;
             return true;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            *out = 4;
+            return true;
         default:
             return false;
     }
 }
 
-// Host reference colour-format encoding: the ROP v2 codes plus host-only
-// code 4 for the 128-bit RGBA32F attachment (not encodable by the RTL ROP;
-// the RTL paths call rtl_color_format and reject it loudly).
+// Host reference colour-format encoding: identical to the RTL ROP codes,
+// including code 4 for the 128-bit RGBA32F attachment.
 bool host_color_format(VkFormat format, uint32_t* out) {
-    if (is_rgba32f_image_format(format)) {
-        *out = 4;
-        return true;
-    }
     return rtl_color_format(format, out);
 }
 
@@ -2414,7 +2416,8 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         // CTS attachment helpers create (colour attachment plus transfer/
         // sampled/storage/input bits) only when COLOR_ATTACHMENT is present.
         // The actual sampled/storage/input descriptor paths reject RGBA32F
-        // loudly; transfer copies, clears and host rendering are implemented.
+        // loudly; transfer copies, clears and both host/RTL rendering are
+        // implemented.
         const VkImageUsageFlags allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -2633,8 +2636,9 @@ void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
                   (static_cast<uint32_t>(unorm16(rgba[3])) << 16);
             break;
         case VK_FORMAT_R32G32B32A32_SFLOAT:
-            // 128-bit float targets carry the raw 16-byte colour separately;
-            // the word-pair helpers are only used by 32/64-bit ROP formats.
+            // 128-bit float targets carry four raw 32-bit float words in the
+            // clearColor0/1 registers and the shader-record extension words;
+            // the 32/64-bit word-pair helpers do not apply.
             *w0 = 0;
             *w1 = 0;
             break;
@@ -2656,7 +2660,7 @@ void pack_color_source(VkFormat format, const float rgba[4], uint32_t* w0,
                        uint32_t* w1) {
     if (format == VK_FORMAT_R32G32B32A32_SFLOAT) {
         *w0 = 0;
-        *w1 = 0;  // raw 128-bit source handled by the host RGBA32F ROP path
+        *w1 = 0;  // raw 128-bit source handled by both RGBA32F ROP paths
         return;
     }
     if (format == VK_FORMAT_R8G8B8A8_SRGB) {
@@ -6245,6 +6249,13 @@ VkResult execute_rtl_resolve_color_job(
     job.color_count = static_cast<uint32_t>(colors.size());
     job.fragment_base = frag_alloc.base;
     job.count_addr = frag_alloc.base + 128;
+    for (const VkImage_T* color : colors) {
+        if (is_rgba32f_image_format(color->info.format)) {
+            *error = "RTL colour resolve: RGBA32F is a 1x replace-only target "
+                     "and does not support MSAA resolve";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     uint32_t fmt0 = 0;
     if (!rtl_color_format(colors[0]->info.format, &fmt0)) {
         *error = "RTL colour resolve: unsupported format";
@@ -6304,6 +6315,7 @@ VkResult execute_rtl_resolve_color_regions(
     const uint32_t samples = image_sample_count(src);
     if ((samples != 4 && samples != 8) || image_sample_count(dst) != 1 ||
         !is_color_attachment_format(src->info.format) ||
+        is_rgba32f_image_format(src->info.format) ||
         src->info.format != dst->info.format) {
         *error = "RTL colour resolve: unsupported sample/format combination";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -7527,8 +7539,19 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
     job.sample_mask = samples == 8 ? 0xFFu
                      : (samples == 4 ? 0xFu : 0x1u);
     job.clear_mask = 1;
-    job.clear_color0 = w0;
-    job.clear_color1 = w1;
+    if (is_rgba32f_image_format(image->info.format)) {
+        // Four raw IEEE-754 words: R/B in the existing clear words and G/A in
+        // the high halves of the widened ROP clear-colour registers.
+        uint32_t fw[4] = {0, 0, 0, 0};
+        std::memcpy(fw, color.float32, sizeof fw);
+        job.clear_color0 = fw[0];
+        job.clear_color0_hi = fw[1];
+        job.clear_color1 = fw[2];
+        job.clear_color1_hi = fw[3];
+    } else {
+        job.clear_color0 = w0;
+        job.clear_color1 = w1;
+    }
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -8473,6 +8496,30 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
     }
+    uint32_t rgba32f_attachments = 0;
+    for (uint32_t i = 0; i < color_count; ++i) {
+        VkImage_T* ci = target.colors[i];
+        if (ci->info.format != VK_FORMAT_R32G32B32A32_SFLOAT) continue;
+        ++rgba32f_attachments;
+        if (image_sample_count(ci) != 1) {
+            *error = "vkCmdDraw: RGBA32F colour attachment " +
+                     std::to_string(i) + " is bounded to 1x on the RTL ROP";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (i < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[i]) {
+            *error = "vkCmdDraw: RGBA32F colour attachment " +
+                     std::to_string(i) +
+                     " supports replace-only blending (blendEnable false)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (rgba32f_attachments > 1) {
+        *error = "vkCmdDraw: the RTL ROP carries one 128-bit RGBA32F source "
+                 "per fragment record; at most one RGBA32F colour attachment "
+                 "is supported";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     const uint32_t color_format = color_formats[0];
     uint32_t depth_format = 0;
     if (depth_image &&
@@ -8513,13 +8560,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         for (uint32_t i = 0; i < color_count; ++i) {
             if (!is_color_attachment_format(
                     target.colors[i]->info.format) ||
+                is_rgba32f_image_format(target.colors[i]->info.format) ||
                 (i > 0 && target.colors[i]->info.format ==
                               VK_FORMAT_R16G16B16A16_UNORM)) {
                 *error = "vkCmdDraw: RTL MSAA colour attachment " +
                          std::to_string(i) + " format " +
                          std::to_string(static_cast<int>(
                              target.colors[i]->info.format)) +
-                         " is unsupported";
+                         " is unsupported (RGBA32F is 1x only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
@@ -9813,6 +9861,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // -> words 9..11 (bytes 36/40/44). RGBA16 stays target-0 only and
         // keeps words 7/8 (bytes 28/32).
         for (uint32_t t = 0; t < color_count; ++t) {
+            if (target.colors[t]->info.format ==
+                VK_FORMAT_R32G32B32A32_SFLOAT) {
+                // 128-bit raw float bits occupy fragment record words 12..15
+                // (bytes 48..63); the ROP stores them without any conversion.
+                std::memcpy(dst_rec + 48, crec + 16ull * t, 16);
+                continue;
+            }
             float color[4] = {0, 0, 0, 0};
             std::memcpy(color, crec + 16ull * t, 16);
             uint32_t word0 = 0, word1 = 0;

@@ -130,6 +130,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_HIZ_TILES", "ROP_HIZ_CYCLES", "ASM_DEPTH_CLAMP",
             "ASM_ATTR3_OFF", "ASM_ATTR4_OFF",
             "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3",
+            "ROP_COLOR_FORMAT", "ROP_CLEAR_COLOR0", "ROP_CLEAR_COLOR1",
+            "ROP_CLEAR_COLOR0_HI", "ROP_CLEAR_COLOR1_HI",
             "ROP_RESOLVE_BASE1", "ROP_RESOLVE_BASE3", "ROP_QUERY_ADDR",
             "ROP_QUERY_LAST", "ROP_RESOLVE_DEPTH_MODE",
             "PS_BASE", "PS_ADDR", "PS_MASK", "PS_KIND", "PS_CMD",
@@ -434,6 +436,20 @@ class TestHostMmioWindows(unittest.TestCase):
             "FABRIC_CAP_VALUE",
         ):
             self.assertIn(name, self.regs, name)
+        # Bounded RGBA32F clear colour high words sit in the free tail before
+        # the rasterizer scissor window and are wired in the top.
+        self.assertEqual(self.regs["ROP_CLEAR_COLOR0"], 0x041C)
+        self.assertEqual(self.regs["ROP_CLEAR_COLOR1"], 0x0420)
+        self.assertEqual(self.regs["ROP_CLEAR_COLOR0_HI"], 0x04B4)
+        self.assertEqual(self.regs["ROP_CLEAR_COLOR1_HI"], 0x04B8)
+        self.assertEqual(
+            [n for n, a in self.regs.items()
+             if a in (0x04B4, 0x04B8)], ["ROP_CLEAR_COLOR0_HI", "ROP_CLEAR_COLOR1_HI"])
+        self.assertLess(self.regs["ROP_CLEAR_COLOR1_HI"], 0x0500)
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        self.assertIn("HostRegs.ROP_CLEAR_COLOR0_HI", top)
+        self.assertIn("HostRegs.ROP_CLEAR_COLOR1_HI", top)
+
 
     def test_shared_l1t_window_disjoint(self):
         agg = set(self.window("L1T_SHARED_BASE", "L1T_SHARED_END"))
@@ -1316,6 +1332,10 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_RESOLVE_STENCIL_BASE": "ROP_RESOLVE_STENCIL_BASE",
             "REG_ROP_COLOR_BASE1": "ROP_COLOR_BASE1",
             "REG_ROP_COLOR_FORMAT3": "ROP_COLOR_FORMAT3",
+            "REG_ROP_CLEAR_COLOR0": "ROP_CLEAR_COLOR0",
+            "REG_ROP_CLEAR_COLOR1": "ROP_CLEAR_COLOR1",
+            "REG_ROP_CLEAR_COLOR0_HI": "ROP_CLEAR_COLOR0_HI",
+            "REG_ROP_CLEAR_COLOR1_HI": "ROP_CLEAR_COLOR1_HI",
             "REG_ROP_BLEND_MODE2": "ROP_BLEND_MODE2",
             "REG_ROP_WRITE_MASK3": "ROP_WRITE_MASK3",
             "REG_CP_VM_REQUESTS": "CP_VM_REQUESTS",

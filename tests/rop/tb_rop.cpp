@@ -271,6 +271,8 @@ struct Job {
   uint32_t clear_mask = 0;
   uint32_t clear_color0 = 0;
   uint32_t clear_color1 = 0;
+  uint32_t clear_color0_hi = 0;
+  uint32_t clear_color1_hi = 0;
   uint32_t clear_depth = 0;
   uint32_t clear_stencil = 0;
   uint32_t samples = 1;
@@ -385,8 +387,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_stencilZpass = job.stencil_zpass;
   dut->io_cfg_stencilBase = job.stencil_base;
   dut->io_cfg_clearMask = job.clear_mask;
-  dut->io_cfg_clearColor0 = job.clear_color0;
-  dut->io_cfg_clearColor1 = job.clear_color1;
+  dut->io_cfg_clearColor0 = ((uint64_t)job.clear_color0_hi << 32) |
+                            job.clear_color0;
+  dut->io_cfg_clearColor1 = ((uint64_t)job.clear_color1_hi << 32) |
+                            job.clear_color1;
   dut->io_cfg_clearDepth = job.clear_depth;
   dut->io_cfg_clearStencil = job.clear_stencil;
   dut->io_cfg_samples = job.samples;
@@ -672,6 +676,10 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.full_const; opt_u64(ss, v); job.full_const = (uint32_t)v;
   v = job.full_partial; opt_u64(ss, v); job.full_partial = (uint32_t)v;
   v = job.full_resolve; opt_u64(ss, v); job.full_resolve = (uint32_t)v;
+  v = job.clear_color0_hi; opt_u64(ss, v);
+  job.clear_color0_hi = (uint32_t)v;
+  v = job.clear_color1_hi; opt_u64(ss, v);
+  job.clear_color1_hi = (uint32_t)v;
   return true;
 }
 

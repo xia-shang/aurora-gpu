@@ -1258,7 +1258,7 @@ struct RopJob {
     uint32_t write_mask = 0xF;    // bit0 R, bit1 G, bit2 B, bit3 A
     // G6.4 ROP v2 state. The defaults are the legacy RGBA8/D24/blend-none
     // subset used by the ICD graphics path.
-    uint32_t color_format = 0;    // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+    uint32_t color_format = 0;    // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
     uint32_t depth_format = 0;    // 0 D24, 1 D24S8, 2 D32 + u8 stencil
     uint32_t blend_mode = 0;      // 0 none .. 8 one-minus-src-alpha
     bool stencil_enable = false;
@@ -1271,8 +1271,13 @@ struct RopJob {
     uint32_t stencil_zpass = 0;
     uint64_t stencil_base = 0;    // u8/pixel (u8/sample at 4x/8x), used by D32
     uint32_t clear_mask = 0;      // bit0 colour, bit1 depth, bit2 stencil
-    uint32_t clear_color0 = 0;
-    uint32_t clear_color1 = 0;
+    uint32_t clear_color0 = 0;      // legacy word 0 / RGBA32F R bits
+    uint32_t clear_color1 = 0;      // legacy word 1 / RGBA32F B bits
+    // RGBA32F raw IEEE-754 clear words completing the 128-bit colour:
+    // {clear_color0_hi, clear_color0} = {G, R} and
+    // {clear_color1_hi, clear_color1} = {A, B}. Legacy formats ignore them.
+    uint32_t clear_color0_hi = 0;
+    uint32_t clear_color1_hi = 0;
     uint32_t clear_depth = 0;
     uint32_t clear_stencil = 0;
     // G6.9 multiple render targets. `color_count` is 1..4 on the 1x path;

@@ -117,7 +117,7 @@ object HostRegs {
   // G6.4 ROP v2 window (0x0400..0x0434). The legacy ROP block above keeps its
   // register numbers; these registers select the colour/depth format, the
   // stencil state and the fast clear, and expose the v2 counters.
-  val ROP_COLOR_FORMAT = 0x0400   // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+  val ROP_COLOR_FORMAT = 0x0400   // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
   val ROP_DEPTH_FORMAT = 0x0404   // 0 D24, 1 D24S8, 2 D32 (+ u8 stencil)
   val ROP_STENCIL_ENABLE = 0x0408 // bit0
   val ROP_STENCIL_FUNC = 0x040c   // [2:0] func, [10:3] ref,
@@ -125,8 +125,8 @@ object HostRegs {
   val ROP_STENCIL_OPS = 0x0410    // [2:0] sfail, [5:3] zfail, [8:6] zpass
   val ROP_STENCIL_BASE = 0x0414   // u8/pixel stencil buffer (D32)
   val ROP_CLEAR = 0x0418          // bit0 colour, bit1 depth, bit2 stencil
-  val ROP_CLEAR_COLOR0 = 0x041c   // raw storage word (RGBA16: R|G<<16)
-  val ROP_CLEAR_COLOR1 = 0x0420   // raw storage word (RGBA16: B|A<<16)
+  val ROP_CLEAR_COLOR0 = 0x041c   // raw storage word (RGBA16: R|G<<16); RGBA32F R
+  val ROP_CLEAR_COLOR1 = 0x0420   // raw storage word (RGBA16: B|A<<16); RGBA32F B
   val ROP_CLEAR_DEPTH = 0x0424
   val ROP_CLEAR_STENCIL = 0x0428  // bits 7:0
   val ROP_CLEARED = 0x042c        // RO pixels filled by the last clear job
@@ -144,7 +144,7 @@ object HostRegs {
   val ROP_COLOR_BASE1 = 0x044c     // RW target 1 base
   val ROP_COLOR_BASE2 = 0x0450     // RW target 2 base
   val ROP_COLOR_BASE3 = 0x0454     // RW target 3 base
-  val ROP_COLOR_FORMAT1 = 0x0458   // RW target 1 format (0..3, RGBA16 N=1 only)
+  val ROP_COLOR_FORMAT1 = 0x0458   // RW target 1 format (0..4, RGBA16 N=1 only)
   val ROP_COLOR_FORMAT2 = 0x045c   // RW target 2 format
   val ROP_COLOR_FORMAT3 = 0x0460   // RW target 3 format
   val ROP_BLEND_MODE1 = 0x0464     // RW target 1 blend mode
@@ -180,6 +180,11 @@ object HostRegs {
   // before blending/storage. Other configurations fault 3 in the ROP.
   val ROP_ALPHA_TO_COVERAGE = 0x04ac    // RW bit0
   val ROP_ALPHA_TO_ONE = 0x04b0         // RW bit0
+  // RGBA32F (format 4) clear colour high halves: {ROP_CLEAR_COLOR0_HI,
+  // ROP_CLEAR_COLOR0} = {G, R} and {ROP_CLEAR_COLOR1_HI, ROP_CLEAR_COLOR1} =
+  // {A, B}, all raw IEEE-754 words. Legacy formats use only the low words.
+  val ROP_CLEAR_COLOR0_HI = 0x04b4      // RW RGBA32F G bits
+  val ROP_CLEAR_COLOR1_HI = 0x04b8      // RW RGBA32F A bits
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

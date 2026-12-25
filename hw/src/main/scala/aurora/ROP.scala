@@ -34,8 +34,9 @@ class RopConfig(c: AuroraConfig) extends Record {
   val blendMode = UInt(4.W)
   val writeMask = UInt(4.W) // bit0 R, bit1 G, bit2 B, bit3 A
 
-  // G6.4 colour and depth/stencil formats.
-  val colorFormat = UInt(2.W) // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+  // G6.4 colour and depth/stencil formats. Code 4 is the 128-bit
+  // RGBA32F render target (raw IEEE-754 words, replace/mask-only at 1x).
+  val colorFormat = UInt(3.W) // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
   val depthFormat = UInt(2.W) // 0 D24, 1 D24S8, 2 D32 (+ separate stencil)
   val stencilEnable = Bool()
   val stencilFunc = UInt(3.W)      // 0 NEVER .. 7 ALWAYS
@@ -49,8 +50,13 @@ class RopConfig(c: AuroraConfig) extends Record {
   // Fast clear: bit0 colour, bit1 depth, bit2 stencil. A non-zero mask turns
   // the job into a clear of the width*height rectangle.
   val clearMask = UInt(3.W)
-  val clearColor0 = UInt(32.W)  // raw storage word (RGBA16: R|G<<16)
-  val clearColor1 = UInt(32.W)  // raw storage word (RGBA16: B|A<<16)
+  // Clear colour registers. The low 32 bits are the legacy raw storage
+  // words (RGBA8/RGB10A2/sRGB clear word, or RGBA16 R|G and B|A halves).
+  // For RGBA32F code 4 the four 32-bit lanes are
+  // {clearColor1[63:32], clearColor1[31:0], clearColor0[63:32],
+  //  clearColor0[31:0]} = {A, B, G, R} raw IEEE-754 bits.
+  val clearColor0 = UInt(64.W)
+  val clearColor1 = UInt(64.W)
   val clearDepth = UInt(32.W)
   val clearStencil = UInt(8.W)
   // G6.5 fixed-pattern MSAA. 1 is the legacy path; 4 or 8 selects that many
@@ -77,9 +83,9 @@ class RopConfig(c: AuroraConfig) extends Record {
   val colorBase1 = UInt(c.addrBits.W)
   val colorBase2 = UInt(c.addrBits.W)
   val colorBase3 = UInt(c.addrBits.W)
-  val colorFormat1 = UInt(2.W)
-  val colorFormat2 = UInt(2.W)
-  val colorFormat3 = UInt(2.W)
+  val colorFormat1 = UInt(3.W)
+  val colorFormat2 = UInt(3.W)
+  val colorFormat3 = UInt(3.W)
   val blendMode1 = UInt(4.W)
   val blendMode2 = UInt(4.W)
   val blendMode3 = UInt(4.W)
@@ -291,6 +297,11 @@ class RopConfig(c: AuroraConfig) extends Record {
   *   word 2  depth (32-bit)      word 7  shaded colour64 lo (RGBA16: R|G<<16)
   *   word 3  triangle index      word 8  shaded colour64 hi (RGBA16: B|A<<16)
   *   word 4  vertex colour RGBA8 (ignored)  words 9..15 unused
+  *
+  * RGBA32F (format 4) carries its raw 128-bit source in words 12..15
+  * (R,G,B,A IEEE-754 bits, replacing the otherwise unused tail). The ICD
+  * fragment-colour pack writes those words after the shader runs; RGBA16
+  * keeps words 7/8 and 32-bit MRT targets keep words 6/9/10/11.
   * }}}
   *
   * ## Colour formats
@@ -303,6 +314,11 @@ class RopConfig(c: AuroraConfig) extends Record {
   *    nearest inverse of the decode table. Alpha blends linearly in 8 bits.
   *  - 3 `RGBA16_UNORM`: two u32/pixel (word 0 = `R|G<<16`, word 1 =
   *    `B|A<<16`), all blending in 16-bit.
+  *  - 4 `RGBA32F`: four IEEE-754 u32 words/pixel (16 bytes, raw bits), 1x
+  *    replace + per-component write mask + fast clear only; blend, MSAA,
+  *    resolve and multiple RGBA32F targets fault 3 loudly. The clear colour
+  *    lanes are {clearColor1[63:32], clearColor1[31:0], clearColor0[63:32],
+  *    clearColor0[31:0]} = {A,B,G,R}.
   *
   * Blending operates per channel with the channel maximum `M` (255, 1023 or
   * 65535) and the source/destination alpha factors:
@@ -683,12 +699,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val depthFunc = RegInit(0.U(3.W))
   val blendMode = RegInit(0.U(4.W))
   val writeMask = RegInit(0.U(4.W))
-  val colorFormat = RegInit(0.U(2.W))
+  val colorFormat = RegInit(0.U(3.W))
   // G6.9 MRT state: per-target base/format/blend/mask plus the active target
   // cursor. Target 0 aliases the legacy registers above.
   val colorCount = RegInit(1.U(3.W))
   val colorBaseV = RegInit(VecInit(Seq.fill(4)(0.U(c.addrBits.W))))
-  val colorFormatV = RegInit(VecInit(Seq.fill(4)(0.U(2.W))))
+  val colorFormatV = RegInit(VecInit(Seq.fill(4)(0.U(3.W))))
   val blendModeV = RegInit(VecInit(Seq.fill(4)(0.U(4.W))))
   val writeMaskV = RegInit(VecInit(Seq.fill(4)(0.U(4.W))))
   val clearColor0V = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
@@ -703,8 +719,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val stencilZfail = RegInit(0.U(3.W))
   val stencilZpass = RegInit(0.U(3.W))
   val clearMask = RegInit(0.U(3.W))
-  val clearColor0 = RegInit(0.U(32.W))
-  val clearColor1 = RegInit(0.U(32.W))
+  val clearColor0 = RegInit(0.U(64.W))
+  val clearColor1 = RegInit(0.U(64.W))
   val clearDepth = RegInit(0.U(32.W))
   val clearStencil = RegInit(0.U(8.W))
   val samples = RegInit(1.U(4.W))
@@ -1074,8 +1090,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val clrEnd = RegInit(0.U(c.addrBits.W))
   val clrNpix = RegInit(0.U(32.W))
   val clrMask = RegInit(0.U(3.W))
-  val clrColor0 = RegInit(0.U(32.W))
-  val clrColor1 = RegInit(0.U(32.W))
+  val clrColor0 = RegInit(0.U(64.W))
+  val clrColor1 = RegInit(0.U(64.W))
   val clrDepth = RegInit(0.U(32.W))
   val clrStencil = RegInit(0.U(8.W))
   val clr2D = RegInit(false.B)
@@ -1302,7 +1318,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val curResolveColorBase = colorBaseV(resolveTarget)
   val curResolveBase = resolveBaseV(resolveTarget)
   val resolveFmt = colorFormatV(resolveTarget)
-  val resolveBpp = Mux(resolveFmt === 3.U, 8.U(32.W), 4.U(32.W))
+  val resolveBpp = Mux(resolveFmt === 4.U, 16.U(32.W),
+    Mux(resolveFmt === 3.U, 8.U(32.W), 4.U(32.W)))
   val resolvePixelBytes =
     Mux(msaa, sampleCount.pad(32) * resolveBpp, resolveBpp)
   val resolveColorAddr = curResolveColorBase +
@@ -1311,9 +1328,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val curSrcColor = Mux(colorIdx === 0.U, fragColor,
     Mux(colorIdx === 1.U, fragColor1,
         Mux(colorIdx === 2.U, fragColor2, fragColor3)))
-  // Bytes per sample for the active colour format: 8 for RGBA16, 4 otherwise.
-  // MSAA stores N samples contiguously per pixel, so RGBA16 is N*8 bytes/pixel.
-  val curColorBpp = Mux(curColorFormat === 3.U, 8.U(32.W), 4.U(32.W))
+  // Bytes per sample for the active colour format: 16 for RGBA32F, 8 for
+  // RGBA16, 4 otherwise. MSAA stores N samples contiguously per pixel, so
+  // RGBA16/RGBA32F are N*8/N*16 bytes/pixel (RGBA32F MSAA rejects).
+  val curColorBpp = Mux(curColorFormat === 4.U, 16.U(32.W),
+    Mux(curColorFormat === 3.U, 8.U(32.W), 4.U(32.W)))
   val colorPixelBytes = Mux(msaa, sampleCount.pad(32) * curColorBpp, curColorBpp)
   val pixelColorOff =
     (pixel.pad(c.addrBits) * colorPixelBytes.pad(c.addrBits))(c.addrBits - 1, 0)
@@ -2218,8 +2237,31 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                             ((atomFormat === 5.U) && (atomOp =/= 0.U) &&
                               (atomOp =/= 1.U) && (atomOp =/= 2.U) &&
                               (atomOp =/= 6.U) && (atomOp =/= 7.U)))))
+  // RGBA32F (format 4) is a bounded 128-bit colour target: one active
+  // RGBA32F target per job, 1x only, replace/mask-only (blend rejected at
+  // pipeline creation), no MSAA resolve. Other active format codes >4 reject.
+  val fmt4Target0 = io.cfg.colorFormat === 4.U
+  val fmt4Target1 = (io.cfg.colorCount > 1.U) && (io.cfg.colorFormat1 === 4.U)
+  val fmt4Target2 = (io.cfg.colorCount > 2.U) && (io.cfg.colorFormat2 === 4.U)
+  val fmt4Target3 = (io.cfg.colorCount > 3.U) && (io.cfg.colorFormat3 === 4.U)
+  val anyFmt4 = fmt4Target0 || fmt4Target1 || fmt4Target2 || fmt4Target3
+  val multipleFmt4 =
+    (fmt4Target0 && (fmt4Target1 || fmt4Target2 || fmt4Target3)) ||
+    (fmt4Target1 && (fmt4Target2 || fmt4Target3)) ||
+    (fmt4Target2 && fmt4Target3)
+  val badFormatCode =
+    (io.cfg.colorFormat > 4.U) ||
+    ((io.cfg.colorCount > 1.U) && (io.cfg.colorFormat1 > 4.U)) ||
+    ((io.cfg.colorCount > 2.U) && (io.cfg.colorFormat2 > 4.U)) ||
+    ((io.cfg.colorCount > 3.U) && (io.cfg.colorFormat3 > 4.U))
+  val fmt4BlendBad =
+    (fmt4Target0 && (io.cfg.blendMode =/= 0.U)) ||
+    (fmt4Target1 && (io.cfg.blendMode1 =/= 0.U)) ||
+    (fmt4Target2 && (io.cfg.blendMode2 =/= 0.U)) ||
+    (fmt4Target3 && (io.cfg.blendMode3 =/= 0.U))
   def colorAlignBadOf(base: UInt, fmt: UInt): Bool =
-    Mux(fmt === 3.U, base(2, 0) =/= 0.U, base(1, 0) =/= 0.U)
+    Mux(fmt === 4.U, base(3, 0) =/= 0.U,
+      Mux(fmt === 3.U, base(2, 0) =/= 0.U, base(1, 0) =/= 0.U))
   val colorAlignBad = colorAlignBadOf(io.cfg.colorBase, io.cfg.colorFormat)
   val mrt = io.cfg.colorCount > 1.U
   val mrtColorAlignBad =
@@ -2248,9 +2290,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // of one pixel inside one 64-byte line (16/32 bytes for 32-bit formats,
   // 32/64 bytes for RGBA16).
   def msaaColorAlignMask(fmt: UInt): UInt =
-    Mux(fmt === 3.U,
-        Mux(io.cfg.samples === 8.U, 63.U(7.W), 31.U(6.W)),
-        Mux(io.cfg.samples === 8.U, 31.U(6.W), 15.U(6.W)))
+    Mux(fmt === 4.U,
+        Mux(io.cfg.samples === 8.U, 127.U(7.W), 63.U(6.W)),
+        Mux(fmt === 3.U,
+            Mux(io.cfg.samples === 8.U, 63.U(7.W), 31.U(6.W)),
+            Mux(io.cfg.samples === 8.U, 31.U(6.W), 15.U(6.W))))
   val colorMsaaAlignBad = msaaMode && (
     ((io.cfg.colorBase & msaaColorAlignMask(io.cfg.colorFormat)) =/= 0.U) ||
     (io.cfg.colorCount > 1.U &&
@@ -2288,7 +2332,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     val cb2 = io.cfg.colorBase2; val cf2 = io.cfg.colorFormat2
     val cb3 = io.cfg.colorBase3; val cf3 = io.cfg.colorFormat3
     def cbytes(f: UInt): UInt =
-      (Mux(f === 3.U, 8.U(32.W), 4.U(32.W)) * pix * sm)(31, 0)
+      (Mux(f === 4.U, 16.U(32.W),
+        Mux(f === 3.U, 8.U(32.W), 4.U(32.W))) * pix * sm)(31, 0)
     val c0b = cbytes(cf0); val c1b = cbytes(cf1)
     val c2b = cbytes(cf2); val c3b = cbytes(cf3)
     val colPairBad =
@@ -2337,10 +2382,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         fullRangeOverlap(rb, bytes, io.cfg.stencilBase, stencilBytes))
     val r0 = io.cfg.resolveBase; val r1 = io.cfg.resolveBase1
     val r2 = io.cfg.resolveBase2; val r3 = io.cfg.resolveBase3
-    val ro0 = (Mux(io.cfg.colorFormat === 3.U, 8.U(32.W), 4.U(32.W)) * pix)(31, 0)
-    val ro1 = (Mux(io.cfg.colorFormat1 === 3.U, 8.U(32.W), 4.U(32.W)) * pix)(31, 0)
-    val ro2 = (Mux(io.cfg.colorFormat2 === 3.U, 8.U(32.W), 4.U(32.W)) * pix)(31, 0)
-    val ro3 = (Mux(io.cfg.colorFormat3 === 3.U, 8.U(32.W), 4.U(32.W)) * pix)(31, 0)
+    def resolveBytes(f: UInt): UInt =
+      (Mux(f === 4.U, 16.U(32.W),
+        Mux(f === 3.U, 8.U(32.W), 4.U(32.W))) * pix)(31, 0)
+    val ro0 = resolveBytes(io.cfg.colorFormat)
+    val ro1 = resolveBytes(io.cfg.colorFormat1)
+    val ro2 = resolveBytes(io.cfg.colorFormat2)
+    val ro3 = resolveBytes(io.cfg.colorFormat3)
     val rOn0 = io.cfg.resolveEnable && msaaMode &&
       !(fullSkipZeroCfg && r0 === 0.U)
     val rOn1 = io.cfg.resolveEnable && msaaMode &&
@@ -2392,6 +2440,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (depthArrayUsed && ((io.cfg.depthBase & msaaStrideMask) =/= 0.U)) ||
     (io.cfg.depthFormat === 2.U && stencilArrayUsed &&
       ((io.cfg.stencilBase & msaaStrideMask) =/= 0.U)))
+  def resolveAlignBad(base: UInt, fmt: UInt): Bool =
+    Mux(fmt === 4.U, base(3, 0) =/= 0.U,
+      Mux(fmt === 3.U, base(2, 0) =/= 0.U, base(1, 0) =/= 0.U))
   val badConfig =
     (io.cfg.widthIn === 0.U) || (io.cfg.widthIn > MaxDim.U) ||
     (io.cfg.heightIn === 0.U) || (io.cfg.heightIn > MaxDim.U) ||
@@ -2404,25 +2455,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (io.cfg.queryAddr =/= 0.U && io.cfg.queryAddr(2, 0) =/= 0.U) ||
     (cfgDepthResolve && io.cfg.resolveDepthBase(1, 0) =/= 0.U) ||
     (io.cfg.resolveEnable &&
-      (((io.cfg.colorFormat === 3.U) &&
-        (io.cfg.resolveBase(2, 0) =/= 0.U)) ||
-       ((io.cfg.colorFormat =/= 3.U) &&
-        (io.cfg.resolveBase(1, 0) =/= 0.U)) ||
+      (resolveAlignBad(io.cfg.resolveBase, io.cfg.colorFormat) ||
        (io.cfg.colorCount > 1.U &&
-        (((io.cfg.colorFormat1 === 3.U) &&
-          (io.cfg.resolveBase1(2, 0) =/= 0.U)) ||
-         ((io.cfg.colorFormat1 =/= 3.U) &&
-          (io.cfg.resolveBase1(1, 0) =/= 0.U)))) ||
+        resolveAlignBad(io.cfg.resolveBase1, io.cfg.colorFormat1)) ||
        (io.cfg.colorCount > 2.U &&
-        (((io.cfg.colorFormat2 === 3.U) &&
-          (io.cfg.resolveBase2(2, 0) =/= 0.U)) ||
-         ((io.cfg.colorFormat2 =/= 3.U) &&
-          (io.cfg.resolveBase2(1, 0) =/= 0.U)))) ||
+        resolveAlignBad(io.cfg.resolveBase2, io.cfg.colorFormat2)) ||
        (io.cfg.colorCount > 3.U &&
-        (((io.cfg.colorFormat3 === 3.U) &&
-          (io.cfg.resolveBase3(2, 0) =/= 0.U)) ||
-         ((io.cfg.colorFormat3 =/= 3.U) &&
-          (io.cfg.resolveBase3(1, 0) =/= 0.U))))))
+        resolveAlignBad(io.cfg.resolveBase3, io.cfg.colorFormat3))))
   val cfgMsaa = io.cfg.samples === 4.U || io.cfg.samples === 8.U
   // Conservative Hi-Z pyramid geometry: 8x8 base plus 16x16 and 32x32
   // reduction levels. The base table holds 256 entries (up to 128x128); the
@@ -2476,6 +2515,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val unsupported = ((io.cfg.stencilEnable || io.cfg.clearMask(2)) &&
                      io.cfg.depthFormat === 0.U) ||
     io.cfg.depthFormat > 2.U ||
+    badFormatCode ||
+    // RGBA32F is a single 1x replace/mask target: MSAA, multiple RGBA32F
+    // targets, per-target blend, resolve and alpha-to-* combinations reject
+    // loudly (matching the host RefBackend bounded attachment contract).
+    (anyFmt4 && (cfgMsaa || multipleFmt4 || fmt4BlendBad ||
+      io.cfg.resolveEnable || cfgDepthResolve || cfgStencilResolve ||
+      io.cfg.alphaToCoverage || io.cfg.alphaToOne ||
+      (isClear && (io.cfg.colorCount > 1.U)))) ||
     (io.cfg.resolveEnable && !cfgMsaa) ||
     ((cfgDepthResolve || cfgStencilResolve) && !cfgMsaa) ||
     io.cfg.resolveDepthMode > 4.U ||
@@ -2543,10 +2590,16 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       (fullAliasCheck && fullAliasBad)))
 
   // ------------------------------------------------------ fast-clear pattern
+  val clearFmt4Words = Seq(
+    clearColor0(31, 0), clearColor0(63, 32),
+    clearColor1(31, 0), clearColor1(63, 32))
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
     clearColor0V(clrPhase))).asUInt
   val clrColor8Data = VecInit(Seq.tabulate(16)(
-    i => if (i % 2 == 0) clearColor0V(clrPhase) else clearColor1)).asUInt
+    i => if (i % 2 == 0) clearColor0V(clrPhase)
+         else clearColor1(31, 0))).asUInt
+  val clrColor16Data = VecInit(Seq.tabulate(16)(
+    i => clearFmt4Words(i % 4))).asUInt
   val clrDepthData = VecInit(Seq.fill(16)(clrDepth)).asUInt
   val clrPackedStencilData =
     VecInit(Seq.fill(16)(Cat(clrStencil, 0.U(24.W)))).asUInt
@@ -2557,9 +2610,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // and depth by N (N*4 bytes/pixel) and separate stencil by N bytes/pixel.
   def clrColorShift(m: Bool, is8: Bool, fmt: UInt): UInt =
     Mux(m,
-        Mux(is8, Mux(fmt === 3.U, 6.U, 5.U),
-                  Mux(fmt === 3.U, 5.U, 4.U)),
-        Mux(fmt === 3.U, 3.U, 2.U))
+        Mux(is8, Mux(fmt === 4.U, 7.U, Mux(fmt === 3.U, 6.U, 5.U)),
+                  Mux(fmt === 4.U, 6.U, Mux(fmt === 3.U, 5.U, 4.U))),
+        Mux(fmt === 4.U, 4.U, Mux(fmt === 3.U, 3.U, 2.U)))
   def clrDepthShift(m: Bool, is8: Bool): UInt =
     Mux(m, Mux(is8, 5.U, 4.U), 2.U)
   def clrStencilShift(m: Bool, is8: Bool, sep: Bool): UInt =
@@ -2576,9 +2629,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val clrFieldMask = Mux(clrIsColor, AllBytes,
     Mux(clrPhase === 4.U, Mux(depthFormat === 2.U, AllBytes, Depth24Mask),
       Mux(depthFormat === 1.U, StencilPackedMask, StencilByteMask)))
+  val clrFmt = colorFormatV(clrPhase(1, 0))
   val clrData = Mux(clrIsColor,
-    Mux(clrPhase === 0.U && colorFormatV(0) === 3.U, clrColor8Data,
-        clrColor4Data),
+    Mux(clrFmt === 4.U, clrColor16Data,
+      Mux(clrPhase === 0.U && colorFormatV(0) === 3.U, clrColor8Data,
+          clrColor4Data)),
     Mux(clrPhase === 4.U, clrDepthData,
       Mux(depthFormat === 1.U, clrPackedStencilData, clrStencilData)))
 
@@ -2744,8 +2799,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                                   io.cfg.blendMode2, io.cfg.blendMode3))
         writeMaskV := VecInit(Seq(io.cfg.writeMask, io.cfg.writeMask1,
                                   io.cfg.writeMask2, io.cfg.writeMask3))
-        clearColor0V := VecInit(Seq(io.cfg.clearColor0, io.cfg.clearColor0_1,
-                                    io.cfg.clearColor0_2, io.cfg.clearColor0_3))
+        clearColor0V := VecInit(Seq(io.cfg.clearColor0(31, 0),
+                                    io.cfg.clearColor0_1,
+                                    io.cfg.clearColor0_2,
+                                    io.cfg.clearColor0_3))
         colorIdx := 0.U
         zHzTiles := 0.U
         zHzTilesRejected := 0.U
@@ -2799,6 +2856,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           !msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
           io.cfg.colorCount === 1.U &&
+          (io.cfg.colorFormat =/= 4.U) &&
           !fullGroupJob
         val cfgWidePair =
           cfgWideEligible && (io.cfg.wideGroup === 0.U) &&
@@ -2815,6 +2873,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           cfgWide3Ok && io.cfg.earlyZ && !isClear &&
           (io.cfg.samples === 1.U) && !io.cfg.hizEnable &&
           !io.cfg.resolveEnable && !cfgDepthResolve && !cfgStencilResolve &&
+          (io.cfg.colorFormat =/= 4.U) &&
           !fullGroupJob && !fullShadowJob
         val cfgWide3Pair =
           cfgWide3Eligible && (io.cfg.wide3Mode === 1.U) &&
@@ -2837,6 +2896,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
           io.cfg.colorCount === 1.U && !mrt &&
+          (io.cfg.colorFormat =/= 4.U) &&
           !io.cfg.alphaToCoverage && !io.cfg.alphaToOne &&
           !fullGroupJob && !fullShadowJob
         val cfgWide4Pair =
@@ -2855,6 +2915,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           !io.cfg.earlyZ && !io.cfg.hizEnable && !isClear &&
           msaaMode && !io.cfg.resolveEnable &&
           !cfgDepthResolve && !cfgStencilResolve &&
+          (io.cfg.colorFormat =/= 4.U) &&
           !io.cfg.alphaToCoverage && !io.cfg.alphaToOne &&
           !fullGroupJob
         val cfgWide8Pair =
@@ -2946,10 +3007,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         fullJobEnabled := fullJobOn
         val fullOctNormalNow = c.ropWide.B && (fullGroupLanes === 1.U) &&
           !io.cfg.earlyZ && !isClear && (io.cfg.samples === 1.U) &&
-          (io.cfg.colorCount === 1.U) &&
+          (io.cfg.colorCount === 1.U) && (io.cfg.colorFormat =/= 4.U) &&
           (io.cfg.fragCount >= 8.U)
         val fullOctEarlyNow = c.ropWide.B && (fullGroupLanes === 2.U) &&
           io.cfg.earlyZ && !isClear && (io.cfg.samples === 1.U) &&
+          (io.cfg.colorFormat =/= 4.U) &&
           !fullShadowJob && (io.cfg.fragCount >= 8.U)
         // Selector 3: oct-lane (8-fragment) 4x/8x MSAA normal/MRT grouping.
         // Ineligible attachments/jobs fall back to the serial path with
@@ -4080,7 +4142,27 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           io.mem.req.bits.strb := mstrbs.reduce(_ | _)
         }
       }.otherwise {
-        when(curFmt === 3.U) {
+        when(curFmt === 4.U) {
+          // 128-bit RGBA32F replace: raw IEEE-754 source words in fragment
+          // record words 12..15 (R,G,B,A); per-component write mask keeps
+          // unselected destination words and strobes only selected 4-byte
+          // lanes. Blend/MSAA/resolve were rejected before memory.
+          val words = Wire(Vec(16, UInt(32.W)))
+          for (i <- 0 until 16) { words(i) := wordOf(colorLine, i) }
+          val strobes = Wire(Vec(16, UInt(4.W)))
+          for (i <- 0 until 16) { strobes(i) := 0.U(4.W) }
+          val srcWords = VecInit((0 until 4).map(k =>
+            wordOf(fragLine, 12 + k)))
+          for (k <- 0 until 4) {
+            val widx = (idxWord + k.U)(3, 0)
+            when(curMask(k)) {
+              words(widx) := srcWords(k)
+              strobes(widx) := 0xF.U(4.W)
+            }
+          }
+          io.mem.req.bits.data := words.asUInt
+          io.mem.req.bits.strb := Cat(strobes.reverse).asUInt
+        }.elsewhen(curFmt === 3.U) {
           val d0 = readWord(colorLine, idxWord)
           val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
           val (s0, s1) = blend16Words(src64One, Cat(d1, d0), curMode,
