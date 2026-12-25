@@ -219,6 +219,13 @@ private:
             if (p >= 0) b->free_pred(p);
         }
     };
+    // Boolean SSA values (LLVM i1) are carried in GPRs as normalized 0/1
+    // bits; hardware predicates are materialized only transiently at the
+    // instruction that consumes the boolean (branch, select, intrinsic).
+    // This avoids holding many live predicate-register slots.
+    bool pred_to_bool(int pred, Val* out);
+    bool bool_to_pred(const Val& v, int scratch, int* pred_out,
+                      int* temp_pred);
     int label_for(const std::string& name);
     bool fail(const std::string& msg);
 
@@ -419,6 +426,40 @@ void Backend::free_pred(int p) {
     if (p >= 0 && p < 8) used_preds_[p] = false;
 }
 
+bool Backend::pred_to_bool(int pred, Val* out) {
+    const int rd = alloc_regs(1);
+    if (rd < 0) {
+        free_pred(pred);
+        return false;
+    }
+    b_.emit(aisa::make_p2r(rd, pred));
+    free_pred(pred);
+    *out = Val{Val::Reg, "i1", rd, 1, 0, 0, 0};
+    return true;
+}
+
+bool Backend::bool_to_pred(const Val& v, int scratch, int* pred_out,
+                           int* temp_pred) {
+    *temp_pred = -1;
+    if (v.kind == Val::Pred) {
+        *pred_out = v.reg;
+        return true;
+    }
+    if (v.kind == Val::Reg || v.kind == Val::ImmInt) {
+        int ra = -1;
+        if (!reg_of(v, scratch, &ra)) return false;
+        const int p = alloc_pred();
+        if (p < 0) return false;
+        b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, p, ra, 0,
+                                   aisa::TYP_U32));
+        *pred_out = p;
+        *temp_pred = p;
+        return true;
+    }
+    return fail("LLVM backend: boolean operand is not a predicate or i1 "
+                "value");
+}
+
 int Backend::label_for(const std::string& name) {
     auto it = labels_.find(name);
     if (it != labels_.end()) return it->second;
@@ -446,7 +487,37 @@ bool Backend::parse_typed(const std::string& part, std::string* ty,
         return true;
     }
     *ty = w[0];
-    *value = w[1];
+    // LLVM opt annotates call arguments with parameter attributes such as
+    // `ptr nonnull %p`, `i32 noundef 1` or `ptr align 4 %p`.  Skip those
+    // attribute tokens before taking the actual operand value; otherwise an
+    // attribute like `nonnull` is mistaken for an integer literal.
+    auto is_param_attr = [](const std::string& tok) {
+        return tok == "nonnull" || tok == "noundef" || tok == "signext" ||
+               tok == "zeroext" || tok == "inreg" || tok == "noalias" ||
+               tok == "nocapture" || tok == "nofree" || tok == "nosync" ||
+               tok == "readonly" || tok == "readnone" || tok == "writeonly" ||
+               tok == "returned" || tok == "immarg" || tok == "swiftself" ||
+               tok == "swiftasync" || tok == "nest" ||
+               tok == "dead_on_unwind" || tok == "writable" ||
+               tok == "noundef" || tok == "nonnull" ||
+               tok.rfind("dereferenceable(", 0) == 0 ||
+               tok.rfind("dereferenceable_or_null(", 0) == 0 ||
+               tok.rfind("align(", 0) == 0;
+    };
+    size_t i = 1;
+    while (i < w.size()) {
+        if (is_param_attr(w[i])) {
+            ++i;
+            continue;
+        }
+        if (w[i] == "align" || w[i] == "alignstack") {
+            i += 2;
+            continue;
+        }
+        break;
+    }
+    if (i >= w.size()) return false;
+    *value = w[i];
     return true;
 }
 
@@ -783,17 +854,11 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         if (!to_bits(a, kScratchA) || !to_bits(b, kScratchB)) return false;
         const uint8_t aop = op == "and" ? aisa::alu::AND
                           : op == "or" ? aisa::alu::OR : aisa::alu::XOR;
-        b_.emit(aisa::make_alu(aop, kScratchA, kScratchA, kScratchB,
+        const int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_alu(aop, rd, kScratchA, kScratchB,
                                aisa::TYP_U32));
-        int pred = alloc_pred();
-        if (pred < 0) return false;
-        aisa::Instr r2p;
-        r2p.cls = aisa::CLS_MISC;
-        r2p.op = aisa::misc::R2P;
-        r2p.rd = static_cast<uint8_t>(pred);
-        r2p.ra = static_cast<uint8_t>(kScratchA);
-        b_.emit(r2p);
-        vals_[lhs] = Val{Val::Pred, "i1", pred, 1, 0, 0, 0};
+        vals_[lhs] = Val{Val::Reg, "i1", rd, 1, 0, 0, 0};
         return true;
     }
     if (ty != "i32" && ty != "float" && ty != "i8" && ty != "i16" &&
@@ -995,7 +1060,9 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
         else
             b_.emit(aisa::make_sys_setp64(aisa::sys::CMP_NE, pred_no, ra, rb,
                                           0));
-        vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+        Val bout;
+        if (!pred_to_bool(pred_no, &bout)) return false;
+        vals_[lhs] = bout;
         return true;
     }
     if (ty == "i64") {
@@ -1023,7 +1090,9 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
             const uint8_t typ = (pred == "ne") ? 0 : (uns ? 1 : 0);
             b_.emit(aisa::make_sys_setp64(sel, pred_no, ra, rb, typ));
         }
-        vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+        Val bout;
+        if (!pred_to_bool(pred_no, &bout)) return false;
+        vals_[lhs] = bout;
         return true;
     }
     bool uns = pred[0] == 'u';
@@ -1073,7 +1142,9 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
     b_.emit(aisa::make_alu(aop, pred_no, ra, rb, typ));
     if (narrow_a >= 0) free_regs(narrow_a, 1);
     if (narrow_b >= 0) free_regs(narrow_b, 1);
-    vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+    Val bout;
+    if (!pred_to_bool(pred_no, &bout)) return false;
+    vals_[lhs] = bout;
     return true;
 }
 
@@ -1103,7 +1174,9 @@ bool Backend::lower_fcmp(const std::string& lhs, const std::string& rest) {
     if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
     b_.emit(aisa::make_fsetp(aop, pred_no, ra, rb));
-    vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+    Val bout;
+    if (!pred_to_bool(pred_no, &bout)) return false;
+    vals_[lhs] = bout;
     return true;
 }
 
@@ -1275,7 +1348,10 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
         if (to_ty == "i1") {
             int ra = -1;
             if (v.kind == Val::Pred) {
-                vals_[lhs] = Val{Val::Pred, "i1", v.reg, 1, 0, 0, 0};
+                int rd = alloc_regs(1);
+                if (rd < 0) return false;
+                b_.emit(aisa::make_p2r(rd, v.reg));
+                vals_[lhs] = Val{Val::Reg, "i1", rd, 1, 0, 0, 0};
                 return true;
             }
             if (!reg_of(v, kScratchA, &ra)) return false;
@@ -1283,7 +1359,9 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             if (dp < 0) return false;
             b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, dp, ra, 0,
                                        aisa::TYP_U32));
-            vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+            Val bout;
+            if (!pred_to_bool(dp, &bout)) return false;
+            vals_[lhs] = bout;
             return true;
         }
         if (from_ty == "i64" && to_ty == "i32") {
@@ -1787,7 +1865,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         else
             b_.emit(aisa::make_vote_any(dp, sp));
         if (tmp >= 0) free_pred(tmp);
-        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        Val bout;
+        if (!pred_to_bool(dp, &bout)) return false;
+        vals_[lhs] = bout;
         return true;
     }
     if (name == "@aurora.subgroup_elect") {
@@ -1803,7 +1883,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                aisa::TYP_U32));
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, dp, kScratchA,
                                kScratchC, aisa::TYP_U32));
-        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        Val bout;
+        if (!pred_to_bool(dp, &bout)) return false;
+        vals_[lhs] = bout;
         return true;
     }
     if (name == "@aurora.subgroup_all_equal") {
@@ -1839,7 +1921,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, dp, kScratchC,
                                    kScratchB, aisa::TYP_U32));
         }
-        vals_[lhs] = Val{Val::Pred, "i1", dp, 1, 0, 0, 0};
+        Val bout;
+        if (!pred_to_bool(dp, &bout)) return false;
+        vals_[lhs] = bout;
         return true;
     }
     if (name == "@aurora.subgroup_ballot") {
@@ -4644,17 +4728,8 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     phi.ty = ty;
     const int nregs = (ty == "i64" || ty == "ptr") ? 2 : 1;
     phi.nregs = nregs;
-    if (ty == "i1") {
-        // Boolean phis live in predicate registers like every other i1
-        // value; using a GPR here makes select/br consumers reject them as
-        // "predicate used as a register operand" (and edges reject Pred
-        // incoming values).
-        phi.reg = alloc_pred();
-        if (phi.reg < 0) return false;
-    } else {
-        phi.reg = alloc_regs(nregs);
-        if (phi.reg < 0) return false;
-    }
+    phi.reg = alloc_regs(nregs);
+    if (phi.reg < 0) return false;
     size_t pos = first_bracket;
     while (pos < rest.size()) {
         const size_t open = rest.find('[', pos);
@@ -4676,7 +4751,7 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
         vals_[lhs] = Val{Val::Ptr, "ptr", phi.reg, nregs, 0, 0, 0,
                          Val::Space::Physical};
     } else if (ty == "i1") {
-        vals_[lhs] = Val{Val::Pred, "i1", phi.reg, nregs, 0, 0, 0};
+        vals_[lhs] = Val{Val::Reg, "i1", phi.reg, nregs, 0, 0, 0};
     } else {
         vals_[lhs] = Val{Val::Reg, ty, phi.reg, nregs, 0, 0, 0};
     }
@@ -5565,24 +5640,13 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
                                        kImplScratch0, aisa::TYP_U32));
             }
         } else if (phi.ty == "i1") {
-            auto r2p = [&](int src_reg) {
-                aisa::Instr inst;
-                inst.cls = aisa::CLS_MISC;
-                inst.op = aisa::misc::R2P;
-                inst.rd = static_cast<uint8_t>(phi.reg);
-                inst.ra = static_cast<uint8_t>(src_reg);
-                b_.emit(inst);
-            };
             if (v.kind == Val::Pred) {
-                if (v.reg != phi.reg) {
-                    b_.emit(aisa::make_p2r(kScratchA, v.reg));
-                    r2p(kScratchA);
-                }
+                b_.emit(aisa::make_p2r(phi.reg, v.reg));
             } else if (v.kind == Val::ImmInt) {
-                materialize_int(kScratchA, v.imm != 0 ? 1 : 0);
-                r2p(kScratchA);
+                materialize_int(phi.reg, v.imm != 0 ? 1 : 0);
             } else if (v.kind == Val::Reg) {
-                r2p(v.reg);
+                if (v.reg != phi.reg)
+                    b_.emit(aisa::make_mov(phi.reg, v.reg));
             } else {
                 return fail("LLVM backend: unsupported i1 phi operand");
             }
@@ -5620,10 +5684,16 @@ bool Backend::lower_branch(const std::string& rest) {
     if (!f.empty() && f[0] == '%') f = f.substr(1);
     if (!emit_edges(current_block_, t)) return false;
     if (!emit_edges(current_block_, f)) return false;
+    if (c.kind == Val::ImmInt) {
+        b_.bra(label_for(c.imm != 0 ? t : f));
+        return true;
+    }
+    int cond_pred = -1, cond_tmp = -1;
+    if (!bool_to_pred(c, kScratchA, &cond_pred, &cond_tmp)) return false;
     const auto plan_it = branch_plans_.find(current_block_);
     const BranchPlan* plan =
         plan_it == branch_plans_.end() ? nullptr : &plan_it->second;
-    if (c.kind == Val::Pred) {
+    {
         // Safety net: never lower a lane-varying condition to a bare BRA.P.
         // analyze_cfg must have assigned a mask-stack plan; unreachable blocks
         // are not planned, so reject them rather than emit an illegal branch.
@@ -5637,32 +5707,29 @@ bool Backend::lower_branch(const std::string& rest) {
             }
         }
         if (!cond_uniform &&
-            (!plan || plan->mode == BranchPlan::Fast))
+            (!plan || plan->mode == BranchPlan::Fast)) {
+            if (cond_tmp >= 0) free_pred(cond_tmp);
             return fail("LLVM backend: internal error: a lane-varying branch "
                         "condition in block '" + current_block_ +
                         "' has no structured BSSY region plan");
+        }
     }
-    if (plan && c.kind == Val::Pred) {
+    if (plan) {
         if (plan->mode == BranchPlan::PBreakTrue ||
             plan->mode == BranchPlan::PBreakFalse) {
             const bool exit_on_true = plan->mode == BranchPlan::PBreakTrue;
-            b_.pbreak(c.reg, !exit_on_true);
+            b_.pbreak(cond_pred, !exit_on_true);
             b_.bra(label_for(exit_on_true ? f : t));
+            if (cond_tmp >= 0) free_pred(cond_tmp);
             return true;
         }
         if (plan->mode == BranchPlan::Selection && plan->open_region)
             b_.bssy(label_for(plan->join));
     }
-    if (c.kind == Val::Pred) {
-        b_.bra_pred(c.reg, false, label_for(t));
-        b_.bra(label_for(f));
-        return true;
-    }
-    if (c.kind == Val::ImmInt) {
-        b_.bra(label_for(c.imm != 0 ? t : f));
-        return true;
-    }
-    return fail("LLVM backend: br condition is not a predicate");
+    b_.bra_pred(cond_pred, false, label_for(t));
+    b_.bra(label_for(f));
+    if (cond_tmp >= 0) free_pred(cond_tmp);
+    return true;
 }
 
 bool Backend::lower_switch(const std::string& rest) {
@@ -5707,8 +5774,6 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
     if (!resolve(cond, "i1", &c) || !resolve(av, ty, &a) ||
         !resolve(bv, ty, &b))
         return false;
-    if (c.kind != Val::Pred)
-        return fail("LLVM backend: select condition must be a predicate");
     if (ty == "i1") {
         // Boolean select: materialise the three predicates as 0/1 lane bits,
         // combine with integer logic, and turn the result back into a
@@ -5745,17 +5810,14 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
                                kScratchB));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchD, kScratchA,
                                kScratchD));
-        int pred_no = alloc_pred();
-        if (pred_no < 0) return false;
-        aisa::Instr r2p;
-        r2p.cls = aisa::CLS_MISC;
-        r2p.op = aisa::misc::R2P;
-        r2p.rd = static_cast<uint8_t>(pred_no);
-        r2p.ra = static_cast<uint8_t>(kScratchD);
-        b_.emit(r2p);
-        vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+        const int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov(rd, kScratchD));
+        vals_[lhs] = Val{Val::Reg, "i1", rd, 1, 0, 0, 0};
         return true;
     }
+    int cond_pred = -1, cond_tmp = -1;
+    if (!bool_to_pred(c, kScratchA, &cond_pred, &cond_tmp)) return false;
     if (ty == "i64") {
         int rd = alloc_regs(2);
         if (rd < 0) return false;
@@ -5763,7 +5825,8 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         if (!reg_pair_of(a, kImplScratch0, &ra) ||
             !reg_pair_of(b, kScratchE, &rb))
             return false;
-        b_.emit(aisa::make_sys_sel64(rd, ra, rb, c.reg));
+        b_.emit(aisa::make_sys_sel64(rd, ra, rb, cond_pred));
+        if (cond_tmp >= 0) free_pred(cond_tmp);
         vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
         return true;
     }
@@ -5837,14 +5900,15 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_mov(rd + 1, br + 1));
         aisa::Instr lo = aisa::make_mov(rd, ar);
         lo.pe = true;
-        lo.pred = static_cast<uint8_t>(c.reg);
+        lo.pred = static_cast<uint8_t>(cond_pred);
         b_.emit(lo);
         aisa::Instr hi = aisa::make_mov(rd + 1, ar + 1);
         hi.pe = true;
-        hi.pred = static_cast<uint8_t>(c.reg);
+        hi.pred = static_cast<uint8_t>(cond_pred);
         b_.emit(hi);
         if (atmp >= 0) free_regs(atmp, an);
         if (btmp >= 0) free_regs(btmp, bn);
+        if (cond_tmp >= 0) free_pred(cond_tmp);
         vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
                          physical ? Val::Space::Physical
                                   : Val::Space::Global};
@@ -5859,15 +5923,16 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         return false;
     if (ty == "float") {
         aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, rd, ra, rb);
-        sel.pred = static_cast<uint8_t>(c.reg);
+        sel.pred = static_cast<uint8_t>(cond_pred);
         b_.emit(sel);
     } else {
         b_.emit(aisa::make_mov(rd, rb));
         aisa::Instr mv = aisa::make_mov(rd, ra);
         mv.pe = true;
-        mv.pred = static_cast<uint8_t>(c.reg);
+        mv.pred = static_cast<uint8_t>(cond_pred);
         b_.emit(mv);
     }
+    if (cond_tmp >= 0) free_pred(cond_tmp);
     vals_[lhs] = Val{Val::Reg, ty, rd, 1, 0, 0, 0};
     return true;
 }

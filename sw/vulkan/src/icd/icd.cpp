@@ -17451,19 +17451,61 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (stage.pSpecializationInfo &&
-            stage.pSpecializationInfo->mapEntryCount > 0) {
-            ICD_ERROR("vkCreateComputePipelines: specialization constants are "
-                      "not supported by the AISA subset");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
         if (!stage.pName || stage.pName[0] == '\0') {
             ICD_ERROR("vkCreateComputePipelines: missing entry point name");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
         aurora::CompileOptions opts;
+        if (stage.pSpecializationInfo &&
+            stage.pSpecializationInfo->mapEntryCount > 0) {
+            const VkSpecializationInfo* si = stage.pSpecializationInfo;
+            if (!si->pMapEntries || (si->dataSize > 0 && !si->pData)) {
+                ICD_ERROR("vkCreateComputePipelines: malformed specialization "
+                          "info (null map entries/data)");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            bool spec_ok = true;
+            for (uint32_t e = 0; e < si->mapEntryCount; ++e) {
+                const VkSpecializationMapEntry& me = si->pMapEntries[e];
+                if (me.size != 4) {
+                    ICD_ERROR("vkCreateComputePipelines: specialization "
+                              "constant %u has size %u; only 4-byte scalar "
+                              "overrides are supported",
+                              me.constantID, static_cast<unsigned>(me.size));
+                    spec_ok = false;
+                    break;
+                }
+                if ((me.offset % 4) != 0 ||
+                    static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
+                    ICD_ERROR("vkCreateComputePipelines: specialization "
+                              "constant %u range [%llu, +%llu) is outside the "
+                              "%llu-byte data block or misaligned",
+                              me.constantID,
+                              static_cast<unsigned long long>(me.offset),
+                              static_cast<unsigned long long>(me.size),
+                              static_cast<unsigned long long>(si->dataSize));
+                    spec_ok = false;
+                    break;
+                }
+                if (opts.spec_constant_u32.count(me.constantID)) {
+                    ICD_ERROR("vkCreateComputePipelines: duplicate "
+                              "specialization constant id %u", me.constantID);
+                    spec_ok = false;
+                    break;
+                }
+                uint32_t value = 0;
+                std::memcpy(&value,
+                            static_cast<const uint8_t*>(si->pData) + me.offset,
+                            sizeof(value));
+                opts.spec_constant_u32[me.constantID] = value;
+            }
+            if (!spec_ok) {
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         opts.binding_offsets = layout->slot_offsets;
         collect_binding_counts(layout, &opts);
         opts.robust_buffer_access =

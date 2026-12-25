@@ -108,6 +108,107 @@ VkShaderModule load_shader(Ctx& ctx, const std::string& name) {
     return m;
 }
 
+std::vector<uint8_t> spec_local_size_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010300u, 0u, 9u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 4, 0x6e69616du});         // OpEntryPoint GLCompute %main "main"
+    ins(331, {4, 38, 5, 6, 7});          // OpExecutionModeId LocalSizeId
+    ins(71, {5, 1, 0});                  // SpecId 0
+    ins(71, {6, 1, 1});                  // SpecId 1
+    ins(71, {7, 1, 2});                  // SpecId 2
+    ins(19, {1});                        // OpTypeVoid
+    ins(33, {2, 1});                     // OpTypeFunction
+    ins(21, {3, 32, 0});                 // OpTypeInt %uint 32 0
+    ins(50, {3, 5, 1});                  // OpSpecConstant %uint 1
+    ins(50, {3, 6, 1});
+    ins(50, {3, 7, 1});
+    ins(54, {1, 4, 0, 2});               // OpFunction %void %main
+    ins(248, {8});                       // OpLabel
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+bool test_compute_specialization(Ctx& ctx) {
+    std::vector<uint8_t> blob = spec_local_size_spirv();
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = blob.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateShaderModule(ctx.device, &smi, nullptr, &module),
+                  VK_SUCCESS, "specialization shader module created");
+    if (!module) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout),
+                  VK_SUCCESS, "specialization layout created");
+    if (!layout) {
+        vkDestroyShaderModule(ctx.device, module, nullptr);
+        return false;
+    }
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    int32_t data[3] = {4, 2, 1};
+    VkSpecializationMapEntry entries[3] = {
+        {0u, 0u, 4u}, {1u, 4u, 4u}, {2u, 8u, 4u}};
+    VkSpecializationInfo si{3u, entries, sizeof data, data};
+    cpi.stage.pSpecializationInfo = &si;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_SUCCESS,
+                  "valid local-size specialization pipeline created");
+    if (pipe) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
+    }
+    VkSpecializationInfo bad_null{1u, nullptr, 4u, data};
+    cpi.stage.pSpecializationInfo = &bad_null;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_ERROR_FEATURE_NOT_PRESENT,
+                  "null specialization map entries rejected");
+    VkSpecializationMapEntry bad_size_entry{0u, 0u, 2u};
+    VkSpecializationInfo bad_size{1u, &bad_size_entry, 4u, data};
+    cpi.stage.pSpecializationInfo = &bad_size;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_ERROR_FEATURE_NOT_PRESENT,
+                  "non-4-byte specialization entry rejected");
+    VkSpecializationMapEntry bad_id_entry{9u, 0u, 4u};
+    VkSpecializationInfo bad_id{1u, &bad_id_entry, 4u, data};
+    cpi.stage.pSpecializationInfo = &bad_id;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "unknown specialization constant id rejected");
+    int32_t zero[3] = {0, 2, 1};
+    VkSpecializationInfo zero_si{3u, entries, sizeof zero, zero};
+    cpi.stage.pSpecializationInfo = &zero_si;
+    EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                           &cpi, nullptr, &pipe),
+                  VK_ERROR_INITIALIZATION_FAILED,
+                  "zero specialized workgroup size rejected");
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+    return true;
+}
+
 bool test_device_and_queries(Ctx& ctx) {
     // Extension/proc query: transform feedback/geometry/tessellation absent.
     {
@@ -2344,6 +2445,7 @@ int main() {
     ok = test_pipeline_barrier_queue_families(ctx) && ok;
     ok = test_layout_descriptors(ctx) && ok;
     ok = test_pipelines(ctx) && ok;
+    ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");

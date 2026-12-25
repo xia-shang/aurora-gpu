@@ -125,6 +125,11 @@ struct CompileOptions {
     // populates this from VkPipelineLayout; standalone compilation without a
     // layout bound rejects runtime descriptor arrays loudly.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_counts;
+    // Bounded specialization-constant overrides: maps SPIR-V specialization
+    // constant IDs to 32-bit scalar values supplied through
+    // VkSpecializationInfo.  Only 32/boolean scalar constants are accepted;
+    // malformed, duplicate or unbound overrides are rejected loudly.
+    std::map<uint32_t, uint32_t> spec_constant_u32;
     // Deprecated compatibility knob.  Structured non-uniform branches are now
     // lowered to AISA v2 mask-stack regions; genuinely unstructured divergent
     // CFG is always rejected by the AISA backend.

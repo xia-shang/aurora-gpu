@@ -2693,10 +2693,11 @@ void test_smod32() {
 }
 
 void test_i1_phi() {
-    // Boolean phis must live in predicate registers: the render-pass CTS
-    // fragment shaders merge i1 select results through OpPhi and then feed
-    // the phi into select/br.  Exercise both a constant i1 edge and a
-    // predicate edge.
+    // Boolean phis live as normalized 0/1 GPR bits and convert to predicate
+    // registers at branch/select consumers.  The render-pass CTS fragment
+    // shaders merge i1 select results through OpPhi and then feed the phi
+    // into select/br.  Exercise both a constant i1 edge and a comparison
+    // edge.
     const std::string ir =
         "define void @main() {\n"
         "entry:\n"
@@ -6161,6 +6162,321 @@ void test_cache_policy_metadata() {
 
 }  // namespace
 
+// Bounded shared-atomic OpAtomicIAdd SPIR-V module.  LLVM opt annotates the
+// @aurora.shared call result as `ptr nonnull` at the atomic call; the backend
+// must skip the parameter attribute and emit ATOMS rather than treating
+// `nonnull` as an integer operand.
+std::vector<uint8_t> shared_atomic_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 19u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 13, 0x6e69616du});       // OpEntryPoint GLCompute %main "main"
+    ins(16, {13, 17, 1, 1, 1});          // OpExecutionMode LocalSize 1 1 1
+    ins(71, {4, 6, 4});                  // OpDecorate %arr ArrayStride 4
+    ins(72, {5, 0, 35, 0});              // OpMemberDecorate %block 0 Offset 0
+    ins(71, {11, 34, 0});                // OpDecorate %buf DescriptorSet 0
+    ins(71, {11, 33, 0});                // OpDecorate %buf Binding 0
+    ins(19, {1});                        // OpTypeVoid %void
+    ins(33, {2, 1});                     // OpTypeFunction %fn %void
+    ins(21, {3, 32, 0});                 // OpTypeInt %uint 32 0
+    ins(29, {4, 3});                     // OpTypeRuntimeArray %arr %uint
+    ins(30, {5, 4});                     // OpTypeStruct %block %arr
+    ins(32, {6, 12, 5});                 // OpTypePointer SB %block
+    ins(32, {7, 12, 3});                 // OpTypePointer SB %uint
+    ins(32, {8, 4, 3});                  // OpTypePointer Workgroup %uint
+    ins(43, {3, 9, 0});                  // OpConstant %uint 0
+    ins(43, {3, 10, 1});                 // OpConstant %uint 1
+    ins(59, {6, 11, 12});                // OpVariable %buf StorageBuffer
+    ins(59, {8, 12, 4});                 // OpVariable %shared Workgroup
+    ins(54, {1, 13, 0, 2});              // OpFunction %void %main
+    ins(248, {14});                      // OpLabel
+    ins(62, {12, 9});                    // OpStore %shared, 0
+    ins(234, {3, 16, 12, 10, 9, 10});    // OpAtomicIAdd %old, %shared, 1
+    ins(65, {7, 15, 11, 9, 9});          // OpAccessChain %buf.values[0]
+    ins(62, {15, 16});                   // OpStore %buf.values[0], %old
+    ins(61, {3, 17, 12});                // OpLoad %shared
+    ins(65, {7, 18, 11, 9, 10});         // OpAccessChain %buf.values[1]
+    ins(62, {18, 17});                   // OpStore %buf.values[1], %loaded
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+// Minimal OpArrayLength module: writes (buffer_range / 4) into values[0].
+std::vector<uint8_t> array_length_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 16u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 12, 0x6e69616du});        // OpEntryPoint GLCompute %main "main"
+    ins(16, {12, 17, 1, 1, 1});           // OpExecutionMode LocalSize 1 1 1
+    ins(71, {4, 6, 4});                   // OpDecorate %arr ArrayStride 4
+    ins(72, {5, 0, 35, 0});               // OpMemberDecorate %block 0 Offset 0
+    ins(71, {11, 34, 0});                 // OpDecorate %buf DescriptorSet 0
+    ins(71, {11, 33, 0});                 // OpDecorate %buf Binding 0
+    ins(19, {1});                         // OpTypeVoid
+    ins(33, {2, 1});                      // OpTypeFunction
+    ins(21, {3, 32, 0});                  // OpTypeInt %uint 32 0
+    ins(29, {4, 3});                      // OpTypeRuntimeArray %arr %uint
+    ins(30, {5, 4});                      // OpTypeStruct %block %arr
+    ins(32, {6, 12, 5});                  // OpTypePointer SB %block
+    ins(32, {7, 12, 3});                  // OpTypePointer SB %uint
+    ins(43, {3, 8, 0});                   // OpConstant %uint 0
+    ins(59, {6, 11, 12});                 // OpVariable %buf StorageBuffer
+    ins(54, {1, 12, 0, 2});               // OpFunction %void %main
+    ins(248, {13});                       // OpLabel
+    ins(68, {3, 14, 11, 0});              // OpArrayLength %len, %buf, 0
+    ins(65, {7, 15, 11, 8, 8});           // %p = &buf.values[0]
+    ins(62, {15, 14});                    // OpStore %p, %len
+    ins(253, {});                         // OpReturn
+    ins(56, {});                          // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> spec_local_size_id_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010300u, 0u, 9u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 4, 0x6e69616du});         // OpEntryPoint GLCompute %main
+    ins(331, {4, 38, 5, 6, 7});          // OpExecutionModeId LocalSizeId %5 %6 %7
+    ins(71, {5, 1, 0});                  // SpecId 0
+    ins(71, {6, 1, 1});                  // SpecId 1
+    ins(71, {7, 1, 2});                  // SpecId 2
+    ins(19, {1});                        // OpTypeVoid
+    ins(33, {2, 1});                     // OpTypeFunction
+    ins(21, {3, 32, 0});                 // OpTypeInt %uint 32 0
+    ins(50, {3, 5, 1});                  // OpSpecConstant %uint 1
+    ins(50, {3, 6, 1});
+    ins(50, {3, 7, 1});
+    ins(54, {1, 4, 0, 2});               // OpFunction %void %main
+    ins(248, {8});                       // OpLabel
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> spec_workgroup_size_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 11u, 0u};
+    ins(17, {1});                        // OpCapability Shader
+    ins(14, {0, 1});                     // OpMemoryModel Logical GLSL450
+    ins(15, {5, 4, 0x6e69616du});         // OpEntryPoint GLCompute %main
+    ins(16, {4, 17, 1, 1, 1});           // OpExecutionMode LocalSize 1 1 1
+    ins(71, {5, 1, 0});                  // SpecId 0
+    ins(71, {6, 1, 1});                  // SpecId 1
+    ins(71, {7, 1, 2});                  // SpecId 2
+    ins(71, {9, 11, 25});                // BuiltIn WorkgroupSize
+    ins(19, {1});                        // OpTypeVoid
+    ins(33, {2, 1});                     // OpTypeFunction
+    ins(21, {3, 32, 0});                 // OpTypeInt %uint 32 0
+    ins(23, {8, 3, 3});                  // OpTypeVector %uint 3
+    ins(50, {3, 5, 1});                  // OpSpecConstant %uint 1
+    ins(50, {3, 6, 1});
+    ins(50, {3, 7, 1});
+    ins(51, {8, 9, 5, 6, 7});            // OpSpecConstantComposite
+    ins(54, {1, 4, 0, 2});               // OpFunction %void %main
+    ins(248, {10});                      // OpLabel
+    ins(253, {});                        // OpReturn
+    ins(56, {});                         // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_compute_pipeline_breadth() {
+    // Shared atomic with LLVM-opt-inferred `ptr nonnull` argument.
+    {
+        const std::vector<uint8_t> blob = shared_atomic_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        maybe_dump("shared_atomic.before.ll", lr.spirv_ir);
+        maybe_dump("shared_atomic.after.ll", lr.optimized_ir);
+        CHECK(lr.result.ok, ("shared atomic: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            bool saw_atoms = false;
+            for (uint64_t word : lr.result.code) {
+                const aurora::aisa::Instr in =
+                    aurora::aisa::Instr::decode(word);
+                if (in.cls == aurora::aisa::CLS_MEM &&
+                    in.op_base() == aurora::aisa::mem::ATOMS)
+                    saw_atoms = true;
+            }
+            CHECK(saw_atoms, "shared atomic emits ATOMS");
+            std::vector<uint8_t> in(64, 0), out;
+            uint64_t insns = 0;
+            CHECK(run_buffer_kernel(lr.result, in, &out, &insns, 1),
+                  "shared atomic dispatch");
+            if (out.size() >= 8) {
+                uint32_t oldv = 0, newv = 0;
+                std::memcpy(&oldv, out.data(), 4);
+                std::memcpy(&newv, out.data() + 4, 4);
+                CHECK(oldv == 0, "shared atomic returns old value 0");
+                CHECK(newv == 1, "shared atomic leaves shared value 1");
+            }
+        }
+    }
+
+    // OpArrayLength computes the runtime array length from the descriptor
+    // byte range minus member offset, divided by ArrayStride.
+    {
+        const std::vector<uint8_t> blob = array_length_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("OpArrayLength: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in40(40, 0), in64(64, 0), out40, out64;
+            uint64_t insns = 0;
+            CHECK(run_buffer_kernel(lr.result, in40, &out40, &insns, 1),
+                  "OpArrayLength 40-byte dispatch");
+            CHECK(run_buffer_kernel(lr.result, in64, &out64, &insns, 1),
+                  "OpArrayLength 64-byte dispatch");
+            uint32_t len40 = 0, len64 = 0;
+            if (out40.size() >= 4 && out64.size() >= 4) {
+                std::memcpy(&len40, out40.data(), 4);
+                std::memcpy(&len64, out64.data(), 4);
+            }
+            CHECK(len40 == 10, "OpArrayLength 40-byte buffer -> 10 uint");
+            CHECK(len64 == 16, "OpArrayLength 64-byte buffer -> 16 uint");
+        }
+    }
+
+    // Specialization-constant LocalSizeId overrides.
+    {
+        const std::vector<uint8_t> blob = spec_local_size_id_spirv();
+        aurora::CompileOptions o;
+        o.spec_constant_u32[0] = 4;
+        o.spec_constant_u32[1] = 2;
+        o.spec_constant_u32[2] = 1;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), o);
+        CHECK(lr.result.ok, ("LocalSizeId spec: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.local_size[0] == 4 &&
+                      lr.result.local_size[1] == 2 &&
+                      lr.result.local_size[2] == 1,
+                  "LocalSizeId specialization override applied");
+        }
+        aurora::CompileOptions bad;
+        bad.spec_constant_u32[3] = 1;
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), bad);
+        CHECK(!br.result.ok &&
+                  br.result.error.find("not declared") != std::string::npos,
+              "unknown specialization constant id rejected loudly");
+    }
+
+    // SPIR-V 1.0 BuiltIn WorkgroupSize specialization constants.
+    {
+        const std::vector<uint8_t> blob = spec_workgroup_size_spirv();
+        aurora::CompileOptions o;
+        o.spec_constant_u32[0] = 4;
+        o.spec_constant_u32[1] = 1;
+        o.spec_constant_u32[2] = 1;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), o);
+        CHECK(lr.result.ok, ("WorkgroupSize spec: " +
+                             lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.local_size[0] == 4 &&
+                      lr.result.local_size[1] == 1 &&
+                      lr.result.local_size[2] == 1,
+                  "BuiltIn WorkgroupSize specialization override applied");
+        }
+    }
+
+    // Long-lived boolean SSA values live in GPRs, so eight comparisons can be
+    // live across a select chain without exhausting predicate registers.
+    {
+        const std::string ir =
+            "define void @main() {\n"
+            "entry:\n"
+            "  %p = call ptr @aurora.buffer(i32 256)\n"
+            "  %v = load i32, ptr %p, align 4\n"
+            "  %c0 = icmp ult i32 %v, 100\n"
+            "  %c1 = icmp ult i32 %v, 101\n"
+            "  %c2 = icmp ult i32 %v, 102\n"
+            "  %c3 = icmp ult i32 %v, 103\n"
+            "  %c4 = icmp ult i32 %v, 104\n"
+            "  %c5 = icmp ult i32 %v, 105\n"
+            "  %c6 = icmp ult i32 %v, 106\n"
+            "  %c7 = icmp ult i32 %v, 107\n"
+            "  %s0 = select i1 %c0, i1 %c1, i1 false\n"
+            "  %s1 = select i1 %s0, i1 %c2, i1 false\n"
+            "  %s2 = select i1 %s1, i1 %c3, i1 false\n"
+            "  %s3 = select i1 %s2, i1 %c4, i1 false\n"
+            "  %s4 = select i1 %s3, i1 %c5, i1 false\n"
+            "  %s5 = select i1 %s4, i1 %c6, i1 false\n"
+            "  %s6 = select i1 %s5, i1 %c7, i1 false\n"
+            "  %r = select i1 %s6, i32 1, i32 0\n"
+            "  store i32 %r, ptr %p, align 4\n"
+            "  ret void\n"
+            "}\n";
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+        CHECK(br.ok, ("predicate-pressure i1 IR: " + br.error).c_str());
+        if (br.ok) {
+            aurora::Memory mem;
+            std::string err;
+            const uint64_t buf = mem.allocate(64, 16, &err);
+            CHECK(buf != 0, "predicate-pressure buffer allocation");
+            if (buf) {
+                auto backend = aurora::make_ref_backend();
+                for (uint32_t input : {5u, 200u}) {
+                    uint32_t init = input;
+                    CHECK(mem.write(buf, &init, sizeof init, &err),
+                          "predicate-pressure init");
+                    aurora::Kernel k;
+                    k.code = br.code;
+                    k.entry_pc = 0;
+                    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    k.num_gprs = 32;
+                    k.launch.grid[0] = 1;
+                    k.launch.grid[1] = 1;
+                    k.launch.grid[2] = 1;
+                    k.launch.block[0] = 1;
+                    k.launch.block[1] = 1;
+                    k.launch.block[2] = 1;
+                    put_u64(k.constants, 256, buf);
+                    put_u64(k.constants, 256 + 8, 64);
+                    const aurora::DispatchResult r =
+                        backend->dispatch(k, mem);
+                    CHECK(r.ok, r.fault.message.c_str());
+                    uint32_t got = 0;
+                    CHECK(mem.read(buf, &got, sizeof got, &err),
+                          "predicate-pressure read");
+                    CHECK(got == (input == 5u ? 1u : 0u),
+                          "predicate-pressure select chain result");
+                }
+            }
+        }
+    }
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -6215,6 +6531,7 @@ int main() {
     test_bda_llvm();
     test_bda_ptr_ops();
     test_cache_policy_metadata();
+    test_compute_pipeline_breadth();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

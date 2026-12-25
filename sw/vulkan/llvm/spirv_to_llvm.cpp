@@ -89,6 +89,7 @@ enum SpvOp : uint16_t {
     OpAccessChain = 65,
     OpInBoundsAccessChain = 66,
     OpPtrAccessChain = 67,
+    OpArrayLength = 68,
     OpInBoundsPtrAccessChain = 70,
     OpSampledImage = 86,
     OpImageSampleImplicitLod = 87,
@@ -279,6 +280,7 @@ enum SpvOp : uint16_t {
 };
 
 enum SpvDecoration : uint32_t {
+    DecSpecId = 1,
     DecBlock = 2,
     DecBufferBlock = 3,
     DecRowMajor = 4,
@@ -432,6 +434,8 @@ struct Constant {
 };
 
 struct Decoration {
+    bool has_spec_id = false;
+    uint32_t spec_id = 0;
     bool has_binding = false, has_set = false, has_builtin = false;
     bool has_location = false, has_stride = false, block = false;
     bool buffer_block = false;
@@ -802,9 +806,14 @@ private:
                 if (a[1] == 17 || a[1] == 38) {
                     if (a.size() < 5)
                         return fail(error, "malformed LocalSize execution mode");
+                    if (has_local_size_id_)
+                        return fail(error,
+                                    "both LocalSize and LocalSizeId execution "
+                                    "modes are declared");
                     local_size_[0] = a[2];
                     local_size_[1] = a[3];
                     local_size_[2] = a[4];
+                    has_local_size_literal_ = true;
                     return true;
                 }
                 if (a[1] == 7 || a[1] == 8) return true;  // OriginUpperLeft
@@ -817,10 +826,29 @@ private:
                 return fail(error, "unsupported execution mode " +
                                        std::to_string(a[1]));
             }
-            case OpExecutionModeId:
+            case OpExecutionModeId: {
+                if (a.size() < 2)
+                    return fail(error, "malformed OpExecutionModeId");
+                if (a[0] != entry_id_ && entry_id_ != 0) return true;
+                if (a[1] == 38) {  // LocalSizeId
+                    if (a.size() < 5)
+                        return fail(error, "malformed LocalSizeId execution "
+                                           "mode");
+                    if (has_local_size_literal_ || has_local_size_id_)
+                        return fail(error,
+                                    "LocalSize/LocalSizeId execution mode is "
+                                    "declared more than once");
+                    local_size_id_[0] = a[2];
+                    local_size_id_[1] = a[3];
+                    local_size_id_[2] = a[4];
+                    has_local_size_id_ = true;
+                    return true;
+                }
                 return fail(error,
-                            "OpExecutionModeId (specialization-constant "
-                            "LocalSize) is not supported");
+                            "OpExecutionModeId execution mode " +
+                                std::to_string(a[1]) +
+                                " is not supported (LocalSizeId only)");
+            }
             case OpName: {
                 if (a.size() >= 2) {
                     size_t pos = 1;
@@ -1360,8 +1388,13 @@ private:
     bool handle_constant(uint16_t op, const std::vector<uint32_t>& a,
                          std::string* error) {
         if (a.size() < 2) return fail(error, "malformed constant");
-        if (op == OpSpecConstantOp)
+        if (op == OpSpecConstantOp) {
+            spec_constant_ids_.insert(a[1]);
+            spec_op_results_.insert(a[1]);
+            for (size_t k = 3; k < a.size(); ++k)
+                spec_op_operands_.insert(a[k]);
             return handle_spec_constant_op(a, error);
+        }
         Constant c;
         c.type = a[0];
         c.composite = (op == OpConstantComposite ||
@@ -1375,6 +1408,14 @@ private:
         } else {
             c.words.assign(a.begin() + 2, a.end());
         }
+        const bool is_spec =
+            op == OpSpecConstant || op == OpSpecConstantTrue ||
+            op == OpSpecConstantFalse || op == OpSpecConstantComposite;
+        if (is_spec) {
+            spec_constant_ids_.insert(a[1]);
+            if (op == OpSpecConstantComposite)
+                spec_composite_ids_.insert(a[1]);
+        }
         constants_[a[1]] = c;
         return true;
     }
@@ -1383,6 +1424,16 @@ private:
                            std::string* error) {
         if (a.size() < 2) return fail(error, "malformed decoration");
         const uint32_t target = a[0];
+        if (op == OpDecorate && a.size() >= 3 && a[1] == DecSpecId) {
+            Decoration& d = decorations_[target];
+            if (d.has_spec_id)
+                return fail(error,
+                            "duplicate SpecId decoration on SPIR-V id " +
+                                std::to_string(target));
+            d.has_spec_id = true;
+            d.spec_id = a[2];
+            return true;
+        }
         if (op == OpMemberDecorate) {
             if (a.size() < 3) return fail(error, "malformed OpMemberDecorate");
             const uint32_t member = a[1];
@@ -1712,6 +1763,112 @@ private:
             for (uint32_t ptid : f.param_types)
                 if (!type_of(ptid))
                     return fail(error, "helper parameter has an unknown type");
+        }
+        if (!opts_.spec_constant_u32.empty()) {
+            // glslang may emit multiple SPIR-V constants carrying the same
+            // SpecId (for example the declared constant and a duplicate used
+            // by gl_WorkGroupSize).  The application override applies to all
+            // scalar results with that SpecId.
+            std::map<uint32_t, std::vector<uint32_t>> spec_id_to_results;
+            for (uint32_t id : spec_constant_ids_) {
+                auto dit = decorations_.find(id);
+                if (dit == decorations_.end() || !dit->second.has_spec_id)
+                    continue;
+                spec_id_to_results[dit->second.spec_id].push_back(id);
+            }
+            for (const auto& kv : opts_.spec_constant_u32) {
+                auto sit = spec_id_to_results.find(kv.first);
+                if (sit == spec_id_to_results.end() ||
+                    sit->second.empty())
+                    return fail(error,
+                                "specialization constant id " +
+                                    std::to_string(kv.first) +
+                                    " is not declared as a specialization "
+                                    "constant by this module");
+                for (const uint32_t id : sit->second) {
+                    if (spec_op_results_.count(id) ||
+                        spec_op_operands_.count(id))
+                        return fail(error,
+                                    "specialization override of constant used "
+                                    "by a folded OpSpecConstantOp (SpecId " +
+                                        std::to_string(kv.first) +
+                                        ") is not supported");
+                    if (spec_composite_ids_.count(id))
+                        return fail(error,
+                                    "specialization override of composite "
+                                    "constant (SpecId " +
+                                        std::to_string(kv.first) +
+                                        ") is not supported");
+                    auto cit = constants_.find(id);
+                    if (cit == constants_.end())
+                        return fail(error,
+                                    "specialization constant id " +
+                                        std::to_string(kv.first) +
+                                        " has no constant value");
+                    const Type* ct = type_of(cit->second.type);
+                    if (ct && ct->kind == Type::Int && ct->width == 32) {
+                        cit->second.words = {kv.second};
+                    } else if (ct && ct->kind == Type::Bool) {
+                        cit->second.words = {kv.second ? 1u : 0u};
+                    } else {
+                        return fail(error,
+                                    "specialization override of SpecId " +
+                                        std::to_string(kv.first) +
+                                        " requires a 32-bit scalar integer or "
+                                        "boolean constant");
+                    }
+                }
+            }
+        }
+        if (has_local_size_id_) {
+            for (int k = 0; k < 3; ++k) {
+                auto cit = constants_.find(local_size_id_[k]);
+                if (cit == constants_.end())
+                    return fail(error,
+                                "LocalSizeId operand %" +
+                                    std::to_string(local_size_id_[k]) +
+                                    " is not a constant");
+                const Type* ct = type_of(cit->second.type);
+                if (!ct || ct->kind != Type::Int || ct->width != 32 ||
+                    cit->second.words.empty())
+                    return fail(error,
+                                "LocalSizeId operand %" +
+                                    std::to_string(local_size_id_[k]) +
+                                    " must be a 32-bit integer specialization "
+                                    "constant");
+                local_size_[k] = cit->second.words[0];
+            }
+        } else {
+            // SPIR-V before LocalSizeId represents specialized workgroup sizes
+            // with an OpSpecConstantComposite decorated BuiltIn WorkgroupSize.
+            // Its (possibly specialized) component values are authoritative.
+            for (const auto& kv : decorations_) {
+                if (!kv.second.has_builtin ||
+                    kv.second.builtin != BuiltInWorkgroupSize)
+                    continue;
+                auto cit = constants_.find(kv.first);
+                if (cit == constants_.end() || !cit->second.composite ||
+                    cit->second.words.size() != 3)
+                    return fail(error,
+                                "WorkgroupSize built-in must be a "
+                                "three-component constant composite");
+                for (int k = 0; k < 3; ++k) {
+                    auto comp = constants_.find(cit->second.words[k]);
+                    if (comp == constants_.end() ||
+                        comp->second.words.empty())
+                        return fail(error,
+                                    "WorkgroupSize component " +
+                                        std::to_string(k) +
+                                        " has no constant value");
+                    const Type* ct = type_of(comp->second.type);
+                    if (!ct || ct->kind != Type::Int || ct->width != 32)
+                        return fail(error,
+                                    "WorkgroupSize component " +
+                                        std::to_string(k) +
+                                        " must be a 32-bit integer constant");
+                    local_size_[k] = comp->second.words[0];
+                }
+            }
         }
         graphics_ = exec_model_ != ExecutionModelGLCompute;
         // Resolve OpTypeArray lengths first (needed by size_bytes).
@@ -3869,6 +4026,94 @@ private:
                                    " has no base address");
         if (space_out) *space_out = p;
         *out = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
+        return true;
+    }
+
+    bool array_length(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed OpArrayLength");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t ptr_id = ins.args[2];
+        const uint32_t member = ins.args[3];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Int || rt->width != 32)
+            return fail(error,
+                        "OpArrayLength result must be a 32-bit integer");
+        auto pit = ptrs_.find(ptr_id);
+        if (pit == ptrs_.end())
+            return fail(error, "OpArrayLength structure is not a pointer");
+        Ptr p = pit->second;
+        if (p.space != Ptr::Space::Storage ||
+            p.storage != StorageStorageBuffer)
+            return fail(error,
+                        "OpArrayLength requires a StorageBuffer block pointer");
+        if (p.descriptor_array)
+            return fail(error,
+                        "OpArrayLength on a descriptor-array storage buffer is "
+                        "not supported");
+        if (!p.dyn.empty())
+            return fail(error,
+                        "OpArrayLength on a dynamically indexed block pointer "
+                        "is not supported");
+        const Type* st = type_of(p.cur_type);
+        if (!st || st->kind != Type::Struct)
+            return fail(error,
+                        "OpArrayLength structure pointer does not point to a "
+                        "struct");
+        if (member >= st->members.size())
+            return fail(error, "OpArrayLength member index out of range");
+        const uint32_t member_type = st->members[member];
+        const Type* mt = type_of(member_type);
+        if (!mt || mt->kind != Type::RuntimeArray)
+            return fail(error,
+                        "OpArrayLength member is not a runtime array");
+        const uint32_t stride = array_stride(member_type);
+        if (stride == 0)
+            return fail(error, "OpArrayLength runtime array has unknown "
+                               "ArrayStride");
+        uint32_t member_off = 0;
+        auto dit = decorations_.find(p.cur_type);
+        if (dit != decorations_.end() &&
+            dit->second.member_offsets.count(member)) {
+            member_off = dit->second.member_offsets.at(member);
+        } else {
+            for (uint32_t m = 0; m < member && m < st->members.size(); ++m) {
+                const uint32_t sz = size_bytes(st->members[m]);
+                const uint32_t align = sz >= 16 || sz == 0 ? 16 : sz;
+                member_off += sz;
+                member_off = (member_off + align - 1) & ~(align - 1);
+            }
+        }
+        if (p.const_offset < 0 ||
+            p.const_offset > static_cast<int64_t>(0x7FFFFFFF))
+            return fail(error, "OpArrayLength base offset out of range");
+        const int64_t base_off =
+            p.const_offset + static_cast<int64_t>(member_off);
+        auto sit = buffer_slots_.find(p.var_id);
+        if (sit == buffer_slots_.end())
+            return fail(error,
+                        "OpArrayLength variable has no descriptor slot");
+        const std::string range = tmp_expr(
+            "call i64 @aurora.buffer_range(i32 " +
+            std::to_string(sit->second) + ")");
+        const std::string fits = tmp_expr(
+            "icmp uge i64 " + range + ", " + std::to_string(base_off));
+        const std::string avail = tmp_expr(
+            "sub i64 " + range + ", " + std::to_string(base_off));
+        const std::string clamped = tmp_expr(
+            "select i1 " + fits + ", i64 " + avail + ", i64 0");
+        const std::string len64 =
+            stride == 1 ? clamped
+                        : tmp_expr("udiv i64 " + clamped + ", " +
+                                   std::to_string(stride));
+        const std::string len32 =
+            tmp_expr("trunc i64 " + len64 + " to i32");
+        Emitted e;
+        e.ty = "i32";
+        e.uniform = false;
+        e.text = len32;
+        values_[result_id] = e;
         return true;
     }
 
@@ -11317,6 +11562,7 @@ private:
             case OpStore: return store(ins, error);
             case OpAccessChain:
             case OpInBoundsAccessChain: return access_chain(ins, error, false);
+            case OpArrayLength: return array_length(ins, error);
             case OpPtrAccessChain:
             case OpInBoundsPtrAccessChain:
                 return access_chain(ins, error, true);
@@ -11857,6 +12103,13 @@ private:
     uint32_t entry_id_ = 0;
     std::string entry_name_;
     uint32_t local_size_[3] = {1, 1, 1};
+    uint32_t local_size_id_[3] = {0, 0, 0};
+    bool has_local_size_id_ = false;
+    bool has_local_size_literal_ = false;
+    std::set<uint32_t> spec_constant_ids_;
+    std::set<uint32_t> spec_composite_ids_;
+    std::set<uint32_t> spec_op_results_;
+    std::set<uint32_t> spec_op_operands_;
     uint32_t push_var_ = 0;
     uint32_t push_bytes_ = 0;
     std::vector<Function> functions_;
