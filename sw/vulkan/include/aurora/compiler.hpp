@@ -227,6 +227,12 @@ struct GraphicsInfo {
     // writes N colour outputs, so it never overlaps a colour slot.
     bool has_discard = false;
     uint32_t discard_offset = 16;
+    // Fragment shader writes gl_FragDepth (BuiltIn FragDepth): the float
+    // value is stored in its own 16-byte output slot at `frag_depth_offset`
+    // after colour, discard and sample-mask slots.  The host ROP uses it in
+    // place of the interpolated clip depth; the RTL path rejects it loudly.
+    bool has_frag_depth = false;
+    uint32_t frag_depth_offset = 0;
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
     // The ICD checks this against the VkPipelineLayout push-constant ranges.
     uint32_t push_constant_bytes = 0;

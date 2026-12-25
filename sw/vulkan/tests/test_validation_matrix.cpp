@@ -1299,6 +1299,299 @@ bool test_pipelines(Ctx& ctx) {
         vkDestroyPipeline(ctx.device, gpipe, nullptr);
         gpipe = VK_NULL_HANDLE;
     }
+    // Bounded render-pass attachment breadth: zero-attachment/zero-colour
+    // passes, depth-only/stencil-only formats, VK_ATTACHMENT_UNUSED colour
+    // slots and omitted pColorBlendState; invalid mixes/aliases stay loud.
+    {
+        VkAttachmentReference unused_depth{VK_ATTACHMENT_UNUSED,
+                                           VK_IMAGE_LAYOUT_GENERAL};
+        VkSubpassDescription zero_sub{};
+        zero_sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        zero_sub.colorAttachmentCount = 0;
+        zero_sub.pDepthStencilAttachment = &unused_depth;
+        VkRenderPassCreateInfo zero_rpi{};
+        zero_rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        zero_rpi.attachmentCount = 0;
+        zero_rpi.pAttachments = nullptr;
+        zero_rpi.subpassCount = 1;
+        zero_rpi.pSubpasses = &zero_sub;
+        VkRenderPass zero_rp = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass(ctx.device, &zero_rpi, nullptr,
+                                         &zero_rp),
+                      VK_SUCCESS,
+                      "zero-attachment render pass accepted");
+        VkAttachmentReference2 unused_depth2{
+            VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2, nullptr,
+            VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_GENERAL, 0};
+        VkSubpassDescription2 zero_sub2{};
+        zero_sub2.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+        zero_sub2.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        zero_sub2.pDepthStencilAttachment = &unused_depth2;
+        VkRenderPassCreateInfo2 zero_rpi2{};
+        zero_rpi2.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        zero_rpi2.attachmentCount = 0;
+        zero_rpi2.pAttachments = nullptr;
+        zero_rpi2.subpassCount = 1;
+        zero_rpi2.pSubpasses = &zero_sub2;
+        VkRenderPass zero_rp2 = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateRenderPass2(ctx.device, &zero_rpi2, nullptr,
+                                          &zero_rp2),
+                      VK_SUCCESS,
+                      "zero-attachment render pass 2 accepted");
+        if (zero_rp) {
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = zero_rp;
+            fbi.attachmentCount = 0;
+            fbi.pAttachments = nullptr;
+            fbi.width = 8;
+            fbi.height = 4;
+            fbi.layers = 1;
+            VkFramebuffer zero_fb = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateFramebuffer(ctx.device, &fbi, nullptr,
+                                              &zero_fb),
+                          VK_SUCCESS,
+                          "zero-attachment framebuffer accepted");
+            if (zero_fb)
+                vkDestroyFramebuffer(ctx.device, zero_fb, nullptr);
+            VkFramebuffer bad_fb = VK_NULL_HANDLE;
+            VkImageView one_view = reinterpret_cast<VkImageView>(0x1);
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &one_view;
+            EXPECT_RESULT(vkCreateFramebuffer(ctx.device, &fbi, nullptr,
+                                              &bad_fb),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "zero-attachment framebuffer rejects extra views");
+        }
+        // Depth-only/stencil-only attachment passes (X8_D24 and S8 are the
+        // CTS simple.depth/simple.stencil formats; combined formats remain).
+        const VkFormat depth_fmts[] = {
+            VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT,
+            VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_X8_D24_UNORM_PACK32,
+            VK_FORMAT_S8_UINT};
+        for (VkFormat fmt : depth_fmts) {
+            const bool has_st = fmt == VK_FORMAT_D24_UNORM_S8_UINT ||
+                                fmt == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+                                fmt == VK_FORMAT_S8_UINT;
+            VkAttachmentDescription att{};
+            att.format = fmt;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = has_st ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                       : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = has_st
+                                     ? VK_ATTACHMENT_STORE_OP_STORE
+                                     : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference dref{
+                0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription dsub{};
+            dsub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            dsub.colorAttachmentCount = 0;
+            dsub.pDepthStencilAttachment = &dref;
+            VkRenderPassCreateInfo drpi{};
+            drpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            drpi.attachmentCount = 1;
+            drpi.pAttachments = &att;
+            drpi.subpassCount = 1;
+            drpi.pSubpasses = &dsub;
+            VkRenderPass drp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &drpi, nullptr,
+                                             &drp),
+                          VK_SUCCESS,
+                          "zero-colour depth/stencil-only render pass "
+                          "accepted");
+            if (drp) vkDestroyRenderPass(ctx.device, drp, nullptr);
+        }
+        {
+            // Depth/stencil images support bounded aspect-aware transfer
+            // usage; wrong image-view aspects and D16 stay rejected.
+            VkImageCreateInfo di{};
+            di.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            di.imageType = VK_IMAGE_TYPE_2D;
+            di.extent = {8, 4, 1};
+            di.mipLevels = 1;
+            di.arrayLayers = 1;
+            di.samples = VK_SAMPLE_COUNT_1_BIT;
+            di.tiling = VK_IMAGE_TILING_LINEAR;
+            di.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            di.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            di.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            for (VkFormat fmt : {VK_FORMAT_X8_D24_UNORM_PACK32,
+                                 VK_FORMAT_S8_UINT,
+                                 VK_FORMAT_D24_UNORM_S8_UINT}) {
+                di.format = fmt;
+                VkImage img = VK_NULL_HANDLE;
+                EXPECT_RESULT(vkCreateImage(ctx.device, &di, nullptr, &img),
+                              VK_SUCCESS,
+                              "depth/stencil +/- transfer usage accepted");
+                if (img) {
+                    VkImageViewCreateInfo vci{};
+                    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                    vci.image = img;
+                    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    vci.format = fmt;
+                    VkImageAspectFlags aspect =
+                        VK_IMAGE_ASPECT_DEPTH_BIT;
+                    if (fmt == VK_FORMAT_S8_UINT)
+                        aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+                    else if (fmt != VK_FORMAT_X8_D24_UNORM_PACK32)
+                        aspect |= VK_IMAGE_ASPECT_STENCIL_BIT;
+                    vci.subresourceRange = {aspect, 0, 1, 0, 1};
+                    VkImageView view = VK_NULL_HANDLE;
+                    EXPECT_RESULT(vkCreateImageView(ctx.device, &vci, nullptr,
+                                                    &view),
+                                  VK_SUCCESS,
+                                  "valid depth/stencil image view aspect");
+                    if (view) vkDestroyImageView(ctx.device, view, nullptr);
+                    VkImageViewCreateInfo bad_vci = vci;
+                    bad_vci.subresourceRange.aspectMask =
+                        VK_IMAGE_ASPECT_COLOR_BIT;
+                    VkImageView bad_view = VK_NULL_HANDLE;
+                    EXPECT_RESULT(vkCreateImageView(ctx.device, &bad_vci,
+                                                    nullptr, &bad_view),
+                                  VK_ERROR_FEATURE_NOT_PRESENT,
+                                  "invalid depth/stencil view aspect "
+                                  "rejected");
+                    if (bad_view)
+                        vkDestroyImageView(ctx.device, bad_view, nullptr);
+                    vkDestroyImage(ctx.device, img, nullptr);
+                }
+            }
+            di.format = VK_FORMAT_D16_UNORM;
+            VkImage d16 = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImage(ctx.device, &di, nullptr, &d16),
+                          VK_SUCCESS,
+                          "D16 depth attachment image creation accepted");
+            if (d16) vkDestroyImage(ctx.device, d16, nullptr);
+        }
+        {
+            // VK_ATTACHMENT_UNUSED colour reference accepted; mixed used/
+            // unused slots and out-of-range attachment indices rejected.
+            VkAttachmentDescription ca{};
+            ca.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ca.samples = VK_SAMPLE_COUNT_1_BIT;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ca.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ca.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference used_color{
+                0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkAttachmentReference unused_color{
+                VK_ATTACHMENT_UNUSED,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription usub{};
+            usub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            usub.colorAttachmentCount = 1;
+            usub.pColorAttachments = &used_color;
+            VkSubpassDescription usub_unused = usub;
+            usub_unused.pColorAttachments = &unused_color;
+            VkSubpassDescription usubs[2] = {usub, usub_unused};
+            VkRenderPassCreateInfo urpi{};
+            urpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            urpi.attachmentCount = 1;
+            urpi.pAttachments = &ca;
+            urpi.subpassCount = 2;
+            urpi.pSubpasses = usubs;
+            VkRenderPass urp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &urpi, nullptr,
+                                             &urp),
+                          VK_SUCCESS,
+                          "VK_ATTACHMENT_UNUSED colour reference accepted");
+            if (urp) {
+                VkGraphicsPipelineCreateInfo upi = gpi;
+                upi.pNext = nullptr;
+                upi.renderPass = urp;
+                upi.subpass = 1;
+                upi.pColorBlendState = nullptr;
+                VkPipeline up = VK_NULL_HANDLE;
+                EXPECT_RESULT(vkCreateGraphicsPipelines(
+                                  ctx.device, VK_NULL_HANDLE, 1, &upi,
+                                  nullptr, &up),
+                              VK_SUCCESS,
+                              "pipeline may omit colour blend state when the "
+                              "subpass colour slot is unused");
+                if (up) vkDestroyPipeline(ctx.device, up, nullptr);
+                VkPipelineColorBlendStateCreateInfo bad_cbs = cbs;
+                bad_cbs.attachmentCount = 2;
+                VkPipelineColorBlendAttachmentState two_cba[2] = {cba, cba};
+                bad_cbs.pAttachments = two_cba;
+                upi.pColorBlendState = &bad_cbs;
+                VkPipeline bad = VK_NULL_HANDLE;
+                EXPECT_RESULT(vkCreateGraphicsPipelines(
+                                  ctx.device, VK_NULL_HANDLE, 1, &upi,
+                                  nullptr, &bad),
+                              VK_ERROR_FEATURE_NOT_PRESENT,
+                              "unused colour slot still rejects mismatched "
+                              "blend attachmentCount");
+                if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
+                vkDestroyRenderPass(ctx.device, urp, nullptr);
+            }
+            VkAttachmentReference mixed_refs[2] = {
+                {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                {VK_ATTACHMENT_UNUSED,
+                 VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+            VkSubpassDescription msub = usub;
+            msub.colorAttachmentCount = 2;
+            msub.pColorAttachments = mixed_refs;
+            VkRenderPassCreateInfo mrpi{};
+            mrpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            mrpi.attachmentCount = 1;
+            mrpi.pAttachments = &ca;
+            mrpi.subpassCount = 1;
+            mrpi.pSubpasses = &msub;
+            VkRenderPass mrp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &mrpi, nullptr,
+                                             &mrp),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "mixed used/unused colour slots rejected loudly");
+            if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
+            VkAttachmentReference oob{
+                1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription osub = usub;
+            osub.pColorAttachments = &oob;
+            VkRenderPassCreateInfo orpi{};
+            orpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            orpi.attachmentCount = 1;
+            orpi.pAttachments = &ca;
+            orpi.subpassCount = 1;
+            orpi.pSubpasses = &osub;
+            VkRenderPass orp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &orpi, nullptr,
+                                             &orp),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "out-of-range colour attachment rejected");
+            if (orp) vkDestroyRenderPass(ctx.device, orp, nullptr);
+            VkAttachmentDescription d16 = ca;
+            d16.format = VK_FORMAT_D16_UNORM;
+            d16.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference dref0{
+                0, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription d16sub{};
+            d16sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            d16sub.pDepthStencilAttachment = &dref0;
+            VkRenderPassCreateInfo d16rpi{};
+            d16rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            d16rpi.attachmentCount = 1;
+            d16rpi.pAttachments = &d16;
+            d16rpi.subpassCount = 1;
+            d16rpi.pSubpasses = &d16sub;
+            VkRenderPass d16rp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateRenderPass(ctx.device, &d16rpi, nullptr,
+                                             &d16rp),
+                          VK_SUCCESS,
+                          "D16 render-pass depth attachment accepted");
+            if (d16rp) vkDestroyRenderPass(ctx.device, d16rp, nullptr);
+        }
+        if (zero_rp2) vkDestroyRenderPass(ctx.device, zero_rp2, nullptr);
+        if (zero_rp) vkDestroyRenderPass(ctx.device, zero_rp, nullptr);
+    }
     {
         VkFormat bgra_fmt = VK_FORMAT_B8G8R8A8_UNORM;
         VkPipelineRenderingCreateInfo bpri = pri;

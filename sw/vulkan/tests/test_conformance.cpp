@@ -985,7 +985,11 @@ bool test_format_matrix(Ctx& ctx) {
     for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_FORMAT_D32_SFLOAT_S8_UINT})
         expect(f, kDepthAttach | kTransfer,
-               "D24S8/D32S8 depth+transfer feature matrix");
+               "D24S8/D32S8 depth + transfer feature matrix");
+    expect(VK_FORMAT_X8_D24_UNORM_PACK32, kDepthAttach | kTransfer,
+           "X8_D24_UNORM_PACK32 depth + transfer feature matrix");
+    expect(VK_FORMAT_S8_UINT, kDepthAttach | kTransfer,
+           "S8_UINT stencil + transfer feature matrix");
     for (VkFormat f : kUnsupported)
         expect(f, 0, "unsupported format has zero features");
     return true;

@@ -302,6 +302,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInPointSize = 1,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
+    BuiltInFragDepth = 22,
     BuiltInSampleId = 18,
     BuiltInSamplePosition = 19,
     BuiltInSampleMask = 20,
@@ -701,6 +702,8 @@ public:
             r.graphics.push_constant_bytes = push_bytes_;
             r.graphics.has_discard = has_discard_;
             r.graphics.discard_offset = discard_offset_;
+            r.graphics.has_frag_depth = has_frag_depth_;
+            r.graphics.frag_depth_offset = frag_depth_offset_;
         }
         return r;
     }
@@ -799,6 +802,12 @@ private:
                     return true;
                 }
                 if (a[1] == 7 || a[1] == 8) return true;  // OriginUpperLeft
+                if (a[1] == 12) {  // DepthReplacing (gl_FragDepth write)
+                    if (exec_model_ != ExecutionModelFragment)
+                        return fail(error, "DepthReplacing execution mode is "
+                                           "only valid in fragment shaders");
+                    return true;
+                }
                 return fail(error, "unsupported execution mode " +
                                        std::to_string(a[1]));
             }
@@ -2656,6 +2665,18 @@ private:
         (void)id;
         (void)v;
         if (dec && dec->has_builtin) {
+            if (dec->builtin == BuiltInFragDepth) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "FragDepth is a fragment-stage builtin");
+                if (!pt || pt->kind != Type::Float || pt->width != 32)
+                    return fail(error,
+                                "gl_FragDepth must be a 32-bit float scalar");
+                if (has_frag_depth_)
+                    return fail(error, "multiple gl_FragDepth outputs");
+                has_frag_depth_ = true;
+                return true;
+            }
             if (dec->builtin != BuiltInSampleMask)
                 return fail(error, "unsupported output builtin " +
                                        std::to_string(dec->builtin) +
@@ -2767,6 +2788,8 @@ private:
             if (has_discard_) graphics_out_stride_ += 16u;
             sample_mask_offset_ = graphics_out_stride_;
             if (has_sample_mask_) graphics_out_stride_ += 16u;
+            frag_depth_offset_ = graphics_out_stride_;
+            if (has_frag_depth_) graphics_out_stride_ += 16u;
         }
         local_size_[0] = opts_.graphics_block;
         local_size_[1] = 1;
@@ -3332,6 +3355,11 @@ private:
                         odit->second.builtin == BuiltInSampleMask) {
                         p.builtin = BuiltInSampleMask;
                         base = sample_mask_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInFragDepth) {
+                        p.builtin = BuiltInFragDepth;
+                        base = frag_depth_offset_;
                     } else if (pt->kind != Type::Struct) {
                         const Decoration& d = decorations_.at(kv.first);
                         base = exec_model_ == ExecutionModelVertex
@@ -11676,10 +11704,12 @@ private:
     bool uses_sample_position_ = false;
     bool uses_sample_mask_in_ = false;
     bool has_sample_mask_ = false;
+    bool has_frag_depth_ = false;
     bool has_cache_policy_ = false;
     uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;
     uint32_t sample_mask_offset_ = 0;
+    uint32_t frag_depth_offset_ = 0;
     uint32_t deriv_base_ = 0;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;

@@ -54,9 +54,10 @@ constexpr int kScratchE = 28;
 constexpr int kScratchF = 29;
 constexpr int kImplScratch0 = 30;
 constexpr int kImplScratch1 = 31;
-constexpr int kValuePredEnd = 6;  // P6/P7 are reserved for saturating dots
-constexpr uint8_t kPredCmp = 6;
-constexpr uint8_t kPredSelect = 7;
+// All eight predicates P0..P7 are allocatable; lowering helpers that need a
+// short-lived predicate lease one through alloc_pred() instead of using fixed
+// reserved registers.
+constexpr int kValuePredEnd = 8;
 
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -209,6 +210,15 @@ private:
     void free_regs(int r, int n);
     int alloc_pred();
     void free_pred(int p);
+    struct PredGuard {
+        Backend* b;
+        int p;
+        explicit PredGuard(Backend* owner)
+            : b(owner), p(owner->alloc_pred()) {}
+        ~PredGuard() {
+            if (p >= 0) b->free_pred(p);
+        }
+    };
     int label_for(const std::string& name);
     bool fail(const std::string& msg);
 
@@ -1429,31 +1439,36 @@ bool Backend::intrinsic_dot(const std::string& name,
         b_.emit(aisa::make_mov(kScratchC, rd));       // dot
         b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, acc));
         if (signed_bytes) {
+            PredGuard p_cmp(this);
+            PredGuard p_sel(this);
+            if (p_cmp.p < 0 || p_sel.p < 0) return false;
             b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchC, rd, kScratchC));
             b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchD, rd, acc));
             b_.emit(aisa::make_alu(aisa::alu::AND, kScratchC, kScratchC,
                                    kScratchD));
-            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredCmp, kScratchC, 0,
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, p_cmp.p, kScratchC, 0,
                                    aisa::TYP_U32));
             materialize_int(kScratchC, 0x7FFFFFFF);
             materialize_int(kScratchD, 0x80000000);
-            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredSelect, acc, 0,
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, p_sel.p, acc, 0,
                                    aisa::TYP_U32));
             aisa::Instr mov = aisa::make_mov(kScratchC, kScratchD);
             mov.pe = true;
-            mov.pred = kPredSelect;
+            mov.pred = static_cast<uint8_t>(p_sel.p);
             b_.emit(mov);
             aisa::Instr clamp = aisa::make_mov(rd, kScratchC);
             clamp.pe = true;
-            clamp.pred = kPredCmp;
+            clamp.pred = static_cast<uint8_t>(p_cmp.p);
             b_.emit(clamp);
         } else {
-            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredCmp, rd,
+            PredGuard p_cmp(this);
+            if (p_cmp.p < 0) return false;
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, p_cmp.p, rd,
                                    kScratchC, aisa::TYP_S32));
             materialize_int(kScratchC, 0xFFFFFFFF);
             aisa::Instr clamp = aisa::make_mov(rd, kScratchC);
             clamp.pe = true;
-            clamp.pred = kPredCmp;
+            clamp.pred = static_cast<uint8_t>(p_cmp.p);
             b_.emit(clamp);
         }
     }
@@ -2920,6 +2935,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         };
         clamp_axis(xc, rw);
         clamp_axis(yc, rh);
+        PredGuard in_range(this);
+        if (in_range.p < 0) {
+            free_coords();
+            return false;
+        }
         // In-range predicate: (xo - xc) | (yo - yc) | (width == 0) |
         // (height == 0) == 0.  The explicit zero-extent terms make a null
         // descriptor (all fields zero) always out of range even when the
@@ -2928,17 +2948,17 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, yo, yc));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
-        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, rw, 0,
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), rw, 0,
                                aisa::TYP_U32));
-        b_.emit(aisa::make_p2r(kScratchD, kPredCmp));
+        b_.emit(aisa::make_p2r(kScratchD, static_cast<uint8_t>(in_range.p)));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
-        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, rh, 0,
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), rh, 0,
                                aisa::TYP_U32));
-        b_.emit(aisa::make_p2r(kScratchD, kPredCmp));
+        b_.emit(aisa::make_p2r(kScratchD, static_cast<uint8_t>(in_range.p)));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
-        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, kScratchF, 0,
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), kScratchF, 0,
                                aisa::TYP_U32));
         // byte offset = yc * rowPitch + xc * texelBytes (1, 2, 4 or 8)
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, rp));
@@ -3026,7 +3046,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 static_cast<uint8_t>(atyp_arg),
                 static_cast<uint8_t>(selector));
             at.pe = true;
-            at.pred = kPredCmp;
+            at.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(at);
             free_coords();
             vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
@@ -3050,7 +3070,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                           : (signed_flag ? aisa::TYP_S16 : aisa::TYP_U16);
                 aisa::Instr ld = aisa::make_ldg(rd, kImplScratch0, 0, typ);
                 ld.pe = true;
-                ld.pred = kPredCmp;
+                ld.pred = static_cast<uint8_t>(in_range.p);
                 b_.emit(ld);
                 free_coords();
                 vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
@@ -3069,12 +3089,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 aisa::Instr ld0 = aisa::make_ldg(rd, kImplScratch0, 0,
                                                  aisa::TYP_U32);
                 ld0.pe = true;
-                ld0.pred = kPredCmp;
+                ld0.pred = static_cast<uint8_t>(in_range.p);
                 b_.emit(ld0);
                 aisa::Instr ld1 = aisa::make_ldg(rd + 1, kImplScratch0, 4,
                                                  aisa::TYP_U32);
                 ld1.pe = true;
-                ld1.pred = kPredCmp;
+                ld1.pred = static_cast<uint8_t>(in_range.p);
                 b_.emit(ld1);
                 free_coords();
                 vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
@@ -3089,7 +3109,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             aisa::Instr ld =
                 aisa::make_ldg(rd, kImplScratch0, 0, aisa::TYP_U32);
             ld.pe = true;
-            ld.pred = kPredCmp;
+            ld.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(ld);
             free_coords();
             vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
@@ -3138,14 +3158,14 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 kScratchF, kImplScratch0, kScratchA, 0, aisa::TYP_U32,
                 static_cast<uint8_t>(aisa::atom::AND));
             clr.pe = true;
-            clr.pred = kPredCmp;
+            clr.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(clr);
             b_.emit(aisa::make_mov_imm(kScratchF, 0));
             aisa::Instr set = aisa::make_atom(
                 kScratchF, kImplScratch0, kScratchD, 0, aisa::TYP_U32,
                 static_cast<uint8_t>(aisa::atom::OR));
             set.pe = true;
-            set.pred = kPredCmp;
+            set.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(set);
             free_coords();
             return true;
@@ -3160,12 +3180,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             aisa::Instr st0 = aisa::make_stg(kImplScratch0, vlo, 0,
                                              aisa::TYP_U32);
             st0.pe = true;
-            st0.pred = kPredCmp;
+            st0.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(st0);
             aisa::Instr st1 = aisa::make_stg(kImplScratch0, vhi, 4,
                                              aisa::TYP_U32);
             st1.pe = true;
-            st1.pred = kPredCmp;
+            st1.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(st1);
             free_coords();
             return true;
@@ -3178,7 +3198,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         aisa::Instr st =
             aisa::make_stg(kImplScratch0, vr, 0, aisa::TYP_U32);
         st.pe = true;
-        st.pred = kPredCmp;
+        st.pred = static_cast<uint8_t>(in_range.p);
         b_.emit(st);
         free_coords();
         return true;
@@ -3694,17 +3714,19 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             // when x lies beyond the truncated value.
             b_.emit(aisa::make_fp1(aisa::fp::F2I_S32, kScratchC, ra));
             b_.emit(aisa::make_fp1(aisa::fp::I2F_S32, kScratchC, kScratchC));
+            PredGuard p_cmp(this);
+            if (p_cmp.p < 0) return false;
             b_.emit(aisa::make_fsetp(name == "@aurora.fceil"
                                          ? aisa::fp::FSETP_GT
                                          : aisa::fp::FSETP_LT,
-                                     kPredCmp, ra, kScratchC));
+                                     p_cmp.p, ra, kScratchC));
             materialize_float(kScratchD, 1.0);
             if (name == "@aurora.ffract") {
                 b_.emit(aisa::make_fp(aisa::fp::FSUB, kScratchD, kScratchC,
                                       kScratchD));
                 aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, kScratchD,
                                                 kScratchD, kScratchC);
-                sel.pred = kPredCmp;
+                sel.pred = static_cast<uint8_t>(p_cmp.p);
                 b_.emit(sel);
                 b_.emit(aisa::make_fp(aisa::fp::FSUB, rd, ra, kScratchD));
             } else {
@@ -3717,7 +3739,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 b_.emit(aisa::make_mov(rd, kScratchC));
                 aisa::Instr sel = aisa::make_mov(rd, kScratchD);
                 sel.pe = true;
-                sel.pred = kPredCmp;
+                sel.pred = static_cast<uint8_t>(p_cmp.p);
                 b_.emit(sel);
             }
         }

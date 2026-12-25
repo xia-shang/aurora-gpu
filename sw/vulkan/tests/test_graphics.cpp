@@ -5661,8 +5661,6 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
     vkFreeMemory(ctx.device, img.memory, nullptr);
     return true;
 }
-    return true;
-}
 
 bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
     // Optimal tiling.
