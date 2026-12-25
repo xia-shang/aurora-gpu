@@ -268,8 +268,8 @@ class CtsHarnessTest(unittest.TestCase):
             env={k: v for k, v in os.environ.items() if k != "DEQP_VK_BIN"})
         self.assertEqual(real.returncode, 0, real.stdout)
         data = json.loads((self.tmp / "real" / "report.json").read_text())
-        self.assertEqual(data["cases_file"]["counts"], {"host": 503, "sim": 21})
-        self.assertEqual(data["cases_file"]["selected"], 524)
+        self.assertEqual(data["cases_file"]["counts"], {"host": 515, "sim": 21})
+        self.assertEqual(data["cases_file"]["selected"], 536)
         text = (ROOT / "tests" / "cts" / "cases.txt").read_text()
         case_lines = "\n".join(
             raw.split("#", 1)[0] for raw in text.splitlines())

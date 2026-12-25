@@ -558,6 +558,22 @@ dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_vertices.64b
 dEQP-VK.query_pool.statistics_query.reset_before_copy.compute_shader_invocations.32bits_primary
 dEQP-VK.query_pool.statistics_query.reset_before_copy.input_assembly_vertices.64bits_primary
 
+# Core shader layout and invocation control: scalarBlockLayout,
+# uniformBufferStandardLayout, demote/terminate invocation and zero-initialized
+# workgroup memory.
+dEQP-VK.api.info.get_physical_device_properties2.features.scalar_block_layout_features
+dEQP-VK.api.info.get_physical_device_properties2.features.uniform_buffer_standard_layout_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_demote_to_helper_invocation_features
+dEQP-VK.api.info.get_physical_device_properties2.features.zero_initialize_workgroup_memory_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_terminate_invocation_features
+dEQP-VK.glsl.demote.basic_always
+dEQP-VK.ubo.2_level_array.scalar.vec3.both
+dEQP-VK.ssbo.layout.single_basic_type.scalar.highp_vec3
+dEQP-VK.ssbo.layout.single_basic_array.scalar.vec4
+dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.shared_memory_blocks.workgroup_size_8x4x4
+dEQP-VK.rasterization.frag_side_effects.color_at_beginning.demote
+dEQP-VK.rasterization.frag_side_effects.color_at_beginning.terminate_invocation
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host

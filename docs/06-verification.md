@@ -1986,3 +1986,16 @@ tests; no conformance claim.** This stage adds **61** verified host cases
 | Tests | `inline_uniform_host`, `pipeline_statistics_host`, `queries_host`, `occlusion_host`, `validation_matrix_host`, `conformance_host`, `llvm_compiler`, `graphics_pipeline` targeted rows **PASS**; updated the statistics context to enable core `hostQueryReset` for `vkResetQueryPool`. Inline RTL differential (`inline_uniform_rtl`) and RTL pipeline-statistics rows are covered by the RTL counter runner and simulator rebuild in the hardware verification wave. |
 | CTS result | Local 1.3.9.2 host compatibility selection **503/503 PASS** (`CTS: PASS selected=503 passed=503 failed=0`); RTL sim selection unchanged **21/21**. Counts updated in `tests/cts/test_run_cts.py` (503/21/524) and `scripts/release_gate.py` (503). |
 | Honest gaps | Inline uniform writes/copies that cross consecutive bindings are rejected loudly; non-inline descriptor copies and update templates remain unsupported; dynamic indexing into an inline block is rejected at compile time (constant-indexed scalars/vectors/matrices/arrays only); reserved zero-count bindings remain globally rejected. Pipeline-statistics secondary-command inheritance, geometry/tessellation statistic flags and `inheritedQueries` remain unsupported; the bounded hardware counters cover compute dispatch and graphics IA/VS/clipping/FS/ROP only. |
+
+## 32. Shader block layout and invocation-control breadth (515-case host subset)
+
+Status: **PASS for the bounded host compatibility run and targeted host tests;
+no conformance claim.** This stage adds **12** verified host cases
+(tracked host now **515**, total **536**).
+
+| Slice | Result |
+|---|---|
+| Block layouts | Implement spec layout validation for `scalarBlockLayout` and `uniformBufferStandardLayout` across std140/std430/scalar rules with feature-gated rejection, misaligned vector scalar fallback and dynamic vector memory-component indexing. |
+| Invocation control | Implement `shaderDemoteToHelperInvocation` helper-state tracking (`HelperInvocation`/`OpIsHelperInvocationEXT`, suppressed side effects for storage/shared stores, atomics and image writes) and `shaderTerminateInvocation` discard plus AISA `KILL`. |
+| Workgroup memory | Implement `shaderZeroInitializeWorkgroupMemory` cooperative zero-init prologue plus workgroup barrier; reject non-null initializers and null initializer without the feature. |
+| Tests and gaps | Targeted host CTest (`llvm_compiler`, `llm_extensions`, `validation_matrix_host`, `conformance_host`, `pipeline_statistics_host`, `inline_uniform_host`, `queries_host`, `occlusion_host`, `dynamic_state_host`, `g5_residual_host`, `graphics_pipeline`) **10/10 PASS** plus `llm_extensions` PASS. CTS host selection **515/515 PASS**; RTL feature differential (`test_sim_backend` feature cases) is covered in the RTL rebuild wave. Known gaps: demote derivatives of computed expressions, R32 integer colour attachment terminate cases, zero-init specialization-constant cases, fragment subgroup quad helper tests; these reject loudly or remain unsupported. |
