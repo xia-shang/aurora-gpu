@@ -427,6 +427,17 @@ void Backend::free_pred(int p) {
 }
 
 bool Backend::pred_to_bool(int pred, Val* out) {
+    // Carry booleans in GPRs when the value-register file is mostly free;
+    // under high GPR pressure (e.g. vector-heavy shaders with long-lived
+    // scalar values), keep the comparison in its predicate instead so short
+    // lived booleans do not fragment the even four-register vector windows.
+    int free_gprs = 0;
+    for (int r = 1; r < value_limit_; ++r)
+        if (reg_refs_[r] == 0) ++free_gprs;
+    if (free_gprs <= 12) {
+        *out = Val{Val::Pred, "i1", pred, 1, 0, 0, 0};
+        return true;
+    }
     const int rd = alloc_regs(1);
     if (rd < 0) {
         free_pred(pred);
@@ -854,6 +865,19 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         if (!to_bits(a, kScratchA) || !to_bits(b, kScratchB)) return false;
         const uint8_t aop = op == "and" ? aisa::alu::AND
                           : op == "or" ? aisa::alu::OR : aisa::alu::XOR;
+        int free_gprs = 0;
+        for (int r = 1; r < value_limit_; ++r)
+            if (reg_refs_[r] == 0) ++free_gprs;
+        if (free_gprs <= 12) {
+            const int pred = alloc_pred();
+            if (pred < 0) return false;
+            b_.emit(aisa::make_alu(aop, kScratchA, kScratchA, kScratchB,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, pred, kScratchA,
+                                       0, aisa::TYP_U32));
+            vals_[lhs] = Val{Val::Pred, "i1", pred, 1, 0, 0, 0};
+            return true;
+        }
         const int rd = alloc_regs(1);
         if (rd < 0) return false;
         b_.emit(aisa::make_alu(aop, rd, kScratchA, kScratchB,
