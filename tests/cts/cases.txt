@@ -46,6 +46,75 @@ dEQP-VK.draw.renderpass.basic_draw.draw.point_list.1
 # Dynamic-rendering primary buffer with GENERAL attachment layout.
 dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1
 
+# Expanded host API/graphics/compute/sync breadth (verified 1.3.9.2 host run):
+# rasterization/culling/scissor, dynamic rendering, indexed draws, copy/blit,
+# fence/timeline/query/pipeline cache, compute/SSBO, properties2/image objects,
+# vertex/fragment uniform-block shaders and descriptor stage masks.
+dEQP-VK.rasterization.fill_rules.basic_quad
+dEQP-VK.rasterization.fill_rules.basic_quad_reverse
+dEQP-VK.rasterization.culling.back_triangles
+dEQP-VK.rasterization.culling.front_triangles
+dEQP-VK.fragment_operations.scissor.triangles.inside
+dEQP-VK.fragment_operations.scissor.triangles.partially_inside
+dEQP-VK.api.info.get_physical_device_properties2.properties.basic
+dEQP-VK.api.object_management.single_alloc_callbacks.image_2d
+dEQP-VK.ubo.single_basic_type.std140.highp.int.both
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_fan.1
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_fan.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.17
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.17
+dEQP-VK.draw.renderpass.basic_draw.draw.line_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.3
+dEQP-VK.draw.renderpass.basic_draw.draw.point_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_fan.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.line_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.point_list.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_strip.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_fan.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw_indexed.triangle_list.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.point_list.1
+dEQP-VK.api.info.extension_core_versions.extension_core_versions
+dEQP-VK.api.object_management.single_alloc_callbacks.descriptor_pool
+dEQP-VK.api.object_management.single_alloc_callbacks.semaphore
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.unaligned_regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer_with_offset.0_0
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.2d_images.whole
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.2d_images.whole
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.whole.nearest
+dEQP-VK.synchronization.basic.fence.one
+dEQP-VK.synchronization.basic.fence.multi
+dEQP-VK.synchronization.basic.timeline_semaphore.one_queue
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_int
+dEQP-VK.ssbo.layout.single_basic_type.std430.bool
+dEQP-VK.synchronization.basic.fence.empty_submit
+dEQP-VK.synchronization.basic.fence.one_signaled
+dEQP-VK.synchronization.basic.fence.multiple_signaled
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_any_current_value
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_all_current_value
+dEQP-VK.synchronization.timeline_semaphore.device_host.misc.initial_value
+dEQP-VK.synchronization2.basic.binary_semaphore.none_wait_submit
+dEQP-VK.synchronization2.basic.event.none_set_reset
+dEQP-VK.pipeline.monolithic.timestamp.misc_tests.timestamp_only
+dEQP-VK.pipeline.monolithic.cache.compute_tests.compute_stage
+dEQP-VK.renderpass.no_draws.no_draw_clear_load_store
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_invocations
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_rw_single_invocation
+dEQP-VK.compute.pipeline.basic.ssbo_rw_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_local_barrier_single_invocation
+dEQP-VK.compute.pipeline.basic.ssbo_cmd_barrier_single
+dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_multiple_invocations
+dEQP-VK.compute.pipeline.basic.shared_var_single_invocation
+dEQP-VK.compute.pipeline.builtin_var.global_invocation_id
+dEQP-VK.compute.pipeline.builtin_var.local_invocation_index
+dEQP-VK.compute.pipeline.builtin_var.work_group_size
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_float
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_float
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host

@@ -1735,10 +1735,6 @@ private:
                                         "' is missing DescriptorSet/Binding");
                     break;
                 case StorageUniform:
-                    if (graphics_)
-                        return fail(error,
-                                    "graphics shaders cannot use uniform "
-                                    "blocks");
                     if (!dec || !dec->has_binding || !dec->has_set)
                         return fail(error,
                                     "uniform block variable '" + label +
@@ -2333,9 +2329,6 @@ private:
                 continue;
             }
             if (v.storage == StorageUniform) {
-                if (graphics_)
-                    return fail(error,
-                                "graphics shaders cannot use uniform blocks");
                 kind = aurora::BindingSlot::Kind::UniformBuffer;
             }
             auto dit = decorations_.find(kv.first);

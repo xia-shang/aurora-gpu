@@ -172,8 +172,9 @@ graphics subset and measured cycle counts are in
 
 **Geometry staging (G6.7).**  There is no hardware geometry or tessellation
 stage and none is advertised: `geometryShader` and `tessellationShader` remain
-`VK_FALSE`, and pipelines with these stages or `pTessellationState` fail with
-`VK_ERROR_FEATURE_NOT_PRESENT`; plain adjacency topologies remain accepted
+`VK_FALSE`, and pipelines with these stages fail with
+`VK_ERROR_FEATURE_NOT_PRESENT`; `pTessellationState` without tessellation
+stages is ignored per Vulkan, and plain adjacency topologies remain accepted
 without a geometry stage.  Geometry amplification runs on the GPU through the
 documented compute-staging contract: a compute dispatch writes device
 vertex/index buffers, a barrier orders the writes, and a normal indexed draw

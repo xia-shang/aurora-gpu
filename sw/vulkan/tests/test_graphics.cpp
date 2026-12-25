@@ -7642,8 +7642,13 @@ bool test_instancing(GfxContext& ctx, const char* out_path) {
                                        div_props.maxVertexAttribDivisor + 1,
                                        16, true),
            "divisor above maxVertexAttribDivisor is rejected");
-    EXPECT(!create_instancing_pipeline(ctx, rp, &bad, 1, 8, true),
-           "per-instance vec4 larger than the binding stride is rejected");
+    VkPipeline small_stride = VK_NULL_HANDLE;
+    EXPECT(create_instancing_pipeline(ctx, rp, &small_stride, 1, 8, true),
+           "static vertex attribute extent beyond binding stride is allowed");
+    if (small_stride) {
+        vkDestroyPipeline(ctx.device, small_stride, nullptr);
+        small_stride = VK_NULL_HANDLE;
+    }
 
     // Per-vertex triangle and 12 per-instance vec4 records.
     const size_t inst_count = 12;

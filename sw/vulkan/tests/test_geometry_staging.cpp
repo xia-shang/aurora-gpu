@@ -441,7 +441,8 @@ bool test_negative_features(Ctx& ctx, VkRenderPass rp) {
     EXPECT(p == VK_NULL_HANDLE, "TES pipeline must not be created");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
-    // pTessellationState on an otherwise valid VS/FS pipeline must fail.
+    // pTessellationState on an otherwise valid VS/FS pipeline is ignored:
+    // no tessellation stages are present, so Vulkan accepts it.
     p = VK_NULL_HANDLE;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
@@ -449,12 +450,42 @@ bool test_negative_features(Ctx& ctx, VkRenderPass rp) {
     tess.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
     tess.patchControlPoints = 3;
     r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, &tess, &p);
-    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
-           "pTessellationState pipeline must return FEATURE_NOT_PRESENT");
-    EXPECT(p == VK_NULL_HANDLE, "tessellation-state pipeline must not be created");
+    EXPECT(r == VK_SUCCESS,
+           "pTessellationState without tessellation stages is ignored");
+    EXPECT(p != VK_NULL_HANDLE,
+           "pTessellationState VS/FS pipeline is created");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
-    // Adjacency topologies without a geometry/tessellation stage are valid
+    // pRasterizationState pNext with the default line state is ignored when
+    // line rasterization is not advertised; non-default/stippled forms reject.
+    VkPipelineRasterizationLineStateCreateInfoEXT line_state{};
+    line_state.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT;
+    line_state.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+    g.rs.pNext = &line_state;
+    p = VK_NULL_HANDLE;
+    r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, nullptr, &p);
+    EXPECT(r == VK_SUCCESS,
+           "default line rasterization pNext is ignored without line extension");
+    if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+    line_state.lineRasterizationMode =
+        VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT;
+    p = VK_NULL_HANDLE;
+    r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, nullptr, &p);
+    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+           "non-default line rasterization state rejects loudly");
+    EXPECT(p == VK_NULL_HANDLE, "non-default line pipeline is not created");
+    if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+    line_state.lineRasterizationMode = VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT;
+    line_state.stippledLineEnable = VK_TRUE;
+    p = VK_NULL_HANDLE;
+    r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, nullptr, &p);
+    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+           "stippled line rasterization state rejects loudly");
+    if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+    g.rs.pNext = nullptr;
+
+    // Adjacency topologies without geometry/tessellation stages are valid
     // Vulkan (the main primitive rasterizes and adjacency vertices are only
     // validated/fetched); G6.1f covers them, so pipeline creation succeeds.
     p = VK_NULL_HANDLE;

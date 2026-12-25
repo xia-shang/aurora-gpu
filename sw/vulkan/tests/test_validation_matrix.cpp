@@ -1057,14 +1057,8 @@ bool test_pipelines(Ctx& ctx) {
         c.pRasterizationState = &rs_tf;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "transform feedback stream pNext rejected");
-        // Tessellation pointer.
-        c = gpi;
-        VkPipelineTessellationStateCreateInfo tess{};
-        tess.sType =
-            VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
-        c.pTessellationState = &tess;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "tessellation state rejected");
+        // Tessellation pointer: ignored when no tessellation stages exist,
+        // so this is not a rejection case (see geometry_staging_host).
         // Bad state sTypes.
         c = gpi;
         VkPipelineVertexInputStateCreateInfo bad_vis = vis;

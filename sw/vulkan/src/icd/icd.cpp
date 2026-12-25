@@ -11605,6 +11605,84 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     std::numeric_limits<uint64_t>::max();
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceSamplerFilterMinmaxProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceInlineUniformBlockProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance4Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceSubgroupSizeControlProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceTexelBufferAlignmentProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+                p->storageTexelBufferOffsetAlignmentBytes = 16;
+                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->uniformTexelBufferOffsetAlignmentBytes = 16;
+                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMultiviewProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+                p->maxMultiviewViewCount = 0;
+                p->maxMultiviewInstanceIndex = 0;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceProtectedMemoryProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES;
+                p->protectedNoFault = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePointClippingProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
+                p->pointClippingBehavior =
+                    VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance3Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                p->maxPerSetDescriptors = 96;
+                p->maxMemoryAllocationSize = kHeapSize;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
                 auto* p =
                     reinterpret_cast<VkPhysicalDeviceDriverProperties*>(s);
@@ -11612,6 +11690,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
                 p->driverID = VK_DRIVER_ID_MESA_LLVMPIPE;
+                std::snprintf(p->driverName, sizeof p->driverName,
+                              "aurora AISA RefBackend");
+                std::snprintf(p->driverInfo, sizeof p->driverInfo,
+                              "Aurora Vulkan compute subset");
                 p->conformanceVersion = {1, 3, 0, 0};
                 break;
             }
@@ -13407,11 +13489,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
         const VkImageUsageFlags array_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         if ((pCreateInfo->usage & ~array_usage) != 0) {
             ICD_ERROR("vkCreateImage: 2D array images support only "
-                      "SAMPLED/TRANSFER_SRC/TRANSFER_DST usage (no colour/"
-                      "depth attachment or storage usage)");
+                      "SAMPLED/TRANSFER/COLOUR_ATTACHMENT/DEPTH_STENCIL_"
+                      "ATTACHMENT usage (no storage usage)");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (pCreateInfo->mipLevels != 1 &&
@@ -15228,9 +15312,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         const VkShaderStageFlags supported_stages =
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
             VK_SHADER_STAGE_COMPUTE_BIT;
-        if (b.stageFlags == 0 ||
-            ((b.stageFlags & ~supported_stages) != 0 &&
-             b.stageFlags != VK_SHADER_STAGE_ALL)) {
+        const bool stage_flags_ok =
+            b.stageFlags != 0 &&
+            (((b.stageFlags & ~supported_stages) == 0) ||
+             b.stageFlags == VK_SHADER_STAGE_ALL ||
+             b.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS);
+        if (!stage_flags_ok) {
             ICD_ERROR("vkCreateDescriptorSetLayout: binding %u has "
                       "unsupported stageFlags 0x%x", b.binding,
                       static_cast<unsigned>(b.stageFlags));
@@ -15927,9 +16014,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
         const VkShaderStageFlags supported_stages =
             VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
             VK_SHADER_STAGE_COMPUTE_BIT;
-        if (r.stageFlags == 0 ||
-            ((r.stageFlags & ~supported_stages) != 0 &&
-             r.stageFlags != VK_SHADER_STAGE_ALL)) {
+        const bool stage_flags_ok =
+            r.stageFlags != 0 &&
+            (((r.stageFlags & ~supported_stages) == 0) ||
+             r.stageFlags == VK_SHADER_STAGE_ALL ||
+             r.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS);
+        if (!stage_flags_ok) {
             ICD_ERROR("vkCreatePipelineLayout: push constant range %u has "
                       "unsupported stageFlags 0x%x", i,
                       static_cast<unsigned>(r.stageFlags));
@@ -16419,12 +16509,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (ci.pTessellationState != nullptr) {
-            ICD_ERROR("vkCreateGraphicsPipelines: tessellation is not "
-                      "supported");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
+        // Per Vulkan, pTessellationState is ignored when the pipeline has no
+        // tessellation stages; tessellation control/evaluation stages are
+        // rejected above while tessellationShader remains VK_FALSE.
         bool dyn_viewport = false, dyn_scissor = false;
         bool dyn_line_width = false, dyn_cull_mode = false;
         bool dyn_front_face = false, dyn_depth_test = false;
@@ -16582,7 +16669,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
         }
         auto state_type_ok = [&](const void* pnext, VkStructureType stype,
-                                 const char* name, bool allow_divisor) {
+                                 const char* name, bool allow_divisor,
+                                 bool allow_line_state = false) {
             if (pnext) {
                 const auto* b =
                     reinterpret_cast<const VkBaseInStructure*>(pnext);
@@ -16596,6 +16684,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     b->sType ==
                         VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT)
                     return true;
+                if (allow_line_state &&
+                    b->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    const auto* line = reinterpret_cast<
+                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
+                        b);
+                    if (line->pNext == nullptr &&
+                        line->lineRasterizationMode ==
+                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT &&
+                        line->stippledLineEnable == VK_FALSE)
+                        return true;
+                    ICD_ERROR("vkCreateGraphicsPipelines: non-default line "
+                              "rasterization state requires "
+                              "VK_EXT_line_rasterization/VK_KHR_line_"
+                              "rasterization, which is not advertised");
+                    return false;
+                }
                 ICD_ERROR("vkCreateGraphicsPipelines: unsupported %s pNext "
                           "structure sType %u", name,
                           static_cast<unsigned>(b->sType));
@@ -16618,7 +16723,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
             !state_type_ok(ci.pRasterizationState->pNext,
                            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                           "rasterization", false) ||
+                           "rasterization", false, true) ||
             ci.pMultisampleState->sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO ||
             !state_type_ok(ci.pMultisampleState->pNext,
@@ -16798,15 +16903,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 vertex_state_ok = false;
                 break;
             }
-            if (!dyn_vertex_stride &&
-                static_cast<uint64_t>(ad.offset) + comps * 4ull >
-                    bd->stride) {
-                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
-                          "overruns binding %u stride",
-                          ad.location, ad.binding);
-                vertex_state_ok = false;
-                break;
-            }
+            // Static vertex attribute offsets may extend past the binding
+            // stride (Vulkan only rejects that under an unenabled portability
+            // subset); fetch bounds are checked per draw against the bound
+            // buffer.
         }
         if (!vertex_state_ok) {
             overall = VK_ERROR_FEATURE_NOT_PRESENT;

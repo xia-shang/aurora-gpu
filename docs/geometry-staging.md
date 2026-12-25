@@ -193,9 +193,11 @@ none are silently clamped:
 - geometry/tessellation features: `geometryShader` and `tessellationShader`
   are `VK_FALSE` in `vkGetPhysicalDeviceFeatures`/`Features2`; a graphics
   pipeline with `VK_SHADER_STAGE_GEOMETRY_BIT`,
-  `VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT`,
-  `VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT` or a non-null
-  `pipeline.pTessellationState` returns `VK_ERROR_FEATURE_NOT_PRESENT`.
+  `VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT` or
+  `VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT` returns
+  `VK_ERROR_FEATURE_NOT_PRESENT`; a non-null `pipeline.pTessellationState` on
+  a VS/FS-only pipeline is ignored per Vulkan (it is only meaningful when a
+  tessellation stage exists) and creates the pipeline normally.
   Adjacency topologies (`TRIANGLE_LIST_WITH_ADJACENCY`, etc.) are valid
   without a geometry stage since G6.1f: the main primitive rasterizes and the
   adjacency window is fetched/validated.  No geometry/tessellation extension
@@ -399,8 +401,9 @@ tracked conformance/engine target that cannot be expressed by compute
 staging; or availability of a bounded fixed-point tessellation specification
 that fits the documented RTL/ABI and test budget.  Until then, the decision is
 deferred and `geometry_staging_host`/`geometry_staging_rtl` continue to assert
-that geometry/tessellation stages and `pTessellationState` are rejected
-loudly, while plain adjacency topologies remain accepted without a stage.
+that geometry/tessellation stages are rejected loudly, while plain adjacency
+topologies remain accepted without a stage and non-null
+`pTessellationState` without tessellation stages is ignored per Vulkan.
 
 ## 8. Batch-15 residual closure (decision unchanged)
 

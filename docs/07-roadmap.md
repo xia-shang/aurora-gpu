@@ -48,9 +48,9 @@ duplicate live roadmap/status snapshots across other documents.
   rc=0 with ABI **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and
   Verilator 773.871 s; per-slice RTL/TMU/MMU/SoC/model evidence is in `docs/06`
   batch15 rows. Local ignored dEQP 1.3.9.2 compatibility runs now pass the
-  tracked host subset **23/23** (including six basic-draw cases and a dynamic-rendering GENERAL-layout draw case) and fast RTL sim subset **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
+  tracked host subset **87/87** (expanded API/object/copy/blit, draw/raster/culling/scissor, dynamic rendering, sync/timeline/query, compute/SSBO and graphics UBO breadth) and fast RTL sim subset **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
   RTL deferred by `-O0` simulator throughput and validation layers absent; no
-  conformance claim is made (`docs/06` §22-§23). The CTS board item is closed with
+  conformance claim is made (`docs/06` §22-§24). The CTS board item is closed with
   this bounded scope; the deferred gap is documented in `docs/17-conformance.md`.
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
@@ -261,9 +261,9 @@ architecture reference, not a second roadmap.
 
 ### 6.3 Backlog (0 local board items; future work in GitHub Issues)
 
-No open local board backlog items remain. The bounded CTS closure (host 23/23
-including six basic-draw cases and a dynamic-rendering GENERAL-layout case; fast RTL sim 21/21; `cts_deqp_api` PASS) is
-recorded in `docs/06` §22-§23; the explicitly deferred residual gap (full 256x256
+No open local board backlog items remain. The bounded CTS closure (host 87/87
+including expanded API/copy/sync/compute and draw/raster/culling/scissor/dynamic-rendering cases; fast RTL sim 21/21; `cts_deqp_api` PASS) is
+recorded in `docs/06` §22-§24; the explicitly deferred residual gap (full 256x256
 graphics-draw CTS on the default `-O0` RTL simulator, validation-layer-clean
 runs, unpatched upstream pin) is documented in `docs/17-conformance.md` with no
 conformance claim.
