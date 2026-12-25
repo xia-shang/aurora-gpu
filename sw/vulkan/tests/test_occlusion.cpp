@@ -584,7 +584,9 @@ bool test_validation(GfxContext& ctx) {
     if (sec != VK_NULL_HANDLE)
         vkFreeCommandBuffers(ctx.device, ctx.pool, 1, &sec);
 
-    // Render-pass boundary crossing: begin outside / render pass rejected.
+    // A query begun outside may contain the entire render pass. An EndQuery
+    // inside the pass is rejected because a query must begin and end in the
+    // same scope (both outside or both inside one subpass).
     Image color, depth;
     VkRenderPass rp = VK_NULL_HANDLE;
     VkFramebuffer fb = VK_NULL_HANDLE;
@@ -592,12 +594,15 @@ bool test_validation(GfxContext& ctx) {
     if (!begin_cb(ctx)) return false;
     vkCmdBeginQuery(ctx.cb, pool, 6, 0);
     begin_pass(ctx, rp, fb, 1.0f);
+    vkCmdEndQuery(ctx.cb, pool, 6);  // rejected: outside query ended inside
+    vkCmdEndRenderPass(ctx.cb);
     vkCmdEndQuery(ctx.cb, pool, 6);
     if (!submit_cb(ctx)) return false;
     expect_query(ctx, pool, 6, 0,
-                 "render-pass boundary rejection keeps query pairing");
+                 "outside query spans render pass and ends outside");
 
-    // End inside pass without ending the query before vkCmdEndRenderPass.
+    // End inside pass without ending the query before vkCmdEndRenderPass:
+    // the query begun inside the pass must end before the boundary.
     if (!begin_cb(ctx)) return false;
     begin_pass(ctx, rp, fb, 1.0f);
     vkCmdBeginQuery(ctx.cb, pool, 7, 0);

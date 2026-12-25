@@ -712,6 +712,177 @@ std::vector<uint64_t> expected_draw_stats() {
     return {kQuadVerts, 2, kQuadVerts, 2, 2, kPixels};
 }
 
+struct ComputeScene {
+    static constexpr uint32_t kElements = 64;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    Buffer a, b, c;
+
+    VkPipeline create_pipeline(Ctx& ctx) {
+        VkShaderModule module = make_module(
+            ctx, std::string(AURORA_SPV_DIR) + "/vecadd.spv");
+        if (!module) return VK_NULL_HANDLE;
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VkPipeline p = VK_NULL_HANDLE;
+        VkResult r = vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                              &cpi, nullptr, &p);
+        vkDestroyShaderModule(ctx.device, module, nullptr);
+        EXPECT(r == VK_SUCCESS, "vecadd compute pipeline created");
+        return r == VK_SUCCESS ? p : VK_NULL_HANDLE;
+    }
+
+    bool create(Ctx& ctx) {
+        VkDescriptorSetLayoutBinding binds[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            binds[i].binding = i;
+            binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            binds[i].descriptorCount = 1;
+            binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        }
+        VkDescriptorSetLayoutCreateInfo sli{};
+        sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        sli.bindingCount = 3;
+        sli.pBindings = binds;
+        VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                             &set_layout));
+        VkPushConstantRange pcr{};
+        pcr.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        pcr.offset = 0;
+        pcr.size = 8;
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &set_layout;
+        pli.pushConstantRangeCount = 1;
+        pli.pPushConstantRanges = &pcr;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        ps.descriptorCount = 3;
+        VkDescriptorPoolCreateInfo dpi{};
+        dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 1;
+        dpi.pPoolSizes = &ps;
+        VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr,
+                                        &desc_pool));
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = desc_pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &set_layout;
+        VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dai, &set));
+        const VkDeviceSize bytes = kElements * sizeof(float);
+        if (!create_buffer(ctx, &a, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+            !create_buffer(ctx, &b, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) ||
+            !create_buffer(ctx, &c, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+            return false;
+        float* fa = static_cast<float*>(a.mapped);
+        float* fb = static_cast<float*>(b.mapped);
+        float* fc = static_cast<float*>(c.mapped);
+        for (uint32_t i = 0; i < kElements; ++i) {
+            fa[i] = static_cast<float>(i);
+            fb[i] = 1.0f;
+            fc[i] = 0.0f;
+        }
+        VkDescriptorBufferInfo info[3] = {
+            {a.buffer, 0, VK_WHOLE_SIZE},
+            {b.buffer, 0, VK_WHOLE_SIZE},
+            {c.buffer, 0, VK_WHOLE_SIZE},
+        };
+        VkWriteDescriptorSet writes[3]{};
+        for (uint32_t i = 0; i < 3; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+            writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[i].pBufferInfo = &info[i];
+        }
+        vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
+        pipeline = create_pipeline(ctx);
+        return pipeline != VK_NULL_HANDLE;
+    }
+
+    void destroy(Ctx& ctx) {
+        if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        if (desc_pool)
+            vkDestroyDescriptorPool(ctx.device, desc_pool, nullptr);
+        if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        if (set_layout)
+            vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+        destroy_buffer(ctx, &c);
+        destroy_buffer(ctx, &b);
+        destroy_buffer(ctx, &a);
+        *this = ComputeScene{};
+    }
+};
+
+void fill_compute_sentinel(ComputeScene& cs, uint32_t word) {
+    uint32_t* out = static_cast<uint32_t*>(cs.c.mapped);
+    for (uint32_t i = 0; i < ComputeScene::kElements; ++i) out[i] = word;
+}
+
+bool compute_output_matches(ComputeScene& cs, float scale) {
+    const float* out = static_cast<const float*>(cs.c.mapped);
+    bool ok = true;
+    for (uint32_t i = 0; i < ComputeScene::kElements; ++i) {
+        const float want = scale * static_cast<float>(i) + 1.0f;
+        if (std::fabs(out[i] - want) > 1e-5f) {
+            if (ok)
+                std::fprintf(stderr,
+                             "FAIL: compute output[%u] got %f want %f\n", i,
+                             static_cast<double>(out[i]),
+                             static_cast<double>(want));
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+bool compute_sentinel_intact(ComputeScene& cs, uint32_t word) {
+    const uint32_t* out = static_cast<const uint32_t*>(cs.c.mapped);
+    bool ok = true;
+    for (uint32_t i = 0; i < ComputeScene::kElements; ++i)
+        if (out[i] != word) ok = false;
+    return ok;
+}
+
+VkCommandBuffer record_compute_secondary(
+    Ctx& ctx, ComputeScene& cs, float scale,
+    VkQueryPipelineStatisticFlags pstats,
+    VkPipeline pipeline_override = VK_NULL_HANDLE) {
+    VkCommandBuffer sec = ctx.alloc_secondary();
+    if (!sec) return VK_NULL_HANDLE;
+    SecondaryBeginOptions o;
+    o.pipeline_statistics = pstats;
+    o.extra_flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    if (begin_secondary(ctx, sec, nullptr, o) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    uint32_t pc[2] = {ComputeScene::kElements, 0};
+    std::memcpy(&pc[1], &scale, sizeof scale);
+    vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      pipeline_override ? pipeline_override : cs.pipeline);
+    vkCmdBindDescriptorSets(sec, VK_PIPELINE_BIND_POINT_COMPUTE, cs.layout, 0,
+                            1, &cs.set, 0, nullptr);
+    vkCmdPushConstants(sec, cs.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                       sizeof pc, pc);
+    vkCmdDispatch(sec, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(sec) == VK_SUCCESS,
+           "non-rendering compute secondary ends");
+    return sec;
+}
+
 bool test_feature_and_device_gating(Ctx& ctx) {
     VkPhysicalDeviceFeatures f{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &f);
@@ -1476,6 +1647,359 @@ bool test_secondary_local_queries(Ctx& ctx, const Scene& sc) {
     return true;
 }
 
+bool test_render_pass_spanning_queries(Ctx& ctx, const Scene& sc) {
+    VkQueryPool occ = VK_NULL_HANDLE;
+    VkQueryPool stats = VK_NULL_HANDLE;
+    if (!make_query_pool(ctx, VK_QUERY_TYPE_OCCLUSION, 8, 0, &occ) ||
+        !make_query_pool(ctx, VK_QUERY_TYPE_PIPELINE_STATISTICS, 8,
+                         draw_stat_mask(), &stats))
+        return false;
+
+    VkCommandBuffer sec_rp = ctx.alloc_secondary();
+    SecondaryBeginOptions o_rp;
+    o_rp.render_pass_continue = true;
+    o_rp.occ_enable = true;
+    o_rp.pipeline_statistics = draw_stat_mask();
+    EXPECT(begin_secondary(ctx, sec_rp, &sc, o_rp) == VK_SUCCESS,
+           "spanning render-pass secondary begin");
+    record_draw_in_secondary(sec_rp, sc, false);
+    EXPECT(vkEndCommandBuffer(sec_rp) == VK_SUCCESS,
+           "spanning render-pass secondary end");
+
+    VkCommandBuffer sec_dyn = ctx.alloc_secondary();
+    SecondaryBeginOptions o_dyn;
+    o_dyn.dynamic_rendering = true;
+    o_dyn.occ_enable = true;
+    o_dyn.pipeline_statistics = draw_stat_mask();
+    EXPECT(begin_secondary(ctx, sec_dyn, &sc, o_dyn) == VK_SUCCESS,
+           "spanning dynamic-rendering secondary begin");
+    record_draw_in_secondary(sec_dyn, sc, true);
+    EXPECT(vkEndCommandBuffer(sec_dyn) == VK_SUCCESS,
+           "spanning dynamic-rendering secondary end");
+
+    // Inline render-pass draw with an outside occlusion query containing the
+    // entire render pass instance.
+    VkDeviceSize off = 0;
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, occ, 0, 0);
+    begin_rp_pass_inline(ctx, sc);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.pipe_rp);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &sc.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdEndQuery(ctx.cb, occ, 0);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 0, kPixels,
+                       "occlusion query spanning inline render pass");
+    expect_pixels(ctx, sc, true, "spanning render-pass inline draw");
+
+    // Render-pass secondary draw under an outside occlusion query.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, occ, 1, 0);
+    begin_rp_pass(ctx, sc);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_rp);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdEndQuery(ctx.cb, occ, 1);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 1, kPixels,
+                       "occlusion query spanning render-pass secondary");
+    expect_pixels(ctx, sc, true, "spanning render-pass secondary draw");
+
+    // Render-pass secondary draw under an outside pipeline-statistics query.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 0, 0);
+    begin_rp_pass(ctx, sc);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_rp);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdEndQuery(ctx.cb, stats, 0);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 0, expected_draw_stats(),
+                        "pipeline stats spanning render-pass secondary");
+    expect_pixels(ctx, sc, true, "spanning stats render-pass secondary draw");
+
+    // Dynamic-rendering secondary draw under an outside occlusion query.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, occ, 2, 0);
+    begin_dynamic_pass(ctx, sc,
+                       VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_dyn);
+    vkCmdEndRendering(ctx.cb);
+    vkCmdEndQuery(ctx.cb, occ, 2);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 2, kPixels,
+                       "occlusion query spanning dynamic-rendering secondary");
+    expect_pixels(ctx, sc, true, "spanning dynamic-rendering secondary draw");
+
+    // Dynamic-rendering secondary draw under an outside pipeline-statistics
+    // query.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 1, 0);
+    begin_dynamic_pass(ctx, sc,
+                       VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_dyn);
+    vkCmdEndRendering(ctx.cb);
+    vkCmdEndQuery(ctx.cb, stats, 1);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 1, expected_draw_stats(),
+                        "pipeline stats spanning dynamic-rendering secondary");
+    expect_pixels(ctx, sc, true, "spanning stats dynamic secondary draw");
+
+    // Inline dynamic-rendering draw under an outside occlusion query.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, occ, 3, 0);
+    begin_dynamic_pass(ctx, sc, 0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, sc.pipe_dyn);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &sc.vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    vkCmdEndQuery(ctx.cb, occ, 3);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 3, kPixels,
+                       "occlusion query spanning inline dynamic rendering");
+    expect_pixels(ctx, sc, true, "spanning dynamic-rendering inline draw");
+
+    // An outside-begun query must also end outside: ending it inside the
+    // render pass is rejected and pairing remains intact.
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, occ, 4, 0);
+    begin_rp_pass_inline(ctx, sc);
+    vkCmdEndQuery(ctx.cb, occ, 4);  // rejected: scope mismatch
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdEndQuery(ctx.cb, occ, 4);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 4, 0,
+                       "outside query rejected ending inside render pass");
+
+    // A query begun inside dynamic rendering must end before vkCmdEndRendering.
+    if (!begin_primary(ctx)) return false;
+    begin_dynamic_pass(ctx, sc, 0);
+    vkCmdBeginQuery(ctx.cb, occ, 5, 0);
+    vkCmdEndRendering(ctx.cb);  // rejected: inner query still active
+    vkCmdEndQuery(ctx.cb, occ, 5);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    expect_query_value(ctx, occ, 5, 0,
+                       "dynamic-rendering end with active inner query rejected");
+
+    vkDestroyQueryPool(ctx.device, stats, nullptr);
+    vkDestroyQueryPool(ctx.device, occ, nullptr);
+    return true;
+}
+
+bool test_non_rendering_compute_dispatch(Ctx& ctx, const Scene& sc) {
+    ComputeScene cs;
+    if (!cs.create(ctx)) {
+        cs.destroy(ctx);
+        return false;
+    }
+    const VkQueryPipelineStatisticFlags compute_mask =
+        VK_QUERY_PIPELINE_STATISTIC_COMPUTE_SHADER_INVOCATIONS_BIT;
+    VkQueryPool stats = VK_NULL_HANDLE;
+    if (!make_query_pool(ctx, VK_QUERY_TYPE_PIPELINE_STATISTICS, 4,
+                         compute_mask, &stats)) {
+        cs.destroy(ctx);
+        return false;
+    }
+
+    VkCommandBuffer sec = record_compute_secondary(ctx, cs, 2.0f, compute_mask);
+    if (!sec) {
+        vkDestroyQueryPool(ctx.device, stats, nullptr);
+        cs.destroy(ctx);
+        return false;
+    }
+
+    // Compute dispatch in a non-rendering secondary under an inherited
+    // pipeline-statistics query, with descriptor-set and push-constant state
+    // snapshotted in the secondary.
+    fill_compute_sentinel(cs, 0xDEADBEEFU);
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 0, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec);
+    vkCmdEndQuery(ctx.cb, stats, 0);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 0, {ComputeScene::kElements},
+                        "non-rendering secondary compute statistics");
+    EXPECT(compute_output_matches(cs, 2.0f),
+           "non-rendering secondary dispatch descriptors and push constants");
+
+    // Two executions of the reusable secondary accumulate double the compute
+    // shader invocations.
+    fill_compute_sentinel(cs, 0xDEADBEEFU);
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 1, 0);
+    VkCommandBuffer twice[2] = {sec, sec};
+    vkCmdExecuteCommands(ctx.cb, 2, twice);
+    vkCmdEndQuery(ctx.cb, stats, 1);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 1, {2ull * ComputeScene::kElements},
+                        "two non-rendering compute secondaries accumulate");
+    EXPECT(compute_output_matches(cs, 2.0f),
+           "reusable non-rendering compute secondary output");
+
+    // A second secondary snapshots a different push-constant scale.
+    VkCommandBuffer sec3 =
+        record_compute_secondary(ctx, cs, 3.0f, compute_mask);
+    fill_compute_sentinel(cs, 0xDEADBEEFU);
+    if (!begin_primary(ctx)) return false;
+    vkCmdExecuteCommands(ctx.cb, 1, &sec3);
+    if (!submit_primary(ctx)) return false;
+    EXPECT(compute_output_matches(cs, 3.0f),
+           "distinct non-rendering secondary push-constant snapshot");
+
+    // Render-pass secondary dispatch is still recorded as a loud no-op.
+    VkCommandBuffer sec_rp = ctx.alloc_secondary();
+    SecondaryBeginOptions o_rp;
+    o_rp.render_pass_continue = true;
+    EXPECT(begin_secondary(ctx, sec_rp, &sc, o_rp) == VK_SUCCESS,
+           "render-pass compute negative secondary begins");
+    vkCmdBindPipeline(sec_rp, VK_PIPELINE_BIND_POINT_COMPUTE, cs.pipeline);
+    vkCmdDispatch(sec_rp, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(sec_rp) == VK_SUCCESS,
+           "render-pass compute negative secondary ends");
+    fill_compute_sentinel(cs, 0x12345678u);
+    if (!begin_primary(ctx)) return false;
+    begin_rp_pass(ctx, sc);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_rp);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    EXPECT(compute_sentinel_intact(cs, 0x12345678u),
+           "compute dispatch rejected in render-pass secondary");
+
+    // Dynamic-rendering secondary dispatch is likewise rejected.
+    VkCommandBuffer sec_dyn = ctx.alloc_secondary();
+    SecondaryBeginOptions o_dyn;
+    o_dyn.dynamic_rendering = true;
+    EXPECT(begin_secondary(ctx, sec_dyn, &sc, o_dyn) == VK_SUCCESS,
+           "dynamic compute negative secondary begins");
+    vkCmdBindPipeline(sec_dyn, VK_PIPELINE_BIND_POINT_COMPUTE, cs.pipeline);
+    vkCmdDispatch(sec_dyn, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(sec_dyn) == VK_SUCCESS,
+           "dynamic compute negative secondary ends");
+    fill_compute_sentinel(cs, 0x23456789u);
+    if (!begin_primary(ctx)) return false;
+    begin_dynamic_pass(ctx, sc,
+                       VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_dyn);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+    EXPECT(compute_sentinel_intact(cs, 0x23456789u),
+           "compute dispatch rejected in dynamic-rendering secondary");
+
+    // A non-rendering secondary dispatch without a bound compute pipeline is
+    // rejected at record time and the empty secondary runs without effect.
+    VkCommandBuffer sec_nopipe = ctx.alloc_secondary();
+    SecondaryBeginOptions o_nr;
+    o_nr.pipeline_statistics = compute_mask;
+    EXPECT(begin_secondary(ctx, sec_nopipe, nullptr, o_nr) == VK_SUCCESS,
+           "no-pipeline compute secondary begins");
+    vkCmdDispatch(sec_nopipe, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(sec_nopipe) == VK_SUCCESS,
+           "no-pipeline compute secondary ends");
+    fill_compute_sentinel(cs, 0x3456789Au);
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 2, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_nopipe);
+    vkCmdEndQuery(ctx.cb, stats, 2);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 2, {0},
+                        "no-pipeline secondary dispatch not counted");
+    EXPECT(compute_sentinel_intact(cs, 0x3456789Au),
+           "no-pipeline secondary dispatch rejected without execution");
+
+    // A non-rendering secondary whose dispatch pipeline was destroyed before
+    // vkCmdExecuteCommands is rejected at execution-command recording time.
+    VkPipeline temp_pipe = cs.create_pipeline(ctx);
+    VkCommandBuffer sec_deadpipe = ctx.alloc_secondary();
+    EXPECT(begin_secondary(ctx, sec_deadpipe, nullptr, o_nr) == VK_SUCCESS,
+           "destroyed-pipeline compute secondary begins");
+    vkCmdBindPipeline(sec_deadpipe, VK_PIPELINE_BIND_POINT_COMPUTE,
+                      temp_pipe);
+    vkCmdDispatch(sec_deadpipe, 1, 1, 1);
+    EXPECT(vkEndCommandBuffer(sec_deadpipe) == VK_SUCCESS,
+           "destroyed-pipeline compute secondary ends");
+    if (temp_pipe) vkDestroyPipeline(ctx.device, temp_pipe, nullptr);
+    fill_compute_sentinel(cs, 0x456789ABu);
+    if (!begin_primary(ctx)) return false;
+    vkCmdBeginQuery(ctx.cb, stats, 3, 0);
+    vkCmdExecuteCommands(ctx.cb, 1, &sec_deadpipe);
+    vkCmdEndQuery(ctx.cb, stats, 3);
+    if (!submit_primary(ctx)) return false;
+    expect_stats_values(ctx, stats, 3, {0},
+                        "destroyed-pipeline secondary not executed");
+    EXPECT(compute_sentinel_intact(cs, 0x456789ABu),
+           "destroyed-pipeline secondary execute rejected");
+
+    vkDestroyQueryPool(ctx.device, stats, nullptr);
+    cs.destroy(ctx);
+    return true;
+}
+
+bool test_non_rendering_dispatch_prevalidation() {
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        Ctx c;
+        if (!c.init(FeatureSet{}, false)) return false;
+        ComputeScene cs;
+        if (!cs.create(c)) {
+            cs.destroy(c);
+            c.destroy();
+            return false;
+        }
+        VkCommandBuffer good = record_compute_secondary(c, cs, 2.0f, 0);
+        VkPipeline bad_pipe = VK_NULL_HANDLE;
+        if (scenario == 2) bad_pipe = cs.create_pipeline(c);
+        VkCommandBuffer bad = record_compute_secondary(
+            c, cs, 3.0f, 0, scenario == 2 ? bad_pipe : VK_NULL_HANDLE);
+        if (!good || !bad || (scenario == 2 && !bad_pipe)) {
+            cs.destroy(c);
+            c.destroy();
+            return false;
+        }
+        const uint32_t sentinel = 0x5A5A5A5Au;
+        fill_compute_sentinel(cs, sentinel);
+        if (!begin_primary(c)) {
+            cs.destroy(c);
+            c.destroy();
+            return false;
+        }
+        VkCommandBuffer list[2] = {good, bad};
+        vkCmdExecuteCommands(c.cb, 2, list);
+        if (vkEndCommandBuffer(c.cb) != VK_SUCCESS) {
+            cs.destroy(c);
+            c.destroy();
+            return false;
+        }
+        const char* label = nullptr;
+        if (scenario == 0) {
+            SecondaryBeginOptions o;
+            if (begin_secondary(c, bad, nullptr, o) != VK_SUCCESS) {
+                cs.destroy(c);
+                c.destroy();
+                return false;
+            }
+            label = "execution-time re-recorded compute secondary rejected";
+        } else if (scenario == 1) {
+            vkFreeCommandBuffers(c.device, c.pool, 1, &bad);
+            label = "execution-time destroyed compute secondary rejected";
+        } else {
+            vkDestroyPipeline(c.device, bad_pipe, nullptr);
+            bad_pipe = VK_NULL_HANDLE;
+            label = "execution-time destroyed dispatch pipeline rejected";
+        }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &c.cb;
+        VkResult sr = vkQueueSubmit(c.queue, 1, &si, VK_NULL_HANDLE);
+        EXPECT(sr != VK_SUCCESS, label);
+        EXPECT(compute_sentinel_intact(cs, sentinel),
+               "execution-time prevalidation rejects list before any dispatch");
+        if (bad_pipe) vkDestroyPipeline(c.device, bad_pipe, nullptr);
+        cs.destroy(c);
+        c.destroy();
+    }
+    return true;
+}
+
 bool test_availability_reset_and_ordering(Ctx& ctx, const Scene& sc) {
     VkQueryPool occ = VK_NULL_HANDLE;
     if (!make_query_pool(ctx, VK_QUERY_TYPE_OCCLUSION, 8, 0, &occ))
@@ -1648,7 +2172,10 @@ int main(int argc, char** argv) {
         ok = test_renderpass_query_inheritance(ctx, sc) && ok;
         ok = test_pipeline_stats_and_dynamic_inheritance(ctx, sc) && ok;
         ok = test_secondary_local_queries(ctx, sc) && ok;
+        ok = test_render_pass_spanning_queries(ctx, sc) && ok;
+        ok = test_non_rendering_compute_dispatch(ctx, sc) && ok;
         ok = test_availability_reset_and_ordering(ctx, sc) && ok;
+        ok = test_non_rendering_dispatch_prevalidation() && ok;
     }
     sc.destroy(ctx);
     ctx.destroy();

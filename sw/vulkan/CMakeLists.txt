@@ -1493,7 +1493,7 @@ target_link_libraries(test_inherited_queries PRIVATE vulkan_aurora)
 target_compile_definitions(test_inherited_queries PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_inherited_queries shader_depth_tri_vert
-  shader_depth_tri_frag)
+  shader_depth_tri_frag shader_vecadd)
 add_test(NAME inherited_queries_host COMMAND test_inherited_queries)
 
 # G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit

@@ -924,8 +924,9 @@ struct VkCommandBuffer_T {
     bool inherited_dynamic_rendering = false;
     // Non-rendering secondary: renderPass == VK_NULL_HANDLE, no
     // VkCommandBufferInheritanceRenderingInfo and no RENDER_PASS_CONTINUE
-    // usage.  Bounded to synchronization commands executed outside a render
-    // pass (vkCmdSetEvent/ResetEvent/WaitEvents/PipelineBarrier).
+    // usage.  Bounded to synchronization commands, query commands and compute
+    // dispatch (with its recorded pipeline/descriptor/push-constant state)
+    // executed outside a render pass.
     bool inherited_non_rendering = false;
     VkRenderingFlags inherited_rendering_flags = 0;
     std::vector<VkFormat> inherited_color_formats;
@@ -995,9 +996,11 @@ struct VkCommandBuffer_T {
     VkImageLayout active_stencil_resolve_layout =
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
     uint32_t active_stencil_resolve_mode = 0;
-    // G6.9b: one active occlusion query per recording command buffer and the
-    // render-pass/dynamic-rendering scope it was begun in (0 outside, 1 render
-    // pass, 2 dynamic rendering).
+    // G6.9b: one active occlusion/pipeline-statistics query per recording
+    // command buffer and the render-pass/dynamic-rendering scope it was begun
+    // in (0 outside, 1 render pass subpass, 2 dynamic rendering).  A query
+    // begun outside (0) may span complete render-pass/dynamic-rendering
+    // instances; one begun inside (1/2) must end in that same scope.
     VkQueryPool_T* active_query_pool = nullptr;
     uint32_t active_query_index = 0;
     VkQueryControlFlags active_query_flags = 0;
@@ -11980,6 +11983,42 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         gpu_event("Draw", start, args);
         return r;
     };
+    auto run_dispatch_cmd = [&](const Cmd& dc) -> VkResult {
+        const uint64_t start = gpu_start();
+        Cmd effective;
+        const Cmd* run = &dc;
+        if (dc.indirect) {
+            bool has_work = false;
+            VkResult r = resolve_indirect_dispatch(device, dc, &effective,
+                                                   &has_work, error);
+            if (r != VK_SUCCESS) return r;
+            if (!has_work) {
+                gpu_event("DispatchIndirect", start,
+                          aurora::trace::Args().num("workgroups", 0));
+                return VK_SUCCESS;
+            }
+            run = &effective;
+        }
+        VkResult r = execute_dispatch(device, *run, &qstate, error);
+        aurora::trace::Args args;
+        args.str("kernel", run->pipeline &&
+                                   !run->pipeline->kernel.name.empty()
+                               ? run->pipeline->kernel.name.c_str()
+                               : "unknown");
+        args.num("gridX", run->gx).num("gridY", run->gy).num("gridZ", run->gz);
+        if (run->pipeline) {
+            args.num("blockX", run->pipeline->local_size[0])
+                .num("blockY", run->pipeline->local_size[1])
+                .num("blockZ", run->pipeline->local_size[2])
+                .u64("pipeline",
+                     reinterpret_cast<uintptr_t>(run->pipeline));
+        }
+        args.num("workgroups",
+                 static_cast<int64_t>(run->gx) * run->gy * run->gz);
+        if (dc.indirect) args.num("indirect", 1);
+        gpu_event(dc.indirect ? "DispatchIndirect" : "Dispatch", start, args);
+        return r;
+    };
     auto exec_write_timestamp = [&](const Cmd& qc) -> VkResult {
         const uint64_t start = gpu_start();
         VkQueryPool_T* q = qc.query_pool;
@@ -12336,39 +12375,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             case Cmd::Kind::Dispatch: {
                 if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                Cmd effective;
-                const Cmd* run = &c;
-                if (c.indirect) {
-                    bool has_work = false;
-                    VkResult r = resolve_indirect_dispatch(device, c, &effective,
-                                                           &has_work, error);
-                    if (r != VK_SUCCESS) return r;
-                    if (!has_work) {
-                        gpu_event("DispatchIndirect", start,
-                                  aurora::trace::Args().num("workgroups", 0));
-                        break;
-                    }
-                    run = &effective;
-                }
-                VkResult r = execute_dispatch(device, *run, &qstate, error);
-                aurora::trace::Args args;
-                args.str("kernel", run->pipeline && !run->pipeline->kernel.name.empty()
-                                       ? run->pipeline->kernel.name.c_str()
-                                       : "unknown");
-                args.num("gridX", run->gx).num("gridY", run->gy).num("gridZ", run->gz);
-                if (run->pipeline) {
-                    args.num("blockX", run->pipeline->local_size[0])
-                        .num("blockY", run->pipeline->local_size[1])
-                        .num("blockZ", run->pipeline->local_size[2])
-                        .u64("pipeline",
-                             reinterpret_cast<uintptr_t>(run->pipeline));
-                }
-                args.num("workgroups",
-                         static_cast<int64_t>(run->gx) * run->gy * run->gz);
-                if (c.indirect) args.num("indirect", 1);
-                gpu_event(c.indirect ? "DispatchIndirect" : "Dispatch", start,
-                          args);
+                VkResult r = run_dispatch_cmd(c);
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -13578,6 +13585,21 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 sec, "vkCmdExecuteCommands"))
                             return VK_ERROR_INITIALIZATION_FAILED;
                         for (const Cmd& sc : sec->cmds) {
+                            if (sc.kind == Cmd::Kind::Dispatch) {
+                                if (sc.indirect || !sc.pipeline ||
+                                    !is_obj(&sc.pipeline->h,
+                                            ObjType::Pipeline) ||
+                                    sc.pipeline->kind !=
+                                        PipelineKind::Compute ||
+                                    sc.pipeline->device != device) {
+                                    *error = "vkCmdExecuteCommands: "
+                                             "non-rendering secondary has an "
+                                             "invalid compute dispatch "
+                                             "pipeline";
+                                    return VK_ERROR_INITIALIZATION_FAILED;
+                                }
+                                continue;
+                            }
                             if (sc.kind != Cmd::Kind::Barrier &&
                                 sc.kind != Cmd::Kind::SetEvent &&
                                 sc.kind != Cmd::Kind::ResetEvent &&
@@ -13626,6 +13648,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 }
                                 case Cmd::Kind::WriteTimestamp: {
                                     VkResult r = exec_write_timestamp(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::Dispatch: {
+                                    if (cond_skip) break;
+                                    VkResult r = run_dispatch_cmd(sc);
                                     if (r != VK_SUCCESS) return r;
                                     break;
                                 }
@@ -23887,6 +23915,15 @@ uint32_t recording_subpass(const VkCommandBuffer_T* cb) {
                                   : cb->inherited_subpass;
 }
 
+// Vulkan query render-pass scope: 0 outside a render pass instance, 1 inside
+// a render-pass subpass, 2 inside dynamic rendering.
+int recording_query_scope(const VkCommandBuffer_T* cb) {
+    if (cb->active_render_pass || cb->inherited_render_pass) return 1;
+    if (cb->active_dynamic_rendering || cb->inherited_dynamic_rendering)
+        return 2;
+    return 0;
+}
+
 // Commands outside the bounded secondary subset are rejected loudly at
 // record time without recording anything.
 bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
@@ -23894,7 +23931,24 @@ bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
     if (c && c->is_secondary) {
         ICD_ERROR("%s: secondary command buffers support only graphics-state "
                   "binds and draws inside an inherited render pass or "
-                  "dynamic-rendering inheritance", what);
+                  "dynamic-rendering inheritance, and synchronization/query/"
+                  "compute-dispatch commands in a non-rendering secondary",
+                  what);
+        return true;
+    }
+    return false;
+}
+
+// Compute dispatch is part of the bounded non-rendering secondary subset
+// (renderPass null, no inheritance rendering info, outside a render pass).
+// Render-pass and dynamic-rendering secondaries still reject it loudly.
+bool reject_non_rendering_secondary_command(VkCommandBuffer cb,
+                                            const char* what) {
+    VkCommandBuffer_T* c = cb;
+    if (c && c->is_secondary && !c->inherited_non_rendering) {
+        ICD_ERROR("%s: compute dispatch in a secondary command buffer "
+                  "requires a non-rendering secondary (renderPass must be "
+                  "VK_NULL_HANDLE and no inheritance rendering info)", what);
         return true;
     }
     return false;
@@ -26095,7 +26149,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
             .num("gridY", groupCountY)
             .num("gridZ", groupCountZ));
     if (!check_recording(commandBuffer, "vkCmdDispatch")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdDispatch")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdDispatch"))
+        return;
     if (!commandBuffer->compute_pipeline) {
         ICD_ERROR("vkCmdDispatch: no compute pipeline is bound");
         return;
@@ -26323,11 +26378,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   "already active");
         return;
     }
-    if (commandBuffer->active_query_pool) {
-        ICD_ERROR("vkCmdBeginRenderPass: an occlusion query is active; queries "
-                  "must not span render-pass boundaries");
-        return;
-    }
     if (commandBuffer->active_conditional) {
         ICD_ERROR("vkCmdBeginRenderPass: conditional rendering is active; it "
                   "must not span render-pass boundaries");
@@ -26405,9 +26455,13 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
         ICD_ERROR("vkCmdEndRenderPass: no render pass is active");
         return;
     }
-    if (commandBuffer->active_query_pool) {
-        ICD_ERROR("vkCmdEndRenderPass: an occlusion query is still active; "
-                  "end it before ending the render pass");
+    // A query begun outside (scope 0) may contain the complete render pass.
+    // A query begun inside this render pass must end in the same subpass.
+    if (commandBuffer->active_query_pool &&
+        commandBuffer->active_query_scope != 0) {
+        ICD_ERROR("vkCmdEndRenderPass: query %u was begun inside the render "
+                  "pass; end it before ending the render pass",
+                  commandBuffer->active_query_index);
         return;
     }
     if (commandBuffer->active_conditional) {
@@ -26448,9 +26502,10 @@ static void record_next_subpass(VkCommandBuffer_T* cb,
         ICD_ERROR("%s: no render pass is active", what);
         return;
     }
-    if (cb->active_query_pool) {
-        ICD_ERROR("%s: an occlusion query is active; end it before "
-                  "vkCmdNextSubpass", what);
+    if (cb->active_query_pool && cb->active_query_scope != 0) {
+        ICD_ERROR("%s: query %u was begun inside the render pass; end it "
+                  "before vkCmdNextSubpass", what,
+                  cb->active_query_index);
         return;
     }
     if (cb->active_conditional) {
@@ -26791,6 +26846,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 return;
             }
             for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::Dispatch) {
+                    if (sc.indirect || !sc.pipeline ||
+                        !is_obj(&sc.pipeline->h, ObjType::Pipeline) ||
+                        sc.pipeline->kind != PipelineKind::Compute ||
+                        sc.pipeline->device != cb->device) {
+                        ICD_ERROR("vkCmdExecuteCommands: non-rendering "
+                                  "secondary command buffer %u has an "
+                                  "invalid compute dispatch pipeline", i);
+                        return;
+                    }
+                    continue;
+                }
                 if (sc.kind != Cmd::Kind::Barrier &&
                     sc.kind != Cmd::Kind::SetEvent &&
                     sc.kind != Cmd::Kind::ResetEvent &&
@@ -26801,7 +26868,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                     sc.kind != Cmd::Kind::CopyQueryPoolResults) {
                     ICD_ERROR("vkCmdExecuteCommands: non-rendering secondary "
                               "command buffer %u contains a command outside "
-                              "the synchronization/query subset", i);
+                              "the synchronization/query/compute-dispatch "
+                              "subset", i);
                     return;
                 }
             }
@@ -26913,11 +26981,6 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdBeginRendering: a render pass or dynamic rendering is "
                   "already active");
-        return;
-    }
-    if (commandBuffer->active_query_pool) {
-        ICD_ERROR("vkCmdBeginRendering: an occlusion query is active; queries "
-                  "must not span dynamic-rendering boundaries");
         return;
     }
     if (commandBuffer->active_conditional) {
@@ -27885,9 +27948,13 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
         ICD_ERROR("vkCmdEndRendering: no dynamic rendering is active");
         return;
     }
-    if (commandBuffer->active_query_pool) {
-        ICD_ERROR("vkCmdEndRendering: an occlusion query is still active; end "
-                  "it before ending dynamic rendering");
+    // A query begun outside (scope 0) may contain the complete dynamic
+    // rendering instance; one begun inside must end before vkCmdEndRendering.
+    if (commandBuffer->active_query_pool &&
+        commandBuffer->active_query_scope != 0) {
+        ICD_ERROR("vkCmdEndRendering: query %u was begun inside dynamic "
+                  "rendering; end it before ending dynamic rendering",
+                  commandBuffer->active_query_index);
         return;
     }
     if (commandBuffer->active_conditional) {
@@ -30537,11 +30604,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
 // G6.9b occlusion and core pipeline-statistics queries. Only occlusion and
 // pipeline-statistics pools can be begun/ended; timestamp pools use
 // vkCmdWriteTimestamp. Begin/end may be recorded inside a render
-// pass/dynamic rendering, outside, or in primary/secondary command buffers,
-// but a query cannot span a render-pass boundary, be nested, or overlap
-// another active query. Secondary command buffers inherit a primary active
-// query at execution time; local secondary queries must begin and end in the
-// same secondary.
+// pass/dynamic rendering, outside, or in primary/secondary command buffers.
+// Per the Vulkan query rules a query must begin and end in the same subpass
+// or both outside a render-pass instance (so an outside query may contain
+// entire render-pass/dynamic-rendering instances). Queries cannot be nested
+// or overlap another active query. Secondary command buffers inherit a
+// primary active query at execution time; local secondary queries must begin
+// and end in the same secondary.
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
     VkQueryControlFlags flags) {
@@ -30584,17 +30653,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     commandBuffer->active_query_pool = q;
     commandBuffer->active_query_index = query;
     commandBuffer->active_query_flags = flags;
-    if (commandBuffer->is_secondary) {
-        commandBuffer->active_query_scope =
-            commandBuffer->inherited_render_pass
-                ? 1
-                : (commandBuffer->inherited_dynamic_rendering ? 2 : 0);
-    } else {
-        commandBuffer->active_query_scope =
-            commandBuffer->active_render_pass
-                ? 1
-                : (commandBuffer->active_dynamic_rendering ? 2 : 0);
-    }
+    commandBuffer->active_query_scope = recording_query_scope(commandBuffer);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
@@ -30630,6 +30689,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
                   query, commandBuffer->active_query_index,
                   commandBuffer->active_query_pool == q ? "the same pool"
                                                         : "another pool");
+        return;
+    }
+    if (commandBuffer->active_query_scope !=
+        recording_query_scope(commandBuffer)) {
+        ICD_ERROR("vkCmdEndQuery: query %u must begin and end in the same "
+                  "render-pass subpass or dynamic-rendering scope, or both "
+                  "outside a render pass", query);
         return;
     }
     Cmd c;
