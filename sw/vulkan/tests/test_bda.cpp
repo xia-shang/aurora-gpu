@@ -807,6 +807,52 @@ bool test_feature_gating(Ctx& ctx) {
     return true;
 }
 
+bool test_opaque_capture_addresses(Ctx& ctx) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = 64;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+               VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer b = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &b));
+    VkBufferDeviceAddressInfo info{};
+    info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    info.buffer = b;
+    // Mirrors CTS capture-replay setup: query before memory is bound.
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, &info) == 0,
+           "core buffer opaque capture address before bind is zero");
+    EXPECT(vkGetBufferOpaqueCaptureAddressKHR(ctx.device, &info) == 0,
+           "KHR buffer opaque capture address before bind is zero");
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, b, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &m));
+    VK_CHECK(vkBindBufferMemory(ctx.device, b, m, 0));
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, &info) == 0,
+           "core buffer opaque capture address after bind is zero");
+    EXPECT(vkGetBufferOpaqueCaptureAddressKHR(ctx.device, &info) == 0,
+           "KHR buffer opaque capture address after bind is zero");
+    VkDeviceMemoryOpaqueCaptureAddressInfo minfo{};
+    minfo.sType =
+        VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO;
+    minfo.memory = m;
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddress(ctx.device, &minfo) == 0,
+           "core device memory opaque capture address is zero");
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddressKHR(ctx.device, &minfo) == 0,
+           "KHR device memory opaque capture address is zero");
+    vkDestroyBuffer(ctx.device, b, nullptr);
+    vkFreeMemory(ctx.device, m, nullptr);
+    if (g_failures == 0)
+        std::printf("BDA opaque capture addresses: core+KHR return zero "
+                    "without crash\n");
+    return true;
+}
+
 bool test_breadth(Ctx& ctx) {
     const std::vector<uint8_t> spv =
         read_file(std::string(AURORA_SPV_DIR) + "/bda_breadth.spv");
@@ -991,6 +1037,7 @@ int main() {
     bool ok = ctx.init();
     if (ok) {
         ok = test_feature_gating(ctx);
+        if (ok) ok = test_opaque_capture_addresses(ctx);
         if (ok) ok = test_breadth(ctx);
         if (ok) ok = test_graph_breadth(ctx);
         if (ok) ok = test_graph_shader(ctx);

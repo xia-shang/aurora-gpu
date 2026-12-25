@@ -1264,6 +1264,244 @@ bool test_sampler_limits(Ctx& ctx) {
     return true;
 }
 
+bool test_entry_points_and_opaque_addresses(Ctx& ctx) {
+    const char* core_names[] = {
+        "vkGetImageSparseMemoryRequirements",
+        "vkGetRenderAreaGranularity",
+        "vkCmdSetBlendConstants",
+        "vkCmdClearAttachments",
+        "vkBindBufferMemory2",
+        "vkBindImageMemory2",
+        "vkCmdSetDeviceMask",
+        "vkCmdDispatchBase",
+        "vkGetImageMemoryRequirements2",
+        "vkGetBufferMemoryRequirements2",
+        "vkGetImageSparseMemoryRequirements2",
+        "vkTrimCommandPool",
+        "vkCreateSamplerYcbcrConversion",
+        "vkDestroySamplerYcbcrConversion",
+        "vkCreateDescriptorUpdateTemplate",
+        "vkDestroyDescriptorUpdateTemplate",
+        "vkUpdateDescriptorSetWithTemplate",
+        "vkGetDescriptorSetLayoutSupport",
+        "vkCmdBeginRenderPass2",
+        "vkCmdEndRenderPass2",
+        "vkGetBufferOpaqueCaptureAddress",
+        "vkGetDeviceMemoryOpaqueCaptureAddress",
+        "vkCreatePrivateDataSlot",
+        "vkDestroyPrivateDataSlot",
+        "vkSetPrivateData",
+        "vkGetPrivateData",
+        "vkCmdWriteTimestamp2",
+        "vkCmdSetRasterizerDiscardEnable",
+        "vkGetDeviceBufferMemoryRequirements",
+        "vkGetDeviceImageMemoryRequirements",
+        "vkGetDeviceImageSparseMemoryRequirements",
+    };
+    for (const char* name : core_names)
+        EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
+               (std::string("core device entry point resolves: ") + name)
+                   .c_str());
+    const char* alias_names[] = {
+        "vkGetBufferDeviceAddress",
+        "vkGetBufferDeviceAddressKHR",
+        "vkGetBufferOpaqueCaptureAddress",
+        "vkGetBufferOpaqueCaptureAddressKHR",
+        "vkGetDeviceMemoryOpaqueCaptureAddress",
+        "vkGetDeviceMemoryOpaqueCaptureAddressKHR",
+    };
+    for (const char* name : alias_names)
+        EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
+               (std::string("BDA entry point resolves: ") + name).c_str());
+
+    // Opaque capture addresses: accept valid unbound/bound handles and return
+    // zero (capture replay is not advertised), never crash on bad inputs.
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 64;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateBuffer(ctx.device, &bci, nullptr, &buf));
+    VkBufferDeviceAddressInfo bda{};
+    bda.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bda.buffer = buf;
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, &bda) == 0,
+           "core buffer opaque capture address returns zero");
+    EXPECT(vkGetBufferOpaqueCaptureAddressKHR(ctx.device, &bda) == 0,
+           "KHR buffer opaque capture address returns zero");
+    bda.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, &bda) == 0,
+           "buffer opaque capture address rejects bad sType with zero");
+    bda.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+    bda.buffer = VK_NULL_HANDLE;
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, &bda) == 0,
+           "buffer opaque capture address rejects null buffer with zero");
+    EXPECT(vkGetBufferOpaqueCaptureAddress(ctx.device, nullptr) == 0,
+           "buffer opaque capture address rejects null info with zero");
+
+    VkMemoryRequirements buf_req{};
+    vkGetBufferMemoryRequirements(ctx.device, buf, &buf_req);
+    VkBufferMemoryRequirementsInfo2 bri2{};
+    bri2.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2;
+    bri2.buffer = buf;
+    VkMemoryRequirements2 breq2{};
+    breq2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    vkGetBufferMemoryRequirements2(ctx.device, &bri2, &breq2);
+    EXPECT(breq2.memoryRequirements.size == buf_req.size &&
+               breq2.memoryRequirements.alignment == buf_req.alignment &&
+               breq2.memoryRequirements.memoryTypeBits ==
+                   buf_req.memoryTypeBits,
+           "BufferMemoryRequirements2 mirrors BufferMemoryRequirements");
+
+    VkDeviceBufferMemoryRequirements dbmr{};
+    dbmr.sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS;
+    dbmr.pCreateInfo = &bci;
+    VkMemoryRequirements2 dbmr_out{};
+    dbmr_out.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    vkGetDeviceBufferMemoryRequirements(ctx.device, &dbmr, &dbmr_out);
+    EXPECT(dbmr_out.memoryRequirements.size == buf_req.size &&
+               dbmr_out.memoryRequirements.alignment ==
+                   buf_req.alignment &&
+               dbmr_out.memoryRequirements.memoryTypeBits ==
+                   buf_req.memoryTypeBits,
+           "DeviceBufferMemoryRequirements matches created buffer");
+
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = buf_req.size;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &mem));
+    VkDeviceMemoryOpaqueCaptureAddressInfo dmoca{};
+    dmoca.sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO;
+    dmoca.memory = mem;
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddress(ctx.device, &dmoca) == 0,
+           "core device memory opaque capture address returns zero");
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddressKHR(ctx.device, &dmoca) == 0,
+           "KHR device memory opaque capture address returns zero");
+    dmoca.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddress(ctx.device, &dmoca) == 0,
+           "device memory opaque capture address rejects bad sType with zero");
+    dmoca.sType =
+        VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO;
+    dmoca.memory = VK_NULL_HANDLE;
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddress(ctx.device, &dmoca) == 0,
+           "device memory opaque capture address rejects null memory with zero");
+    EXPECT(vkGetDeviceMemoryOpaqueCaptureAddress(ctx.device, nullptr) == 0,
+           "device memory opaque capture address rejects null info with zero");
+
+    VkBindBufferMemoryInfo bind{};
+    bind.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+    bind.buffer = buf;
+    bind.memory = mem;
+    bind.memoryOffset = 0;
+    VK_CHECK(vkBindBufferMemory2(ctx.device, 1, &bind));
+
+    // Image memory requirements / sparse count entry points.
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {8, 8, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImage img = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateImage(ctx.device, &ici, nullptr, &img));
+    VkMemoryRequirements img_req{};
+    vkGetImageMemoryRequirements(ctx.device, img, &img_req);
+    VkImageMemoryRequirementsInfo2 imri2{};
+    imri2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2;
+    imri2.image = img;
+    VkMemoryRequirements2 imr2{};
+    imr2.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    vkGetImageMemoryRequirements2(ctx.device, &imri2, &imr2);
+    EXPECT(imr2.memoryRequirements.size == img_req.size &&
+               imr2.memoryRequirements.alignment == img_req.alignment &&
+               imr2.memoryRequirements.memoryTypeBits ==
+                   img_req.memoryTypeBits,
+           "ImageMemoryRequirements2 mirrors ImageMemoryRequirements");
+
+    VkDeviceImageMemoryRequirements dimr{};
+    dimr.sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS;
+    dimr.pCreateInfo = &ici;
+    dimr.planeAspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkMemoryRequirements2 dimr_out{};
+    dimr_out.sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2;
+    vkGetDeviceImageMemoryRequirements(ctx.device, &dimr, &dimr_out);
+    EXPECT(dimr_out.memoryRequirements.size == img_req.size &&
+               dimr_out.memoryRequirements.alignment == img_req.alignment &&
+               dimr_out.memoryRequirements.memoryTypeBits ==
+                   img_req.memoryTypeBits,
+           "DeviceImageMemoryRequirements matches created image");
+
+    uint32_t sparse_count = 99;
+    VkImageSparseMemoryRequirementsInfo2 smri2{};
+    smri2.sType = VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2;
+    smri2.image = img;
+    vkGetImageSparseMemoryRequirements(ctx.device, img, &sparse_count,
+                                       nullptr);
+    EXPECT(sparse_count == 0, "sparse image requirements count is zero");
+    sparse_count = 99;
+    vkGetImageSparseMemoryRequirements2(ctx.device, &smri2, &sparse_count,
+                                        nullptr);
+    EXPECT(sparse_count == 0,
+           "sparse image requirements 2 count is zero");
+    sparse_count = 99;
+    vkGetDeviceImageSparseMemoryRequirements(ctx.device, &dimr, &sparse_count,
+                                             nullptr);
+    EXPECT(sparse_count == 0,
+           "device sparse image requirements count is zero");
+    vkDestroyImage(ctx.device, img, nullptr);
+
+    // Unsupported feature slices reject loudly rather than silently succeeding.
+    VkPrivateDataSlotCreateInfo pdsci{};
+    pdsci.sType = VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO;
+    VkPrivateDataSlot slot = VK_NULL_HANDLE;
+    EXPECT(vkCreatePrivateDataSlot(ctx.device, &pdsci, nullptr, &slot) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "private data slot create rejected loudly");
+    EXPECT(slot == VK_NULL_HANDLE, "private data slot handle stays null");
+    VkSamplerYcbcrConversionCreateInfo yci{};
+    yci.sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+    VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+    EXPECT(vkCreateSamplerYcbcrConversion(ctx.device, &yci, nullptr, &conv) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "Ycbcr conversion create rejected loudly");
+    EXPECT(conv == VK_NULL_HANDLE, "Ycbcr conversion handle stays null");
+    VkDescriptorUpdateTemplateCreateInfo dutci{};
+    dutci.sType =
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO;
+    VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
+    EXPECT(vkCreateDescriptorUpdateTemplate(ctx.device, &dutci, nullptr,
+                                            &tmpl) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "descriptor update template create rejected loudly");
+    EXPECT(tmpl == VK_NULL_HANDLE, "descriptor update template stays null");
+
+    // Bounded command-buffer state entry points record without crashing.
+    EXPECT(vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS,
+           "reset command buffer before bounded state test");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbbi));
+    const float blend[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    vkCmdSetBlendConstants(ctx.cb, blend);
+    vkCmdSetRasterizerDiscardEnable(ctx.cb, VK_FALSE);
+    vkCmdSetDeviceMask(ctx.cb, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+
+    vkDestroyBuffer(ctx.device, buf, nullptr);
+    vkFreeMemory(ctx.device, mem, nullptr);
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1283,6 +1521,7 @@ int main() {
         std::fprintf(stderr, "test_conformance: lifecycle test failed\n");
         ++g_failures;
     }
+    if (!test_entry_points_and_opaque_addresses(ctx)) ++g_failures;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (const char* path = std::getenv("AURORA_CONFORMANCE_DUMP")) {

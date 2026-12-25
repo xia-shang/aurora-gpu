@@ -896,6 +896,12 @@ struct VkCommandBuffer_T {
     VkViewport dyn_viewport_count{};
     bool dyn_has_scissor_count = false;
     VkRect2D dyn_scissor_count{};
+    // Vulkan 1.1/1.3 bounded command state stored on the recording buffer.
+    float active_blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    bool has_blend_constants = false;
+    uint32_t active_device_mask = 1;
+    bool active_rasterizer_discard = false;
+    bool has_rasterizer_discard = false;
     std::vector<Cmd> cmds;
 };
 
@@ -2719,6 +2725,85 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2KHR(
     VkCommandBuffer, const VkBlitImageInfo2*);
 VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(
     VkCommandBuffer, const VkResolveImageInfo2*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(
+    VkDevice, VkImage, uint32_t*, VkSparseImageMemoryRequirements*);
+VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice, VkRenderPass,
+                                                      VkExtent2D*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer,
+                                                  const float[4]);
+VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
+    VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t,
+    const VkClearRect*);
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
+    VkDevice, uint32_t, const VkBindBufferMemoryInfo*);
+VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
+    VkDevice, uint32_t, const VkBindImageMemoryInfo*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(VkCommandBuffer, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(VkCommandBuffer, uint32_t,
+                                             uint32_t, uint32_t, uint32_t,
+                                             uint32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
+    VkDevice, const VkImageMemoryRequirementsInfo2*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
+    VkDevice, const VkBufferMemoryRequirementsInfo2*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(
+    VkDevice, const VkImageSparseMemoryRequirementsInfo2*, uint32_t*,
+    VkSparseImageMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(VkDevice, VkCommandPool,
+                                             VkCommandPoolTrimFlags);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
+    VkDevice, const VkSamplerYcbcrConversionCreateInfo*,
+    const VkAllocationCallbacks*, VkSamplerYcbcrConversion*);
+VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(
+    VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
+    VkDevice, const VkDescriptorUpdateTemplateCreateInfo*,
+    const VkAllocationCallbacks*, VkDescriptorUpdateTemplate*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorUpdateTemplate(
+    VkDevice, VkDescriptorUpdateTemplate, const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplate(
+    VkDevice, VkDescriptorSet, VkDescriptorUpdateTemplate, const void*);
+VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupport(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo*,
+    VkDescriptorSetLayoutSupport*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2(
+    VkCommandBuffer, const VkRenderPassBeginInfo*,
+    const VkSubpassBeginInfo*);
+VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2(VkCommandBuffer,
+                                               const VkSubpassEndInfo*);
+VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddress(
+    VkDevice, const VkBufferDeviceAddressInfo*);
+VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddressKHR(
+    VkDevice, const VkBufferDeviceAddressInfo*);
+VKAPI_ATTR uint64_t VKAPI_CALL vkGetDeviceMemoryOpaqueCaptureAddress(
+    VkDevice, const VkDeviceMemoryOpaqueCaptureAddressInfo*);
+VKAPI_ATTR uint64_t VKAPI_CALL vkGetDeviceMemoryOpaqueCaptureAddressKHR(
+    VkDevice, const VkDeviceMemoryOpaqueCaptureAddressInfo*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
+    VkDevice, const VkPrivateDataSlotCreateInfo*,
+    const VkAllocationCallbacks*, VkPrivateDataSlot*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(
+    VkDevice, VkPrivateDataSlot, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateData(VkDevice, VkObjectType,
+                                                uint64_t, VkPrivateDataSlot,
+                                                uint64_t);
+VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(VkDevice, VkObjectType, uint64_t,
+                                            VkPrivateDataSlot, uint64_t*);
+VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer,
+                                                VkPipelineStageFlags2,
+                                                VkQueryPool, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(VkCommandBuffer,
+                                                           VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
+    VkDevice, const VkDeviceBufferMemoryRequirements*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
+    VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirements(
+    VkDevice, const VkDeviceImageMemoryRequirements*, uint32_t*,
+    VkSparseImageMemoryRequirements2*);
 }  // extern "C"
 
 const FnEntry kGlobalFns[] = {
@@ -2933,6 +3018,39 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBeginConditionalRenderingEXT),
     AURORA_FN(vkCmdEndConditionalRenderingEXT),
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeatures),
+    AURORA_FN(vkGetImageSparseMemoryRequirements),
+    AURORA_FN(vkGetRenderAreaGranularity),
+    AURORA_FN(vkCmdSetBlendConstants),
+    AURORA_FN(vkCmdClearAttachments),
+    AURORA_FN(vkBindBufferMemory2),
+    AURORA_FN(vkBindImageMemory2),
+    AURORA_FN(vkCmdSetDeviceMask),
+    AURORA_FN(vkCmdDispatchBase),
+    AURORA_FN(vkGetImageMemoryRequirements2),
+    AURORA_FN(vkGetBufferMemoryRequirements2),
+    AURORA_FN(vkGetImageSparseMemoryRequirements2),
+    AURORA_FN(vkTrimCommandPool),
+    AURORA_FN(vkCreateSamplerYcbcrConversion),
+    AURORA_FN(vkDestroySamplerYcbcrConversion),
+    AURORA_FN(vkCreateDescriptorUpdateTemplate),
+    AURORA_FN(vkDestroyDescriptorUpdateTemplate),
+    AURORA_FN(vkUpdateDescriptorSetWithTemplate),
+    AURORA_FN(vkGetDescriptorSetLayoutSupport),
+    AURORA_FN(vkCmdBeginRenderPass2),
+    AURORA_FN(vkCmdEndRenderPass2),
+    AURORA_FN(vkGetBufferOpaqueCaptureAddress),
+    AURORA_FN(vkGetBufferOpaqueCaptureAddressKHR),
+    AURORA_FN(vkGetDeviceMemoryOpaqueCaptureAddress),
+    AURORA_FN(vkGetDeviceMemoryOpaqueCaptureAddressKHR),
+    AURORA_FN(vkCreatePrivateDataSlot),
+    AURORA_FN(vkDestroyPrivateDataSlot),
+    AURORA_FN(vkSetPrivateData),
+    AURORA_FN(vkGetPrivateData),
+    AURORA_FN(vkCmdWriteTimestamp2),
+    AURORA_FN(vkCmdSetRasterizerDiscardEnable),
+    AURORA_FN(vkGetDeviceBufferMemoryRequirements),
+    AURORA_FN(vkGetDeviceImageMemoryRequirements),
+    AURORA_FN(vkGetDeviceImageSparseMemoryRequirements),
 };
 
 PFN_vkVoidFunction find_fn(const FnEntry* table, size_t n, const char* name) {
@@ -17790,6 +17908,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->active_line_width = 1.0f;
         cb->active_line_width_fixed = 65536u;
         cb->has_dynamic_line_width = false;
+        cb->active_blend_constants[0] = cb->active_blend_constants[1] =
+            cb->active_blend_constants[2] = cb->active_blend_constants[3] =
+                0.0f;
+        cb->has_blend_constants = false;
+        cb->active_device_mask = 1;
+        cb->active_rasterizer_discard = false;
+        cb->has_rasterizer_discard = false;
         cb->active_color_views.clear();
         cb->active_color_formats.clear();
         cb->active_color_layouts.clear();
@@ -18169,6 +18294,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
+    cb->active_blend_constants[0] = cb->active_blend_constants[1] =
+        cb->active_blend_constants[2] = cb->active_blend_constants[3] = 0.0f;
+    cb->has_blend_constants = false;
+    cb->active_device_mask = 1;
+    cb->active_rasterizer_discard = false;
+    cb->has_rasterizer_discard = false;
     cb->active_color_views.clear();
     cb->active_color_formats.clear();
     cb->active_color_layouts.clear();
@@ -18293,6 +18424,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
+    cb->active_blend_constants[0] = cb->active_blend_constants[1] =
+        cb->active_blend_constants[2] = cb->active_blend_constants[3] = 0.0f;
+    cb->has_blend_constants = false;
+    cb->active_device_mask = 1;
+    cb->active_rasterizer_discard = false;
+    cb->has_rasterizer_discard = false;
     cb->inherited_render_pass = nullptr;
     cb->inherited_subpass = 0;
     cb->inherited_framebuffer = nullptr;
@@ -24418,6 +24555,561 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
     c.query_stride = stride;
     c.query_result_flags = flags;
     cb->cmds.push_back(std::move(c));
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.1/1.2/1.3 core entry points (bounded implementations and loud
+// rejection for genuinely unsupported feature slices).
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(
+    VkDevice device, VkImage image,
+    uint32_t* pSparseMemoryRequirementCount,
+    VkSparseImageMemoryRequirements* pSparseMemoryRequirements) {
+    (void)image;
+    (void)pSparseMemoryRequirements;
+    if (!valid_device(device) || !pSparseMemoryRequirementCount) return;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image)) {
+        ICD_ERROR("vkGetImageSparseMemoryRequirements: invalid image handle");
+        *pSparseMemoryRequirementCount = 0;
+        return;
+    }
+    // Sparse binding is not advertised; no sparse image memory requirements.
+    *pSparseMemoryRequirementCount = 0;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(
+    VkDevice device, const VkImageSparseMemoryRequirementsInfo2* pInfo,
+    uint32_t* pSparseMemoryRequirementCount,
+    VkSparseImageMemoryRequirements2* pSparseMemoryRequirements) {
+    (void)pSparseMemoryRequirements;
+    if (!valid_device(device) || !pSparseMemoryRequirementCount) return;
+    *pSparseMemoryRequirementCount = 0;
+    if (!pInfo || pInfo->sType !=
+                     VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2 ||
+        pInfo->pNext) {
+        ICD_ERROR("vkGetImageSparseMemoryRequirements2: bad or null pInfo");
+        return;
+    }
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(pInfo->image);
+    if (!is_obj(&img->h, ObjType::Image)) {
+        ICD_ERROR("vkGetImageSparseMemoryRequirements2: invalid image handle");
+        return;
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
+    VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    if (!valid_device(device) || !pMemoryRequirements) return;
+    std::memset(&pMemoryRequirements->memoryRequirements, 0,
+                sizeof pMemoryRequirements->memoryRequirements);
+    if (!pInfo ||
+        pInfo->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 ||
+        pInfo->pNext) {
+        ICD_ERROR("vkGetImageMemoryRequirements2: bad or null pInfo");
+        return;
+    }
+    vkGetImageMemoryRequirements(device, pInfo->image,
+                                 &pMemoryRequirements->memoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
+    VkDevice device, const VkBufferMemoryRequirementsInfo2* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    if (!valid_device(device) || !pMemoryRequirements) return;
+    std::memset(&pMemoryRequirements->memoryRequirements, 0,
+                sizeof pMemoryRequirements->memoryRequirements);
+    if (!pInfo || pInfo->sType !=
+                      VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
+        pInfo->pNext) {
+        ICD_ERROR("vkGetBufferMemoryRequirements2: bad or null pInfo");
+        return;
+    }
+    vkGetBufferMemoryRequirements(device, pInfo->buffer,
+                                  &pMemoryRequirements->memoryRequirements);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
+    VkDevice device, uint32_t bindInfoCount,
+    const VkBindBufferMemoryInfo* pBindInfos) {
+    if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (bindInfoCount > 0 && !pBindInfos)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        const VkBindBufferMemoryInfo& bi = pBindInfos[i];
+        if (bi.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO) {
+            ICD_ERROR("vkBindBufferMemory2: bind info %u has bad sType", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (bi.pNext) {
+            ICD_ERROR("vkBindBufferMemory2: bind info %u pNext chains are not "
+                      "supported", i);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
+        VkDeviceMemory_T* m =
+            reinterpret_cast<VkDeviceMemory_T*>(bi.memory);
+        if (!is_obj(&b->h, ObjType::Buffer) ||
+            !is_obj(&m->h, ObjType::DeviceMemory)) {
+            ICD_ERROR("vkBindBufferMemory2: bind info %u has invalid handles",
+                      i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        const VkResult r =
+            vkBindBufferMemory(device, pBindInfos[i].buffer,
+                               pBindInfos[i].memory,
+                               pBindInfos[i].memoryOffset);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
+    VkDevice device, uint32_t bindInfoCount,
+    const VkBindImageMemoryInfo* pBindInfos) {
+    if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (bindInfoCount > 0 && !pBindInfos)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        const VkBindImageMemoryInfo& bi = pBindInfos[i];
+        if (bi.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO) {
+            ICD_ERROR("vkBindImageMemory2: bind info %u has bad sType", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (bi.pNext) {
+            ICD_ERROR("vkBindImageMemory2: bind info %u pNext chains are not "
+                      "supported", i);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        VkImage_T* img = reinterpret_cast<VkImage_T*>(bi.image);
+        VkDeviceMemory_T* m =
+            reinterpret_cast<VkDeviceMemory_T*>(bi.memory);
+        if (!is_obj(&img->h, ObjType::Image) ||
+            !is_obj(&m->h, ObjType::DeviceMemory)) {
+            ICD_ERROR("vkBindImageMemory2: bind info %u has invalid handles",
+                      i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        const VkResult r =
+            vkBindImageMemory(device, pBindInfos[i].image, pBindInfos[i].memory,
+                              pBindInfos[i].memoryOffset);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(
+    VkDevice device, VkRenderPass renderPass, VkExtent2D* pGranularity) {
+    if (!valid_device(device) || !pGranularity) return;
+    pGranularity->width = 0;
+    pGranularity->height = 0;
+    VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(renderPass);
+    if (!is_obj(&rp->h, ObjType::RenderPass)) {
+        ICD_ERROR("vkGetRenderAreaGranularity: invalid render pass handle");
+        return;
+    }
+    // Render areas always begin on pixel boundaries in this implementation.
+    pGranularity->width = 1;
+    pGranularity->height = 1;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
+    VkDevice device, const VkDeviceBufferMemoryRequirements* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    if (!valid_device(device) || !pMemoryRequirements) return;
+    std::memset(&pMemoryRequirements->memoryRequirements, 0,
+                sizeof pMemoryRequirements->memoryRequirements);
+    if (!pInfo ||
+        pInfo->sType != VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS ||
+        pInfo->pNext || !pInfo->pCreateInfo) {
+        ICD_ERROR("vkGetDeviceBufferMemoryRequirements: bad or null pInfo");
+        return;
+    }
+    VkBuffer tmp = VK_NULL_HANDLE;
+    if (vkCreateBuffer(device, pInfo->pCreateInfo, nullptr, &tmp) !=
+        VK_SUCCESS)
+        return;
+    vkGetBufferMemoryRequirements(device, tmp,
+                                  &pMemoryRequirements->memoryRequirements);
+    vkDestroyBuffer(device, tmp, nullptr);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
+    VkDevice device, const VkDeviceImageMemoryRequirements* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    if (!valid_device(device) || !pMemoryRequirements) return;
+    std::memset(&pMemoryRequirements->memoryRequirements, 0,
+                sizeof pMemoryRequirements->memoryRequirements);
+    if (!pInfo ||
+        pInfo->sType != VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS ||
+        pInfo->pNext || !pInfo->pCreateInfo) {
+        ICD_ERROR("vkGetDeviceImageMemoryRequirements: bad or null pInfo");
+        return;
+    }
+    VkImage tmp = VK_NULL_HANDLE;
+    if (vkCreateImage(device, pInfo->pCreateInfo, nullptr, &tmp) != VK_SUCCESS)
+        return;
+    vkGetImageMemoryRequirements(device, tmp,
+                                 &pMemoryRequirements->memoryRequirements);
+    vkDestroyImage(device, tmp, nullptr);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetDeviceImageSparseMemoryRequirements(
+    VkDevice device, const VkDeviceImageMemoryRequirements* pInfo,
+    uint32_t* pSparseMemoryRequirementCount,
+    VkSparseImageMemoryRequirements2* pSparseMemoryRequirements) {
+    (void)pSparseMemoryRequirements;
+    if (!valid_device(device) || !pSparseMemoryRequirementCount) return;
+    *pSparseMemoryRequirementCount = 0;
+    if (!pInfo || pInfo->sType !=
+                     VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS ||
+        pInfo->pNext || !pInfo->pCreateInfo) {
+        ICD_ERROR("vkGetDeviceImageSparseMemoryRequirements: bad or null "
+                  "pInfo");
+        return;
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(
+    VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags) {
+    if (!valid_device(device) || !commandPool) return;
+    VkCommandPool_T* p = reinterpret_cast<VkCommandPool_T*>(commandPool);
+    if (!is_obj(&p->h, ObjType::CommandPool)) {
+        ICD_ERROR("vkTrimCommandPool: invalid command pool handle");
+        return;
+    }
+    if (flags != 0) {
+        ICD_ERROR("vkTrimCommandPool: trim flags 0x%x are not supported",
+                  static_cast<unsigned>(flags));
+        return;
+    }
+    // Trim is a memory-use hint; command pools are already allocation-lean.
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
+    VkDevice device, const VkSamplerYcbcrConversionCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSamplerYcbcrConversion* pYcbcrConversion) {
+    (void)pAllocator;
+    if (pYcbcrConversion) *pYcbcrConversion = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pCreateInfo || !pYcbcrConversion)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return unsupported("vkCreateSamplerYcbcrConversion");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(
+    VkDevice device, VkSamplerYcbcrConversion ycbcrConversion,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !ycbcrConversion) return;
+    ICD_ERROR("vkDestroySamplerYcbcrConversion: invalid conversion handle "
+              "(Ycbcr conversions are not supported)");
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
+    VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkDescriptorUpdateTemplate* pDescriptorUpdateTemplate) {
+    (void)pAllocator;
+    if (pDescriptorUpdateTemplate) *pDescriptorUpdateTemplate = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pCreateInfo || !pDescriptorUpdateTemplate)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO) {
+        ICD_ERROR("vkCreateDescriptorUpdateTemplate: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return unsupported("vkCreateDescriptorUpdateTemplate");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorUpdateTemplate(
+    VkDevice device, VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !descriptorUpdateTemplate) return;
+    ICD_ERROR("vkDestroyDescriptorUpdateTemplate: invalid template handle "
+              "(descriptor update templates are not supported)");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSetWithTemplate(
+    VkDevice device, VkDescriptorSet descriptorSet,
+    VkDescriptorUpdateTemplate descriptorUpdateTemplate, const void* pData) {
+    (void)descriptorSet;
+    (void)descriptorUpdateTemplate;
+    (void)pData;
+    if (!valid_device(device)) return;
+    ICD_ERROR("vkUpdateDescriptorSetWithTemplate: descriptor update templates "
+              "are not supported");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupport(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    VkDescriptorSetLayoutSupport* pSupport) {
+    if (!pSupport) return;
+    pSupport->supported = VK_FALSE;
+    if (!valid_device(device) || !pCreateInfo) {
+        ICD_ERROR("vkGetDescriptorSetLayoutSupport: bad device or pCreateInfo");
+        return;
+    }
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO) {
+        ICD_ERROR("vkGetDescriptorSetLayoutSupport: bad pCreateInfo sType");
+        return;
+    }
+    VkDescriptorSetLayout tmp = VK_NULL_HANDLE;
+    uint32_t max_variable = 0;
+    if (vkCreateDescriptorSetLayout(device, pCreateInfo, nullptr, &tmp) ==
+        VK_SUCCESS) {
+        pSupport->supported = VK_TRUE;
+        VkDescriptorSetLayout_T* l =
+            reinterpret_cast<VkDescriptorSetLayout_T*>(tmp);
+        for (const LayoutBinding& lb : l->bindings)
+            if (lb.variable_count) max_variable = std::max(max_variable, lb.count);
+        vkDestroyDescriptorSetLayout(device, tmp, nullptr);
+    }
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pSupport->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT) {
+            auto* v = reinterpret_cast<
+                VkDescriptorSetVariableDescriptorCountLayoutSupport*>(s);
+            v->maxVariableDescriptorCount =
+                pSupport->supported ? max_variable : 0;
+        }
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(
+    VkCommandBuffer commandBuffer, const float blendConstants[4]) {
+    if (!check_recording(commandBuffer, "vkCmdSetBlendConstants")) return;
+    if (!blendConstants) {
+        ICD_ERROR("vkCmdSetBlendConstants: null blendConstants");
+        return;
+    }
+    VkCommandBuffer_T* cb = commandBuffer;
+    for (int i = 0; i < 4; ++i) cb->active_blend_constants[i] = blendConstants[i];
+    cb->has_blend_constants = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
+    VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+    const VkClearAttachment* pAttachments, uint32_t rectCount,
+    const VkClearRect* pRects) {
+    if (!check_recording(commandBuffer, "vkCmdClearAttachments")) return;
+    if (reject_secondary_command(commandBuffer, "vkCmdClearAttachments"))
+        return;
+    if (attachmentCount > 0 && !pAttachments) {
+        ICD_ERROR("vkCmdClearAttachments: null pAttachments");
+        return;
+    }
+    if (rectCount > 0 && !pRects) {
+        ICD_ERROR("vkCmdClearAttachments: null pRects");
+        return;
+    }
+    if (attachmentCount == 0 && rectCount == 0) return;
+    ICD_ERROR("vkCmdClearAttachments: attachment clears are not supported by "
+              "the Aurora graphics subset (use vkCmdClearColorImage/"
+              "vkCmdClearDepthStencilImage outside a render pass)");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(
+    VkCommandBuffer commandBuffer, uint32_t deviceMask) {
+    if (!check_recording(commandBuffer, "vkCmdSetDeviceMask")) return;
+    if (deviceMask != 1u) {
+        ICD_ERROR("vkCmdSetDeviceMask: device mask 0x%x is invalid for the "
+                  "single-device group (only bit 0 is available)", deviceMask);
+        return;
+    }
+    commandBuffer->active_device_mask = deviceMask;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(
+    VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
+    uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
+    uint32_t groupCountZ) {
+    if (!check_recording(commandBuffer, "vkCmdDispatchBase")) return;
+    if (baseGroupX != 0 || baseGroupY != 0 || baseGroupZ != 0) {
+        ICD_ERROR("vkCmdDispatchBase: non-zero base group (%u, %u, %u) is "
+                  "not supported by the AISA compute dispatch path",
+                  baseGroupX, baseGroupY, baseGroupZ);
+        return;
+    }
+    vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin,
+    const VkSubpassBeginInfo* pSubpassBeginInfo) {
+    if (!commandBuffer ||
+        !is_obj(&commandBuffer->h, ObjType::CommandBuffer)) return;
+    if (!pRenderPassBegin || !pSubpassBeginInfo ||
+        pRenderPassBegin->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO ||
+        pSubpassBeginInfo->sType != VK_STRUCTURE_TYPE_SUBPASS_BEGIN_INFO) {
+        ICD_ERROR("vkCmdBeginRenderPass2: bad or null render-pass begin info");
+        return;
+    }
+    if (pRenderPassBegin->pNext || pSubpassBeginInfo->pNext) {
+        ICD_ERROR("vkCmdBeginRenderPass2: pNext chains are not supported");
+        return;
+    }
+    vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin,
+                         pSubpassBeginInfo->contents);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2(
+    VkCommandBuffer commandBuffer, const VkSubpassEndInfo* pSubpassEndInfo) {
+    if (!commandBuffer ||
+        !is_obj(&commandBuffer->h, ObjType::CommandBuffer)) return;
+    if (!pSubpassEndInfo ||
+        pSubpassEndInfo->sType != VK_STRUCTURE_TYPE_SUBPASS_END_INFO) {
+        ICD_ERROR("vkCmdEndRenderPass2: bad or null subpass end info");
+        return;
+    }
+    if (pSubpassEndInfo->pNext) {
+        ICD_ERROR("vkCmdEndRenderPass2: pNext chains are not supported");
+        return;
+    }
+    vkCmdEndRenderPass(commandBuffer);
+}
+
+extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddress(
+    VkDevice device, const VkBufferDeviceAddressInfo* pInfo) {
+    if (!valid_device(device) || !pInfo ||
+        pInfo->sType != VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO) {
+        ICD_ERROR("vkGetBufferOpaqueCaptureAddress: bad device or buffer info");
+        return 0;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pInfo->buffer);
+    if (!is_obj(&b->h, ObjType::Buffer)) {
+        ICD_ERROR("vkGetBufferOpaqueCaptureAddress: invalid buffer handle");
+        return 0;
+    }
+    // Capture replay is not implemented; no opaque capture address exists.
+    return 0;
+}
+
+extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddressKHR(
+    VkDevice device, const VkBufferDeviceAddressInfo* pInfo) {
+    return vkGetBufferOpaqueCaptureAddress(device, pInfo);
+}
+
+extern "C" VKAPI_ATTR uint64_t VKAPI_CALL
+vkGetDeviceMemoryOpaqueCaptureAddress(
+    VkDevice device,
+    const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo) {
+    if (!valid_device(device) || !pInfo ||
+        pInfo->sType !=
+            VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO) {
+        ICD_ERROR("vkGetDeviceMemoryOpaqueCaptureAddress: bad device or "
+                  "memory info");
+        return 0;
+    }
+    VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(pInfo->memory);
+    if (!is_obj(&m->h, ObjType::DeviceMemory)) {
+        ICD_ERROR("vkGetDeviceMemoryOpaqueCaptureAddress: invalid memory "
+                  "handle");
+        return 0;
+    }
+    // Capture replay is not implemented; no opaque capture address exists.
+    return 0;
+}
+
+extern "C" VKAPI_ATTR uint64_t VKAPI_CALL
+vkGetDeviceMemoryOpaqueCaptureAddressKHR(
+    VkDevice device,
+    const VkDeviceMemoryOpaqueCaptureAddressInfo* pInfo) {
+    return vkGetDeviceMemoryOpaqueCaptureAddress(device, pInfo);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
+    VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkPrivateDataSlot* pPrivateDataSlot) {
+    (void)pAllocator;
+    if (pPrivateDataSlot) *pPrivateDataSlot = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pCreateInfo || !pPrivateDataSlot)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_PRIVATE_DATA_SLOT_CREATE_INFO) {
+        ICD_ERROR("vkCreatePrivateDataSlot: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return unsupported("vkCreatePrivateDataSlot");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlot(
+    VkDevice device, VkPrivateDataSlot privateDataSlot,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !privateDataSlot) return;
+    ICD_ERROR("vkDestroyPrivateDataSlot: invalid slot handle (private data "
+              "slots are not supported)");
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t data) {
+    (void)objectType;
+    (void)objectHandle;
+    (void)privateDataSlot;
+    (void)data;
+    if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
+    return unsupported("vkSetPrivateData");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
+    (void)objectType;
+    (void)objectHandle;
+    (void)privateDataSlot;
+    if (pData) *pData = 0;
+    if (!valid_device(device)) return;
+    ICD_ERROR("vkGetPrivateData: private data slots are not supported");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+    VkQueryPool queryPool, uint32_t query) {
+    const VkPipelineStageFlags2 supported =
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    if (stage == 0 || (stage & ~supported) != 0 ||
+        (stage & (stage - 1)) != 0) {
+        ICD_ERROR("vkCmdWriteTimestamp2: stage 0x%llx is not a supported "
+                  "single timestamp stage",
+                  static_cast<unsigned long long>(stage));
+        return;
+    }
+    vkCmdWriteTimestamp(commandBuffer,
+                        static_cast<VkPipelineStageFlagBits>(stage), queryPool,
+                        query);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(
+    VkCommandBuffer commandBuffer, VkBool32 rasterizerDiscardEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetRasterizerDiscardEnable"))
+        return;
+    commandBuffer->active_rasterizer_discard =
+        rasterizerDiscardEnable != VK_FALSE;
+    commandBuffer->has_rasterizer_discard = true;
 }
 
 // ---------------------------------------------------------------------------
