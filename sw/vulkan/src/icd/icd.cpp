@@ -389,6 +389,7 @@ struct LayoutBinding {
 struct VkDescriptorSetLayout_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkDescriptorSetLayoutCreateFlags flags = 0;
     std::vector<LayoutBinding> bindings;
 };
 
@@ -1219,16 +1220,31 @@ bool is_srgb_image_format(VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_SRGB;
 }
 
+// B8G8R8A8_UNORM is supported as an RGBA8 alias: image memory keeps the
+// canonical R,G,B,A byte order used by the ROP/TEX/storage paths, and
+// vkCmdCopyBufferToImage/vkCmdCopyImageToBuffer swap R/B on each row so the
+// external buffer bytes stay in Vulkan's B,G,R,A order.  Commands that only
+// consume/produce semantic colours (clear, render, resolve, sample, image-to-
+// image copy/blit between matching BGRA8 images) need no extra swizzle.
+// Directly mapped linear image memory therefore exposes the canonical internal
+// RGBA8 bytes; use buffer<->image copies for the external BGRA8 order.
+bool is_bgra8_image_format(VkFormat format) {
+    return format == VK_FORMAT_B8G8R8A8_UNORM;
+}
+
 bool is_color_image_format(VkFormat format) {
-    // Legacy 4-byte RGBA8 UNORM: the sampled/storage/transfer path. The ROP
-    // v2 render-target formats are listed by is_color_attachment_format().
-    return format == VK_FORMAT_R8G8B8A8_UNORM;
+    // Legacy 4-byte RGBA8 UNORM (and its BGRA8 alias): the sampled/storage/
+    // transfer path. The ROP v2 render-target formats are listed by
+    // is_color_attachment_format().
+    return format == VK_FORMAT_R8G8B8A8_UNORM ||
+           is_bgra8_image_format(format);
 }
 
 // G6.8: the ROP v2 colour formats a render pass / pipeline can select.
 bool is_color_attachment_format(VkFormat format) {
     switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
         case VK_FORMAT_R8G8B8A8_SRGB:
         case VK_FORMAT_R16G16B16A16_UNORM:
@@ -1513,6 +1529,7 @@ bool is_storage_only_format(VkFormat format) {
 // support bounded storage access.
 bool is_storage_image_format(VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT ||
            is_storage_only_format(format);
@@ -1550,6 +1567,7 @@ bool is_volume_image_format(VkFormat format) {
     if (is_compressed_image_format(format))
         return is_astc_image_format(format) || is_bc_image_format(format);
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT ||
@@ -1617,6 +1635,7 @@ bool rtl_graphics_hiz() {
 // ROP v2 colour-format encoding (hw/src/main/scala/aurora/ROP.scala).
 bool rtl_color_format(VkFormat format, uint32_t* out) {    switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_B8G8R8A8_UNORM:  // canonical RGBA8 storage
             *out = 0;
             return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
@@ -2060,6 +2079,14 @@ void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
             *w0 = static_cast<uint32_t>(srgb_encode_linear(rgba[0])) |
                   (static_cast<uint32_t>(srgb_encode_linear(rgba[1])) << 8) |
                   (static_cast<uint32_t>(srgb_encode_linear(rgba[2])) << 16) |
+                  (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
+            *w1 = 0;
+            break;
+        case VK_FORMAT_B8G8R8A8_UNORM:
+            // Stored in canonical RGBA8 order; buffer transfers swap R/B.
+            *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
+                  (static_cast<uint32_t>(unorm8(rgba[1])) << 8) |
+                  (static_cast<uint32_t>(unorm8(rgba[2])) << 16) |
                   (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
             *w1 = 0;
             break;
@@ -3597,6 +3624,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             bool srgb = false;
             switch (image->info.format) {
                 case VK_FORMAT_R8G8B8A8_UNORM:
+                case VK_FORMAT_B8G8R8A8_UNORM:  // canonical RGBA8 storage
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
                     break;
                 case VK_FORMAT_R8G8B8A8_SRGB:
@@ -3988,7 +4016,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                  static_cast<uint32_t>(b.storage_format));
                     return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (image->info.format != expect_format) {
+            const bool bgra8_alias =
+                b.storage_format ==
+                    aurora::BindingSlot::StorageFormat::Rgba8Unorm &&
+                is_bgra8_image_format(image->info.format);
+            if (image->info.format != expect_format && !bgra8_alias) {
                 *error = std::string("storage image descriptor format "
                                      "mismatch: shader expects ") +
                          expect_name + " but the bound image is format " +
@@ -8375,6 +8407,13 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint64_t image_slice_bytes = image_mip_slice_size(image, mip);
     const uint32_t depth_count = r.imageExtent.depth;
     const uint32_t z_offset = r.imageOffset.z;
+    const bool bgra8 = is_bgra8_image_format(image->info.format);
+    std::vector<uint8_t> bgra_row;
+    if (bgra8) bgra_row.resize(static_cast<size_t>(row_bytes));
+    auto swap_rb_row = [](uint8_t* row, size_t bytes) {
+        for (size_t i = 0; i + 3 < bytes; i += 4)
+            std::swap(row[i], row[i + 2]);
+    };
     for (uint32_t layer = 0; layer < layer_count; ++layer) {
         const uint64_t mip_base =
             image_subresource_offset(image, base_layer + layer, mip);
@@ -8400,12 +8439,31 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                                static_cast<uint64_t>(r.imageOffset.x) * bpp);
                 const uint64_t buf_off = slice_buf + y * buffer_row_bytes;
                 if (image_to_buffer) {
+                    const uint8_t* src_row = pixels + img_off;
+                    if (bgra8) {
+                        std::memcpy(bgra_row.data(), src_row,
+                                    static_cast<size_t>(row_bytes));
+                        swap_rb_row(bgra_row.data(),
+                                    static_cast<size_t>(row_bytes));
+                        src_row = bgra_row.data();
+                    }
                     if (!device->memory.write(
-                            buffer->device_address + buf_off,
-                            pixels + img_off, row_bytes, &err)) {
+                            buffer->device_address + buf_off, src_row,
+                            row_bytes, &err)) {
                         *error = "image copy: " + err;
                         return VK_ERROR_DEVICE_LOST;
                     }
+                } else if (bgra8) {
+                    if (!device->memory.read(
+                            buffer->device_address + buf_off,
+                            bgra_row.data(), row_bytes, &err)) {
+                        *error = "image copy: " + err;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                    swap_rb_row(bgra_row.data(),
+                                static_cast<size_t>(row_bytes));
+                    std::memcpy(pixels + img_off, bgra_row.data(),
+                                static_cast<size_t>(row_bytes));
                 } else {
                     if (!device->memory.read(
                             buffer->device_address + buf_off,
@@ -14341,7 +14399,8 @@ static VkResult create_render_pass_impl(
             }
             const VkAttachmentDescription& ia =
                 pCreateInfo->pAttachments[ir.attachment];
-            if (ia.format != VK_FORMAT_R8G8B8A8_UNORM ||
+            if ((ia.format != VK_FORMAT_R8G8B8A8_UNORM &&
+                 ia.format != VK_FORMAT_B8G8R8A8_UNORM) ||
                 ia.samples != VK_SAMPLE_COUNT_1_BIT) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u input attachment %u "
                           "must be a 1x RGBA8_UNORM colour attachment "
@@ -15257,9 +15316,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         ICD_ERROR("vkCreateDescriptorSetLayout: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->flags != 0) {
+    if ((pCreateInfo->flags &
+         ~VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0) {
         ICD_ERROR("vkCreateDescriptorSetLayout: layout create flags 0x%x are "
-                  "not supported", static_cast<unsigned>(pCreateInfo->flags));
+                  "not supported (only "
+                  "UPDATE_AFTER_BIND_POOL_BIT 0x2 is accepted)",
+                  static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->bindingCount > 0 && !pCreateInfo->pBindings) {
@@ -15296,6 +15358,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     VkDescriptorSetLayout_T* l = new_obj<VkDescriptorSetLayout_T>();
     l->h.type = ObjType::DescriptorSetLayout;
     l->device = reinterpret_cast<VkDevice_T*>(device);
+    l->flags = pCreateInfo->flags;
     uint32_t highest_binding = 0;
     for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i)
         highest_binding = std::max(highest_binding, pCreateInfo->pBindings[i].binding);
@@ -15846,7 +15909,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                     // SHADER_READ_ONLY_OPTIMAL layout.
                     if (v->view_type != VK_IMAGE_VIEW_TYPE_2D ||
                         v->image->info.arrayLayers != 1 ||
-                        v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM ||
+                        (v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM &&
+                         v->image->info.format !=
+                             VK_FORMAT_B8G8R8A8_UNORM) ||
                         v->image->info.mipLevels != 1 ||
                         v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
                         ICD_ERROR("vkUpdateDescriptorSets: INPUT_ATTACHMENT "
@@ -19639,15 +19704,18 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
 
 bool blit_format_supported(VkFormat format, VkFilter filter) {
     if (format != VK_FORMAT_R8G8B8A8_UNORM &&
+        format != VK_FORMAT_B8G8R8A8_UNORM &&
         format != VK_FORMAT_R8G8B8A8_SRGB &&
         format != VK_FORMAT_R8G8B8A8_UINT &&
         format != VK_FORMAT_R8G8B8A8_SINT)
         return false;
     if (filter == VK_FILTER_NEAREST) return true;
     // Linear filtering is defined only for the 8-bit normalized colour
-    // format; sRGB needs decode/encode and integer formats cannot filter.
+    // formats (RGBA8 and its canonical-storage BGRA8 alias); sRGB needs
+    // decode/encode and integer formats cannot filter.
     return filter == VK_FILTER_LINEAR &&
-           format == VK_FORMAT_R8G8B8A8_UNORM;
+           (format == VK_FORMAT_R8G8B8A8_UNORM ||
+            format == VK_FORMAT_B8G8R8A8_UNORM);
 }
 
 bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,

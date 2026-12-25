@@ -150,6 +150,50 @@ bool test_device_and_queries(Ctx& ctx) {
         EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
                    (fp.linearTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT),
                "supported RGBA8 format reports attachment/storage features");
+        vkGetPhysicalDeviceFormatProperties(ctx.phys,
+                                            VK_FORMAT_B8G8R8A8_UNORM, &fp);
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT),
+               "BGRA8 alias reports the same colour/sampled/transfer/storage "
+               "features as RGBA8");
+        EXPECT(fp.linearTilingFeatures == fp.optimalTilingFeatures,
+               "BGRA8 alias linear/optimal features match");
+        vkGetPhysicalDeviceFormatProperties(ctx.phys,
+                                            VK_FORMAT_B8G8R8A8_SRGB, &fp);
+        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+                   fp.bufferFeatures == 0,
+               "unsupported BGRA8_SRGB still reports zero features");
+        VkImageFormatProperties bgra_ifp{};
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                0, &bgra_ifp),
+            VK_SUCCESS, "BGRA8 alias colour/sampled/transfer query accepted");
+        EXPECT(bgra_ifp.maxExtent.width >= 4096 &&
+                   bgra_ifp.maxExtent.height >= 4096,
+               "BGRA8 alias reports the RGBA8 extent limits");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                ctx.phys, VK_FORMAT_B8G8R8A8_SRGB, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &bgra_ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "BGRA8_SRGB format query still rejected");
         VkImageFormatProperties ifp{};
         EXPECT_RESULT(
             vkGetPhysicalDeviceImageFormatProperties(
@@ -527,7 +571,24 @@ bool test_layout_descriptors(Ctx& ctx) {
         s.flags = 1;
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "descriptor layout flags rejected");
+                      "unsupported descriptor layout flag 0x1 rejected");
+        s = sli;
+        s.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_SUCCESS,
+                      "descriptor layout UPDATE_AFTER_BIND_POOL flag 0x2 "
+                      "accepted");
+        if (l) {
+            vkDestroyDescriptorSetLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
+        s = sli;
+        s.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
+                  static_cast<VkDescriptorSetLayoutCreateFlags>(0x1);
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "descriptor layout unsupported flag combination "
+                      "rejected");
         s = sli;
         s.pNext = reinterpret_cast<const void*>(&sli);
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
@@ -1014,6 +1075,27 @@ bool test_pipelines(Ctx& ctx) {
         vkDestroyPipeline(ctx.device, gpipe, nullptr);
         gpipe = VK_NULL_HANDLE;
     }
+    {
+        VkFormat bgra_fmt = VK_FORMAT_B8G8R8A8_UNORM;
+        VkPipelineRenderingCreateInfo bpri = pri;
+        bpri.pColorAttachmentFormats = &bgra_fmt;
+        VkGraphicsPipelineCreateInfo bgpi = gpi;
+        bgpi.pNext = &bpri;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &bgpi, nullptr, &gpipe),
+                      VK_SUCCESS, "BGRA8 alias colour attachment pipeline "
+                                  "accepted");
+        if (gpipe) {
+            vkDestroyPipeline(ctx.device, gpipe, nullptr);
+            gpipe = VK_NULL_HANDLE;
+        }
+        VkFormat bgra_srgb = VK_FORMAT_B8G8R8A8_SRGB;
+        bpri.pColorAttachmentFormats = &bgra_srgb;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &bgpi, nullptr, &gpipe),
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "BGRA8_SRGB colour attachment pipeline still rejected");
+    }
     auto expect_gfx_reject = [&](VkGraphicsPipelineCreateInfo& c,
                                  VkResult want, const char* msg) {
         VkPipeline p = VK_NULL_HANDLE;
@@ -1276,6 +1358,402 @@ bool test_pipelines(Ctx& ctx) {
     return true;
 }
 
+
+bool test_bgra8_alias_rendering_and_transfers(Ctx& ctx) {
+    const uint32_t kSize = 4;
+    VkImage img = VK_NULL_HANDLE;
+    VkDeviceMemory img_mem = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkBuffer vbuf = VK_NULL_HANDLE, sbuf = VK_NULL_HANDLE;
+    VkDeviceMemory vmem = VK_NULL_HANDLE, smem = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    bool ok = true;
+
+    // Negative: the unimplemented BGRA8 sRGB token stays rejected.
+    {
+        VkImageCreateInfo bad{};
+        bad.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        bad.imageType = VK_IMAGE_TYPE_2D;
+        bad.format = VK_FORMAT_B8G8R8A8_SRGB;
+        bad.extent = {kSize, kSize, 1};
+        bad.mipLevels = 1;
+        bad.arrayLayers = 1;
+        bad.samples = VK_SAMPLE_COUNT_1_BIT;
+        bad.tiling = VK_IMAGE_TILING_LINEAR;
+        bad.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        bad.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkImage bad_img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &bad, nullptr, &bad_img),
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "BGRA8_SRGB image creation still rejected");
+        if (bad_img) vkDestroyImage(ctx.device, bad_img, nullptr);
+    }
+
+    auto alloc_bind_image = [&](VkImage image, VkDeviceMemory* mem) -> bool {
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, image, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &ai, nullptr, mem) != VK_SUCCESS)
+            return false;
+        return vkBindImageMemory(ctx.device, image, *mem, 0) == VK_SUCCESS;
+    };
+    auto alloc_bind_buffer = [&](VkBuffer buffer, VkDeviceMemory* mem,
+                                 bool map, void** mapped) -> bool {
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, buffer, &req);
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &ai, nullptr, mem) != VK_SUCCESS)
+            return false;
+        if (vkBindBufferMemory(ctx.device, buffer, *mem, 0) != VK_SUCCESS)
+            return false;
+        if (map) {
+            void* p = nullptr;
+            if (vkMapMemory(ctx.device, *mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+                VK_SUCCESS)
+                return false;
+            *mapped = p;
+        }
+        return true;
+    };
+
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+    ici.extent = {kSize, kSize, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_STORAGE_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    EXPECT_RESULT(vkCreateImage(ctx.device, &ici, nullptr, &img), VK_SUCCESS,
+                  "BGRA8 alias image creation accepted with colour/sampled/"
+                  "transfer/storage usage");
+    if (img) ok = alloc_bind_image(img, &img_mem) && ok;
+
+    VkImageViewCreateInfo vci{};
+    vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vci.image = img;
+    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vci.format = VK_FORMAT_B8G8R8A8_UNORM;
+    vci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    EXPECT_RESULT(vkCreateImageView(ctx.device, &vci, nullptr, &view),
+                  VK_SUCCESS, "BGRA8 alias image view created");
+
+    // Render pass: BGRA8 accepted, BGRA8_SRGB still rejected.
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_B8G8R8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &cref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    EXPECT_RESULT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp),
+                  VK_SUCCESS, "BGRA8 alias colour attachment render pass "
+                  "accepted");
+    {
+        VkAttachmentDescription bad = att;
+        bad.format = VK_FORMAT_B8G8R8A8_SRGB;
+        VkRenderPass bad_rp = VK_NULL_HANDLE;
+        VkRenderPassCreateInfo bad_rpi = rpi;
+        bad_rpi.pAttachments = &bad;
+        EXPECT_RESULT(vkCreateRenderPass(ctx.device, &bad_rpi, nullptr,
+                                         &bad_rp),
+                      VK_ERROR_FORMAT_NOT_SUPPORTED,
+                      "BGRA8_SRGB render pass still rejected");
+        if (bad_rp) vkDestroyRenderPass(ctx.device, bad_rp, nullptr);
+    }
+    if (rp) {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &view;
+        fbi.width = kSize;
+        fbi.height = kSize;
+        fbi.layers = 1;
+        EXPECT_RESULT(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb),
+                      VK_SUCCESS, "BGRA8 alias framebuffer created");
+    }
+
+    VkShaderModule vs = load_shader(ctx, "depth_tri.vert.spv");
+    VkShaderModule fs = load_shader(ctx, "depth_tri.frag.spv");
+    if (!vs || !fs) ok = false;
+
+    // Vertex buffer: full-screen quad, colour (0.25, 0.5, 0.75).
+    const float verts[6][6] = {
+        {-1.0f, -1.0f, 0.0f, 0.25f, 0.5f, 0.75f},
+        {1.0f, -1.0f, 0.0f, 0.25f, 0.5f, 0.75f},
+        {1.0f, 1.0f, 0.0f, 0.25f, 0.5f, 0.75f},
+        {-1.0f, -1.0f, 0.0f, 0.25f, 0.5f, 0.75f},
+        {1.0f, 1.0f, 0.0f, 0.25f, 0.5f, 0.75f},
+        {-1.0f, 1.0f, 0.0f, 0.25f, 0.5f, 0.75f}};
+    void* vmapped = nullptr;
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = sizeof verts;
+        bci.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &bci, nullptr, &vbuf),
+                      VK_SUCCESS, "BGRA8 test vertex buffer created");
+        if (vbuf) {
+            ok = alloc_bind_buffer(vbuf, &vmem, true, &vmapped) && ok;
+            if (vmapped) std::memcpy(vmapped, verts, sizeof verts);
+        }
+    }
+    void* smapped = nullptr;
+    const VkDeviceSize kStageBytes = kSize * kSize * 4;
+    {
+        VkBufferCreateInfo bci{};
+        bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bci.size = kStageBytes;
+        bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &bci, nullptr, &sbuf),
+                      VK_SUCCESS, "BGRA8 test staging buffer created");
+        if (sbuf) ok = alloc_bind_buffer(sbuf, &smem, true, &smapped) && ok;
+    }
+
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout),
+                  VK_SUCCESS, "BGRA8 test pipeline layout created");
+
+    if (layout && rp && fs && vs) {
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkVertexInputBindingDescription vbind{0, 24,
+                                              VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription vattr[2] = {
+            {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12}};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &vbind;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = vattr;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, static_cast<float>(kSize),
+                      static_cast<float>(kSize), 0, 1};
+        VkRect2D sc{{0, 0}, {kSize, kSize}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkGraphicsPipelineCreateInfo gpi{};
+        gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gpi.stageCount = 2;
+        gpi.pStages = stages;
+        gpi.pVertexInputState = &vis;
+        gpi.pInputAssemblyState = &ias;
+        gpi.pViewportState = &vps;
+        gpi.pRasterizationState = &rs;
+        gpi.pMultisampleState = &ms;
+        gpi.pColorBlendState = &cbs;
+        gpi.layout = layout;
+        gpi.renderPass = rp;
+        gpi.subpass = 0;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &gpi, nullptr, &pipe),
+                      VK_SUCCESS, "BGRA8 alias render-pass pipeline created");
+    }
+
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = 0;
+    EXPECT_RESULT(vkCreateCommandPool(ctx.device, &cpci, nullptr, &pool),
+                  VK_SUCCESS, "BGRA8 test command pool created");
+    if (pool) {
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &ai, &cb),
+                      VK_SUCCESS, "BGRA8 test command buffer allocated");
+    }
+
+    auto submit = [&]() -> bool {
+        EXPECT_RESULT(vkEndCommandBuffer(cb), VK_SUCCESS,
+                      "BGRA8 test end command buffer");
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        EXPECT_RESULT(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE),
+                      VK_SUCCESS, "BGRA8 test submit");
+        return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+    };
+    auto begin = [&]() -> bool {
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        return vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+    };
+
+    if (cb && pipe && fb && vbuf && sbuf && smapped) {
+        // Draw into the BGRA8 attachment, then read back through a buffer.
+        ok = begin() && ok;
+        VkClearValue clear{};
+        clear.color.float32[0] = 0.0f;
+        clear.color.float32[1] = 0.0f;
+        clear.color.float32[2] = 0.0f;
+        clear.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kSize, kSize}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(cb, 0, 1, &vbuf, &off);
+        vkCmdDraw(cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(cb);
+        VkBufferImageCopy region{};
+        region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        region.imageSubresource.layerCount = 1;
+        region.imageExtent = {kSize, kSize, 1};
+        vkCmdCopyImageToBuffer(cb, img,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sbuf, 1,
+                               &region);
+        ok = submit() && ok;
+        const uint8_t expected[4] = {191, 128, 64, 255};  // B,G,R,A
+        bool pixels_ok = true;
+        const uint8_t* got = static_cast<const uint8_t*>(smapped);
+        for (uint32_t i = 0; i < kSize * kSize; ++i)
+            for (uint32_t c = 0; c < 4; ++c)
+                if (got[i * 4 + c] != expected[c]) pixels_ok = false;
+        EXPECT(pixels_ok,
+               "BGRA8 render target readback has B,G,R,A channel order "
+               "(B=191,G=128,R=64,A=255)");
+        ok = pixels_ok && ok;
+
+        // Clear with semantic RGBA (0, 0.5, 1, 1) -> BGRA bytes [255,128,0,255].
+        ok = begin() && ok;
+        VkClearColorValue cc{};
+        cc.float32[0] = 0.0f;
+        cc.float32[1] = 0.5f;
+        cc.float32[2] = 1.0f;
+        cc.float32[3] = 1.0f;
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdClearColorImage(cb, img, VK_IMAGE_LAYOUT_GENERAL, &cc, 1,
+                             &range);
+        vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, sbuf, 1,
+                               &region);
+        ok = submit() && ok;
+        const uint8_t clear_expected[4] = {255, 128, 0, 255};
+        pixels_ok = true;
+        for (uint32_t i = 0; i < kSize * kSize; ++i)
+            for (uint32_t c = 0; c < 4; ++c)
+                if (got[i * 4 + c] != clear_expected[c]) pixels_ok = false;
+        EXPECT(pixels_ok,
+               "BGRA8 clear/readback swaps R/B to B,G,R,A order");
+        ok = pixels_ok && ok;
+
+        // Buffer -> BGRA image -> buffer roundtrip preserves B,G,R,A bytes.
+        uint8_t pattern[kSize * kSize * 4];
+        for (uint32_t i = 0; i < kSize * kSize; ++i) {
+            pattern[i * 4 + 0] = static_cast<uint8_t>(i * 4 + 3);   // B
+            pattern[i * 4 + 1] = static_cast<uint8_t>(i * 4 + 2);   // G
+            pattern[i * 4 + 2] = static_cast<uint8_t>(i * 4 + 1);   // R
+            pattern[i * 4 + 3] = static_cast<uint8_t>(i * 4 + 0);   // A
+        }
+        std::memcpy(smapped, pattern, sizeof pattern);
+        ok = begin() && ok;
+        vkCmdCopyBufferToImage(cb, sbuf, img, VK_IMAGE_LAYOUT_GENERAL, 1,
+                               &region);
+        vkCmdCopyImageToBuffer(cb, img, VK_IMAGE_LAYOUT_GENERAL, sbuf, 1,
+                               &region);
+        ok = submit() && ok;
+        EXPECT(std::memcmp(got, pattern, sizeof pattern) == 0,
+               "BGRA8 buffer<->image roundtrip preserves external BGRA bytes");
+        ok = (std::memcmp(got, pattern, sizeof pattern) == 0) && ok;
+    }
+
+    if (pool) vkDestroyCommandPool(ctx.device, pool, nullptr);
+    if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    if (view) vkDestroyImageView(ctx.device, view, nullptr);
+    if (img) vkDestroyImage(ctx.device, img, nullptr);
+    if (img_mem) vkFreeMemory(ctx.device, img_mem, nullptr);
+    if (vmem) vkUnmapMemory(ctx.device, vmem);
+    if (smem) vkUnmapMemory(ctx.device, smem);
+    if (vbuf) vkDestroyBuffer(ctx.device, vbuf, nullptr);
+    if (vmem) vkFreeMemory(ctx.device, vmem, nullptr);
+    if (sbuf) vkDestroyBuffer(ctx.device, sbuf, nullptr);
+    if (smem) vkFreeMemory(ctx.device, smem, nullptr);
+    if (vs) vkDestroyShaderModule(ctx.device, vs, nullptr);
+    if (fs) vkDestroyShaderModule(ctx.device, fs, nullptr);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -1286,6 +1764,7 @@ int main() {
     ok = test_buffer_image_sampler(ctx) && ok;
     ok = test_layout_descriptors(ctx) && ok;
     ok = test_pipelines(ctx) && ok;
+    ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {
