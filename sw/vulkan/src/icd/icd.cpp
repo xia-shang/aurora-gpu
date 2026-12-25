@@ -772,6 +772,9 @@ struct Cmd {
     VkEvent_T* event = nullptr;
     // G6.9g render-pass secondary command buffers executed in order.
     std::vector<VkCommandBuffer_T*> secondary_cmds;
+    // Execution of a non-rendering (sync-only) secondary outside any render
+    // pass or dynamic rendering (event set/reset/wait and barriers).
+    bool non_rendering_execute = false;
 };
 
 struct VkCommandBuffer_T {
@@ -791,6 +794,11 @@ struct VkCommandBuffer_T {
     // VkCommandBufferInheritanceRenderingInfo.  The flags are the inherited
     // VkRenderingInfo flags with the contents bit excluded.
     bool inherited_dynamic_rendering = false;
+    // Non-rendering secondary: renderPass == VK_NULL_HANDLE, no
+    // VkCommandBufferInheritanceRenderingInfo and no RENDER_PASS_CONTINUE
+    // usage.  Bounded to synchronization commands executed outside a render
+    // pass (vkCmdSetEvent/ResetEvent/WaitEvents/PipelineBarrier).
+    bool inherited_non_rendering = false;
     VkRenderingFlags inherited_rendering_flags = 0;
     std::vector<VkFormat> inherited_color_formats;
     VkFormat inherited_depth_format = VK_FORMAT_UNDEFINED;
@@ -949,6 +957,7 @@ struct VkEvent_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     bool signaled = false;
+    bool device_only = false;
 };
 
 // A query pool is a device-memory array of 64-bit results. Timestamp pools
@@ -11191,6 +11200,60 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             case Cmd::Kind::ExecuteCommands: {
                 if (cond_skip) break;
+                if (c.non_rendering_execute) {
+                    if (exec_render_pass || exec_dynamic_rendering) {
+                        *error = "vkCmdExecuteCommands: a non-rendering "
+                                 "secondary was recorded for execution outside "
+                                 "a render pass";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                        if (!sec ||
+                            !is_obj(&sec->h, ObjType::CommandBuffer) ||
+                            !sec->is_secondary || sec->recording ||
+                            !sec->executable) {
+                            *error = "vkCmdExecuteCommands: a non-rendering "
+                                     "secondary command buffer was destroyed "
+                                     "or re-recorded before submission";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (sec->device != device ||
+                            !sec->inherited_non_rendering) {
+                            *error = "vkCmdExecuteCommands: non-rendering "
+                                     "secondary command buffer device or "
+                                     "inheritance mismatch";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        for (const Cmd& sc : sec->cmds) {
+                            switch (sc.kind) {
+                                case Cmd::Kind::Barrier: {
+                                    std::atomic_thread_fence(
+                                        std::memory_order_seq_cst);
+                                    const uint64_t start = gpu_start();
+                                    gpu_event("Barrier", start,
+                                              aurora::trace::Args());
+                                    break;
+                                }
+                                case Cmd::Kind::SetEvent:
+                                    if (sc.event &&
+                                        is_obj(&sc.event->h, ObjType::Event))
+                                        sc.event->signaled = true;
+                                    break;
+                                case Cmd::Kind::ResetEvent:
+                                    if (sc.event &&
+                                        is_obj(&sc.event->h, ObjType::Event))
+                                        sc.event->signaled = false;
+                                    break;
+                                default:
+                                    *error = "vkCmdExecuteCommands: "
+                                             "non-rendering secondary contains "
+                                             "an unsupported command";
+                                    return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                        }
+                    }
+                    break;
+                }
                 if (c.dynamic_rendering) {
                     if (!exec_dynamic_rendering) {
                         *error = "vkCmdExecuteCommands: no active dynamic "
@@ -13846,13 +13909,10 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                           wait ? "wait" : "signal");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-        } else if (info.value != 0) {
-            ICD_ERROR("vkQueueSubmit2: binary semaphore %s has implicit value "
-                      "0 but %llu was supplied",
-                      wait ? "wait" : "signal",
-                      static_cast<unsigned long long>(info.value));
-            return VK_ERROR_INITIALIZATION_FAILED;
         }
+        // VkSemaphoreSubmitInfo::value is ignored for binary semaphores.  CTS
+        // reuses one submit-info helper with a nonzero timeline value for
+        // binary semaphores, so accept and ignore it instead of rejecting.
         return VK_SUCCESS;
     };
 
@@ -19105,6 +19165,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     uint32_t inherited_subpass = 0;
     VkFramebuffer_T* inherited_fb = nullptr;
     bool inherited_dynamic = false;
+    bool inherited_non_rendering = false;
     VkRenderingFlags inherited_render_flags = 0;
     std::vector<VkFormat> inherited_color_formats;
     VkFormat inherited_depth_format = VK_FORMAT_UNDEFINED;
@@ -19259,12 +19320,29 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                 }
             }
             if (!iri) {
-                ICD_ERROR("vkBeginCommandBuffer: dynamic-rendering secondary "
-                          "inheritance requires "
-                          "VkCommandBufferInheritanceRenderingInfo in the "
-                          "pNext chain");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
+                // A secondary command buffer with no render pass, no
+                // VkCommandBufferInheritanceRenderingInfo and without
+                // RENDER_PASS_CONTINUE is a non-rendering secondary that may
+                // record synchronization commands executed outside a render
+                // pass (Vulkan 1.3 secondary command buffer rules).  Keep the
+                // dynamic-rendering inheritance requirement loud when the
+                // caller marks the buffer as RENDER_PASS_CONTINUE.
+                if ((pBeginInfo->flags &
+                     VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT) != 0) {
+                    ICD_ERROR("vkBeginCommandBuffer: dynamic-rendering "
+                              "secondary inheritance requires "
+                              "VkCommandBufferInheritanceRenderingInfo in "
+                              "the pNext chain");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (inherited_conditional) {
+                    ICD_ERROR("vkBeginCommandBuffer: a non-rendering "
+                              "secondary cannot inherit conditional "
+                              "rendering state");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                inherited_non_rendering = true;
+            } else {
             if (iri->flags != 0) {
                 ICD_ERROR("vkBeginCommandBuffer: unsupported dynamic "
                           "rendering inheritance flags 0x%x (suspend/resume, "
@@ -19351,6 +19429,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
             }
             inherited_samples = iri->rasterizationSamples;
             inherited_dynamic = true;
+            }
         }
     }
     cb->recording = true;
@@ -19378,6 +19457,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->inherited_subpass = inherited_subpass;
     cb->inherited_framebuffer = inherited_fb;
     cb->inherited_dynamic_rendering = inherited_dynamic;
+    cb->inherited_non_rendering = inherited_non_rendering;
     cb->inherited_rendering_flags = inherited_render_flags;
     cb->inherited_color_formats = std::move(inherited_color_formats);
     cb->inherited_depth_format = inherited_depth_format;
@@ -19644,6 +19724,20 @@ bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
         ICD_ERROR("%s: secondary command buffers support only graphics-state "
                   "binds and draws inside an inherited render pass or "
                   "dynamic-rendering inheritance", what);
+        return true;
+    }
+    return false;
+}
+
+// Synchronization commands are the bounded command set for a non-rendering
+// secondary command buffer (renderPass null, no inheritance rendering info).
+// Other secondary forms still reject them loudly.
+bool reject_sync_secondary_command(VkCommandBuffer cb, const char* what) {
+    VkCommandBuffer_T* c = cb;
+    if (c && c->is_secondary && !c->inherited_non_rendering) {
+        ICD_ERROR("%s: synchronization commands in a secondary command buffer "
+                  "require a non-rendering secondary (no render pass and no "
+                  "inheritance rendering info)", what);
         return true;
     }
     return false;
@@ -22025,12 +22119,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                   "command buffer is not supported");
         return;
     }
-    if (!cb->active_render_pass && !cb->active_dynamic_rendering) {
-        ICD_ERROR("vkCmdExecuteCommands: an active render pass or dynamic "
-                  "rendering is required");
-        return;
-    }
-    if (!cb->active_secondary_contents) {
+    const bool non_rendering_execute =
+        !cb->active_render_pass && !cb->active_dynamic_rendering;
+    if (!non_rendering_execute && !cb->active_secondary_contents) {
         if (cb->active_dynamic_rendering) {
             ICD_ERROR("vkCmdExecuteCommands: the active dynamic rendering was "
                       "begun without "
@@ -22195,6 +22286,27 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                       cb->active_conditional ? 1 : 0);
             return;
         }
+        if (non_rendering_execute) {
+            if (!sec->inherited_non_rendering) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "was not recorded as a non-rendering secondary "
+                          "(renderPass must be VK_NULL_HANDLE and no "
+                          "inheritance rendering info)", i);
+                return;
+            }
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind != Cmd::Kind::Barrier &&
+                    sc.kind != Cmd::Kind::SetEvent &&
+                    sc.kind != Cmd::Kind::ResetEvent) {
+                    ICD_ERROR("vkCmdExecuteCommands: non-rendering secondary "
+                              "command buffer %u contains a command outside "
+                              "the synchronization subset", i);
+                    return;
+                }
+            }
+            secondary.push_back(sec);
+            continue;
+        }
         if (cb->active_dynamic_rendering) {
             if (!validate_dynamic_secondary(sec, i)) return;
         } else {
@@ -22240,6 +22352,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
     }
     Cmd c;
     c.kind = Cmd::Kind::ExecuteCommands;
+    c.non_rendering_execute = non_rendering_execute;
     c.has_render_area = cb->active_render_area_valid;
     c.render_area = cb->active_render_area;
     if (cb->active_dynamic_rendering) {
@@ -24659,7 +24772,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             .num("bufferMemoryBarrierCount", bufferMemoryBarrierCount)
             .num("imageMemoryBarrierCount", imageMemoryBarrierCount));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdPipelineBarrier")) return;
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier")) return;
     (void)srcStageMask;
     (void)dstStageMask;
     (void)dependencyFlags;
@@ -24782,7 +24895,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                  pDependencyInfo ? pDependencyInfo->imageMemoryBarrierCount
                                 : 0));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdPipelineBarrier2")) return;
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier2")) return;
     if (!pDependencyInfo) {
         ICD_ERROR("vkCmdPipelineBarrier2: null pDependencyInfo");
         return;
@@ -24894,7 +25007,7 @@ namespace {
 VkEvent_T* validate_event_for_command(VkCommandBuffer commandBuffer,
                                       VkEvent event, const char* who) {
     if (!check_recording(commandBuffer, who)) return nullptr;
-    if (reject_secondary_command(commandBuffer, who)) return nullptr;
+    if (reject_sync_secondary_command(commandBuffer, who)) return nullptr;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
     if (!is_obj(&e->h, ObjType::Event) ||
         e->device != reinterpret_cast<VkDevice_T*>(commandBuffer->device)) {
@@ -24991,10 +25104,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(
         return;
     }
     if (!check_recording(commandBuffer, "vkCmdWaitEvents2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdWaitEvents2")) return;
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdWaitEvents2")) return;
     for (uint32_t i = 0; i < eventCount; ++i) {
         VkEvent_T* e = reinterpret_cast<VkEvent_T*>(pEvents[i]);
-        if (!is_obj(&e->h, ObjType::Event)) {
+        if (!is_obj(&e->h, ObjType::Event) ||
+            e->device != reinterpret_cast<VkDevice_T*>(commandBuffer->device)) {
             ICD_ERROR("vkCmdWaitEvents2: invalid event handle");
             return;
         }
@@ -25293,13 +25407,17 @@ vkCreateEvent(VkDevice device, const VkEventCreateInfo* pCreateInfo,
     if (!valid_device(device) || !pCreateInfo || !pEvent)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
-        pCreateInfo->pNext || pCreateInfo->flags != 0) {
+        pCreateInfo->pNext ||
+        (pCreateInfo->flags &
+         ~VK_EVENT_CREATE_DEVICE_ONLY_BIT) != 0) {
         ICD_ERROR("vkCreateEvent: bad sType/flags/pNext");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkEvent_T* e = new_obj<VkEvent_T>();
     e->h.type = ObjType::Event;
     e->device = reinterpret_cast<VkDevice_T*>(device);
+    e->device_only =
+        (pCreateInfo->flags & VK_EVENT_CREATE_DEVICE_ONLY_BIT) != 0;
     *pEvent = reinterpret_cast<VkEvent>(e);
     return VK_SUCCESS;
 }
@@ -25318,6 +25436,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice device,
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
     if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (e->device_only) {
+        ICD_ERROR("vkGetEventStatus: a device-only event has no host status");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     return e->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
 }
 
@@ -25325,7 +25447,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device,
                                                       VkEvent event) {
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
-    if (is_obj(&e->h, ObjType::Event)) e->signaled = true;
+    if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (e->device_only) {
+        ICD_ERROR("vkSetEvent: a device-only event cannot be set from the host");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    e->signaled = true;
     return VK_SUCCESS;
 }
 
@@ -25333,7 +25460,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice device,
                                                         VkEvent event) {
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
-    if (is_obj(&e->h, ObjType::Event)) e->signaled = false;
+    if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (e->device_only) {
+        ICD_ERROR("vkResetEvent: a device-only event cannot be reset from the "
+                  "host");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    e->signaled = false;
     return VK_SUCCESS;
 }
 

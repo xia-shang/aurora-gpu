@@ -766,10 +766,16 @@ bool test_buffer_image_sampler(Ctx& ctx) {
         VkEventCreateInfo eci{};
         eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
         VkEvent event = VK_NULL_HANDLE;
-        eci.flags = static_cast<VkEventCreateFlags>(1);
+        eci.flags = static_cast<VkEventCreateFlags>(0x2);
         EXPECT_RESULT(vkCreateEvent(ctx.device, &eci, nullptr, &event),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "event flags rejected");
+                      "event unknown flags rejected");
+        eci.flags = VK_EVENT_CREATE_DEVICE_ONLY_BIT;
+        EXPECT_RESULT(vkCreateEvent(ctx.device, &eci, nullptr, &event),
+                      VK_SUCCESS,
+                      "device-only event flag accepted");
+        if (event != VK_NULL_HANDLE)
+            vkDestroyEvent(ctx.device, event, nullptr);
         VkQueryPoolCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
         qci.queryType = VK_QUERY_TYPE_OCCLUSION;

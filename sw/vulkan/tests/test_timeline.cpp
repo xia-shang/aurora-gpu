@@ -581,10 +581,114 @@ int main(int argc, char** argv) {
         s.pWaitSemaphoreInfos = nullptr;
         s.signalSemaphoreInfoCount = 1;
         s.pSignalSemaphoreInfos = &binary_info;
-        EXPECT_ERROR(vkQueueSubmit2(queue, 1, &s, VK_NULL_HANDLE),
-                     "submit2 binary semaphores must carry value 0");
+        VK_CHECK(vkQueueSubmit2(queue, 1, &s, VK_NULL_HANDLE));
         EXPECT(counter(dev, semA) == 70,
-               "rejected submit2 calls did not signal");
+               "binary submit2 signal does not affect timeline semaphores");
+
+        // VkSemaphoreSubmitInfo::value is ignored for binary semaphores; a
+        // reused timeline helper may carry a nonzero value (CTS does this).
+        VkSemaphoreSubmitInfo binary_wait{};
+        binary_wait.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+        binary_wait.semaphore = bin;
+        binary_wait.value = 123;
+        binary_wait.stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        VkSubmitInfo2 w{};
+        w.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+        w.waitSemaphoreInfoCount = 1;
+        w.pWaitSemaphoreInfos = &binary_wait;
+        VK_CHECK(vkQueueSubmit2(queue, 1, &w, VK_NULL_HANDLE));
+    }
+
+    // ---- events: host vs device-only and non-rendering secondary sync ---
+    {
+        VkEventCreateInfo eci{};
+        eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VkEvent ev = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateEvent(dev, &eci, nullptr, &ev));
+        EXPECT(ev != VK_NULL_HANDLE, "regular event created");
+        if (ev) {
+            EXPECT(vkGetEventStatus(dev, ev) == VK_EVENT_RESET,
+                   "event starts reset");
+            VK_CHECK(vkSetEvent(dev, ev));
+            EXPECT(vkGetEventStatus(dev, ev) == VK_EVENT_SET,
+                   "host set event works");
+            VK_CHECK(vkResetEvent(dev, ev));
+            EXPECT(vkGetEventStatus(dev, ev) == VK_EVENT_RESET,
+                   "host reset event works");
+        }
+
+        VkEventCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        dci.flags = VK_EVENT_CREATE_DEVICE_ONLY_BIT;
+        VkEvent dev_ev = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateEvent(dev, &dci, nullptr, &dev_ev));
+        EXPECT(dev_ev != VK_NULL_HANDLE,
+               "device-only event create flag accepted");
+        if (dev_ev) {
+            EXPECT_ERROR(vkGetEventStatus(dev, dev_ev),
+                         "device-only event rejects host status query");
+            EXPECT_ERROR(vkSetEvent(dev, dev_ev),
+                         "device-only event rejects host set");
+            EXPECT_ERROR(vkResetEvent(dev, dev_ev),
+                         "device-only event rejects host reset");
+        }
+
+        // Non-rendering secondary command buffers: renderPass == null and no
+        // inheritance rendering info with no RENDER_PASS_CONTINUE usage.
+        VkCommandBuffer cbs[5] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                  VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkCommandBufferAllocateInfo cbai{};
+        cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cbai.commandPool = pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cbs[0]));
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        cbai.commandBufferCount = 4;
+        VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cbs[1]));
+
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        VkCommandBufferBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        sbi.pInheritanceInfo = &ih;
+        if (cbs[0] && cbs[1] && cbs[2] && cbs[3] && cbs[4] && ev && dev_ev) {
+            VK_CHECK(vkBeginCommandBuffer(cbs[1], &sbi));
+            vkCmdSetEvent(cbs[1], ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+            VK_CHECK(vkEndCommandBuffer(cbs[1]));
+            VK_CHECK(vkBeginCommandBuffer(cbs[2], &sbi));
+            vkCmdWaitEvents(cbs[2], 1, &ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, nullptr,
+                            0, nullptr, 0, nullptr);
+            VK_CHECK(vkEndCommandBuffer(cbs[2]));
+            VK_CHECK(vkBeginCommandBuffer(cbs[3], &sbi));
+            vkCmdSetEvent(cbs[3], dev_ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+            VK_CHECK(vkEndCommandBuffer(cbs[3]));
+            VK_CHECK(vkBeginCommandBuffer(cbs[4], &sbi));
+            vkCmdResetEvent(cbs[4], dev_ev, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+            VK_CHECK(vkEndCommandBuffer(cbs[4]));
+
+            VkCommandBufferBeginInfo pbi{};
+            pbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(cbs[0], &pbi));
+            vkCmdExecuteCommands(cbs[0], 4, &cbs[1]);
+            VK_CHECK(vkEndCommandBuffer(cbs[0]));
+
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cbs[0];
+            VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+            EXPECT(vkGetEventStatus(dev, ev) == VK_EVENT_SET,
+                   "secondary event set/wait executed in order");
+        }
+        if (ev) vkDestroyEvent(dev, ev, nullptr);
+        if (dev_ev) vkDestroyEvent(dev, dev_ev, nullptr);
+        if (cbs[0]) {
+            vkFreeCommandBuffers(dev, pool, 1, &cbs[0]);
+            vkFreeCommandBuffers(dev, pool, 4, &cbs[1]);
+        }
     }
 
     // ---- cleanup ---------------------------------------------------------
