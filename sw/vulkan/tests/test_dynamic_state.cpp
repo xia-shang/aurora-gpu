@@ -72,10 +72,20 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures feat{};
+        feat.depthClamp = VK_TRUE;
+        feat.depthBiasClamp = VK_TRUE;
+        feat.fillModeNonSolid = VK_TRUE;
+        feat.largePoints = VK_TRUE;
+        feat.independentBlend = VK_TRUE;
+        feat.dualSrcBlend = VK_TRUE;
+        feat.logicOp = VK_TRUE;
+        feat.multiViewport = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &feat;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -550,7 +560,7 @@ bool test_dynamic_state(Ctx& ctx) {
                "duplicate BLEND_CONSTANTS dynamic state rejected");
         PipeSpec bad;
         bad.dynamic_states = {
-            VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+            VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT};
         VkPipeline p = VK_NULL_HANDLE;
         EXPECT(create_pipe(ctx, bad, &p) == VK_ERROR_FEATURE_NOT_PRESENT &&
                    p == VK_NULL_HANDLE,
@@ -1030,7 +1040,7 @@ bool test_dynamic_depth_bias(Ctx& ctx) {
     vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
     vkCmdSetDepthBias(ctx.cb, -1000000.0f, 0.0f, 0.0f);
     vkCmdSetDepthBias(ctx.cb, 5.0f, 0.0f, 1.0f);
-    vkCmdSetDepthBias(ctx.cb, 5.0f, 1.0f, 0.0f);
+    vkCmdSetDepthBias(ctx.cb, 5.0f, -1.0f, 0.0f);
     vkCmdSetDepthBias(ctx.cb, std::nanf(""), 0.0f, 0.0f);
     vkCmdDraw(ctx.cb, 6, 1, 0, 0);
     vkCmdEndRendering(ctx.cb);
@@ -1403,8 +1413,8 @@ bool test_dynamic_blend_constants(Ctx& ctx) {
     EXPECT(all_pixels_are(read_image(ctx, target), 64, 128, 191, 255),
            "dynamic blend constants snapshot draws with live blend state");
 
-    // Constant blend factors are not in the ROP subset and remain rejected
-    // even when VK_DYNAMIC_STATE_BLEND_CONSTANTS is declared dynamic.
+    // Constant blend factors are part of the generic Vulkan blend factor
+    // matrix and are accepted on the host Reference backend.
     PipeSpec constant_spec;
     constant_spec.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     constant_spec.blend_enable = true;
@@ -1414,10 +1424,10 @@ bool test_dynamic_blend_constants(Ctx& ctx) {
     constant_spec.src_alpha_blend = VK_BLEND_FACTOR_CONSTANT_ALPHA;
     constant_spec.dst_alpha_blend = VK_BLEND_FACTOR_ONE;
     VkPipeline bad = VK_NULL_HANDLE;
-    EXPECT(create_pipe(ctx, constant_spec, &bad) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT &&
-               bad == VK_NULL_HANDLE,
-           "constant blend factors still fail loudly");
+    EXPECT(create_pipe(ctx, constant_spec, &bad) == VK_SUCCESS &&
+               bad != VK_NULL_HANDLE,
+           "constant blend factors accepted on host generic blend path");
+    if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
 
     vkDestroyPipeline(ctx.device, pipe, nullptr);
     destroy_buffer(ctx, &vb);

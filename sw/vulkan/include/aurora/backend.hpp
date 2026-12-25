@@ -1188,6 +1188,11 @@ struct RasterJob {
     // 2 line), the point square side (16.16, 1.0..64.0, 1/16 granularity) and
     // the line width (16.16, 1.0..8.0, 1/16 granularity).
     uint32_t prim_kind = 0;
+    uint32_t polygon_mode = 0;  // RTL polygonMode: 0 fill, 1 line, 2 point
+    // Byte offset of gl_PointSize in the vertex-shader output record (0 =
+    // absent). Non-zero makes the assembler append a 64-byte per-vertex
+    // point-size line to every triangle record and the rasterizer consume it.
+    uint32_t point_size_offset = 0;
     uint32_t point_size = 65536u;
     uint32_t line_width = 65536u;
     uint32_t prim_count = 0;

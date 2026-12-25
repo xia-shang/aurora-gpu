@@ -267,6 +267,18 @@ struct GraphicsInfo {
     bool has_sample_mask = false;
     uint32_t sample_mask_offset = 0;
     bool has_position = false;
+    // Vertex shader writes gl_PointSize (BuiltIn PointSize).  The float
+    // point size lives in its own 16-byte slot at point_size_offset; vertex
+    // varyings start after it at 32 + 16*location (otherwise they start at
+    // 16 + 16*location as before).
+    bool has_point_size = false;
+    uint32_t point_size_offset = 0;
+    // Fragment shader writes a dual-source second colour (Location 0,
+    // Index 1).  It is stored in a dedicated 16-byte slot at
+    // dual_source_offset after the normal attachment colour slots; the host
+    // ROP consumes it as source 1 for attachment 0 (dualSrcBlend).
+    bool has_dual_source = false;
+    uint32_t dual_source_offset = 0;
     // Fragment shader executes OpKill/OpDemoteToHelperInvocation.  The
     // fragment output record then carries a 32-bit discard status word at
     // `discard_offset` (the colour outputs remain at 16*location); the ROP

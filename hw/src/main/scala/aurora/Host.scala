@@ -305,6 +305,10 @@ object HostRegs {
   // pixel under RASTER_SAMPLE_SHADING (0 = all; 1..samples valid; values
   // above the active sample count or non-zero without sample shading fault).
   val RASTER_SHADED_SAMPLES = 0x052c // RW 4 bits
+  // Core polygonMode 0 fill / 1 line / 2 point for triangle records, and
+  // per-vertex gl_PointSize transport (the assembler appends a point-size line).
+  val RASTER_POLYGON_MODE = 0x0530  // RW 0 fill, 1 line, 2 point
+  val RASTER_POINT_SIZE_VERTEX = 0x0534 // RW bit0: trailing point-size line
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is
@@ -377,6 +381,7 @@ object HostRegs {
   val ASM_ATTR2_OFF = 0x2058      // G6.2 second varying block (0 = 128-byte ABI)
   val ASM_ATTR3_OFF = 0x208c      // G6.2e third varying block (selects 256-byte ABI)
   val ASM_ATTR4_OFF = 0x2090      // G6.2e fourth varying block
+  val ASM_POINTSIZE_OFF = 0x2094  // gl_PointSize float offset (0 = absent)
   // G6.1b input assembly: 4-bit topology (0 list / 1 strip / 2 fan / 3 point /
   // 4 line list / 5 line strip / 6..9 adjacency), the number of
   // primitives derived from the vertex (or index) count, and the optional
@@ -398,7 +403,7 @@ object HostRegs {
   // triangles in instance-major order.
   val ASM_INSTANCE_COUNT = 0x2084 // number of instances (0 = no-op draw)
   val ASM_INSTANCE_STRIDE = 0x2088 // bytes between per-instance vertex blocks
-  val ASM_INPUT_COUNT = 0x2094    // logical IA vertices/indices (0 = unknown)
+  val ASM_INPUT_COUNT = 0x2098    // logical IA vertices/indices (0 = unknown)
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

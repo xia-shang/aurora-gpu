@@ -69,6 +69,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // the legacy diamond-exit path, wider lines use the fixed-point rectangle
   // test documented below.
   val primKind   = Input(UInt(2.W))
+  // polygonMode: 0 fill, 1 line, 2 point (applies to triangle records only).
+  val polygonMode = Input(UInt(2.W))
+  // When set, point primitives and polygon-mode point triangles read their
+  // per-vertex Q16.16 point size from the optional trailing 64-byte record
+  // line (words 0..2) written by the PrimitiveAssembler; pointSize is then
+  // only the fallback for direct triangle-record jobs.
+  val perVertexPointSize = Input(Bool())
   val pointSize  = Input(UInt(32.W))
   val lineWidth  = Input(UInt(32.W))
   // G6.2d/G6.5i: emit a 64-byte derivative line with ddx/ddy for the two
@@ -128,6 +135,8 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "sampleShading" -> sampleShading,
     "shadedSamples" -> shadedSamples,
     "primKind"   -> primKind,
+    "polygonMode" -> polygonMode,
+    "perVertexPointSize" -> perVertexPointSize,
     "pointSize"  -> pointSize,
     "lineWidth"  -> lineWidth,
     "busy"       -> busy,
@@ -259,7 +268,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val MaxFrags = 1 << 20
   val MaxDim = 4096
 
-  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFetch3 :: sWait3 :: Nil = Enum(16)
+  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFetch3 :: sWait3 :: sFetchPS :: sWaitPS :: Nil = Enum(18)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -276,6 +285,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val height = RegInit(0.U(16.W))
   val samples = RegInit(1.U(4.W))
   val primKind = RegInit(0.U(2.W))
+  val polygonMode = RegInit(0.U(2.W))
+  val perVertexPointSize = RegInit(false.B)
+  val subIdx = RegInit(0.U(2.W))
   val pointSize = RegInit(65536.U(32.W))
   val lineWidth = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
@@ -295,6 +307,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val line1 = RegInit(0.U(c.dataBits.W))
   val line2 = RegInit(0.U(c.dataBits.W))
   val line3 = RegInit(0.U(c.dataBits.W))
+  val linePS = RegInit(0.U(c.dataBits.W))
   val fragLine = RegInit(0.U(3.W))
 
   val minX = RegInit(0.U(16.W))
@@ -355,13 +368,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // ------------------------------------------------------------- addressing
   def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
 
-  val triStrideBytes = Mux(io.interp3, 256.U,
+  val baseTriStrideBytes = Mux(io.interp3, 256.U,
     Mux(io.interp2, 192.U, 128.U))
+  val triStrideBytes = baseTriStrideBytes +
+    Mux(perVertexPointSize, 64.U(16.W), 0.U(16.W))
   val triBase = vertexBase + tri * triStrideBytes
   val vtxLine0 = alignDown64(triBase)
   val vtxLine1 = alignDown64(triBase + 64.U)
   val vtxLine2 = alignDown64(triBase + 128.U)
   val vtxLine3 = alignDown64(triBase + 192.U)
+  val vtxLinePS = alignDown64(triBase + baseTriStrideBytes)
 
   // Fixed-pattern MSAA doubles the fragment record to 128 bytes: line 0 keeps
   // the A20 fragment fields unchanged, line 1 carries the coverage mask
@@ -401,13 +417,37 @@ class Rasterizer(c: AuroraConfig) extends Module {
   def sWord(bits: UInt, i: Int): SInt = wordOf(bits, i).asSInt.pad(64)
 
   // v0/v1 from the first 64-byte line, v2 from the second (64-byte aligned
-  // vertex base, 128-byte triangle stride).
-  val v0x = sWord(line0, 0)
-  val v0y = sWord(line0, 1)
-  val v1x = sWord(line0, 8)
-  val v1y = sWord(line0, 9)
-  val v2x = sWord(line1, 0)
-  val v2y = sWord(line1, 1)
+  // vertex base, 128-byte triangle stride). Polygon modes (line/point) select
+  // one edge/vertex of the triangle record via subIdx and reuse the existing
+  // line/point coverage/interpolation datapaths.
+  val ov0x = sWord(line0, 0)
+  val ov0y = sWord(line0, 1)
+  val ov1x = sWord(line0, 8)
+  val ov1y = sWord(line0, 9)
+  val ov2x = sWord(line1, 0)
+  val ov2y = sWord(line1, 1)
+  val polyTri = (primKind === 0.U) && (polygonMode =/= 0.U)
+  val polyLine = (primKind === 0.U) && (polygonMode === 1.U)
+  val polyPoint = (primKind === 0.U) && (polygonMode === 2.U)
+  val effPrimKind = Mux(polyTri, Mux(polyLine, 2.U, 1.U), primKind)
+  val idx0: UInt = Mux(polyTri, subIdx, 0.U)
+  val idx1: UInt = Mux(polyLine,
+    Mux(subIdx === 2.U, 0.U, subIdx + 1.U),
+    Mux(polyPoint, subIdx,
+      Mux(primKind === 2.U, 1.U, Mux(primKind === 0.U, 1.U, 0.U))))
+  val idx2: UInt = Mux(polyTri,
+    Mux(polyLine, idx0, subIdx),
+    Mux(primKind === 0.U, 2.U, Mux(primKind === 2.U, 1.U, 0.U)))
+  def pickS(a: SInt, b: SInt, c: SInt, i: UInt): SInt =
+    Mux(i === 1.U, b, Mux(i === 2.U, c, a))
+  def pickU(a: UInt, b: UInt, c: UInt, i: UInt): UInt =
+    Mux(i === 1.U, b, Mux(i === 2.U, c, a))
+  val v0x = pickS(ov0x, ov1x, ov2x, idx0)
+  val v0y = pickS(ov0y, ov1y, ov2y, idx0)
+  val v1x = pickS(ov0x, ov1x, ov2x, idx1)
+  val v1y = pickS(ov0y, ov1y, ov2y, idx1)
+  val v2x = pickS(ov0x, ov1x, ov2x, idx2)
+  val v2y = pickS(ov0y, ov1y, ov2y, idx2)
 
   // ------------------------------------------------------- bounding box
   def minS(a: SInt, b: SInt): SInt = Mux(a < b, a, b)
@@ -424,7 +464,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // side. A wide line is a butt-capped rectangle of width lineWidth centred
   // on the segment, so its axis-aligned extent grows by lineWidth/2 around the
   // endpoint bounds (lineWidth has 1/16 granularity, so the half is exact).
-  val psHalf = (pointSize >> 1).asSInt.pad(64)
+  val ps0raw = wordOf(linePS, 0)
+  val ps1raw = wordOf(linePS, 1)
+  val ps2raw = wordOf(linePS, 2)
+  val psIdx = Mux(polyPoint, subIdx, 0.U)
+  val psRecRaw = pickU(ps0raw, ps1raw, ps2raw, psIdx)
+  val psRec = Mux(psRecRaw < 65536.U, 65536.U,
+    Mux(psRecRaw > (64.U << 16), 64.U << 16,
+      (psRecRaw + 2048.U) & "hfffff000".U))
+  val pointSizeEff = Mux(perVertexPointSize, psRec, pointSize)
+  val psHalf = (pointSizeEff >> 1).asSInt.pad(64)
   val lwHalf = (lineWidth >> 1).pad(64).asSInt
   val lineWide = lineWidth =/= 65536.U
   val triMinX = minS(minS(v0x >> 16, v1x >> 16), v2x >> 16)
@@ -443,14 +492,14 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val lineMaxY = Mux(lineWide,
     (maxS(v0y, v1y) + lwHalf) >> 16,
     maxS(v0y >> 16, v1y >> 16) + 1.S(64.W))
-  val rawMinX = Mux(primKind === 1.U, (v0x - psHalf) >> 16,
-    Mux(primKind === 2.U, lineMinX, triMinX))
-  val rawMaxX = Mux(primKind === 1.U, (v0x + psHalf) >> 16,
-    Mux(primKind === 2.U, lineMaxX, triMaxX))
-  val rawMinY = Mux(primKind === 1.U, (v0y - psHalf) >> 16,
-    Mux(primKind === 2.U, lineMinY, triMinY))
-  val rawMaxY = Mux(primKind === 1.U, (v0y + psHalf) >> 16,
-    Mux(primKind === 2.U, lineMaxY, triMaxY))
+  val rawMinX = Mux(effPrimKind === 1.U, (v0x - psHalf) >> 16,
+    Mux(effPrimKind === 2.U, lineMinX, triMinX))
+  val rawMaxX = Mux(effPrimKind === 1.U, (v0x + psHalf) >> 16,
+    Mux(effPrimKind === 2.U, lineMaxX, triMaxX))
+  val rawMinY = Mux(effPrimKind === 1.U, (v0y - psHalf) >> 16,
+    Mux(effPrimKind === 2.U, lineMinY, triMinY))
+  val rawMaxY = Mux(effPrimKind === 1.U, (v0y + psHalf) >> 16,
+    Mux(effPrimKind === 2.U, lineMaxY, triMaxY))
 
   val viewMinX = clampS(rawMinX, hiX)
   val viewMaxX = clampS(rawMaxX, hiX)
@@ -638,8 +687,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   }
 
   def coveredAt(x: UInt, y: UInt): Bool =
-    Mux(primKind === 1.U, pointCoveredAt(x, y),
-      Mux(primKind === 2.U,
+    Mux(effPrimKind === 1.U, pointCoveredAt(x, y),
+      Mux(effPrimKind === 2.U,
         Mux(lineWide, wideLineCoveredAt(x, y), lineCoveredAt(x, y)),
         triCoveredAt(x, y)))
 
@@ -772,30 +821,51 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // assembler ran in interpolation mode.  The extended layout puts the second
   // attribute block for v0/v1 in line 1 words 8..15 and for v2 in line 2
   // words 0..3.
-  val iw0 = u32S(wordOf(line0, 3))
-  val iw1 = u32S(wordOf(line0, 11))
-  val iw2 = u32S(wordOf(line1, 3))
-  val d0 = u32S(wordOf(line0, 2))
-  val d1 = u32S(wordOf(line0, 10))
-  val d2 = u32S(wordOf(line1, 2))
+  val oiw0 = u32S(wordOf(line0, 3))
+  val oiw1 = u32S(wordOf(line0, 11))
+  val oiw2 = u32S(wordOf(line1, 3))
+  val od0 = u32S(wordOf(line0, 2))
+  val od1 = u32S(wordOf(line0, 10))
+  val od2 = u32S(wordOf(line1, 2))
+  val iw0 = pickS(oiw0, oiw1, oiw2, idx0)
+  val iw1 = pickS(oiw0, oiw1, oiw2, idx1)
+  val iw2 = pickS(oiw0, oiw1, oiw2, idx2)
+  val d0 = pickS(od0, od1, od2, idx0)
+  val d1 = pickS(od0, od1, od2, idx1)
+  val d2 = pickS(od0, od1, od2, idx2)
   def attrWord(line: UInt, base: Int): Vec[SInt] =
     VecInit(Seq.tabulate(4)(k => wordOf(line, base + k).asSInt.pad(128)))
 
-  val av0 = attrWord(line0, 4)
-  val av1 = attrWord(line0, 12)
-  val av2 = attrWord(line1, 4)
-  val bv0 = attrWord(line1, 8)
-  val bv1 = attrWord(line1, 12)
-  val bv2 = attrWord(line2, 0)
+  val oav0 = attrWord(line0, 4)
+  val oav1 = attrWord(line0, 12)
+  val oav2 = attrWord(line1, 4)
+  val obv0 = attrWord(line1, 8)
+  val obv1 = attrWord(line1, 12)
+  val obv2 = attrWord(line2, 0)
   // 256-byte layout: line2 bytes16..63 carry block2 for v0/v1/v2; line3
   // bytes0..47 carry block3 for v0/v1/v2 and bytes48..63 the flat/prim id
   // trailer (words12/13).
-  val cv0 = attrWord(line2, 4)
-  val cv1 = attrWord(line2, 8)
-  val cv2 = attrWord(line2, 12)
-  val dv0 = attrWord(line3, 0)
-  val dv1 = attrWord(line3, 4)
-  val dv2 = attrWord(line3, 8)
+  val ocv0 = attrWord(line2, 4)
+  val ocv1 = attrWord(line2, 8)
+  val ocv2 = attrWord(line2, 12)
+  val odv0 = attrWord(line3, 0)
+  val odv1 = attrWord(line3, 4)
+  val odv2 = attrWord(line3, 8)
+  def pickVec(v0: Vec[SInt], v1: Vec[SInt], v2: Vec[SInt],
+              i: UInt): Vec[SInt] =
+    VecInit(Seq.tabulate(4)(k => pickS(v0(k), v1(k), v2(k), i)))
+  val av0 = pickVec(oav0, oav1, oav2, idx0)
+  val av1 = pickVec(oav0, oav1, oav2, idx1)
+  val av2 = pickVec(oav0, oav1, oav2, idx2)
+  val bv0 = pickVec(obv0, obv1, obv2, idx0)
+  val bv1 = pickVec(obv0, obv1, obv2, idx1)
+  val bv2 = pickVec(obv0, obv1, obv2, idx2)
+  val cv0 = pickVec(ocv0, ocv1, ocv2, idx0)
+  val cv1 = pickVec(ocv0, ocv1, ocv2, idx1)
+  val cv2 = pickVec(ocv0, ocv1, ocv2, idx2)
+  val dv0 = pickVec(odv0, odv1, odv2, idx0)
+  val dv1 = pickVec(odv0, odv1, odv2, idx1)
+  val dv2 = pickVec(odv0, odv1, odv2, idx2)
 
   // Weighted sums: S = area * sum(L_i / w_i) and
   // N_k = area * sum(L_i * a_ik / w_i); N_k/S is the perspective-correct
@@ -936,8 +1006,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val lineDepthN = (mul128(lineW0, d0) + mul128(lineW1, d1))(127, 0).asSInt
   val lineDepth = satU24(signedDiv(lineDepthN, 4294967296L.S(128.W)))
 
-  val selPoint = primKind === 1.U
-  val selLine = primKind === 2.U
+  val selPoint = effPrimKind === 1.U
+  val selLine = effPrimKind === 2.U
   val outInvwInterp = Mux(selPoint, satU32(iw0),
     Mux(selLine, lineInvw, interpInvw))
   val attrsSel0 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(av0(k)))),
@@ -1061,7 +1131,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val primWord = Mux(io.interp3, wordOf(line3, 13),
     Mux(io.interp2, wordOf(line2, 5),
       Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5))))
-  val outInvw = Mux(primKind === 0.U,
+  val outInvw = Mux(effPrimKind === 0.U,
     Mux(io.interp, outInvwInterp, wordOf(line0, 3)),
     outInvwInterp)
   val fragWords = VecInit(Seq(
@@ -1153,11 +1223,18 @@ class Rasterizer(c: AuroraConfig) extends Module {
                   // and points and derivatives on them are rejected loudly
                   // (fault 2) instead of silently using the triangle path.
                   (io.primKind > 2.U) ||
+                  (io.polygonMode > 2.U) ||
                   (io.primKind =/= 0.U && io.samples =/= 1.U) ||
                   (io.primKind =/= 0.U && io.derivatives) ||
+                  // Polygon LINE/POINT modes share the point/line coverage
+                  // rules: 1x only and no derivative lines.
+                  ((io.primKind === 0.U && io.polygonMode =/= 0.U) &&
+                   (io.samples =/= 1.U || io.derivatives)) ||
                   // PointSize is 16.16 and has a 1/16-pixel granularity in
                   // this implementation: 1.0..64.0, low 12 bits zero.
-                  (io.primKind === 1.U &&
+                  ((io.primKind === 1.U ||
+                    (io.primKind === 0.U && io.polygonMode === 2.U)) &&
+                   !io.perVertexPointSize &&
                    ((io.pointSize < 65536.U) ||
                     (io.pointSize > (64.U << 16)) ||
                     (io.pointSize(11, 0) =/= 0.U))) ||
@@ -1169,11 +1246,17 @@ class Rasterizer(c: AuroraConfig) extends Module {
                     (io.lineWidth(11, 0) =/= 0.U)))
 
   def nextTriangle(): Unit = {
-    tri := tri + 1.U
-    when(tri + 1.U === triCount) {
-      state := sCount
+    when(polyTri && subIdx =/= 2.U) {
+      subIdx := subIdx + 1.U
+      state := sSetup
     }.otherwise {
-      state := sFetch0
+      tri := tri + 1.U
+      subIdx := 0.U
+      when(tri + 1.U === triCount) {
+        state := sCount
+      }.otherwise {
+        state := sFetch0
+      }
     }
   }
 
@@ -1234,6 +1317,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
         height := io.heightIn
         samples := io.samples
         primKind := io.primKind
+        polygonMode := io.polygonMode
+        perVertexPointSize := io.perVertexPointSize
+        subIdx := 0.U
         pointSize := io.pointSize
         lineWidth := io.lineWidth
         derivEn := io.derivatives
@@ -1291,7 +1377,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line1 := io.mem.resp.bits.data
-        state := Mux(io.interp2, sFetch2, sSetup)
+        state := Mux(io.interp2, sFetch2,
+          Mux(perVertexPointSize, sFetchPS, sSetup))
       }
     }
 
@@ -1305,7 +1392,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line2 := io.mem.resp.bits.data
-        state := Mux(io.interp3, sFetch3, sSetup)
+        state := Mux(io.interp3, sFetch3,
+          Mux(perVertexPointSize, sFetchPS, sSetup))
       }
     }
 
@@ -1319,6 +1407,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line3 := io.mem.resp.bits.data
+        state := Mux(perVertexPointSize, sFetchPS, sSetup)
+      }
+    }
+
+    is(sFetchPS) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLinePS
+      when(io.mem.req.ready) { state := sWaitPS }
+    }
+
+    is(sWaitPS) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        linePS := io.mem.resp.bits.data
         state := sSetup
       }
     }

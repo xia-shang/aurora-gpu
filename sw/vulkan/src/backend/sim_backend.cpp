@@ -1233,6 +1233,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "raster primitive kind must be 0, 1 or 2");
     }
+    if (job.polygon_mode > 2u) {
+        return failure(FaultCode::IllegalInstruction,
+                       "raster polygon mode must be 0, 1 or 2");
+    }
     if (job.prim_kind != 0) {
         if (job.samples != 1) {
             return failure(FaultCode::IllegalInstruction,
@@ -1244,13 +1248,28 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "points or lines");
         }
     }
-    if (job.prim_kind == 1 &&
+    if (job.prim_kind == 0 && job.polygon_mode != 0) {
+        if (job.samples != 1) {
+            return failure(FaultCode::IllegalInstruction,
+                           "non-fill polygon rasterization supports 1x only");
+        }
+        if (job.derivatives) {
+            return failure(FaultCode::IllegalInstruction,
+                           "fragment derivatives are not supported for "
+                           "non-fill polygon modes");
+        }
+    }
+    const bool point_mode = job.prim_kind == 1 ||
+                            (job.prim_kind == 0 && job.polygon_mode == 2);
+    if (point_mode && job.point_size_offset == 0 &&
         (job.point_size < 65536u || job.point_size > (64u << 16) ||
          (job.point_size & 0xFFFu) != 0u)) {
         return failure(FaultCode::IllegalInstruction,
                        "PointSize must be 1.0..64.0 in 1/16-pixel steps");
     }
-    if (job.prim_kind == 2 &&
+    const bool line_mode = job.prim_kind == 2 ||
+                           (job.prim_kind == 0 && job.polygon_mode == 1);
+    if (line_mode &&
         (job.line_width < 65536u || job.line_width > (8u << 16) ||
          (job.line_width & 0xFFFu) != 0u)) {
         return failure(FaultCode::IllegalInstruction,
@@ -1296,8 +1315,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         const uint64_t max_tris =
             static_cast<uint64_t>(job.prim_count) * 8u *
             job.instance_count;
-        const uint64_t tri_stride = job.attr3_offset ? 256u
-                                     : job.attr2_offset ? 192u : 128u;
+        const uint64_t tri_stride = (job.attr3_offset ? 256u
+                                     : job.attr2_offset ? 192u : 128u) +
+                                    (job.point_size_offset ? 64u : 0u);
         const uint64_t vertex_span =
             static_cast<uint64_t>(job.vertex_count) * job.in_stride;
         const uint64_t instance_span =
@@ -1335,8 +1355,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
             }
         }
     } else {
-        const uint64_t tri_stride = job.attr3_offset ? 256u
-                                     : job.attr2_offset ? 192u : 128u;
+        const uint64_t tri_stride = (job.attr3_offset ? 256u
+                                     : job.attr2_offset ? 192u : 128u) +
+                                    (job.point_size_offset ? 64u : 0u);
         if (!map_address(rel, job.vertex_base,
                          static_cast<uint64_t>(job.triangle_count) *
                              tri_stride, &vb, &err)) {
@@ -1417,7 +1438,14 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        : std::string()) +
                   " K " + std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
-                  std::to_string(job.line_width) + " P " +
+                  std::to_string(job.line_width) +
+                  (job.polygon_mode ? " G " +
+                                         std::to_string(job.polygon_mode)
+                                   : std::string()) +
+                  (job.point_size_offset
+                       ? " Q " + std::to_string(job.point_size_offset)
+                       : std::string()) +
+                  " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +
                   std::to_string(job.indexed ? 1 : 0) + " " + hex64(ib) + " " +
@@ -1456,7 +1484,13 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        : std::string()) +
                   " K " + std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
-                  std::to_string(job.line_width) + "\n";
+                  std::to_string(job.line_width) +
+                  (job.polygon_mode ? " G " +
+                                         std::to_string(job.polygon_mode)
+                                   : std::string()) +
+                  (job.point_size_offset
+                       ? " Q " + std::to_string(job.point_size_offset)
+                       : std::string()) + "\n";
     }
     script += rstats_post;
     FaultCode run_code = FaultCode::Trap;

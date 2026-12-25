@@ -472,6 +472,24 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/flat_varying.${ext}.spv")
 endforeach()
 
+# Core rasterization/ROP feature slice shaders.
+foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_frag:fragment" "core_pointsize.vert:core_pointsize_vert:vertex" "core_dual.frag:core_dual_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+
 # ----- depth-test shaders (graphics_pipeline test) --------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -1587,6 +1605,16 @@ target_compile_definitions(test_core13_api PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_core13_api shader_conformance_update)
 add_test(NAME core13_api_host COMMAND test_core13_api)
+
+add_executable(test_core_raster_rop tests/test_core_raster_rop.cpp)
+target_include_directories(test_core_raster_rop PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_core_raster_rop PRIVATE vulkan_aurora)
+target_compile_definitions(test_core_raster_rop PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_core_raster_rop shader_core_rast_vert
+  shader_core_rast_frag shader_core_pointsize_vert shader_core_dual_frag)
+add_test(NAME core_raster_rop_host COMMAND test_core_raster_rop)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE

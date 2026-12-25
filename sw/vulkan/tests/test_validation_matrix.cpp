@@ -2153,8 +2153,15 @@ bool test_pipelines(Ctx& ctx) {
         VkPipelineRasterizationStateCreateInfo rs2 = rs;
         rs2.rasterizerDiscardEnable = VK_TRUE;
         c.pRasterizationState = &rs2;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "rasterizer discard rejected");
+        {
+            VkPipeline discard_pipe = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &discard_pipe);
+            EXPECT(rr == VK_SUCCESS && discard_pipe != VK_NULL_HANDLE,
+                   "rasterizer discard pipeline accepted");
+            if (discard_pipe)
+                vkDestroyPipeline(ctx.device, discard_pipe, nullptr);
+        }
         rs2 = rs;
         rs2.polygonMode = VK_POLYGON_MODE_LINE;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
@@ -2205,10 +2212,10 @@ bool test_pipelines(Ctx& ctx) {
                           "logic op rejected");
         VkPipelineColorBlendAttachmentState bad_cba = cba;
         bad_cba.blendEnable = VK_TRUE;
-        bad_cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        bad_cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
         bad_cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
         bad_cba.colorBlendOp = VK_BLEND_OP_ADD;
-        bad_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+        bad_cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC1_ALPHA;
         bad_cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         bad_cba.alphaBlendOp = VK_BLEND_OP_ADD;
         cbs2 = cbs;
@@ -2216,7 +2223,7 @@ bool test_pipelines(Ctx& ctx) {
         c = gpi;
         c.pColorBlendState = &cbs2;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "unsupported blend factor rejected");
+                          "dual-source blend factor requires dualSrcBlend");
         bad_cba = cba;
         bad_cba.colorWriteMask = 0x10;
         cbs2 = cbs;

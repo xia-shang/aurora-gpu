@@ -845,7 +845,10 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.lineWidthRange[1] == 8.0f &&
                p.limits.lineWidthGranularity == 1.0f / 16.0f &&
                p.limits.pointSizeRange[0] == 1.0f &&
-               p.limits.pointSizeRange[1] == 1.0f &&
+               p.limits.pointSizeRange[1] == 64.0f &&
+               p.limits.pointSizeGranularity == 1.0f / 16.0f &&
+               p.limits.maxViewports == 16 &&
+               p.limits.maxFragmentDualSrcAttachments == 1 &&
                p.limits.maxPushConstantsSize == 256,
            "documented physical device limits exact");
     EXPECT(p.limits.framebufferColorSampleCounts ==
@@ -867,6 +870,10 @@ bool test_limits_and_features(Ctx& ctx) {
                f.occlusionQueryPrecise == VK_TRUE &&
                f.sampleRateShading == VK_TRUE && f.alphaToOne == VK_TRUE &&
                f.wideLines == VK_TRUE &&
+               f.depthClamp == VK_TRUE && f.depthBiasClamp == VK_TRUE &&
+               f.fillModeNonSolid == VK_TRUE && f.largePoints == VK_TRUE &&
+               f.independentBlend == VK_TRUE && f.dualSrcBlend == VK_TRUE &&
+               f.logicOp == VK_TRUE && f.multiViewport == VK_TRUE &&
                f.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
                f.shaderStorageImageArrayDynamicIndexing == VK_TRUE &&
                f.fragmentStoresAndAtomics == VK_TRUE &&

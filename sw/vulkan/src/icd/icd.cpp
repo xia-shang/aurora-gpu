@@ -499,6 +499,14 @@ struct GraphicsPipelineState {
     bool primitive_restart = false;
     VkViewport viewport{};
     VkRect2D scissor{};
+    // Core multiViewport state: 1..maxViewports viewports and matching
+    // scissors. Slot 0 mirrors viewport/scissor for the single-viewport draw
+    // path (viewport selection requires an unsupported shader viewport index
+    // output, so primitives use viewport 0).
+    std::vector<VkViewport> viewports;
+    std::vector<VkRect2D> scissors;
+    VkPolygonMode polygon_mode = VK_POLYGON_MODE_FILL;
+    bool rasterizer_discard = false;
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
@@ -509,10 +517,15 @@ struct GraphicsPipelineState {
     std::vector<VkColorComponentFlags> color_write_masks{0xF};
     std::vector<bool> blend_enables{false};
     std::vector<uint32_t> blend_modes{0};
+    // Full per-attachment blend state retained for the host ROP generic
+    // factor/op path (dual-source, constant factors, independent blending).
+    // blend_modes mirrors the RTL-compatible subset that maps directly onto
+    // the ROP v2 nine-mode encoding.
+    std::vector<VkPipelineColorBlendAttachmentState> blend_attachments;
+    std::vector<bool> blend_generic;
+    bool logic_op_enable = false;
+    VkLogicOp logic_op = VK_LOGIC_OP_CLEAR;
     // Dynamic blend constants (VK_DYNAMIC_STATE_BLEND_CONSTANTS) snapshot.
-    // The bounded ROP blend-mode subset has no constant-factor operand, so
-    // attachments that use CONSTANT_COLOR/ALPHA factors remain loudly
-    // rejected at pipeline creation (see rtl_blend_mode).
     float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     VkColorComponentFlags color_write_mask = 0xF;
     bool depth_test_enable = false;
@@ -524,6 +537,9 @@ struct GraphicsPipelineState {
     float depth_bounds_max = 1.0f;
     bool depth_clamp_enable = false;
     float depth_bias_constant = 0.0f;
+    // depthBiasClamp is in depth-value units (0 disables the clamp); the raw
+    // storage-unit clamp is computed from the attachment format in the ROP.
+    float depth_bias_clamp = 0.0f;
     // G6.8 ROP v2 state. blend_mode uses the ROP encoding (0 none, 1
     // src-alpha, 2 additive, 3 min, 4 max, 5 subtract, 6 reverse-subtract,
     // 7 dst-alpha, 8 one-minus-src-alpha).
@@ -568,6 +584,11 @@ struct GraphicsPipelineState {
     bool dyn_vertex_stride = false;
     bool dyn_viewport_count = false;
     bool dyn_scissor_count = false;
+    bool dyn_rasterizer_discard = false;
+    bool dyn_depth_clamp = false;
+    bool dyn_polygon_mode = false;
+    bool dyn_logic_op = false;
+    bool dyn_logic_op_enable = false;
     bool depth_bias_enable = false;
     VkSampleCountFlagBits rasterization_samples =
         VK_SAMPLE_COUNT_1_BIT;
@@ -604,6 +625,7 @@ struct VkPipeline_T {
     // VkPipelineRenderingCreateInfo::viewMask for dynamic-rendering pipelines.
     uint32_t dynamic_view_mask = 0;
     GraphicsPipelineState graphics;
+    bool uses_dual_source = false;
     aurora::Kernel vertex_kernel;
     aurora::Kernel fragment_kernel;
     aurora::GraphicsInfo vertex_info;
@@ -988,6 +1010,22 @@ struct VkCommandBuffer_T {
     VkViewport dyn_viewport{};
     bool dyn_has_scissor = false;
     VkRect2D dyn_scissor{};
+    // Multi-viewport/scissor arrays with per-slot set tracking. The legacy
+    // single-slot fields above mirror slot 0.
+    std::vector<VkViewport> dyn_viewports;
+    std::vector<bool> dyn_viewport_set;
+    std::vector<VkRect2D> dyn_scissors;
+    std::vector<bool> dyn_scissor_set;
+    bool dyn_has_rasterizer_discard = false;
+    bool dyn_rasterizer_discard = false;
+    bool dyn_has_depth_clamp = false;
+    bool dyn_depth_clamp = false;
+    bool dyn_has_polygon_mode = false;
+    VkPolygonMode dyn_polygon_mode = VK_POLYGON_MODE_FILL;
+    bool dyn_has_logic_op = false;
+    VkLogicOp dyn_logic_op = VK_LOGIC_OP_CLEAR;
+    bool dyn_has_logic_op_enable = false;
+    bool dyn_logic_op_enable = false;
     bool dyn_has_line_width = false;
     uint32_t dyn_line_width_fixed = 65536u;
     bool dyn_has_blend_constants = false;
@@ -1030,6 +1068,7 @@ struct VkCommandBuffer_T {
     bool dyn_depth_bias_enable = false;
     bool dyn_has_depth_bias = false;
     float dyn_depth_bias_constant = 0.0f;
+    float dyn_depth_bias_clamp = 0.0f;
     bool dyn_has_topology = false;
     VkPrimitiveTopology dyn_topology =
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -1039,8 +1078,10 @@ struct VkCommandBuffer_T {
     std::map<uint32_t, uint32_t> dyn_vertex_strides;
     bool dyn_has_viewport_count = false;
     VkViewport dyn_viewport_count{};
+    uint32_t dyn_viewport_count_value = 0;
     bool dyn_has_scissor_count = false;
     VkRect2D dyn_scissor_count{};
+    uint32_t dyn_scissor_count_value = 0;
     // Vulkan 1.1/1.3 bounded command state stored on the recording buffer.
     uint32_t active_device_mask = 1;
     bool active_rasterizer_discard = false;
@@ -1208,9 +1249,18 @@ struct VkDevice_T {
     bool shader_zero_initialize_workgroup_memory = false;
     // Core Vulkan 1.1 multiview feature enabled at device creation.
     bool multiview = false;
+    // Enabled core features used by pipeline/rasterizer valid usage.
+    bool depth_clamp = false;
+    bool depth_bias_clamp = false;
+    bool fill_mode_non_solid = false;
+    bool large_points = false;
+    bool independent_blend = false;
+    bool dual_src_blend = false;
+    bool logic_op = false;
+    bool multi_viewport = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
-    // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
-    // image descriptors.  Released in vkDestroyDevice.
+    // guarded buffer accesses, plus a 4 KiB zero texture backing null
+    // sampled image descriptors.  Released in vkDestroyDevice.
     uint64_t robust_load_addr = 0;
     uint64_t robust_store_addr = 0;
     uint64_t zero_texel_addr = 0;
@@ -1349,17 +1399,18 @@ VkPhysicalDevice_T* physical_device() {
         l.maxCullDistances = 0;
         l.maxCombinedClipAndCullDistances = 0;
         l.discreteQueuePriorities = 1;
-        // Point primitives use the Vulkan default 1.0 because the compiler
-        // subset has no gl_PointSize output; the raw RTL/model supports
-        // 1.0..64.0 in 1/16 steps.
+        // gl_PointSize is carried from the vertex stage to the rasterizer;
+        // the bounded range is 1.0..64.0 in 1/16-pixel steps (largePoints).
         l.pointSizeRange[0] = 1.0f;
-        l.pointSizeRange[1] = 1.0f;
+        l.pointSizeRange[1] = 64.0f;
+        l.pointSizeGranularity = 1.0f / 16.0f;
+        l.maxViewports = 16;
+        l.maxFragmentDualSrcAttachments = 1;
         // Wide lines are supported for LINE_LIST/LINE_STRIP (including
         // adjacency and indexed strip restart) on the 1x path, in 1/16-pixel
         // steps from 1.0 to 8.0.  Width 1.0 keeps the diamond-exit rule.
         l.lineWidthRange[0] = 1.0f;
         l.lineWidthRange[1] = 8.0f;
-        l.pointSizeGranularity = 0.0f;
         l.lineWidthGranularity = 1.0f / 16.0f;
         l.strictLines = VK_FALSE;
         l.standardSampleLocations = VK_TRUE;
@@ -1416,6 +1467,17 @@ VkPhysicalDevice_T* physical_device() {
         // implemented).
         f.fragmentStoresAndAtomics = VK_TRUE;
         f.vertexPipelineStoresAndAtomics = VK_TRUE;
+        // Core rasterization/ROP features implemented by the bounded
+        // pipeline (host reference and RTL rasterizer/ROP; unsupported RTL
+        // combinations reject loudly at pipeline creation/draw).
+        f.depthClamp = VK_TRUE;
+        f.depthBiasClamp = VK_TRUE;
+        f.fillModeNonSolid = VK_TRUE;
+        f.largePoints = VK_TRUE;
+        f.independentBlend = VK_TRUE;
+        f.dualSrcBlend = VK_TRUE;
+        f.logicOp = VK_TRUE;
+        f.multiViewport = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -3292,6 +3354,13 @@ VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer,
                                                 VkQueryPool, uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(VkCommandBuffer,
                                                            VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(VkCommandBuffer,
+                                                       VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(VkCommandBuffer,
+                                                  VkPolygonMode);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(VkCommandBuffer, VkLogicOp);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(VkCommandBuffer,
+                                                    VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     VkDevice, const VkDeviceBufferMemoryRequirements*,
     VkMemoryRequirements2*);
@@ -3544,6 +3613,10 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetPrivateData),
     AURORA_FN(vkCmdWriteTimestamp2),
     AURORA_FN(vkCmdSetRasterizerDiscardEnable),
+    AURORA_FN(vkCmdSetDepthClampEnableEXT),
+    AURORA_FN(vkCmdSetPolygonModeEXT),
+    AURORA_FN(vkCmdSetLogicOpEXT),
+    AURORA_FN(vkCmdSetLogicOpEnableEXT),
     AURORA_FN(vkGetDeviceBufferMemoryRequirements),
     AURORA_FN(vkGetDeviceImageMemoryRequirements),
     AURORA_FN(vkGetDeviceImageSparseMemoryRequirements),
@@ -6568,6 +6641,282 @@ void host_blend_words16(uint32_t s0, uint32_t s1, uint32_t d0, uint32_t d1,
     *o1 = static_cast<uint32_t>(out >> 32);
 }
 
+// ---------------------------------------------------------------------------
+// Core logic-op and generic blend-factor evaluation (host reference ROP).
+//
+// The nine legacy ROP modes remain the byte-exact RTL-shared fast path.  The
+// generic path below implements the Vulkan 1.3 blend-factor/equation matrix
+// (including dual-source SRC1 factors and blend constants) and the 16 logic
+// operations on the raw stored attachment bits.
+// ---------------------------------------------------------------------------
+
+uint32_t host_logic_op_bits(VkLogicOp op, uint32_t s, uint32_t d) {
+    switch (op) {
+        case VK_LOGIC_OP_CLEAR: return 0u;
+        case VK_LOGIC_OP_AND: return s & d;
+        case VK_LOGIC_OP_AND_REVERSE: return s & ~d;
+        case VK_LOGIC_OP_COPY: return s;
+        case VK_LOGIC_OP_AND_INVERTED: return ~s & d;
+        case VK_LOGIC_OP_NO_OP: return d;
+        case VK_LOGIC_OP_XOR: return s ^ d;
+        case VK_LOGIC_OP_OR: return s | d;
+        case VK_LOGIC_OP_NOR: return ~(s | d);
+        case VK_LOGIC_OP_EQUIVALENT: return ~(s ^ d);
+        case VK_LOGIC_OP_INVERT: return ~d;
+        case VK_LOGIC_OP_OR_REVERSE: return s | ~d;
+        case VK_LOGIC_OP_COPY_INVERTED: return ~s;
+        case VK_LOGIC_OP_OR_INVERTED: return ~s | d;
+        case VK_LOGIC_OP_NAND: return ~(s & d);
+        case VK_LOGIC_OP_SET: return 0xFFFFFFFFu;
+        default: return s;
+    }
+}
+
+uint32_t host_logic_apply_word(uint32_t color_format, VkLogicOp op,
+                               uint32_t src, uint32_t dst,
+                               VkColorComponentFlags mask) {
+    const uint32_t r = host_logic_op_bits(op, src, dst);
+    if (color_format == 1) {
+        // RGB10A2: four packed fields with independent component masks.
+        const uint32_t fields[4] = {0x3FFu, 0x3FFu, 0x3FFu, 0x3u};
+        const uint32_t shifts[4] = {0u, 10u, 20u, 30u};
+        uint32_t out = 0;
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t v = ((mask >> c) & 1u) ? r : dst;
+            out |= ((v >> shifts[c]) & fields[c]) << shifts[c];
+        }
+        return out;
+    }
+    // RGBA8 and sRGB8 operate on stored encoded bytes; bitwise operations are
+    // independent per byte, so a full-word op with byte write masks is exact.
+    uint32_t out = 0;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t v = ((mask >> c) & 1u) ? r : dst;
+        out |= (v & (0xFFu << (8 * c)));
+    }
+    return out;
+}
+
+void host_logic_apply_words16(VkLogicOp op, uint32_t s0, uint32_t s1,
+                              uint32_t d0, uint32_t d1,
+                              VkColorComponentFlags mask, uint32_t* o0,
+                              uint32_t* o1) {
+    const uint32_t r0 = host_logic_op_bits(op, s0, d0);
+    const uint32_t r1 = host_logic_op_bits(op, s1, d1);
+    uint32_t a0 = 0, a1 = 0;
+    for (int c = 0; c < 2; ++c) {
+        const uint32_t v = ((mask >> c) & 1u) ? r0 : d0;
+        a0 |= v & (0xFFFFu << (16 * c));
+    }
+    for (int c = 0; c < 2; ++c) {
+        const uint32_t v = ((mask >> (c + 2)) & 1u) ? r1 : d1;
+        a1 |= v & (0xFFFFu << (16 * c));
+    }
+    *o0 = a0;
+    *o1 = a1;
+}
+
+double host_blend_factor_value(VkBlendFactor f, int c, const double s[4],
+                               const double d[4], const double s1[4],
+                               const double cn[4]) {
+    auto one_minus = [](double v) { return 1.0 - v; };
+    switch (f) {
+        case VK_BLEND_FACTOR_ZERO: return 0.0;
+        case VK_BLEND_FACTOR_ONE: return 1.0;
+        case VK_BLEND_FACTOR_SRC_COLOR: return s[c];
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return one_minus(s[c]);
+        case VK_BLEND_FACTOR_DST_COLOR: return d[c];
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return one_minus(d[c]);
+        case VK_BLEND_FACTOR_SRC_ALPHA: return s[3];
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return one_minus(s[3]);
+        case VK_BLEND_FACTOR_DST_ALPHA: return d[3];
+        case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return one_minus(d[3]);
+        case VK_BLEND_FACTOR_CONSTANT_COLOR: return cn[c];
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return one_minus(cn[c]);
+        case VK_BLEND_FACTOR_CONSTANT_ALPHA: return cn[3];
+        case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA:
+            return one_minus(cn[3]);
+        case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE:
+            // For the alpha channel the saturation factor is defined as 1.
+            return c == 3 ? 1.0 : std::min(s[3], one_minus(d[3]));
+        case VK_BLEND_FACTOR_SRC1_COLOR: return s1[c];
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return one_minus(s1[c]);
+        case VK_BLEND_FACTOR_SRC1_ALPHA: return s1[3];
+        case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return one_minus(s1[3]);
+        default: return 0.0;
+    }
+}
+
+double host_blend_equation(VkBlendOp op, double sv, double dv, double sf,
+                           double df) {
+    auto clamp01 = [](double v) {
+        return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+    };
+    const double s = clamp01(sv * sf);
+    const double d = clamp01(dv * df);
+    switch (op) {
+        case VK_BLEND_OP_SUBTRACT: return clamp01(s - d);
+        case VK_BLEND_OP_REVERSE_SUBTRACT: return clamp01(d - s);
+        case VK_BLEND_OP_MIN: return std::min(s, d);
+        case VK_BLEND_OP_MAX: return std::max(s, d);
+        case VK_BLEND_OP_ADD:
+        default: return clamp01(s + d);
+    }
+}
+
+uint32_t host_unorm_quantize(double v, uint32_t maxv) {
+    if (!(v > 0.0)) return 0;
+    if (v >= 1.0) return maxv;
+    return static_cast<uint32_t>(std::llround(v * static_cast<double>(maxv)));
+}
+
+void host_blend_generic_word8(uint32_t src, uint32_t src1, uint32_t dst,
+                              const VkPipelineColorBlendAttachmentState& ba,
+                              const float cnst[4], uint32_t mask, bool srgb,
+                              uint32_t* out) {
+    double s[4], d[4], s1[4], cn[4];
+    if (srgb) {
+        const uint16_t* dec = srgb_decode16_table();
+        for (int c = 0; c < 3; ++c) {
+            s[c] = dec[(src >> (8 * c)) & 0xFF] / 65535.0;
+            d[c] = dec[(dst >> (8 * c)) & 0xFF] / 65535.0;
+            s1[c] = dec[(src1 >> (8 * c)) & 0xFF] / 65535.0;
+        }
+        s[3] = ((src >> 24) & 0xFF) / 255.0;
+        d[3] = ((dst >> 24) & 0xFF) / 255.0;
+        s1[3] = ((src1 >> 24) & 0xFF) / 255.0;
+    } else {
+        for (int c = 0; c < 4; ++c) {
+            s[c] = ((src >> (8 * c)) & 0xFF) / 255.0;
+            d[c] = ((dst >> (8 * c)) & 0xFF) / 255.0;
+            s1[c] = ((src1 >> (8 * c)) & 0xFF) / 255.0;
+        }
+    }
+    for (int c = 0; c < 4; ++c) cn[c] = cnst[c];
+    uint32_t r[4];
+    for (int c = 0; c < 3; ++c) {
+        const double sf = host_blend_factor_value(ba.srcColorBlendFactor, c,
+                                                  s, d, s1, cn);
+        const double df = host_blend_factor_value(ba.dstColorBlendFactor, c,
+                                                  s, d, s1, cn);
+        const double v = host_blend_equation(ba.colorBlendOp, s[c], d[c],
+                                             sf, df);
+        if (srgb) {
+            r[c] = srgb_encode16(
+                static_cast<uint16_t>(host_unorm_quantize(v, 65535)));
+        } else {
+            r[c] = host_unorm_quantize(v, 255);
+        }
+    }
+    {
+        const double sf = host_blend_factor_value(ba.srcAlphaBlendFactor, 3,
+                                                  s, d, s1, cn);
+        const double df = host_blend_factor_value(ba.dstAlphaBlendFactor, 3,
+                                                  s, d, s1, cn);
+        const double v =
+            host_blend_equation(ba.alphaBlendOp, s[3], d[3], sf, df);
+        r[3] = host_unorm_quantize(v, 255);
+    }
+    if (srgb) {
+        // srgb_encode16 preserves the stored byte when the component mask is
+        // disabled; recompose the word directly.
+        uint32_t o = 0;
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t oldb = (dst >> (8 * c)) & 0xFF;
+            const uint32_t nb = ((mask >> c) & 1u) ? r[c] : oldb;
+            o |= nb << (8 * c);
+        }
+        *out = o;
+    } else {
+        uint32_t o = 0;
+        for (int c = 0; c < 4; ++c) {
+            const uint32_t oldv = (dst >> (8 * c)) & 0xFF;
+            const uint32_t nv = ((mask >> c) & 1u) ? r[c] : oldv;
+            o |= nv << (8 * c);
+        }
+        *out = o;
+    }
+}
+
+uint32_t host_blend_generic_word10(uint32_t src, uint32_t src1, uint32_t dst,
+                                   const VkPipelineColorBlendAttachmentState& ba,
+                                   const float cnst[4], uint32_t mask) {
+    double s[4], d[4], s1[4], cn[4];
+    for (int c = 0; c < 3; ++c) {
+        s[c] = ((src >> (10 * c)) & 0x3FF) / 1023.0;
+        d[c] = ((dst >> (10 * c)) & 0x3FF) / 1023.0;
+        s1[c] = ((src1 >> (10 * c)) & 0x3FF) / 1023.0;
+    }
+    s[3] = ((src >> 30) & 0x3) / 3.0;
+    d[3] = ((dst >> 30) & 0x3) / 3.0;
+    s1[3] = ((src1 >> 30) & 0x3) / 3.0;
+    for (int c = 0; c < 4; ++c) cn[c] = cnst[c];
+    uint32_t out = 0;
+    for (int c = 0; c < 3; ++c) {
+        const double sf = host_blend_factor_value(ba.srcColorBlendFactor, c,
+                                                  s, d, s1, cn);
+        const double df = host_blend_factor_value(ba.dstColorBlendFactor, c,
+                                                  s, d, s1, cn);
+        const double v =
+            host_blend_equation(ba.colorBlendOp, s[c], d[c], sf, df);
+        const uint32_t nv = ((mask >> c) & 1u)
+                                ? host_unorm_quantize(v, 1023)
+                                : ((dst >> (10 * c)) & 0x3FF);
+        out |= nv << (10 * c);
+    }
+    const double sf =
+        host_blend_factor_value(ba.srcAlphaBlendFactor, 3, s, d, s1, cn);
+    const double df =
+        host_blend_factor_value(ba.dstAlphaBlendFactor, 3, s, d, s1, cn);
+    const double av =
+        host_blend_equation(ba.alphaBlendOp, s[3], d[3], sf, df);
+    const uint32_t na = ((mask >> 3) & 1u)
+                            ? host_unorm_quantize(av, 3)
+                            : ((dst >> 30) & 0x3);
+    return out | (na << 30);
+}
+
+void host_blend_generic_words16(
+    uint32_t s0, uint32_t s1, uint32_t src1_0, uint32_t src1_1,
+    uint32_t d0, uint32_t d1, const VkPipelineColorBlendAttachmentState& ba,
+    const float cnst[4], uint32_t mask, uint32_t* o0, uint32_t* o1) {
+    const uint64_t src = (static_cast<uint64_t>(s1) << 32) | s0;
+    const uint64_t src1 = (static_cast<uint64_t>(src1_1) << 32) | src1_0;
+    const uint64_t dst = (static_cast<uint64_t>(d1) << 32) | d0;
+    double s[4], d[4], s1v[4], cn[4];
+    for (int c = 0; c < 4; ++c) {
+        s[c] = ((src >> (16 * c)) & 0xFFFF) / 65535.0;
+        d[c] = ((dst >> (16 * c)) & 0xFFFF) / 65535.0;
+        s1v[c] = ((src1 >> (16 * c)) & 0xFFFF) / 65535.0;
+        cn[c] = cnst[c];
+    }
+    uint64_t out = 0;
+    for (int c = 0; c < 3; ++c) {
+        const double sf = host_blend_factor_value(ba.srcColorBlendFactor, c,
+                                                  s, d, s1v, cn);
+        const double df = host_blend_factor_value(ba.dstColorBlendFactor, c,
+                                                  s, d, s1v, cn);
+        const double v =
+            host_blend_equation(ba.colorBlendOp, s[c], d[c], sf, df);
+        const uint64_t nv = ((mask >> c) & 1u)
+                                ? host_unorm_quantize(v, 65535)
+                                : ((dst >> (16 * c)) & 0xFFFF);
+        out |= nv << (16 * c);
+    }
+    const double sf =
+        host_blend_factor_value(ba.srcAlphaBlendFactor, 3, s, d, s1v, cn);
+    const double df =
+        host_blend_factor_value(ba.dstAlphaBlendFactor, 3, s, d, s1v, cn);
+    const double av =
+        host_blend_equation(ba.alphaBlendOp, s[3], d[3], sf, df);
+    const uint64_t na = ((mask >> 3) & 1u)
+                            ? host_unorm_quantize(av, 65535)
+                            : ((dst >> 48) & 0xFFFF);
+    out |= na << 48;
+    *o0 = static_cast<uint32_t>(out);
+    *o1 = static_cast<uint32_t>(out >> 32);
+}
+
 // One 1x fragment through the reference ROP, writing every colour target from
 // the same depth/stencil decision. `depth_ptr` is the depth attachment base;
 // the format selects the storage (D32 float, packed D24S8, D32 float +
@@ -6591,6 +6940,8 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  uint32_t stencil_sfail, uint32_t stencil_zfail,
                  uint32_t stencil_zpass, uint32_t x, uint32_t y,
                  float frag_depth, uint8_t* depth_pixels,
+                 const GraphicsPipelineState* gfx, uint32_t src1_word0,
+                 uint32_t src1_word1,
                  uint32_t sample_index = 0, uint32_t sample_count = 1) {
     uint32_t* depth32_ptr = nullptr;
     uint8_t* stencil_ptr = nullptr;
@@ -6726,12 +7077,31 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
             if (write_mask) std::memcpy(cp, dstf, 16);
             continue;
         }
+        const bool logic_enable = gfx && gfx->logic_op_enable;
+        const bool generic_blend =
+            gfx && t < gfx->blend_generic.size() && gfx->blend_generic[t] &&
+            t < gfx->blend_attachments.size();
+        const bool use_src1 = t == 0 && gfx &&
+                              static_cast<uint32_t>(t) <
+                                  gfx->blend_attachments.size();
         if (color_format == 3) {
             uint32_t d0 = 0, d1 = 0, o0 = 0, o1 = 0;
             std::memcpy(&d0, cp, 4);
             std::memcpy(&d1, cp + 4, 4);
-            host_blend_words16(color0[t], color1[t], d0, d1, blend_mode,
-                               write_mask, &o0, &o1);
+            if (logic_enable) {
+                host_logic_apply_words16(gfx->logic_op, color0[t],
+                                         color1[t], d0, d1, write_mask, &o0,
+                                         &o1);
+            } else if (generic_blend) {
+                host_blend_generic_words16(
+                    color0[t], color1[t], use_src1 ? src1_word0 : 0,
+                    use_src1 ? src1_word1 : 0, d0, d1,
+                    gfx->blend_attachments[t], gfx->blend_constants,
+                    write_mask, &o0, &o1);
+            } else {
+                host_blend_words16(color0[t], color1[t], d0, d1, blend_mode,
+                                   write_mask, &o0, &o1);
+            }
             if (write_mask & 0x3u) std::memcpy(cp, &o0, 4);
             if (write_mask & 0xCu) std::memcpy(cp + 4, &o1, 4);
             continue;
@@ -6739,7 +7109,24 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
         uint32_t dst_word = 0;
         std::memcpy(&dst_word, cp, 4);
         uint32_t out = 0;
-        if (color_format == 1) {
+        if (logic_enable) {
+            out = host_logic_apply_word(color_format, gfx->logic_op,
+                                        color0[t], dst_word, write_mask);
+            if (write_mask) std::memcpy(cp, &out, 4);
+        } else if (generic_blend) {
+            if (color_format == 1) {
+                out = host_blend_generic_word10(
+                    color0[t], use_src1 ? src1_word0 : 0, dst_word,
+                    gfx->blend_attachments[t], gfx->blend_constants,
+                    write_mask);
+            } else {
+                host_blend_generic_word8(
+                    color0[t], use_src1 ? src1_word0 : 0, dst_word,
+                    gfx->blend_attachments[t], gfx->blend_constants,
+                    write_mask, color_format == 2, &out);
+            }
+            if (write_mask) std::memcpy(cp, &out, 4);
+        } else if (color_format == 1) {
             out = host_blend_word10(color0[t], dst_word, blend_mode,
                                     write_mask);
             if (write_mask) std::memcpy(cp, &out, 4);
@@ -6878,6 +7265,41 @@ uint32_t depth32_from_float(float depth) {
 
 float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
+}
+
+// Convert the pipeline's normalized depth-bias state to a signed raw storage
+// unit offset. Vulkan defines o = r*constantFactor + slope*m and clamps o to
+// [-depthBiasClamp, +depthBiasClamp]; slope is bounded to zero in this
+// implementation. The RTL ROP applies the resulting raw offset itself.
+int32_t effective_depth_bias_units(float constant, float clamp,
+                                   uint32_t depth_format) {
+    if (constant == 0.0f && clamp == 0.0f) return 0;
+    const double raw_max = depth_format == 4   ? 65535.0
+                           : depth_format == 2 ? 4294967295.0
+                           : depth_format == 3 ? 0.0
+                                               : 16777215.0;
+    if (!(raw_max > 0.0)) return 0;
+    double bias = static_cast<double>(constant);
+    if (clamp > 0.0f) {
+        const double limit = static_cast<double>(clamp) * raw_max;
+        if (bias > limit) bias = limit;
+        if (bias < -limit) bias = -limit;
+    }
+    if (bias > 2147483647.0) bias = 2147483647.0;
+    if (bias < -2147483648.0) bias = -2147483648.0;
+    return static_cast<int32_t>(std::llround(bias));
+}
+
+// Normalised depth-bias offset in the attachment's [0,1] depth domain, used
+// for the fragment shader's gl_FragCoord.z (the ROP still applies the raw
+// storage-unit offset to depth test/write).
+double normalized_depth_bias(int32_t units, uint32_t depth_format) {
+    const double raw_max = depth_format == 4   ? 65535.0
+                           : depth_format == 2 ? 4294967295.0
+                           : depth_format == 3 ? 0.0
+                                               : 16777215.0;
+    if (!(raw_max > 0.0)) return 0.0;
+    return static_cast<double>(units) / raw_max;
 }
 
 // Map a 24-bit rasterizer depth into the 32-bit ROP depth domain. The RTL
@@ -7061,6 +7483,22 @@ bool rtl_blend_mode(const VkPipelineColorBlendAttachmentState& cba,
         default:
             return false;
     }
+}
+
+bool valid_blend_factor(VkBlendFactor f) {
+    return f >= VK_BLEND_FACTOR_ZERO &&
+           f <= VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+}
+
+bool dual_source_blend_factor(VkBlendFactor f) {
+    return f == VK_BLEND_FACTOR_SRC1_COLOR ||
+           f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR ||
+           f == VK_BLEND_FACTOR_SRC1_ALPHA ||
+           f == VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
+}
+
+bool valid_blend_op(VkBlendOp op) {
+    return op >= VK_BLEND_OP_ADD && op <= VK_BLEND_OP_MAX;
 }
 
 // G6.8 fast clear on the RTL ROP. Colour clears hit the attachment bytes
@@ -8125,7 +8563,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "record";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (p->has_fragment && fi.has_frag_depth && !fi.early_fragment_tests) {
+    if (!p->graphics.rasterizer_discard && p->has_fragment &&
+        fi.has_frag_depth && !fi.early_fragment_tests) {
         *error = "vkCmdDraw: gl_FragDepth writes are supported on the host "
                  "RefBackend only (the RTL path consumes the interpolated "
                  "clip depth); with EarlyFragmentTests the FragDepth write "
@@ -8220,6 +8659,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             vcount, din.fetch_first, cmd.view_index);
         if (vr != VK_SUCCESS) return vr;
     }
+    if (p->graphics.rasterizer_discard) return VK_SUCCESS;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "RTL vertex output readback: " + err;
@@ -8299,7 +8739,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool rtl_interp3 = rtl_locs.size() >= 3;
     const bool rtl_interp4 = rtl_locs.size() >= 4;
     const uint32_t rtl_tri_stride =
-        rtl_interp3 ? 256u : (rtl_interp2 ? 192u : 128u);
+        (rtl_interp3 ? 256u : (rtl_interp2 ? 192u : 128u)) +
+        (vi.has_point_size ? 64u : 0u);
 
     // 4x/8x MSAA line 1 carries coverage and the per-sample depths. G6.2d
     // derivatives use the next 64-byte line (offset 64 at 1x, 128 at 4x/8x).
@@ -8395,10 +8836,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
     rj.prim_kind = (rtl_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1u
                    : rtl_line_topology ? 2u : 0u;
-    // The AISA compiler subset has no PointSize output; point primitives use
-    // the Vulkan default 1.0. The rasterizer itself supports 1..64 at 1/16
-    // granularity (exercised by the assembler/rasterizer tests).
+    // Point primitives default to 1.0; a vertex shader gl_PointSize output
+    // is carried to the RTL assembler/rasterizer per vertex.
     rj.point_size = 65536u;
+    rj.point_size_offset = vi.has_point_size ? vi.point_size_offset : 0u;
+    rj.polygon_mode = p->graphics.polygon_mode == VK_POLYGON_MODE_LINE
+                          ? 1u
+                          : (p->graphics.polygon_mode == VK_POLYGON_MODE_POINT
+                                 ? 2u
+                                 : 0u);
     rj.line_width = cmd.line_width_fixed;
     rj.prim_count = din.prim_count;
     rj.instance_count = instances;
@@ -8457,12 +8903,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.front_ccw = front_ccw;
     rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
     rj.guard = 2;
-    rj.payload_offset = 0;
-    rj.payload_offset = have_flat ? 16u + 16u * flat_loc : 0u;
-    rj.attr_offset = rtl_interp ? 16u + 16u * rtl_locs[0] : 0u;
-    rj.attr2_offset = rtl_interp2 ? 16u + 16u * rtl_locs[1] : 0u;
-    rj.attr3_offset = rtl_interp3 ? 16u + 16u * rtl_locs[2] : 0u;
-    rj.attr4_offset = rtl_interp4 ? 16u + 16u * rtl_locs[3] : 0u;
+    const uint32_t rtl_varying_base = vi.has_point_size ? 32u : 16u;
+    rj.payload_offset =
+        have_flat ? rtl_varying_base + 16u * flat_loc : 0u;
+    rj.attr_offset = rtl_interp ? rtl_varying_base + 16u * rtl_locs[0] : 0u;
+    rj.attr2_offset = rtl_interp2 ? rtl_varying_base + 16u * rtl_locs[1] : 0u;
+    rj.attr3_offset = rtl_interp3 ? rtl_varying_base + 16u * rtl_locs[2] : 0u;
+    rj.attr4_offset = rtl_interp4 ? rtl_varying_base + 16u * rtl_locs[3] : 0u;
     rj.interp_mode =
         (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0])) |
         ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1) |
@@ -8656,11 +9103,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         depth_raw(p->graphics.depth_bounds_max);
-    const int32_t depth_bias_units =
-        p->graphics.depth_bias_constant == 0.0f
-            ? 0
-            : static_cast<int32_t>(
-                  std::llround(p->graphics.depth_bias_constant));
+    const int32_t depth_bias_units = effective_depth_bias_units(
+        p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
+        depth_format);
+    const double rtl_bias_norm =
+        normalized_depth_bias(depth_bias_units, depth_format);
 
     // ---- early-Z: test-only pass before the fragment shader ---------------
     // The supported 1x/4x/8x paths run a test-only ROP pass over the rasterized
@@ -9120,9 +9567,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
-        const float frag_depth = depth_word_is_d32
-                                     ? depth_from_32(rtl_depth)
-                                     : depth_from_24(d24);
+        float frag_depth = depth_word_is_d32
+                               ? depth_from_32(rtl_depth)
+                               : depth_from_24(d24);
+        if (rtl_bias_norm != 0.0) {
+            frag_depth = static_cast<float>(frag_depth + rtl_bias_norm);
+            if (!(frag_depth >= 0.0f)) frag_depth = 0.0f;
+            if (frag_depth > 1.0f) frag_depth = 1.0f;
+        }
         std::memcpy(fin_rec + 8, &frag_depth, 4);
         uint32_t rtl_invw_q = 0;
         std::memcpy(&rtl_invw_q, rec + 20, 4);
@@ -9182,8 +9634,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             for (int k = 0; k < 3; ++k) {
                 const size_t vtx =
                     static_cast<size_t>(frag_inst) * vpadded + prim_slot(k);
-                std::memcpy(v[k], vdata.data() + vtx * out_stride + 16 +
-                                      16u * loc,
+                std::memcpy(v[k], vdata.data() + vtx * out_stride +
+                                      rtl_varying_base + 16u * loc,
                             16);
             }
             float value[4];
@@ -10324,6 +10776,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             cmd.view_index);
         if (vr != VK_SUCCESS) return vr;
     }
+    // rasterizerDiscardEnable discards every primitive after vertex
+    // processing: no rasterization, fragment shader or ROP writes occur.
+    if (p->graphics.rasterizer_discard) return VK_SUCCESS;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "vertex output readback: " + err;
@@ -10377,7 +10832,20 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     vdata.data() +
                     (static_cast<size_t>(inst) * vpadded + slot) * out_stride;
                 std::memcpy(rv.clip, rec, 16);
+                if (vi.has_point_size) {
+                    float ps = 1.0f;
+                    std::memcpy(&ps, rec + vi.point_size_offset, 4);
+                    if (!std::isfinite(ps)) ps = 1.0f;
+                    if (ps < 1.0f) ps = 1.0f;
+                    if (ps > 64.0f) ps = 64.0f;
+                    // pointSizeGranularity is 1/16: round to nearest step.
+                    ps = static_cast<float>(
+                        std::llround(static_cast<double>(ps) * 16.0) / 16.0);
+                    rv.point_size = ps;
+                }
                 rv.vary.assign(4ull * frag_locs.size(), 0.0f);
+                const uint32_t vtx_varying_base =
+                    vi.has_point_size ? 32u : 16u;
                 for (size_t li = 0; li < frag_locs.size(); ++li) {
                     const uint32_t loc = frag_locs[li];
                     const bool produced =
@@ -10391,7 +10859,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     std::memcpy(rv.vary.data() + 4ull * li,
-                                rec + 16ull + 16ull * loc, 16);
+                                rec + vtx_varying_base + 16ull * loc, 16);
                 }
             }
         }
@@ -10456,9 +10924,15 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY)
             ? 2u
             : 0u;
-    // No PointSize in the compiler subset: the default 1.0.
+    // Per-vertex gl_PointSize overrides this default in the rasterizer.
     cfg.point_size = 1.0f;
     cfg.line_width = cmd.line_width;
+    cfg.polygon_mode = p->graphics.polygon_mode == VK_POLYGON_MODE_LINE
+                           ? 1u
+                           : (p->graphics.polygon_mode == VK_POLYGON_MODE_POINT
+                                  ? 2u
+                                  : 0u);
+    cfg.depth_clamp = p->graphics.depth_clamp_enable;
     cfg.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX
     std::vector<uint32_t> varying_offsets;
     varying_offsets.reserve(frag_locs.size());
@@ -10573,11 +11047,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         host_depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         host_depth_raw(p->graphics.depth_bounds_max);
-    const int32_t depth_bias_units =
-        p->graphics.depth_bias_constant == 0.0f
-            ? 0
-            : static_cast<int32_t>(
-                  std::llround(p->graphics.depth_bias_constant));
+    const int32_t depth_bias_units = effective_depth_bias_units(
+        p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
+        depth_format);
 
     // SPIR-V EarlyFragmentTests: depth bounds/stencil/depth tests, attachment
     // writes and occlusion sample counting execute before fragment shading.
@@ -10617,8 +11089,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 static_cast<uint32_t>(early_st.failOp),
                 static_cast<uint32_t>(early_st.depthFailOp),
                 static_cast<uint32_t>(early_st.passOp), x, y, depth,
-                reinterpret_cast<uint8_t*>(depth_pixels), sample_index,
-                sample_count);
+                reinterpret_cast<uint8_t*>(depth_pixels), &p->graphics,
+                0, 0, sample_index, sample_count);
         };
         std::vector<uint8_t> kept_fragments;
         std::vector<aurora::RasterSampleInfo> kept_samples;
@@ -10683,6 +11155,23 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             ((stats.fragments + fblock - 1) / fblock) * fblock;
         std::vector<uint8_t> fin(static_cast<size_t>(fpad) * frag_stride, 0);
         std::memcpy(fin.data(), fragments.data(), fragments.size());
+        const int32_t host_bias_units = effective_depth_bias_units(
+            p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
+            depth_format);
+        const double host_bias_norm =
+            normalized_depth_bias(host_bias_units, depth_format);
+        if (host_bias_norm != 0.0) {
+            for (uint32_t fi = 0; fi < stats.fragments; ++fi) {
+                uint8_t* frec =
+                    fin.data() + static_cast<size_t>(fi) * frag_stride;
+                float d = 0.0f;
+                std::memcpy(&d, frec + 8, 4);
+                d = static_cast<float>(d + host_bias_norm);
+                if (!(d >= 0.0f)) d = 0.0f;
+                if (d > 1.0f) d = 1.0f;
+                std::memcpy(frec + 8, &d, 4);
+            }
+        }
         ScratchAllocation fstaging, color_out;
         if (!fstaging.alloc(&device->memory, fin.size(), &err)) {
             *error = "fragment input staging: " + err;
@@ -10786,6 +11275,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     if (t < p->graphics.color_write_masks.size())
                         masks[t] = p->graphics.color_write_masks[t];
                 }
+                uint32_t src1_word0 = 0, src1_word1 = 0;
+                if (fi.has_dual_source && color_count > 0) {
+                    float c1[4] = {0, 0, 0, 0};
+                    std::memcpy(c1, out_rec + fi.dual_source_offset, 16);
+                    pack_color_source(target.colors[0]->info.format, c1,
+                                      &src1_word0, &src1_word1);
+                }
                 const VkStencilOpState& st = p->graphics.stencil;
                 const bool late = !fi.early_fragment_tests;
                 const bool passed = host_rop_1x(
@@ -10802,7 +11298,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     static_cast<uint32_t>(st.failOp),
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
-                    reinterpret_cast<uint8_t*>(depth_pixels));
+                    reinterpret_cast<uint8_t*>(depth_pixels), &p->graphics,
+                    src1_word0, src1_word1);
                 if (passed && !fi.early_fragment_tests) ++query_count;
             } else {
                 if (i >= sample_info.size()) {
@@ -10834,6 +11331,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 std::vector<uint8_t*> sample_color_ptrs(color_count, nullptr);
                 std::vector<uint32_t> src_words(color_count, 0);
                 std::vector<uint32_t> src_word1s(color_count, 0);
+                std::vector<uint32_t> src1_words(color_count, 0);
+                std::vector<uint32_t> src1_word1s(color_count, 0);
                 std::vector<uint32_t> bmodes(color_count, 0);
                 std::vector<VkColorComponentFlags> masks(color_count, 0xF);
                 for (uint32_t t = 0; t < color_count; ++t) {
@@ -10859,6 +11358,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         apply_alpha_to_one(color_formats[t], &w0, &w1);
                     src_words[t] = w0;
                     src_word1s[t] = w1;
+                    if (t == 0 && fi.has_dual_source) {
+                        float c1[4] = {0, 0, 0, 0};
+                        std::memcpy(c1, out_rec + fi.dual_source_offset, 16);
+                        pack_color_source(target.colors[0]->info.format, c1,
+                                          &src1_words[t], &src1_word1s[t]);
+                    }
                     bmodes[t] = t < p->graphics.blend_enables.size() &&
                                         p->graphics.blend_enables[t]
                                     ? p->graphics.blend_modes[t]
@@ -10999,27 +11504,74 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                       (static_cast<uint64_t>(x) * samples + s) *
                                           bpp;
                         if (!masks[t]) continue;
+                        const bool logic_enable = p->graphics.logic_op_enable;
+                        const bool generic_blend =
+                            t < p->graphics.blend_generic.size() &&
+                            p->graphics.blend_generic[t] &&
+                            t < p->graphics.blend_attachments.size();
                         if (color_formats[t] == 3) {
                             uint32_t d0 = 0, d1 = 0, o0 = 0, o1 = 0;
                             std::memcpy(&d0, cp, 4);
                             std::memcpy(&d1, cp + 4, 4);
-                            host_blend_words16(src_words[t], src_word1s[t],
-                                               d0, d1, bmodes[t], masks[t],
-                                               &o0, &o1);
+                            if (logic_enable) {
+                                host_logic_apply_words16(
+                                    p->graphics.logic_op, src_words[t],
+                                    src_word1s[t], d0, d1, masks[t], &o0,
+                                    &o1);
+                            } else if (generic_blend) {
+                                host_blend_generic_words16(
+                                    src_words[t], src_word1s[t],
+                                    src1_words[t], src1_word1s[t], d0, d1,
+                                    p->graphics.blend_attachments[t],
+                                    p->graphics.blend_constants, masks[t],
+                                    &o0, &o1);
+                            } else {
+                                host_blend_words16(src_words[t], src_word1s[t],
+                                                   d0, d1, bmodes[t], masks[t],
+                                                   &o0, &o1);
+                            }
                             std::memcpy(cp, &o0, 4);
                             std::memcpy(cp + 4, &o1, 4);
                         } else if (color_formats[t] == 1) {
                             uint32_t dst_word = 0;
                             std::memcpy(&dst_word, cp, 4);
-                            const uint32_t out = host_blend_word10(
-                                src_words[t], dst_word, bmodes[t], masks[t]);
+                            uint32_t out = 0;
+                            if (logic_enable) {
+                                out = host_logic_apply_word(
+                                    1, p->graphics.logic_op, src_words[t],
+                                    dst_word, masks[t]);
+                            } else if (generic_blend) {
+                                out = host_blend_generic_word10(
+                                    src_words[t],
+                                    t == 0 ? src1_words[t] : 0, dst_word,
+                                    p->graphics.blend_attachments[t],
+                                    p->graphics.blend_constants, masks[t]);
+                            } else {
+                                out = host_blend_word10(
+                                    src_words[t], dst_word, bmodes[t],
+                                    masks[t]);
+                            }
                             std::memcpy(cp, &out, 4);
                         } else {
                             uint32_t dst_word = 0;
                             std::memcpy(&dst_word, cp, 4);
-                            const uint32_t out = host_blend_word8(
-                                src_words[t], dst_word, bmodes[t], masks[t],
-                                color_formats[t] == 2);
+                            uint32_t out = 0;
+                            if (logic_enable) {
+                                out = host_logic_apply_word(
+                                    color_formats[t], p->graphics.logic_op,
+                                    src_words[t], dst_word, masks[t]);
+                            } else if (generic_blend) {
+                                host_blend_generic_word8(
+                                    src_words[t],
+                                    t == 0 ? src1_words[t] : 0, dst_word,
+                                    p->graphics.blend_attachments[t],
+                                    p->graphics.blend_constants, masks[t],
+                                    color_formats[t] == 2, &out);
+                            } else {
+                                out = host_blend_word8(
+                                    src_words[t], dst_word, bmodes[t],
+                                    masks[t], color_formats[t] == 2);
+                            }
                             std::memcpy(cp, &out, 4);
                         }
                     }
@@ -14458,11 +15010,38 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_demote_enabled = false;
     bool shader_terminate_enabled = false;
     bool shader_zero_initialize_enabled = false;
+    bool depth_clamp_enabled = false;
+    bool depth_bias_clamp_enabled = false;
+    bool fill_mode_non_solid_enabled = false;
+    bool large_points_enabled = false;
+    bool independent_blend_enabled = false;
+    bool dual_src_blend_enabled = false;
+    bool logic_op_enabled = false;
+    bool multi_viewport_enabled = false;
+    auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
+        if (f.depthClamp == VK_TRUE) depth_clamp_enabled = true;
+        if (f.depthBiasClamp == VK_TRUE) depth_bias_clamp_enabled = true;
+        if (f.fillModeNonSolid == VK_TRUE) fill_mode_non_solid_enabled = true;
+        if (f.largePoints == VK_TRUE) large_points_enabled = true;
+        if (f.independentBlend == VK_TRUE) independent_blend_enabled = true;
+        if (f.dualSrcBlend == VK_TRUE) dual_src_blend_enabled = true;
+        if (f.logicOp == VK_TRUE) logic_op_enabled = true;
+        if (f.multiViewport == VK_TRUE) multi_viewport_enabled = true;
+        f.depthClamp = VK_FALSE;
+        f.depthBiasClamp = VK_FALSE;
+        f.fillModeNonSolid = VK_FALSE;
+        f.largePoints = VK_FALSE;
+        f.independentBlend = VK_FALSE;
+        f.dualSrcBlend = VK_FALSE;
+        f.logicOp = VK_FALSE;
+        f.multiViewport = VK_FALSE;
+    };
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
         robust_requested = f.robustBufferAccess == VK_TRUE;
         pipeline_stats_requested = f.pipelineStatisticsQuery == VK_TRUE;
         fragment_stores_enabled = f.fragmentStoresAndAtomics == VK_TRUE;
+        capture_raster_features(f);
         // The optional core features that are executed: dynamic indexing of
         // buffer/image descriptor arrays, robust buffer access, precise
         // occlusion queries and pipeline-statistics queries.
@@ -14522,6 +15101,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     allowed_features.pipelineStatisticsQuery == VK_TRUE;
                 fragment_stores_enabled =
                     allowed_features.fragmentStoresAndAtomics == VK_TRUE;
+                capture_raster_features(allowed_features);
                 allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
                     VK_FALSE;
@@ -15051,6 +15631,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->props = g_physical.props;
     dev->timeline_semaphore = timeline_enabled;
     dev->conditional_rendering = conditional_enabled;
+    dev->depth_clamp = depth_clamp_enabled;
+    dev->depth_bias_clamp = depth_bias_clamp_enabled;
+    dev->fill_mode_non_solid = fill_mode_non_solid_enabled;
+    dev->large_points = large_points_enabled;
+    dev->independent_blend = independent_blend_enabled;
+    dev->dual_src_blend = dual_src_blend_enabled;
+    dev->logic_op = logic_op_enabled;
+    dev->multi_viewport = multi_viewport_enabled;
     dev->robust_buffer_access =
         robust_requested || robust_buffer_access2_requested;
     dev->robust_buffer_access2 = robust_buffer_access2_requested;
@@ -20160,9 +20748,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 break;
             continue;
         }
-        if ((ci.stageCount != 1 && ci.stageCount != 2) || !ci.pStages) {
-            ICD_ERROR("vkCreateGraphicsPipelines: one vertex stage plus an "
-                      "optional fragment stage are required (got %u stages)",
+        if (ci.stageCount < 1 || ci.stageCount > 2 || !ci.pStages) {
+            ICD_ERROR("vkCreateGraphicsPipelines: one vertex stage (and a "
+                      "fragment stage unless rasterization is discarded) are "
+                      "required (got %u stages)",
                       ci.stageCount);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -20398,6 +20987,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineShaderStageCreateInfo* vs = nullptr;
         const VkPipelineShaderStageCreateInfo* fs = nullptr;
         bool bad_stage = false;
+        VkResult bad_stage_result = VK_ERROR_FEATURE_NOT_PRESENT;
         for (uint32_t s = 0; s < ci.stageCount; ++s) {
             const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
             if (st.sType !=
@@ -20422,11 +21012,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bad_stage = true;
                 break;
             }
-            if (st.stage == VK_SHADER_STAGE_VERTEX_BIT)
+            if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) {
+                if (vs) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate vertex "
+                              "stage");
+                    bad_stage = true;
+                    bad_stage_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
                 vs = &st;
-            else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            } else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                if (fs) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate fragment "
+                              "stage");
+                    bad_stage = true;
+                    bad_stage_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
                 fs = &st;
-            else {
+            } else {
                 ICD_ERROR("vkCreateGraphicsPipelines: stage 0x%x is not part "
                           "of the Aurora graphics subset",
                           static_cast<unsigned>(st.stage));
@@ -20435,7 +21039,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
         }
         if (bad_stage) {
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            overall = bad_stage_result;
             continue;
         }
         const bool has_fragment = fs != nullptr;
@@ -20490,6 +21094,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_topology = false, dyn_primitive_restart = false;
         bool dyn_vertex_stride = false;
         bool dyn_viewport_count = false, dyn_scissor_count = false;
+        bool dyn_rasterizer_discard = false;
+        bool dyn_depth_clamp = false;
+        bool dyn_polygon_mode = false;
+        bool dyn_logic_op = false;
+        bool dyn_logic_op_enable = false;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -20612,6 +21221,28 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         }
                         dyn_scissor_count = true;
                         flag = &dyn_scissor_count; break;
+                    case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+                        if (dyn_rasterizer_discard) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_rasterizer_discard = true;
+                        flag = &dyn_rasterizer_discard; break;
+                    case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+                        if (dyn_depth_clamp) { dyn_ok = false; break; }
+                        dyn_depth_clamp = true;
+                        flag = &dyn_depth_clamp; break;
+                    case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
+                        if (dyn_polygon_mode) { dyn_ok = false; break; }
+                        dyn_polygon_mode = true;
+                        flag = &dyn_polygon_mode; break;
+                    case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
+                        if (dyn_logic_op) { dyn_ok = false; break; }
+                        dyn_logic_op = true;
+                        flag = &dyn_logic_op; break;
+                    case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+                        if (dyn_logic_op_enable) { dyn_ok = false; break; }
+                        dyn_logic_op_enable = true;
+                        flag = &dyn_logic_op_enable; break;
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
                                   "is not supported (viewport/scissor count, "
@@ -20638,6 +21269,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
+        const bool static_rasterizer_discard =
+            ci.pRasterizationState &&
+            ci.pRasterizationState->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO &&
+            ci.pRasterizationState->rasterizerDiscardEnable != VK_FALSE;
         auto state_type_ok = [&](const void* pnext, VkStructureType stype,
                                  const char* name, bool allow_divisor,
                                  bool allow_line_state = false) {
@@ -20940,55 +21576,102 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (vps.viewportCount != 1 || vps.scissorCount != 1 ||
+        const uint32_t pipeline_viewport_count = vps.viewportCount;
+        const uint32_t pipeline_scissor_count = vps.scissorCount;
+        if (pipeline_viewport_count < 1 ||
+            pipeline_viewport_count > 16 ||
+            pipeline_scissor_count < 1 ||
+            pipeline_scissor_count > 16 ||
+            pipeline_viewport_count != pipeline_scissor_count ||
             (!dyn_viewport && !dyn_viewport_count && !vps.pViewports) ||
             (!dyn_scissor && !dyn_scissor_count && !vps.pScissors)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: exactly one viewport and "
-                      "scissor are required (static or dynamic)");
+            ICD_ERROR("vkCreateGraphicsPipelines: matching 1..16 viewports "
+                      "and scissors are required (got %u/%u, static or "
+                      "dynamic)",
+                      pipeline_viewport_count, pipeline_scissor_count);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        VkViewport vp{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
-        VkRect2D sc{{0, 0}, {1, 1}};
-        if (!dyn_viewport && !dyn_viewport_count) vp = vps.pViewports[0];
-        if (!dyn_scissor && !dyn_scissor_count) sc = vps.pScissors[0];
-        if (!dyn_viewport && !dyn_viewport_count &&
-            (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-             !std::isfinite(vp.x) || !std::isfinite(vp.y))) {
-            ICD_ERROR("vkCreateGraphicsPipelines: viewport must have a "
-                      "positive, finite extent and finite depth range");
+        if ((pipeline_viewport_count > 1 || pipeline_scissor_count > 1) &&
+            !d->multi_viewport) {
+            ICD_ERROR("vkCreateGraphicsPipelines: multiple viewports/scissors "
+                      "require the multiViewport feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        std::vector<VkViewport> static_viewports(pipeline_viewport_count,
+                                                 VkViewport{0.0f, 0.0f,
+                                                            1.0f, 1.0f,
+                                                            0.0f, 1.0f});
+        std::vector<VkRect2D> static_scissors(pipeline_scissor_count,
+                                              VkRect2D{{0, 0}, {1, 1}});
+        bool viewport_ok = true;
+        if (!dyn_viewport && !dyn_viewport_count) {
+            for (uint32_t i = 0; i < pipeline_viewport_count; ++i) {
+                const VkViewport& v = vps.pViewports[i];
+                if (!(v.width > 0.0f) || !(v.height > 0.0f) ||
+                    !std::isfinite(v.x) || !std::isfinite(v.y) ||
+                    !std::isfinite(v.minDepth) ||
+                    !std::isfinite(v.maxDepth)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: viewport %u must "
+                              "have a positive, finite extent and finite "
+                              "depth range", i);
+                    viewport_ok = false;
+                    break;
+                }
+                static_viewports[i] = v;
+            }
+        }
+        if (viewport_ok && !dyn_scissor && !dyn_scissor_count) {
+            for (uint32_t i = 0; i < pipeline_scissor_count; ++i) {
+                const VkRect2D& r = vps.pScissors[i];
+                if (r.offset.x < 0 || r.offset.y < 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: scissor %u offset "
+                              "must be non-negative", i);
+                    viewport_ok = false;
+                    break;
+                }
+                static_scissors[i] = r;
+            }
+        }
+        if (!viewport_ok) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (!dyn_scissor && !dyn_scissor_count &&
-            (sc.offset.x < 0 || sc.offset.y < 0)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: scissor offset must be "
-                      "non-negative");
-            overall = VK_ERROR_INITIALIZATION_FAILED;
-            continue;
-        }
+        VkViewport vp = static_viewports[0];
+        VkRect2D sc = static_scissors[0];
         const VkPipelineRasterizationStateCreateInfo& rs =
             *ci.pRasterizationState;
         const VkCullModeFlags cull = dyn_cull_mode
             ? static_cast<VkCullModeFlags>(VK_CULL_MODE_NONE)
             : rs.cullMode;
+        const bool static_depth_bias_active =
+            !dyn_depth_bias && (rs.depthBiasEnable != VK_FALSE ||
+                                dyn_depth_bias_enable);
         const bool bias_valid =
-            (rs.depthBiasEnable == VK_FALSE || dyn_depth_bias_enable ||
-             dyn_depth_bias ||
-             std::isfinite(rs.depthBiasConstantFactor)) &&
-            (dyn_depth_bias || rs.depthBiasSlopeFactor == 0.0f);
-        if (rs.rasterizerDiscardEnable != VK_FALSE ||
-            rs.polygonMode != VK_POLYGON_MODE_FILL ||
-            !bias_valid ||
+            !static_depth_bias_active ||
+            (std::isfinite(rs.depthBiasConstantFactor) &&
+             std::isfinite(rs.depthBiasClamp) && rs.depthBiasClamp >= 0.0f &&
+             rs.depthBiasSlopeFactor == 0.0f);
+        if (!bias_valid ||
+            (rs.depthBiasClamp != 0.0f && !d->depth_bias_clamp) ||
+            (!dyn_depth_clamp && rs.depthClampEnable != VK_FALSE &&
+             !d->depth_clamp) ||
+            (!dyn_polygon_mode && rs.polygonMode != VK_POLYGON_MODE_FILL &&
+             !d->fill_mode_non_solid) ||
+            (!dyn_polygon_mode && rs.polygonMode != VK_POLYGON_MODE_FILL &&
+             rs.polygonMode != VK_POLYGON_MODE_LINE &&
+             rs.polygonMode != VK_POLYGON_MODE_POINT) ||
             (!dyn_cull_mode &&
              (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0) ||
             (!dyn_front_face &&
              (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
               rs.frontFace != VK_FRONT_FACE_CLOCKWISE))) {
-            ICD_ERROR("vkCreateGraphicsPipelines: rasterization state outside "
-                      "the Aurora subset (FILL, constant depth bias only (slope "
-                      "must be 0), optional depth clamp, discard off, cull "
-                      "NONE/FRONT/BACK)");
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterization state is "
+                      "invalid or requires an unenabled feature (polygon mode "
+                      "FILL/LINE/POINT needs fillModeNonSolid, non-zero "
+                      "depthBiasClamp needs depthBiasClamp, depthClampEnable "
+                      "needs depthClamp, slope factor must be 0)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -21206,10 +21889,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const bool uses_color_attachments =
             dynamic_pipeline || subpass_active_colors > 0;
+        bool pipeline_uses_dual_source = false;
         VkPipelineColorBlendStateCreateInfo cbs{};
         VkPipelineColorBlendAttachmentState cba{};
         cba.colorWriteMask = 0xF;
         std::vector<uint32_t> blend_modes;
+        std::vector<bool> blend_generic;
         if (uses_color_attachments) {
             if (!ci.pColorBlendState) {
                 ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState is "
@@ -21218,10 +21903,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             cbs = *ci.pColorBlendState;
-            if (cbs.logicOpEnable != VK_FALSE || cbs.attachmentCount < 1 ||
-                cbs.attachmentCount > 4 || !cbs.pAttachments) {
+            if (cbs.attachmentCount < 1 || cbs.attachmentCount > 4 ||
+                !cbs.pAttachments) {
                 ICD_ERROR("vkCreateGraphicsPipelines: 1..4 colour blend "
-                          "attachments without logic op are required (got %u)",
+                          "attachments are required (got %u)",
                           cbs.attachmentCount);
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
@@ -21235,8 +21920,33 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
+            if (cbs.logicOpEnable != VK_FALSE &&
+                (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
+                 cbs.logicOp > VK_LOGIC_OP_SET)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: logicOp %d is invalid",
+                          static_cast<int>(cbs.logicOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (cbs.logicOpEnable != VK_FALSE && !d->logic_op &&
+                !dyn_logic_op_enable) {
+                ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable requires "
+                          "the logicOp feature to be enabled");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (cbs.logicOpEnable != VK_FALSE &&
+                d->backend->rtl_graphics()) {
+                ICD_ERROR("vkCreateGraphicsPipelines: logicOp is not "
+                          "representable by the default 134-port RTL ROP "
+                          "block ABI; host RefBackend only");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
             blend_modes.assign(cbs.attachmentCount, 0);
+            blend_generic.assign(cbs.attachmentCount, false);
             bool blend_ok = true;
+            bool uses_src1 = false;
             for (uint32_t i = 0; i < cbs.attachmentCount; ++i) {
                 const VkPipelineColorBlendAttachmentState& ba =
                     cbs.pAttachments[i];
@@ -21247,39 +21957,89 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     blend_ok = false;
                     break;
                 }
-                if (ba.blendEnable != VK_FALSE &&
-                    i < pipeline_color_formats.size() &&
-                    is_rgba32f_image_format(pipeline_color_formats[i])) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: RGBA32F colour "
-                              "attachment %u supports replace-only blending "
-                              "(blendEnable must be VK_FALSE)", i);
+                if (i > 0 && !d->independent_blend &&
+                    std::memcmp(&ba, &cbs.pAttachments[0], sizeof ba) != 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
+                              "differs from attachment 0 but the "
+                              "independentBlend feature is not enabled", i);
                     blend_ok = false;
                     break;
                 }
-                // Dynamic BLEND_CONSTANTS stores/snapshots the four floats at
-                // set/draw time, but the ROP blend-mode subset has no constant
-                // factor operand, so CONSTANT_COLOR/ALPHA factors still fail
-                // loudly here rather than silently ignoring the constants.
-                if (!rtl_blend_mode(ba, &blend_modes[i])) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
-                              "blend factors/ops are not implemented by the "
-                              "RTL ROP (equal colour/alpha factors; ADD with "
-                              "SRC_ALPHA/ONE_MINUS_SRC_ALPHA, ONE/ONE, "
-                              "ONE_MINUS_DST_ALPHA/DST_ALPHA, "
-                              "ONE_MINUS_SRC_ALPHA/SRC_ALPHA, ONE/ZERO; "
-                              "SUBTRACT or REVERSE_SUBTRACT with ONE/ONE; "
-                              "MIN/MAX with ONE/ONE)",
+                if (cbs.logicOpEnable != VK_FALSE &&
+                    ba.blendEnable != VK_FALSE) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable "
+                              "requires blendEnable VK_FALSE on attachment %u",
                               i);
                     blend_ok = false;
                     break;
                 }
-                // G6.12: per-target blend/mask applies per sample at 4x/8x too;
-                // only the RTL ROP blend-mode subset above is accepted.
+                if (ba.blendEnable != VK_FALSE && !dyn_logic_op_enable) {
+                    if (!valid_blend_factor(ba.srcColorBlendFactor) ||
+                        !valid_blend_factor(ba.dstColorBlendFactor) ||
+                        !valid_blend_factor(ba.srcAlphaBlendFactor) ||
+                        !valid_blend_factor(ba.dstAlphaBlendFactor) ||
+                        !valid_blend_op(ba.colorBlendOp) ||
+                        !valid_blend_op(ba.alphaBlendOp)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: colour "
+                                  "attachment %u has an invalid blend "
+                                  "factor/op enum", i);
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        blend_ok = false;
+                        break;
+                    }
+                    if (dual_source_blend_factor(ba.srcColorBlendFactor) ||
+                        dual_source_blend_factor(ba.dstColorBlendFactor) ||
+                        dual_source_blend_factor(ba.srcAlphaBlendFactor) ||
+                        dual_source_blend_factor(ba.dstAlphaBlendFactor)) {
+                        if (!d->dual_src_blend) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: attachment "
+                                      "%u uses dual-source blend factors but "
+                                      "the dualSrcBlend feature is not "
+                                      "enabled", i);
+                            blend_ok = false;
+                            break;
+                        }
+                        if (i != 0) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: dual-source "
+                                      "blend factors are only valid on "
+                                      "attachment 0 (maxFragmentDualSrc"
+                                      "Attachments=1), got attachment %u",
+                                      i);
+                            blend_ok = false;
+                            break;
+                        }
+                        uses_src1 = true;
+                        pipeline_uses_dual_source = true;
+                    }
+                    if (i < pipeline_color_formats.size() &&
+                        is_rgba32f_image_format(pipeline_color_formats[i])) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: RGBA32F colour "
+                                  "attachment %u supports replace-only "
+                                  "blending (blendEnable must be VK_FALSE)", i);
+                        blend_ok = false;
+                        break;
+                    }
+                }
+                if (!rtl_blend_mode(ba, &blend_modes[i])) {
+                    blend_modes[i] = 0;
+                    blend_generic[i] = true;
+                    if (d->backend->rtl_graphics()) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: colour "
+                                  "attachment %u blend factors/ops are not "
+                                  "representable by the default 134-port RTL "
+                                  "ROP block ABI", i);
+                        blend_ok = false;
+                        break;
+                    }
+                }
             }
             if (!blend_ok) {
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                overall = (overall == VK_SUCCESS)
+                              ? VK_ERROR_FEATURE_NOT_PRESENT
+                              : overall;
                 continue;
             }
+            (void)uses_src1;
             cba = cbs.pAttachments[0];
         } else if (ci.pColorBlendState && subpass_declared_colors > 0) {
             // A subpass with zero declared colour attachments ignores colour
@@ -21381,6 +22141,38 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (vcr.graphics.has_point_size && !d->large_points) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex shader gl_PointSize "
+                      "output requires the largePoints feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (fcr.graphics.has_dual_source && !d->dual_src_blend) {
+            ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment output "
+                      "(Location 0, Index 1) requires the dualSrcBlend feature");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (pipeline_uses_dual_source && !fcr.graphics.has_dual_source) {
+            ICD_ERROR("vkCreateGraphicsPipelines: dual-source blend factors "
+                      "require a fragment output at Location 0, Index 1");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (d->backend->rtl_graphics() &&
+            (fcr.graphics.has_dual_source || vcr.graphics.has_point_size)) {
+            // largePoints per-vertex PointSize and dual-source outputs are
+            // carried by host/shader staging; the default RTL rasterizer/ROP
+            // block ABI does not accept them yet. Reject loudly rather than
+            // silently using a scalar size or zero source1.
+            if (fcr.graphics.has_dual_source) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment "
+                          "output is not representable by the default RTL ROP "
+                          "block ABI; host RefBackend only");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         // Every shader vertex input location must be supplied by an attribute.
         bool inputs_ok = true;
         for (uint32_t loc : vcr.graphics.input_locations) {
@@ -21469,6 +22261,28 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ias.primitiveRestartEnable != VK_FALSE;
         p->graphics.viewport = vp;
         p->graphics.scissor = sc;
+        p->graphics.viewports = static_viewports;
+        p->graphics.scissors = static_scissors;
+        p->graphics.polygon_mode =
+            dyn_polygon_mode ? VK_POLYGON_MODE_FILL : rs.polygonMode;
+        p->graphics.rasterizer_discard =
+            static_rasterizer_discard && !dyn_rasterizer_discard;
+        p->graphics.depth_clamp_enable =
+            !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
+        p->graphics.depth_bias_clamp = rs.depthBiasClamp;
+        p->graphics.logic_op_enable =
+            cbs.logicOpEnable != VK_FALSE && !dyn_logic_op_enable;
+        p->graphics.logic_op = cbs.logicOp;
+        p->graphics.blend_attachments.clear();
+        if (uses_color_attachments && cbs.pAttachments) {
+            p->graphics.blend_attachments.assign(
+                cbs.pAttachments, cbs.pAttachments + cbs.attachmentCount);
+        } else {
+            p->graphics.blend_attachments.push_back(cba);
+        }
+        p->graphics.blend_generic = blend_generic;
+        if (p->graphics.blend_generic.empty())
+            p->graphics.blend_generic.push_back(false);
         p->graphics.dynamic_viewport = dyn_viewport;
         p->graphics.dynamic_scissor = dyn_scissor;
         p->graphics.dynamic_line_width = dyn_line_width;
@@ -21499,6 +22313,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_vertex_stride = dyn_vertex_stride;
         p->graphics.dyn_viewport_count = dyn_viewport_count;
         p->graphics.dyn_scissor_count = dyn_scissor_count;
+        p->graphics.dyn_rasterizer_discard = dyn_rasterizer_discard;
+        p->graphics.dyn_depth_clamp = dyn_depth_clamp;
+        p->graphics.dyn_polygon_mode = dyn_polygon_mode;
+        p->graphics.dyn_logic_op = dyn_logic_op;
+        p->graphics.dyn_logic_op_enable = dyn_logic_op_enable;
         p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;
@@ -21541,7 +22360,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.alpha_to_coverage =
             ms.alphaToCoverageEnable != VK_FALSE;
         p->graphics.alpha_to_one = ms.alphaToOneEnable != VK_FALSE;
-        p->graphics.depth_clamp_enable = rs.depthClampEnable != VK_FALSE;
         p->graphics.depth_bias_enable =
             !dyn_depth_bias_enable && rs.depthBiasEnable != VK_FALSE;
         p->graphics.depth_bias_constant =
@@ -21584,6 +22402,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (has_fragment) fill_kernel(&p->fragment_kernel, fcr);
         p->vertex_info = vcr.graphics;
         if (has_fragment) p->fragment_info = fcr.graphics;
+        p->uses_dual_source = pipeline_uses_dual_source;
         // Descriptor bindings used by either stage (the ICD fills the same
         // constant-bank slots for both stage launches).  If both stages
         // declare the same binding, keep the larger shader-visible array
@@ -22329,6 +23148,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_vertex_strides = false;
     cb->dyn_has_viewport_count = false;
     cb->dyn_has_scissor_count = false;
+    cb->dyn_viewports.clear();
+    cb->dyn_viewport_set.clear();
+    cb->dyn_scissors.clear();
+    cb->dyn_scissor_set.clear();
+    cb->dyn_has_rasterizer_discard = false;
+    cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_polygon_mode = false;
+    cb->dyn_has_logic_op = false;
+    cb->dyn_has_logic_op_enable = false;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
@@ -22476,6 +23304,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_vertex_strides = false;
     cb->dyn_has_viewport_count = false;
     cb->dyn_has_scissor_count = false;
+    cb->dyn_viewports.clear();
+    cb->dyn_viewport_set.clear();
+    cb->dyn_scissors.clear();
+    cb->dyn_scissor_set.clear();
+    cb->dyn_has_rasterizer_discard = false;
+    cb->dyn_has_depth_clamp = false;
+    cb->dyn_has_polygon_mode = false;
+    cb->dyn_has_logic_op = false;
+    cb->dyn_has_logic_op_enable = false;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
@@ -22924,25 +23761,69 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         ICD_ERROR("%s: %s", what, msg.c_str());
         return false;
     };
-    if (gs->dyn_viewport) {
-        if (!cb->dyn_has_viewport)
-            return reject("dynamic viewport state was not set before draw");
-        const VkViewport& vp = cb->dyn_viewport;
-        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))
-            return reject("dynamic viewport has an invalid extent/depth");
-        gs->viewport = vp;
+    if (gs->dyn_viewport || gs->dyn_viewport_count) {
+        uint32_t need = 0;
+        if (gs->dyn_viewport_count) {
+            if (!cb->dyn_has_viewport_count)
+                return reject("dynamic viewport-with-count state was not set "
+                              "before draw");
+            need = cb->dyn_viewport_count_value;
+        } else {
+            if (!cb->dyn_has_viewport)
+                return reject("dynamic viewport state was not set before draw");
+            need = static_cast<uint32_t>(gs->viewports.size());
+        }
+        if (need < 1 || need > 16)
+            return reject("dynamic viewport count must be 1..16");
+        if (cb->dyn_viewports.size() < need)
+            return reject("dynamic viewport slot was not set before draw");
+        gs->viewports.resize(need);
+        for (uint32_t i = 0; i < need; ++i) {
+            if (i >= cb->dyn_viewport_set.size() ||
+                !cb->dyn_viewport_set[i])
+                return reject("dynamic viewport slot " + std::to_string(i) +
+                              " was not set before draw");
+            const VkViewport& vp = cb->dyn_viewports[i];
+            if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+                !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+                !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))
+                return reject("dynamic viewport has an invalid extent/depth");
+            gs->viewports[i] = vp;
+        }
+        gs->viewport = gs->viewports[0];
     }
-    if (gs->dyn_scissor) {
-        if (!cb->dyn_has_scissor)
-            return reject("dynamic scissor state was not set before draw");
-        const VkRect2D& sc = cb->dyn_scissor;
-        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-            sc.extent.height == 0)
-            return reject("dynamic scissor is empty or negative");
-        gs->scissor = sc;
+    if (gs->dyn_scissor || gs->dyn_scissor_count) {
+        uint32_t need = 0;
+        if (gs->dyn_scissor_count) {
+            if (!cb->dyn_has_scissor_count)
+                return reject("dynamic scissor-with-count state was not set "
+                              "before draw");
+            need = cb->dyn_scissor_count_value;
+        } else {
+            if (!cb->dyn_has_scissor)
+                return reject("dynamic scissor state was not set before draw");
+            need = static_cast<uint32_t>(gs->scissors.size());
+        }
+        if (need < 1 || need > 16)
+            return reject("dynamic scissor count must be 1..16");
+        if (cb->dyn_scissors.size() < need)
+            return reject("dynamic scissor slot was not set before draw");
+        gs->scissors.resize(need);
+        for (uint32_t i = 0; i < need; ++i) {
+            if (i >= cb->dyn_scissor_set.size() ||
+                !cb->dyn_scissor_set[i])
+                return reject("dynamic scissor slot " + std::to_string(i) +
+                              " was not set before draw");
+            const VkRect2D& sc = cb->dyn_scissors[i];
+            if (sc.offset.x < 0 || sc.offset.y < 0 ||
+                sc.extent.width == 0 || sc.extent.height == 0)
+                return reject("dynamic scissor is empty or negative");
+            gs->scissors[i] = sc;
+        }
+        gs->scissor = gs->scissors[0];
     }
+    if (gs->viewports.size() != gs->scissors.size())
+        return reject("effective viewport and scissor counts differ");
     if (gs->dyn_line_width) {
         if (!cb->dyn_has_line_width)
             return reject("dynamic line width was not set before draw");
@@ -22991,28 +23872,7 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             return reject("dynamic depth compare op is invalid");
         gs->depth_compare_op = cb->dyn_depth_compare;
     }
-    if (gs->dyn_viewport_count) {
-        if (!cb->dyn_has_viewport_count)
-            return reject("dynamic viewport-with-count state was not set "
-                          "before draw");
-        const VkViewport& vp = cb->dyn_viewport_count;
-        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))
-            return reject("dynamic viewport-with-count has an invalid "
-                          "extent/depth");
-        gs->viewport = vp;
-    }
-    if (gs->dyn_scissor_count) {
-        if (!cb->dyn_has_scissor_count)
-            return reject("dynamic scissor-with-count state was not set "
-                          "before draw");
-        const VkRect2D& sc = cb->dyn_scissor_count;
-        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-            sc.extent.height == 0)
-            return reject("dynamic scissor-with-count is empty or negative");
-        gs->scissor = sc;
-    }
+
     if (gs->dyn_stencil_test) {
         if (!cb->dyn_has_stencil_test)
             return reject("dynamic stencil test enable was not set before "
@@ -23084,8 +23944,77 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             return reject("dynamic depth bias values were not set before "
                           "draw");
         gs->depth_bias_constant = cb->dyn_depth_bias_constant;
+        gs->depth_bias_clamp = cb->dyn_depth_bias_clamp;
     }
-    if (!gs->depth_bias_enable) gs->depth_bias_constant = 0.0f;
+    if (!gs->depth_bias_enable) {
+        gs->depth_bias_constant = 0.0f;
+        gs->depth_bias_clamp = 0.0f;
+    }
+    if (gs->depth_bias_enable && gs->depth_bias_clamp != 0.0f &&
+        (!cb->device || !cb->device->depth_bias_clamp))
+        return reject("non-zero depthBiasClamp requires the depthBiasClamp "
+                      "feature to be enabled");
+    if (gs->dyn_rasterizer_discard) {
+        if (!cb->dyn_has_rasterizer_discard)
+            return reject("dynamic rasterizer discard enable was not set "
+                          "before draw");
+        gs->rasterizer_discard = cb->dyn_rasterizer_discard;
+    }
+    if (gs->dyn_depth_clamp) {
+        if (!cb->dyn_has_depth_clamp)
+            return reject("dynamic depth clamp enable was not set before "
+                          "draw");
+        gs->depth_clamp_enable = cb->dyn_depth_clamp;
+    }
+    if (gs->depth_clamp_enable && (!cb->device || !cb->device->depth_clamp))
+        return reject("depthClampEnable requires the depthClamp feature to "
+                      "be enabled");
+    if (gs->dyn_polygon_mode) {
+        if (!cb->dyn_has_polygon_mode)
+            return reject("dynamic polygon mode was not set before draw");
+        if (cb->dyn_polygon_mode != VK_POLYGON_MODE_FILL &&
+            cb->dyn_polygon_mode != VK_POLYGON_MODE_LINE &&
+            cb->dyn_polygon_mode != VK_POLYGON_MODE_POINT)
+            return reject("dynamic polygon mode is invalid");
+        if (cb->dyn_polygon_mode != VK_POLYGON_MODE_FILL &&
+            (!cb->device || !cb->device->fill_mode_non_solid))
+            return reject("non-fill polygon mode requires the "
+                          "fillModeNonSolid feature to be enabled");
+        gs->polygon_mode = cb->dyn_polygon_mode;
+    }
+    if (gs->dyn_logic_op) {
+        if (!cb->dyn_has_logic_op)
+            return reject("dynamic logic op was not set before draw");
+        if (cb->dyn_logic_op < VK_LOGIC_OP_CLEAR ||
+            cb->dyn_logic_op > VK_LOGIC_OP_SET)
+            return reject("dynamic logic op is invalid");
+        gs->logic_op = cb->dyn_logic_op;
+    }
+    if (gs->dyn_logic_op_enable) {
+        if (!cb->dyn_has_logic_op_enable)
+            return reject("dynamic logic op enable was not set before draw");
+        gs->logic_op_enable = cb->dyn_logic_op_enable;
+    }
+    if (gs->logic_op_enable) {
+        if (!cb->device || !cb->device->logic_op)
+            return reject("logicOpEnable requires the logicOp feature to be "
+                          "enabled");
+        for (bool enabled : gs->blend_enables)
+            if (enabled)
+                return reject("logicOpEnable requires every attachment "
+                              "blendEnable to be VK_FALSE");
+        if (cb->device && cb->device->backend &&
+            cb->device->backend->rtl_graphics())
+            return reject("logicOp is not representable by the default "
+                          "134-port RTL ROP block ABI");
+    }
+    if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
+        if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
+            return reject("non-fill polygon mode supports 1x only");
+        if (p && p->fragment_info.has_derivatives)
+            return reject("non-fill polygon mode does not support fragment "
+                          "derivatives");
+    }
     if (gs->dyn_topology) {
         if (!cb->dyn_has_topology)
             return reject("dynamic primitive topology was not set before "
@@ -26675,24 +27604,43 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
     uint32_t viewportCount, const VkViewport* pViewports) {
     if (!check_recording(commandBuffer, "vkCmdSetViewport")) return;
     VkCommandBuffer_T* cb = commandBuffer;
-    if (firstViewport != 0 || viewportCount != 1 || !pViewports) {
-        ICD_ERROR("vkCmdSetViewport: exactly one viewport at index 0 is "
-                  "required (first=%u count=%u)",
+    if (!pViewports || viewportCount == 0 || viewportCount > 16 ||
+        firstViewport >= 16 || firstViewport + viewportCount > 16) {
+        ICD_ERROR("vkCmdSetViewport: viewports %u..%u are outside the "
+                  "1..16 maxViewports range (first=%u count=%u)",
+                  firstViewport, firstViewport + viewportCount,
                   firstViewport, viewportCount);
         return;
     }
-    const VkViewport& vp = pViewports[0];
-    if (!(vp.width > 0.0f) || !(vp.height > 0.0f) || !std::isfinite(vp.x) ||
-        !std::isfinite(vp.y) || !std::isfinite(vp.minDepth) ||
-        !std::isfinite(vp.maxDepth)) {
-        ICD_ERROR("vkCmdSetViewport: viewport must have a positive finite "
-                  "extent and finite depth range");
-        return;
+    for (uint32_t i = 0; i < viewportCount; ++i) {
+        const VkViewport& vp = pViewports[i];
+        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
+            ICD_ERROR("vkCmdSetViewport: viewport %u must have a positive "
+                      "finite extent and finite depth range",
+                      firstViewport + i);
+            return;
+        }
     }
-    cb->dyn_viewport = vp;
-    cb->dyn_has_viewport = true;
-    cb->active_viewport = vp;
-    cb->has_dynamic_viewport = true;
+    const uint32_t need = firstViewport + viewportCount;
+    if (cb->dyn_viewports.size() < need)
+        cb->dyn_viewports.resize(need, VkViewport{0, 0, 1, 1, 0, 1});
+    if (cb->dyn_viewport_set.size() < need)
+        cb->dyn_viewport_set.resize(need, false);
+    for (uint32_t i = 0; i < viewportCount; ++i) {
+        cb->dyn_viewports[firstViewport + i] = pViewports[i];
+        cb->dyn_viewport_set[firstViewport + i] = true;
+    }
+    if (!cb->dyn_viewport_set.empty() && cb->dyn_viewport_set[0]) {
+        cb->dyn_viewport = cb->dyn_viewports[0];
+        cb->dyn_has_viewport = true;
+        cb->active_viewport = cb->dyn_viewports[0];
+        cb->has_dynamic_viewport = true;
+    } else {
+        cb->dyn_has_viewport = false;
+        cb->has_dynamic_viewport = false;
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
@@ -26700,21 +27648,40 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
     uint32_t scissorCount, const VkRect2D* pScissors) {
     if (!check_recording(commandBuffer, "vkCmdSetScissor")) return;
     VkCommandBuffer_T* cb = commandBuffer;
-    if (firstScissor != 0 || scissorCount != 1 || !pScissors) {
-        ICD_ERROR("vkCmdSetScissor: exactly one scissor at index 0 is "
-                  "required (first=%u count=%u)",
+    if (!pScissors || scissorCount == 0 || scissorCount > 16 ||
+        firstScissor >= 16 || firstScissor + scissorCount > 16) {
+        ICD_ERROR("vkCmdSetScissor: scissors %u..%u are outside the 1..16 "
+                  "maxViewports range (first=%u count=%u)",
+                  firstScissor, firstScissor + scissorCount,
                   firstScissor, scissorCount);
         return;
     }
-    const VkRect2D& sc = pScissors[0];
-    if (sc.offset.x < 0 || sc.offset.y < 0) {
-        ICD_ERROR("vkCmdSetScissor: scissor offset must be non-negative");
-        return;
+    for (uint32_t i = 0; i < scissorCount; ++i) {
+        const VkRect2D& sc = pScissors[i];
+        if (sc.offset.x < 0 || sc.offset.y < 0) {
+            ICD_ERROR("vkCmdSetScissor: scissor %u offset must be "
+                      "non-negative", firstScissor + i);
+            return;
+        }
     }
-    cb->dyn_scissor = sc;
-    cb->dyn_has_scissor = true;
-    cb->active_scissor = sc;
-    cb->has_dynamic_scissor = true;
+    const uint32_t need = firstScissor + scissorCount;
+    if (cb->dyn_scissors.size() < need)
+        cb->dyn_scissors.resize(need, VkRect2D{{0, 0}, {1, 1}});
+    if (cb->dyn_scissor_set.size() < need)
+        cb->dyn_scissor_set.resize(need, false);
+    for (uint32_t i = 0; i < scissorCount; ++i) {
+        cb->dyn_scissors[firstScissor + i] = pScissors[i];
+        cb->dyn_scissor_set[firstScissor + i] = true;
+    }
+    if (!cb->dyn_scissor_set.empty() && cb->dyn_scissor_set[0]) {
+        cb->dyn_scissor = cb->dyn_scissors[0];
+        cb->dyn_has_scissor = true;
+        cb->active_scissor = cb->dyn_scissors[0];
+        cb->has_dynamic_scissor = true;
+    } else {
+        cb->dyn_has_scissor = false;
+        cb->has_dynamic_scissor = false;
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -26948,17 +27915,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
                   float depthBiasClamp, float depthBiasSlopeFactor) {
     if (!check_recording(commandBuffer, "vkCmdSetDepthBias")) return;
-    const double c = static_cast<double>(depthBiasConstantFactor);
     if (!std::isfinite(depthBiasConstantFactor) ||
         !std::isfinite(depthBiasClamp) ||
         !std::isfinite(depthBiasSlopeFactor) ||
-        depthBiasSlopeFactor != 0.0f || depthBiasClamp != 0.0f ||
-        c < -2147483648.0 || c > 2147483647.0) {
-        ICD_ERROR("vkCmdSetDepthBias: bounded constant bias only (finite "
-                  "constant factor, slopeFactor 0, clamp 0)");
+        depthBiasSlopeFactor != 0.0f || depthBiasClamp < 0.0f) {
+        ICD_ERROR("vkCmdSetDepthBias: finite constant factor, non-negative "
+                  "clamp and slopeFactor 0 are required");
+        return;
+    }
+    if (depthBiasClamp != 0.0f &&
+        (!commandBuffer->device || !commandBuffer->device->depth_bias_clamp)) {
+        ICD_ERROR("vkCmdSetDepthBias: non-zero depthBiasClamp requires the "
+                  "depthBiasClamp feature to be enabled");
         return;
     }
     commandBuffer->dyn_depth_bias_constant = depthBiasConstantFactor;
+    commandBuffer->dyn_depth_bias_clamp = depthBiasClamp;
     commandBuffer->dyn_has_depth_bias = true;
 }
 
@@ -26991,41 +27963,61 @@ vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer,
                           uint32_t viewportCount,
                           const VkViewport* pViewports) {
     if (!check_recording(commandBuffer, "vkCmdSetViewportWithCount")) return;
-    if (viewportCount != 1 || !pViewports) {
-        ICD_ERROR("vkCmdSetViewportWithCount: exactly one viewport is "
-                  "required (count=%u)", viewportCount);
+    if (viewportCount == 0 || viewportCount > 16 || !pViewports) {
+        ICD_ERROR("vkCmdSetViewportWithCount: 1..16 viewports are required "
+                  "(count=%u)", viewportCount);
         return;
     }
-    const VkViewport& vp = pViewports[0];
-    if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-        !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-        !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
-        ICD_ERROR("vkCmdSetViewportWithCount: viewport must have a positive "
-                  "finite extent and finite depth range");
-        return;
+    for (uint32_t i = 0; i < viewportCount; ++i) {
+        const VkViewport& vp = pViewports[i];
+        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
+            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
+            ICD_ERROR("vkCmdSetViewportWithCount: viewport %u must have a "
+                      "positive finite extent and finite depth range", i);
+            return;
+        }
     }
-    commandBuffer->dyn_viewport_count = vp;
-    commandBuffer->dyn_has_viewport_count = true;
+    VkCommandBuffer_T* cb = commandBuffer;
+    cb->dyn_viewports.assign(pViewports, pViewports + viewportCount);
+    cb->dyn_viewport_set.assign(viewportCount, true);
+    cb->dyn_viewport_count = pViewports[0];
+    cb->dyn_viewport_count_value = viewportCount;
+    cb->dyn_has_viewport_count = true;
+    cb->dyn_viewport = pViewports[0];
+    cb->dyn_has_viewport = true;
+    cb->active_viewport = pViewports[0];
+    cb->has_dynamic_viewport = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissorCount,
                          const VkRect2D* pScissors) {
     if (!check_recording(commandBuffer, "vkCmdSetScissorWithCount")) return;
-    if (scissorCount != 1 || !pScissors) {
-        ICD_ERROR("vkCmdSetScissorWithCount: exactly one scissor is required "
+    if (scissorCount == 0 || scissorCount > 16 || !pScissors) {
+        ICD_ERROR("vkCmdSetScissorWithCount: 1..16 scissors are required "
                   "(count=%u)", scissorCount);
         return;
     }
-    const VkRect2D& sc = pScissors[0];
-    if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
-        sc.extent.height == 0) {
-        ICD_ERROR("vkCmdSetScissorWithCount: scissor must be a non-empty "
-                  "rectangle");
-        return;
+    for (uint32_t i = 0; i < scissorCount; ++i) {
+        const VkRect2D& sc = pScissors[i];
+        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+            sc.extent.height == 0) {
+            ICD_ERROR("vkCmdSetScissorWithCount: scissor %u must be a "
+                      "non-empty non-negative rectangle", i);
+            return;
+        }
     }
-    commandBuffer->dyn_scissor_count = sc;
-    commandBuffer->dyn_has_scissor_count = true;
+    VkCommandBuffer_T* cb = commandBuffer;
+    cb->dyn_scissors.assign(pScissors, pScissors + scissorCount);
+    cb->dyn_scissor_set.assign(scissorCount, true);
+    cb->dyn_scissor_count = pScissors[0];
+    cb->dyn_scissor_count_value = scissorCount;
+    cb->dyn_has_scissor_count = true;
+    cb->dyn_scissor = pScissors[0];
+    cb->dyn_has_scissor = true;
+    cb->active_scissor = pScissors[0];
+    cb->has_dynamic_scissor = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -30085,6 +31077,50 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(
     commandBuffer->active_rasterizer_discard =
         rasterizerDiscardEnable != VK_FALSE;
     commandBuffer->has_rasterizer_discard = true;
+    commandBuffer->dyn_rasterizer_discard =
+        rasterizerDiscardEnable != VK_FALSE;
+    commandBuffer->dyn_has_rasterizer_discard = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthClampEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetDepthClampEnableEXT"))
+        return;
+    commandBuffer->dyn_depth_clamp = depthClampEnable != VK_FALSE;
+    commandBuffer->dyn_has_depth_clamp = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
+    VkCommandBuffer commandBuffer, VkPolygonMode polygonMode) {
+    if (!check_recording(commandBuffer, "vkCmdSetPolygonModeEXT")) return;
+    if (polygonMode != VK_POLYGON_MODE_FILL &&
+        polygonMode != VK_POLYGON_MODE_LINE &&
+        polygonMode != VK_POLYGON_MODE_POINT) {
+        ICD_ERROR("vkCmdSetPolygonModeEXT: invalid polygon mode %d",
+                  static_cast<int>(polygonMode));
+        return;
+    }
+    commandBuffer->dyn_polygon_mode = polygonMode;
+    commandBuffer->dyn_has_polygon_mode = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(
+    VkCommandBuffer commandBuffer, VkLogicOp logicOp) {
+    if (!check_recording(commandBuffer, "vkCmdSetLogicOpEXT")) return;
+    if (logicOp < VK_LOGIC_OP_CLEAR || logicOp > VK_LOGIC_OP_SET) {
+        ICD_ERROR("vkCmdSetLogicOpEXT: invalid logic op %d",
+                  static_cast<int>(logicOp));
+        return;
+    }
+    commandBuffer->dyn_logic_op = logicOp;
+    commandBuffer->dyn_has_logic_op = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 logicOpEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetLogicOpEnableEXT")) return;
+    commandBuffer->dyn_logic_op_enable = logicOpEnable != VK_FALSE;
+    commandBuffer->dyn_has_logic_op_enable = true;
 }
 
 // ---------------------------------------------------------------------------

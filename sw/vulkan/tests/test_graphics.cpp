@@ -133,11 +133,24 @@ struct GfxContext {
         VkPhysicalDeviceHostQueryResetFeatures hqr{};
         hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
         hqr.hostQueryReset = VK_TRUE;
+        VkPhysicalDeviceFeatures feat{};
+        feat.depthClamp = VK_TRUE;
+        feat.depthBiasClamp = VK_TRUE;
+        feat.fillModeNonSolid = VK_TRUE;
+        feat.largePoints = VK_TRUE;
+        feat.independentBlend = VK_TRUE;
+        feat.dualSrcBlend = VK_TRUE;
+        feat.logicOp = VK_TRUE;
+        feat.multiViewport = VK_TRUE;
+        VkPhysicalDeviceFeatures2 features2{};
+        features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        features2.features = feat;
+        features2.pNext = &hqr;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.pNext = &hqr;
+        dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
 
@@ -7874,9 +7887,9 @@ bool test_rop_v2(GfxContext& ctx, const char* outdir) {
         if (bad) { vkDestroyPipeline(ctx.device, bad, nullptr); bad = VK_NULL_HANDLE; }
         EXPECT(!make_pipeline(d24rp, true, 0xF, false, false, false, 0,
                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
-                              VK_BLEND_FACTOR_CONSTANT_COLOR,
+                              static_cast<VkBlendFactor>(999),
                               VK_BLEND_FACTOR_ONE, false, &bad),
-               "an unsupported blend factor is rejected");
+               "an invalid blend factor is rejected");
         if (bad) { vkDestroyPipeline(ctx.device, bad, nullptr); bad = VK_NULL_HANDLE; }
         EXPECT(!make_pipeline(d24rp, false, 0xF, false, false, true, 7,
                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
@@ -8488,12 +8501,14 @@ bool test_state_breadth(GfxContext& ctx) {
         return out;
     };
     {
-        VkPipeline bad = make_pipe(
-            {VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE}, false);
-        if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
         VkPipeline bad2 = make_pipe(
             {VK_DYNAMIC_STATE_SAMPLE_MASK_EXT}, false);
         if (bad2) vkDestroyPipeline(ctx.device, bad2, nullptr);
+        // Core dynamic rasterizerDiscardEnable is implemented and must be
+        // accepted at pipeline creation.
+        VkPipeline discard =
+            make_pipe({VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE}, true);
+        if (discard) vkDestroyPipeline(ctx.device, discard, nullptr);
     }
     const std::vector<VkDynamicState> all_dyn = {
         VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,

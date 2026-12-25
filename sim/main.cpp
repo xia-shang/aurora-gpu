@@ -38,6 +38,8 @@ static constexpr uint16_t REG_RASTER_LINEWIDTH = 0x0524;
 // G6.5 sample-rate shading selector (bit0).
 static constexpr uint16_t REG_RASTER_SAMPLE_SHADING = 0x0528;
 static constexpr uint16_t REG_RASTER_SHADED_SAMPLES = 0x052c;
+static constexpr uint16_t REG_RASTER_POLYGON_MODE = 0x0530;
+static constexpr uint16_t REG_RASTER_POINT_SIZE_VERTEX = 0x0534;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -63,8 +65,8 @@ static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
 static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
 static constexpr uint16_t REG_ASM_ATTR3_OFF = 0x208c;
 static constexpr uint16_t REG_ASM_ATTR4_OFF = 0x2090;
-static constexpr uint16_t REG_ASM_INPUT_COUNT = 0x2094;
-static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
+static constexpr uint16_t REG_ASM_POINTSIZE_OFF = 0x2094;
+static constexpr uint16_t REG_ASM_INPUT_COUNT = 0x2098;static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
 static constexpr uint16_t REG_ASM_PRIM_TOTAL = 0x2060;
 static constexpr uint16_t REG_ASM_INDEXED = 0x2064;
 static constexpr uint16_t REG_ASM_INDEX_BASE = 0x2068;
@@ -5114,7 +5116,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               bool have_shading = false;
               ss >> std::ws;
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
-                     ss.peek() != 'V' && ss.peek() != EOF && (ss >> tok)) {
+                     ss.peek() != 'V' && ss.peek() != 'G' &&
+                     ss.peek() != 'Q' && ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -5191,7 +5194,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
         asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
-        if (ss.peek() != 'P' && ss.peek() != EOF) {
+        if (ss.peek() != 'P' && ss.peek() != 'G' && ss.peek() != 'Q' &&
+            ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad A K line width\n", lineno);
@@ -5201,9 +5205,27 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               (uint32_t)std::strtoul(lwidth.c_str(), nullptr, 0);
         }
       }
+      uint32_t asm_polygon_mode = 0;
+      uint32_t asm_ps_off = 0;
+      ss >> std::ws;
+      while (ss.peek() == 'G' || ss.peek() == 'Q') {
+        std::string gtag, gval;
+        if (!(ss >> gtag >> gval)) {
+          fprintf(stderr, "script %d: bad A G/Q\n", lineno);
+          return false;
+        }
+        const uint32_t v =
+            (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
+        if (gtag == "G") asm_polygon_mode = v & 3u;
+        else asm_ps_off = v & 0xFFFFu;
+        ss >> std::ws;
+      }
       host_write(REG_RASTER_PRIMKIND, asm_prim_kind);
+      host_write(REG_RASTER_POLYGON_MODE, asm_polygon_mode);
+      host_write(REG_RASTER_POINT_SIZE_VERTEX, asm_ps_off != 0 ? 1u : 0u);
       host_write(REG_RASTER_POINTSIZE, asm_point_size);
       host_write(REG_RASTER_LINEWIDTH, asm_line_width);
+      host_write(REG_ASM_POINTSIZE_OFF, asm_ps_off);
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
       //     <first index> <vertex offset> <vertex base index> [<restart>
@@ -5372,6 +5394,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               bool have_shading = false;
               ss >> std::ws;
               while (ss.peek() != 'K' && ss.peek() != 'V' &&
+                     ss.peek() != 'G' && ss.peek() != 'Q' &&
                      ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
@@ -5428,7 +5451,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         r_prim_kind = (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
         r_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
-        if (ss.peek() != EOF) {
+        if (ss.peek() != 'G' && ss.peek() != 'Q' && ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad R K line width\n", lineno);
@@ -5437,7 +5460,24 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
           r_line_width = (uint32_t)std::strtoul(lwidth.c_str(), nullptr, 0);
         }
       }
+      uint32_t r_polygon_mode = 0;
+      uint32_t r_ps_vertex = 0;
+      ss >> std::ws;
+      while (ss.peek() == 'G' || ss.peek() == 'Q') {
+        std::string gtag, gval;
+        if (!(ss >> gtag >> gval)) {
+          fprintf(stderr, "script %d: bad R G/Q\n", lineno);
+          return false;
+        }
+        const uint32_t v =
+            (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
+        if (gtag == "G") r_polygon_mode = v & 3u;
+        else r_ps_vertex = v != 0 ? 1u : 0u;
+        ss >> std::ws;
+      }
       host_write(REG_RASTER_PRIMKIND, r_prim_kind);
+      host_write(REG_RASTER_POLYGON_MODE, r_polygon_mode);
+      host_write(REG_RASTER_POINT_SIZE_VERTEX, r_ps_vertex);
       host_write(REG_RASTER_POINTSIZE, r_point_size);
       host_write(REG_RASTER_LINEWIDTH, r_line_width);
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));

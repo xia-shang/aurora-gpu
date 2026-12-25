@@ -311,6 +311,7 @@ enum SpvDecoration : uint32_t {
     DecCentroid = 16,
     DecSample = 17,
     DecLocation = 30,
+    DecIndex = 32,
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
@@ -501,8 +502,10 @@ struct Decoration {
     bool has_flat = false, has_noperspective = false, has_centroid = false,
          has_sample = false;
     bool has_input_attachment_index = false;
+    bool has_index = false;
     uint32_t binding = 0, set = 0, builtin = 0, array_stride = 0;
     uint32_t location = 0;
+    uint32_t index = 0;
     uint32_t input_attachment_index = 0;
     std::map<uint32_t, uint32_t> member_offsets;
     std::map<uint32_t, uint32_t> member_builtins;
@@ -705,6 +708,12 @@ struct Ptr {
     // pointers are carried as inttoptr/ptrtoint around a 64-bit address.
     bool descriptor_array = false;
     uint32_t descriptor_count = 1;
+    // Dynamic index into a scalarised Function/Private array (`scalars`).
+    // dyn_index is an LLVM i32 expression; element i starts at scalar slot
+    // i * dyn_stride.
+    std::string dyn_index;
+    uint32_t dyn_count = 0;
+    uint32_t dyn_stride = 0;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -779,6 +788,10 @@ public:
             r.graphics.has_sample_mask = has_sample_mask_;
             r.graphics.sample_mask_offset = sample_mask_offset_;
             r.graphics.has_position = has_position_;
+            r.graphics.has_point_size = vertex_point_size_output_;
+            r.graphics.point_size_offset = vertex_point_size_output_ ? 16u : 0u;
+            r.graphics.has_dual_source = fragment_dual_source_output_;
+            r.graphics.dual_source_offset = dual_source_offset_;
             r.graphics.push_constant_bytes = push_bytes_;
             r.graphics.uses_view_index = uses_view_index_;
             r.graphics.has_discard = has_discard_;
@@ -1576,6 +1589,10 @@ private:
                 d.has_location = true;
                 d.location = a.size() >= 3 ? a[2] : 0;
                 break;
+            case DecIndex:
+                d.has_index = true;
+                d.index = a.size() >= 3 ? a[2] : 0;
+                break;
             case DecFlat:
                 d.has_flat = true;
                 break;
@@ -2260,6 +2277,7 @@ private:
             if (!constant_u32(kv.second.length_id, &n))
                 return fail(error, "OpTypeArray length is not a constant");
             array_lengths_[kv.first] = n;
+            types_[kv.first].count = n;
         }
         if (!resolve_coop_types(error)) return false;
         pointer_phi_operands_.clear();
@@ -2623,6 +2641,39 @@ private:
         uses_helper_state_ =
             uses_helper_state_ || uses_demote_op || uses_demote_query;
         if (graphics_) {
+            if (exec_model_ == ExecutionModelVertex &&
+                point_size_declared_) {
+                // Detect an actual PointSize write (direct store or through a
+                // constant OpAccessChain to the PointSize struct member).
+                std::set<uint32_t> ps_ptrs;
+                ps_ptrs.insert(point_size_var_id_);
+                for (const Block& b : entry_fn_->blocks) {
+                    for (const Insn& ins : b.insns) {
+                        if (ins.op != OpAccessChain &&
+                            ins.op != OpInBoundsAccessChain)
+                            continue;
+                        if (ins.args.size() < 4 ||
+                            ps_ptrs.count(ins.args[2]) == 0)
+                            continue;
+                        uint32_t member = 0;
+                        if (point_size_member_idx_ == 0xFFFFFFFFu) {
+                            if (constant_u32(ins.args[3], &member) &&
+                                member == 0)
+                                ps_ptrs.insert(ins.args[1]);
+                        } else if (constant_u32(ins.args[3], &member) &&
+                                   member == point_size_member_idx_) {
+                            ps_ptrs.insert(ins.args[1]);
+                        }
+                    }
+                }
+                bool written = false;
+                for (const Block& b : entry_fn_->blocks)
+                    for (const Insn& ins : b.insns)
+                        if (ins.op == OpStore && ins.args.size() >= 2 &&
+                            ps_ptrs.count(ins.args[0]) != 0)
+                            written = true;
+                vertex_point_size_output_ = written;
+            }
             if (!finalize_graphics(error)) return false;
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
@@ -3451,19 +3502,32 @@ private:
                             "Layer output requires the shaderOutputLayer "
                             "feature (VK_EXT_shader_viewport_layer_array), "
                             "which is not advertised");
-            if (dec->builtin != BuiltInSampleMask)
-                return fail(error, "unsupported output builtin " +
-                                       std::to_string(dec->builtin) +
-                                       " on '" + label + "'");
-            if (exec_model_ != ExecutionModelFragment)
-                return fail(error,
-                            "SampleMask is a fragment-stage builtin");
-            if (!is_sample_mask_type(pt))
-                return fail(error,
-                            "SampleMask must be a one-element int array or "
-                            "32-bit int");
-            has_sample_mask_ = true;
-            return true;
+            if (dec->builtin == BuiltInSampleMask) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "SampleMask is a fragment-stage builtin");
+                if (!is_sample_mask_type(pt))
+                    return fail(error,
+                                "SampleMask must be a one-element int array "
+                                "or 32-bit int");
+                has_sample_mask_ = true;
+                return true;
+            }
+            if (dec->builtin == BuiltInPointSize) {
+                if (!pt || pt->kind != Type::Float || pt->width != 32)
+                    return fail(error,
+                                "gl_PointSize must be a 32-bit float scalar");
+                if (exec_model_ != ExecutionModelVertex)
+                    return fail(error,
+                                "PointSize is a vertex-stage builtin");
+                point_size_declared_ = true;
+                point_size_var_id_ = id;
+                point_size_member_idx_ = 0xFFFFFFFFu;
+                return true;
+            }
+            return fail(error, "unsupported output builtin " +
+                                   std::to_string(dec->builtin) +
+                                   " on '" + label + "'");
         }
         if (pt->kind == Type::Struct) {
             if (exec_model_ != ExecutionModelVertex)
@@ -3481,14 +3545,17 @@ private:
                 return fail(error, "multiple gl_Position outputs");
             has_position_ = true;
             // gl_PerVertex commonly also carries gl_PointSize (member 1,
-            // offset 16).  The bounded rasterizer has no PointSize output and
-            // uses the Vulkan default 1.0, but reserve its output slot so a
-            // shader that writes gl_PointSize = 1.0 does not overwrite the
-            // next invocation's stage-out record.
+            // offset 16).  It occupies the dedicated slot at byte 16 and
+            // vertex varyings follow at byte 32 only when the shader actually
+            // writes PointSize; merely declaring the standard gl_PerVertex
+            // block must keep the legacy output layout/stride.
             if (sdit != decorations_.end()) {
                 for (const auto& mb : sdit->second.member_builtins)
-                    if (mb.second == BuiltInPointSize)
-                        vertex_point_size_output_ = true;
+                    if (mb.second == BuiltInPointSize) {
+                        point_size_declared_ = true;
+                        point_size_var_id_ = id;
+                        point_size_member_idx_ = mb.first;
+                    }
             }
             return true;
         }
@@ -3501,6 +3568,27 @@ private:
             (dec->location > 3 || pt->count != 4))
             return fail(error, "fragment outputs support only locations 0..3 "
                                "as vec4 colours");
+        const bool dual_index = dec->has_index && dec->index != 0;
+        if (dec->has_index) {
+            if (exec_model_ != ExecutionModelFragment || dec->index > 1)
+                return fail(error,
+                            "fragment output Index must be 0 or 1");
+            if (dec->index == 1) {
+                if (dec->location != 0)
+                    return fail(error,
+                                "dual-source output Index=1 requires "
+                                "Location 0");
+                if (fragment_dual_source_output_)
+                    return fail(error,
+                                "multiple dual-source Index=1 outputs");
+                fragment_dual_source_output_ = true;
+                output_locations_.insert(dec->location);
+                max_out_location_ =
+                    std::max(max_out_location_, dec->location);
+                return true;
+            }
+        }
+        (void)dual_index;
         if (dec->location >= 16)
             return fail(error, "graphics output location " +
                                    std::to_string(dec->location) +
@@ -3516,11 +3604,14 @@ private:
                 return fail(error, "vertex shader must write gl_Position");
             graphics_in_stride_ =
                 input_locations_.empty() ? 0 : 16 * (max_in_location_ + 1);
+            const uint32_t varying_base = vertex_point_size_output_ ? 32u : 16u;
+            const uint32_t varying_end =
+                varying_base +
+                16 * (output_locations_.empty() ? 0 : max_out_location_ + 1);
             graphics_out_stride_ =
-                16 + 16 * (output_locations_.empty() ? 0
-                                                    : max_out_location_ + 1);
-            if (vertex_point_size_output_ && graphics_out_stride_ < 32u)
-                graphics_out_stride_ = 32u;
+                vertex_point_size_output_ && output_locations_.empty()
+                    ? 32u
+                    : varying_end;
         } else {
             // G6.2e: the RTL/graphics pipeline interpolates at most four
             // non-flat (smooth/noperspective) fragment input locations; flat
@@ -3558,6 +3649,8 @@ private:
                                            ? 1u
                                            : max_out_location_ + 1u;
             graphics_out_stride_ = 16u * out_count;
+            dual_source_offset_ = graphics_out_stride_;
+            if (fragment_dual_source_output_) graphics_out_stride_ += 16u;
             discard_offset_ = graphics_out_stride_;
             if (has_discard_) graphics_out_stride_ += 16u;
             sample_mask_offset_ = graphics_out_stride_;
@@ -3584,6 +3677,10 @@ private:
                        ? t->count * col->count
                        : 0;
         }
+        if (t->kind == Type::Array) {
+            if (t->count == 0) return 0;
+            return t->count * value_scalars(type_of(t->elem));
+        }
         return t->kind == Type::Void ? 0 : 1;
     }
 
@@ -3595,6 +3692,7 @@ private:
             return col && col->kind == Type::Vector ? type_of(col->elem)
                                                     : nullptr;
         }
+        if (t->kind == Type::Array) return scalar_of(type_of(t->elem));
         return t;
     }
 
@@ -4070,6 +4168,65 @@ private:
         return true;
     }
 
+    // Flatten a constant aggregate (private/function array or vector) into
+    // scalar Emitted values for scalarised slot initialization.
+    bool flatten_constant_scalars(uint32_t id, std::vector<Emitted>* out,
+                                  std::string* error) {
+        auto cit = constants_.find(id);
+        if (cit == constants_.end())
+            return fail(error, "aggregate initializer is not a constant");
+        const Constant& c = cit->second;
+        const Type* t = type_of(c.type);
+        if (!t) return fail(error, "aggregate initializer has unknown type");
+        if (t->kind == Type::Array) {
+            if (c.composite) {
+                for (uint32_t w : c.words)
+                    if (!flatten_constant_scalars(w, out, error)) return false;
+                return true;
+            }
+            const uint32_t n = value_scalars(t);
+            const Type* st = scalar_of(t);
+            const std::string sty = st ? promoted_ty(*st) : "";
+            if (sty.empty() || sty == "ptr")
+                return fail(error, "unsupported private array element type");
+            for (uint32_t k = 0; k < n; ++k) {
+                Emitted e;
+                e.ty = sty;
+                e.text = zero_literal(sty);
+                e.uniform = true;
+                out->push_back(e);
+            }
+            return true;
+        }
+        Emitted e;
+        if (!operand(id, &e, error)) return false;
+        if (e.matrix || e.is_vector()) {
+            for (uint32_t k = 0; k < e.count(); ++k) out->push_back(e.comp(k));
+        } else {
+            out->push_back(e);
+        }
+        return true;
+    }
+
+    bool init_scalar_slots(const std::vector<std::string>& slots,
+                           const std::string& sty, uint32_t initializer,
+                           std::string* error) {
+        if (!initializer) return true;
+        std::vector<Emitted> vals;
+        if (!flatten_constant_scalars(initializer, &vals, error)) return false;
+        if (vals.size() != slots.size())
+            return fail(error, "aggregate initializer size does not match "
+                               "its scalar slots");
+        for (size_t k = 0; k < slots.size(); ++k) {
+            if (vals[k].ty != sty)
+                return fail(error, "aggregate initializer element type "
+                                   "mismatch");
+            emit_line("store " + sty + " " + vals[k].text + ", ptr " +
+                      slots[k] + ", align " + std::to_string(align_of(sty)));
+        }
+        return true;
+    }
+
     // Function-storage prologue.  Scalars use a single alloca; vectors and
     // matrices become one alloca per scalar element so mem2reg can promote
     // them (LLVM's mem2reg does not promote aggregate allocas).
@@ -4153,12 +4310,15 @@ private:
                           std::to_string(bits) + ")");
                 continue;
             }
-            if (pt->kind == Type::Vector || pt->kind == Type::Matrix) {
+            if (pt->kind == Type::Vector || pt->kind == Type::Matrix ||
+                pt->kind == Type::Array) {
                 const Type* st = scalar_of(pt);
                 const std::string sty = st ? promoted_ty(*st) : "";
                 if (sty.empty() || sty == "ptr")
                     return fail(error, "unsupported aggregate variable type");
                 const uint32_t n = value_scalars(pt);
+                if (n == 0 || n > 4096)
+                    return fail(error, "unsupported aggregate variable size");
                 std::vector<std::string> slots;
                 slots.reserve(n);
                 for (uint32_t k = 0; k < n; ++k) {
@@ -4172,6 +4332,8 @@ private:
                         << ", ptr " << name << ", align " << align_of(sty)
                         << "\n";
                 }
+                if (!init_scalar_slots(slots, sty, v.initializer, error))
+                    return false;
                 aggregate_slots_[kv.first] = std::move(slots);
                 continue;
             }
@@ -4322,7 +4484,8 @@ private:
                     break;
                 case StoragePrivate: {
                     p.space = Ptr::Space::Function;
-                    if (pt->kind == Type::Vector ||
+                    if (pt->kind == Type::Array ||
+                        pt->kind == Type::Vector ||
                         pt->kind == Type::Matrix) {
                         const Type* st = scalar_of(pt);
                         const std::string sty =
@@ -4331,6 +4494,9 @@ private:
                             return fail(error,
                                         "unsupported private variable type");
                         const uint32_t n = value_scalars(pt);
+                        if (pt->kind == Type::Array && (n == 0 || n > 4096))
+                            return fail(error,
+                                        "unsupported private array size");
                         std::vector<std::string> slots;
                         slots.reserve(n);
                         for (uint32_t k = 0; k < n; ++k) {
@@ -4344,6 +4510,9 @@ private:
                                 << zero_literal(sty) << ", ptr " << name
                                 << ", align " << align_of(sty) << "\n";
                         }
+                        if (!init_scalar_slots(slots, sty, v.initializer,
+                                               error))
+                            return false;
                         aggregate_slots_[kv.first] = std::move(slots);
                         p.scalars = aggregate_slots_[kv.first];
                         break;
@@ -4400,14 +4569,24 @@ private:
                         base = sample_mask_offset_;
                     } else if (odit != decorations_.end() &&
                                odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInPointSize) {
+                        p.builtin = BuiltInPointSize;
+                        base = 16u;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
                                odit->second.builtin == BuiltInFragDepth) {
                         p.builtin = BuiltInFragDepth;
                         base = frag_depth_offset_;
                     } else if (pt->kind != Type::Struct) {
                         const Decoration& d = decorations_.at(kv.first);
-                        base = exec_model_ == ExecutionModelVertex
-                                   ? 16 + 16 * d.location
-                                   : 16 * d.location;
+                        if (exec_model_ == ExecutionModelVertex) {
+                            base = (vertex_point_size_output_ ? 32u : 16u) +
+                                   16 * d.location;
+                        } else if (d.has_index && d.index == 1) {
+                            base = dual_source_offset_;
+                        } else {
+                            base = 16 * d.location;
+                        }
                     }
                     p.stage_base = base;
                     break;
@@ -4437,7 +4616,8 @@ private:
                 p.space = Ptr::Space::Coop;
                 p.coop_tile = coop_var_tiles_.at(kv.first);
             } else if (pt->kind == Type::Vector ||
-                       pt->kind == Type::Matrix) {
+                       pt->kind == Type::Matrix ||
+                       pt->kind == Type::Array) {
                 p.space = Ptr::Space::Function;
                 p.scalars = aggregate_slots_.at(kv.first);
             } else {
@@ -5145,6 +5325,43 @@ private:
                     p.cur_type = cur->elem;
                     continue;
                 }
+                if (!p.scalars.empty()) {
+                    const Type* et = type_of(cur->elem);
+                    const uint32_t elem_scalars = value_scalars(et);
+                    if (elem_scalars == 0)
+                        return fail(error,
+                                    "array element has unknown scalar size");
+                    uint32_t idx = 0;
+                    if (constant_u32(idx_id, &idx)) {
+                        if (cur->count != 0 && idx >= cur->count)
+                            return fail(error, "array index out of range");
+                        p.scalar_element += idx * elem_scalars;
+                    } else {
+                        if (!p.dyn_index.empty())
+                            return fail(error,
+                                        "nested dynamic private array "
+                                        "indexing is not supported");
+                        Emitted ie;
+                        if (!operand(idx_id, &ie, error)) return false;
+                        if (ie.ty == "i64") {
+                            ie.text = tmp_expr("trunc i64 " + ie.text +
+                                               " to i32");
+                            ie.ty = "i32";
+                        }
+                        if (ie.ty != "i32")
+                            return fail(error,
+                                        "private array index must be 32-bit");
+                        if (cur->count == 0)
+                            return fail(error,
+                                        "private runtime array cannot be "
+                                        "indexed");
+                        p.dyn_index = ie.text;
+                        p.dyn_count = cur->count;
+                        p.dyn_stride = elem_scalars;
+                    }
+                    p.cur_type = cur->elem;
+                    continue;
+                }
                 const uint32_t stride = array_stride(p.cur_type);
                 if (stride == 0)
                     return fail(error, "array element has unknown stride");
@@ -5514,6 +5731,51 @@ private:
     // mem2reg will promote).
     bool load_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
                    Emitted* out, std::string* error) {
+        if (!p.dyn_index.empty()) {
+            if (p.dyn_count == 0 || p.dyn_stride == 0 ||
+                flat >= p.dyn_stride)
+                return fail(error,
+                            "dynamic function aggregate load is out of range");
+            const Type* t = type_of(type_id);
+            const std::string sty = t ? promoted_ty(*t) : "";
+            if (sty.empty() || sty == "ptr")
+                return fail(error,
+                            "dynamic aggregate element type is unsupported");
+            Emitted acc;
+            acc.ty = sty;
+            acc.text = zero_literal(sty);
+            acc.uniform = false;
+            for (uint32_t i = 0; i < p.dyn_count; ++i) {
+                const size_t slot = i * p.dyn_stride + flat;
+                if (slot >= p.scalars.size())
+                    return fail(error,
+                                "dynamic function aggregate slot out of range");
+                Emitted ce;
+                if (t && t->kind == Type::Int && t->width < 32) {
+                    const std::string tmp = new_tmp();
+                    os_ << "  " << tmp << " = load i32, ptr "
+                        << p.scalars[slot] << ", align 4\n";
+                    ce.ty = "i32";
+                    ce.text = tmp;
+                } else {
+                    Ptr q;
+                    q.space = Ptr::Space::Function;
+                    q.llvm = p.scalars[slot];
+                    q.cur_type = type_id;
+                    if (!load_scalar(q, type_id, &ce, error)) return false;
+                }
+                if (ce.ty != sty)
+                    return fail(error,
+                                "dynamic aggregate element type mismatch");
+                const std::string eq = tmp_expr(
+                    "icmp eq i32 " + p.dyn_index + ", " +
+                    std::to_string(i));
+                acc.text = tmp_expr("select i1 " + eq + ", " + ce.ty + " " +
+                                    ce.text + ", " + acc.ty + " " + acc.text);
+            }
+            *out = acc;
+            return true;
+        }
         if (flat >= p.scalars.size())
             return fail(error, "function aggregate load is out of range");
         const Type* t = type_of(type_id);
@@ -5536,6 +5798,10 @@ private:
 
     bool store_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
                     const Emitted& v, std::string* error) {
+        if (!p.dyn_index.empty())
+            return fail(error,
+                        "dynamic-index stores to function/private arrays are "
+                        "not supported");
         if (flat >= p.scalars.size())
             return fail(error, "function aggregate store is out of range");
         const Type* t = type_of(type_id);
@@ -7273,6 +7539,34 @@ private:
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end()) return fail(error, "OpStore to non-pointer");
         Ptr p = pit->second;
+        const Type* whole_st = type_of(p.cur_type);
+        if (whole_st && whole_st->kind == Type::Array &&
+            !p.scalars.empty() && p.dyn_index.empty() &&
+            p.scalar_element == 0) {
+            if (constants_.count(value_id) == 0)
+                return fail(error,
+                            "non-constant whole-array store is not supported");
+            std::vector<Emitted> vals;
+            if (!flatten_constant_scalars(value_id, &vals, error))
+                return false;
+            if (vals.size() != p.scalars.size())
+                return fail(error,
+                            "whole-array store initializer size mismatch");
+            const Type* est = scalar_of(whole_st);
+            const std::string sty = est ? promoted_ty(*est) : "";
+            if (sty.empty() || sty == "ptr")
+                return fail(error,
+                            "unsupported private/function array element type");
+            for (size_t k = 0; k < vals.size(); ++k) {
+                if (vals[k].ty != sty)
+                    return fail(error,
+                                "whole-array store initializer type mismatch");
+                emit_line("store " + sty + " " + vals[k].text + ", ptr " +
+                          p.scalars[k] + ", align " +
+                          std::to_string(align_of(sty)));
+            }
+            return true;
+        }
         Emitted v;
         if (!operand(value_id, &v, error)) return false;
         if (p.space == Ptr::Space::Storage ||
@@ -14412,6 +14706,11 @@ private:
     bool graphics_ = false;
     bool has_coop_ = false;
     bool has_position_ = false;
+    bool point_size_declared_ = false;
+    uint32_t point_size_var_id_ = 0;
+    uint32_t point_size_member_idx_ = 0;
+    bool fragment_dual_source_output_ = false;
+    uint32_t dual_source_offset_ = 0;
     bool has_discard_ = false;
     bool uses_helper_state_ = false;
     bool may_demote_ = false;

@@ -85,6 +85,13 @@ struct RasterConfig {
     // points use vertex 0 and lines use vertices 0/1. Point/line jobs are 1x
     // only and reject culling and derivatives loudly.
     uint32_t prim_kind = 0;
+    // Vulkan polygonMode for triangle primitives: 0 fill, 1 line, 2 point
+    // (VK_POLYGON_MODE_FILL/LINE/POINT). Non-fill modes rasterize each
+    // surviving triangle's edges or vertices (after culling/clipping) at 1x.
+    uint32_t polygon_mode = 0;
+    // Vulkan depthClampEnable: clamp viewport depth into [0,1] instead of
+    // clipping primitives against the near/far depth planes.
+    bool depth_clamp = false;
     // Point square side in pixels (1.0..64.0, quantised by the ICD to 1/16).
     float point_size = 1.0f;
     // G6.11 wide line width in pixels (1.0..8.0, quantised to 1/16). Width
@@ -119,6 +126,9 @@ struct RasterConfig {
 
 struct RasterVertex {
     float clip[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // clip-space x, y, z, w
+    // Per-vertex gl_PointSize in pixels (0 = use RasterConfig::point_size).
+    // Used by POINT_LIST primitives and POLYGON_MODE_POINT triangles.
+    float point_size = 0.0f;
     // 4 floats per varying slot, in the order the caller passes
     // `varying_offsets` to rasterize_triangle_list().
     std::vector<float> vary;

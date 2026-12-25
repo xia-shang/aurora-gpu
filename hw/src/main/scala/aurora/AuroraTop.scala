@@ -700,6 +700,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rSamples = RegInit(1.U(4.W))
   val rDeriv = RegInit(false.B)
   val rPrimKind = RegInit(0.U(2.W))
+  val rPolygonMode = RegInit(0.U(2.W))
+  val rPointSizeVertex = RegInit(false.B)
   val rPointSize = RegInit(65536.U(32.W))
   val rLineWidth = RegInit(65536.U(32.W))
   val rSampleShading = RegInit(false.B)
@@ -731,6 +733,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmAttr2Off = RegInit(0.U(16.W))
   val asmAttr3Off = RegInit(0.U(16.W))
   val asmAttr4Off = RegInit(0.U(16.W))
+  val asmPointSizeOff = RegInit(0.U(16.W))
   val asmTopology = RegInit(0.U(4.W))
   val asmPrimCount = RegInit(0.U(32.W))
   val asmInputCount = RegInit(0.U(32.W))
@@ -2214,6 +2217,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(28.W), rSamples),
       HostRegs.RASTER_DERIV.U(16.W) -> Cat(0.U(31.W), rDeriv),
       HostRegs.RASTER_PRIMKIND.U(16.W) -> Cat(0.U(30.W), rPrimKind),
+      HostRegs.RASTER_POLYGON_MODE.U(16.W) -> Cat(0.U(30.W), rPolygonMode),
+      HostRegs.RASTER_POINT_SIZE_VERTEX.U(16.W) -> Cat(0.U(31.W), rPointSizeVertex),
       HostRegs.RASTER_POINTSIZE.U(16.W) -> rPointSize,
       HostRegs.RASTER_LINEWIDTH.U(16.W) -> rLineWidth,
       HostRegs.RASTER_SAMPLE_SHADING.U(16.W) -> Cat(0.U(31.W), rSampleShading),
@@ -2963,6 +2968,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
       is(HostRegs.RASTER_PRIMKIND.U(16.W)) { rPrimKind := io.host.wdata(1, 0) }
+      is(HostRegs.RASTER_POLYGON_MODE.U(16.W)) { rPolygonMode := io.host.wdata(1, 0) }
+      is(HostRegs.RASTER_POINT_SIZE_VERTEX.U(16.W)) { rPointSizeVertex := io.host.wdata(0) }
       is(HostRegs.RASTER_POINTSIZE.U(16.W)) { rPointSize := io.host.wdata }
       is(HostRegs.RASTER_LINEWIDTH.U(16.W)) { rLineWidth := io.host.wdata }
       is(HostRegs.RASTER_SAMPLE_SHADING.U(16.W)) {
@@ -2999,6 +3006,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_ATTR2_OFF.U(16.W)) { asmAttr2Off := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR3_OFF.U(16.W)) { asmAttr3Off := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR4_OFF.U(16.W)) { asmAttr4Off := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_POINTSIZE_OFF.U(16.W)) { asmPointSizeOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_TOPOLOGY.U(16.W)) { asmTopology := io.host.wdata(3, 0) }
       is(HostRegs.ASM_PRIM_COUNT.U(16.W)) { asmPrimCount := io.host.wdata }
       is(HostRegs.ASM_INDEXED.U(16.W)) { asmIndexed := io.host.wdata(0) }
@@ -3781,6 +3789,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // The ring path is still triangle-only; the host MMIO path selects points
   // and lines, matching the assembler topology.
   raster.io.primKind := Mux(cpEnableSrc, 0.U, rPrimKind)
+  raster.io.polygonMode := Mux(cpEnableSrc, 0.U, rPolygonMode)
+  raster.io.perVertexPointSize := Mux(cpEnableSrc, false.B, rPointSizeVertex)
   raster.io.pointSize := Mux(cpEnableSrc, 65536.U, rPointSize)
   raster.io.lineWidth := Mux(cpEnableSrc, 65536.U, rLineWidth)
   // The CP DRAW descriptor remains the legacy 1x path; host MMIO selects
@@ -3834,6 +3844,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.attr2Offset := asmAttr2Off
   asm.io.attr3Offset := asmAttr3Off
   asm.io.attr4Offset := asmAttr4Off
+  asm.io.pointSizeOffset := asmPointSizeOff
   when(asm.io.done) {
     asmDone := true.B
     when(asm.io.fault =/= 0.U) { asmFault := asm.io.fault }
