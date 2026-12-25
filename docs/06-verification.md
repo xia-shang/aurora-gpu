@@ -1927,3 +1927,16 @@ no conformance claim.** The copy/blit/resolve slice adds **25** host cases
 | Tests | Targeted host CTest rows `copy_commands2_host`, `copy_commands2_negative_host`, `validation_matrix_host`, `conformance_host`, `texture_array_host`, `storage_images`, `storage_matrix_host`, `multi_subpass_host` **8/8 PASS**; related resolve/MSAA host rows passed per slice. |
 | CTS tracked result | 25 new host copy/blit/resolve cases **25/25 PASS**; local compatibility host selection **272/272 PASS** (`CTS: PASS selected=272 passed=272 failed=0`); RTL sim selection unchanged **21/21**. `tests.cts.test_run_cts` counts updated to 272/21/293; `scripts/release_gate.py` expected selected count 272. `conformance_claim=false`. |
 | Honest gaps | 1D images remain unsupported (`buffer_to_image`/`image_to_buffer` tightly-sized 1D leaves fail); `VK_KHR_maintenance5` remaining-layers copy cases are NotSupported; some resolve leaves require unadvertised `fragmentStoresAndAtomics`; R32_SFLOAT blit and cubic filter remain unadvertised. Full core/extension scope remains an ongoing roadmap, not a conformance claim. |
+
+## 28. Compute/SSBO/UBO and pipeline API breadth (357-case host subset)
+
+Status: **PASS for the bounded host compatibility run and targeted host tests;
+no conformance claim.** This stage adds **85** verified host cases (tracked host
+now **357**, total **378**).
+
+| Slice | Result |
+|---|---|
+| Compute/SSBO/UBO breadth | Added bounded 32-bit specialization-constant overrides (`OpSpecConstant`, `OpExecutionModeId LocalSizeId`, SPIR-V 1.0 `BuiltIn WorkgroupSize`), `OpArrayLength`, normalized `i1` GPR boolean SSA carrying with transient predicate conversion (removing the six-predicate pressure rejection), shared atomics, SSBO arrays/unsized arrays/vector layouts and graphics UBO breadth. CTest `llvm_compiler`, `validation_matrix_host`, `conformance_host`, `g5_residual_host` passed; **66** new host CTS cases passed. Remaining gaps: five SSBO vec4 array-block cases (surviving `alloca` / 23-GPR SSA pressure), scalar-block-layout NotSupported and concurrent two-queue tests. |
+| Pipeline/cache/layout breadth | Pipeline cache flags/data/merge validation, externally synchronized cache create, ignored image-info sampler for non-sampler image descriptors, sampler limit advertisement (`maxPerStageDescriptorSamplers=16`, `maxDescriptorSetSamplers=32`), disjoint/non-zero push-constant ranges, shader-accessed push-constant span validation, derivative/creation-feedback pNext validation, independent graphics/compute bound pipelines, execution-time image layout transitions. **18** new host CTS cases passed; remaining push-constant overlap/128-byte IR and early-destroy cases documented as gaps. |
+| CTS/gate result | CTest targeted set **13/13 PASS** after merging both slices; new CTS probe **85/85 PASS**; tracked host CTS selection **357/357 PASS** (`CTS: PASS selected=357 passed=357 failed=0`); RTL sim selection unchanged **21/21**. `tests.cts.test_run_cts` counts updated to 357/21/378; `scripts/release_gate.py` expected selected count 357. Harness self-tests 19/19; `conformance_claim=false`. |
+| Full stage verification | Full Python suite, release gate (`python-suite,release-bundle`), complete tracked host CTS run and host CTest sweep are recorded after this stage integration. |
