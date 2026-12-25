@@ -279,7 +279,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1271 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1272 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -303,7 +303,7 @@ same change.
 | `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
 | `soc-shared-rtl` | `PASS legacy-shared` + `SOC MATRIX SUMMARY PASS rows=1` (8 evidence + 1 output word; SKIP 77 if firmware/SoC artifacts absent or stale) |
 | `gem5-arch-gate` | 32 golden vectors (`0x20`) |
-| `deqp-vk-api` | 22 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
+| `deqp-vk-api` | 557 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
 | `deqp-vk-sim` | 21 tracked sim cases when `DEQP_VK_BIN` and `aurora_sim` exist; SKIP otherwise |
 
 The four legacy tensor/LLM/MMA/cooperative-matrix entries
@@ -398,7 +398,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1271-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1272-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
