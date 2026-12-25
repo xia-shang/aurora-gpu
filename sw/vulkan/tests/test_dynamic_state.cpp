@@ -320,6 +320,12 @@ struct PipeSpec {
     VkFormat stencil_format = VK_FORMAT_UNDEFINED;
     bool depth_bias_enable = false;
     float depth_bias_constant = 0.0f;
+    bool blend_enable = false;
+    VkBlendOp blend_op = VK_BLEND_OP_ADD;
+    VkBlendFactor src_color_blend = VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dst_color_blend = VK_BLEND_FACTOR_ZERO;
+    VkBlendFactor src_alpha_blend = VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dst_alpha_blend = VK_BLEND_FACTOR_ZERO;
 };
 VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkPipeline* out) {
     *out = VK_NULL_HANDLE;
@@ -378,6 +384,13 @@ VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkPipeline* out) {
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = spec.blend_enable ? VK_TRUE : VK_FALSE;
+    cba.colorBlendOp = spec.blend_op;
+    cba.alphaBlendOp = spec.blend_op;
+    cba.srcColorBlendFactor = spec.src_color_blend;
+    cba.dstColorBlendFactor = spec.dst_color_blend;
+    cba.srcAlphaBlendFactor = spec.src_alpha_blend;
+    cba.dstAlphaBlendFactor = spec.dst_alpha_blend;
     cba.colorWriteMask = 0xF;
     VkPipelineColorBlendStateCreateInfo cbs{};
     cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
@@ -512,10 +525,25 @@ bool test_dynamic_state(Ctx& ctx) {
         EXPECT(false, "dynamic pipeline created");
         return false;
     }
-    // Negative pipeline creation: unsupported/malformed dynamic state forms.
+    // Dynamic-state pipeline acceptance and malformed/unsupported negatives.
     {
+        PipeSpec blend_dyn;
+        blend_dyn.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        VkPipeline p_blend = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, blend_dyn, &p_blend) == VK_SUCCESS &&
+                   p_blend != VK_NULL_HANDLE,
+               "BLEND_CONSTANTS dynamic state pipeline created");
+        if (p_blend) vkDestroyPipeline(ctx.device, p_blend, nullptr);
+        blend_dyn.dynamic_states.push_back(
+            VK_DYNAMIC_STATE_BLEND_CONSTANTS);
+        p_blend = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, blend_dyn, &p_blend) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p_blend == VK_NULL_HANDLE,
+               "duplicate BLEND_CONSTANTS dynamic state rejected");
         PipeSpec bad;
-        bad.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        bad.dynamic_states = {
+            VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
         VkPipeline p = VK_NULL_HANDLE;
         EXPECT(create_pipe(ctx, bad, &p) == VK_ERROR_FEATURE_NOT_PRESENT &&
                    p == VK_NULL_HANDLE,
@@ -763,8 +791,12 @@ bool test_dynamic_stencil(Ctx& ctx) {
                       VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE,
                       VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
     vkCmdSetStencilCompareMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
-    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xF0);
-    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xA0);
+    // Equal front/back mask/reference calls accept the per-face spelling and
+    // collapse to the ROP's single shared stencil state.
+    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_FRONT_BIT, 0xF0);
+    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_BACK_BIT, 0xF0);
+    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_FRONT_BIT, 0xA0);
+    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_BACK_BIT, 0xA0);
     // Invalid calls must not disturb the valid dynamic state.
     vkCmdSetStencilOp(ctx.cb, VK_STENCIL_FACE_FRONT_BIT,
                       VK_STENCIL_OP_KEEP, VK_STENCIL_OP_ZERO,
@@ -775,9 +807,9 @@ bool test_dynamic_stencil(Ctx& ctx) {
     vkCmdSetStencilOp(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK,
                       VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
                       VK_STENCIL_OP_KEEP, static_cast<VkCompareOp>(99));
-    vkCmdSetStencilCompareMask(ctx.cb, VK_STENCIL_FACE_BACK_BIT, 0);
-    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_FRONT_BIT, 0);
-    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_BACK_BIT, 0);
+    vkCmdSetStencilCompareMask(ctx.cb, static_cast<VkStencilFaceFlags>(0), 0);
+    vkCmdSetStencilWriteMask(ctx.cb, static_cast<VkStencilFaceFlags>(0x4), 0);
+    vkCmdSetStencilReference(ctx.cb, static_cast<VkStencilFaceFlags>(0), 0);
     vkCmdDraw(ctx.cb, 6, 1, 0, 0);
     vkCmdBindVertexBuffers(ctx.cb, 0, 1, &green.buffer, &off);
     vkCmdSetStencilOp(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK,
@@ -1302,6 +1334,91 @@ bool test_dynamic_stride_viewport_count(Ctx& ctx) {
     return true;
 }
 
+// Slice 6: vkCmdSetBlendConstants / VK_DYNAMIC_STATE_BLEND_CONSTANTS.
+// The four floats are stored on the command buffer and snapshotted per draw.
+// The bounded ROP blend-mode subset has no constant-factor operand, so
+// blending with supported factors (SRC_ALPHA) works while CONSTANT_COLOR/
+// CONSTANT_ALPHA factors remain loudly rejected at pipeline creation.
+bool test_dynamic_blend_constants(Ctx& ctx) {
+    Image target;
+    if (!create_color(ctx, &target)) return false;
+    Buffer vb;
+    if (!make_quad(ctx, &vb)) return false;
+
+    PipeSpec spec;
+    spec.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    spec.blend_enable = true;
+    spec.blend_op = VK_BLEND_OP_ADD;
+    spec.src_color_blend = VK_BLEND_FACTOR_SRC_ALPHA;
+    spec.dst_color_blend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    spec.src_alpha_blend = VK_BLEND_FACTOR_SRC_ALPHA;
+    spec.dst_alpha_blend = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic blend-constants pipeline created");
+        return false;
+    }
+
+    VkRenderingAttachmentInfo ca{};
+    VkRenderingInfo ri{};
+    VkDeviceSize off = 0;
+
+    // Declared dynamic state missing at draw: rejected loudly, clear remains.
+    reset(ctx);
+    if (!begin(ctx)) return false;
+    begin_rendering(ctx.cb, target.view, 0, &ca, &ri);
+    vkCmdBeginRendering(ctx.cb, &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    EXPECT(read_image(ctx, target) == clear_bytes(),
+           "dynamic blend constants missing state rejected loudly");
+
+    // Positive: setter records the latest four values and the draw renders
+    // with the supported SRC_ALPHA blend factors (source alpha is 1.0, so
+    // the quad output is unchanged and fully covers the target).
+    reset(ctx);
+    if (!begin(ctx)) return false;
+    begin_rendering(ctx.cb, target.view, 0, &ca, &ri);
+    vkCmdBeginRendering(ctx.cb, &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    const float bc_first[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    const float bc_other[4] = {1.0f, 0.0f, 0.5f, 0.25f};
+    vkCmdSetBlendConstants(ctx.cb, bc_first);
+    vkCmdSetBlendConstants(ctx.cb, bc_other);
+    vkCmdSetBlendConstants(ctx.cb, bc_first);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    EXPECT(all_pixels_are(read_image(ctx, target), 64, 128, 191, 255),
+           "dynamic blend constants snapshot draws with live blend state");
+
+    // Constant blend factors are not in the ROP subset and remain rejected
+    // even when VK_DYNAMIC_STATE_BLEND_CONSTANTS is declared dynamic.
+    PipeSpec constant_spec;
+    constant_spec.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+    constant_spec.blend_enable = true;
+    constant_spec.blend_op = VK_BLEND_OP_ADD;
+    constant_spec.src_color_blend = VK_BLEND_FACTOR_CONSTANT_COLOR;
+    constant_spec.dst_color_blend = VK_BLEND_FACTOR_ONE;
+    constant_spec.src_alpha_blend = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+    constant_spec.dst_alpha_blend = VK_BLEND_FACTOR_ONE;
+    VkPipeline bad = VK_NULL_HANDLE;
+    EXPECT(create_pipe(ctx, constant_spec, &bad) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               bad == VK_NULL_HANDLE,
+           "constant blend factors still fail loudly");
+
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_buffer(ctx, &vb);
+    destroy_image(ctx, &target);
+    std::printf("dynamic blend constants: PASS\n");
+    return true;
+}
+
 // Slice 5: geometry/tessellation decision remains an explicit loud-rejection
 // boundary (patch topology rejected; hardware GS/TS stays unadvertised).
 bool test_geometry_decision_boundary(Ctx& ctx) {
@@ -1346,6 +1463,7 @@ int main() {
     ok = test_dynamic_depth_bias(ctx) && ok;
     ok = test_dynamic_topology_restart(ctx) && ok;
     ok = test_dynamic_stride_viewport_count(ctx) && ok;
+    ok = test_dynamic_blend_constants(ctx) && ok;
     ok = test_geometry_decision_boundary(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");

@@ -66,6 +66,7 @@ struct Ctx {
         vkEnumeratePhysicalDevices(instance, &count, &phys);
         VkPhysicalDeviceFeatures f{};
         f.occlusionQueryPrecise = VK_TRUE;
+        f.wideLines = VK_TRUE;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -133,6 +134,7 @@ bool test_device_and_queries(Ctx& ctx) {
                    f.shaderFloat64 == VK_FALSE &&
                    f.shaderInt16 == VK_TRUE &&
                    f.sparseBinding == VK_FALSE &&
+                   f.wideLines == VK_TRUE &&
                    f.shaderStorageImageExtendedFormats == VK_TRUE,
                "feature query reports implemented/unsupported core features "
                "truthfully");
@@ -274,6 +276,16 @@ bool test_device_and_queries(Ctx& ctx) {
         EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &dev),
                       VK_ERROR_EXTENSION_NOT_PRESENT,
                       "unsupported device extension rejected");
+        VkPhysicalDeviceFeatures2 wide2{};
+        wide2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        wide2.features.wideLines = VK_TRUE;
+        d = base;
+        d.pNext = &wide2;
+        VkDevice wide_dev = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &wide_dev),
+                      VK_SUCCESS,
+                      "wideLines enabled via Features2 accepted");
+        if (wide_dev) vkDestroyDevice(wide_dev, nullptr);
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features.tessellationShader = VK_TRUE;

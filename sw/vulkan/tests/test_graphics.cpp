@@ -7897,6 +7897,8 @@ bool test_state_breadth(GfxContext& ctx) {
         f2.pNext = &mf;
         vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
         EXPECT(mf.multiDraw == VK_TRUE, "multiDraw feature advertised");
+        EXPECT(f2.features.wideLines == VK_TRUE,
+               "wideLines feature advertised for the bounded 1..8 line path");
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R8G8B8A8_SINT,
                                             &fp);
@@ -8068,10 +8070,11 @@ bool test_state_breadth(GfxContext& ctx) {
         return out;
     };
     {
-        VkPipeline bad = make_pipe({VK_DYNAMIC_STATE_BLEND_CONSTANTS}, false);
+        VkPipeline bad = make_pipe(
+            {VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE}, false);
         if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
         VkPipeline bad2 = make_pipe(
-            {VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE}, false);
+            {VK_DYNAMIC_STATE_SAMPLE_MASK_EXT}, false);
         if (bad2) vkDestroyPipeline(ctx.device, bad2, nullptr);
     }
     const std::vector<VkDynamicState> all_dyn = {

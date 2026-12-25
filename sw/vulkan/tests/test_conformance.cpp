@@ -837,6 +837,7 @@ bool test_limits_and_features(Ctx& ctx) {
                f.shaderStorageImageExtendedFormats == VK_TRUE &&
                f.occlusionQueryPrecise == VK_TRUE &&
                f.sampleRateShading == VK_TRUE && f.alphaToOne == VK_TRUE &&
+               f.wideLines == VK_TRUE &&
                f.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
                f.shaderStorageImageArrayDynamicIndexing == VK_TRUE,
            "implemented core features advertised");

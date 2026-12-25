@@ -404,12 +404,13 @@ VkResult create_graphics_pipeline(
     pri.depthAttachmentFormat = depth_format;
     pri.stencilAttachmentFormat = stencil_format;
     VkPipelineDynamicStateCreateInfo dsi{};
-    VkDynamicState dynamic_states[2] = {VK_DYNAMIC_STATE_BLEND_CONSTANTS,
-                                        VK_DYNAMIC_STATE_SCISSOR};
+    VkDynamicState dynamic_states[2] = {
+        VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+        VK_DYNAMIC_STATE_SCISSOR};
     uint32_t dynamic_count = 0;
     if (dynamic_mode == 1) {
         // Unsupported dynamic state negative path.
-        dynamic_states[0] = VK_DYNAMIC_STATE_BLEND_CONSTANTS;
+        dynamic_states[0] = VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE;
         dynamic_count = 1;
     } else if (dynamic_mode == 2) {
         dynamic_states[0] = VK_DYNAMIC_STATE_VIEWPORT;

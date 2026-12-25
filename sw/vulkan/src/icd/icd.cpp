@@ -449,6 +449,11 @@ struct GraphicsPipelineState {
     std::vector<VkColorComponentFlags> color_write_masks{0xF};
     std::vector<bool> blend_enables{false};
     std::vector<uint32_t> blend_modes{0};
+    // Dynamic blend constants (VK_DYNAMIC_STATE_BLEND_CONSTANTS) snapshot.
+    // The bounded ROP blend-mode subset has no constant-factor operand, so
+    // attachments that use CONSTANT_COLOR/ALPHA factors remain loudly
+    // rejected at pipeline creation (see rtl_blend_mode).
+    float blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     VkColorComponentFlags color_write_mask = 0xF;
     bool depth_test_enable = false;
     bool depth_write_enable = false;
@@ -482,6 +487,7 @@ struct GraphicsPipelineState {
     bool dyn_viewport = false;
     bool dyn_scissor = false;
     bool dyn_line_width = false;
+    bool dyn_blend_constants = false;
     bool dyn_cull_mode = false;
     bool dyn_front_face = false;
     bool dyn_depth_test = false;
@@ -853,6 +859,8 @@ struct VkCommandBuffer_T {
     VkRect2D dyn_scissor{};
     bool dyn_has_line_width = false;
     uint32_t dyn_line_width_fixed = 65536u;
+    bool dyn_has_blend_constants = false;
+    float dyn_blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     bool dyn_has_cull_mode = false;
     VkCullModeFlags dyn_cull_mode = VK_CULL_MODE_NONE;
     bool dyn_has_front_face = false;
@@ -870,12 +878,18 @@ struct VkCommandBuffer_T {
     VkStencilOp dyn_stencil_pass = VK_STENCIL_OP_KEEP;
     VkStencilOp dyn_stencil_depth_fail = VK_STENCIL_OP_KEEP;
     VkCompareOp dyn_stencil_compare = VK_COMPARE_OP_ALWAYS;
-    bool dyn_has_stencil_compare_mask = false;
-    uint32_t dyn_stencil_compare_mask = 0xFF;
-    bool dyn_has_stencil_write_mask = false;
-    uint32_t dyn_stencil_write_mask = 0xFF;
-    bool dyn_has_stencil_reference = false;
-    uint32_t dyn_stencil_reference = 0;
+    bool dyn_has_stencil_compare_mask_front = false;
+    bool dyn_has_stencil_compare_mask_back = false;
+    uint32_t dyn_stencil_compare_mask_front = 0xFF;
+    uint32_t dyn_stencil_compare_mask_back = 0xFF;
+    bool dyn_has_stencil_write_mask_front = false;
+    bool dyn_has_stencil_write_mask_back = false;
+    uint32_t dyn_stencil_write_mask_front = 0xFF;
+    uint32_t dyn_stencil_write_mask_back = 0xFF;
+    bool dyn_has_stencil_reference_front = false;
+    bool dyn_has_stencil_reference_back = false;
+    uint32_t dyn_stencil_reference_front = 0;
+    uint32_t dyn_stencil_reference_back = 0;
     bool dyn_has_depth_bounds_test = false;
     bool dyn_depth_bounds_test = false;
     bool dyn_has_depth_bounds = false;
@@ -897,8 +911,6 @@ struct VkCommandBuffer_T {
     bool dyn_has_scissor_count = false;
     VkRect2D dyn_scissor_count{};
     // Vulkan 1.1/1.3 bounded command state stored on the recording buffer.
-    float active_blend_constants[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    bool has_blend_constants = false;
     uint32_t active_device_mask = 1;
     bool active_rasterizer_discard = false;
     bool has_rasterizer_discard = false;
@@ -1166,6 +1178,10 @@ VkPhysicalDevice_T* physical_device() {
         f.sampleRateShading = VK_TRUE;
         // G6.5h: alpha-to-one is supported on the bounded 4x/8x MSAA path.
         f.alphaToOne = VK_TRUE;
+        // G6.11: wide lines 1..8 in 1/16-pixel steps are implemented on the
+        // 1x line path; advertise the core feature required by Vulkan apps
+        // and CTS line-width coverage.
+        f.wideLines = VK_TRUE;
         // G5.x: scalar 64-bit integer shaders (arithmetic, bit operations,
         // conversions, 64-bit push constants and storage/shared memory) are
         // lowered and execute on both backends; 64-bit graphics stage I/O
@@ -2475,6 +2491,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer, uint32_t,
 VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer, uint32_t,
                                             uint32_t, const VkRect2D*);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer, float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer,
+                                                  const float blendConstants[4]);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilTestEnable(VkCommandBuffer,
                                                      VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilOp(
@@ -2729,8 +2747,6 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements(
     VkDevice, VkImage, uint32_t*, VkSparseImageMemoryRequirements*);
 VKAPI_ATTR void VKAPI_CALL vkGetRenderAreaGranularity(VkDevice, VkRenderPass,
                                                       VkExtent2D*);
-VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer,
-                                                  const float[4]);
 VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
     VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t,
     const VkClearRect*);
@@ -2929,6 +2945,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetViewport),
     AURORA_FN(vkCmdSetScissor),
     AURORA_FN(vkCmdSetLineWidth),
+    AURORA_FN(vkCmdSetBlendConstants),
     AURORA_FN(vkCmdSetCullMode),
     AURORA_FN(vkCmdSetFrontFace),
     AURORA_FN(vkCmdSetDepthTestEnable),
@@ -3020,7 +3037,6 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeatures),
     AURORA_FN(vkGetImageSparseMemoryRequirements),
     AURORA_FN(vkGetRenderAreaGranularity),
-    AURORA_FN(vkCmdSetBlendConstants),
     AURORA_FN(vkCmdClearAttachments),
     AURORA_FN(vkBindBufferMemory2),
     AURORA_FN(vkBindImageMemory2),
@@ -12181,6 +12197,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderInt16 = VK_FALSE;
         f.shaderStorageImageExtendedFormats = VK_FALSE;
         f.alphaToOne = VK_FALSE;
+        f.wideLines = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -12223,6 +12240,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderInt16 = VK_FALSE;
                 allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
                 allowed_features.alphaToOne = VK_FALSE;
+                allowed_features.wideLines = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -16696,7 +16714,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // tessellation stages; tessellation control/evaluation stages are
         // rejected above while tessellationShader remains VK_FALSE.
         bool dyn_viewport = false, dyn_scissor = false;
-        bool dyn_line_width = false, dyn_cull_mode = false;
+        bool dyn_line_width = false, dyn_blend_constants = false;
+        bool dyn_cull_mode = false;
         bool dyn_front_face = false, dyn_depth_test = false;
         bool dyn_depth_write = false, dyn_depth_compare = false;
         bool dyn_stencil_test = false, dyn_stencil_ops = false;
@@ -16749,6 +16768,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     case VK_DYNAMIC_STATE_LINE_WIDTH:
                         if (dyn_line_width) { dyn_ok = false; break; }
                         dyn_line_width = true; flag = &dyn_line_width; break;
+                    case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+                        if (dyn_blend_constants) { dyn_ok = false; break; }
+                        dyn_blend_constants = true;
+                        flag = &dyn_blend_constants; break;
                     case VK_DYNAMIC_STATE_CULL_MODE:
                         if (dyn_cull_mode) { dyn_ok = false; break; }
                         dyn_cull_mode = true; flag = &dyn_cull_mode; break;
@@ -16827,11 +16850,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         flag = &dyn_scissor_count; break;
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
-                                  "is not supported (viewport/scissor count "
-                                  "and line width, cull/front face, depth "
-                                  "test/write/compare/bounds/bias, stencil "
-                                  "test/op/masks/reference, topology/restart, "
-                                  "vertex stride only)",
+                                  "is not supported (viewport/scissor count, "
+                                  "line width/blend constants, cull/front "
+                                  "face, depth test/write/compare/bounds/bias, "
+                                  "stencil test/op/masks/reference, "
+                                  "topology/restart, vertex stride only)",
                                   static_cast<int>(
                                       ci.pDynamicState->pDynamicStates[i]));
                         dyn_ok = false;
@@ -17422,6 +17445,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 blend_ok = false;
                 break;
             }
+            // Dynamic BLEND_CONSTANTS stores/snapshots the four floats at
+            // set/draw time, but the ROP blend-mode subset has no constant
+            // factor operand, so CONSTANT_COLOR/ALPHA factors still fail
+            // loudly here rather than silently ignoring the constants.
             if (!rtl_blend_mode(ba, &blend_modes[i])) {
                 ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
                           "blend factors/ops are not implemented by the RTL "
@@ -17602,6 +17629,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_viewport = dyn_viewport;
         p->graphics.dyn_scissor = dyn_scissor;
         p->graphics.dyn_line_width = dyn_line_width;
+        p->graphics.dyn_blend_constants = dyn_blend_constants;
         p->graphics.dyn_cull_mode = dyn_cull_mode;
         p->graphics.dyn_front_face = dyn_front_face;
         p->graphics.dyn_depth_test = dyn_depth_test;
@@ -17637,6 +17665,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 cbs.pAttachments[i].blendEnable != VK_FALSE);
             p->graphics.blend_modes.push_back(blend_modes[i]);
         }
+        for (int k = 0; k < 4; ++k)
+            p->graphics.blend_constants[k] =
+                dyn_blend_constants ? 0.0f : cbs.blendConstants[k];
         if (ms.pSampleMask) {
             p->graphics.sample_mask = ms.pSampleMask[0];
             if (pipeline_samples == VK_SAMPLE_COUNT_8_BIT)
@@ -17908,10 +17939,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->active_line_width = 1.0f;
         cb->active_line_width_fixed = 65536u;
         cb->has_dynamic_line_width = false;
-        cb->active_blend_constants[0] = cb->active_blend_constants[1] =
-            cb->active_blend_constants[2] = cb->active_blend_constants[3] =
-                0.0f;
-        cb->has_blend_constants = false;
+        cb->dyn_has_blend_constants = false;
+        std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
         cb->active_device_mask = 1;
         cb->active_rasterizer_discard = false;
         cb->has_rasterizer_discard = false;
@@ -18294,9 +18323,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
-    cb->active_blend_constants[0] = cb->active_blend_constants[1] =
-        cb->active_blend_constants[2] = cb->active_blend_constants[3] = 0.0f;
-    cb->has_blend_constants = false;
     cb->active_device_mask = 1;
     cb->active_rasterizer_discard = false;
     cb->has_rasterizer_discard = false;
@@ -18329,6 +18355,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_viewport = false;
     cb->dyn_has_scissor = false;
     cb->dyn_has_line_width = false;
+    cb->dyn_has_blend_constants = false;
+    std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
     cb->dyn_has_cull_mode = false;
     cb->dyn_has_front_face = false;
     cb->dyn_has_depth_test = false;
@@ -18336,9 +18364,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_depth_compare = false;
     cb->dyn_has_stencil_test = false;
     cb->dyn_has_stencil_ops = false;
-    cb->dyn_has_stencil_compare_mask = false;
-    cb->dyn_has_stencil_write_mask = false;
-    cb->dyn_has_stencil_reference = false;
+    cb->dyn_has_stencil_compare_mask_front = false;
+    cb->dyn_has_stencil_compare_mask_back = false;
+    cb->dyn_has_stencil_write_mask_front = false;
+    cb->dyn_has_stencil_write_mask_back = false;
+    cb->dyn_has_stencil_reference_front = false;
+    cb->dyn_has_stencil_reference_back = false;
     cb->dyn_has_depth_bounds_test = false;
     cb->dyn_has_depth_bounds = false;
     cb->dyn_has_depth_bias_enable = false;
@@ -18424,9 +18455,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
-    cb->active_blend_constants[0] = cb->active_blend_constants[1] =
-        cb->active_blend_constants[2] = cb->active_blend_constants[3] = 0.0f;
-    cb->has_blend_constants = false;
     cb->active_device_mask = 1;
     cb->active_rasterizer_discard = false;
     cb->has_rasterizer_discard = false;
@@ -18473,6 +18501,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_viewport = false;
     cb->dyn_has_scissor = false;
     cb->dyn_has_line_width = false;
+    cb->dyn_has_blend_constants = false;
+    std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
     cb->dyn_has_cull_mode = false;
     cb->dyn_has_front_face = false;
     cb->dyn_has_depth_test = false;
@@ -18480,9 +18510,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_depth_compare = false;
     cb->dyn_has_stencil_test = false;
     cb->dyn_has_stencil_ops = false;
-    cb->dyn_has_stencil_compare_mask = false;
-    cb->dyn_has_stencil_write_mask = false;
-    cb->dyn_has_stencil_reference = false;
+    cb->dyn_has_stencil_compare_mask_front = false;
+    cb->dyn_has_stencil_compare_mask_back = false;
+    cb->dyn_has_stencil_write_mask_front = false;
+    cb->dyn_has_stencil_write_mask_back = false;
+    cb->dyn_has_stencil_reference_front = false;
+    cb->dyn_has_stencil_reference_back = false;
     cb->dyn_has_depth_bounds_test = false;
     cb->dyn_has_depth_bounds = false;
     cb->dyn_has_depth_bias_enable = false;
@@ -18750,6 +18783,13 @@ bool check_dynamic_pipeline_state(const VkCommandBuffer_T* cb,
                   "vkCmdSetLineWidth was not recorded", what);
         return false;
     }
+    if (p->graphics.dyn_blend_constants &&
+        !cb->dyn_has_blend_constants) {
+        ICD_ERROR("%s: the pipeline declares "
+                  "VK_DYNAMIC_STATE_BLEND_CONSTANTS but "
+                  "vkCmdSetBlendConstants was not recorded", what);
+        return false;
+    }
     return true;
 }
 
@@ -18867,6 +18907,13 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->line_width =
             static_cast<float>(cb->dyn_line_width_fixed) / 65536.0f;
     }
+    if (gs->dyn_blend_constants) {
+        if (!cb->dyn_has_blend_constants)
+            return reject("dynamic blend constants state was not set before "
+                          "draw");
+        for (int k = 0; k < 4; ++k)
+            gs->blend_constants[k] = cb->dyn_blend_constants[k];
+    }
     if (gs->dyn_cull_mode) {
         if (!cb->dyn_has_cull_mode)
             return reject("dynamic cull mode was not set before draw");
@@ -18938,22 +18985,37 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->stencil.compareOp = cb->dyn_stencil_compare;
     }
     if (gs->dyn_stencil_compare_mask) {
-        if (!cb->dyn_has_stencil_compare_mask)
+        if (!cb->dyn_has_stencil_compare_mask_front ||
+            !cb->dyn_has_stencil_compare_mask_back)
             return reject("dynamic stencil compare mask was not set before "
                           "draw");
-        gs->stencil.compareMask = cb->dyn_stencil_compare_mask;
+        if (cb->dyn_stencil_compare_mask_front !=
+            cb->dyn_stencil_compare_mask_back)
+            return reject("dynamic stencil front/back compare masks differ "
+                          "(the ROP has one shared stencil state)");
+        gs->stencil.compareMask = cb->dyn_stencil_compare_mask_front;
     }
     if (gs->dyn_stencil_write_mask) {
-        if (!cb->dyn_has_stencil_write_mask)
+        if (!cb->dyn_has_stencil_write_mask_front ||
+            !cb->dyn_has_stencil_write_mask_back)
             return reject("dynamic stencil write mask was not set before "
                           "draw");
-        gs->stencil.writeMask = cb->dyn_stencil_write_mask;
+        if (cb->dyn_stencil_write_mask_front !=
+            cb->dyn_stencil_write_mask_back)
+            return reject("dynamic stencil front/back write masks differ "
+                          "(the ROP has one shared stencil state)");
+        gs->stencil.writeMask = cb->dyn_stencil_write_mask_front;
     }
     if (gs->dyn_stencil_reference) {
-        if (!cb->dyn_has_stencil_reference)
+        if (!cb->dyn_has_stencil_reference_front ||
+            !cb->dyn_has_stencil_reference_back)
             return reject("dynamic stencil reference was not set before "
                           "draw");
-        gs->stencil.reference = cb->dyn_stencil_reference;
+        if (cb->dyn_stencil_reference_front !=
+            cb->dyn_stencil_reference_back)
+            return reject("dynamic stencil front/back references differ "
+                          "(the ROP has one shared stencil state)");
+        gs->stencil.reference = cb->dyn_stencil_reference_front;
     }
     if (gs->dyn_depth_bounds_test) {
         if (!cb->dyn_has_depth_bounds_test)
@@ -22408,6 +22470,20 @@ vkCmdSetLineWidth(VkCommandBuffer commandBuffer, float lineWidth) {
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetBlendConstants(VkCommandBuffer commandBuffer,
+                       const float blendConstants[4]) {
+    if (!check_recording(commandBuffer, "vkCmdSetBlendConstants")) return;
+    if (!blendConstants) {
+        ICD_ERROR("vkCmdSetBlendConstants: blendConstants is null");
+        return;
+    }
+    VkCommandBuffer_T* cb = commandBuffer;
+    for (int k = 0; k < 4; ++k)
+        cb->dyn_blend_constants[k] = blendConstants[k];
+    cb->dyn_has_blend_constants = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetCullMode(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode) {
     if (!check_recording(commandBuffer, "vkCmdSetCullMode")) return;
     if ((cullMode &
@@ -22471,6 +22547,21 @@ static bool stencil_face_front_back(VkStencilFaceFlags faceMask,
     return true;
 }
 
+// Stencil compare/write masks and reference accept FRONT, BACK or
+// FRONT_AND_BACK; the ROP has one shared state, so a draw requires the two
+// faces to carry equal effective values when set separately.
+static bool stencil_face_mask_valid(VkStencilFaceFlags faceMask,
+                                    const char* what) {
+    if (faceMask == 0 ||
+        (faceMask & ~(VK_STENCIL_FACE_FRONT_BIT |
+                      VK_STENCIL_FACE_BACK_BIT)) != 0) {
+        ICD_ERROR("%s: faceMask 0x%x must be FRONT, BACK or FRONT_AND_BACK",
+                  what, static_cast<unsigned>(faceMask));
+        return false;
+    }
+    return true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetStencilTestEnable(VkCommandBuffer commandBuffer,
                           VkBool32 stencilTestEnable) {
@@ -22505,28 +22596,48 @@ vkCmdSetStencilCompareMask(VkCommandBuffer commandBuffer,
                            VkStencilFaceFlags faceMask,
                            uint32_t compareMask) {
     if (!check_recording(commandBuffer, "vkCmdSetStencilCompareMask")) return;
-    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilCompareMask"))
+    if (!stencil_face_mask_valid(faceMask, "vkCmdSetStencilCompareMask"))
         return;
-    commandBuffer->dyn_stencil_compare_mask = compareMask;
-    commandBuffer->dyn_has_stencil_compare_mask = true;
+    if (faceMask & VK_STENCIL_FACE_FRONT_BIT) {
+        commandBuffer->dyn_stencil_compare_mask_front = compareMask;
+        commandBuffer->dyn_has_stencil_compare_mask_front = true;
+    }
+    if (faceMask & VK_STENCIL_FACE_BACK_BIT) {
+        commandBuffer->dyn_stencil_compare_mask_back = compareMask;
+        commandBuffer->dyn_has_stencil_compare_mask_back = true;
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetStencilWriteMask(VkCommandBuffer commandBuffer,
                          VkStencilFaceFlags faceMask, uint32_t writeMask) {
     if (!check_recording(commandBuffer, "vkCmdSetStencilWriteMask")) return;
-    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilWriteMask")) return;
-    commandBuffer->dyn_stencil_write_mask = writeMask;
-    commandBuffer->dyn_has_stencil_write_mask = true;
+    if (!stencil_face_mask_valid(faceMask, "vkCmdSetStencilWriteMask"))
+        return;
+    if (faceMask & VK_STENCIL_FACE_FRONT_BIT) {
+        commandBuffer->dyn_stencil_write_mask_front = writeMask;
+        commandBuffer->dyn_has_stencil_write_mask_front = true;
+    }
+    if (faceMask & VK_STENCIL_FACE_BACK_BIT) {
+        commandBuffer->dyn_stencil_write_mask_back = writeMask;
+        commandBuffer->dyn_has_stencil_write_mask_back = true;
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdSetStencilReference(VkCommandBuffer commandBuffer,
                          VkStencilFaceFlags faceMask, uint32_t reference) {
     if (!check_recording(commandBuffer, "vkCmdSetStencilReference")) return;
-    if (!stencil_face_front_back(faceMask, "vkCmdSetStencilReference")) return;
-    commandBuffer->dyn_stencil_reference = reference;
-    commandBuffer->dyn_has_stencil_reference = true;
+    if (!stencil_face_mask_valid(faceMask, "vkCmdSetStencilReference"))
+        return;
+    if (faceMask & VK_STENCIL_FACE_FRONT_BIT) {
+        commandBuffer->dyn_stencil_reference_front = reference;
+        commandBuffer->dyn_has_stencil_reference_front = true;
+    }
+    if (faceMask & VK_STENCIL_FACE_BACK_BIT) {
+        commandBuffer->dyn_stencil_reference_back = reference;
+        commandBuffer->dyn_has_stencil_reference_back = true;
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -24890,18 +25001,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupport(
                 pSupport->supported ? max_variable : 0;
         }
     }
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetBlendConstants(
-    VkCommandBuffer commandBuffer, const float blendConstants[4]) {
-    if (!check_recording(commandBuffer, "vkCmdSetBlendConstants")) return;
-    if (!blendConstants) {
-        ICD_ERROR("vkCmdSetBlendConstants: null blendConstants");
-        return;
-    }
-    VkCommandBuffer_T* cb = commandBuffer;
-    for (int i = 0; i < 4; ++i) cb->active_blend_constants[i] = blendConstants[i];
-    cb->has_blend_constants = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
