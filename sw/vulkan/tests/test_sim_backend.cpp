@@ -650,6 +650,410 @@ void run_int16_rtl(aurora::AuroraBackend* backend,
                     static_cast<unsigned long long>(r.cycles));
 }
 
+
+// Core shader-layout and invocation-control slice on the RTL model:
+// scalarBlockLayout / uniformBufferStandardLayout storage, workgroup zero
+// initialization, and demote/terminate fragment execution.  Each case is
+// compared byte-for-byte against the host RefBackend.
+void run_shader_feature_rtl(aurora::AuroraBackend* backend,
+                            const aurora::CompileOptions& base,
+                            std::string* err) {
+    auto read_spv = [&](const char* name, std::vector<uint8_t>* out) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + name;
+        return read_file(path.c_str(), out);
+    };
+    auto ref = aurora::make_ref_backend();
+
+    auto run_compute = [&](aurora::AuroraBackend* be,
+                           const aurora::CompileResult& cr,
+                           uint32_t grid_x, uint32_t block_x,
+                           const std::vector<std::vector<uint8_t>>& inits,
+                           std::vector<std::vector<uint8_t>>* outs,
+                           uint64_t* cycles) -> bool {
+        aurora::Memory mem;
+        std::string lerr;
+        std::vector<uint64_t> addrs, sizes;
+        for (const auto& init : inits) {
+            const size_t sz = std::max<size_t>(init.size(), 16);
+            const uint64_t a = mem.allocate(sz, 64, &lerr);
+            if (!a) return false;
+            std::vector<uint8_t> padded(sz, 0);
+            std::memcpy(padded.data(), init.data(), init.size());
+            if (!mem.write(a, padded.data(), padded.size(), &lerr)) return false;
+            addrs.push_back(a);
+            sizes.push_back(sz);
+        }
+        if (cr.bindings.size() != addrs.size()) return false;
+        aurora::Kernel k;
+        k.name = "shader_layout_feature";
+        k.code = cr.code;
+        k.entry_pc = cr.entry_pc[0];
+        k.smem_bytes = cr.smem_bytes;
+        k.num_gprs = cr.num_gprs;
+        k.launch.grid[0] = grid_x;
+        k.launch.grid[1] = 1;
+        k.launch.grid[2] = 1;
+        k.launch.block[0] = block_x;
+        k.launch.block[1] = 1;
+        k.launch.block[2] = 1;
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        put(&k.constants, aurora::abi::HEADER_GRID, grid_x);
+        put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+        put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+        put(&k.constants, aurora::abi::HEADER_BLOCK, block_x);
+        put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+        put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+        put(&k.constants, aurora::abi::HEADER_SMEM, k.smem_bytes);
+        for (size_t i = 0; i < cr.bindings.size(); ++i) {
+            put(&k.constants, cr.bindings[i].const_bank_offset, addrs[i]);
+            put(&k.constants, cr.bindings[i].const_bank_offset + 8, sizes[i]);
+        }
+        const aurora::DispatchResult r = be->dispatch(k, mem);
+        if (!r.ok) {
+            std::fprintf(stderr, "test_sim_backend: feature dispatch: %s\n",
+                         r.fault.message.c_str());
+            return false;
+        }
+        if (cycles) *cycles = r.cycles;
+        outs->resize(addrs.size());
+        for (size_t i = 0; i < addrs.size(); ++i) {
+            (*outs)[i].assign(sizes[i], 0);
+            if (!mem.read(addrs[i], (*outs)[i].data(), (*outs)[i].size(),
+                          &lerr))
+                return false;
+        }
+        return true;
+    };
+
+    auto run_fragment = [&](aurora::AuroraBackend* be,
+                            const aurora::CompileResult& cr,
+                            const std::vector<uint8_t>& fin,
+                            const std::vector<uint8_t>& ssbo_init,
+                            std::vector<uint8_t>* fout,
+                            std::vector<uint8_t>* sout,
+                            uint64_t* cycles) -> bool {
+        aurora::Memory mem;
+        std::string lerr;
+        const uint32_t is = cr.graphics.input_stride;
+        const uint32_t os = cr.graphics.output_stride;
+        const uint32_t threads = cr.local_size[0] ? cr.local_size[0] : 2;
+        const uint64_t in = mem.allocate(fin.size(), 64, &lerr);
+        const uint64_t ob = mem.allocate(static_cast<size_t>(threads) * os, 64,
+                                         &lerr);
+        const size_t ssz = std::max<size_t>(ssbo_init.size(), 16);
+        const uint64_t sb = mem.allocate(ssz, 64, &lerr);
+        if (!in || !ob || !sb) return false;
+        if (!mem.write(in, fin.data(), fin.size(), &lerr)) return false;
+        std::vector<uint8_t> zero(static_cast<size_t>(threads) * os, 0);
+        if (!mem.write(ob, zero.data(), zero.size(), &lerr)) return false;
+        std::vector<uint8_t> sbz(ssz, 0);
+        std::memcpy(sbz.data(), ssbo_init.data(), ssbo_init.size());
+        if (!mem.write(sb, sbz.data(), sbz.size(), &lerr)) return false;
+        aurora::Kernel k;
+        k.name = "shader_feature_fragment";
+        k.code = cr.code;
+        k.entry_pc = cr.entry_pc[0];
+        k.smem_bytes = cr.smem_bytes;
+        k.num_gprs = cr.num_gprs;
+        k.launch.grid[0] = 1;
+        k.launch.grid[1] = 1;
+        k.launch.grid[2] = 1;
+        k.launch.block[0] = threads;
+        k.launch.block[1] = 1;
+        k.launch.block[2] = 1;
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+        put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+        put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+        put(&k.constants, aurora::abi::HEADER_BLOCK, threads);
+        put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+        put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+        put(&k.constants, aurora::abi::HEADER_SMEM, k.smem_bytes);
+        put(&k.constants, aurora::abi::GRAPHICS_IN_BASE, in);
+        put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
+        put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, ob);
+        put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+        if (cr.bindings.size() != 1) return false;
+        put(&k.constants, cr.bindings[0].const_bank_offset, sb);
+        put(&k.constants, cr.bindings[0].const_bank_offset + 8,
+            static_cast<uint64_t>(ssz));
+        const aurora::DispatchResult r = be->dispatch(k, mem);
+        if (!r.ok) {
+            std::fprintf(stderr, "test_sim_backend: fragment dispatch: %s\n",
+                         r.fault.message.c_str());
+            return false;
+        }
+        if (cycles) *cycles = r.cycles;
+        fout->assign(zero.size(), 0);
+        sout->assign(ssz, 0);
+        return mem.read(ob, fout->data(), fout->size(), &lerr) &&
+               mem.read(sb, sout->data(), sout->size(), &lerr);
+    };
+
+    auto wf = [](std::vector<uint8_t>& v, size_t off, float val) {
+        std::memcpy(v.data() + off, &val, 4);
+    };
+    auto rf = [](const std::vector<uint8_t>& v, size_t off) {
+        float val = 0.0f;
+        std::memcpy(&val, v.data() + off, 4);
+        return val;
+    };
+    auto rw = [](const std::vector<uint8_t>& v, size_t off) {
+        uint32_t val = 0;
+        std::memcpy(&val, v.data() + off, 4);
+        return val;
+    };
+    auto diff = [](const std::vector<uint8_t>& a,
+                   const std::vector<uint8_t>& b) {
+        return a.size() != b.size() ||
+               std::memcmp(a.data(), b.data(), a.size()) != 0;
+    };
+
+    // ---- scalarBlockLayout ----
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("scalar_layout.spv", &spv));
+        aurora::CompileOptions opts = base;
+        opts.scalar_block_layout = true;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: scalar_layout: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.bindings.size() == 2);
+            std::vector<uint8_t> in(512, 0), binit(512, 0);
+            wf(in, 0, 1.0f);
+            wf(in, 4, 2.0f);
+            wf(in, 8, 3.0f);
+            wf(in, 12, 4.0f);
+            wf(in, 16, 5.0f);
+            wf(in, 20, 6.0f);
+            wf(in, 24, 7.0f);
+            wf(in, 28, 8.0f);
+            wf(in, 32 + 12 + 8, 9.0f);
+            wf(in, 32 + 24 + 0, 10.0f);
+            wf(binit, 0, 3.0f);
+            std::vector<std::vector<uint8_t>> outs, refs;
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_compute(backend, cr, 1, 1, {in, binit}, &outs,
+                                  &cycles);
+            CHECK(ok);
+            bool rok = run_compute(ref.get(), cr, 1, 1, {in, binit}, &refs,
+                                   &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(outs[1], refs[1]));
+                uint32_t bad = 0;
+                const float want_v4[4] = {5.0f, 9.0f, 12.0f, 2.0f};
+                const float want_v3[3] = {5.0f, 6.0f, 10.0f};
+                for (int i = 0; i < 4; ++i)
+                    if (rf(outs[1], 4 + 4 * i) != want_v4[i]) ++bad;
+                for (int i = 0; i < 3; ++i)
+                    if (rf(outs[1], 20 + 4 * i) != want_v3[i]) ++bad;
+                if (rf(outs[1], 32 + 4) != 5.0f) ++bad;
+                if (rf(outs[1], 44) != 7.0f || rf(outs[1], 48) != 8.0f) ++bad;
+                CHECK(bad == 0);
+                if (bad == 0)
+                    std::printf("scalar_layout RTL: %llu cycles, misaligned "
+                                "vec4/arrays/matrices byte-identical to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+
+    // ---- uniformBufferStandardLayout (std430 uniform block) ----
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("ubsl_std430.spv", &spv));
+        aurora::CompileOptions opts = base;
+        opts.uniform_buffer_standard_layout = true;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: ubsl_std430: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.bindings.size() == 2);
+            std::vector<uint8_t> in(512, 0), binit(512, 0);
+            wf(in, 4, 2.0f);
+            wf(in, 16 + 8 + 4, 7.0f);
+            wf(in, 32 + 8 + 0, 10.0f);
+            wf(in, 48 + 8, 14.0f);
+            std::vector<std::vector<uint8_t>> outs, refs;
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_compute(backend, cr, 1, 1, {in, binit}, &outs,
+                                  &cycles);
+            CHECK(ok);
+            bool rok = run_compute(ref.get(), cr, 1, 1, {in, binit}, &refs,
+                                   &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(outs[1], refs[1]));
+                uint32_t bad = 0;
+                const float want[4] = {2.0f, 7.0f, 10.0f, 14.0f};
+                for (int i = 0; i < 4; ++i)
+                    if (rf(outs[1], 4 * i) != want[i]) ++bad;
+                CHECK(bad == 0);
+                if (bad == 0)
+                    std::printf("ubsl_std430 RTL: %llu cycles, std430 UBO "
+                                "offsets byte-identical to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+
+    // ---- shaderZeroInitializeWorkgroupMemory ----
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("zero_workgroup.spv", &spv));
+        aurora::CompileOptions opts = base;
+        opts.shader_zero_initialize_workgroup_memory = true;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: zero_workgroup: %s\n",
+                         cr.error.c_str());
+        } else {
+            std::vector<uint8_t> in(36 * 4, 0xFF);
+            std::vector<std::vector<uint8_t>> outs, refs;
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_compute(backend, cr, 2, 8, {in}, &outs, &cycles);
+            CHECK(ok);
+            bool rok = run_compute(ref.get(), cr, 2, 8, {in}, &refs,
+                                   &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(outs[0], refs[0]));
+                if (diff(outs[0], refs[0])) {
+                    for (uint32_t i = 0; i < 36; ++i)
+                        std::fprintf(stderr,
+                                     "zero_workgroup word %u: RTL %u Ref %u\n",
+                                     i, rw(outs[0], i * 4),
+                                     rw(refs[0], i * 4));
+                }
+                uint32_t bad = 0;
+                for (uint32_t wg = 0; wg < 2; ++wg) {
+                    const uint32_t base = wg * 18;
+                    if (rw(outs[0], (base + 0) * 4) != 0u ||
+                        rw(outs[0], (base + 1) * 4) != 0u)
+                        ++bad;
+                    for (uint32_t l = 0; l < 8; ++l) {
+                        if (rw(outs[0], (base + 2 + l) * 4) != 42u) ++bad;
+                        if (rw(outs[0], (base + 10 + l) * 4) != 7u) ++bad;
+                    }
+                }
+                CHECK(bad == 0);
+                if (bad == 0)
+                    std::printf("zero_workgroup RTL: %llu cycles, 2 "
+                                "workgroups byte-identical to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+
+    // ---- demote-to-helper-invocation and terminate-invocation ----
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("demote_helper.spv", &spv));
+        aurora::CompileOptions opts = base;
+        opts.shader_demote_to_helper_invocation = true;
+        opts.graphics_block = 2;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: demote_helper: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.bindings.size() == 1);
+            const uint32_t is = cr.graphics.input_stride;
+            CHECK(is == 32);
+            std::vector<uint8_t> fin(2 * is, 0), fout, sout, fref, sref;
+            put(&fin, 0, static_cast<uint32_t>(0));
+            put(&fin, is, static_cast<uint32_t>(1));
+            std::vector<uint8_t> ssbo(16, 0);
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_fragment(backend, cr, fin, ssbo, &fout, &sout,
+                                   &cycles);
+            CHECK(ok);
+            bool rok = run_fragment(ref.get(), cr, fin, ssbo, &fref, &sref,
+                                    &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(fout, fref));
+                CHECK(!diff(sout, sref));
+                const uint32_t stride = cr.graphics.output_stride;
+                const uint32_t doff = cr.graphics.discard_offset;
+                uint32_t disc0 = 0, disc1 = 0;
+                std::memcpy(&disc0, fout.data() + doff, 4);
+                std::memcpy(&disc1, fout.data() + stride + doff, 4);
+                CHECK(disc0 != 0 && disc1 == 0);
+                CHECK(rw(sout, 0) == 11u && rw(sout, 4) == 1u);
+                CHECK(rf(fout, 0) == 1.0f &&
+                      rf(fout, stride) == 2.0f);
+                if (disc0 != 0 && disc1 == 0 && rw(sout, 0) == 11u &&
+                    rw(sout, 4) == 1u)
+                    std::printf("demote_helper RTL: %llu cycles, helper state "
+                                "and side-effect suppression byte-identical "
+                                "to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+    {
+        std::vector<uint8_t> spv;
+        CHECK(read_spv("terminate_invocation.spv", &spv));
+        aurora::CompileOptions opts = base;
+        opts.shader_terminate_invocation = true;
+        opts.graphics_block = 2;
+        aurora::CompileResult cr =
+            aurora::compile_spirv(spv.data(), spv.size(), opts);
+        CHECK(cr.ok);
+        if (!cr.ok) {
+            std::fprintf(stderr, "test_sim_backend: terminate: %s\n",
+                         cr.error.c_str());
+        } else {
+            CHECK(cr.bindings.size() == 1);
+            const uint32_t is = cr.graphics.input_stride;
+            CHECK(is == 32);
+            std::vector<uint8_t> fin(2 * is, 0), fout, sout, fref, sref;
+            put(&fin, 0, static_cast<uint32_t>(0));
+            put(&fin, is, static_cast<uint32_t>(1));
+            std::vector<uint8_t> ssbo(16, 0);
+            uint64_t cycles = 0, ref_cycles = 0;
+            bool ok = run_fragment(backend, cr, fin, ssbo, &fout, &sout,
+                                   &cycles);
+            CHECK(ok);
+            bool rok = run_fragment(ref.get(), cr, fin, ssbo, &fref, &sref,
+                                    &ref_cycles);
+            CHECK(rok);
+            if (ok && rok) {
+                CHECK(!diff(fout, fref));
+                CHECK(!diff(sout, sref));
+                const uint32_t stride = cr.graphics.output_stride;
+                const uint32_t doff = cr.graphics.discard_offset;
+                uint32_t disc0 = 0, disc1 = 0;
+                std::memcpy(&disc0, fout.data() + doff, 4);
+                std::memcpy(&disc1, fout.data() + stride + doff, 4);
+                CHECK(disc0 != 0 && disc1 == 0);
+                CHECK(rw(sout, 0) == 7u && rw(sout, 4) == 11u);
+                CHECK(rf(fout, stride) == 3.0f);
+                if (disc0 != 0 && disc1 == 0 && rw(sout, 0) == 7u &&
+                    rw(sout, 4) == 11u)
+                    std::printf("terminate_invocation RTL: %llu cycles, "
+                                "immediate terminate semantics "
+                                "byte-identical to Ref\n",
+                                static_cast<unsigned long long>(cycles));
+            }
+        }
+    }
+    (void)err;
+}
+
 }  // namespace
 
 bool run_glsl_kernel_one(aurora::AuroraBackend* be,
@@ -3129,6 +3533,7 @@ int main(int argc, char** argv) {
     run_i64_breadth_rtl(backend.get(), opts, &err);
     run_int16_rtl(backend.get(), opts, &err);
     run_glsl_ops_rtl(backend.get(), opts, &err);
+    run_shader_feature_rtl(backend.get(), opts, &err);
 
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",

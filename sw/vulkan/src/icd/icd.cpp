@@ -1148,6 +1148,13 @@ struct VkDevice_T {
     uint32_t private_data_slot_count = 0;
     uint32_t private_data_reserved_slots = 0;
     bool pipeline_statistics = false;
+    // Vulkan 1.2/1.3 shader feature enablement.  These gate the layout rules
+    // and SPIR-V invocation-control instructions in the compiler.
+    bool scalar_block_layout = false;
+    bool uniform_buffer_standard_layout = false;
+    bool shader_demote_to_helper_invocation = false;
+    bool shader_terminate_invocation = false;
+    bool shader_zero_initialize_workgroup_memory = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
     // image descriptors.  Released in vkDestroyDevice.
@@ -1348,6 +1355,9 @@ VkPhysicalDevice_T* physical_device() {
         // honest for this bounded integer slice (RGBA8_UNORM remains the
         // default float storage format).
         f.shaderStorageImageExtendedFormats = VK_TRUE;
+        // Fragment-stage storage-buffer/image writes and atomics are lowered
+        // through the same storage paths as compute shaders on both backends.
+        f.fragmentStoresAndAtomics = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -2639,6 +2649,12 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_maintenance4", 2},
     // Vulkan 1.3 inline uniform blocks (also core in 1.3).
     {"VK_EXT_inline_uniform_block", 1},
+    // Vulkan 1.2/1.3 shader layout and invocation-control features.
+    {"VK_EXT_scalar_block_layout", 1},
+    {"VK_KHR_uniform_buffer_standard_layout", 1},
+    {"VK_EXT_shader_demote_to_helper_invocation", 1},
+    {"VK_KHR_shader_terminate_invocation", 1},
+    {"VK_KHR_zero_initialize_workgroup_memory", 1},
 };
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
@@ -12616,6 +12632,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // separate depth/stencil layouts and host-side query reset.
                 f->separateDepthStencilLayouts = VK_TRUE;
                 f->hostQueryReset = VK_TRUE;
+                // S4: explicit SPIR-V block offsets/strides are honored for
+                // scalar and std430 uniform-buffer layouts.
+                f->scalarBlockLayout = VK_TRUE;
+                f->uniformBufferStandardLayout = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -12640,6 +12660,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // descriptor-set byte storage and constant-bank LDC lowering.
                 f->inlineUniformBlock = VK_TRUE;
                 f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+                // Shader invocation-control and workgroup-memory semantics.
+                f->shaderDemoteToHelperInvocation = VK_TRUE;
+                f->shaderTerminateInvocation = VK_TRUE;
+                f->shaderZeroInitializeWorkgroupMemory = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -12848,6 +12872,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+                f->scalarBlockLayout = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: {
@@ -12866,6 +12891,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+                f->uniformBufferStandardLayout = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
@@ -12888,12 +12914,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+                f->shaderTerminateInvocation = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+                f->shaderDemoteToHelperInvocation = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
@@ -12914,6 +12942,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+                f->shaderZeroInitializeWorkgroupMemory = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
@@ -13615,10 +13644,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inherited_conditional_requested = false;
     bool bda_requested = false;
     bool pipeline_stats_requested = false;
+    bool fragment_stores_enabled = false;
+    bool scalar_block_layout_enabled = false;
+    bool uniform_buffer_standard_layout_enabled = false;
+    bool shader_demote_enabled = false;
+    bool shader_terminate_enabled = false;
+    bool shader_zero_initialize_enabled = false;
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
         robust_requested = f.robustBufferAccess == VK_TRUE;
         pipeline_stats_requested = f.pipelineStatisticsQuery == VK_TRUE;
+        fragment_stores_enabled = f.fragmentStoresAndAtomics == VK_TRUE;
         // The optional core features that are executed: dynamic indexing of
         // buffer/image descriptor arrays, robust buffer access, precise
         // occlusion queries and pipeline-statistics queries.
@@ -13634,6 +13670,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderStorageImageExtendedFormats = VK_FALSE;
         f.alphaToOne = VK_FALSE;
         f.wideLines = VK_FALSE;
+        f.fragmentStoresAndAtomics = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -13673,6 +13710,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     allowed_features.robustBufferAccess == VK_TRUE;
                 pipeline_stats_requested =
                     allowed_features.pipelineStatisticsQuery == VK_TRUE;
+                fragment_stores_enabled =
+                    allowed_features.fragmentStoresAndAtomics == VK_TRUE;
                 allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
                     VK_FALSE;
@@ -13688,6 +13727,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderStorageImageExtendedFormats = VK_FALSE;
                 allowed_features.alphaToOne = VK_FALSE;
                 allowed_features.wideLines = VK_FALSE;
+                allowed_features.fragmentStoresAndAtomics = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -13749,6 +13789,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     separate_ds_layouts_requested = true;
                 allowed.hostQueryReset = VK_TRUE;
                 if (f->hostQueryReset) host_query_reset_requested = true;
+                allowed.scalarBlockLayout = VK_TRUE;
+                allowed.uniformBufferStandardLayout = VK_TRUE;
+                if (f->scalarBlockLayout) scalar_block_layout_enabled = true;
+                if (f->uniformBufferStandardLayout)
+                    uniform_buffer_standard_layout_enabled = true;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -13789,6 +13834,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     inline_uniform_block_requested = true;
                 if (f->descriptorBindingInlineUniformBlockUpdateAfterBind)
                     inline_block_uab_requested = true;
+                allowed.shaderDemoteToHelperInvocation = VK_TRUE;
+                allowed.shaderTerminateInvocation = VK_TRUE;
+                allowed.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+                if (f->shaderDemoteToHelperInvocation)
+                    shader_demote_enabled = true;
+                if (f->shaderTerminateInvocation)
+                    shader_terminate_enabled = true;
+                if (f->shaderZeroInitializeWorkgroupMemory)
+                    shader_zero_initialize_enabled = true;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->robustImageAccess);
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -14004,11 +14058,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
-                if (nonzero(&f->scalarBlockLayout,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceScalarBlockLayoutFeatures, scalarBlockLayout))) {
-                    ICD_ERROR("vkCreateDevice: scalar block layout is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->scalarBlockLayout)
+                    scalar_block_layout_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: {
@@ -14031,11 +14082,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
-                if (nonzero(&f->uniformBufferStandardLayout,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceUniformBufferStandardLayoutFeatures, uniformBufferStandardLayout))) {
-                    ICD_ERROR("vkCreateDevice: uniform buffer standard layout is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->uniformBufferStandardLayout)
+                    uniform_buffer_standard_layout_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
@@ -14051,20 +14099,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
-                if (nonzero(&f->shaderTerminateInvocation,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderTerminateInvocationFeatures, shaderTerminateInvocation))) {
-                    ICD_ERROR("vkCreateDevice: shader terminate invocation is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->shaderTerminateInvocation)
+                    shader_terminate_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
-                if (nonzero(&f->shaderDemoteToHelperInvocation,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures, shaderDemoteToHelperInvocation))) {
-                    ICD_ERROR("vkCreateDevice: shader demote to helper invocation is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->shaderDemoteToHelperInvocation)
+                    shader_demote_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
@@ -14091,11 +14133,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
-                if (nonzero(&f->shaderZeroInitializeWorkgroupMemory,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures, shaderZeroInitializeWorkgroupMemory))) {
-                    ICD_ERROR("vkCreateDevice: workgroup memory zero initialization is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->shaderZeroInitializeWorkgroupMemory)
+                    shader_zero_initialize_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
@@ -14216,6 +14255,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->descriptor_binding_inline_uniform_block_update_after_bind =
         inline_block_uab_requested;
     dev->pipeline_statistics = pipeline_stats_requested;
+    (void)fragment_stores_enabled;
+    dev->scalar_block_layout = scalar_block_layout_enabled;
+    dev->uniform_buffer_standard_layout =
+        uniform_buffer_standard_layout_enabled;
+    dev->shader_demote_to_helper_invocation = shader_demote_enabled;
+    dev->shader_terminate_invocation = shader_terminate_enabled;
+    dev->shader_zero_initialize_workgroup_memory =
+        shader_zero_initialize_enabled;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -18929,6 +18976,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             d->robust_buffer_access || d->null_descriptor ||
             d->robust_buffer_access2;
         opts.robust_buffer_access2 = d->robust_buffer_access2;
+        opts.scalar_block_layout = d->scalar_block_layout;
+        opts.uniform_buffer_standard_layout =
+            d->uniform_buffer_standard_layout;
+        opts.shader_demote_to_helper_invocation =
+            d->shader_demote_to_helper_invocation;
+        opts.shader_terminate_invocation = d->shader_terminate_invocation;
+        opts.shader_zero_initialize_workgroup_memory =
+            d->shader_zero_initialize_workgroup_memory;
         // Keep the simulator's narrow-address compile mode; compile
         // storage-buffer addressing with 32-bit adds when that backend is
         // active.
@@ -20209,6 +20264,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             d->robust_buffer_access || d->null_descriptor ||
             d->robust_buffer_access2;
         opts.robust_buffer_access2 = d->robust_buffer_access2;
+        opts.scalar_block_layout = d->scalar_block_layout;
+        opts.uniform_buffer_standard_layout =
+            d->uniform_buffer_standard_layout;
+        opts.shader_demote_to_helper_invocation =
+            d->shader_demote_to_helper_invocation;
+        opts.shader_terminate_invocation = d->shader_terminate_invocation;
+        opts.shader_zero_initialize_workgroup_memory =
+            d->shader_zero_initialize_workgroup_memory;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =

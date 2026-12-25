@@ -239,7 +239,9 @@ enum SpvOp : uint16_t {
     OpSwitch = 251,
     OpKill = 252,
     OpReturn = 253,
+    OpTerminateInvocation = 4416,
     OpDemoteToHelperInvocation = 5380,
+    OpIsHelperInvocationEXT = 5381,
     OpReturnValue = 254,
     OpUnreachable = 255,
     OpNoLine = 317,
@@ -324,6 +326,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInSampleId = 18,
     BuiltInSamplePosition = 19,
     BuiltInSampleMask = 20,
+    BuiltInHelperInvocation = 23,
     BuiltInVertexIndex = 42,
     BuiltInInstanceIndex = 43,
     BuiltInNumWorkGroups = 24,
@@ -411,6 +414,12 @@ enum SpvStorage : uint32_t {
     StoragePhysicalStorageBuffer = 5349,
 };
 
+// Block layout rule selected by the enabled Vulkan features.  Uniform blocks
+// default to std140, storage/push blocks to std430; scalarBlockLayout relaxes
+// both to scalar alignment (SPIR-V Offset/MatrixStride/ArrayStride must still
+// be explicit and aligned to the selected rules).
+enum class LayoutRule { Std140, Std430, Scalar };
+
 // SPIR-V scope and memory-semantics values (SPIR-V 1.6 §3.27).  The AISA v1
 // ATOM/ATOMS word is sequentially consistent at device scope, so it subsumes
 // every scope at or below Device and every order bit below.
@@ -476,6 +485,9 @@ struct Constant {
     uint32_t type = 0;
     std::vector<uint32_t> words;
     bool composite = false;
+    // OpConstantNull: a null initializer (used by the Workgroup-memory
+    // zero-initialization extension).
+    bool null_constant = false;
 };
 
 struct Decoration {
@@ -1465,6 +1477,7 @@ private:
                                                                          : 0u};
         } else if (op == OpConstantNull) {
             c.words = {0u};
+            c.null_constant = true;
         } else {
             c.words.assign(a.begin() + 2, a.end());
         }
@@ -1733,6 +1746,249 @@ private:
         }
     }
 
+    // ----- block layout validation (scalar / std430 / std140) ------------
+    // SPIR-V carries explicit Offset/MatrixStride/ArrayStride decorations.  We
+    // lower those offsets verbatim, so the layout feature bits are honest only
+    // if a module that needs scalarBlockLayout or uniformBufferStandardLayout
+    // is rejected when the corresponding feature was not enabled.  These
+    // helpers implement the Vulkan standard layout rules (spec: Shader Block
+    // Layout) for the types the compiler accepts.
+    static uint32_t layout_round_up(uint32_t v, uint32_t a) {
+        if (a == 0) return v;
+        return ((v + a - 1) / a) * a;
+    }
+    static uint32_t layout_scalar_size(const Type* t) {
+        if (!t) return 0;
+        // SPIR-V booleans in interface blocks have a 4-byte representation in
+        // the standard layouts.
+        if (t->kind == Type::Bool) return 4;
+        if (t->kind == Type::Int || t->kind == Type::Float)
+            return t->width / 8;
+        return 0;
+    }
+    static uint32_t layout_vector_align(uint32_t n, uint32_t comp,
+                                        LayoutRule rule) {
+        if (rule == LayoutRule::Scalar) return comp;
+        if (n == 2) return 2 * comp;
+        if (n == 3 || n == 4) return 4 * comp;
+        return n * comp;
+    }
+    uint32_t layout_align_of(uint32_t type_id, LayoutRule rule,
+                             bool row_major) const {
+        const Type* t = type_of(type_id);
+        if (!t) return 0;
+        switch (t->kind) {
+            case Type::Bool:
+                return 4;
+            case Type::Int:
+            case Type::Float:
+                return t->width / 8;
+            case Type::Vector:
+                return layout_vector_align(
+                    t->count, layout_scalar_size(type_of(t->elem)), rule);
+            case Type::Matrix: {
+                const uint32_t rows = matrix_rows(type_id);
+                const uint32_t cols = matrix_cols(type_id);
+                const uint32_t n = row_major ? cols : rows;
+                const Type* col = type_of(t->elem);
+                const uint32_t comp =
+                    col ? layout_scalar_size(type_of(col->elem)) : 0;
+                const uint32_t va = layout_vector_align(n, comp, rule);
+                return rule == LayoutRule::Std140
+                           ? layout_round_up(va, 16)
+                           : va;
+            }
+            case Type::Array:
+            case Type::RuntimeArray: {
+                const uint32_t ea =
+                    layout_align_of(t->elem, rule, row_major);
+                return rule == LayoutRule::Std140
+                           ? layout_round_up(ea, 16)
+                           : ea;
+            }
+            case Type::Struct: {
+                uint32_t max_align = 0;
+                auto dit = decorations_.find(type_id);
+                for (size_t m = 0; m < t->members.size(); ++m) {
+                    const bool rm =
+                        dit != decorations_.end() &&
+                        dit->second.member_row_major.count(
+                            static_cast<uint32_t>(m)) != 0;
+                    max_align = std::max(
+                        max_align, layout_align_of(t->members[m], rule, rm));
+                }
+                if (max_align == 0) max_align = 1;
+                return rule == LayoutRule::Std140
+                           ? layout_round_up(max_align, 16)
+                           : max_align;
+            }
+            case Type::Pointer:
+                return 8;
+            default:
+                return 1;
+        }
+    }
+    bool layout_error(LayoutRule rule, uint32_t storage,
+                      const std::string& label, const std::string& detail,
+                      std::string* error) const {
+        const char* rule_name = rule == LayoutRule::Std140
+                                    ? "std140"
+                                    : (rule == LayoutRule::Std430 ? "std430"
+                                                                   : "scalar");
+        std::string hint;
+        if (storage == StorageUniform && rule == LayoutRule::Std140) {
+            hint = " (enable uniformBufferStandardLayout for std430 uniform "
+                   "blocks or scalarBlockLayout for scalar layout)";
+        } else if (rule == LayoutRule::Std430) {
+            hint = " (enable scalarBlockLayout for scalar layout)";
+        }
+        return fail(error, "block '" + label + "' " + detail +
+                               " violates the enabled " + rule_name +
+                               " layout rules" + hint);
+    }
+    bool validate_type_layout(uint32_t type_id, LayoutRule rule,
+                              bool row_major, uint32_t storage,
+                              const std::string& label,
+                              std::set<uint64_t>* seen,
+                              std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "block layout has an unknown type");
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray) {
+            auto dit = decorations_.find(type_id);
+            if (dit == decorations_.end() || !dit->second.has_stride)
+                return fail(error, "block '" + label + "' array element type " +
+                                       std::to_string(type_id) +
+                                       " is missing an ArrayStride decoration");
+            const uint32_t stride = dit->second.array_stride;
+            const uint32_t req = layout_align_of(type_id, rule, row_major);
+            if (stride == 0 || req == 0 || (stride % req) != 0)
+                return layout_error(rule, storage, label,
+                                    "ArrayStride " + std::to_string(stride) +
+                                        " is not aligned to " +
+                                        std::to_string(req),
+                                    error);
+            return validate_type_layout(t->elem, rule, row_major, storage,
+                                        label, seen, error);
+        }
+        if (t->kind == Type::Struct)
+            return validate_block_struct(type_id, rule, storage, label, seen,
+                                         error);
+        return true;
+    }
+    bool validate_block_struct(uint32_t type_id, LayoutRule rule,
+                               uint32_t storage, const std::string& label,
+                               std::set<uint64_t>* seen,
+                               std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Struct)
+            return fail(error, "block layout target is not a struct");
+        const uint64_t key = (static_cast<uint64_t>(static_cast<int>(rule))
+                              << 32) | type_id;
+        if (seen && seen->count(key)) return true;
+        if (seen) seen->insert(key);
+        auto dit = decorations_.find(type_id);
+        for (size_t m = 0; m < t->members.size(); ++m) {
+            const uint32_t mi = static_cast<uint32_t>(m);
+            const bool row_major =
+                dit != decorations_.end() &&
+                dit->second.member_row_major.count(mi) != 0;
+            const uint32_t member_type = t->members[m];
+            const uint32_t align =
+                layout_align_of(member_type, rule, row_major);
+            if (dit == decorations_.end() ||
+                !dit->second.member_offsets.count(mi))
+                return fail(error, "block '" + label + "' member " +
+                                       std::to_string(mi) +
+                                       " is missing an Offset decoration");
+            const uint32_t off = dit->second.member_offsets.at(mi);
+            if (align == 0 || (off % align) != 0)
+                return layout_error(rule, storage, label,
+                                    "member " + std::to_string(mi) +
+                                        " Offset " + std::to_string(off) +
+                                        " is not aligned to " +
+                                        std::to_string(align),
+                                    error);
+            const uint32_t matrix_id = matrix_leaf_type(member_type);
+            if (matrix_id != 0) {
+                if (!dit->second.member_matrix_strides.count(mi))
+                    return fail(error, "block '" + label + "' member " +
+                                           std::to_string(mi) +
+                                           " is a matrix but has no "
+                                           "MatrixStride decoration");
+                const uint32_t stride =
+                    dit->second.member_matrix_strides.at(mi);
+                const Type* mt = type_of(matrix_id);
+                const Type* col = mt ? type_of(mt->elem) : nullptr;
+                const Type* st = col ? type_of(col->elem) : nullptr;
+                const uint32_t comp =
+                    st && (st->kind == Type::Int || st->kind == Type::Float)
+                        ? st->width / 8
+                        : 0;
+                const uint32_t rows = matrix_rows(matrix_id);
+                const uint32_t cols = matrix_cols(matrix_id);
+                const uint32_t n = row_major ? cols : rows;
+                const uint32_t va =
+                    layout_vector_align(n, comp, rule);
+                const uint32_t req =
+                    rule == LayoutRule::Std140 ? layout_round_up(va, 16) : va;
+                const uint32_t min_bytes = n * comp;
+                if (comp == 0 || stride == 0 || (stride % req) != 0 ||
+                    stride < min_bytes)
+                    return layout_error(rule, storage, label,
+                                        "member " + std::to_string(mi) +
+                                            " MatrixStride " +
+                                            std::to_string(stride) +
+                                            " is not valid for a " +
+                                            std::to_string(n) +
+                                            "-component vector",
+                                        error);
+            }
+            if (!validate_type_layout(member_type, rule, row_major, storage,
+                                      label + "." + std::to_string(mi), seen,
+                                      error))
+                return false;
+        }
+        return true;
+    }
+    bool validate_block_layouts(std::string* error) const {
+        std::set<uint64_t> seen;
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            const uint32_t storage = v.storage;
+            if (storage != StorageUniform &&
+                storage != StorageStorageBuffer &&
+                storage != StoragePushConstant)
+                continue;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer) continue;
+            uint32_t pt_id = vt->elem;
+            const Type* pt = type_of(pt_id);
+            // A descriptor array is an array of block resources; its layout is
+            // the binding array, not an in-memory std140/std430 array, so
+            // unwrap it without requiring an ArrayStride.
+            int guard = 0;
+            while (pt && (pt->kind == Type::Array ||
+                          pt->kind == Type::RuntimeArray) &&
+                   guard++ < 8) {
+                pt_id = pt->elem;
+                pt = type_of(pt_id);
+            }
+            if (!pt || pt->kind != Type::Struct) continue;
+            LayoutRule rule = LayoutRule::Std430;
+            if (opts_.scalar_block_layout)
+                rule = LayoutRule::Scalar;
+            else if (storage == StorageUniform &&
+                     !opts_.uniform_buffer_standard_layout)
+                rule = LayoutRule::Std140;
+            const std::string label =
+                v.name.empty() ? std::to_string(kv.first) : v.name;
+            if (!validate_block_struct(pt_id, rule, storage, label, &seen,
+                                       error))
+                return false;
+        }
+        return true;
+    }
+
     static std::string llvm_scalar(const Type& t) {
         if (t.kind == Type::Bool) return "i1";
         if (t.kind == Type::Int) {
@@ -1781,6 +2037,38 @@ private:
         os_ << "  " << t << " = " << expr << "\n";
         return t;
     }
+    // Emit a helper-invocation state query at the current insertion point.
+    // `helper_state_ptr_` is the per-invocation alloca in the entry function,
+    // or the hidden pointer argument of an inlined helper function.
+    std::string helper_state_query() {
+        const std::string h =
+            tmp_expr("load i32, ptr " + helper_state_ptr_ + ", align 4");
+        return tmp_expr("icmp ne i32 " + h + ", 0");
+    }
+    // Guard a side-effecting operation so a demoted invocation performs no
+    // memory/output side effect (SPV_EXT_demote_to_helper_invocation).  The
+    // diamond is ordinary LLVM structured control flow and lowers through
+    // AISA BSSY/BSYNC on both the host and RTL backends.
+    void helper_guard_begin(std::string* skip_label,
+                            std::string* do_label,
+                            std::string* merge_label) {
+        const std::string is_helper = helper_state_query();
+        const uint32_t id = guard_counter_++;
+        *skip_label = "hg" + std::to_string(id) + "_skip";
+        *do_label = "hg" + std::to_string(id) + "_do";
+        *merge_label = "hg" + std::to_string(id) + "_merge";
+        emit_line("br i1 " + is_helper + ", label %" + *skip_label +
+                  ", label %" + *do_label);
+        os_ << *do_label << ":\n";
+    }
+    void helper_guard_end(const std::string& skip_label,
+                          const std::string& merge_label) {
+        emit_line("br label %" + merge_label);
+        os_ << skip_label << ":\n";
+        emit_line("br label %" + merge_label);
+        os_ << merge_label << ":\n";
+    }
+
     bool emit_temp(const std::string& ty, const std::string& expr,
                    bool uniform, Emitted* out) {
         out->ty = ty;
@@ -1989,6 +2277,11 @@ private:
                                 "the matrix element size");
             }
         }
+        static_used_ids_.clear();
+        for (const Function& f : functions_)
+            for (const Block& b : f.blocks)
+                for (const Insn& ins : b.insns)
+                    for (uint32_t id : ins.args) static_used_ids_.insert(id);
         // SPIR-V 1.0 glslang emits GLSL `buffer` blocks with the Uniform
         // storage class and a BufferBlock decoration; normalize them to
         // StorageBuffer so writes/atomics are allowed and descriptors are
@@ -2002,10 +2295,17 @@ private:
                     v.storage = StorageStorageBuffer;
             }
         }
+        if (!validate_block_layouts(error)) return false;
         if (!assign_bindings(error)) return false;
 
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
+            const bool descriptor_storage =
+                v.storage == StorageStorageBuffer ||
+                v.storage == StorageUniform ||
+                v.storage == StorageUniformConstant;
+            if (descriptor_storage && !static_used_ids_.count(kv.first))
+                continue;
             const Type* vt = type_of(v.type);
             if (!vt || vt->kind != Type::Pointer)
                 return fail(error, "variable has a non-pointer type");
@@ -2178,6 +2478,24 @@ private:
                         return fail(error,
                                     "graphics shaders cannot use workgroup "
                                     "memory");
+                    if (v.initializer) {
+                        auto cit = constants_.find(v.initializer);
+                        if (cit == constants_.end() ||
+                            !cit->second.null_constant)
+                            return fail(error,
+                                        "workgroup variable '" + label +
+                                            "' initializer must be the null "
+                                            "constant (OpConstantNull); "
+                                            "non-zero workgroup initializers "
+                                            "are not supported");
+                        if (!opts_.shader_zero_initialize_workgroup_memory)
+                            return fail(error,
+                                        "workgroup variable '" + label +
+                                            "' has a null initializer but "
+                                            "shaderZeroInitializeWorkgroupMemory "
+                                            "is not enabled");
+                        workgroup_zero_init_ = true;
+                    }
                     const uint32_t bytes = size_bytes(vt->elem);
                     if (bytes == 0)
                         return fail(error, "workgroup variable '" + label +
@@ -2224,12 +2542,53 @@ private:
                                 "function variable has an unsized type");
             }
         }
-        if (graphics_) {
-            for (const Block& b : entry_fn_->blocks)
-                for (const Insn& ins : b.insns)
-                    if (ins.op == OpKill ||
+        bool uses_demote_op = false;
+        bool uses_demote_query = false;
+        bool uses_terminate_op = false;
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (ins.op == OpKill || ins.op == OpTerminateInvocation ||
                         ins.op == OpDemoteToHelperInvocation)
                         has_discard_ = true;
+                    if (ins.op == OpDemoteToHelperInvocation)
+                        uses_demote_op = true;
+                    if (ins.op == OpIsHelperInvocationEXT)
+                        uses_demote_query = true;
+                    if (ins.op == OpTerminateInvocation)
+                        uses_terminate_op = true;
+                }
+            }
+        }
+        if (uses_demote_op || uses_demote_query) {
+            if (exec_model_ != ExecutionModelFragment)
+                return fail(error,
+                            uses_demote_op
+                                ? "OpDemoteToHelperInvocation is only valid "
+                                  "in a fragment shader"
+                                : "OpIsHelperInvocationEXT is only valid in "
+                                  "a fragment shader");
+            if (!opts_.shader_demote_to_helper_invocation)
+                return fail(error,
+                            "shader uses demote-to-helper-invocation but the "
+                            "shaderDemoteToHelperInvocation feature is not "
+                            "enabled");
+        }
+        if (uses_terminate_op) {
+            if (exec_model_ != ExecutionModelFragment)
+                return fail(error,
+                            "OpTerminateInvocation is only valid in a "
+                            "fragment shader");
+            if (!opts_.shader_terminate_invocation)
+                return fail(error,
+                            "shader uses OpTerminateInvocation but the "
+                            "shaderTerminateInvocation feature is not "
+                            "enabled");
+        }
+        may_demote_ = may_demote_ || uses_demote_op;
+        uses_helper_state_ =
+            uses_helper_state_ || uses_demote_op || uses_demote_query;
+        if (graphics_) {
             if (!finalize_graphics(error)) return false;
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
@@ -2335,6 +2694,12 @@ private:
         std::vector<D> descs;
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
+            const bool descriptor_storage =
+                v.storage == StorageStorageBuffer ||
+                v.storage == StorageUniform ||
+                v.storage == StorageUniformConstant;
+            if (descriptor_storage && !static_used_ids_.count(kv.first))
+                continue;
             aurora::BindingSlot::Kind kind = aurora::BindingSlot::Kind::Buffer;
             aurora::BindingSlot::SampledType sampled =
                 aurora::BindingSlot::SampledType::Float;
@@ -2868,6 +3233,18 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInHelperInvocation) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "HelperInvocation is a fragment-stage "
+                                "builtin");
+                if (!pt || pt->kind != Type::Bool)
+                    return fail(error,
+                                "HelperInvocation must be a boolean scalar");
+                input_builtins_[id] = builtin;
+                uses_helper_state_ = true;
+                return true;
+            }
             if (builtin == BuiltInSampleId) {
                 if (exec_model_ != ExecutionModelFragment)
                     return fail(error,
@@ -3193,6 +3570,7 @@ private:
         ptrs_.clear();
         alloca_names_.clear();
         aggregate_slots_.clear();
+        call_arg_slots_.clear();
         coop_var_tiles_.clear();
         forward_ids_.clear();
         switch_blocks_.clear();
@@ -3216,10 +3594,32 @@ private:
             if (i) os_ << ", ";
             os_ << param_tys[i] << " %p" << f.param_ids[i];
         }
+        if (!entry && uses_helper_state_) {
+            if (!f.param_ids.empty()) os_ << ", ";
+            os_ << "ptr %helper_state_arg";
+        }
         os_ << ")" << (entry ? "" : " alwaysinline") << " {\n";
 
+        helper_state_ptr_ =
+            uses_helper_state_ ? (entry ? "%helper_state"
+                                        : "%helper_state_arg")
+                               : "";
         bind_parameters(f, param_tys, error);
+        const bool zero_wg = entry && workgroup_zero_init_;
         bool first = true;
+        if (zero_wg) {
+            os_ << "wg_entry:\n";
+            if (!emit_function_prologue(f, entry, error)) return false;
+            if (entry && has_cache_policy_) {
+                os_ << "  call void @aurora.cache_policy(i32 "
+                    << cache_policy_ << ")\n";
+            }
+            if (!f.blocks.empty()) {
+                if (!emit_workgroup_zero_init(f.blocks.front().id, error))
+                    return false;
+            }
+            first = false;
+        }
         for (const Block& b : f.blocks) {
             os_ << "bb" << b.id << ":\n";
             if (first) {
@@ -3496,11 +3896,139 @@ private:
         return true;
     }
 
+    // Emit the workgroup-memory zero-initialization prologue required by
+    // shaderZeroInitializeWorkgroupMemory for Workgroup variables carrying an
+    // OpConstantNull initializer.  Every invocation walks disjoint 4-byte
+    // words (with a bounded tail for sub-word-sized allocations), then the
+    // whole workgroup synchronizes at a barrier before user code starts.  The
+    // stores/barrier execute through the ordinary AISA LDS/STS path on both
+    // RefBackend and the RTL SimBackend.
+    bool emit_workgroup_zero_init(uint32_t first_bb_id, std::string* error) {
+        (void)error;
+        const std::string first_bb = "bb" + std::to_string(first_bb_id);
+        const uint32_t total_bytes = smem_bytes_;
+        if (total_bytes == 0) {
+            emit_line("br label %" + first_bb);
+            return true;
+        }
+        const uint32_t word_count = total_bytes / 4;
+        const uint32_t tail = total_bytes % 4;
+        const uint32_t local_total =
+            local_size_[0] * local_size_[1] * local_size_[2];
+        std::string lane = tmp_expr("call i32 @aurora.local_index()");
+        if (word_count > 0 && local_total > 0) {
+            const uint32_t iters =
+                (word_count + local_total - 1) / local_total;
+            emit_line("br label %wg_init_loop");
+            os_ << "wg_init_loop:\n";
+            os_ << "  %wg_iter = phi i32 [ 0, %wg_entry ], "
+                   "[ %wg_iter_next, %wg_init_loop ]\n";
+            const std::string base = tmp_expr(
+                "mul i32 %wg_iter, " + std::to_string(local_total));
+            const std::string idx0 =
+                tmp_expr("add i32 " + base + ", " + lane);
+            const std::string oob = tmp_expr(
+                "icmp uge i32 " + idx0 + ", " + std::to_string(word_count));
+            const std::string last = tmp_expr(
+                "sub i32 " + std::to_string(word_count) + ", 1");
+            const std::string idx =
+                tmp_expr("select i1 " + oob + ", i32 " + last + ", i32 " +
+                         idx0);
+            const std::string off = tmp_expr("shl i32 " + idx + ", 2");
+            const std::string basep =
+                tmp_expr("call ptr @aurora.shared(i32 0)");
+            const std::string p = tmp_expr(
+                "getelementptr i8, ptr " + basep + ", i32 " + off);
+            emit_line("store i32 0, ptr " + p + ", align 4");
+            os_ << "  %wg_iter_next = add i32 %wg_iter, 1\n";
+            const std::string more = tmp_expr(
+                "icmp ult i32 %wg_iter_next, " + std::to_string(iters));
+            emit_line("br i1 " + more + ", label %wg_init_loop, label "
+                      "%wg_init_done");
+            os_ << "wg_init_done:\n";
+        }
+        if (tail > 0) {
+            const std::string is0 =
+                tmp_expr("icmp eq i32 " + lane + ", 0");
+            emit_line("br i1 " + is0 + ", label %wg_tail, label %wg_tail_done");
+            os_ << "wg_tail:\n";
+            const uint32_t off = word_count * 4;
+            const std::string p = tmp_expr(
+                "call ptr @aurora.shared(i32 " + std::to_string(off) + ")");
+            if (tail >= 2) {
+                emit_line("store i16 0, ptr " + p + ", align 2");
+                if (tail == 3) {
+                    const std::string p2 = tmp_expr(
+                        "getelementptr i8, ptr " + p + ", i32 2");
+                    emit_line("store i8 0, ptr " + p2 + ", align 1");
+                }
+            } else {
+                emit_line("store i8 0, ptr " + p + ", align 1");
+            }
+            emit_line("br label %wg_tail_done");
+            os_ << "wg_tail_done:\n";
+        }
+        emit_line("call void @aurora.barrier()");
+        emit_line("br label %" + first_bb);
+        return true;
+    }
+
     // Function-storage prologue.  Scalars use a single alloca; vectors and
     // matrices become one alloca per scalar element so mem2reg can promote
     // them (LLVM's mem2reg does not promote aggregate allocas).
     bool emit_function_prologue(const Function& f, bool entry,
                                 std::string* error) {
+        if (entry && uses_helper_state_) {
+            os_ << "  %helper_state = alloca i32, align 4\n";
+            os_ << "  store i32 0, ptr %helper_state, align 4\n";
+        }
+        // Hoist the scalarized aggregate staging allocas for helper-call
+        // pointer arguments into the function entry block so SROA/mem2reg can
+        // promote them after always-inline expansion.
+        for (const Block& b : f.blocks) {
+            for (const Insn& ins : b.insns) {
+                if (ins.op != OpFunctionCall || ins.args.size() < 3) continue;
+                const Function* callee = nullptr;
+                for (const Function& cf : functions_)
+                    if (cf.id == ins.args[2]) callee = &cf;
+                if (!callee) continue;
+                if (callee->param_types.size() + 3 != ins.args.size())
+                    continue;
+                for (size_t i = 0; i < callee->param_types.size(); ++i) {
+                    const Type* pt = type_of(callee->param_types[i]);
+                    if (!pt || pt->kind != Type::Pointer) continue;
+                    const Type* pointee = type_of(pt->elem);
+                    if (!pointee || (pointee->kind != Type::Vector &&
+                                     pointee->kind != Type::Matrix))
+                        continue;
+                    const bool mat = pointee->kind == Type::Matrix;
+                    const Type* et = mat ? type_of(type_of(pointee->elem)->elem)
+                                         : type_of(pointee->elem);
+                    if (!et) continue;
+                    std::string elem_ty = llvm_scalar(*et);
+                    if (elem_ty.empty()) continue;
+                    const uint32_t rows =
+                        mat ? matrix_rows(pt->elem) : 0;
+                    const uint32_t cols =
+                        mat ? matrix_cols(pt->elem) : 0;
+                    const uint32_t stride =
+                        mat ? (matrix_stride(pt->elem)
+                                   ? matrix_stride(pt->elem)
+                                   : 4 * rows)
+                            : 4;
+                    const uint32_t words =
+                        mat ? cols * (stride / 4) : pointee->count;
+                    if (words == 0) continue;
+                    const std::string slot =
+                        "%callslot" + std::to_string(ins.args[1]) + "_" +
+                        std::to_string(i);
+                    call_arg_slots_[{ins.args[1], static_cast<uint32_t>(i)}] =
+                        slot;
+                    os_ << "  " << slot << " = alloca [" << words << " x "
+                        << elem_ty << "], align 16\n";
+                }
+            }
+        }
         for (const auto& kv : f.vars) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
@@ -3562,6 +4090,12 @@ private:
         }
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
+            const bool descriptor_storage =
+                v.storage == StorageStorageBuffer ||
+                v.storage == StorageUniform ||
+                v.storage == StorageUniformConstant;
+            if (descriptor_storage && !static_used_ids_.count(kv.first))
+                continue;
             const Type* vt = type_of(v.type);
             const Type* pt = vt && vt->kind == Type::Pointer
                                  ? type_of(vt->elem)
@@ -3881,6 +4415,7 @@ private:
             case OpBitcast: case OpFConvert: case OpSConvert: case OpUConvert:
             case OpConvertUToPtr: case OpConvertPtrToU:
             case OpPhi:
+            case OpIsHelperInvocationEXT:
             case OpSDot: case OpUDot: case OpSUDot:
             case OpSDotAccSat: case OpUDotAccSat: case OpSUDotAccSat:
             case OpCooperativeMatrixLoadKHR:
@@ -4622,21 +5157,25 @@ private:
                         return fail(error,
                                     "dynamic vector component indexing is "
                                     "not supported for this storage class");
-                    const uint32_t stride = size_bytes(cur->elem);
-                    if (stride == 0)
+                    const uint32_t comp_stride =
+                        (p.matrix_row_major && p.matrix_stride != 0)
+                            ? p.matrix_stride
+                            : size_bytes(cur->elem);
+                    if (comp_stride == 0)
                         return fail(error,
-                                    "vector component stride is unknown");
-                    if ((stride % 16) != 0) p.aligned16 = false;
-                    if (!append_dynamic_index(&p, idx_id, stride, error))
+                                    "vector component type has unknown size");
+                    if ((comp_stride % 16) != 0) p.aligned16 = false;
+                    if (!append_dynamic_index(&p, idx_id, comp_stride, error))
                         return false;
                     p.cur_type = cur->elem;
+                    p.matrix_row_major = false;
+                    p.pending_matrix_layout = false;
                     continue;
                 }
                 if (p.dynamic_scalar)
                     return fail(error,
                                 "constant vector component indexing after a "
-                                "dynamic component is not supported");
-                if (idx >= cur->count)
+                                "dynamic component is not supported");                if (idx >= cur->count)
                     return fail(error, "vector component out of range");
                 if (p.space == Ptr::Space::InputBuiltin)
                     p.component = idx;
@@ -6046,6 +6585,17 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::InputBuiltin) {
+            if (p.builtin == BuiltInHelperInvocation) {
+                if (rt->kind != Type::Bool)
+                    return fail(error,
+                                "HelperInvocation must load as a boolean");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = helper_state_query();
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInSubgroupSize ||
                 p.builtin == BuiltInSubgroupMaxSize ||
                 p.builtin == BuiltInNumSubgroups) {
@@ -6221,12 +6771,14 @@ private:
             const Type* et = type_of(rt->elem);
             const bool i32 = et && et->kind == Type::Int && et->width == 32;
             const bool f32 = et && et->kind == Type::Float && et->width == 32;
+            // Scalar/std430 layouts can place a vec4 at any 4-byte-aligned
+            // offset.  The 128-bit LDG.128 lowering requires natural 16-byte
+            // alignment; fall through to the per-component scalar path when
+            // the pointer is not 16-byte aligned (the generic vector path
+            // below loads each component at its exact byte offset).
             if (rt->count == 4 && (i32 || f32) &&
-                !opts_.robust_buffer_access2) {
-                if (p.const_offset % 16 != 0 || !p.aligned16)
-                    return fail(error,
-                                "misaligned 128-bit storage-buffer vector "
-                                "load (requires a 16-byte-aligned pointer)");
+                !opts_.robust_buffer_access2 && p.const_offset % 16 == 0 &&
+                p.aligned16) {
                 Ptr q = p;
                 ensure_base(&q);
                 flush_ptr(&q);
@@ -6711,12 +7263,8 @@ private:
                                  et->width == 32;
                 const bool f32 = et && et->kind == Type::Float &&
                                  et->width == 32;
-                if ((i32 || f32) && !opts_.robust_buffer_access2) {
-                    if (p.const_offset % 16 != 0 || !p.aligned16)
-                        return fail(error,
-                                    "misaligned 128-bit storage-buffer vector "
-                                    "store (requires a 16-byte-aligned "
-                                    "pointer)");
+                if ((i32 || f32) && !opts_.robust_buffer_access2 &&
+                    p.const_offset % 16 == 0 && p.aligned16) {
                     Ptr q = p;
                     ensure_base(&q);
                     flush_ptr(&q);
@@ -8907,33 +9455,59 @@ private:
                                    "float conversions");
             case OpConvertSToF:
             case OpConvertUToF:
-                if (t->kind != Type::Float || t->width != 32)
+                if (t->kind != Type::Float ||
+                    (t->width != 32 && t->width != 16))
                     return fail(error, "OpConvertSToF/UToF supports only a "
-                                       "32-bit float result");
-                if (a.ty == "i64")
-                    return emit_i64_to_f32(
-                        a, op == OpConvertSToF, out, error);
+                                       "16/32-bit float result");
                 if (a.ty == "double")
                     return fail(error, "64-bit floating point (Float64) is "
                                        "not supported by the Aurora shader "
                                        "subset");
-                out->ty = "float";
-                out->text = tmp_expr(
-                    std::string(op == OpConvertSToF ? "sitofp" : "uitofp") +
-                    " " + a.ty + " " + a.text + " to float");
+                {
+                    const bool sgn = op == OpConvertSToF;
+                    std::string f32;
+                    if (a.ty == "i64") {
+                        Emitted mid;
+                        if (!emit_i64_to_f32(a, sgn, &mid, error))
+                            return false;
+                        f32 = mid.text;
+                    } else {
+                        f32 = tmp_expr(std::string(sgn ? "sitofp" : "uitofp") +
+                                       " " + a.ty + " " + a.text +
+                                       " to float");
+                    }
+                    if (t->width == 16) {
+                        out->ty = "i16";
+                        out->text = tmp_expr(
+                            "call i16 @aurora.f32_to_f16(float " + f32 + ")");
+                    } else {
+                        out->ty = "float";
+                        out->text = f32;
+                    }
+                }
                 return true;
             case OpConvertFToS:
             case OpConvertFToU:
                 if (t->kind != Type::Int)
                     return fail(error, "OpConvertFToS/FToU result must be "
                                        "integer");
-                if (t->width == 64)
-                    return emit_f32_to_i64(
-                        a, op == OpConvertFToS, out, error);
                 if (a.ty == "double")
                     return fail(error, "64-bit floating point (Float64) is "
                                        "not supported by the Aurora shader "
                                        "subset");
+                if (a.ty == "i16") {
+                    // half values are carried as raw i16 bits; widen to f32
+                    // before the integer conversion.
+                    Emitted f;
+                    f.ty = "float";
+                    f.uniform = a.uniform;
+                    f.text = tmp_expr(
+                        "call float @aurora.f16_to_f32(i16 " + a.text + ")");
+                    return convert_scalar(op, type_id, f, out, error);
+                }
+                if (t->width == 64)
+                    return emit_f32_to_i64(
+                        a, op == OpConvertFToS, out, error);
                 out->ty = "i32";
                 out->text = tmp_expr(
                     std::string(op == OpConvertFToS ? "fptosi" : "fptoui") +
@@ -11572,6 +12146,7 @@ private:
 
         std::string call = "call " + ret_sig + " @fn" +
                            std::to_string(callee->id) + "(";
+        if (uses_helper_state_) call += "ptr " + helper_state_ptr_;
         for (size_t i = 0; i < callee->param_ids.size(); ++i) {
             const uint32_t ptid = callee->param_types[i];
             const Type* pt = type_of(ptid);
@@ -11580,13 +12155,14 @@ private:
             Emitted arg;
             std::string text;
             if (pt && pt->kind == Type::Pointer) {
-                if (!pointer_argument(ins.args[3 + i], pt, &text, error))
+                if (!pointer_argument(ins.args[3 + i], pt, ins.args[1],
+                                      static_cast<uint32_t>(i), &text, error))
                     return false;
             } else {
                 if (!operand(ins.args[3 + i], &arg, error)) return false;
                 if (!pack_value(pt, arg, &text, error)) return false;
             }
-            if (i) call += ", ";
+            if (i || uses_helper_state_) call += ", ";
             call += sig + " " + text;
         }
         call += ")";
@@ -11623,6 +12199,7 @@ private:
     // vectors/matrices are stored scalar-wise, so they are packed into a
     // fresh contiguous alloca that SROA removes after inlining.
     bool pointer_argument(uint32_t ptr_id, const Type* ptr_type,
+                          uint32_t call_id, uint32_t arg_index,
                           std::string* out, std::string* error) {
         if (!ptr_type || ptr_type->kind != Type::Pointer)
             return fail(error, "helper pointer argument has a bad type");
@@ -11676,10 +12253,15 @@ private:
                            st->width >= 8
                        ? st->width / 8u
                        : 4u);
-        const std::string slot = new_tmp();
-        os_ << "  " << slot << " = alloca [" << words << " x " << elem_ty
-            << "], align 16\n";
-        for (uint32_t k = 0; k < v.comps.size(); ++k) {
+        std::string slot;
+        auto sit = call_arg_slots_.find({call_id, arg_index});
+        if (sit != call_arg_slots_.end()) {
+            slot = sit->second;
+        } else {
+            slot = new_tmp();
+            os_ << "  " << slot << " = alloca [" << words << " x "
+                << elem_ty << "], align 16\n";
+        }        for (uint32_t k = 0; k < v.comps.size(); ++k) {
             const uint32_t word =
                 mat ? (k / rows) * (stride / 4) + (k % rows) : k;
             const std::string at = new_tmp();
@@ -12991,6 +13573,73 @@ private:
     }
 
     // ----- instruction dispatch -------------------------------------------
+    // Demoted helper invocations must not have memory side effects (stores,
+    // atomics and image writes).  Wrap only the externally visible effects;
+    // private/function locals and stage output staging remain available so
+    // control flow and the ROP discard-status word keep working.
+    bool guarded_store(const Insn& ins, std::string* error) {
+        bool side_effect = false;
+        if (may_demote_ && !ins.args.empty()) {
+            auto pit = ptrs_.find(ins.args[0]);
+            if (pit != ptrs_.end()) {
+                const Ptr::Space sp = pit->second.space;
+                side_effect = sp == Ptr::Space::Storage ||
+                              sp == Ptr::Space::Physical ||
+                              sp == Ptr::Space::Shared;
+            }
+        }
+        if (!side_effect) return store(ins, error);
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        (void)dblk;
+        if (!store(ins, error)) return false;
+        helper_guard_end(skip, merge);
+        return true;
+    }
+    bool guarded_image_write(const Insn& ins, std::string* error) {
+        if (!may_demote_) return image_write_storage(ins, error);
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        (void)dblk;
+        if (!image_write_storage(ins, error)) return false;
+        helper_guard_end(skip, merge);
+        return true;
+    }
+    bool guarded_atomic(const Insn& ins, bool via_extra, std::string* error) {
+        if (!may_demote_ || ins.op == OpAtomicLoad) {
+            return via_extra ? atomic_extra(ins, error)
+                             : atomic(ins, error);
+        }
+        const bool has_result =
+            ins.op != OpAtomicStore && ins.op != OpAtomicFlagClear;
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        if (!(via_extra ? atomic_extra(ins, error) : atomic(ins, error)))
+            return false;
+        if (!has_result) {
+            helper_guard_end(skip, merge);
+            return true;
+        }
+        if (ins.args.size() < 2)
+            return fail(error, "guarded atomic has no result id");
+        auto vit = values_.find(ins.args[1]);
+        if (vit == values_.end())
+            return fail(error, "guarded atomic did not produce its result");
+        const std::string ty = vit->second.ty;
+        const std::string old = vit->second.text;
+        emit_line("br label %" + merge);
+        os_ << skip << ":\n";
+        emit_line("br label %" + merge);
+        os_ << merge << ":\n";
+        const std::string phi = tmp_expr(
+            "phi " + ty + " [ " + old + ", %" + dblk + " ], [ 0, %" + skip +
+            " ]");
+        vit->second.text = phi;
+        vit->second.uniform = false;
+        vit->second.integer_constant = false;
+        return true;
+    }
+
     bool lower_insn(const Insn& ins, std::string* error) {
         current_op_ = ins.op;
         switch (ins.op) {
@@ -13021,7 +13670,7 @@ private:
                 return convert(ins, error);
             }
             case OpLoad: return load(ins, error);
-            case OpStore: return store(ins, error);
+            case OpStore: return guarded_store(ins, error);
             case OpAccessChain:
             case OpInBoundsAccessChain: return access_chain(ins, error, false);
             case OpArrayLength: return array_length(ins, error);
@@ -13291,7 +13940,7 @@ private:
             case OpImageRead:
                 return image_read_storage(ins, error);
             case OpImageWrite:
-                return image_write_storage(ins, error);
+                return guarded_image_write(ins, error);
             case OpImageQuerySize:
                 return image_query_size_storage(ins, error);
             case OpImageTexelPointer:
@@ -13359,7 +14008,7 @@ private:
             case OpAtomicAnd:
             case OpAtomicOr:
             case OpAtomicXor:
-                return atomic(ins, error);
+                return guarded_atomic(ins, false, error);
             case OpAtomicLoad:
             case OpAtomicStore:
             case OpAtomicCompareExchangeWeak:
@@ -13367,7 +14016,7 @@ private:
             case OpAtomicIDecrement:
             case OpAtomicFlagTestAndSet:
             case OpAtomicFlagClear:
-                return atomic_extra(ins, error);
+                return guarded_atomic(ins, true, error);
             case OpPhi: {
                 if (ins.args.size() < 3 || (ins.args.size() - 2) % 2 != 0)
                     return fail(error, "malformed OpPhi");
@@ -13518,16 +14167,23 @@ private:
             case OpUnreachable:
                 emit_line("unreachable");
                 return true;
-            case OpKill: {
+            case OpKill:
+            case OpTerminateInvocation: {
                 if (!graphics_ || exec_model_ != ExecutionModelFragment)
-                    return fail(error, "OpKill is only valid in a fragment "
-                                       "shader");
+                    return fail(error,
+                                ins.op == OpKill
+                                    ? "OpKill is only valid in a fragment "
+                                      "shader"
+                                    : "OpTerminateInvocation is only valid "
+                                      "in a fragment shader");
                 const std::string ptr =
                     tmp_expr("call ptr @aurora.stage_out(i32 " +
                              std::to_string(discard_offset_) + ")");
-                emit_line("store float 1.000000e+00, ptr " + ptr +
-                          ", align 4");
+                emit_line("store i32 1, ptr " + ptr + ", align 4");
                 emit_line("call void @aurora.discard()");
+                // AISA KILL removes the lane from the active mask, so even
+                // after helper-function inlining no later instruction executes
+                // for the terminated invocation.
                 emit_line("ret void");
                 return true;
             }
@@ -13535,12 +14191,39 @@ private:
                 if (!graphics_ || exec_model_ != ExecutionModelFragment)
                     return fail(error, "OpDemoteToHelperInvocation is only "
                                        "valid in a fragment shader");
+                if (!opts_.shader_demote_to_helper_invocation)
+                    return fail(error,
+                                "OpDemoteToHelperInvocation requires the "
+                                "shaderDemoteToHelperInvocation feature");
+                // Mark the fragment for ROP discard (outputs written by a
+                // demoted invocation are not visible) and latch the helper
+                // state; execution continues so derivatives/group operations
+                // still observe the invocation.
                 const std::string ptr =
                     tmp_expr("call ptr @aurora.stage_out(i32 " +
                              std::to_string(discard_offset_) + ")");
-                emit_line("store float 1.000000e+00, ptr " + ptr +
+                emit_line("store i32 1, ptr " + ptr + ", align 4");
+                emit_line("store i32 1, ptr " + helper_state_ptr_ +
                           ", align 4");
-                emit_line("call void @aurora.discard()");
+                return true;
+            }
+            case OpIsHelperInvocationEXT: {
+                if (ins.args.size() != 2)
+                    return fail(error,
+                                "malformed OpIsHelperInvocationEXT");
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "OpIsHelperInvocationEXT is only valid in a "
+                                "fragment shader");
+                const Type* rt = type_of(ins.args[0]);
+                if (!rt || rt->kind != Type::Bool)
+                    return fail(error,
+                                "OpIsHelperInvocationEXT result must be bool");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = helper_state_query();
+                values_[ins.args[1]] = e;
                 return true;
             }
             case OpNop:
@@ -13575,6 +14258,10 @@ private:
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;
     std::set<uint32_t> interface_;
+    // Descriptor variables statically referenced by any function body.  Only
+    // statically used resources require a pipeline-layout binding (SPIR-V
+    // modules may declare unused uniform/sampler variables).
+    std::set<uint32_t> static_used_ids_;
 
     bool in_function_ = false;
     bool saw_entry_ = false;
@@ -13609,6 +14296,14 @@ private:
     bool has_coop_ = false;
     bool has_position_ = false;
     bool has_discard_ = false;
+    bool uses_helper_state_ = false;
+    bool may_demote_ = false;
+    bool workgroup_zero_init_ = false;
+    std::string helper_state_ptr_;
+    uint32_t guard_counter_ = 0;
+    // Entry-block allocas for scalarized vector/matrix helper-call pointer
+    // arguments, keyed by (OpFunctionCall result id, argument index).
+    std::map<std::pair<uint32_t, uint32_t>, std::string> call_arg_slots_;
     bool has_derivatives_ = false;
     bool has_sample_builtins_ = false;
     bool uses_sample_id_ = false;

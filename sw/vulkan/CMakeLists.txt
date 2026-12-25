@@ -903,9 +903,10 @@ foreach(shader bda_breadth bda_atomic bda_graph bda_graphs bda_select bda_atomic
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
-# ----- Vulkan 1.3 inline uniform block shaders ------------------------------
+# ----- Vulkan 1.3 inline uniform block and shader feature shaders -----------
 foreach(shader inline_uniform_basic inline_uniform_dynamic
-               inline_uniform_mismatch)
+               inline_uniform_mismatch scalar_layout ubsl_std430
+               zero_workgroup)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
@@ -931,6 +932,18 @@ foreach(pair "vert:vertex" "frag:fragment")
     VERBATIM)
   add_custom_target(shader_inline_uniform_${ext} ALL
     DEPENDS "${DEMO_SPV_DIR}/inline_uniform.${ext}.spv")
+endforeach()
+foreach(shader demote_helper terminate_invocation)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (vulkan1.3)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
 # Batch-14 shader breadth: 16/8-bit arithmetic, subgroup negative, barrier
@@ -1183,7 +1196,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_subgroup_shuffle
   shader_subgroup_divergent shader_subgroup_workgroup48
   shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
-  shader_subgroup_graphics)
+  shader_subgroup_graphics
+  shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
+  shader_demote_helper shader_terminate_invocation)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -1989,7 +2004,9 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_bda_graphs shader_bda_select shader_bda_atomics shader_bda_ptr_ops
   shader_subgroup_vote shader_subgroup_arith shader_subgroup_ext16
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
-  shader_subgroup_workgroup48 shader_subgroup_workgroup128)
+  shader_subgroup_workgroup48 shader_subgroup_workgroup128
+  shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
+  shader_demote_helper shader_terminate_invocation)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77

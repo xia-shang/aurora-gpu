@@ -1,0 +1,27 @@
+// shaderZeroInitializeWorkgroupMemory: Workgroup variables carrying an
+// OpConstantNull initializer must be zeroed at the start of every workgroup
+// execution (including after any previous workgroup reused the memory).
+#version 450
+#extension GL_EXT_null_initializer : require
+layout(local_size_x = 8) in;
+
+layout(set = 0, binding = 0) buffer Out {
+    uint v[];
+} outb;
+
+shared uint wg_scalar = {};
+shared vec4 wg_vec[2] = {};
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 18u;
+    if (lid == 0) {
+        outb.v[base + 0] = wg_scalar;
+        outb.v[base + 1] = (wg_vec[0].x == 0.0 ? 0u : 1u) + (wg_vec[1].w == 0.0 ? 0u : 1u);
+        wg_scalar = 42u;
+        wg_vec[1].w = 7u;
+    }
+    barrier();
+    outb.v[base + 2 + lid] = wg_scalar;
+    outb.v[base + 10 + lid] = (wg_vec[1].w == 7.0 ? 7u : 0u);
+}

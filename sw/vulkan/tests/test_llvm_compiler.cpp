@@ -6160,6 +6160,389 @@ void test_cache_policy_metadata() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Core shader feature slice: scalar/std430 block layouts, workgroup zero
+// initialization, demote-to-helper-invocation and terminate-invocation.
+// ---------------------------------------------------------------------------
+
+static bool run_two_buffer_kernel(const aurora::CompileResult& cr,
+                                  uint32_t grid_x,
+                                  const std::vector<uint8_t>& b0_init,
+                                  const std::vector<uint8_t>& b1_init,
+                                  std::vector<uint8_t>* b0_out,
+                                  std::vector<uint8_t>* b1_out) {
+    aurora::Memory mem;
+    std::string err;
+    const size_t s0 = std::max<size_t>(b0_init.size(), 16);
+    const size_t s1 = std::max<size_t>(b1_init.size(), 16);
+    const uint64_t a = mem.allocate(s0, 16, &err);
+    const uint64_t b = mem.allocate(s1, 16, &err);
+    if (!a || !b) return false;
+    std::vector<uint8_t> i0(s0, 0), i1(s1, 0);
+    std::memcpy(i0.data(), b0_init.data(), b0_init.size());
+    std::memcpy(i1.data(), b1_init.data(), b1_init.size());
+    if (!mem.write(a, i0.data(), i0.size(), &err) ||
+        !mem.write(b, i1.data(), i1.size(), &err))
+        return false;
+    aurora::Kernel k;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = grid_x;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = cr.local_size[0];
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    const uint64_t addrs[2] = {a, b};
+    const size_t sizes[2] = {s0, s1};
+    for (size_t i = 0; i < cr.bindings.size() && i < 2; ++i) {
+        put_u64(k.constants, cr.bindings[i].const_bank_offset, addrs[i]);
+        put_u64(k.constants, cr.bindings[i].const_bank_offset + 8, sizes[i]);
+    }
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "two-buffer dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    b0_out->assign(s0, 0);
+    b1_out->assign(s1, 0);
+    return mem.read(a, b0_out->data(), b0_out->size(), &err) &&
+           mem.read(b, b1_out->data(), b1_out->size(), &err);
+}
+
+// Launch a fragment shader directly through the AISA backend with the
+// canonical graphics staging ABI and one storage-buffer binding.
+static bool run_fragment_stage(const aurora::CompileResult& cr,
+                               uint32_t invocations,
+                               const std::vector<uint8_t>& frag_in,
+                               const std::vector<uint8_t>& ssbo_init,
+                               std::vector<uint8_t>* frag_out,
+                               std::vector<uint8_t>* ssbo_out) {
+    const aurora::GraphicsInfo& gi = cr.graphics;
+    if (gi.stage != aurora::GraphicsInfo::Fragment) return false;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t in = mem.allocate(frag_in.size(), 16, &err);
+    const size_t out_bytes =
+        static_cast<size_t>(invocations) * std::max(gi.output_stride, 16u);
+    const size_t sb_bytes = std::max<size_t>(ssbo_init.size(), 16);
+    const uint64_t out = mem.allocate(out_bytes, 16, &err);
+    const uint64_t sb = mem.allocate(sb_bytes, 16, &err);
+    if (!in || !out || !sb) return false;
+    std::vector<uint8_t> zero_out(out_bytes, 0);
+    std::vector<uint8_t> sbz(sb_bytes, 0);
+    std::memcpy(sbz.data(), ssbo_init.data(), ssbo_init.size());
+    if (!mem.write(in, frag_in.data(), frag_in.size(), &err) ||
+        !mem.write(out, zero_out.data(), zero_out.size(), &err) ||
+        !mem.write(sb, sbz.data(), sbz.size(), &err))
+        return false;
+    aurora::Kernel k;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    const uint32_t block = cr.local_size[0] ? cr.local_size[0] : 1;
+    k.launch.grid[0] = (invocations + block - 1) / block;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = block;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    put_u64(k.constants, aurora::abi::GRAPHICS_IN_BASE, in);
+    put_u32(k.constants, aurora::abi::GRAPHICS_IN_STRIDE, gi.input_stride);
+    put_u64(k.constants, aurora::abi::GRAPHICS_OUT_BASE, out);
+    put_u32(k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, gi.output_stride);
+    for (const auto& b : cr.bindings)
+        if (b.set == 0 && b.binding == 0) {
+            put_u64(k.constants, b.const_bank_offset, sb);
+            put_u64(k.constants, b.const_bank_offset + 8, sb_bytes);
+        }
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "fragment stage dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    frag_out->assign(out_bytes, 0);
+    ssbo_out->assign(sb_bytes, 0);
+    return mem.read(out, frag_out->data(), frag_out->size(), &err) &&
+           mem.read(sb, ssbo_out->data(), ssbo_out->size(), &err);
+}
+
+void test_shader_layout_features() {
+    const std::vector<uint8_t> scalar_blob = read_file(shader("scalar_layout.spv"));
+    CHECK(!scalar_blob.empty(), "scalar_layout.spv present");
+    if (!scalar_blob.empty()) {
+        aurora::LlvmCompileResult off = aurora::compile_spirv_llvm(
+            scalar_blob.data(), scalar_blob.size(), {});
+        CHECK(!off.result.ok, "scalar layout rejected without feature");
+        CHECK(off.result.error.find("scalar") != std::string::npos,
+              "scalar layout rejection names the layout feature");
+        aurora::CompileOptions only_ubs;
+        only_ubs.uniform_buffer_standard_layout = true;
+        aurora::LlvmCompileResult off2 = aurora::compile_spirv_llvm(
+            scalar_blob.data(), scalar_blob.size(), only_ubs);
+        CHECK(!off2.result.ok,
+              "scalar storage-block layout still rejected with only UBSL");
+        aurora::CompileOptions on;
+        on.scalar_block_layout = true;
+        aurora::LlvmCompileResult lr = aurora::compile_spirv_llvm(
+            scalar_blob.data(), scalar_blob.size(), on);
+        CHECK(lr.result.ok, ("scalar_layout: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            // U buffer offsets: vec3@0, float@12, vec2[2]@16, mat3@32
+            // (MatrixStride 12); B: pad@0, vec4@4, vec3@20, arr@32, vec2@44.
+            std::vector<uint8_t> in(512, 0), binit(512, 0), uout, bout;
+            write_f32(&in, 0, 1.0f);
+            write_f32(&in, 4, 2.0f);
+            write_f32(&in, 8, 3.0f);
+            write_f32(&in, 12, 4.0f);
+            write_f32(&in, 16, 5.0f);
+            write_f32(&in, 20, 6.0f);
+            write_f32(&in, 24, 7.0f);
+            write_f32(&in, 28, 8.0f);
+            write_f32(&in, 32 + 12 + 8, 9.0f);   // m[1][2]
+            write_f32(&in, 32 + 24 + 0, 10.0f);  // m[2][0]
+            write_f32(&binit, 0, 3.0f);          // pad
+            bool ran = run_two_buffer_kernel(lr.result, 1, in, binit,
+                                              &uout, &bout);
+            CHECK(ran, "scalar_layout dispatch");
+            if (ran) {
+                const float want_v4[4] = {5.0f, 9.0f, 12.0f, 2.0f};
+                const float want_v3[3] = {5.0f, 6.0f, 10.0f};
+                int bad = 0;
+                for (int i = 0; i < 4; ++i)
+                    if (read_f32(bout, 4 + 4 * i) != want_v4[i]) ++bad;
+                for (int i = 0; i < 3; ++i)
+                    if (read_f32(bout, 20 + 4 * i) != want_v3[i]) ++bad;
+                if (read_f32(bout, 32 + 4) != 5.0f) ++bad;
+                if (read_f32(bout, 44) != 7.0f ||
+                    read_f32(bout, 48) != 8.0f)
+                    ++bad;
+                CHECK(bad == 0,
+                      ("scalar_layout mismatches: " + std::to_string(bad))
+                          .c_str());
+                if (bad == 0)
+                    std::printf("  scalar_layout/LLVM: %zu words, "
+                                "misaligned vec4 + scalar arrays/matrices exact\n",
+                                lr.result.code.size());
+            }
+        }
+    }
+
+    const std::vector<uint8_t> ubsl_blob = read_file(shader("ubsl_std430.spv"));
+    CHECK(!ubsl_blob.empty(), "ubsl_std430.spv present");
+    if (!ubsl_blob.empty()) {
+        aurora::LlvmCompileResult off = aurora::compile_spirv_llvm(
+            ubsl_blob.data(), ubsl_blob.size(), {});
+        CHECK(!off.result.ok, "std430 uniform block rejected by default");
+        CHECK(off.result.error.find("uniformBufferStandardLayout") !=
+                  std::string::npos,
+              "std430 uniform block rejection names UBSL/scalar features");
+        aurora::CompileOptions on;
+        on.uniform_buffer_standard_layout = true;
+        aurora::LlvmCompileResult lr = aurora::compile_spirv_llvm(
+            ubsl_blob.data(), ubsl_blob.size(), on);
+        CHECK(lr.result.ok, ("ubsl_std430: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            // std430 U: float arr[3]@0 (stride4), vec2 v2[2]@16 (stride8),
+            // mat2 m@32 (stride8), vec4 v4@48.
+            std::vector<uint8_t> in(512, 0), binit(512, 0), uout, bout;
+            write_f32(&in, 4, 2.0f);              // arr[1]
+            write_f32(&in, 16 + 8 + 4, 7.0f);     // v2[1].y
+            write_f32(&in, 32 + 8 + 0, 10.0f);    // m[1][0]
+            write_f32(&in, 48 + 8, 14.0f);        // v4.z
+            bool ran = run_two_buffer_kernel(lr.result, 1, in, binit,
+                                              &uout, &bout);
+            CHECK(ran, "ubsl_std430 dispatch");
+            if (ran) {
+                const float want[4] = {2.0f, 7.0f, 10.0f, 14.0f};
+                int bad = 0;
+                for (int i = 0; i < 4; ++i)
+                    if (read_f32(bout, 4 * i) != want[i]) ++bad;
+                CHECK(bad == 0,
+                      ("ubsl_std430 mismatches: " + std::to_string(bad))
+                          .c_str());
+                if (bad == 0)
+                    std::printf("  ubsl_std430/LLVM: %zu words, "
+                                "std430 UBO offsets exact\n",
+                                lr.result.code.size());
+            }
+        }
+    }
+}
+
+void test_workgroup_zero_initialize() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("zero_workgroup.spv"));
+    CHECK(!blob.empty(), "zero_workgroup.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult off =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(!off.result.ok, "workgroup null initializer rejected without feature");
+    CHECK(off.result.error.find("shaderZeroInitializeWorkgroupMemory") !=
+              std::string::npos,
+          "workgroup zero-init rejection names the feature");
+    aurora::CompileOptions on;
+    on.shader_zero_initialize_workgroup_memory = true;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), on);
+    CHECK(lr.result.ok, ("zero_workgroup: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.smem_bytes >= 4 && lr.result.smem_bytes <= 64,
+          "zero_workgroup shared allocation size");
+    CHECK(lr.result.listing.find("BAR.SYNC") != std::string::npos,
+          "zero_workgroup emits a workgroup barrier after zeroing");
+    // 2 workgroups x 8 invocations; each workgroup writes 18 words.
+    std::vector<uint8_t> in(36 * 4, 0xFF), out;
+    uint64_t insns = 0;
+    bool ran = run_buffer_kernel(lr.result, in, &out, &insns, 2);
+    CHECK(ran, "zero_workgroup dispatch");
+    if (!ran) return;
+    int bad = 0;
+    for (uint32_t wg = 0; wg < 2; ++wg) {
+        const uint32_t base = wg * 18;
+        uint32_t w = 0;
+        auto word = [&](uint32_t i) {
+            std::memcpy(&w, out.data() + 4 * i, 4);
+            return w;
+        };
+        if (word(base + 0) != 0u || word(base + 1) != 0u) ++bad;
+        for (uint32_t l = 0; l < 8; ++l) {
+            if (word(base + 2 + l) != 42u) ++bad;
+            if (word(base + 10 + l) != 7u) ++bad;
+        }
+    }
+    CHECK(bad == 0,
+          ("zero_workgroup mismatches: " + std::to_string(bad)).c_str());
+    if (bad == 0)
+        std::printf("  zero_workgroup/LLVM: %zu words, 2 workgroups exact\n",
+                    lr.result.code.size());
+}
+
+void test_demote_and_terminate() {
+    // ---- OpDemoteToHelperInvocation ----
+    const std::vector<uint8_t> demote_blob =
+        read_file(shader("demote_helper.spv"));
+    CHECK(!demote_blob.empty(), "demote_helper.spv present");
+    if (!demote_blob.empty()) {
+        aurora::LlvmCompileResult off = aurora::compile_spirv_llvm(
+            demote_blob.data(), demote_blob.size(), {});
+        CHECK(!off.result.ok, "demote rejected without feature");
+        CHECK(off.result.error.find("shaderDemoteToHelperInvocation") !=
+                  std::string::npos,
+              "demote rejection names the feature");
+        aurora::CompileOptions on;
+        on.shader_demote_to_helper_invocation = true;
+        on.graphics_block = 2;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(demote_blob.data(), demote_blob.size(),
+                                       on);
+        CHECK(lr.result.ok, ("demote_helper: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "demote shader is fragment");
+            CHECK(lr.result.graphics.has_discard,
+                  "demote reserves discard-status output");
+            CHECK(lr.result.graphics.input_stride == 32,
+                  "demote shader FragCoord-only input stride");
+            // Two fragments with FragCoord.x = 0 and 1.  Lane 0 demotes in a
+            // helper function; its SSBO store/atomic must be suppressed while
+            // lane 1 performs both.
+            std::vector<uint8_t> fin(2 * 32, 0), fout, sout;
+            put_u32(fin, 0, 0);
+            put_u32(fin, 32, 1);
+            std::vector<uint8_t> ssbo(16, 0);
+            bool ran = run_fragment_stage(lr.result, 2, fin, ssbo, &fout,
+                                          &sout);
+            CHECK(ran, "demote_helper fragment dispatch");
+            if (ran) {
+                const uint32_t stride = lr.result.graphics.output_stride;
+                const uint32_t doff = lr.result.graphics.discard_offset;
+                uint32_t disc0 = 0, disc1 = 0, stored = 0, atom = 0;
+                std::memcpy(&disc0, fout.data() + doff, 4);
+                std::memcpy(&disc1, fout.data() + stride + doff, 4);
+                std::memcpy(&stored, sout.data() + 0, 4);
+                std::memcpy(&atom, sout.data() + 4, 4);
+                CHECK(disc0 != 0 && disc1 == 0,
+                      "demoted lane carries discard status only");
+                CHECK(stored == 11u,
+                      "demoted lane SSBO store suppressed (lane 1 wrote 11)");
+                CHECK(atom == 1u,
+                      "demoted lane atomic suppressed (one increment only)");
+                CHECK(read_f32(fout, 0) == 1.0f &&
+                          read_f32(fout, stride) == 2.0f,
+                      "HelperInvocation / IsHelperInvocationEXT state exact");
+                if (disc0 != 0 && disc1 == 0 && stored == 11u && atom == 1u)
+                    std::printf("  demote_helper/LLVM: %zu words, helper "
+                                "state + side-effect suppression exact\n",
+                                lr.result.code.size());
+            }
+        }
+    }
+
+    // ---- OpTerminateInvocation ----
+    const std::vector<uint8_t> term_blob =
+        read_file(shader("terminate_invocation.spv"));
+    CHECK(!term_blob.empty(), "terminate_invocation.spv present");
+    if (!term_blob.empty()) {
+        aurora::LlvmCompileResult off = aurora::compile_spirv_llvm(
+            term_blob.data(), term_blob.size(), {});
+        CHECK(!off.result.ok, "terminate rejected without feature");
+        CHECK(off.result.error.find("shaderTerminateInvocation") !=
+                  std::string::npos,
+              "terminate rejection names the feature");
+        aurora::CompileOptions on;
+        on.shader_terminate_invocation = true;
+        on.graphics_block = 2;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(term_blob.data(), term_blob.size(),
+                                       on);
+        CHECK(lr.result.ok,
+              ("terminate_invocation: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.listing.find("KILL") != std::string::npos,
+                  "OpTerminateInvocation lowers to AISA KILL");
+            std::vector<uint8_t> fin(2 * 32, 0), fout, sout;
+            put_u32(fin, 0, 0);
+            put_u32(fin, 32, 1);
+            std::vector<uint8_t> ssbo(16, 0);
+            bool ran = run_fragment_stage(lr.result, 2, fin, ssbo, &fout,
+                                          &sout);
+            CHECK(ran, "terminate_invocation fragment dispatch");
+            if (ran) {
+                const uint32_t stride = lr.result.graphics.output_stride;
+                const uint32_t doff = lr.result.graphics.discard_offset;
+                uint32_t disc0 = 0, disc1 = 0, before = 0, after = 0;
+                std::memcpy(&disc0, fout.data() + doff, 4);
+                std::memcpy(&disc1, fout.data() + stride + doff, 4);
+                std::memcpy(&before, sout.data() + 0, 4);
+                std::memcpy(&after, sout.data() + 4, 4);
+                CHECK(disc0 != 0 && disc1 == 0,
+                      "terminated lane carries discard status only");
+                CHECK(before == 7u,
+                      "store before terminate commits");
+                CHECK(after == 11u,
+                      "store after terminate is skipped for terminated lane");
+                CHECK(read_f32(fout, stride) == 3.0f,
+                      "surviving lane writes its colour");
+                if (disc0 != 0 && disc1 == 0 && before == 7u &&
+                    after == 11u)
+                    std::printf("  terminate_invocation/LLVM: %zu words, "
+                                "immediate terminate semantics exact\n",
+                                lr.result.code.size());
+            }
+        }
+    }
+}
+
 }  // namespace
 
 // Bounded shared-atomic OpAtomicIAdd SPIR-V module.  LLVM opt annotates the
@@ -7104,6 +7487,9 @@ int main() {
     test_sparse_layout();
     test_storage_images();
     test_row_major_layout();
+    test_shader_layout_features();
+    test_workgroup_zero_initialize();
+    test_demote_and_terminate();
     test_bda_llvm();
     test_bda_ptr_ops();
     test_cache_policy_metadata();

@@ -1,0 +1,30 @@
+// Vulkan scalarBlockLayout lowering: explicit SPIR-V Offset/ArrayStride/
+// MatrixStride values place a vec4 at byte offset 4, scalar arrays at
+// element stride 4 and mat3 columns at stride 12.  The compiler must lower
+// these accesses with component scalar loads/stores instead of requiring
+// 16-byte vector alignment.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 1) in;
+
+layout(scalar, set = 0, binding = 0) uniform U {
+    vec3 v;
+    float f;
+    vec2 a[2];
+    mat3 m;
+} u;
+
+layout(scalar, set = 0, binding = 1) buffer B {
+    float pad;
+    vec4 v4;
+    vec3 v3;
+    float arr[3];
+    vec2 v2;
+} b;
+
+void main() {
+    b.v4 = u.v.xyzx + vec4(u.f, u.a[1].x, u.m[1][2], 1.0);
+    b.v3 = vec3(b.v4.x, u.a[0].y, u.m[2][0]);
+    b.arr[1] = u.v.y + b.pad;
+    b.v2 = u.a[1];
+}

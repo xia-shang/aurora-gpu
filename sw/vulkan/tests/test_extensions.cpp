@@ -59,6 +59,11 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",
     "VK_KHR_cooperative_matrix",
+    "VK_EXT_scalar_block_layout",
+    "VK_KHR_uniform_buffer_standard_layout",
+    "VK_EXT_shader_demote_to_helper_invocation",
+    "VK_KHR_shader_terminate_invocation",
+    "VK_KHR_zero_initialize_workgroup_memory",
 };
 
 }  // namespace
@@ -209,6 +214,41 @@ int main() {
                "bufferDeviceAddress capture replay not claimed");
     }
 
+    // Vulkan 1.2/1.3 core shader-layout and invocation-control features.
+    {
+        VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
+        sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+        VkPhysicalDeviceUniformBufferStandardLayoutFeatures ubsl{};
+        ubsl.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+        VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{};
+        demote.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+        VkPhysicalDeviceShaderTerminateInvocationFeatures term{};
+        term.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+        VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures zinit{};
+        zinit.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+        sbl.pNext = &ubsl;
+        ubsl.pNext = &demote;
+        demote.pNext = &term;
+        term.pNext = &zinit;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &sbl;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(sbl.scalarBlockLayout == VK_TRUE,
+               "scalarBlockLayout advertised");
+        EXPECT(ubsl.uniformBufferStandardLayout == VK_TRUE,
+               "uniformBufferStandardLayout advertised");
+        EXPECT(demote.shaderDemoteToHelperInvocation == VK_TRUE,
+               "shaderDemoteToHelperInvocation advertised");
+        EXPECT(term.shaderTerminateInvocation == VK_TRUE,
+               "shaderTerminateInvocation advertised");
+        EXPECT(zinit.shaderZeroInitializeWorkgroupMemory == VK_TRUE,
+               "shaderZeroInitializeWorkgroupMemory advertised");
+    }
+
     {
         VkPhysicalDeviceFeatures core{};
         vkGetPhysicalDeviceFeatures(phys, &core);
@@ -217,6 +257,8 @@ int main() {
         EXPECT(core.shaderFloat64 == VK_FALSE &&
                    core.shaderInt16 == VK_TRUE,
                "Float64 remains unadvertised; shaderInt16 is advertised");
+        EXPECT(core.fragmentStoresAndAtomics == VK_TRUE,
+               "fragmentStoresAndAtomics advertised");
     }
 
     // ---- cooperative matrix properties -----------------------------------
@@ -314,10 +356,17 @@ int main() {
                    a12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE &&
                    a12.runtimeDescriptorArray == VK_TRUE,
                "1.2 aggregate fills image/runtime descriptor-indexing flags");
+        EXPECT(a12.scalarBlockLayout == VK_TRUE &&
+                   a12.uniformBufferStandardLayout == VK_TRUE,
+               "1.2 aggregate fills scalarBlockLayout/uniformBufferStandardLayout");
         EXPECT(a13.synchronization2 == VK_TRUE &&
                    a13.shaderIntegerDotProduct == VK_TRUE &&
-                   a13.robustImageAccess == VK_TRUE,
-               "1.3 aggregate fills sync2/dot product/robustImageAccess");
+                   a13.robustImageAccess == VK_TRUE &&
+                   a13.shaderDemoteToHelperInvocation == VK_TRUE &&
+                   a13.shaderTerminateInvocation == VK_TRUE &&
+                   a13.shaderZeroInitializeWorkgroupMemory == VK_TRUE,
+               "1.3 aggregate fills sync2/dot product/robustImageAccess/"
+               "shader invocation-control features");
     }
 
     // Subgroup properties: wave32 compute-only bounded operations.
@@ -490,6 +539,26 @@ int main() {
     base.features.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
     base.features.shaderInt64 = VK_TRUE;
+    base.features.fragmentStoresAndAtomics = VK_TRUE;
+    VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
+    sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+    sbl.scalarBlockLayout = VK_TRUE;
+    VkPhysicalDeviceUniformBufferStandardLayoutFeatures ubsl{};
+    ubsl.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+    ubsl.uniformBufferStandardLayout = VK_TRUE;
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{};
+    demote.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+    demote.shaderDemoteToHelperInvocation = VK_TRUE;
+    VkPhysicalDeviceShaderTerminateInvocationFeatures term{};
+    term.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+    term.shaderTerminateInvocation = VK_TRUE;
+    VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures zinit{};
+    zinit.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+    zinit.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
@@ -501,6 +570,11 @@ int main() {
     coop.pNext = &di;
     di.pNext = &rob2;
     rob2.pNext = &bda;
+    bda.pNext = &sbl;
+    sbl.pNext = &ubsl;
+    ubsl.pNext = &demote;
+    demote.pNext = &term;
+    term.pNext = &zinit;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;

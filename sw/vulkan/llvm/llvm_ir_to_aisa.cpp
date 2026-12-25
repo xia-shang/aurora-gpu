@@ -800,20 +800,40 @@ bool Backend::analyze_uses(const std::string& ir) {
         }
         lines.push_back(ln);
     }
-    // Phi results stay pinned because they are loop/branch-carried values.
-    // Phi incoming operands are consumed on control-flow edges; they are
-    // counted like normal uses and released by emit_edges after the copy.
+    // Loop-header phi values stay pinned across iterations because their
+    // register is updated on the backedge.  Acyclic branch phis are released
+    // after their last use like ordinary values.
     for (const Line& ln : lines) {
         if (ln.lhs.empty()) continue;
-        if (ln.text.rfind("phi ", 0) == 0) pinned_.insert(ln.lhs);
+        if (ln.text.rfind("phi ", 0) == 0 && loops_.count(ln.block))
+            pinned_.insert(ln.lhs);
     }
+    // A value defined earlier in the emitted order can be released at its
+    // last textual use even when crossing blocks.  Pin only values whose use
+    // appears before their definition textually (loop backedge/out-of-order
+    // blocks) or whose definition is outside a loop that consumes it (live
+    // across loop iterations).
     for (const Line& ln : lines) {
         const bool is_phi = ln.text.rfind("phi ", 0) == 0;
         for (const std::string& op : ssa_operands(ln.text)) {
             auto dit = def_block.find(op);
             if (dit == def_block.end()) continue;
             ++uses_left_[op];
-            if (!is_phi && dit->second != ln.block) pinned_.insert(op);
+            if (is_phi || dit->second == ln.block) continue;
+            auto dbi = block_ix_.find(dit->second);
+            auto ubi = block_ix_.find(ln.block);
+            bool keep = dbi == block_ix_.end() || ubi == block_ix_.end() ||
+                        dbi->second > ubi->second;
+            if (!keep) {
+                for (const auto& lp : loops_) {
+                    if (lp.second.body.count(ln.block) &&
+                        !lp.second.body.count(dit->second)) {
+                        keep = true;
+                        break;
+                    }
+                }
+            }
+            if (keep) pinned_.insert(op);
         }
     }
     for (const auto& kv : def_block) {
@@ -5112,7 +5132,10 @@ bool Backend::analyze_cfg(const std::string& ir) {
         std::vector<std::string> frontier;
         for (const std::string& l : entry.second) {
             li.body.insert(l);
-            frontier.push_back(l);
+            // A self-loop latch is the header itself; walking its
+            // predecessors would incorrectly pull the preheader (and the
+            // rest of the function) into the loop body.
+            if (l != li.header) frontier.push_back(l);
         }
         while (!frontier.empty()) {
             const std::string b = frontier.back();
@@ -5578,45 +5601,64 @@ bool Backend::analyze_cfg(const std::string& ir) {
         branch_plans_[b] = plan;
     }
 
-    // Coalesce regions that share a join and are simultaneously open along a
-    // dominator path.  One BSYNC then closes both continuations.
-    for (auto& bp : branch_plans_) {
+    // Group selection branches by reconvergence block and open one mask-stack
+    // region at a block that dominates both the branch(es) and the join.
+    // Normally that anchor is the branch block itself.  If a divergent branch
+    // sits inside a loop after another (possibly uniform) branch, the join can
+    // be the loop latch: some paths reach the latch without passing the inner
+    // branch, so hoisting BSSY to the deepest common dominator (inside the
+    // same loop iteration) keeps every BSYNC paired with an executed BSSY.
+    // Nested branches that share a join then reuse that single open region.
+    std::map<std::string, std::vector<std::string>> join_branches;
+    for (const auto& bp : branch_plans_) {
         if (bp.second.mode != BranchPlan::Selection) continue;
-        const std::string& b = bp.first;
-        const std::string& join = bp.second.join;
-        bool open = true;
-        for (const auto& other : branch_plans_) {
-            if (other.first == b ||
-                other.second.mode != BranchPlan::Selection ||
-                other.second.join != join)
-                continue;
-            if (dom_[b].count(other.first) && !dom_[b].count(join)) {
-                open = false;
-                break;
-            }
+        join_branches[bp.second.join].push_back(bp.first);
+    }
+    for (const auto& jg : join_branches) {
+        const std::string& join = jg.first;
+        auto jdit = dom_.find(join);
+        if (jdit == dom_.end())
+            return fail("LLVM backend: internal error: unknown join block '" +
+                        join + "'");
+        std::set<std::string> common = jdit->second;
+        for (const std::string& b : jg.second) {
+            auto bdit = dom_.find(b);
+            if (bdit == dom_.end())
+                return fail("LLVM backend: internal error: unknown branch "
+                            "block '" + b + "'");
+            std::set<std::string> inter;
+            for (const std::string& x : common)
+                if (bdit->second.count(x)) inter.insert(x);
+            common.swap(inter);
         }
-        if (open) {
-            for (const auto& lp : loops_) {
-                if (!lp.second.needs_region || !lp.second.open_region ||
-                    lp.second.exit != join)
-                    continue;
-                if (dom_[b].count(lp.second.preheader) &&
-                    !dom_[b].count(join)) {
-                    open = false;
-                    break;
-                }
-            }
+        common.erase(join);
+        std::string anchor;
+        for (const std::string& a : common) {
+            if (anchor.empty() || dom_[a].size() > dom_[anchor].size())
+                anchor = a;
         }
-        if (block_ix_[join] <= block_ix_[b])
-            return fail(
-                "LLVM backend: unsupported non-uniform branch whose merge "
-                "does not follow it in the emitted order");
-        if (open && !dom_[join].count(b))
-            return fail(
-                "LLVM backend: unsupported non-uniform branch whose merge is "
-                "not dominated by the open region");
-        bp.second.open_region = open;
-        if (open) bsync_blocks_.insert(join);
+        if (anchor.empty())
+            return fail("LLVM backend: unsupported non-uniform branch with no "
+                        "common dominator for its reconvergence block");
+        const std::string join_loop =
+            block_loop_.count(join) ? block_loop_.at(join) : std::string();
+        const std::string anchor_loop =
+            block_loop_.count(anchor) ? block_loop_.at(anchor) : std::string();
+        if (join_loop != anchor_loop)
+            return fail("LLVM backend: unsupported non-uniform branch whose "
+                        "merge crosses a loop iteration boundary");
+        if (block_ix_[anchor] >= block_ix_[join])
+            return fail("LLVM backend: unsupported non-uniform branch whose "
+                        "merge does not follow its region in the emitted "
+                        "order");
+        for (const std::string& b : jg.second) {
+            if (block_ix_[anchor] > block_ix_[b])
+                return fail("LLVM backend: internal error: region anchor '" +
+                            anchor + "' is emitted after branch '" + b + "'");
+            branch_plans_[b].open_region = false;
+        }
+        bssy_opens_[anchor].push_back(join);
+        bsync_blocks_.insert(join);
     }
 
     // Outer regions open first when several share a preheader; their joins are
@@ -5734,7 +5776,13 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
         auto pit = phis_by_result_.find(name);
         if (pit == phis_by_result_.end())
             return fail("LLVM backend: missing phi record");
-        const Phi& phi = pit->second;
+        Phi& phi = pit->second;
+        if (phi.ty == "i1" && phi.reg < 0) {
+            phi.reg = alloc_pred();
+            if (phi.reg < 0) return false;
+            auto vit = vals_.find(phi.name);
+            if (vit != vals_.end()) vit->second.reg = phi.reg;
+        }
         const std::pair<std::string, std::string>* edge = nullptr;
         for (const auto& e : phi.incoming)
             if (e.second == pred) {

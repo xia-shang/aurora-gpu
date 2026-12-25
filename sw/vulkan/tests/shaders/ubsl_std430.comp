@@ -1,0 +1,21 @@
+// uniformBufferStandardLayout: a std430 layout in a Uniform block packs
+// float arrays at stride 4 and vec2 arrays at stride 8.  The layout requires
+// the feature (or scalarBlockLayout) to be enabled.
+#version 450
+#extension GL_EXT_scalar_block_layout : enable
+layout(local_size_x = 1) in;
+
+layout(std430, set = 0, binding = 0) uniform U {
+    float arr[3];
+    vec2 v2[2];
+    mat2 m;
+    vec4 v4;
+} u;
+
+layout(std430, set = 0, binding = 1) buffer B {
+    vec4 outv;
+} b;
+
+void main() {
+    b.outv = vec4(u.arr[1], u.v2[1].y, u.m[1][0], u.v4.z);
+}

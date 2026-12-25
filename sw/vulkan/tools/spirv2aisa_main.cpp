@@ -43,6 +43,11 @@ void usage() {
         "                          the RTL simulator backend (no IMAD.WIDE)\n"
         "  --robust-buffer-access  emit guarded storage-buffer accesses\n"
         "                          (out-of-range/null reads zero, writes drop)\n"
+        "  --scalar-block-layout   enable Vulkan scalarBlockLayout rules\n"
+        "  --uniform-buffer-standard-layout  enable std430 uniform blocks\n"
+        "  --shader-demote-to-helper-invocation  enable OpDemoteToHelperInvocation\n"
+        "  --shader-terminate-invocation  enable OpTerminateInvocation\n"
+        "  --shader-zero-initialize-workgroup-memory  enable Workgroup zero-init\n"
         "  --quiet                 suppress warnings\n");
 }
 
@@ -151,6 +156,16 @@ int main(int argc, char** argv) {
             opts.narrow_addresses = true;
         } else if (a == "--robust-buffer-access") {
             opts.robust_buffer_access = true;
+        } else if (a == "--scalar-block-layout") {
+            opts.scalar_block_layout = true;
+        } else if (a == "--uniform-buffer-standard-layout") {
+            opts.uniform_buffer_standard_layout = true;
+        } else if (a == "--shader-demote-to-helper-invocation") {
+            opts.shader_demote_to_helper_invocation = true;
+        } else if (a == "--shader-terminate-invocation") {
+            opts.shader_terminate_invocation = true;
+        } else if (a == "--shader-zero-initialize-workgroup-memory") {
+            opts.shader_zero_initialize_workgroup_memory = true;
         } else if (a == "--quiet") {
             quiet = true;
         } else if (a == "-h" || a == "--help") {

@@ -184,6 +184,27 @@ struct CompileOptions {
     // guarded 32-bit components).  Requires robust_buffer_access for the
     // scalar/null guards; descriptor ranges remain byte-granular.
     bool robust_buffer_access2 = false;
+    // Vulkan 1.2 scalarBlockLayout: Block-decorated structs in uniform,
+    // storage-buffer and push-constant interfaces may use scalar alignment
+    // (component alignment for vectors and matrices).  Without this feature
+    // such layouts are rejected loudly rather than mis-compiled.
+    bool scalar_block_layout = false;
+    // Vulkan 1.2 uniformBufferStandardLayout: uniform blocks may use the
+    // std430 alignment rules.  Without this (and scalar_block_layout), UBO
+    // layouts are validated against std140.
+    bool uniform_buffer_standard_layout = false;
+    // Vulkan 1.3 shaderDemoteToHelperInvocation: OpDemoteToHelperInvocation,
+    // OpIsHelperInvocationEXT and BuiltIn HelperInvocation.  Demoted
+    // invocations remain active for derivatives/group operations while all
+    // later memory/output side effects are suppressed.
+    bool shader_demote_to_helper_invocation = false;
+    // Vulkan 1.3 shaderTerminateInvocation: OpTerminateInvocation terminates
+    // the fragment invocation immediately with sample coverage zero.
+    bool shader_terminate_invocation = false;
+    // Vulkan 1.3 shaderZeroInitializeWorkgroupMemory: a Workgroup variable
+    // with an OpConstantNull initializer is zeroed at the start of every
+    // workgroup execution (before user code).
+    bool shader_zero_initialize_workgroup_memory = false;
 };
 
 // Graphics-stage metadata.  The staging layout is canonical:
