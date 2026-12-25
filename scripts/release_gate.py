@@ -328,7 +328,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 1276},
+        expect={"tests": 1282},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
@@ -740,7 +740,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("selected", r"CTS: (?:PASS|FAIL) selected=(\d+)", int),
             ("passed", r"CTS: (?:PASS|FAIL) .*?passed=(\d+)", int),
         ),
-        expect={"selected": 590},
+        expect={"selected": 613},
         expect_min={"passed": 1},
         expect_text=("CTS: PASS",),
         collect=("build/release/*/cts-api/report.json",),

@@ -41,17 +41,23 @@ duplicate live roadmap/status snapshots across other documents.
 - **Board:** Backlog 0 / Ready 0 / In progress 0 / Review 0 / Done 142
   (batch 14 seven tasks, batch 15 eleven tasks and the CTS closure task
   archived Done; no open backlog items remain).
-- **Verification snapshot:** Python **1,300 tests / 5 skipped** (non-legacy
-  release-gate denominator **1,271** PASS); configured Vulkan CTest **275 rows /
-  165 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **102
-  rows: 98 PASS + 4 SKIP**; fresh unified default RTL build
-  rc=0 with ABI **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and
-  Verilator 773.871 s; per-slice RTL/TMU/MMU/SoC/model evidence is in `docs/06`
-  batch15 rows. Local ignored dEQP 1.3.9.2 compatibility runs now pass the
-  tracked host subset **590/590** (expanded API/object/copy/blit, entry points, image/render-pass/format/D16/RGBA32F/BGRA8 breadth, descriptor indexing, RowMajor BDA, draw/raster/culling/scissor, dynamic rendering/state, sync/timeline/event/query, compute/SSBO, limits/features and graphics UBO breadth) and fast RTL sim subset **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256 graphics-draw CTS on
-  RTL deferred by `-O0` simulator throughput and validation layers absent; no
-  conformance claim is made (`docs/06` §22-§28). The CTS board item is closed with
-  this bounded scope; the deferred gap is documented in `docs/17-conformance.md`.
+- **Verification snapshot:** Python **1,311 tests / 5 skipped** (non-legacy
+  release-gate denominator **1,282** PASS); configured Vulkan CTest **292 rows /
+  174 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **110
+  rows: 106 PASS + 4 SKIP**; fresh unified default RTL build rc=0 with ABI
+  **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and Verilator 742.010 s (post-blend default build);
+  exact smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence
+  is in `docs/06` §22-§37. Local ignored dEQP 1.3.9.2 compatibility runs pass the
+  tracked host subset **613/613** (expanded API/object/copy/blit, entry points,
+  image/render-pass/format/D16/RGBA32F/BGRA8 breadth, descriptor indexing,
+  RowMajor BDA, draw/raster/culling/scissor, dynamic rendering/state,
+  sync/timeline/event/query, compute/SSBO, limits/features, graphics UBO and
+  `inheritedQueries` secondary query/compute breadth) and fast RTL sim subset
+  **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256
+  graphics-draw CTS on RTL deferred by `-O0` simulator throughput and validation
+  layers absent; no conformance claim is made (`docs/06` §36-§37). The CTS board
+  item is closed with this bounded scope; the deferred gap is documented in
+  `docs/17-conformance.md`.
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
   `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.
@@ -261,9 +267,9 @@ architecture reference, not a second roadmap.
 
 ### 6.3 Backlog (0 local board items; future work in GitHub Issues)
 
-No open local board backlog items remain. The bounded CTS closure (host 590/590
+No open local board backlog items remain. The bounded CTS closure (host 613/613
 including expanded API/copy/sync/compute, entry-point, dynamic-state, render-pass, format/image, BDA and graphics breadth; fast RTL sim 21/21; `cts_deqp_api` PASS) is
-recorded in `docs/06` §22-§28; the explicitly deferred residual gap (full 256x256
+recorded in `docs/06` §22-§37; the explicitly deferred residual gap (full 256x256
 graphics-draw CTS on the default `-O0` RTL simulator, validation-layer-clean
 runs, unpatched upstream pin) is documented in `docs/17-conformance.md` with no
 conformance claim.
