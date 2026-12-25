@@ -1482,6 +1482,20 @@ add_dependencies(test_pipeline_statistics shader_stats_nop
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME pipeline_statistics_host COMMAND test_pipeline_statistics)
 
+# Core inheritedQueries: feature gating/inheritance-info validation,
+# render-pass and dynamic-rendering primary query inheritance for occlusion
+# and pipeline statistics, secondary-local query/timestamp/reset/copy
+# execution and negative mismatch/overlap matrices.
+add_executable(test_inherited_queries tests/test_inherited_queries.cpp)
+target_include_directories(test_inherited_queries PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_inherited_queries PRIVATE vulkan_aurora)
+target_compile_definitions(test_inherited_queries PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_inherited_queries shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME inherited_queries_host COMMAND test_inherited_queries)
+
 # G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit
 # device-memory predicate, inverted flag, occlusion-query gating and compute
 # dispatch on the host reference backend.
@@ -3581,6 +3595,18 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_QUERIES=1")
+  # Core inheritedQueries end-to-end on the RTL SimBackend: CP QUERY_BEGIN/
+  # QUERY_END, PipelineStats and timestamp hardware paths driven through
+  # secondary command buffers.
+  add_test(NAME inherited_queries_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_inherited_queries>" smoke)
+  set_tests_properties(inherited_queries_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.9b occlusion query end-to-end on the RTL SimBackend: CP QUERY_BEGIN/
   # QUERY_END plus ROP 64-bit increments.
   add_test(NAME occlusion_rtl

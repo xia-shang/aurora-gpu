@@ -189,6 +189,7 @@ struct Ctx {
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.features.occlusionQueryPrecise = VK_TRUE;
+        f2.features.inheritedQueries = VK_TRUE;
         VkPhysicalDeviceConditionalRenderingFeaturesEXT cond{};
         cond.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
@@ -1599,11 +1600,12 @@ bool test_secondary_inheritance(Ctx& ctx) {
         negative_execute(sec_nocond, true, true,
                          "missing conditional inheritance rejected");
     }
-    // Query flags mismatch.
+    // Query flags mismatch: the active query uses PRECISE but the secondary
+    // only declares non-precise occlusion-query inheritance.
     {
         SecondaryOptions badq;
         badq.query_enable = true;
-        badq.query_flags = VK_QUERY_CONTROL_PRECISE_BIT;
+        badq.query_flags = 0;
         badq.conditional_enable = true;
         VK_CHECK(record_secondary(ctx, sec_badflags, pipe, vb.buffer, badq));
         seed_pattern(ctx, color, 0x77);
@@ -1612,7 +1614,7 @@ bool test_secondary_inheritance(Ctx& ctx) {
         if (!begin_cb(ctx)) return false;
         vkCmdBeginRendering(ctx.cb, &ri);
         vkCmdBeginConditionalRenderingEXT(ctx.cb, &cbi);
-        vkCmdBeginQuery(ctx.cb, qpool, 3, 0);
+        vkCmdBeginQuery(ctx.cb, qpool, 3, VK_QUERY_CONTROL_PRECISE_BIT);
         vkCmdExecuteCommands(ctx.cb, 1, &sec_badflags);
         vkCmdEndQuery(ctx.cb, qpool, 3);
         vkCmdEndConditionalRenderingEXT(ctx.cb);

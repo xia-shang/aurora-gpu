@@ -938,6 +938,7 @@ struct VkCommandBuffer_T {
     // context when vkCmdExecuteCommands executes).
     bool inherited_occlusion_query = false;
     VkQueryControlFlags inherited_query_flags = 0;
+    VkQueryPipelineStatisticFlags inherited_pipeline_statistics = 0;
     bool inherited_conditional_rendering = false;
     bool secondary_drew = false;
     // Graphics and compute pipeline bindings are independent state in Vulkan.
@@ -1240,6 +1241,11 @@ struct VkDevice_T {
     uint32_t private_data_slot_count = 0;
     uint32_t private_data_reserved_slots = 0;
     bool pipeline_statistics = false;
+    // Core inheritedQueries feature (secondary command buffers executed while
+    // the primary has an active query).  occlusionQueryPrecise is tracked for
+    // VkCommandBufferInheritanceInfo::queryFlags validation.
+    bool inherited_queries = false;
+    bool occlusion_query_precise = false;
     // Vulkan 1.2/1.3 shader feature enablement.  These gate the layout rules
     // and SPIR-V invocation-control instructions in the compiler.
     bool scalar_block_layout = false;
@@ -1436,6 +1442,11 @@ VkPhysicalDevice_T* physical_device() {
         // Core pipeline-statistics queries are implemented with bounded
         // per-stage counters on both RefBackend and the RTL execution path.
         f.pipelineStatisticsQuery = VK_TRUE;
+        // Core inherited queries: secondary command buffers may execute while
+        // the primary has an active occlusion/pipeline-statistics query and
+        // may record query commands; see VkCommandBufferInheritanceInfo and
+        // vkCmdExecuteCommands validation below.
+        f.inheritedQueries = VK_TRUE;
         // G6.5: sample-rate shading is supported for 4x/8x MSAA with
         // minSampleShading in (0, 1] (lowest N covered samples, replicated).
         f.sampleRateShading = VK_TRUE;
@@ -11897,6 +11908,335 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         gpu_event("Draw", start, args);
         return r;
     };
+    auto exec_write_timestamp = [&](const Cmd& qc) -> VkResult {
+        const uint64_t start = gpu_start();
+        VkQueryPool_T* q = qc.query_pool;
+        if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+            q->device != device) {
+            *error = "vkCmdWriteTimestamp: the query pool was destroyed "
+                     "before submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
+            *error = "vkCmdWriteTimestamp: the pool is not a timestamp pool";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qc.query_index >= q->count) {
+            *error = "vkCmdWriteTimestamp: query index is outside the pool";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::string ts_err;
+        if (!device->backend->write_timestamp(
+                device->memory,
+                q->base + static_cast<uint64_t>(qc.query_index) * 8,
+                &ts_err)) {
+            *error = "vkCmdWriteTimestamp: " + ts_err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        q->available[qc.query_index] = 1;
+        gpu_event("WriteTimestamp", start,
+                  aurora::trace::Args()
+                      .num("query", qc.query_index)
+                      .num("stage", static_cast<int>(qc.timestamp_stage)));
+        return VK_SUCCESS;
+    };
+    auto exec_begin_query = [&](const Cmd& qc) -> VkResult {
+        const uint64_t start = gpu_start();
+        VkQueryPool_T* q = qc.query_pool;
+        if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+            q->device != device) {
+            *error = "vkCmdBeginQuery: the query pool was destroyed before "
+                     "submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
+             q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
+            qc.query_index >= q->count) {
+            *error = "vkCmdBeginQuery: invalid occlusion or "
+                     "pipeline-statistics query";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qstate.active) {
+            *error = "vkCmdBeginQuery: another query is already active";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint64_t addr =
+            q->base +
+            static_cast<uint64_t>(qc.query_index) * q->words * 8ull;
+        std::string qerr;
+        if (q->type == VK_QUERY_TYPE_OCCLUSION) {
+            if (!device->backend->query_begin(device->memory, addr, &qerr)) {
+                *error = "vkCmdBeginQuery: " + qerr;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        } else {
+            if (!device->backend->pipeline_stats_begin(
+                    device->memory, addr, q->words, &qerr)) {
+                *error = "vkCmdBeginQuery: " + qerr;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
+            qstate.stats[b] = 0;
+        q->available[qc.query_index] = 0;
+        qstate.active = true;
+        qstate.pool = q;
+        qstate.index = qc.query_index;
+        qstate.result_addr = addr;
+        qstate.flags = qc.query_flags;
+        gpu_event("BeginQuery", start,
+                  aurora::trace::Args().num("query", qc.query_index));
+        return VK_SUCCESS;
+    };
+    auto exec_end_query = [&](const Cmd& qc) -> VkResult {
+        const uint64_t start = gpu_start();
+        VkQueryPool_T* q = qc.query_pool;
+        if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+            q->device != device) {
+            *error = "vkCmdEndQuery: the query pool was destroyed before "
+                     "submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
+             q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
+            qc.query_index >= q->count) {
+            *error = "vkCmdEndQuery: invalid occlusion or "
+                     "pipeline-statistics query";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!qstate.active || qstate.pool != q ||
+            qstate.index != qc.query_index) {
+            *error = "vkCmdEndQuery: no matching active query";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::string qerr;
+        if (q->type == VK_QUERY_TYPE_OCCLUSION) {
+            if (!device->backend->query_end(device->memory, qstate.result_addr,
+                                            &qerr)) {
+                *error = "vkCmdEndQuery: " + qerr;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        } else if (!device->backend->rtl_graphics()) {
+            // Host RefBackend: commit the bounded counters computed by the
+            // ICD execution path into packed pool order. The RTL backends
+            // already added each stage's hardware counters to the result
+            // memory through PipelineStats.
+            uint32_t slot = 0;
+            for (uint32_t b = 0; b < kPipelineStatisticCount; ++b) {
+                if (!(q->statistics & (1u << b))) continue;
+                const uint64_t value = qstate.stats[b];
+                const uint64_t at =
+                    qstate.result_addr + static_cast<uint64_t>(slot) * 8ull;
+                if (!device->memory.write(at, &value, sizeof value, &qerr)) {
+                    *error = "vkCmdEndQuery: " + qerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                ++slot;
+            }
+        }
+        for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
+            qstate.stats[b] = 0;
+        q->available[qc.query_index] = 1;
+        qstate.active = false;
+        qstate.pool = nullptr;
+        qstate.index = 0;
+        qstate.result_addr = 0;
+        gpu_event("EndQuery", start,
+                  aurora::trace::Args().num("query", qc.query_index));
+        return VK_SUCCESS;
+    };
+    auto exec_reset_query_pool = [&](const Cmd& qc) -> VkResult {
+        VkQueryPool_T* q = qc.query_pool;
+        if (q && is_obj(&q->h, ObjType::QueryPool) && qstate.active &&
+            qstate.pool == q &&
+            qstate.index >= qc.query_index &&
+            qstate.index < qc.query_index + qc.query_count) {
+            *error = "vkCmdResetQueryPool: cannot reset a pool while a query "
+                     "from it is active";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+            q->device != device) {
+            *error = "vkCmdResetQueryPool: the query pool was destroyed "
+                     "before submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t first = qc.query_index;
+        const uint32_t count = qc.query_count;
+        if (first > q->count || count > q->count - first) {
+            *error = "vkCmdResetQueryPool: range is outside the pool";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::string err;
+        if (count) {
+            const uint64_t slots = static_cast<uint64_t>(count) * q->words;
+            std::vector<uint64_t> zero(static_cast<size_t>(slots), 0);
+            if (!device->memory.write(
+                    q->base +
+                        static_cast<uint64_t>(first) * q->words * 8ull,
+                    zero.data(), zero.size() * sizeof(uint64_t), &err)) {
+                *error = "vkCmdResetQueryPool: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        for (uint32_t i = 0; i < count; ++i) q->available[first + i] = 0;
+        return VK_SUCCESS;
+    };
+    auto exec_copy_query_pool_results = [&](const Cmd& qc) -> VkResult {
+        VkQueryPool_T* q = qc.query_pool;
+        VkBuffer_T* dst = qc.query_dst;
+        if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+            q->device != device) {
+            *error = "vkCmdCopyQueryPoolResults: the query pool was destroyed "
+                     "before submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!dst || !is_obj(&dst->h, ObjType::Buffer) || !dst->bound) {
+            *error = "vkCmdCopyQueryPoolResults: destination buffer is not "
+                     "bound to device memory";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qc.query_index > q->count ||
+            qc.query_count > q->count - qc.query_index) {
+            *error = "vkCmdCopyQueryPoolResults: range is outside the query "
+                     "pool";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (qstate.active && qstate.pool == q &&
+            qstate.index >= qc.query_index &&
+            qstate.index < qc.query_index + qc.query_count) {
+            *error = "vkCmdCopyQueryPoolResults: cannot copy an active query";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const bool with_avail =
+            (qc.query_result_flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) !=
+            0;
+        const bool wide = (qc.query_result_flags & VK_QUERY_RESULT_64_BIT) != 0;
+        const bool partial =
+            (qc.query_result_flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
+        const uint64_t value_bytes = wide ? 8u : 4u;
+        const uint64_t result_bytes =
+            static_cast<uint64_t>(q->words) * value_bytes;
+        const uint64_t avail_bytes = with_avail ? value_bytes : 0u;
+        for (uint32_t i = 0; i < qc.query_count; ++i) {
+            const uint32_t index = qc.query_index + i;
+            const bool avail = q->available[index] != 0;
+            const uint64_t at = dst->device_address + qc.query_dst_offset +
+                                static_cast<uint64_t>(i) * qc.query_stride;
+            if (avail || partial) {
+                std::vector<uint8_t> results(
+                    static_cast<size_t>(result_bytes), 0);
+                if (avail) {
+                    for (uint32_t w = 0; w < q->words; ++w) {
+                        uint64_t value = 0;
+                        std::string qerr;
+                        const uint64_t src =
+                            q->base +
+                            (static_cast<uint64_t>(index) * q->words + w) *
+                                8ull;
+                        if (!device->memory.read(src, &value, sizeof value,
+                                                 &qerr)) {
+                            *error = "vkCmdCopyQueryPoolResults: " + qerr;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                        uint8_t* out = results.data() +
+                                       static_cast<size_t>(w) * value_bytes;
+                        if (wide) {
+                            std::memcpy(out, &value, 8);
+                        } else {
+                            const uint32_t lo = static_cast<uint32_t>(value);
+                            std::memcpy(out, &lo, 4);
+                        }
+                    }
+                }
+                std::string derr;
+                if (!device->memory.write(at, results.data(), results.size(),
+                                          &derr)) {
+                    *error = "vkCmdCopyQueryPoolResults: " + derr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            }
+            if (with_avail) {
+                std::vector<uint8_t> ab(
+                    static_cast<size_t>(avail_bytes), 0);
+                if (wide) {
+                    const uint64_t a = avail ? 1ull : 0ull;
+                    std::memcpy(ab.data(), &a, 8);
+                } else {
+                    const uint32_t a = avail ? 1u : 0u;
+                    std::memcpy(ab.data(), &a, 4);
+                }
+                std::string derr;
+                if (!device->memory.write(at + result_bytes, ab.data(),
+                                          ab.size(), &derr)) {
+                    *error = "vkCmdCopyQueryPoolResults: " + derr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            }
+        }
+        return VK_SUCCESS;
+    };
+    auto validate_secondary_query_inheritance =
+        [&](const VkCommandBuffer_T* sec, const char* what) -> bool {
+        if (qstate.active && !device->inherited_queries) {
+            *error = std::string(what) +
+                     ": primary has an active query but the inheritedQueries "
+                     "feature is not enabled";
+            return false;
+        }
+        if (qstate.active) {
+            VkQueryPool_T* aq = qstate.pool;
+            if (!aq) {
+                *error = std::string(what) + ": active primary query has no "
+                         "pool";
+                return false;
+            }
+            if (aq->type == VK_QUERY_TYPE_OCCLUSION) {
+                if (!sec->inherited_occlusion_query ||
+                    (qstate.flags & ~sec->inherited_query_flags) != 0) {
+                    *error = std::string(what) +
+                             ": secondary occlusion-query inheritance does "
+                             "not cover the active primary occlusion query";
+                    return false;
+                }
+            } else if (aq->type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+                if ((aq->statistics &
+                     ~sec->inherited_pipeline_statistics) != 0) {
+                    *error = std::string(what) +
+                             ": secondary pipelineStatistics inheritance does "
+                             "not cover the active primary query pool";
+                    return false;
+                }
+            } else {
+                *error = std::string(what) +
+                         ": primary active query type is not inheritable";
+                return false;
+            }
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::BeginQuery) {
+                    *error = std::string(what) +
+                             ": secondary begins a query while the primary "
+                             "has an active query";
+                    return false;
+                }
+                if (sc.kind == Cmd::Kind::ResetQueryPool &&
+                    sc.query_pool == aq) {
+                    *error = std::string(what) +
+                             ": secondary resets the active primary query "
+                             "pool";
+                    return false;
+                }
+                if (sc.kind == Cmd::Kind::CopyQueryPoolResults &&
+                    sc.query_pool == aq && qstate.index >= sc.query_index &&
+                    qstate.index < sc.query_index + sc.query_count) {
+                    *error = std::string(what) +
+                             ": secondary copies the active primary query";
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
@@ -13066,37 +13406,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::WriteTimestamp: {
-                const uint64_t start = gpu_start();
-                VkQueryPool_T* q = c.query_pool;
-                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
-                    q->device != device) {
-                    *error = "vkCmdWriteTimestamp: the query pool was destroyed "
-                             "before submission";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
-                    *error = "vkCmdWriteTimestamp: the pool is not a timestamp "
-                             "pool";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (c.query_index >= q->count) {
-                    *error = "vkCmdWriteTimestamp: query index is outside the "
-                             "pool";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::string ts_err;
-                if (!device->backend->write_timestamp(
-                        device->memory,
-                        q->base + static_cast<uint64_t>(c.query_index) * 8,
-                        &ts_err)) {
-                    *error = "vkCmdWriteTimestamp: " + ts_err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                q->available[c.query_index] = 1;
-                gpu_event("WriteTimestamp", start,
-                          aurora::trace::Args()
-                              .num("query", c.query_index)
-                              .num("stage", static_cast<int>(c.timestamp_stage)));
+                VkResult r = exec_write_timestamp(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::BeginConditionalRendering: {
@@ -13137,248 +13448,23 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::CopyQueryPoolResults: {
-                VkQueryPool_T* q = c.query_pool;
-                VkBuffer_T* dst = c.query_dst;
-                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
-                    q->device != device) {
-                    *error = "vkCmdCopyQueryPoolResults: the query pool was "
-                             "destroyed before submission";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!dst || !is_obj(&dst->h, ObjType::Buffer) ||
-                    !dst->bound) {
-                    *error = "vkCmdCopyQueryPoolResults: destination buffer is "
-                             "not bound to device memory";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (c.query_index > q->count ||
-                    c.query_count > q->count - c.query_index) {
-                    *error = "vkCmdCopyQueryPoolResults: range is outside the "
-                             "query pool";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const bool with_avail =
-                    (c.query_result_flags &
-                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
-                const bool wide =
-                    (c.query_result_flags & VK_QUERY_RESULT_64_BIT) != 0;
-                const bool partial =
-                    (c.query_result_flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
-                const uint64_t value_bytes = wide ? 8u : 4u;
-                const uint64_t result_bytes =
-                    static_cast<uint64_t>(q->words) * value_bytes;
-                const uint64_t avail_bytes = with_avail ? value_bytes : 0u;
-                for (uint32_t i = 0; i < c.query_count; ++i) {
-                    const uint32_t index = c.query_index + i;
-                    const bool avail = q->available[index] != 0;
-                    const uint64_t at = dst->device_address +
-                                        c.query_dst_offset +
-                                        static_cast<uint64_t>(i) *
-                                            c.query_stride;
-                    if (avail || partial) {
-                        std::vector<uint8_t> results(
-                            static_cast<size_t>(result_bytes), 0);
-                        if (avail) {
-                            for (uint32_t w = 0; w < q->words; ++w) {
-                                uint64_t value = 0;
-                                std::string qerr;
-                                const uint64_t src =
-                                    q->base +
-                                    (static_cast<uint64_t>(index) * q->words +
-                                     w) *
-                                        8ull;
-                                if (!device->memory.read(src, &value,
-                                                         sizeof value, &qerr)) {
-                                    *error = "vkCmdCopyQueryPoolResults: " +
-                                             qerr;
-                                    return VK_ERROR_DEVICE_LOST;
-                                }
-                                uint8_t* out =
-                                    results.data() +
-                                    static_cast<size_t>(w) * value_bytes;
-                                if (wide) {
-                                    std::memcpy(out, &value, 8);
-                                } else {
-                                    const uint32_t lo =
-                                        static_cast<uint32_t>(value);
-                                    std::memcpy(out, &lo, 4);
-                                }
-                            }
-                        }
-                        std::string derr;
-                        if (!device->memory.write(at, results.data(),
-                                                  results.size(), &derr)) {
-                            *error = "vkCmdCopyQueryPoolResults: " + derr;
-                            return VK_ERROR_DEVICE_LOST;
-                        }
-                    }
-                    if (with_avail) {
-                        std::vector<uint8_t> ab(
-                            static_cast<size_t>(avail_bytes), 0);
-                        if (wide) {
-                            const uint64_t a = avail ? 1ull : 0ull;
-                            std::memcpy(ab.data(), &a, 8);
-                        } else {
-                            const uint32_t a = avail ? 1u : 0u;
-                            std::memcpy(ab.data(), &a, 4);
-                        }
-                        std::string derr;
-                        if (!device->memory.write(at + result_bytes,
-                                                  ab.data(), ab.size(),
-                                                  &derr)) {
-                            *error = "vkCmdCopyQueryPoolResults: " + derr;
-                            return VK_ERROR_DEVICE_LOST;
-                        }
-                    }
-                }
+                VkResult r = exec_copy_query_pool_results(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::BeginQuery: {
-                const uint64_t start = gpu_start();
-                VkQueryPool_T* q = c.query_pool;
-                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
-                    q->device != device) {
-                    *error = "vkCmdBeginQuery: the query pool was destroyed "
-                             "before submission";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
-                     q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
-                    c.query_index >= q->count) {
-                    *error = "vkCmdBeginQuery: invalid occlusion or "
-                             "pipeline-statistics query";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (qstate.active) {
-                    *error = "vkCmdBeginQuery: another query is already "
-                             "active";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const uint64_t addr =
-                    q->base +
-                    static_cast<uint64_t>(c.query_index) * q->words * 8ull;
-                std::string qerr;
-                if (q->type == VK_QUERY_TYPE_OCCLUSION) {
-                    if (!device->backend->query_begin(device->memory, addr,
-                                                      &qerr)) {
-                        *error = "vkCmdBeginQuery: " + qerr;
-                        return VK_ERROR_DEVICE_LOST;
-                    }
-                } else {
-                    if (!device->backend->pipeline_stats_begin(
-                            device->memory, addr, q->words, &qerr)) {
-                        *error = "vkCmdBeginQuery: " + qerr;
-                        return VK_ERROR_DEVICE_LOST;
-                    }
-                }
-                for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
-                    qstate.stats[b] = 0;
-                q->available[c.query_index] = 0;
-                qstate.active = true;
-                qstate.pool = q;
-                qstate.index = c.query_index;
-                qstate.result_addr = addr;
-                qstate.flags = c.query_flags;
-                gpu_event("BeginQuery", start,
-                          aurora::trace::Args().num("query", c.query_index));
+                VkResult r = exec_begin_query(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::EndQuery: {
-                const uint64_t start = gpu_start();
-                VkQueryPool_T* q = c.query_pool;
-                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
-                    q->device != device) {
-                    *error = "vkCmdEndQuery: the query pool was destroyed "
-                             "before submission";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
-                     q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
-                    c.query_index >= q->count) {
-                    *error = "vkCmdEndQuery: invalid occlusion or "
-                             "pipeline-statistics query";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!qstate.active || qstate.pool != q ||
-                    qstate.index != c.query_index) {
-                    *error = "vkCmdEndQuery: no matching active query";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::string qerr;
-                if (q->type == VK_QUERY_TYPE_OCCLUSION) {
-                    if (!device->backend->query_end(
-                            device->memory, qstate.result_addr, &qerr)) {
-                        *error = "vkCmdEndQuery: " + qerr;
-                        return VK_ERROR_DEVICE_LOST;
-                    }
-                } else if (!device->backend->rtl_graphics()) {
-                    // Host RefBackend: commit the bounded counters computed
-                    // by the ICD execution path into packed pool order. The
-                    // RTL backends already added each stage's hardware
-                    // counters to the result memory through PipelineStats.
-                    uint32_t slot = 0;
-                    for (uint32_t b = 0; b < kPipelineStatisticCount; ++b) {
-                        if (!(q->statistics & (1u << b))) continue;
-                        const uint64_t value = qstate.stats[b];
-                        const uint64_t at =
-                            qstate.result_addr +
-                            static_cast<uint64_t>(slot) * 8ull;
-                        if (!device->memory.write(at, &value, sizeof value,
-                                                  &qerr)) {
-                            *error = "vkCmdEndQuery: " + qerr;
-                            return VK_ERROR_DEVICE_LOST;
-                        }
-                        ++slot;
-                    }
-                }
-                for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
-                    qstate.stats[b] = 0;
-                q->available[c.query_index] = 1;
-                qstate.active = false;
-                qstate.pool = nullptr;
-                qstate.index = 0;
-                qstate.result_addr = 0;
-                gpu_event("EndQuery", start,
-                          aurora::trace::Args().num("query", c.query_index));
+                VkResult r = exec_end_query(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::ResetQueryPool: {
-                VkQueryPool_T* q = c.query_pool;
-                if (q && is_obj(&q->h, ObjType::QueryPool) &&
-                    qstate.active && qstate.pool == q) {
-                    *error = "vkCmdResetQueryPool: cannot reset a pool while "
-                             "a query from it is active";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
-                    q->device != device) {
-                    *error = "vkCmdResetQueryPool: the query pool was destroyed "
-                             "before submission";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const uint32_t first = c.query_index;
-                const uint32_t count = c.query_count;
-                if (first > q->count || count > q->count - first) {
-                    *error = "vkCmdResetQueryPool: range is outside the pool";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::string err;
-                if (count) {
-                    const uint64_t slots =
-                        static_cast<uint64_t>(count) * q->words;
-                    std::vector<uint64_t> zero(
-                        static_cast<size_t>(slots), 0);
-                    if (!device->memory.write(
-                            q->base + static_cast<uint64_t>(first) * q->words *
-                                          8ull,
-                            zero.data(), zero.size() * sizeof(uint64_t),
-                            &err)) {
-                        *error = "vkCmdResetQueryPool: " + err;
-                        return VK_ERROR_DEVICE_LOST;
-                    }
-                }
-                for (uint32_t i = 0; i < count; ++i)
-                    q->available[first + i] = 0;
+                VkResult r = exec_reset_query_pool(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::Draw: {
@@ -13389,7 +13475,6 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::ExecuteCommands: {
-                if (cond_skip) break;
                 if (c.non_rendering_execute) {
                     if (exec_render_pass || exec_dynamic_rendering) {
                         *error = "vkCmdExecuteCommands: a non-rendering "
@@ -13397,6 +13482,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "a render pass";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
+                    // Validate the whole list before executing anything so a
+                    // destroyed/re-recorded secondary cannot leave partial
+                    // synchronization or query state.
                     for (VkCommandBuffer_T* sec : c.secondary_cmds) {
                         if (!sec ||
                             !is_obj(&sec->h, ObjType::CommandBuffer) ||
@@ -13414,6 +13502,26 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                      "inheritance mismatch";
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
+                        if (!validate_secondary_query_inheritance(
+                                sec, "vkCmdExecuteCommands"))
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        for (const Cmd& sc : sec->cmds) {
+                            if (sc.kind != Cmd::Kind::Barrier &&
+                                sc.kind != Cmd::Kind::SetEvent &&
+                                sc.kind != Cmd::Kind::ResetEvent &&
+                                sc.kind != Cmd::Kind::BeginQuery &&
+                                sc.kind != Cmd::Kind::EndQuery &&
+                                sc.kind != Cmd::Kind::WriteTimestamp &&
+                                sc.kind != Cmd::Kind::ResetQueryPool &&
+                                sc.kind != Cmd::Kind::CopyQueryPoolResults) {
+                                *error = "vkCmdExecuteCommands: "
+                                         "non-rendering secondary contains an "
+                                         "unsupported command";
+                                return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                        }
+                    }
+                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
                         for (const Cmd& sc : sec->cmds) {
                             switch (sc.kind) {
                                 case Cmd::Kind::Barrier: {
@@ -13434,6 +13542,32 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                         is_obj(&sc.event->h, ObjType::Event))
                                         sc.event->signaled = false;
                                     break;
+                                case Cmd::Kind::BeginQuery: {
+                                    VkResult r = exec_begin_query(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::EndQuery: {
+                                    VkResult r = exec_end_query(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::WriteTimestamp: {
+                                    VkResult r = exec_write_timestamp(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::ResetQueryPool: {
+                                    VkResult r = exec_reset_query_pool(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::CopyQueryPoolResults: {
+                                    VkResult r =
+                                        exec_copy_query_pool_results(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
                                 default:
                                     *error = "vkCmdExecuteCommands: "
                                              "non-rendering secondary contains "
@@ -13477,7 +13611,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         c.has_depth ? c.depth_format : VK_FORMAT_UNDEFINED;
                     const VkFormat want_stencil =
                         c.has_stencil ? c.depth_format : VK_FORMAT_UNDEFINED;
-                    // Validate the entire list (and every recorded draw)
+                    // Validate the entire list (and every recorded command)
                     // before executing any command, so a destroyed or
                     // re-recorded secondary cannot leave partial output.
                     for (VkCommandBuffer_T* sec : c.secondary_cmds) {
@@ -13516,7 +13650,14 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                      "dynamic rendering";
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
+                        if (!validate_secondary_query_inheritance(
+                                sec, "vkCmdExecuteCommands"))
+                            return VK_ERROR_INITIALIZATION_FAILED;
                         for (const Cmd& sc : sec->cmds) {
+                            if (sc.kind == Cmd::Kind::BeginQuery ||
+                                sc.kind == Cmd::Kind::EndQuery ||
+                                sc.kind == Cmd::Kind::WriteTimestamp)
+                                continue;
                             if (sc.kind != Cmd::Kind::Draw ||
                                 !sc.dynamic_rendering ||
                                 sc.render_pass != nullptr ||
@@ -13551,6 +13692,22 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     }
                     for (VkCommandBuffer_T* sec : c.secondary_cmds) {
                         for (const Cmd& sc : sec->cmds) {
+                            if (sc.kind == Cmd::Kind::BeginQuery) {
+                                VkResult r = exec_begin_query(sc);
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
+                            if (sc.kind == Cmd::Kind::EndQuery) {
+                                VkResult r = exec_end_query(sc);
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
+                            if (sc.kind == Cmd::Kind::WriteTimestamp) {
+                                VkResult r = exec_write_timestamp(sc);
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
+                            if (cond_skip) continue;
                             Cmd eff = sc;
                             eff.dynamic_rendering = true;
                             eff.render_pass = nullptr;
@@ -13587,6 +13744,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "execution time";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                // Validate the entire list before executing any secondary
+                // command so execution-time errors cannot leave partial
+                // output or partial query state.
                 for (VkCommandBuffer_T* sec : c.secondary_cmds) {
                     if (!sec ||
                         !is_obj(&sec->h, ObjType::CommandBuffer) ||
@@ -13595,6 +13755,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         *error = "vkCmdExecuteCommands: a secondary command "
                                  "buffer was destroyed or re-recorded before "
                                  "submission";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (sec->device != device) {
+                        *error = "vkCmdExecuteCommands: secondary command "
+                                 "buffer belongs to a different device";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     if (sec->inherited_render_pass != exec_render_pass) {
@@ -13616,25 +13781,54 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "subpass";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
+                    if (!validate_secondary_query_inheritance(
+                            sec, "vkCmdExecuteCommands"))
+                        return VK_ERROR_INITIALIZATION_FAILED;
                     for (const Cmd& sc : sec->cmds) {
+                        if (sc.kind == Cmd::Kind::BeginQuery ||
+                            sc.kind == Cmd::Kind::EndQuery ||
+                            sc.kind == Cmd::Kind::WriteTimestamp)
+                            continue;
                         if (sc.kind != Cmd::Kind::Draw) {
                             *error = "vkCmdExecuteCommands: secondary command "
                                      "buffer contains an unsupported command";
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
+                        VkFramebuffer_T* eff_fb =
+                            sc.framebuffer ? sc.framebuffer : exec_framebuffer;
+                        if (sc.render_pass != exec_render_pass ||
+                            eff_fb != exec_framebuffer ||
+                            sc.subpass != exec_subpass) {
+                            *error = "vkCmdExecuteCommands: secondary command "
+                                     "buffer draw target does not match the "
+                                     "active render pass/subpass/framebuffer";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    }
+                }
+                for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                    for (const Cmd& sc : sec->cmds) {
+                        if (sc.kind == Cmd::Kind::BeginQuery) {
+                            VkResult r = exec_begin_query(sc);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
+                        if (sc.kind == Cmd::Kind::EndQuery) {
+                            VkResult r = exec_end_query(sc);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
+                        if (sc.kind == Cmd::Kind::WriteTimestamp) {
+                            VkResult r = exec_write_timestamp(sc);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
+                        if (cond_skip) continue;
                         Cmd eff = sc;
                         if (!eff.framebuffer) eff.framebuffer = exec_framebuffer;
                         if (c.has_render_area) {
                             eff.has_render_area = true;
                             eff.render_area = c.render_area;
-                        }
-                        if (eff.render_pass != exec_render_pass ||
-                            eff.framebuffer != exec_framebuffer ||
-                            eff.subpass != exec_subpass) {
-                            *error = "vkCmdExecuteCommands: secondary command "
-                                     "buffer draw target does not match the "
-                                     "active render pass/subpass/framebuffer";
-                            return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         VkResult r = run_draw_cmd(eff);
                         if (r != VK_SUCCESS) return r;
@@ -15185,6 +15379,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inherited_conditional_requested = false;
     bool bda_requested = false;
     bool pipeline_stats_requested = false;
+    bool inherited_queries_requested = false;
+    bool occlusion_query_precise_requested = false;
     bool fragment_stores_enabled = false;
     bool scalar_block_layout_enabled = false;
     bool uniform_buffer_standard_layout_enabled = false;
@@ -15221,6 +15417,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
         robust_requested = f.robustBufferAccess == VK_TRUE;
         pipeline_stats_requested = f.pipelineStatisticsQuery == VK_TRUE;
+        inherited_queries_requested = f.inheritedQueries == VK_TRUE;
+        occlusion_query_precise_requested =
+            f.occlusionQueryPrecise == VK_TRUE;
         fragment_stores_enabled = f.fragmentStoresAndAtomics == VK_TRUE;
         capture_raster_features(f);
         // The optional core features that are executed: dynamic indexing of
@@ -15232,6 +15431,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.shaderStorageImageArrayDynamicIndexing = VK_FALSE;
         f.occlusionQueryPrecise = VK_FALSE;
         f.pipelineStatisticsQuery = VK_FALSE;
+        f.inheritedQueries = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
         f.shaderInt64 = VK_FALSE;
         f.shaderInt16 = VK_FALSE;
@@ -15280,6 +15480,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     allowed_features.robustBufferAccess == VK_TRUE;
                 pipeline_stats_requested =
                     allowed_features.pipelineStatisticsQuery == VK_TRUE;
+                inherited_queries_requested =
+                    allowed_features.inheritedQueries == VK_TRUE;
+                occlusion_query_precise_requested =
+                    allowed_features.occlusionQueryPrecise == VK_TRUE;
                 fragment_stores_enabled =
                     allowed_features.fragmentStoresAndAtomics == VK_TRUE;
                 capture_raster_features(allowed_features);
@@ -15292,6 +15496,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     VK_FALSE;
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
                 allowed_features.pipelineStatisticsQuery = VK_FALSE;
+                allowed_features.inheritedQueries = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
                 allowed_features.shaderInt64 = VK_FALSE;
                 allowed_features.shaderInt16 = VK_FALSE;
@@ -15839,6 +16044,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->descriptor_binding_inline_uniform_block_update_after_bind =
         inline_block_uab_requested;
     dev->pipeline_statistics = pipeline_stats_requested;
+    dev->inherited_queries = inherited_queries_requested;
+    dev->occlusion_query_precise = occlusion_query_precise_requested;
     (void)fragment_stores_enabled;
     dev->scalar_block_layout = scalar_block_layout_enabled;
     dev->uniform_buffer_standard_layout =
@@ -22879,6 +23086,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->inherited_view_mask = 0;
         cb->inherited_occlusion_query = false;
         cb->inherited_query_flags = 0;
+        cb->inherited_pipeline_statistics = 0;
         cb->inherited_conditional_rendering = false;
         cb->secondary_drew = false;
         cb->active_render_area = VkRect2D{};
@@ -22992,6 +23200,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     uint32_t inherited_view_mask = 0;
     bool inherited_occlusion_query = false;
     VkQueryControlFlags inherited_query_flags = 0;
+    VkQueryPipelineStatisticFlags inherited_pipeline_statistics = 0;
     bool inherited_conditional = false;
     if (cb->is_secondary) {
         if (!pBeginInfo ||
@@ -23007,24 +23216,57 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
         }
         const VkCommandBufferInheritanceInfo* ih =
             pBeginInfo->pInheritanceInfo;
-        if ((ih->queryFlags &
-             ~VK_QUERY_CONTROL_PRECISE_BIT) != 0 ||
-            (ih->occlusionQueryEnable == VK_FALSE &&
-             (ih->queryFlags != 0 || ih->pipelineStatistics != 0))) {
+        const bool occ_enable = ih->occlusionQueryEnable != VK_FALSE;
+        const bool occ_precise =
+            cb->device->occlusion_query_precise;
+        // Vulkan 1.0 inheritedQueries feature gating:
+        //  * VUID-VkCommandBufferInheritanceInfo-occlusionQueryEnable-00056
+        //  * VUID-VkCommandBufferInheritanceInfo-queryFlags-02788
+        //  * VUID-vkBeginCommandBuffer-commandBuffer-00052 (queryFlags
+        //    PRECISE requires occlusionQueryEnable and occlusionQueryPrecise)
+        if (!cb->device->inherited_queries &&
+            (occ_enable || ih->queryFlags != 0)) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary occlusionQueryEnable="
+                      "%d/queryFlags 0x%x require the inheritedQueries "
+                      "feature to be enabled at device creation",
+                      occ_enable ? 1 : 0,
+                      static_cast<unsigned>(ih->queryFlags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (ih->queryFlags & ~VK_QUERY_CONTROL_PRECISE_BIT) {
             ICD_ERROR("vkBeginCommandBuffer: unsupported secondary query "
-                      "inheritance flags 0x%x or pipelineStatistics 0x%x",
-                      static_cast<unsigned>(ih->queryFlags),
+                      "inheritance queryFlags 0x%x",
+                      static_cast<unsigned>(ih->queryFlags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((ih->queryFlags & VK_QUERY_CONTROL_PRECISE_BIT) != 0 &&
+            (!occ_enable || !occ_precise)) {
+            ICD_ERROR("vkBeginCommandBuffer: inherited queryFlags PRECISE "
+                      "requires occlusionQueryEnable=VK_TRUE and the "
+                      "occlusionQueryPrecise feature (enable=%d precise=%d)",
+                      occ_enable ? 1 : 0, occ_precise ? 1 : 0);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        // pipelineStatistics is gated by pipelineStatisticsQuery (current
+        // spec VUIDs -00058 and -02789), not by inheritedQueries.
+        if (ih->pipelineStatistics != 0 &&
+            !cb->device->pipeline_statistics) {
+            ICD_ERROR("vkBeginCommandBuffer: secondary pipelineStatistics "
+                      "0x%x requires the pipelineStatisticsQuery feature",
                       static_cast<unsigned>(ih->pipelineStatistics));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (ih->pipelineStatistics != 0) {
-            ICD_ERROR("vkBeginCommandBuffer: pipeline-statistics query "
-                      "inheritance is not supported");
+        if ((ih->pipelineStatistics &
+             ~static_cast<VkQueryPipelineStatisticFlags>(
+                 kPipelineStatisticAllMask)) != 0) {
+            ICD_ERROR("vkBeginCommandBuffer: unsupported secondary "
+                      "pipelineStatistics flags 0x%x",
+                      static_cast<unsigned>(ih->pipelineStatistics));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        inherited_occlusion_query =
-            ih->occlusionQueryEnable != VK_FALSE;
+        inherited_occlusion_query = occ_enable;
         inherited_query_flags = ih->queryFlags;
+        inherited_pipeline_statistics = ih->pipelineStatistics;
         inherited_rp =
             reinterpret_cast<VkRenderPass_T*>(ih->renderPass);
         if (inherited_rp) {
@@ -23302,6 +23544,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->inherited_view_mask = inherited_view_mask;
     cb->inherited_occlusion_query = inherited_occlusion_query;
     cb->inherited_query_flags = inherited_query_flags;
+    cb->inherited_pipeline_statistics = inherited_pipeline_statistics;
     cb->inherited_conditional_rendering = inherited_conditional;
     cb->secondary_drew = false;
     cb->active_render_area = VkRect2D{};
@@ -23469,6 +23712,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->inherited_view_mask = 0;
     cb->inherited_occlusion_query = false;
     cb->inherited_query_flags = 0;
+    cb->inherited_pipeline_statistics = 0;
     cb->inherited_conditional_rendering = false;
     cb->secondary_drew = false;
     cb->active_color_views.clear();
@@ -23579,6 +23823,22 @@ bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
         ICD_ERROR("%s: secondary command buffers support only graphics-state "
                   "binds and draws inside an inherited render pass or "
                   "dynamic-rendering inheritance", what);
+        return true;
+    }
+    return false;
+}
+
+// Query-pool reset/copy commands have render-pass scope Outside.  They may
+// be recorded in a primary command buffer or in a non-rendering secondary
+// command buffer (executed outside a render pass), but not in a secondary
+// recorded with RENDER_PASS_CONTINUE / inherited render-pass or dynamic
+// rendering state.
+bool reject_secondary_inside_render_pass(VkCommandBuffer cb,
+                                         const char* what) {
+    VkCommandBuffer_T* c = cb;
+    if (c && c->is_secondary && !c->inherited_non_rendering) {
+        ICD_ERROR("%s: this outside-render-pass command cannot be recorded in "
+                  "a render-pass secondary command buffer", what);
         return true;
     }
     return false;
@@ -26290,10 +26550,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
             return false;
         }
         for (const Cmd& sc : sec->cmds) {
+            if (sc.kind == Cmd::Kind::BeginQuery ||
+                sc.kind == Cmd::Kind::EndQuery ||
+                sc.kind == Cmd::Kind::WriteTimestamp) {
+                continue;
+            }
             if (sc.kind != Cmd::Kind::Draw) {
                 ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
                           "command buffer %u contains a command outside the "
-                          "bounded draw-only subset", i);
+                          "bounded draw/query subset", i);
                 return false;
             }
             if (!sc.dynamic_rendering || sc.render_pass != nullptr ||
@@ -26340,25 +26605,101 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                       "not executable (begin/end recording first)", i);
             return;
         }
-        // P1 query/conditional inheritance: the secondary's declared
-        // inheritance must exactly match the primary recording context.
-        if (sec->inherited_occlusion_query !=
-            (cb->active_query_pool != nullptr)) {
+        // inheritedQueries feature and query/conditional inheritance.
+        // VUID-vkCmdExecuteCommands-commandBuffer-00101: without the
+        // inheritedQueries feature the primary must not have any active
+        // query when executing secondaries.
+        if (cb->active_query_pool && !cb->device->inherited_queries) {
             ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "occlusionQueryEnable=%d does not match the primary "
-                      "active-query state (%d)", i,
-                      sec->inherited_occlusion_query ? 1 : 0,
-                      cb->active_query_pool ? 1 : 0);
+                      "cannot be executed while a primary query is active "
+                      "because the inheritedQueries feature is not enabled",
+                      i);
             return;
         }
-        if (sec->inherited_occlusion_query &&
-            sec->inherited_query_flags != cb->active_query_flags) {
-            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "inherited queryFlags 0x%x do not match the active "
-                      "query flags 0x%x", i,
-                      static_cast<unsigned>(sec->inherited_query_flags),
-                      static_cast<unsigned>(cb->active_query_flags));
-            return;
+        if (cb->active_query_pool) {
+            VkQueryPool_T* aq = cb->active_query_pool;
+            if (aq->type == VK_QUERY_TYPE_OCCLUSION) {
+                // VUID-vkCmdExecuteCommands-pCommandBuffers-00102/00103:
+                // occlusionQueryEnable must be VK_TRUE and every active
+                // query flag bit must be enabled by the secondary's
+                // conservative inheritance mask.
+                if (!sec->inherited_occlusion_query) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u occlusionQueryEnable=VK_FALSE while "
+                              "an occlusion query is active in the primary",
+                              i);
+                    return;
+                }
+                if ((cb->active_query_flags &
+                     ~sec->inherited_query_flags) != 0) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u inherited queryFlags 0x%x do not "
+                              "include active occlusion query flags 0x%x",
+                              i,
+                              static_cast<unsigned>(
+                                  sec->inherited_query_flags),
+                              static_cast<unsigned>(cb->active_query_flags));
+                    return;
+                }
+            } else if (aq->type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+                // VUID-vkCmdExecuteCommands-pCommandBuffers-00104: every
+                // statistic counted by the active pool must be enabled by
+                // the secondary's conservative inheritance mask.
+                if ((aq->statistics &
+                     ~sec->inherited_pipeline_statistics) != 0) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u inherited pipelineStatistics 0x%x "
+                              "do not include active query statistics 0x%x",
+                              i,
+                              static_cast<unsigned>(
+                                  sec->inherited_pipeline_statistics),
+                              static_cast<unsigned>(aq->statistics));
+                    return;
+                }
+            } else {
+                ICD_ERROR("vkCmdExecuteCommands: primary active query type "
+                          "%d is not inheritable",
+                          static_cast<int>(aq->type));
+                return;
+            }
+            // VUID-vkCmdExecuteCommands-pCommandBuffers-00105 forbids the
+            // secondary from beginning a query type active in the primary.
+            // This bounded execution engine also supports only one active
+            // query at a time, so any secondary-local query begin across an
+            // active primary query is rejected loudly (including a different
+            // query type, which is a documented bounded-scope gap).
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::BeginQuery) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u begins a query while the primary "
+                              "has an active query%s", i,
+                              (sc.query_pool &&
+                               sc.query_pool->type == aq->type)
+                                  ? " of the same type (invalid query "
+                                    "inheritance)"
+                                  : " (overlapping active queries are "
+                                    "outside the bounded single-query "
+                                    "execution path)");
+                    return;
+                }
+                if (sc.kind == Cmd::Kind::ResetQueryPool &&
+                    sc.query_pool == aq) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u resets the query pool with the "
+                              "active primary query", i);
+                    return;
+                }
+                if (sc.kind == Cmd::Kind::CopyQueryPoolResults &&
+                    sc.query_pool == aq &&
+                    cb->active_query_index >= sc.query_index &&
+                    cb->active_query_index <
+                        sc.query_index + sc.query_count) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u copies the active primary query",
+                              i);
+                    return;
+                }
+            }
         }
         if (sec->inherited_conditional_rendering !=
             (cb->active_conditional != false)) {
@@ -26380,10 +26721,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
             for (const Cmd& sc : sec->cmds) {
                 if (sc.kind != Cmd::Kind::Barrier &&
                     sc.kind != Cmd::Kind::SetEvent &&
-                    sc.kind != Cmd::Kind::ResetEvent) {
+                    sc.kind != Cmd::Kind::ResetEvent &&
+                    sc.kind != Cmd::Kind::BeginQuery &&
+                    sc.kind != Cmd::Kind::EndQuery &&
+                    sc.kind != Cmd::Kind::WriteTimestamp &&
+                    sc.kind != Cmd::Kind::ResetQueryPool &&
+                    sc.kind != Cmd::Kind::CopyQueryPoolResults) {
                     ICD_ERROR("vkCmdExecuteCommands: non-rendering secondary "
                               "command buffer %u contains a command outside "
-                              "the synchronization subset", i);
+                              "the synchronization/query subset", i);
                     return;
                 }
             }
@@ -26413,10 +26759,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 return;
             }
             for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::BeginQuery ||
+                    sc.kind == Cmd::Kind::EndQuery ||
+                    sc.kind == Cmd::Kind::WriteTimestamp) {
+                    continue;
+                }
                 if (sc.kind != Cmd::Kind::Draw) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
                               "%u contains a command outside the bounded "
-                              "draw-only subset", i);
+                              "draw/query subset", i);
                     return;
                 }
                 if (sc.render_pass != cb->active_render_pass ||
@@ -30034,7 +30385,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
     uint32_t queryCount) {
     if (!check_recording(commandBuffer, "vkCmdResetQueryPool")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdResetQueryPool")) return;
+    if (reject_secondary_inside_render_pass(commandBuffer, "vkCmdResetQueryPool")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdResetQueryPool: invalid query pool");
@@ -30075,7 +30426,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
             .u64("queryPool", reinterpret_cast<uintptr_t>(queryPool))
             .num("query", query));
     if (!check_recording(commandBuffer, "vkCmdWriteTimestamp")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdWriteTimestamp")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdWriteTimestamp: invalid query pool");
@@ -30115,13 +30465,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
 // G6.9b occlusion and core pipeline-statistics queries. Only occlusion and
 // pipeline-statistics pools can be begun/ended; timestamp pools use
 // vkCmdWriteTimestamp. Begin/end may be recorded inside a render
-// pass/dynamic rendering or outside, but a query cannot span that boundary,
-// be nested, or overlap another active query.
+// pass/dynamic rendering, outside, or in primary/secondary command buffers,
+// but a query cannot span a render-pass boundary, be nested, or overlap
+// another active query. Secondary command buffers inherit a primary active
+// query at execution time; local secondary queries must begin and end in the
+// same secondary.
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
     VkQueryControlFlags flags) {
     if (!check_recording(commandBuffer, "vkCmdBeginQuery")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdBeginQuery")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdBeginQuery: invalid query pool");
@@ -30160,16 +30512,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     commandBuffer->active_query_pool = q;
     commandBuffer->active_query_index = query;
     commandBuffer->active_query_flags = flags;
-    commandBuffer->active_query_scope =
-        commandBuffer->active_render_pass
-            ? 1
-            : (commandBuffer->active_dynamic_rendering ? 2 : 0);
+    if (commandBuffer->is_secondary) {
+        commandBuffer->active_query_scope =
+            commandBuffer->inherited_render_pass
+                ? 1
+                : (commandBuffer->inherited_dynamic_rendering ? 2 : 0);
+    } else {
+        commandBuffer->active_query_scope =
+            commandBuffer->active_render_pass
+                ? 1
+                : (commandBuffer->active_dynamic_rendering ? 2 : 0);
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
     if (!check_recording(commandBuffer, "vkCmdEndQuery")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdEndQuery")) return;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdEndQuery: invalid query pool");
@@ -30331,7 +30689,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
     uint32_t firstQuery, uint32_t queryCount, VkBuffer dstBuffer,
     VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
     if (!check_recording(commandBuffer, "vkCmdCopyQueryPoolResults")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyQueryPoolResults")) return;
+    if (reject_secondary_inside_render_pass(commandBuffer,
+                                            "vkCmdCopyQueryPoolResults"))
+        return;
     VkCommandBuffer_T* cb = commandBuffer;
     VkDevice_T* dev = cb->device;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);

@@ -83,6 +83,7 @@ struct GfxContext {
     VkResult create_device(VkDevice* out_device, VkQueue* out_queue) {
         VkPhysicalDeviceFeatures feat{};
         feat.occlusionQueryPrecise = VK_TRUE;
+        feat.inheritedQueries = VK_TRUE;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;

@@ -93,6 +93,7 @@ struct GfxContext {
         VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
         VkPhysicalDeviceFeatures feat{};
         feat.occlusionQueryPrecise = VK_TRUE;
+        feat.inheritedQueries = VK_TRUE;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
