@@ -23416,6 +23416,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(
     vkCmdResolveImage2(commandBuffer, pResolveImageInfo);
 }
 
+namespace {
+// Vulkan queue-family ownership transfer rules: a barrier transfers
+// ownership only when src and dst differ and at least one is not
+// VK_QUEUE_FAMILY_IGNORED.  Equal non-ignored indices (including 0 == 0)
+// are treated as a same-family no-op, not a transfer.
+bool queue_family_ownership_transfer(uint32_t src, uint32_t dst) {
+    return src != dst &&
+           (src != VK_QUEUE_FAMILY_IGNORED ||
+            dst != VK_QUEUE_FAMILY_IGNORED);
+}
+}  // namespace
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask,
     VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags,
@@ -23461,8 +23473,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       i);
             return;
         }
-        if (b.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
-            b.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+        if (queue_family_ownership_transfer(b.srcQueueFamilyIndex,
+                                            b.dstQueueFamilyIndex)) {
             ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
                       "are not supported");
             return;
@@ -23486,8 +23498,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       i);
             return;
         }
-        if (ib.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
-            ib.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+        if (queue_family_ownership_transfer(ib.srcQueueFamilyIndex,
+                                            ib.dstQueueFamilyIndex)) {
             ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
                       "are not supported");
             return;
@@ -23581,8 +23593,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                       i);
             return;
         }
-        if (b.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
-            b.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+        if (queue_family_ownership_transfer(b.srcQueueFamilyIndex,
+                                            b.dstQueueFamilyIndex)) {
             ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
                       "are not supported");
             return;
@@ -23607,8 +23619,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                       i);
             return;
         }
-        if (ib.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
-            ib.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+        if (queue_family_ownership_transfer(ib.srcQueueFamilyIndex,
+                                            ib.dstQueueFamilyIndex)) {
             ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
                       "are not supported");
             return;

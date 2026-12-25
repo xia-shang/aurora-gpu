@@ -7180,9 +7180,10 @@ private:
                 case OpBitwiseAnd: iop = "and"; break;
                 case OpBitwiseOr: iop = "or"; break;
                 case OpBitwiseXor: iop = "xor"; break;
-                case OpUDiv: case OpSDiv: case OpUMod: case OpSRem: {
+                case OpUDiv: case OpSDiv: case OpUMod: case OpSRem:
+                case OpSMod: {
                     const bool signed_op =
-                        op == OpSDiv || op == OpSRem;
+                        op == OpSDiv || op == OpSRem || op == OpSMod;
                     const char* ext = signed_op ? "sext" : "zext";
                     const std::string a64 = tmp_expr(
                         std::string(ext) + " i32 " + a.text + " to i64");
@@ -7194,6 +7195,47 @@ private:
                         : (signed_op ? "srem" : "urem");
                     const std::string r64 = tmp_expr(
                         std::string(iop64) + " i64 " + a64 + ", " + b64);
+                    if (op == OpSMod) {
+                        // AISA REM64 truncates toward zero (sign of dividend,
+                        // like C OpSRem).  OpSMod has the sign of the divisor,
+                        // so adjust a non-zero remainder when the operand
+                        // signs differ (mirrors the 64-bit OpSMod path above).
+                        const std::string sx = tmp_expr(
+                            "xor i64 " + a64 + ", " + b64);
+                        const std::string diff = tmp_expr(
+                            "icmp slt i64 " + sx + ", 0");
+                        const std::string nz = tmp_expr(
+                            "icmp ne i64 " + r64 + ", 0");
+                        const std::string addend = tmp_expr(
+                            "select i1 " + diff + ", i64 " + b64 +
+                            ", i64 0");
+                        const std::string adj = tmp_expr(
+                            "add i64 " + r64 + ", " + addend);
+                        const std::string res = tmp_expr(
+                            "select i1 " + nz + ", i64 " + adj +
+                            ", i64 " + r64);
+                        std::string text =
+                            tmp_expr("trunc i64 " + res + " to i32");
+                        if (t->kind == Type::Int && t->width < 32) {
+                            const uint32_t width = t->width;
+                            const std::string shift =
+                                std::to_string(32 - width);
+                            const std::string sh =
+                                tmp_expr("shl i32 " + text + ", " + shift);
+                            if (t->is_signed)
+                                text = tmp_expr("ashr i32 " + sh + ", " +
+                                                shift);
+                            else
+                                text = tmp_expr("lshr i32 " + sh + ", " +
+                                                shift);
+                        }
+                        Emitted e;
+                        e.ty = "i32";
+                        e.uniform = a.uniform && b.uniform;
+                        e.text = text;
+                        *out = e;
+                        return true;
+                    }
                     const std::string r32 =
                         tmp_expr("trunc i64 " + r64 + " to i32");
                     Emitted e;
@@ -7203,10 +7245,9 @@ private:
                     *out = e;
                     return true;
                 }
-                case OpSMod: case OpFRem:
-                    return fail(error, "integer signed-modulo/float "
-                                       "remainder has no AISA v1 instruction; "
-                                       "rewrite the shader");
+                case OpFRem:
+                    return fail(error, "float remainder has no AISA v1 "
+                                       "instruction; rewrite the shader");
                 default:
                     return fail(error, "unsupported arithmetic opcode " +
                                            std::to_string(op));

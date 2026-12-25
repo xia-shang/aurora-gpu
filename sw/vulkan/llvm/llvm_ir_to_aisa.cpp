@@ -4622,8 +4622,17 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     phi.ty = ty;
     const int nregs = (ty == "i64" || ty == "ptr") ? 2 : 1;
     phi.nregs = nregs;
-    phi.reg = alloc_regs(nregs);
-    if (phi.reg < 0) return false;
+    if (ty == "i1") {
+        // Boolean phis live in predicate registers like every other i1
+        // value; using a GPR here makes select/br consumers reject them as
+        // "predicate used as a register operand" (and edges reject Pred
+        // incoming values).
+        phi.reg = alloc_pred();
+        if (phi.reg < 0) return false;
+    } else {
+        phi.reg = alloc_regs(nregs);
+        if (phi.reg < 0) return false;
+    }
     size_t pos = first_bracket;
     while (pos < rest.size()) {
         const size_t open = rest.find('[', pos);
@@ -4644,6 +4653,8 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     if (ty == "ptr") {
         vals_[lhs] = Val{Val::Ptr, "ptr", phi.reg, nregs, 0, 0, 0,
                          Val::Space::Physical};
+    } else if (ty == "i1") {
+        vals_[lhs] = Val{Val::Pred, "i1", phi.reg, nregs, 0, 0, 0};
     } else {
         vals_[lhs] = Val{Val::Reg, ty, phi.reg, nregs, 0, 0, 0};
     }
@@ -5530,6 +5541,28 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
                                 static_cast<uint64_t>(v.const_offset));
                 b_.emit(aisa::make_alu(aisa::alu::IADD64, phi.reg, phi.reg,
                                        kImplScratch0, aisa::TYP_U32));
+            }
+        } else if (phi.ty == "i1") {
+            auto r2p = [&](int src_reg) {
+                aisa::Instr inst;
+                inst.cls = aisa::CLS_MISC;
+                inst.op = aisa::misc::R2P;
+                inst.rd = static_cast<uint8_t>(phi.reg);
+                inst.ra = static_cast<uint8_t>(src_reg);
+                b_.emit(inst);
+            };
+            if (v.kind == Val::Pred) {
+                if (v.reg != phi.reg) {
+                    b_.emit(aisa::make_p2r(kScratchA, v.reg));
+                    r2p(kScratchA);
+                }
+            } else if (v.kind == Val::ImmInt) {
+                materialize_int(kScratchA, v.imm != 0 ? 1 : 0);
+                r2p(kScratchA);
+            } else if (v.kind == Val::Reg) {
+                r2p(v.reg);
+            } else {
+                return fail("LLVM backend: unsupported i1 phi operand");
             }
         } else {
             int sr = -1;

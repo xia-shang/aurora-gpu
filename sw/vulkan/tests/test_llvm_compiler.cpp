@@ -2568,6 +2568,189 @@ std::vector<uint8_t> atomic_isub_spirv() {
     return bytes;
 }
 
+// Hand-built SPIR-V module for 32-bit OpSMod: v[2] = OpSMod(v[0], v[1]).
+// GLSL % on signed ints emits OpSMod for both 32- and 64-bit widths; the
+// 32-bit path lowers via i64 srem + sign correction rather than rejecting.
+std::vector<uint8_t> smod32_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 20u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 12, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
+    ins(16, {12, 17, 1, 1, 1});         // OpExecutionMode LocalSize 1 1 1
+    ins(71, {4, 6, 4});                 // OpDecorate %arr ArrayStride 4
+    ins(72, {5, 0, 35, 0});             // OpMemberDecorate %block 0 Offset 0
+    ins(71, {11, 34, 0});               // OpDecorate %buf DescriptorSet 0
+    ins(71, {11, 33, 0});               // OpDecorate %buf Binding 0
+    ins(19, {1});                       // OpTypeVoid %void
+    ins(33, {2, 1});                    // OpTypeFunction %fn %void
+    ins(21, {3, 32, 1});                // OpTypeInt %int 32 1 (signed)
+    ins(29, {4, 3});                    // OpTypeRuntimeArray %arr %int
+    ins(30, {5, 4});                    // OpTypeStruct %block %arr
+    ins(32, {6, 12, 5});                // OpTypePointer %ptr_block ...
+    ins(32, {7, 12, 3});                // OpTypePointer %ptr_int ...
+    ins(43, {3, 8, 0});                 // OpConstant %int 0
+    ins(43, {3, 9, 1});                 // OpConstant %int 1
+    ins(43, {3, 10, 2});                // OpConstant %int 2
+    ins(59, {6, 11, 12});               // OpVariable %buf StorageBuffer
+    ins(54, {1, 12, 0, 2});             // OpFunction %main
+    ins(248, {13});                     // OpLabel
+    ins(65, {7, 14, 11, 8, 8});         // %p0 = &v[0]
+    ins(61, {3, 15, 14});               // %a = load %p0
+    ins(65, {7, 16, 11, 8, 9});         // %p1 = &v[1]
+    ins(61, {3, 17, 16});               // %b = load %p1
+    ins(65, {7, 18, 11, 8, 10});        // %p2 = &v[2]
+    ins(139, {3, 19, 15, 17});          // OpSMod %r = %a, %b
+    ins(62, {18, 19});                  // store %p2, %r
+    ins(253, {});                       // OpReturn
+    ins(56, {});                        // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_smod32() {
+    const std::vector<uint8_t> blob = smod32_spirv();
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("smod32.before.ll", lr.spirv_ir);
+    maybe_dump("smod32.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("OpSMod i32: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.spirv_ir.find("srem i64") != std::string::npos,
+          "OpSMod i32 lowers through bounded 64-bit srem");
+    CHECK(lr.spirv_ir.find("icmp slt i64") != std::string::npos,
+          "OpSMod i32 emits sign-difference correction");
+    bool saw_rem64 = false;
+    for (uint64_t word : lr.result.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls == aurora::aisa::CLS_SYS &&
+            in.op_base() == aurora::aisa::sys::WIDE64 &&
+            static_cast<uint8_t>(in.rc & 0x0F) ==
+                aurora::aisa::sys::WIDE_REM)
+            saw_rem64 = true;
+    }
+    CHECK(saw_rem64, "OpSMod i32 emits REM64");
+
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(64, 16, &err);
+    CHECK(buf != 0, "OpSMod i32 buffer allocation");
+    if (!buf) return;
+    aurora::Kernel k;
+    k.code = lr.result.code;
+    k.entry_pc = lr.result.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = 0;
+    k.num_gprs = lr.result.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = 1;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset, buf);
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset + 8, 64);
+    auto backend = aurora::make_ref_backend();
+    struct Case {
+        int32_t a;
+        int32_t b;
+        int32_t want;
+    };
+    const Case cases[] = {
+        {7, 3, 1},         {-7, 3, 2},         {7, -3, -2},
+        {-7, -3, -1},      {-6, 3, 0},         {6, -3, 0},
+        {0, -3, 0},        {7, 7, 0},          {-7, -7, 0},
+        {1, 3, 1},         {-1, 3, 2},         {1, -3, -2},
+        {-1, -3, -1},      {INT32_MIN, 3, 1},  {INT32_MIN, -3, -2},
+        {INT32_MAX, -3, -2},
+    };
+    int bad = 0;
+    for (const Case& c : cases) {
+        int32_t init[3] = {c.a, c.b, 0};
+        CHECK(mem.write(buf, init, sizeof init, &err),
+              "OpSMod i32 buffer init");
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        int32_t got[3] = {0, 0, 0};
+        CHECK(mem.read(buf, got, sizeof got, &err),
+              "OpSMod i32 result read");
+        if (!r.ok || got[2] != c.want) {
+            ++bad;
+            std::fprintf(stderr, "  OpSMod i32: %d %% %d -> %d want %d\n",
+                         c.a, c.b, got[2], c.want);
+        }
+    }
+    CHECK(bad == 0, ("OpSMod i32 mismatches: " + std::to_string(bad)).c_str());
+    if (bad == 0)
+        std::printf("  OpSMod i32: sign-of-divisor remainder exact on %zu "
+                    "cases\n",
+                    sizeof(cases) / sizeof(cases[0]));
+}
+
+void test_i1_phi() {
+    // Boolean phis must live in predicate registers: the render-pass CTS
+    // fragment shaders merge i1 select results through OpPhi and then feed
+    // the phi into select/br.  Exercise both a constant i1 edge and a
+    // predicate edge.
+    const std::string ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  %v = load i32, ptr %p, align 4\n"
+        "  %c = icmp eq i32 %v, 0\n"
+        "  br i1 %c, label %then, label %else\n"
+        "then:\n"
+        "  br label %join\n"
+        "else:\n"
+        "  br label %join\n"
+        "join:\n"
+        "  %q = phi i1 [ true, %then ], [ %c, %else ]\n"
+        "  %r = select i1 %q, i32 7, i32 9\n"
+        "  store i32 %r, ptr %p, align 4\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult br =
+        aurora::llvm_backend::llvm_ir_to_aisa(ir, {}, {}, 0);
+    CHECK(br.ok, ("i1 phi IR: " + br.error).c_str());
+    if (!br.ok) return;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(64, 16, &err);
+    CHECK(buf != 0, "i1 phi buffer allocation");
+    if (!buf) return;
+    for (uint32_t input : {0u, 1u}) {
+        const uint32_t init = input;
+        CHECK(mem.write(buf, &init, sizeof init, &err), "i1 phi init");
+        aurora::Kernel k;
+        k.code = br.code;
+        k.entry_pc = 0;
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        k.smem_bytes = 0;
+        k.num_gprs = 32;
+        k.launch.grid[0] = 1;
+        k.launch.grid[1] = 1;
+        k.launch.grid[2] = 1;
+        k.launch.block[0] = 1;
+        k.launch.block[1] = 1;
+        k.launch.block[2] = 1;
+        put_u64(k.constants, 256, buf);
+        put_u64(k.constants, 256 + 8, 64);
+        auto backend = aurora::make_ref_backend();
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        uint32_t got = 0;
+        CHECK(mem.read(buf, &got, sizeof got, &err), "i1 phi read");
+        const uint32_t want = input == 0 ? 7u : 9u;
+        CHECK(got == want, ("i1 phi select result for input " +
+                            std::to_string(input)).c_str());
+    }
+}
+
 void test_atomic_isub() {
     const std::vector<uint8_t> blob = atomic_isub_spirv();
     aurora::LlvmCompileResult lr =
@@ -5902,6 +6085,8 @@ int main() {
     test_diagnostics();
     test_atomics();
     test_atomic64_breadth();
+    test_smod32();
+    test_i1_phi();
     test_atomic_isub();
     test_atomic_load_store_extra();
     test_int16_breadth();

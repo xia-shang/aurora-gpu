@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 extern "C" int aurora_icd_live_objects(void);
@@ -321,6 +322,204 @@ bool test_device_and_queries(Ctx& ctx) {
                       "conditional rendering feature without extension "
                       "rejected");
     }
+    return true;
+}
+
+template <typename Fn>
+std::string capture_stderr(Fn&& fn) {
+    std::fflush(stderr);
+    int fds[2];
+    if (pipe(fds) != 0) {
+        fn();
+        return {};
+    }
+    const int saved = dup(fileno(stderr));
+    dup2(fds[1], fileno(stderr));
+    close(fds[1]);
+    fn();
+    std::fflush(stderr);
+    dup2(saved, fileno(stderr));
+    close(saved);
+    std::string out;
+    char buf[256];
+    ssize_t n = 0;
+    while ((n = read(fds[0], buf, sizeof buf)) > 0)
+        out.append(buf, static_cast<size_t>(n));
+    close(fds[0]);
+    return out;
+}
+
+bool test_pipeline_barrier_queue_families(Ctx& ctx) {
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 64;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateBuffer(ctx.device, &bci, nullptr, &buf), VK_SUCCESS,
+                  "barrier test buffer created");
+    if (!buf) return false;
+    VkMemoryRequirements breq{};
+    vkGetBufferMemoryRequirements(ctx.device, buf, &breq);
+    VkImageCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.imageType = VK_IMAGE_TYPE_2D;
+    ici.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ici.extent = {4, 4, 1};
+    ici.mipLevels = 1;
+    ici.arrayLayers = 1;
+    ici.samples = VK_SAMPLE_COUNT_1_BIT;
+    ici.tiling = VK_IMAGE_TILING_LINEAR;
+    ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkImage img = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateImage(ctx.device, &ici, nullptr, &img), VK_SUCCESS,
+                  "barrier test image created");
+    if (!img) {
+        vkDestroyBuffer(ctx.device, buf, nullptr);
+        return false;
+    }
+    VkMemoryRequirements ireq{};
+    vkGetImageMemoryRequirements(ctx.device, img, &ireq);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = breq.size;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory bmem = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateMemory(ctx.device, &mai, nullptr, &bmem),
+                  VK_SUCCESS, "barrier test buffer memory allocated");
+    mai.allocationSize = ireq.size;
+    VkDeviceMemory imem = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateMemory(ctx.device, &mai, nullptr, &imem),
+                  VK_SUCCESS, "barrier test image memory allocated");
+    if (!bmem || !imem) {
+        if (bmem) vkFreeMemory(ctx.device, bmem, nullptr);
+        if (imem) vkFreeMemory(ctx.device, imem, nullptr);
+        vkDestroyImage(ctx.device, img, nullptr);
+        vkDestroyBuffer(ctx.device, buf, nullptr);
+        return false;
+    }
+    EXPECT_RESULT(vkBindBufferMemory(ctx.device, buf, bmem, 0), VK_SUCCESS,
+                  "barrier test buffer bound");
+    EXPECT_RESULT(vkBindImageMemory(ctx.device, img, imem, 0), VK_SUCCESS,
+                  "barrier test image bound");
+
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateCommandPool(ctx.device, &cpci, nullptr, &pool),
+                  VK_SUCCESS, "barrier test command pool");
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &cbai, &cb),
+                  VK_SUCCESS, "barrier test command buffer");
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    EXPECT_RESULT(vkBeginCommandBuffer(cb, &cbbi), VK_SUCCESS,
+                  "barrier test begin");
+
+    struct FamilyCase {
+        uint32_t src;
+        uint32_t dst;
+        bool reject;
+    };
+    const FamilyCase cases[] = {
+        {0, 0, false},
+        {3, 3, false},
+        {VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, false},
+        {0, 1, true},
+        {1, 0, true},
+        {VK_QUEUE_FAMILY_IGNORED, 0, true},
+        {0, VK_QUEUE_FAMILY_IGNORED, true},
+    };
+    auto check_err = [&](const std::string& err, bool expect_reject,
+                         const char* what) {
+        if (expect_reject) {
+            EXPECT(err.find("queue family ownership transfers are not "
+                            "supported") != std::string::npos,
+                   what);
+        } else {
+            EXPECT(err.empty(), what);
+        }
+    };
+    for (const FamilyCase& c : cases) {
+        VkBufferMemoryBarrier bb{};
+        bb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        bb.srcQueueFamilyIndex = c.src;
+        bb.dstQueueFamilyIndex = c.dst;
+        bb.buffer = buf;
+        bb.offset = 0;
+        bb.size = VK_WHOLE_SIZE;
+        VkImageMemoryBarrier ib{};
+        ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib.srcQueueFamilyIndex = c.src;
+        ib.dstQueueFamilyIndex = c.dst;
+        ib.image = img;
+        ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        std::string err = capture_stderr([&] {
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 1, &bb, 0, nullptr);
+        });
+        check_err(err, c.reject,
+                  "vkCmdPipelineBarrier buffer barrier queue-family rule");
+        err = capture_stderr([&] {
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &ib);
+        });
+        check_err(err, c.reject,
+                  "vkCmdPipelineBarrier image barrier queue-family rule");
+
+        VkBufferMemoryBarrier2 bb2{};
+        bb2.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+        bb2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        bb2.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+        bb2.srcQueueFamilyIndex = c.src;
+        bb2.dstQueueFamilyIndex = c.dst;
+        bb2.buffer = buf;
+        bb2.offset = 0;
+        bb2.size = VK_WHOLE_SIZE;
+        VkImageMemoryBarrier2 ib2{};
+        ib2.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ib2.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        ib2.dstStageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT;
+        ib2.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ib2.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ib2.srcQueueFamilyIndex = c.src;
+        ib2.dstQueueFamilyIndex = c.dst;
+        ib2.image = img;
+        ib2.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.bufferMemoryBarrierCount = 1;
+        dep.pBufferMemoryBarriers = &bb2;
+        err = capture_stderr([&] { vkCmdPipelineBarrier2(cb, &dep); });
+        check_err(err, c.reject,
+                  "vkCmdPipelineBarrier2 buffer barrier queue-family rule");
+        dep.bufferMemoryBarrierCount = 0;
+        dep.pBufferMemoryBarriers = nullptr;
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &ib2;
+        err = capture_stderr([&] { vkCmdPipelineBarrier2(cb, &dep); });
+        check_err(err, c.reject,
+                  "vkCmdPipelineBarrier2 image barrier queue-family rule");
+    }
+    vkEndCommandBuffer(cb);
+    vkDestroyCommandPool(ctx.device, pool, nullptr);
+    vkDestroyImage(ctx.device, img, nullptr);
+    vkDestroyBuffer(ctx.device, buf, nullptr);
+    vkFreeMemory(ctx.device, imem, nullptr);
+    vkFreeMemory(ctx.device, bmem, nullptr);
     return true;
 }
 
@@ -1774,6 +1973,7 @@ int main() {
     bool ok = true;
     ok = test_device_and_queries(ctx) && ok;
     ok = test_buffer_image_sampler(ctx) && ok;
+    ok = test_pipeline_barrier_queue_families(ctx) && ok;
     ok = test_layout_descriptors(ctx) && ok;
     ok = test_pipelines(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
