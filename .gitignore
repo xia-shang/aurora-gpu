@@ -26,6 +26,9 @@ thirdparty/gem5/**/*.pyc
 # Local agent worktrees and environment artifacts
 .agents/
 
+# Stable normalized source-root symlink used by the sccache launcher.
+.aurora-root
+
 # Local build logs and captured test outputs (no .log/.out files are tracked)
 *.log
 *.out

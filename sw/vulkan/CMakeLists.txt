@@ -32,7 +32,9 @@ if(NOT DEFINED AURORA_NO_SCCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE
   endif()
 endif()
 if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+  # Release matches the scripts/release_gate build and keeps sccache keys
+  # consistent across main/worktree CMake builds.
+  set(CMAKE_BUILD_TYPE Release)
 endif()
 
 set(AURORA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")

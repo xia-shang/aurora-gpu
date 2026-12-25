@@ -279,7 +279,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1272 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1273 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -398,7 +398,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1272-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1273-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |

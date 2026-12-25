@@ -1093,6 +1093,13 @@ RTL_SOURCES+=("$ROOT/hw/rtl/l2_state_array.sv")
 # output after several minutes); -O0 emits it quickly and only changes build
 # time, not behaviour. Override with VERILATOR_OPT=-O1 to reproduce.
 VERILATOR_OPT="${VERILATOR_OPT:--O0}"
+# Cache generated Verilator C++ objects through the path-normalized sccache
+# wrapper when available. The wrapper hashes generated headers as extra
+# inputs whenever a PCH include is present, keeping cache reuse safe across
+# worktrees while avoiding the uncompressed PCH cache limitation.
+if [[ -z "${OBJCACHE:-}" && -x "$ROOT/scripts/sccache-wrapper.sh" && -x /usr/bin/sccache ]]; then
+  export OBJCACHE="$ROOT/scripts/sccache-wrapper.sh"
+fi
 verilator --cc --exe --build "$VERILATOR_OPT" -j "$JOBS" \
   --output-split "$OUTPUT_SPLIT" --output-split-cfuncs "$OUTPUT_SPLIT" \
   -CFLAGS "$CFLAGS_OPT" \

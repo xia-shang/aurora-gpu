@@ -276,7 +276,7 @@ Requirements and limits:
 * Vulkan headers are host-discovered, `glslangValidator` is external, the
   Vulkan loader/demos stay on CMake, and gem5 is never built by Bazel.
 
-## Optional sccache for Vulkan C/C++
+## Build cache (sccache, Verilator, worktrees)
 
 When `sccache` is installed, the Vulkan CMake build enables it automatically
 through `scripts/sccache-wrapper.sh` (cache under `.tools/sccache`):
@@ -287,7 +287,23 @@ cmake --build build/vulkan -j
 ```
 
 Set `AURORA_NO_SCCACHE=1` or an explicit `CMAKE_*_COMPILER_LAUNCHER` to opt
-out. A clean rebuild with a warm cache takes seconds (`sccache --show-stats`).
-The Verilator C++ flow is intentionally not wrapped: Verilator 5.032 uses a
-precompiled header (`-x c++-header`) that sccache does not support; the
-generated-model build keeps using plain `g++`.
+out. The wrapper canonicalizes absolute source/include/build paths under the
+worktree to the stable `.aurora-root/...` spelling (backed by ignored
+`.aurora-root` symlinks in the worktree and build directories), so a content
+identical compile in another git worktree or build directory shares the same
+sccache entry instead of missing on path differences. The default Vulkan CMake
+build type is `Release`, matching the release-gate builds and keeping cache
+keys consistent. A clean rebuild with a warm cache takes seconds
+(`sccache --show-stats`).
+
+The Verilator C++ flow uses the same wrapper through `OBJCACHE` in
+`scripts/build_sim.sh`. GCC PCH output itself is non-cacheable in sccache, but
+the generated C++ objects are cached: the wrapper exposes the textual
+`*.pch.h.fast` / `*.pch.h.slow` names for sccache's preprocessor scan and adds
+all generated `*.h` files to `SCCACHE_EXTRAFILES`, so any generated header
+change invalidates cached objects rather than reusing a stale PCH-dependent
+object. Identical RTL builds in separate worktrees therefore hit the shared
+object cache after the first build. Reuse the shared toolchain with a worktree
+symlink (`ln -s /path/to/main/.tools .tools`). `sbt` keeps its dependency
+resolution caches in `.tools` (Ivy/Coursier/SBT boot), while Zinc incremental
+class analysis remains per-worktree because it is path- and branch-specific.
