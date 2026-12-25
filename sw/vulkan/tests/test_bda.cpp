@@ -978,6 +978,70 @@ bool test_graph_breadth(Ctx& ctx) {
     return true;
 }
 
+bool test_rowmajor_shader(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/bda_rowmajor.spv");
+    EXPECT(!spv.empty(), "bda_rowmajor.spv present");
+    if (spv.empty()) return false;
+    BreadthState s;
+    if (!setup_simple_state(ctx, &s, spv, 128, 256)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    if (!make_buffer(ctx, 256, 0, true, &s.node)) {
+        destroy_state(ctx, &s);
+        return false;
+    }
+    // Node: tag=7, row-major e at 16 (stride 16), row-major mat2x3 m at 48.
+    put_u32(s.node.mapped, 0, 7);
+    put_f32(s.node.mapped, 16, 11.0f);
+    put_f32(s.node.mapped, 32, 22.0f);
+    put_f32(s.node.mapped, 20, 33.0f);
+    put_f32(s.node.mapped, 36, 44.0f);
+    put_f32(s.node.mapped, 48 + 2 * 16 + 4, 77.0f);
+    // Root: pointer at 0, row-major e at 16 (std140 stride 16).
+    put_u64(s.root.mapped, 0, s.node.address);
+    put_f32(s.root.mapped, 16 + 16, 55.0f);
+    put_f32(s.root.mapped, 16 + 4, 66.0f);
+    const bool dispatched = dispatch_breadth(ctx, &s, 0, 0, true);
+    bool exact = false;
+    if (dispatched) {
+        const auto* out = static_cast<const uint8_t*>(s.out.mapped);
+        auto out_f = [&](size_t off) {
+            float v = 0;
+            std::memcpy(&v, out + off, 4);
+            return v;
+        };
+        const float want[10] = {11.0f, 22.0f, 33.0f, 44.0f, 77.0f,
+                                55.0f, 66.0f, 7.0f,  5.0f,  86.0f};
+        exact = true;
+        for (size_t i = 0; i < 10; ++i)
+            if (out_f(4 * i) != want[i]) exact = false;
+        const float e_row0[2] = {1.0f, 3.0f};
+        const float e_row1[2] = {2.0f, 4.0f};
+        for (size_t i = 0; i < 2; ++i) {
+            if (out_f(64 + 4 * i) != e_row0[i]) exact = false;
+            if (out_f(64 + 8 + 4 * i) != e_row1[i]) exact = false;
+        }
+        float stored = 0;
+        std::memcpy(&stored,
+                    static_cast<const uint8_t*>(s.node.mapped) + 20, 4);
+        if (stored != 42.0f) exact = false;
+        EXPECT(exact, (std::string("BDA RowMajor matrix layout exact (") +
+                       (ctx.sim ? "RTL" : "ref") + ")").c_str());
+        if (exact) {
+            g_dump.insert(g_dump.end(), out, out + 128);
+            g_dump.insert(g_dump.end(),
+                          static_cast<const uint8_t*>(s.node.mapped),
+                          static_cast<const uint8_t*>(s.node.mapped) + 96);
+            std::printf("BDA RowMajor matrix layout exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        }
+    }
+    destroy_state(ctx, &s);
+    return dispatched && exact;
+}
+
 bool test_graph_invalid(const char* shader, bool atomic_mode, uint64_t addr) {
     Ctx neg;
     if (!neg.init()) {
@@ -1043,6 +1107,7 @@ int main() {
         if (ok) ok = test_graph_shader(ctx);
         if (ok) ok = test_atomics_shader(ctx);
         if (ok) ok = test_pointer_ops_shader(ctx);
+        if (ok) ok = test_rowmajor_shader(ctx);
         std::printf("BDA API: extension/feature gating ok\n");
         ctx.destroy();
     }

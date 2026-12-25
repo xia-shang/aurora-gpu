@@ -1,0 +1,40 @@
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// CTS buffer_device_address shape: RowMajor mat2/mat2x3 members in a
+// buffer_reference struct, a base storage block and a row-major output block.
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std140, buffer_reference_align = 16) buffer Node {
+    layout(offset = 0) int tag;
+    layout(offset = 16, row_major) mat2 e;
+    layout(offset = 48, row_major) mat2x3 m;
+    layout(offset = 96) uint64_t next;
+};
+
+layout(set = 0, binding = 0, std140) buffer Root {
+    layout(offset = 0) uint64_t node_address;
+    layout(offset = 16, row_major) mat2 e;
+} root;
+
+layout(set = 0, binding = 1, std430) buffer Out {
+    float vals[16];
+    layout(offset = 64, row_major) mat2 e;
+} outb;
+
+void main() {
+    Node n = Node(root.node_address);
+    outb.vals[0] = n.e[0][0];
+    outb.vals[1] = n.e[0][1];
+    outb.vals[2] = n.e[1][0];
+    outb.vals[3] = n.e[1][1];
+    outb.vals[4] = n.m[1][2];
+    outb.vals[5] = root.e[0][1];
+    outb.vals[6] = root.e[1][0];
+    outb.vals[7] = float(n.tag);
+    n.e[1][0] = 42.0;
+    outb.e = mat2(1.0, 2.0, 3.0, 4.0);
+    outb.vals[8] = outb.e[0][1] + outb.e[1][0];
+    vec2 c = n.e[1];
+    outb.vals[9] = c.x + c.y;
+}

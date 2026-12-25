@@ -611,7 +611,13 @@ struct Ptr {
     bool aligned16 = true;
     // Matrix stride when this pointer addresses a matrix (set from the struct
     // member's MatrixStride).  Zero means "packed columns" (local storage).
+    // For RowMajor members this is the row stride; after selecting a column
+    // vector it is still the stride between that vector's components.
     uint32_t matrix_stride = 0;
+    bool matrix_row_major = false;
+    // A struct member's MatrixStride/RowMajor layout propagates through
+    // arrays of matrices until the matrix itself is reached.
+    bool pending_matrix_layout = false;
     // Function-storage aggregate lowering: a matrix or vector variable is a
     // list of scalar allocas; `scalar_element` is the flattened element index.
     std::vector<std::string> scalars;
@@ -1546,6 +1552,20 @@ private:
         if (rows == 0) return 0;
         return rows <= 2 ? rows * 4 : 16;
     }
+    // Find the matrix at the end of a (possibly nested) array type.  SPIR-V
+    // puts MatrixStride/RowMajor on the struct member, so array-of-matrix
+    // members inherit the same layout.
+    uint32_t matrix_leaf_type(uint32_t type_id) const {
+        for (int depth = 0; depth < 8; ++depth) {
+            const Type* t = type_of(type_id);
+            if (!t) return 0;
+            if (t->kind == Type::Matrix) return type_id;
+            if (t->kind != Type::Array && t->kind != Type::RuntimeArray)
+                return 0;
+            type_id = t->elem;
+        }
+        return 0;
+    }
     uint32_t size_bytes(uint32_t type_id) const {
         const Type* t = type_of(type_id);
         if (!t) return 0;
@@ -1577,9 +1597,16 @@ private:
                         const Type* mt = type_of(t->members[m]);
                         if (mt && mt->kind == Type::Matrix && dit !=
                             decorations_.end() &&
-                            dit->second.member_matrix_strides.count(mi))
-                            return mt->count *
-                                   dit->second.member_matrix_strides.at(mi);
+                            dit->second.member_matrix_strides.count(mi)) {
+                            const uint32_t stride =
+                                dit->second.member_matrix_strides.at(mi);
+                            const bool row_major =
+                                dit->second.member_row_major.count(mi) != 0;
+                            const uint32_t extent =
+                                row_major ? matrix_rows(t->members[m])
+                                          : matrix_cols(t->members[m]);
+                            return extent * stride;
+                        }
                         return size_bytes(t->members[m]);
                     }();
                     const uint32_t align = sz >= 16 ? 16 : (sz == 0 ? 1 : sz);
@@ -1708,11 +1735,42 @@ private:
                 }
             }
         }
+        // RowMajor uniform/storage/push/BDA block matrices are lowered with
+        // the member's MatrixStride as the row stride.  Validate the bounded
+        // shape here so unsupported decorations fail loudly instead of being
+        // silently treated as column-major.
         for (const auto& kv : decorations_) {
-            if (!kv.second.member_row_major.empty())
+            if (kv.second.member_row_major.empty()) continue;
+            const Type* st = type_of(kv.first);
+            if (!st || st->kind != Type::Struct)
                 return fail(error,
-                            "row-major matrix layout (RowMajor) is not "
-                            "supported; declare the block column-major");
+                            "RowMajor decoration target must be a struct");
+            for (uint32_t member : kv.second.member_row_major) {
+                if (member >= st->members.size())
+                    return fail(error,
+                                "RowMajor decoration names a missing struct "
+                                "member");
+                const uint32_t matrix_id =
+                    matrix_leaf_type(st->members[member]);
+                if (matrix_id == 0)
+                    return fail(error,
+                                "RowMajor decoration requires a matrix or "
+                                "array-of-matrix struct member");
+                auto sit = kv.second.member_matrix_strides.find(member);
+                if (sit == kv.second.member_matrix_strides.end() ||
+                    sit->second == 0)
+                    return fail(error,
+                                "RowMajor matrix member is missing a "
+                                "MatrixStride decoration");
+                const Type* mt = type_of(matrix_id);
+                const Type* col = mt ? type_of(mt->elem) : nullptr;
+                const uint32_t elem_size =
+                    col ? size_bytes(col->elem) : 0;
+                if (elem_size == 0 || (sit->second % elem_size) != 0)
+                    return fail(error,
+                                "RowMajor MatrixStride must be a multiple of "
+                                "the matrix element size");
+            }
         }
         // SPIR-V 1.0 glslang emits GLSL `buffer` blocks with the Uniform
         // storage class and a BufferBlock decoration; normalize them to
@@ -3954,14 +4012,27 @@ private:
                 p.const_offset += off;
                 p.cur_type = cur->members.at(member);
                 p.matrix_stride = 0;
-                const Type* mt = type_of(p.cur_type);
-                if (mt && mt->kind == Type::Matrix) {
-                    if (dit != decorations_.end() &&
-                        dit->second.member_matrix_strides.count(member))
-                        p.matrix_stride =
-                            dit->second.member_matrix_strides.at(member);
-                    else
-                        p.matrix_stride = matrix_stride(p.cur_type);
+                p.matrix_row_major = false;
+                p.pending_matrix_layout = false;
+                const uint32_t matrix_id =
+                    matrix_leaf_type(p.cur_type);
+                if (matrix_id != 0) {
+                    const bool configured =
+                        dit != decorations_.end() &&
+                        (dit->second.member_matrix_strides.count(member) ||
+                         dit->second.member_row_major.count(member));
+                    if (configured) {
+                        if (dit->second.member_matrix_strides.count(member))
+                            p.matrix_stride =
+                                dit->second.member_matrix_strides.at(member);
+                        else
+                            p.matrix_stride = matrix_stride(matrix_id);
+                        p.matrix_row_major =
+                            dit->second.member_row_major.count(member) != 0;
+                        p.pending_matrix_layout = true;
+                    } else {
+                        p.matrix_stride = matrix_stride(matrix_id);
+                    }
                 }
                 continue;
             }
@@ -3990,24 +4061,47 @@ private:
                 }
                 p.cur_type = cur->elem;
                 const Type* et = type_of(p.cur_type);
-                if (et && et->kind == Type::Matrix)
-                    p.matrix_stride = matrix_stride(p.cur_type);
+                if (et && et->kind == Type::Matrix) {
+                    if (!p.pending_matrix_layout) {
+                        p.matrix_stride = matrix_stride(p.cur_type);
+                        p.matrix_row_major = false;
+                    }
+                } else if (!et ||
+                           (et->kind != Type::Array &&
+                            et->kind != Type::RuntimeArray)) {
+                    p.matrix_stride = 0;
+                    p.matrix_row_major = false;
+                    p.pending_matrix_layout = false;
+                }
                 continue;
             }
             if (cur->kind == Type::Matrix) {
                 const uint32_t rows = matrix_rows(p.cur_type);
+                const bool row_major = p.matrix_row_major;
+                const uint32_t stride = p.matrix_stride
+                                            ? p.matrix_stride
+                                            : matrix_stride(p.cur_type);
+                if (stride == 0)
+                    return fail(error, "matrix column stride is unknown");
+                const Type* colvec = type_of(cur->elem);
+                const uint32_t elem_size =
+                    colvec ? size_bytes(colvec->elem) : 0;
+                if (elem_size == 0)
+                    return fail(error,
+                                "matrix column element has unknown size");
+                // A RowMajor matrix stores contiguous rows, so selecting a
+                // column advances by one scalar while the vector components
+                // remain MatrixStride apart.
+                const uint32_t column_stride =
+                    row_major ? elem_size : stride;
                 uint32_t idx = 0;
                 if (!constant_u32(idx_id, &idx)) {
                     if (!p.scalars.empty())
                         return fail(error,
                                     "dynamic matrix column indexing of a "
                                     "function variable is not supported");
-                    const uint32_t stride = p.matrix_stride
-                                                ? p.matrix_stride
-                                                : matrix_stride(p.cur_type);
-                    if (stride == 0)
-                        return fail(error, "matrix column stride is unknown");
-                    if (!append_dynamic_index(&p, idx_id, stride, error))
+                    if (!append_dynamic_index(&p, idx_id, column_stride,
+                                              error))
                         return false;
                 } else {
                     if (idx >= cur->count)
@@ -4015,13 +4109,13 @@ private:
                     if (!p.scalars.empty())
                         p.scalar_element += idx * rows;
                     else
-                        p.const_offset += static_cast<int64_t>(idx) *
-                                          (p.matrix_stride
-                                               ? p.matrix_stride
-                                               : matrix_stride(p.cur_type));
+                        p.const_offset +=
+                            static_cast<int64_t>(idx) * column_stride;
                 }
                 p.cur_type = cur->elem;
-                p.matrix_stride = 0;
+                p.matrix_stride = stride;
+                p.matrix_row_major = row_major;
+                p.pending_matrix_layout = false;
                 continue;
             }
             if (cur->kind == Type::Vector) {
@@ -4036,10 +4130,17 @@ private:
                     p.component = idx;
                 else if (!p.scalars.empty())
                     p.scalar_element += idx;
-                else
+                else {
+                    const uint32_t comp_stride =
+                        (p.matrix_row_major && p.matrix_stride != 0)
+                            ? p.matrix_stride
+                            : size_bytes(cur->elem);
                     p.const_offset +=
-                        static_cast<int64_t>(idx) * size_bytes(cur->elem);
+                        static_cast<int64_t>(idx) * comp_stride;
+                }
                 p.cur_type = cur->elem;
+                p.matrix_row_major = false;
+                p.pending_matrix_layout = false;
                 continue;
             }
             return fail(error, "access chain descends into unsupported type");
@@ -4312,24 +4413,27 @@ private:
         const uint32_t stride =
             p.matrix_stride ? p.matrix_stride : matrix_stride(type_id);
         if (stride == 0) return fail(error, "matrix column stride is unknown");
+        const uint32_t elem_size = size_bytes(scalar_id);
+        const bool row_major = p.matrix_row_major;
         for (uint32_t c = 0; c < cols; ++c) {
             for (uint32_t r = 0; r < rows; ++r) {
+                const int64_t off =
+                    row_major
+                        ? static_cast<int64_t>(r) * stride +
+                              static_cast<int64_t>(c) * elem_size
+                        : static_cast<int64_t>(c) * stride +
+                              static_cast<int64_t>(r) * elem_size;
                 Emitted ce;
                 if (!p.scalars.empty()) {
                     if (!load_slot(p, c * rows + r, scalar_id, &ce, error))
                         return false;
                 } else if (p.space == Ptr::Space::Push) {
-                    if (!load_push_scalar(scalar_id,
-                                          p.const_offset +
-                                              static_cast<int64_t>(c) * stride +
-                                              static_cast<int64_t>(r) * 4,
+                    if (!load_push_scalar(scalar_id, p.const_offset + off,
                                           &ce, error))
                         return false;
                 } else {
                     Ptr q = p;
-                    q.const_offset += static_cast<int64_t>(c) * stride +
-                                      static_cast<int64_t>(r) *
-                                          size_bytes(scalar_id);
+                    q.const_offset += off;
                     if (!load_scalar(q, scalar_id, &ce, error)) return false;
                     e.uniform = e.uniform && ce.uniform;
                 }
@@ -4345,6 +4449,14 @@ private:
     // The LLVM IR carries that as inttoptr -> opaque ptr; the AISA backend
     // represents a global pointer as the (lo,hi) address pair, so the full
     // 64-bit address survives into LDG/STG and IMAD.WIDE address arithmetic.
+    // GL_EXT_buffer_reference_uvec2 represents a physical pointer as its two
+    // 32-bit words (x = low, y = high) through OpBitcast / OpConvert*.
+    bool is_uvec2_type(const Type* t) const {
+        if (!t || t->kind != Type::Vector || t->count != 2) return false;
+        const Type* e = type_of(t->elem);
+        return e && e->kind == Type::Int && e->width == 32;
+    }
+
     bool convert_u_to_ptr(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3)
             return fail(error, "malformed OpConvertUToPtr");
@@ -4359,21 +4471,36 @@ private:
                         "PhysicalStorageBuffer storage class");
         Emitted a;
         if (!operand(ins.args[2], &a, error)) return false;
-        if (a.ty != "i64")
+        std::string addr;
+        bool uniform = a.uniform;
+        if (a.ty == "i64" && !a.is_vector()) {
+            addr = a.text;
+        } else if (a.is_vector() && a.count() == 2 &&
+                   a.comp(0).ty == "i32" && a.comp(1).ty == "i32") {
+            const std::string lo =
+                tmp_expr("zext i32 " + a.comp(0).text + " to i64");
+            const std::string hi =
+                tmp_expr("zext i32 " + a.comp(1).text + " to i64");
+            const std::string sh = tmp_expr("shl i64 " + hi + ", 32");
+            addr = tmp_expr("or i64 " + lo + ", " + sh);
+            uniform = a.comp(0).uniform && a.comp(1).uniform;
+        } else {
             return fail(error,
-                        "OpConvertUToPtr address must be a 64-bit integer");
+                        "OpConvertUToPtr address must be a 64-bit integer "
+                        "or uvec2");
+        }
         Ptr p;
         p.space = Ptr::Space::Physical;
         p.cur_type = rt->elem;
-        p.llvm = tmp_expr("inttoptr i64 " + a.text + " to ptr");
+        p.llvm = tmp_expr("inttoptr i64 " + addr + " to ptr");
         ptrs_[ins.args[1]] = p;
         uses_bda_ = true;
         // Also expose the integer form so a Function-storage pointer variable
         // can be written without a second conversion.
         Emitted e;
         e.ty = "i64";
-        e.uniform = a.uniform;
-        e.text = a.text;
+        e.uniform = uniform;
+        e.text = addr;
         values_[ins.args[1]] = e;
         return true;
     }
@@ -4382,9 +4509,13 @@ private:
         if (ins.args.size() < 3)
             return fail(error, "malformed OpConvertPtrToU");
         const Type* rt = type_of(ins.args[0]);
-        if (!rt || rt->kind != Type::Int || rt->width != 64)
+        const bool to_i64 =
+            rt && rt->kind == Type::Int && rt->width == 64;
+        const bool to_uvec2 = is_uvec2_type(rt);
+        if (!to_i64 && !to_uvec2)
             return fail(error,
-                        "OpConvertPtrToU result must be a 64-bit integer");
+                        "OpConvertPtrToU result must be a 64-bit integer or "
+                        "uvec2");
         auto pit = ptrs_.find(ins.args[2]);
         if (pit == ptrs_.end())
             return fail(error,
@@ -4394,10 +4525,29 @@ private:
         flush_ptr(&p);
         if (p.llvm.empty())
             return fail(error, "OpConvertPtrToU pointer has no address");
+        const std::string wide =
+            tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
+        if (to_i64) {
+            Emitted e;
+            e.ty = "i64";
+            e.uniform = false;
+            e.text = wide;
+            values_[ins.args[1]] = e;
+            return true;
+        }
         Emitted e;
-        e.ty = "i64";
+        e.ty = "i32";
         e.uniform = false;
-        e.text = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
+        Emitted lo, hi;
+        lo.ty = "i32";
+        lo.uniform = false;
+        lo.text = tmp_expr("trunc i64 " + wide + " to i32");
+        hi.ty = "i32";
+        hi.uniform = false;
+        const std::string shifted = tmp_expr("lshr i64 " + wide + ", 32");
+        hi.text = tmp_expr("trunc i64 " + shifted + " to i32");
+        e.comps.push_back(lo);
+        e.comps.push_back(hi);
         values_[ins.args[1]] = e;
         return true;
     }
@@ -5509,6 +5659,7 @@ private:
         if (rt->kind == Type::Vector &&
             (p.space == Ptr::Space::Storage ||
              p.space == Ptr::Space::Physical) &&
+            !p.matrix_row_major &&
             !opts_.robust_buffer_access2) {
             const Type* et = type_of(rt->elem);
             const bool i32 = et && et->kind == Type::Int && et->width == 32;
@@ -5570,10 +5721,13 @@ private:
                 values_[result_id] = v;
                 return true;
             }
+            const uint32_t comp_stride =
+                (p.matrix_row_major && p.matrix_stride != 0)
+                    ? p.matrix_stride
+                    : size_bytes(rt->elem);
             for (uint32_t c = 0; c < rt->count; ++c) {
                 Ptr q = p;
-                q.const_offset +=
-                    static_cast<int64_t>(c) * size_bytes(rt->elem);
+                q.const_offset += static_cast<int64_t>(c) * comp_stride;
                 Emitted ce;
                 if (!load_scalar(q, rt->elem, &ce, error)) return false;
                 v.comps.push_back(ce);
@@ -5810,18 +5964,23 @@ private:
                 p.matrix_stride ? p.matrix_stride : matrix_stride(p.cur_type);
             if (stride == 0)
                 return fail(error, "matrix column stride is unknown");
+            const uint32_t elem_size = size_bytes(ct->elem);
+            const bool row_major = p.matrix_row_major;
             for (uint32_t c = 0; c < cols; ++c) {
                 for (uint32_t r = 0; r < rows; ++r) {
+                    const int64_t off =
+                        row_major
+                            ? static_cast<int64_t>(r) * stride +
+                                  static_cast<int64_t>(c) * elem_size
+                            : static_cast<int64_t>(c) * stride +
+                                  static_cast<int64_t>(r) * elem_size;
                     if (!p.scalars.empty()) {
                         if (!store_slot(p, c * rows + r, ct->elem,
                                         v.comp(c * rows + r), error))
                             return false;
                     } else {
                         Ptr q = p;
-                        q.const_offset =
-                            p.const_offset +
-                            static_cast<int64_t>(c) * stride +
-                            static_cast<int64_t>(r) * size_bytes(ct->elem);
+                        q.const_offset = p.const_offset + off;
                         if (!store_scalar(q, ct->elem,
                                           v.comp(c * rows + r), error))
                             return false;
@@ -5838,7 +5997,7 @@ private:
                 return fail(error, "vector store width mismatch");
             if ((p.space == Ptr::Space::Storage ||
                  p.space == Ptr::Space::Physical) && vt->count == 4 &&
-                !opts_.robust_buffer_access2) {
+                !p.matrix_row_major && !opts_.robust_buffer_access2) {
                 const Type* et = type_of(vt->elem);
                 const bool i32 = et && et->kind == Type::Int &&
                                  et->width == 32;
@@ -5887,10 +6046,13 @@ private:
                         return false;
                 return true;
             }
+            const uint32_t comp_stride =
+                (p.matrix_row_major && p.matrix_stride != 0)
+                    ? p.matrix_stride
+                    : size_bytes(vt->elem);
             for (uint32_t c = 0; c < v.count(); ++c) {
                 Ptr q = p;
-                q.const_offset +=
-                    static_cast<int64_t>(c) * size_bytes(vt->elem);
+                q.const_offset += static_cast<int64_t>(c) * comp_stride;
                 if (!store_scalar(q, vt->elem, v.comp(c), error)) return false;
             }
             return true;
@@ -9694,10 +9856,18 @@ private:
             !operand(ins.args[2], &texel, error))
             return false;
         if (!storage_image_handle(image, "OpImageWrite", error)) return false;
-        if (ins.args.size() > 3 && ins.args[3] != 0)
-            return fail(error,
-                        "OpImageWrite image operands are not supported for "
-                        "storage images");
+        if (ins.args.size() > 3) {
+            const uint32_t mask = ins.args[3];
+            constexpr uint32_t kSignExtend = 0x1000u;
+            constexpr uint32_t kZeroExtend = 0x2000u;
+            const bool no_conversion =
+                mask == 0 || mask == kSignExtend || mask == kZeroExtend;
+            if (!no_conversion || (mask != 0 && ins.args.size() != 4))
+                return fail(error,
+                            "OpImageWrite image operands are not supported "
+                            "for storage images (only SignExtend/ZeroExtend "
+                            "no-op flags on 32-bit texels)");
+        }
         if (!storage_image_coord(coord, error)) return false;
         if (image.storage_format ==
                 aurora::BindingSlot::StorageFormat::Rgba8Uint ||

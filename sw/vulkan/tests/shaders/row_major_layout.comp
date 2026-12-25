@@ -1,0 +1,55 @@
+#version 450
+// RowMajor uniform/storage/push block matrix layout lowering.  SPIR-V keeps
+// matrix columns as vectors; RowMajor storage places rows contiguously using
+// MatrixStride between rows.  Covers std140/std430 row strides, non-square
+// matrices, array-of-matrix members and whole-matrix / vector / scalar stores.
+layout(local_size_x = 1) in;
+
+layout(std140, set = 0, binding = 0) uniform U {
+    layout(offset = 0, row_major) mat2 u;       // row stride 16
+    layout(offset = 32, row_major) mat2x3 m;    // 3 rows, row stride 16
+    layout(offset = 96) mat2 c;                 // column-major
+} ub;
+
+layout(std430, set = 0, binding = 1) buffer S {
+    layout(offset = 0, row_major) mat2 r;       // row stride 8
+    layout(offset = 16, row_major) mat2 arr[2];
+    layout(offset = 64, row_major) mat2x3 rm;   // row stride 8
+} sb;
+
+layout(std430, set = 0, binding = 2) buffer O {
+    float vals[16];
+    layout(offset = 64, row_major) mat2 e;
+} ob;
+
+layout(push_constant, std430) uniform PC {
+    layout(row_major) mat2 p;
+} pc;
+
+void main() {
+    ob.vals[0] = ub.u[0][0];
+    ob.vals[1] = ub.u[0][1];
+    ob.vals[2] = ub.u[1][0];
+    ob.vals[3] = ub.u[1][1];
+    ob.vals[4] = ub.m[1][2];
+    ob.vals[5] = ub.c[0][1];
+    ob.vals[6] = sb.r[0][1];
+    ob.vals[7] = sb.r[1][0];
+    ob.vals[8] = sb.r[1][1];
+    ob.vals[9] = sb.arr[1][0][1];
+    ob.vals[10] = sb.rm[1][2];
+    ob.vals[11] = pc.p[0][1];
+    ob.vals[12] = pc.p[1][0];
+
+    vec2 col = sb.r[1];
+    ob.vals[13] = col.x;
+    ob.vals[14] = col.y;
+
+    sb.r = mat2(1.0, 2.0, 3.0, 4.0);
+    sb.r[0][1] = 7.0;
+    sb.arr[1] = mat2(5.0, 6.0, 7.0, 8.0);
+    sb.arr[1][1][0] = 15.0;
+    ob.e = mat2(1.0, 2.0, 3.0, 4.0);
+    ob.e[1][0] = 5.5;
+    ob.vals[15] = ob.e[0][1] + ob.e[1][0];
+}

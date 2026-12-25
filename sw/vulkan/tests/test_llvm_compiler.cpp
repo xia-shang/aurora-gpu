@@ -5723,6 +5723,116 @@ void test_i64_graphics() {
     }
 }
 
+// RowMajor uniform/storage/push block matrix layout (SPIR-V MatrixStride
+// applies between rows; GLSL element c,r lives at r*stride + c*elem_size).
+void test_row_major_layout() {
+    const std::vector<uint8_t> blob = read_file(shader("row_major_layout.spv"));
+    CHECK(!blob.empty(), "row_major_layout.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("row_major_layout.before.ll", lr.spirv_ir);
+    maybe_dump("row_major_layout.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("row_major_layout: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    check_llvm_ok(shader("row_major_layout.spv"), "row_major_layout");
+    CHECK(lr.spirv_ir.find("getelementptr") != std::string::npos,
+          "row_major_layout lowers to element-offset GEPs");
+
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t ub = mem.allocate(512, 16, &err);
+    const uint64_t sb = mem.allocate(512, 16, &err);
+    const uint64_t ob = mem.allocate(512, 16, &err);
+    CHECK(ub && sb && ob, "row_major_layout allocations");
+    if (!ub || !sb || !ob) return;
+    std::vector<uint8_t> inu(512, 0), ins(512, 0), out(512, 0);
+    // std140 U: rowmajor mat2 u at 0 (stride 16), rowmajor mat2x3 m at 32,
+    // column-major mat2 c at 96.
+    put_f32(inu, 0, 1.0f);
+    put_f32(inu, 16, 2.0f);
+    put_f32(inu, 4, 3.0f);
+    put_f32(inu, 20, 4.0f);
+    put_f32(inu, 32 + 2 * 16 + 4, 7.0f);  // m[1][2]
+    put_f32(inu, 96 + 4, 9.0f);           // c[0][1] column-major
+    // std430 S: rowmajor mat2 r at 0 (stride 8), rowmajor mat2 arr[2] at 16
+    // (array stride 16), rowmajor mat2x3 rm at 64 (stride 8).
+    put_f32(ins, 8, 11.0f);               // r[0][1]
+    put_f32(ins, 4, 12.0f);               // r[1][0]
+    put_f32(ins, 12, 13.0f);              // r[1][1]
+    put_f32(ins, 16 + 16 + 8, 21.0f);     // arr[1][0][1]
+    put_f32(ins, 64 + 2 * 8 + 4, 31.0f);  // rm[1][2]
+    CHECK(mem.write(ub, inu.data(), inu.size(), &err) &&
+              mem.write(sb, ins.data(), ins.size(), &err) &&
+              mem.write(ob, out.data(), out.size(), &err),
+          err.c_str());
+    std::vector<uint8_t> push(16, 0);
+    put_f32(push, 4, 42.0f);              // p[1][0]
+    put_f32(push, 8, 41.0f);              // p[0][1]
+    aurora::Kernel k =
+        make_kernel(lr.result, 1, {{{0, 0}, ub}, {{0, 1}, sb}, {{0, 2}, ob}},
+                    push);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult dr = backend->dispatch(k, mem);
+    CHECK(dr.ok, "row_major_layout dispatch");
+    if (!dr.ok) return;
+    CHECK(mem.read(ob, out.data(), out.size(), &err) &&
+              mem.read(sb, ins.data(), ins.size(), &err),
+          err.c_str());
+    const float want_vals[16] = {1.0f, 2.0f, 3.0f, 4.0f, 7.0f, 9.0f,
+                                 11.0f, 12.0f, 13.0f, 21.0f, 31.0f, 41.0f,
+                                 42.0f, 12.0f, 13.0f, 7.5f};
+    int bad = 0;
+    for (uint32_t i = 0; i < 16; ++i)
+        if (get_f32(out, 4 * i) != want_vals[i]) ++bad;
+    // Stored row-major layout: S.r row0 [1,3], row1 [7,4];
+    // arr[1] row0 [5,15], row1 [6,8]; O.e row0 [1,5.5], row1 [2,4].
+    const float want_r[4] = {1.0f, 3.0f, 7.0f, 4.0f};
+    const float want_arr[4] = {5.0f, 15.0f, 6.0f, 8.0f};
+    for (uint32_t i = 0; i < 4; ++i) {
+        if (get_f32(ins, 4 * i) != want_r[i]) ++bad;
+        if (get_f32(ins, 32 + 4 * i) != want_arr[i]) ++bad;
+    }
+    const float want_e[4] = {1.0f, 5.5f, 2.0f, 4.0f};
+    for (uint32_t i = 0; i < 4; ++i)
+        if (get_f32(out, 64 + 4 * i) != want_e[i]) ++bad;
+    CHECK(bad == 0, ("row_major_layout mismatches: " + std::to_string(bad)).c_str());
+    if (bad == 0)
+        std::printf("  row_major_layout: uniform/storage/push RowMajor exact\n");
+
+    auto reject = [&](const char* name, const char* needle) {
+        const std::vector<uint8_t> badblob = read_file(shader(name));
+        CHECK(!badblob.empty(), (std::string(name) + " present").c_str());
+        if (badblob.empty()) return;
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(badblob.data(), badblob.size(), {});
+        CHECK(!br.result.ok, (std::string(name) + " rejected").c_str());
+        CHECK(br.result.error.find(needle) != std::string::npos,
+              (std::string(name) + " diagnostic: " + br.result.error).c_str());
+    };
+    reject("rowmajor_bad_member.spv",
+           "RowMajor decoration requires a matrix");
+    reject("rowmajor_missing_stride.spv",
+           "RowMajor matrix member is missing a MatrixStride");
+    reject("rowmajor_bad_stride.spv",
+           "RowMajor MatrixStride must be a multiple");
+
+    const std::vector<uint8_t> uvec2_blob =
+        read_file(shader("bda_uvec2.spv"));
+    CHECK(!uvec2_blob.empty(), "bda_uvec2.spv present");
+    if (!uvec2_blob.empty()) {
+        aurora::LlvmCompileResult ur = aurora::compile_spirv_llvm(
+            uvec2_blob.data(), uvec2_blob.size(), {});
+        CHECK(ur.result.ok, ("bda_uvec2: " + ur.result.error).c_str());
+        if (ur.result.ok) {
+            CHECK(ur.spirv_ir.find("inttoptr") != std::string::npos &&
+                      ur.spirv_ir.find("ptrtoint") != std::string::npos &&
+                      ur.spirv_ir.find("lshr i64") != std::string::npos,
+                  "uvec2 pointer bitcasts split/rejoin low/high 32-bit words");
+        }
+    }
+}
+
 // G5.xb bounded buffer-device-address lowering and negative matrix.
 void test_bda_llvm() {
     const std::vector<uint8_t> blob = read_file(shader("bda_breadth.spv"));
@@ -6101,6 +6211,7 @@ int main() {
     test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();
+    test_row_major_layout();
     test_bda_llvm();
     test_bda_ptr_ops();
     test_cache_policy_metadata();

@@ -1,0 +1,21 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main"
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %Block Block
+OpMemberDecorate %Block 0 RowMajor
+OpMemberDecorate %Block 0 Offset 0
+OpDecorate %var DescriptorSet 0
+OpDecorate %var Binding 0
+%void = OpTypeVoid
+%fnty = OpTypeFunction %void
+%float = OpTypeFloat 32
+%v2 = OpTypeVector %float 2
+%mat2 = OpTypeMatrix %v2 2
+%Block = OpTypeStruct %mat2
+%ptr_block = OpTypePointer Uniform %Block
+%var = OpVariable %ptr_block Uniform
+%main = OpFunction %void None %fnty
+%lbl = OpLabel
+OpReturn
+OpFunctionEnd

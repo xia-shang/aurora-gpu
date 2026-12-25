@@ -878,7 +878,7 @@ add_custom_target(shader_bda ALL DEPENDS "${DEMO_SPV_DIR}/bda.spv")
 
 # G5.xb/S6.3 bounded RTL/narrow-address BDA breadth/pointer graph/atomic
 # shaders + Batch-14 pointer select/barrier shaders.
-foreach(shader bda_breadth bda_atomic bda_graph bda_graphs bda_select bda_atomics bda_atomics_k3)
+foreach(shader bda_breadth bda_atomic bda_graph bda_graphs bda_select bda_atomics bda_atomics_k3 bda_rowmajor bda_uvec2 row_major_layout)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -928,7 +928,7 @@ endif()
 
 # Batch-15 R1/R5 hand-written SPIR-V negatives (uniform read-only/no-Block and
 # unsupported float OpSpecConstantOp).
-foreach(shader spec_bad uniform_write uniform_no_block)
+foreach(shader spec_bad uniform_write uniform_no_block rowmajor_bad_member rowmajor_missing_stride rowmajor_bad_stride)
   if(SPIRV_AS)
     add_custom_command(
       OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
@@ -1130,6 +1130,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_sample_u shader_volume_sample_i
   shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
   shader_bda_graphs shader_bda_select shader_bda_atomics shader_bda_ptr_ops
+  shader_bda_rowmajor shader_bda_uvec2 shader_row_major_layout
+  shader_rowmajor_bad_member shader_rowmajor_missing_stride
+  shader_rowmajor_bad_stride
   shader_int16_ops shader_subgroup_bad_i16 shader_memory_barrier
   shader_descriptor_indexing shader_subgroup_vote
   shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float
@@ -1592,7 +1595,7 @@ target_compile_definitions(test_bda PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_bda shader_bda_breadth shader_bda_atomic
   shader_bda_graph shader_bda_graphs shader_bda_select shader_bda_atomics
-  shader_bda_atomics_k3 shader_bda_ptr_ops)
+  shader_bda_atomics_k3 shader_bda_ptr_ops shader_bda_rowmajor)
 add_test(NAME bda_host COMMAND test_bda)
 
 # Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.
