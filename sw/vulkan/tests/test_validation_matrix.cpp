@@ -1124,6 +1124,47 @@ bool test_layout_descriptors(Ctx& ctx) {
         EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "overlapping push ranges rejected");
+        // Disjoint per-stage ranges (different offsets) are valid Vulkan.
+        VkPushConstantRange disjoint[2] = {
+            {VK_SHADER_STAGE_VERTEX_BIT, 0, 16},
+            {VK_SHADER_STAGE_FRAGMENT_BIT, 16, 16}};
+        p = pli;
+        p.pushConstantRangeCount = 2;
+        p.pPushConstantRanges = disjoint;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_SUCCESS,
+                      "disjoint vertex/fragment push ranges accepted");
+        if (l) {
+            vkDestroyPipelineLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
+        // maxBoundDescriptorSets = 8: exactly eight empty set layouts are
+        // accepted; nine are rejected above.
+        VkDescriptorSetLayout eight_sets[8] = {dsl, dsl, dsl, dsl,
+                                              dsl, dsl, dsl, dsl};
+        p = pli;
+        p.setLayoutCount = 8;
+        p.pSetLayouts = eight_sets;
+        p.pushConstantRangeCount = 0;
+        p.pPushConstantRanges = nullptr;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_SUCCESS, "pipeline layout with 8 sets accepted");
+        if (l) {
+            vkDestroyPipelineLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
+        // A wider push range at a non-zero offset is valid layout state.
+        VkPushConstantRange shifted{VK_SHADER_STAGE_VERTEX_BIT, 16, 32};
+        p = pli;
+        p.pushConstantRangeCount = 1;
+        p.pPushConstantRanges = &shifted;
+        EXPECT_RESULT(vkCreatePipelineLayout(ctx.device, &p, nullptr, &l),
+                      VK_SUCCESS,
+                      "non-zero-offset push constant range accepted");
+        if (l) {
+            vkDestroyPipelineLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
     }
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
@@ -1332,8 +1373,54 @@ bool test_pipelines(Ctx& ctx) {
         c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
                                                &c, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "compute pipeline ALLOW_DERIVATIVES_BIT accepted");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        c = cpi;
+        c.flags = VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "compute pipeline flags rejected");
+                      "compute pipeline DISABLE_OPTIMIZATION rejected");
+        c = cpi;
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        c.basePipelineHandle = VK_NULL_HANDLE;
+        c.basePipelineIndex = -1;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute derivative without base rejected");
+        c = cpi;
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        c.basePipelineHandle = reinterpret_cast<VkPipeline>(cs);
+        c.basePipelineIndex = -1;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute derivative invalid base handle rejected");
+        // Valid derivative handle is accepted as a bounded no-op hint.
+        VkPipeline base_pipe = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &cpi, nullptr, &base_pipe),
+                      VK_SUCCESS, "compute derivative base created");
+        if (base_pipe) {
+            c = cpi;
+            c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+            c.basePipelineHandle = base_pipe;
+            c.basePipelineIndex = -1;
+            EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                   &c, nullptr, &pipe),
+                          VK_SUCCESS,
+                          "compute derivative with valid base accepted");
+            if (pipe) {
+                vkDestroyPipeline(ctx.device, pipe, nullptr);
+                pipe = VK_NULL_HANDLE;
+            }
+            vkDestroyPipeline(ctx.device, base_pipe, nullptr);
+        }
         c = cpi;
         c.basePipelineIndex = 1;
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
@@ -1345,7 +1432,73 @@ bool test_pipelines(Ctx& ctx) {
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
                                                &c, nullptr, &pipe),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "compute pipeline pNext rejected");
+                      "compute pipeline unknown pNext rejected");
+        c = cpi;
+        c.stage.flags = 1;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "compute shader stage flags rejected");
+        // Core 1.3 pipeline creation feedback pNext: accepted with the
+        // documented invalid/zero output state (no timing telemetry).
+        VkPipelineCreationFeedback fb{};
+        VkPipelineCreationFeedback sfb{};
+        fb.flags = 0xFFFFFFFFu;
+        fb.duration = 123;
+        sfb.flags = 0xFFFFFFFFu;
+        sfb.duration = 456;
+        VkPipelineCreationFeedbackCreateInfo fbci{};
+        fbci.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+        fbci.pPipelineCreationFeedback = &fb;
+        fbci.pipelineStageCreationFeedbackCount = 1;
+        fbci.pPipelineStageCreationFeedbacks = &sfb;
+        c = cpi;
+        c.pNext = &fbci;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_SUCCESS,
+                      "compute pipeline creation feedback pNext accepted");
+        EXPECT(fb.flags == 0 && fb.duration == 0 && sfb.flags == 0 &&
+                   sfb.duration == 0,
+               "creation feedback pNext is initialized to invalid/zero");
+        if (pipe) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            pipe = VK_NULL_HANDLE;
+        }
+        VkPipelineCreationFeedbackCreateInfo badfb = fbci;
+        badfb.pPipelineCreationFeedback = nullptr;
+        c = cpi;
+        c.pNext = &badfb;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute feedback null pipeline pointer rejected");
+        badfb = fbci;
+        badfb.pipelineStageCreationFeedbackCount = 2;
+        c = cpi;
+        c.pNext = &badfb;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute feedback excessive stage count rejected");
+        badfb = fbci;
+        badfb.pPipelineStageCreationFeedbacks = nullptr;
+        c = cpi;
+        c.pNext = &badfb;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute feedback null stage array rejected");
+        VkPipelineCreationFeedbackCreateInfo fbci2 = fbci;
+        fbci.pNext = &fbci2;
+        c = cpi;
+        c.pNext = &fbci;
+        EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                               &c, nullptr, &pipe),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "compute duplicate feedback pNext rejected");
+        fbci.pNext = nullptr;
         c = cpi;
         c.stage.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
@@ -1797,6 +1950,107 @@ bool test_pipelines(Ctx& ctx) {
         c.basePipelineIndex = 1;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "graphics pipeline base index rejected");
+        // ALLOW_DERIVATIVES and valid DERIVATIVE base are bounded accepts.
+        VkPipeline base_gfx = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &gpi, nullptr, &base_gfx),
+                      VK_SUCCESS, "graphics derivative base created");
+        if (base_gfx) {
+            c = gpi;
+            c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                    &c, nullptr, &gpipe),
+                          VK_SUCCESS,
+                          "graphics ALLOW_DERIVATIVES_BIT accepted");
+            if (gpipe) {
+                vkDestroyPipeline(ctx.device, gpipe, nullptr);
+                gpipe = VK_NULL_HANDLE;
+            }
+            c = gpi;
+            c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+            c.basePipelineHandle = base_gfx;
+            c.basePipelineIndex = -1;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                    &c, nullptr, &gpipe),
+                          VK_SUCCESS,
+                          "graphics derivative with valid base accepted");
+            if (gpipe) {
+                vkDestroyPipeline(ctx.device, gpipe, nullptr);
+                gpipe = VK_NULL_HANDLE;
+            }
+            vkDestroyPipeline(ctx.device, base_gfx, nullptr);
+        }
+        c = gpi;
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        c.basePipelineHandle = VK_NULL_HANDLE;
+        c.basePipelineIndex = -1;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics derivative without base rejected");
+        c = gpi;
+        c.flags = VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        c.basePipelineHandle = reinterpret_cast<VkPipeline>(cs);
+        c.basePipelineIndex = -1;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics derivative invalid base rejected");
+        // Creation feedback pNext alongside dynamic-rendering info.
+        VkPipelineCreationFeedback fb{};
+        VkPipelineCreationFeedback sfb{};
+        VkPipelineCreationFeedbackCreateInfo fbci{};
+        fbci.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO;
+        fbci.pPipelineCreationFeedback = &fb;
+        fbci.pipelineStageCreationFeedbackCount = 2;
+        fbci.pPipelineStageCreationFeedbacks = &sfb;
+        VkPipelineRenderingCreateInfo pri_fb = pri;
+        pri_fb.pNext = &fbci;
+        c = gpi;
+        c.pNext = &pri_fb;
+        c.flags = VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT;
+        fb.flags = 0xFFFFFFFFu;
+        fb.duration = 99;
+        sfb.flags = 0xFFFFFFFFu;
+        EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                                &c, nullptr, &gpipe),
+                      VK_SUCCESS,
+                      "graphics pipeline creation feedback pNext accepted");
+        EXPECT(fb.flags == 0 && fb.duration == 0 && sfb.flags == 0,
+               "graphics creation feedback output initialized invalid/zero");
+        if (gpipe) {
+            vkDestroyPipeline(ctx.device, gpipe, nullptr);
+            gpipe = VK_NULL_HANDLE;
+        }
+        VkPipelineCreationFeedbackCreateInfo badfb = fbci;
+        badfb.pPipelineCreationFeedback = nullptr;
+        pri_fb.pNext = &badfb;
+        c = gpi;
+        c.pNext = &pri_fb;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics feedback null pipeline pointer rejected");
+        badfb = fbci;
+        badfb.pipelineStageCreationFeedbackCount = 3;
+        pri_fb.pNext = &badfb;
+        expect_gfx_reject(c, VK_ERROR_INITIALIZATION_FAILED,
+                          "graphics feedback excess stage count rejected");
+        c = gpi;
+        c.pStages = stages;
+        VkPipelineShaderStageCreateInfo bad_stage = stages[0];
+        bad_stage.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        VkPipelineShaderStageCreateInfo bad_stages[2] = {bad_stage, stages[1]};
+        c.pStages = bad_stages;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics shader stage bad sType rejected");
+        bad_stage = stages[0];
+        bad_stage.pNext = &cpi;
+        bad_stages[0] = bad_stage;
+        c.pStages = bad_stages;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics shader stage pNext rejected");
+        bad_stage = stages[0];
+        bad_stage.flags = 1;
+        bad_stages[0] = bad_stage;
+        c.pStages = bad_stages;
+        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
+                          "graphics shader stage flags rejected");
         c = gpi;
         VkBaseInStructure unknown{};
         unknown.sType = static_cast<VkStructureType>(0x7fff0002);
@@ -2013,21 +2267,89 @@ bool test_pipelines(Ctx& ctx) {
         c.pStages = geom;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "geometry stage rejected");
-        // Pipeline cache negatives.
+        // Pipeline cache flags, data/header and merge validation.
         VkPipelineCacheCreateInfo pcci{};
         pcci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
         VkPipelineCache cache = VK_NULL_HANDLE;
-        pcci.flags = 1;
+        VkPipelineCache cache2 = VK_NULL_HANDLE;
+        pcci.flags = static_cast<VkPipelineCacheCreateFlags>(0x2);
         EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
                                             &cache),
                       VK_ERROR_INITIALIZATION_FAILED,
-                      "pipeline cache flags rejected");
+                      "pipeline cache unsupported flags rejected");
+        pcci.flags = VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT;
+        EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
+                                            &cache),
+                      VK_SUCCESS,
+                      "pipeline cache EXTERNALLY_SYNCHRONIZED_BIT accepted");
         pcci.flags = 0;
+        EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
+                                            &cache2), VK_SUCCESS,
+                      "pipeline cache second cache created");
         pcci.initialDataSize = 8;
         EXPECT_RESULT(vkCreatePipelineCache(ctx.device, &pcci, nullptr,
                                             &cache),
                       VK_ERROR_INITIALIZATION_FAILED,
                       "pipeline cache null initial data rejected");
+        pcci.initialDataSize = 0;
+        // Exact 32-byte header and data-size semantics.
+        VkPhysicalDeviceProperties props{};
+        vkGetPhysicalDeviceProperties(ctx.phys, &props);
+        size_t cache_size = 0;
+        EXPECT_RESULT(vkGetPipelineCacheData(ctx.device, cache, &cache_size,
+                                             nullptr),
+                      VK_SUCCESS, "pipeline cache size query");
+        EXPECT(cache_size == 32, "pipeline cache exposes 32-byte header");
+        uint8_t cache_buf[64];
+        std::memset(cache_buf, 0xA5, sizeof cache_buf);
+        size_t small = 31;
+        EXPECT_RESULT(vkGetPipelineCacheData(ctx.device, cache, &small,
+                                             cache_buf),
+                      VK_INCOMPLETE,
+                      "pipeline cache data below header returns INCOMPLETE");
+        EXPECT(small == 0 && cache_buf[0] == 0xA5,
+               "below-header query writes nothing and reports size 0");
+        std::memset(cache_buf, 0xA5, sizeof cache_buf);
+        size_t exact = 32;
+        EXPECT_RESULT(vkGetPipelineCacheData(ctx.device, cache, &exact,
+                                             cache_buf),
+                      VK_SUCCESS, "pipeline cache full header query");
+        EXPECT(exact == 32, "pipeline cache full header writes 32 bytes");
+        uint32_t header[4];
+        std::memcpy(header, cache_buf, sizeof header);
+        EXPECT(header[0] == 32 && header[1] == 1 &&
+                   header[2] == props.vendorID &&
+                   header[3] == props.deviceID &&
+                   std::memcmp(cache_buf + 16, props.pipelineCacheUUID,
+                               VK_UUID_SIZE) == 0,
+               "pipeline cache header version/vendor/device/UUID exact");
+        size_t bigger = sizeof cache_buf;
+        std::memset(cache_buf, 0, sizeof cache_buf);
+        EXPECT_RESULT(vkGetPipelineCacheData(ctx.device, cache, &bigger,
+                                             cache_buf),
+                      VK_SUCCESS, "pipeline cache oversized buffer query");
+        EXPECT(bigger == 32, "pipeline cache oversized query reports 32");
+        // Merge validation: valid merge succeeds, bad handles/counts fail,
+        // destination cannot appear in the source list.
+        VkPipelineCache src_cache = cache2;
+        EXPECT_RESULT(vkMergePipelineCaches(ctx.device, cache, 1, &src_cache),
+                      VK_SUCCESS, "pipeline cache merge succeeds");
+        src_cache = cache;
+        EXPECT_RESULT(vkMergePipelineCaches(ctx.device, cache, 1, &src_cache),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache self-merge rejected");
+        EXPECT_RESULT(vkMergePipelineCaches(ctx.device, cache, 1, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache null source array rejected");
+        VkPipelineCache bad_cache = reinterpret_cast<VkPipelineCache>(cs);
+        EXPECT_RESULT(vkMergePipelineCaches(ctx.device, cache, 1, &bad_cache),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache invalid source rejected");
+        EXPECT_RESULT(vkMergePipelineCaches(ctx.device, bad_cache, 0, nullptr),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "pipeline cache invalid destination rejected");
+        if (cache2) vkDestroyPipelineCache(ctx.device, cache2, nullptr);
+        if (cache) vkDestroyPipelineCache(ctx.device, cache, nullptr);
     }
     vkDestroyPipelineLayout(ctx.device, glayout, nullptr);
     vkDestroyPipelineLayout(ctx.device, clayout, nullptr);

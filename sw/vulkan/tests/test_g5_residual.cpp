@@ -1153,6 +1153,194 @@ bool test_push_constants(Ctx& ctx, std::vector<uint8_t>* dump) {
     return dispatched && exact;
 }
 
+// ---- push constant range coverage and stage flags -----------------------
+bool test_push_constant_validation(Ctx& ctx) {
+    const std::string dir = AURORA_SPV_DIR;
+    VkDescriptorSetLayoutBinding bind{};
+    bind.binding = 0;
+    bind.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bind.descriptorCount = 1;
+    bind.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 1;
+    sli.pBindings = &bind;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr, &dsl));
+
+    std::vector<uint8_t> spv = read_file(dir + "/push_constants.spv");
+    if (spv.empty()) {
+        std::fprintf(stderr, "FAIL: cannot read push_constants.spv\n");
+        vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+        return false;
+    }
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+
+    auto make_layout = [&](const VkPushConstantRange* ranges,
+                           uint32_t count, VkPipelineLayout* out) {
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        pli.pushConstantRangeCount = count;
+        pli.pPushConstantRanges = ranges;
+        return vkCreatePipelineLayout(ctx.device, &pli, nullptr, out);
+    };
+    auto make_pipeline = [&](VkPipelineLayout layout, VkResult* result) {
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = module;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        *result = vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                           nullptr, &pipe);
+        return pipe;
+    };
+
+    // Missing tail, shifted window and wrong stage all fail loudly.
+    {
+        VkPushConstantRange short_range{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+        VkPipelineLayout l = VK_NULL_HANDLE;
+        VK_CHECK(make_layout(&short_range, 1, &l));
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipeline(l, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "compute pipeline rejects layout missing accessed push tail");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        vkDestroyPipelineLayout(ctx.device, l, nullptr);
+    }
+    {
+        VkPushConstantRange shifted{VK_SHADER_STAGE_COMPUTE_BIT, 4, 12};
+        VkPipelineLayout l = VK_NULL_HANDLE;
+        VK_CHECK(make_layout(&shifted, 1, &l));
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipeline(l, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "compute pipeline rejects layout not covering offset 0");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        vkDestroyPipelineLayout(ctx.device, l, nullptr);
+    }
+    {
+        VkPushConstantRange wrong_stage{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 12};
+        VkPipelineLayout l = VK_NULL_HANDLE;
+        VK_CHECK(make_layout(&wrong_stage, 1, &l));
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipeline(l, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "compute pipeline rejects fragment-only push range");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        vkDestroyPipelineLayout(ctx.device, l, nullptr);
+    }
+
+    // Two disjoint compute ranges covering [0, 12) are accepted and the
+    // runtime updates split across them exact; incompatible vkCmdPushConstants
+    // stage masks/coverage are rejected without overwriting prior values.
+    VkPushConstantRange split[2] = {
+        {VK_SHADER_STAGE_COMPUTE_BIT, 0, 4},
+        {VK_SHADER_STAGE_COMPUTE_BIT, 4, 8}};
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(make_layout(split, 2, &layout));
+    VkResult pres = VK_SUCCESS;
+    VkPipeline pipeline = make_pipeline(layout, &pres);
+    EXPECT(pres == VK_SUCCESS && pipeline != VK_NULL_HANDLE,
+           "disjoint compute push ranges cover shader accesses");
+
+    Pipe p{};
+    p.set_layout = dsl;
+    p.layout = layout;
+    p.pipeline = pipeline;
+    VkDescriptorPoolSize psz{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &psz;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &p.pool));
+    VkDescriptorSetAllocateInfo dai{};
+    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = p.pool;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &dsl;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dai, &p.set));
+    Buffer out{};
+    if (!make_buffer(ctx, 32 * 6 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                     &out))
+        return false;
+    write_buffer(ctx, p, 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, out.buffer, 0,
+                 out.size);
+
+    uint8_t push[12] = {};
+    put_u16(push + 0, static_cast<uint16_t>(static_cast<int16_t>(-1000)));
+    put_u16(push + 2, 60000);
+    push[4] = static_cast<uint8_t>(static_cast<int8_t>(-5));
+    push[5] = 250;
+    put_u16(push + 6, f16_from_f32(1.5f));
+    put_u16(push + 8, static_cast<uint16_t>(static_cast<int16_t>(12345)));
+    uint8_t garbage[16];
+    for (uint8_t& b : garbage) b = 0x5A;
+
+    const VkCommandBufferBeginInfo bi{
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bool dispatched = vkResetCommandBuffer(ctx.cb, 0) == VK_SUCCESS &&
+                      vkBeginCommandBuffer(ctx.cb, &bi) == VK_SUCCESS;
+    if (dispatched) {
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+        vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                p.layout, 0, 1, &p.set, 0, nullptr);
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4,
+                           push);
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 4, 8,
+                           push + 4);
+        // Wrong stage and out-of-coverage ranges must be ignored.
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4,
+                           garbage);
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 8, 8,
+                           garbage);
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           16, garbage);
+        vkCmdPushConstants(ctx.cb, p.layout, VK_SHADER_STAGE_ALL, 0, 4,
+                           garbage);
+        vkCmdDispatch(ctx.cb, 1, 1, 1);
+        dispatched = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+    }
+    bool exact = dispatched && commit_sync(ctx);
+    EXPECT(exact, "split-range push constant dispatch succeeds");
+    if (exact) {
+        const uint32_t* got = static_cast<const uint32_t*>(out.mapped);
+        const int32_t acc = -1000 + 60000 - 5 + 250 + 12345;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            const uint32_t want[6] = {
+                static_cast<uint32_t>(acc) + lane,
+                static_cast<uint32_t>(static_cast<int32_t>(-1000)),
+                60000u,
+                static_cast<uint32_t>(static_cast<int32_t>(-5)) |
+                    (250u << 8),
+                static_cast<uint32_t>(f16_from_f32(1.5f)),
+                12345u};
+            for (int c = 0; c < 6; ++c)
+                if (got[lane * 6 + c] != want[c]) exact = false;
+        }
+        EXPECT(exact,
+               "invalid push constant stage/range calls did not overwrite");
+    }
+    destroy_buffer(ctx, &out);
+    vkDestroyDescriptorPool(ctx.device, p.pool, nullptr);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    return exact;
+}
+
 // ---- R4 subgroup extended types -----------------------------------------
 bool test_subgroup(Ctx& ctx, std::vector<uint8_t>* dump) {
     const std::string dir = AURORA_SPV_DIR;
@@ -1359,6 +1547,7 @@ int main() {
     const bool ok1 = test_uniform_blocks(ctx, &dump);
     const bool ok2 = test_storage_formats(ctx, &dump);
     const bool ok3 = test_push_constants(ctx, &dump);
+    const bool ok3b = test_push_constant_validation(ctx);
     const bool ok4 = test_subgroup(ctx, &dump);
     const bool ok5 = test_spec_constants(ctx, &dump);
     ctx.destroy();
@@ -1392,7 +1581,8 @@ int main() {
     if (okr)
         std::printf("uniform residual: robust1 all-or-nothing and robust2 "
                     "component guards exact\n");
-    EXPECT(ok1 && ok2 && ok3 && ok4 && ok5, "all G5 residual slices passed");
+    EXPECT(ok1 && ok2 && ok3 && ok3b && ok4 && ok5,
+           "all G5 residual slices passed");
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (const char* path = std::getenv("AURORA_G5_RESIDUAL_DUMP")) {
         std::ofstream f(path, std::ios::binary);

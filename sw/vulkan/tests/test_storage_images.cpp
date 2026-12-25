@@ -322,9 +322,10 @@ void destroy_pipeline(Ctx& ctx, Pipeline* p) {
     *p = Pipeline{};
 }
 
-void write_storage(Ctx& ctx, Pipeline& p, uint32_t binding,
-                   VkImageView view) {
+void write_storage_impl(Ctx& ctx, Pipeline& p, uint32_t binding,
+                        VkImageView view, VkSampler sampler) {
     VkDescriptorImageInfo ii{};
+    ii.sampler = sampler;
     ii.imageView = view;
     ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     VkWriteDescriptorSet w{};
@@ -335,6 +336,10 @@ void write_storage(Ctx& ctx, Pipeline& p, uint32_t binding,
     w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
     w.pImageInfo = &ii;
     vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+}
+void write_storage(Ctx& ctx, Pipeline& p, uint32_t binding,
+                   VkImageView view) {
+    write_storage_impl(ctx, p, binding, view, VK_NULL_HANDLE);
 }
 
 void write_storage_buffer(Ctx& ctx, Pipeline& p, uint32_t binding,
@@ -500,9 +505,8 @@ bool create_pipeline_with_types(Ctx& ctx, Pipeline* p,
 }
 
 // Records and submits just the dispatch.  Kept separate from the readback
-// barrier because the ICD tracks image layouts at command-record time: a
-// post-dispatch barrier recorded in the same buffer would make the dispatch
-// observe the new layout.
+// barrier so the dispatch observes the pre-copy layout; the ICD applies image
+// layout transitions in command-stream order at execution time.
 bool dispatch_only(Ctx& ctx, Pipeline& p, VkResult* submit_result = nullptr) {
     if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo bi{};
@@ -2209,9 +2213,26 @@ int main() {
     Pipeline pipe{};
     ok = ok && create_pipeline(ctx, &pipe, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                spv);
+    VkSampler ignore_sampler = VK_NULL_HANDLE;
     if (ok) {
-        write_storage(ctx, pipe, 0, src.view);
-        write_storage(ctx, pipe, 1, dst.view);
+        VkSamplerCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        sci.magFilter = VK_FILTER_NEAREST;
+        sci.minFilter = VK_FILTER_NEAREST;
+        sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sci.maxAnisotropy = 1.0f;
+        if (vkCreateSampler(ctx.device, &sci, nullptr, &ignore_sampler) !=
+            VK_SUCCESS) {
+            EXPECT(false, "sampler for storage-image ignore test created");
+            ignore_sampler = VK_NULL_HANDLE;
+        }
+        // Vulkan ignores VkDescriptorImageInfo::sampler for STORAGE_IMAGE
+        // descriptors; a non-null sampler must not reject or drop the binding.
+        write_storage_impl(ctx, pipe, 0, src.view, ignore_sampler);
+        write_storage_impl(ctx, pipe, 1, dst.view, ignore_sampler);
         ok = ok && dispatch_only(ctx, pipe);
         ok = ok && copy_out(ctx, dst, readback);
         if (ok) {
@@ -2290,6 +2311,7 @@ int main() {
     }
 
     destroy_pipeline(ctx, &pipe);
+    if (ignore_sampler) vkDestroySampler(ctx.device, ignore_sampler, nullptr);
     destroy_image(ctx, &src);
     destroy_image(ctx, &dst);
     destroy_buffer(ctx, &upload);

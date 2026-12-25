@@ -241,6 +241,13 @@ struct GraphicsInfo {
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
     // The ICD checks this against the VkPipelineLayout push-constant ranges.
     uint32_t push_constant_bytes = 0;
+    // Lowest and one-past-highest push-constant bank byte actually loaded by
+    // the shader.  Both are zero when the shader does not read push constants.
+    // The ICD validates that the pipeline layout's ranges cover this span for
+    // the shader's stage, allowing non-zero range offsets and disjoint
+    // per-stage ranges.
+    uint32_t push_constant_access_offset = 0;
+    uint32_t push_constant_access_end = 0;
 };
 
 struct CompileResult {

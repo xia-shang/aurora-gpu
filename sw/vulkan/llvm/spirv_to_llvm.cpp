@@ -715,6 +715,10 @@ public:
             r.graphics.has_frag_depth = has_frag_depth_;
             r.graphics.frag_depth_offset = frag_depth_offset_;
         }
+        if (push_access_end_ > 0) {
+            r.graphics.push_constant_access_offset = push_access_min_;
+            r.graphics.push_constant_access_end = push_access_end_;
+        }
         return r;
     }
 
@@ -5998,16 +6002,20 @@ private:
                           std::string* error) {
         const Type* t = type_of(type_id);
         if (!t) return fail(error, "push constant has an unknown type");
-        if (t->kind == Type::Float && t->width == 32)
+        if (t->kind == Type::Float && t->width == 32) {
+            note_push_access(offset, 4);
             return emit_temp("float",
                              "call float @aurora.push_f32(i32 " +
                                  std::to_string(offset) + ")",
                              true, out);
-        if (t->kind == Type::Int && t->width == 32)
+        }
+        if (t->kind == Type::Int && t->width == 32) {
+            note_push_access(offset, 4);
             return emit_temp("i32",
                              "call i32 @aurora.push_i32(i32 " +
                                  std::to_string(offset) + ")",
                              true, out);
+        }
         if ((t->kind == Type::Int && (t->width == 8 || t->width == 16)) ||
             (t->kind == Type::Float && t->width == 16)) {
             // Batch-15 R3: 8/16-bit storage push constants.  The push constant
@@ -6018,6 +6026,7 @@ private:
             if (offset < 0)
                 return fail(error, "push constant offset is negative");
             const int64_t aligned = offset & ~int64_t(3);
+            note_push_access(aligned, 4);
             const uint32_t shift =
                 static_cast<uint32_t>((offset & 3) * 8);
             const std::string word = tmp_expr(
@@ -6043,6 +6052,7 @@ private:
             return true;
         }
         if (t->kind == Type::Int && t->width == 64) {
+            note_push_access(offset, 8);
             const std::string lo = tmp_expr(
                 "call i32 @aurora.push_i32(i32 " +
                 std::to_string(offset) + ")");
@@ -12112,6 +12122,15 @@ private:
     std::set<uint32_t> spec_op_operands_;
     uint32_t push_var_ = 0;
     uint32_t push_bytes_ = 0;
+    uint32_t push_access_min_ = UINT32_MAX;
+    uint32_t push_access_end_ = 0;
+
+    void note_push_access(int64_t offset, uint32_t bytes) {
+        if (offset < 0) return;
+        const uint32_t begin = static_cast<uint32_t>(offset);
+        push_access_min_ = std::min(push_access_min_, begin);
+        push_access_end_ = std::max(push_access_end_, begin + bytes);
+    }
     std::vector<Function> functions_;
     Function* cur_fn_ = nullptr;
     const Function* entry_fn_ = nullptr;

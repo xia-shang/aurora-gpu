@@ -649,6 +649,17 @@ struct Cmd {
 
     // Images.
     VkImage_T* image = nullptr;
+    // Deferred image layout transitions applied when the command executes,
+    // not when it is recorded.  A later command in the same command buffer
+    // must not change the layout observed by an earlier dispatch/draw/copy.
+    VkImageLayout image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout copy_src_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout copy_dst_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    struct ImageLayoutTransition {
+        VkImage_T* image = nullptr;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    };
+    std::vector<ImageLayoutTransition> image_layout_transitions;
     VkClearColorValue clear_color{};
     bool clear_depth = true;
     bool clear_stencil = false;
@@ -812,7 +823,9 @@ struct VkCommandBuffer_T {
     VkQueryControlFlags inherited_query_flags = 0;
     bool inherited_conditional_rendering = false;
     bool secondary_drew = false;
-    VkPipeline_T* pipeline = nullptr;
+    // Graphics and compute pipeline bindings are independent state in Vulkan.
+    VkPipeline_T* graphics_pipeline = nullptr;
+    VkPipeline_T* compute_pipeline = nullptr;
     std::vector<BoundDescriptorSet> bound_sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
@@ -1069,14 +1082,14 @@ VkPhysicalDevice_T* physical_device() {
         l.bufferImageGranularity = 1;
         l.sparseAddressSpaceSize = 0;
         l.maxBoundDescriptorSets = 8;
-        l.maxPerStageDescriptorSamplers = 0;
+        l.maxPerStageDescriptorSamplers = 16;
         l.maxPerStageDescriptorUniformBuffers = 16;
         l.maxPerStageDescriptorStorageBuffers = 16;
         l.maxPerStageDescriptorSampledImages = 16;
         l.maxPerStageDescriptorStorageImages = 8;
         l.maxPerStageDescriptorInputAttachments = 4;
         l.maxPerStageResources = 32;
-        l.maxDescriptorSetSamplers = 0;
+        l.maxDescriptorSetSamplers = 32;
         l.maxDescriptorSetUniformBuffers = 64;
         l.maxDescriptorSetUniformBuffersDynamic = 16;
         l.maxDescriptorSetStorageBuffers = 64;
@@ -3454,6 +3467,87 @@ const LayoutBinding* find_layout_binding(const VkPipelineLayout_T* layout,
     for (const LayoutBinding& lb : sl->bindings)
         if (lb.binding == binding) return &lb;
     return nullptr;
+}
+
+// Expand the wildcard stage masks accepted by the bounded layout/pipeline
+// contract to the shader stages this ICD actually implements.  ALL_GRAPHICS
+// and ALL are valid Vulkan shader-stage masks, but geometry/tessellation and
+// other stages are not implemented, so they cover only the supported subset.
+VkShaderStageFlags effective_push_stage_mask(VkShaderStageFlags flags) {
+    const VkShaderStageFlags supported =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    if (flags == VK_SHADER_STAGE_ALL) return supported;
+    if (flags == VK_SHADER_STAGE_ALL_GRAPHICS)
+        return VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    return flags;
+}
+
+// True when every byte in [begin, end) is covered by some declared push
+// constant range whose stage mask includes `stage_bit`.
+bool push_constant_stage_range_covered(const VkPipelineLayout_T* layout,
+                                       VkShaderStageFlags stage_bit,
+                                       uint32_t begin, uint32_t end) {
+    if (!layout || end <= begin) return end <= begin;
+    for (uint32_t byte = begin; byte < end; ++byte) {
+        bool covered = false;
+        for (const VkPushConstantRange& r : layout->push_ranges) {
+            if ((effective_push_stage_mask(r.stageFlags) & stage_bit) == 0)
+                continue;
+            if (byte >= r.offset && byte < r.offset + r.size) {
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) return false;
+    }
+    return true;
+}
+
+bool validate_pipeline_creation_feedback(
+    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count) {
+    if (!fb) return true;
+    if (!fb->pPipelineCreationFeedback) {
+        ICD_ERROR("pipeline creation feedback: null "
+                  "pPipelineCreationFeedback");
+        return false;
+    }
+    if (fb->pipelineStageCreationFeedbackCount > stage_count) {
+        ICD_ERROR("pipeline creation feedback: stage count %u exceeds the "
+                  "pipeline stage count %u",
+                  fb->pipelineStageCreationFeedbackCount, stage_count);
+        return false;
+    }
+    if (fb->pipelineStageCreationFeedbackCount > 0 &&
+        !fb->pPipelineStageCreationFeedbacks) {
+        ICD_ERROR("pipeline creation feedback: null "
+                  "pPipelineStageCreationFeedbacks with count %u",
+                  fb->pipelineStageCreationFeedbackCount);
+        return false;
+    }
+    return true;
+}
+
+// The bounded compiler has no per-creation timing or cache-hit telemetry.
+// Accepting VkPipelineCreationFeedbackCreateInfo and publishing the
+// documented "feedback not valid" state (zero flags/duration) is honest and
+// leaves callers with defined output values instead of rejecting a core
+// Vulkan 1.3 pipeline create pNext structure.
+void apply_pipeline_creation_feedback(
+    const VkPipelineCreationFeedbackCreateInfo* fb, uint32_t stage_count) {
+    if (!fb) return;
+    if (fb->pPipelineCreationFeedback) {
+        fb->pPipelineCreationFeedback->flags = 0;
+        fb->pPipelineCreationFeedback->duration = 0;
+    }
+    const uint32_t count =
+        std::min(fb->pipelineStageCreationFeedbackCount, stage_count);
+    if (fb->pPipelineStageCreationFeedbacks) {
+        for (uint32_t i = 0; i < count; ++i) {
+            fb->pPipelineStageCreationFeedbacks[i].flags = 0;
+            fb->pPipelineStageCreationFeedbacks[i].duration = 0;
+        }
+    }
 }
 
 // Rejects a shader/layout descriptor-type mismatch instead of silently
@@ -10174,8 +10268,14 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
-                // RefBackend execution is sequential, but issue a real host
-                // fence so the barrier has observable memory-barrier semantics.
+                // Apply deferred layout transitions at their command-stream
+                // position, then issue a real host fence so the barrier has
+                // observable memory-barrier semantics.
+                for (const Cmd::ImageLayoutTransition& t :
+                     c.image_layout_transitions) {
+                    if (t.image && is_obj(&t.image->h, ObjType::Image))
+                        t.image->layout = t.layout;
+                }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 {
                     const uint64_t start = gpu_start();
@@ -10313,6 +10413,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                             error);
                 }
                 if (r != VK_SUCCESS) return r;
+                c.image->layout = c.image_layout;
                 break;
             }
             case Cmd::Kind::ClearDepthStencilImage: {
@@ -10348,6 +10449,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         clear_stencil, error);
                 }
                 if (r != VK_SUCCESS) return r;
+                c.image->layout = c.image_layout;
                 break;
             }
             case Cmd::Kind::BeginRenderPass: {
@@ -10931,6 +11033,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         execute_copy_image_region2(device, src, dst, r, error);
                     if (rv != VK_SUCCESS) return rv;
                 }
+                src->layout = c.copy_src_layout;
+                dst->layout = c.copy_dst_layout;
                 gpu_event("CopyImage", start,
                           aurora::trace::Args().num(
                               "regions",
@@ -10952,6 +11056,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         device, src, dst, r, c.blit_filter, error);
                     if (rv != VK_SUCCESS) return rv;
                 }
+                src->layout = c.copy_src_layout;
+                dst->layout = c.copy_dst_layout;
                 gpu_event("BlitImage", start,
                           aurora::trace::Args()
                               .num("regions",
@@ -10984,6 +11090,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         device, src, dst, c.resolve_regions, error);
                 }
                 if (r != VK_SUCCESS) return r;
+                src->layout = c.copy_src_layout;
+                dst->layout = c.copy_dst_layout;
                 break;
             }
             case Cmd::Kind::WriteTimestamp: {
@@ -11494,6 +11602,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         error);
                     if (r != VK_SUCCESS) return r;
                 }
+                c.image->layout = c.image_layout;
                 break;
             }
         }
@@ -17044,30 +17153,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                 }
                 const bool view_null = ii.imageView == VK_NULL_HANDLE;
                 const bool sampler_null = ii.sampler == VK_NULL_HANDLE;
-                if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
-                    !sampler_null) {
-                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
-                              "%u element %u must not carry a sampler",
-                              w.dstBinding, e);
-                    set->images.erase(key);
-                    continue;
-                }
-                if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-                    !sampler_null) {
-                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLED_IMAGE binding "
-                              "%u element %u must not carry a sampler",
-                              w.dstBinding, e);
-                    set->images.erase(key);
-                    continue;
-                }
-                if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
-                    !sampler_null) {
-                    ICD_ERROR("vkUpdateDescriptorSets: INPUT_ATTACHMENT "
-                              "binding %u element %u must not carry a sampler",
-                              w.dstBinding, e);
-                    set->images.erase(key);
-                    continue;
-                }
+                // Vulkan ignores VkDescriptorImageInfo::sampler for
+                // SAMPLED_IMAGE, STORAGE_IMAGE and INPUT_ATTACHMENT
+                // descriptors (it is only consumed for SAMPLER and
+                // COMBINED_IMAGE_SAMPLER).  Do not reject callers that pass
+                // a non-null sampler pointer alongside these types.
+                (void)sampler_null;
                 const bool null_desc =
                     view_null ||
                     (w.descriptorType ==
@@ -17389,11 +17480,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     aurora::trace::Span trace_span(
         "vkCreateComputePipelines",
         aurora::trace::Args().num("createInfoCount", createInfoCount));
-    (void)pipelineCache;
     (void)pAllocator;
-    if (!valid_device(device) || !pCreateInfos || !pPipelines)
+    if (!valid_device(device) ||
+        (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (pipelineCache != VK_NULL_HANDLE) {
+        VkPipelineCache_T* cache =
+            reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
+        if (!is_obj(&cache->h, ObjType::PipelineCache) ||
+            cache->device != d) {
+            ICD_ERROR("vkCreateComputePipelines: invalid pipeline cache");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         pPipelines[i] = VK_NULL_HANDLE;
@@ -17404,27 +17504,82 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0 ||
-            ci.basePipelineHandle != VK_NULL_HANDLE ||
-            (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
-            ICD_ERROR("vkCreateComputePipelines: pipeline derivatives/base "
-                      "pipelines are not supported");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
-        if (ci.flags != 0) {
+        const VkPipelineCreateFlags supported_flags =
+            VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
+            VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        if ((ci.flags & ~supported_flags) != 0) {
             ICD_ERROR("vkCreateComputePipelines: pipeline create flags 0x%x "
                       "are not supported", static_cast<unsigned>(ci.flags));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (ci.pNext) {
-            ICD_ERROR("vkCreateComputePipelines: unsupported pipeline create "
-                      "pNext structure sType %u",
-                      static_cast<unsigned>(
-                          reinterpret_cast<const VkBaseInStructure*>(ci.pNext)
-                              ->sType));
+        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0) {
+            const bool has_handle = ci.basePipelineHandle != VK_NULL_HANDLE;
+            const bool has_index = ci.basePipelineIndex >= 0;
+            if (has_handle == has_index) {
+                ICD_ERROR("vkCreateComputePipelines: a derivative pipeline "
+                          "needs exactly one of basePipelineHandle or "
+                          "basePipelineIndex");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (has_handle) {
+                VkPipeline_T* base =
+                    reinterpret_cast<VkPipeline_T*>(ci.basePipelineHandle);
+                if (!is_obj(&base->h, ObjType::Pipeline) ||
+                    base->device != d ||
+                    base->kind != PipelineKind::Compute) {
+                    ICD_ERROR("vkCreateComputePipelines: invalid compute "
+                              "base pipeline handle");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
+            } else if (static_cast<uint32_t>(ci.basePipelineIndex) >=
+                           createInfoCount ||
+                       static_cast<uint32_t>(ci.basePipelineIndex) == i) {
+                ICD_ERROR("vkCreateComputePipelines: basePipelineIndex %d is "
+                          "outside this batch or refers to itself",
+                          ci.basePipelineIndex);
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+        } else if (ci.basePipelineHandle != VK_NULL_HANDLE ||
+                   (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
+            ICD_ERROR("vkCreateComputePipelines: base pipeline handle/index "
+                      "requires VK_PIPELINE_CREATE_DERIVATIVE_BIT");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+        bool compute_pnext_ok = true;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+             b; b = b->pNext) {
+            if (b->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                if (feedback) {
+                    ICD_ERROR("vkCreateComputePipelines: duplicate pipeline "
+                              "creation feedback pNext");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    feedback = nullptr;
+                    compute_pnext_ok = false;
+                    break;
+                }
+                feedback = reinterpret_cast<
+                    const VkPipelineCreationFeedbackCreateInfo*>(b);
+            } else {
+                ICD_ERROR("vkCreateComputePipelines: unsupported pipeline "
+                          "create pNext structure sType %u",
+                          static_cast<unsigned>(b->sType));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                feedback = nullptr;
+                compute_pnext_ok = false;
+                break;
+            }
+        }
+        if (!compute_pnext_ok) continue;
+        if (!validate_pipeline_creation_feedback(feedback, 1)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
         if (stage.sType !=
@@ -17432,6 +17587,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             stage.pNext) {
             ICD_ERROR("vkCreateComputePipelines: invalid shader stage sType "
                       "or unsupported pNext");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (stage.flags != 0) {
+            ICD_ERROR("vkCreateComputePipelines: shader stage flags 0x%x are "
+                      "not supported",
+                      static_cast<unsigned>(stage.flags));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -17533,6 +17695,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (cr.graphics.push_constant_access_end >
+            cr.graphics.push_constant_access_offset) {
+            const uint32_t begin = cr.graphics.push_constant_access_offset;
+            const uint32_t end = cr.graphics.push_constant_access_end;
+            if (!push_constant_stage_range_covered(
+                    layout, VK_SHADER_STAGE_COMPUTE_BIT, begin, end)) {
+                ICD_ERROR("vkCreateComputePipelines: shader reads push "
+                          "constants in [%u, %u) but no declared compute "
+                          "range covers those bytes", begin, end);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         const uint64_t local_invocations =
             static_cast<uint64_t>(cr.local_size[0]) * cr.local_size[1] *
             cr.local_size[2];
@@ -17574,6 +17749,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->local_size[0] = cr.local_size[0];
         p->local_size[1] = cr.local_size[1];
         p->local_size[2] = cr.local_size[2];
+        apply_pipeline_creation_feedback(feedback, 1);
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
         if (i == 0)
             trace_span.arg(aurora::trace::Args()
@@ -17587,9 +17763,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo* pCreateInfos,
     const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
-    (void)pipelineCache;
     (void)pAllocator;
-    if (!valid_device(device) || !pCreateInfos || !pPipelines)
+    if (!valid_device(device) ||
+        (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     if (!d->backend->supports_graphics()) {
@@ -17597,6 +17773,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                   "rasterizer; the RTL simulator only supports compute",
                   d->backend->name());
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pipelineCache != VK_NULL_HANDLE) {
+        VkPipelineCache_T* cache =
+            reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
+        if (!is_obj(&cache->h, ObjType::PipelineCache) ||
+            cache->device != d) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid pipeline cache");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
@@ -17607,17 +17792,49 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (ci.flags != 0) {
+        const VkPipelineCreateFlags supported_flags =
+            VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
+            VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+        if ((ci.flags & ~supported_flags) != 0) {
             ICD_ERROR("vkCreateGraphicsPipelines: pipeline create flags 0x%x "
                       "are not supported", static_cast<unsigned>(ci.flags));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0 ||
-            ci.basePipelineHandle != VK_NULL_HANDLE ||
-            (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: pipeline derivatives/base "
-                      "pipelines are not supported");
+        if ((ci.flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) != 0) {
+            const bool has_handle = ci.basePipelineHandle != VK_NULL_HANDLE;
+            const bool has_index = ci.basePipelineIndex >= 0;
+            if (has_handle == has_index) {
+                ICD_ERROR("vkCreateGraphicsPipelines: a derivative pipeline "
+                          "needs exactly one of basePipelineHandle or "
+                          "basePipelineIndex");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (has_handle) {
+                VkPipeline_T* base =
+                    reinterpret_cast<VkPipeline_T*>(ci.basePipelineHandle);
+                if (!is_obj(&base->h, ObjType::Pipeline) ||
+                    base->device != d ||
+                    base->kind != PipelineKind::Graphics) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: invalid graphics "
+                              "base pipeline handle");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
+            } else if (static_cast<uint32_t>(ci.basePipelineIndex) >=
+                           createInfoCount ||
+                       static_cast<uint32_t>(ci.basePipelineIndex) == i) {
+                ICD_ERROR("vkCreateGraphicsPipelines: basePipelineIndex %d is "
+                          "outside this batch or refers to itself",
+                          ci.basePipelineIndex);
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+        } else if (ci.basePipelineHandle != VK_NULL_HANDLE ||
+                   (ci.basePipelineIndex != -1 && ci.basePipelineIndex != 0)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: base pipeline handle/index "
+                      "requires VK_PIPELINE_CREATE_DERIVATIVE_BIT");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -17666,8 +17883,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkFormat pipeline_depth_format = VK_FORMAT_UNDEFINED;
         VkFormat pipeline_stencil_format = VK_FORMAT_UNDEFINED;
         bool pipeline_has_depth = false;
+        const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
         if (dynamic_pipeline) {
             const VkPipelineRenderingCreateInfo* ri = nullptr;
+            bool pnext_ok = true;
             for (const VkBaseInStructure* b =
                      reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
                  b; b = b->pNext) {
@@ -17677,28 +17896,39 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
                                   "VkPipelineRenderingCreateInfo in pNext");
                         overall = VK_ERROR_INITIALIZATION_FAILED;
-                        ri = nullptr;
+                        pnext_ok = false;
                         break;
                     }
                     ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(
                         b);
                 } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                    if (feedback) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "pipeline creation feedback in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    feedback = reinterpret_cast<
+                        const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else if (b->sType ==
                            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
                               "rasterization stream state is not supported");
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                    ri = nullptr;
+                    pnext_ok = false;
                     break;
                 } else {
                     ICD_ERROR("vkCreateGraphicsPipelines: unsupported pNext "
                               "structure sType %u in the pipeline create "
                               "chain", static_cast<unsigned>(b->sType));
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                    ri = nullptr;
+                    pnext_ok = false;
                     break;
                 }
             }
-            if (overall != VK_SUCCESS) continue;
+            if (!pnext_ok) continue;
             if (!ri) {
                 ICD_ERROR("vkCreateGraphicsPipelines: a pipeline with no "
                           "render pass requires VkPipelineRenderingCreateInfo "
@@ -17783,15 +18013,32 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
             pipeline_stencil_format = ri->stencilAttachmentFormat;
         } else {
-            if (ci.pNext) {
-                const VkBaseInStructure* b =
-                    reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
-                ICD_ERROR("vkCreateGraphicsPipelines: pNext structure sType %u "
-                          "is not supported when the pipeline names a render "
-                          "pass", static_cast<unsigned>(b->sType));
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
+            bool pnext_ok = true;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                    if (feedback) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "pipeline creation feedback in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    feedback = reinterpret_cast<
+                        const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else {
+                    ICD_ERROR("vkCreateGraphicsPipelines: pNext structure "
+                              "sType %u is not supported when the pipeline "
+                              "names a render pass",
+                              static_cast<unsigned>(b->sType));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    pnext_ok = false;
+                    break;
+                }
             }
+            if (!pnext_ok) continue;
             if (!is_obj(&rp->h, ObjType::RenderPass)) {
                 ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass");
                 overall = VK_ERROR_INITIALIZATION_FAILED;
@@ -17809,11 +18056,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        if (!validate_pipeline_creation_feedback(feedback, ci.stageCount)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
         const VkPipelineShaderStageCreateInfo* vs = nullptr;
         const VkPipelineShaderStageCreateInfo* fs = nullptr;
         bool bad_stage = false;
         for (uint32_t s = 0; s < ci.stageCount; ++s) {
             const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
+            if (st.sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
+                st.pNext) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid shader stage "
+                          "sType or unsupported pNext");
+                bad_stage = true;
+                break;
+            }
+            if (st.flags != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: shader stage flags 0x%x "
+                          "are not supported",
+                          static_cast<unsigned>(st.flags));
+                bad_stage = true;
+                break;
+            }
             if (st.pSpecializationInfo &&
                 st.pSpecializationInfo->mapEntryCount > 0) {
                 ICD_ERROR("vkCreateGraphicsPipelines: specialization constants "
@@ -18788,37 +19054,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        // A graphics push-constant block must be covered by a declared
-        // VkPushConstantRange.  Without this check the shader would read
-        // zero-filled constant-bank bytes: a silent wrong answer.
-        const uint32_t push_needed =
-            std::max(vcr.graphics.push_constant_bytes,
-                     fcr.graphics.push_constant_bytes);
-        if (push_needed > 0) {
-            // The compiler addresses the graphics push-constant block from
-            // constant-bank offset PUSH_CONSTANT (block offset 0).  A range
-            // with a non-zero offset would be copied at the wrong place, so
-            // only offset-0 ranges are accepted rather than silently
-            // misreading the constant bank.
-            bool push_ok = false;
-            for (const VkPushConstantRange& r : layout->push_ranges) {
-                const VkShaderStageFlags stages =
-                    r.stageFlags & (VK_SHADER_STAGE_VERTEX_BIT |
-                                    VK_SHADER_STAGE_FRAGMENT_BIT);
-                if (stages != 0 && r.offset == 0 && r.size >= push_needed) {
-                    push_ok = true;
-                    break;
-                }
-            }
-            if (!push_ok) {
-                ICD_ERROR("vkCreateGraphicsPipelines: shaders use %u bytes of "
-                          "push constants but no vertex/fragment range "
-                          "covering [0, %u) is declared (non-zero push range "
-                          "offsets are not supported)",
-                          push_needed, push_needed);
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
+        // Every push-constant byte actually read by each shader stage must
+        // be covered by a declared range for that stage.  This permits
+        // non-zero range offsets and disjoint vertex/fragment ranges while
+        // still refusing a silent read of zero-filled constant-bank bytes.
+        auto push_stage_ok = [&](const char* stage_name,
+                                 const aurora::GraphicsInfo& info,
+                                 VkShaderStageFlags stage_bit) -> bool {
+            const uint32_t begin = info.push_constant_access_offset;
+            const uint32_t end = info.push_constant_access_end;
+            if (end <= begin) return true;
+            if (push_constant_stage_range_covered(layout, stage_bit, begin,
+                                                  end))
+                return true;
+            ICD_ERROR("vkCreateGraphicsPipelines: %s shader reads push "
+                      "constants in [%u, %u) but no declared range for that "
+                      "stage covers those bytes", stage_name, begin, end);
+            return false;
+        };
+        if (!push_stage_ok("vertex", vcr.graphics,
+                           VK_SHADER_STAGE_VERTEX_BIT) ||
+            !push_stage_ok("fragment", fcr.graphics,
+                           VK_SHADER_STAGE_FRAGMENT_BIT)) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
         }
 
         VkPipeline_T* p = new_obj<VkPipeline_T>();
@@ -19012,6 +19271,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
+        apply_pipeline_creation_feedback(feedback, ci.stageCount);
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;
@@ -19034,10 +19294,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfo ||
         pCreateInfo->sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
-        pCreateInfo->pNext || pCreateInfo->flags != 0 ||
+        pCreateInfo->pNext ||
+        (pCreateInfo->flags &
+         ~VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) != 0 ||
         (pCreateInfo->initialDataSize > 0 && !pCreateInfo->pInitialData)) {
         ICD_ERROR("vkCreatePipelineCache: invalid create info or "
-                  "unsupported pNext/flags");
+                  "unsupported pNext/flags (only "
+                  "EXTERNALLY_SYNCHRONIZED_BIT is accepted)");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
@@ -19076,16 +19339,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(
         ICD_ERROR("vkGetPipelineCacheData: invalid pipeline cache");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    constexpr size_t kCacheHeaderBytes = 32;
     const size_t size = c->data.size();
     if (!pData) {
         *pDataSize = size;
         return VK_SUCCESS;
     }
-    if (*pDataSize < size) {
-        *pDataSize = size;
+    // If even the fixed 32-byte cache header does not fit, Vulkan requires
+    // no bytes to be written and pDataSize to be set to zero.
+    if (*pDataSize < kCacheHeaderBytes) {
+        *pDataSize = 0;
         return VK_INCOMPLETE;
     }
-    std::memcpy(pData, c->data.data(), size);
+    const size_t copy = std::min(*pDataSize, size);
+    std::memcpy(pData, c->data.data(), copy);
+    if (*pDataSize < size) {
+        *pDataSize = copy;
+        return VK_INCOMPLETE;
+    }
     *pDataSize = size;
     return VK_SUCCESS;
 }
@@ -19093,10 +19364,37 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(
     VkDevice device, VkPipelineCache dstCache, uint32_t srcCacheCount,
     const VkPipelineCache* pSrcCaches) {
-    (void)device;
-    (void)dstCache;
-    (void)srcCacheCount;
-    (void)pSrcCaches;
+    if (!valid_device(device) || !dstCache)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineCache_T* dst =
+        reinterpret_cast<VkPipelineCache_T*>(dstCache);
+    if (!is_obj(&dst->h, ObjType::PipelineCache) || dst->device != device) {
+        ICD_ERROR("vkMergePipelineCaches: invalid destination pipeline cache");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (srcCacheCount > 0 && !pSrcCaches) {
+        ICD_ERROR("vkMergePipelineCaches: null pSrcCaches with count %u",
+                  srcCacheCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (uint32_t i = 0; i < srcCacheCount; ++i) {
+        VkPipelineCache_T* src =
+            reinterpret_cast<VkPipelineCache_T*>(pSrcCaches[i]);
+        if (!src || !is_obj(&src->h, ObjType::PipelineCache) ||
+            src->device != device) {
+            ICD_ERROR("vkMergePipelineCaches: invalid source pipeline cache "
+                      "%u", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (src == dst) {
+            ICD_ERROR("vkMergePipelineCaches: destination cache appears in "
+                      "pSrcCaches[%u]", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    // Bounded cache payload: each cache carries only the fixed header, which
+    // is identical for caches of the same device, so merging has no
+    // additional serialized blobs to combine.
     return VK_SUCCESS;
 }
 
@@ -19161,7 +19459,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
     for (VkCommandBuffer_T* cb : p->buffers) {
         cb->recording = false;
         cb->executable = false;
-        cb->pipeline = nullptr;
+        cb->graphics_pipeline = nullptr;
+        cb->compute_pipeline = nullptr;
         cb->bound_sets.clear();
         cb->vertex_buffers.clear();
         cb->index_buffer = nullptr;
@@ -19559,7 +19858,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     }
     cb->recording = true;
     cb->executable = false;
-    cb->pipeline = nullptr;
+    cb->graphics_pipeline = nullptr;
+    cb->compute_pipeline = nullptr;
     cb->has_dynamic_viewport = false;
     cb->has_dynamic_scissor = false;
     cb->active_viewport = VkViewport{};
@@ -19707,7 +20007,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     VkCommandBuffer_T* cb = commandBuffer;
     cb->recording = false;
     cb->executable = false;
-    cb->pipeline = nullptr;
+    cb->graphics_pipeline = nullptr;
+    cb->compute_pipeline = nullptr;
     cb->has_dynamic_viewport = false;
     cb->has_dynamic_scissor = false;
     cb->active_viewport = VkViewport{};
@@ -20145,7 +20446,7 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     if (cb->active_render_pass) cb->active_render_pass_drew = true;
     if (cb->is_secondary) cb->secondary_drew = true;
     c->render_area = cb->active_render_area;
-    const VkPipeline_T* p = cb->pipeline;
+    const VkPipeline_T* p = cb->graphics_pipeline;
     if (p && p->kind == PipelineKind::Graphics) {
         c->viewport = p->graphics.dynamic_viewport
                           ? cb->active_viewport
@@ -20542,15 +20843,15 @@ bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
         ICD_ERROR("%s: no render pass or dynamic rendering is active", what);
         return false;
     }
-    if (!cb->pipeline || cb->pipeline->kind != PipelineKind::Graphics) {
+    if (!cb->graphics_pipeline || cb->graphics_pipeline->kind != PipelineKind::Graphics) {
         ICD_ERROR("%s: no graphics pipeline is bound", what);
         return false;
     }
-    if (!check_pipeline_matches_target(cb, cb->pipeline, what)) return false;
-    if (!check_dynamic_pipeline_state(cb, cb->pipeline, what)) return false;
+    if (!check_pipeline_matches_target(cb, cb->graphics_pipeline, what)) return false;
+    if (!check_dynamic_pipeline_state(cb, cb->graphics_pipeline, what)) return false;
     c->kind = Cmd::Kind::Draw;
-    c->pipeline = cb->pipeline;
-    if (!apply_dynamic_state(cb, cb->pipeline, &c->graphics, what))
+    c->pipeline = cb->graphics_pipeline;
+    if (!apply_dynamic_state(cb, cb->graphics_pipeline, &c->graphics, what))
         return false;
     c->has_graphics_snapshot = true;
     capture_draw_target(cb, c);
@@ -21181,8 +21482,8 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     c.image = image;
     c.image_buffer = buffer;
     c.regions = regions;
+    c.image_layout = layout;
     cb->cmds.push_back(std::move(c));
-    image->layout = layout;
     return true;
 }
 
@@ -21316,9 +21617,9 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.copy_src_image = src;
     c.copy_dst_image = dst;
     c.image_copy_regions = regions;
+    c.copy_src_layout = src_layout;
+    c.copy_dst_layout = dst_layout;
     cb->cmds.push_back(std::move(c));
-    src->layout = src_layout;
-    dst->layout = dst_layout;
     return true;
 }
 
@@ -21517,9 +21818,9 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.copy_dst_image = dst;
     c.blit_regions = regions;
     c.blit_filter = filter;
+    c.copy_src_layout = src_layout;
+    c.copy_dst_layout = dst_layout;
     cb->cmds.push_back(std::move(c));
-    src->layout = src_layout;
-    dst->layout = dst_layout;
     return true;
 }
 
@@ -21660,9 +21961,9 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.resolve_src = src;
     c.resolve_dst = dst;
     c.resolve_regions = std::move(out_regions);
+    c.copy_src_layout = src_layout;
+    c.copy_dst_layout = dst_layout;
     cb->cmds.push_back(std::move(c));
-    src->layout = src_layout;
-    dst->layout = dst_layout;
     return true;
 }
 
@@ -21700,7 +22001,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
                   "device");
         return;
     }
-    commandBuffer->pipeline = p;
+    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS)
+        commandBuffer->graphics_pipeline = p;
+    else
+        commandBuffer->compute_pipeline = p;
     trace_span.arg(aurora::trace::Args().str("kernel", p->kernel.name.c_str()));
 }
 
@@ -21843,15 +22147,47 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
                   "different device");
         return;
     }
-    (void)stageFlags;
+    if (stageFlags == 0) {
+        ICD_ERROR("vkCmdPushConstants: stageFlags must be non-zero");
+        return;
+    }
+    const VkShaderStageFlags supported_stages =
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+        VK_SHADER_STAGE_COMPUTE_BIT;
+    if (stageFlags != VK_SHADER_STAGE_ALL &&
+        stageFlags != VK_SHADER_STAGE_ALL_GRAPHICS &&
+        (stageFlags & ~supported_stages) != 0) {
+        ICD_ERROR("vkCmdPushConstants: unsupported stageFlags 0x%x",
+                  static_cast<unsigned>(stageFlags));
+        return;
+    }
+    if ((offset % 4) != 0 || (size % 4) != 0 || size == 0) {
+        ICD_ERROR("vkCmdPushConstants: offset %u and size %u must be 4-byte "
+                  "aligned and non-zero", offset, size);
+        return;
+    }
     if (offset > kMaxPushConstantBytes || size > kMaxPushConstantBytes - offset) {
         ICD_ERROR("vkCmdPushConstants: range [%u, %u) exceeds %u bytes", offset,
                   offset + size, kMaxPushConstantBytes);
         return;
     }
-    if (size > 0 && !pValues) {
+    if (!pValues) {
         ICD_ERROR("vkCmdPushConstants: null data");
         return;
+    }
+    const VkShaderStageFlags effective = effective_push_stage_mask(stageFlags);
+    const VkShaderStageFlags stage_bits[3] = {
+        VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT,
+        VK_SHADER_STAGE_COMPUTE_BIT};
+    for (VkShaderStageFlags bit : stage_bits) {
+        if ((effective & bit) == 0) continue;
+        if (!push_constant_stage_range_covered(pipeline_layout, bit, offset,
+                                               offset + size)) {
+            ICD_ERROR("vkCmdPushConstants: layout has no push constant range "
+                      "for stage 0x%x covering [%u, %u)",
+                      static_cast<unsigned>(bit), offset, offset + size);
+            return;
+        }
     }
     std::memcpy(commandBuffer->push + offset, pValues, size);
 }
@@ -21867,11 +22203,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
             .num("gridZ", groupCountZ));
     if (!check_recording(commandBuffer, "vkCmdDispatch")) return;
     if (reject_secondary_command(commandBuffer, "vkCmdDispatch")) return;
-    if (!commandBuffer->pipeline) {
+    if (!commandBuffer->compute_pipeline) {
         ICD_ERROR("vkCmdDispatch: no compute pipeline is bound");
         return;
     }
-    if (commandBuffer->pipeline->kind != PipelineKind::Compute) {
+    if (commandBuffer->compute_pipeline->kind != PipelineKind::Compute) {
         ICD_ERROR("vkCmdDispatch: the bound pipeline is not a compute "
                   "pipeline");
         return;
@@ -21902,7 +22238,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     }
     Cmd c;
     c.kind = Cmd::Kind::Dispatch;
-    c.pipeline = commandBuffer->pipeline;
+    c.pipeline = commandBuffer->compute_pipeline;
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.gx = groupCountX;
@@ -21930,11 +22266,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
             .num("offset", static_cast<int64_t>(offset)));
     if (!check_recording(commandBuffer, "vkCmdDispatchIndirect")) return;
     if (reject_secondary_command(commandBuffer, "vkCmdDispatchIndirect")) return;
-    if (!commandBuffer->pipeline) {
+    if (!commandBuffer->compute_pipeline) {
         ICD_ERROR("vkCmdDispatchIndirect: no compute pipeline is bound");
         return;
     }
-    if (commandBuffer->pipeline->kind != PipelineKind::Compute) {
+    if (commandBuffer->compute_pipeline->kind != PipelineKind::Compute) {
         ICD_ERROR("vkCmdDispatchIndirect: the bound pipeline is not a compute "
                   "pipeline");
         return;
@@ -21946,7 +22282,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
         return;
     Cmd c;
     c.kind = Cmd::Kind::Dispatch;
-    c.pipeline = commandBuffer->pipeline;
+    c.pipeline = commandBuffer->compute_pipeline;
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.indirect = true;
@@ -23596,7 +23932,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
             .num("firstVertex", firstVertex)
             .u64("pipeline",
                  reinterpret_cast<uintptr_t>(commandBuffer
-                                                 ? commandBuffer->pipeline
+                                                 ? commandBuffer->graphics_pipeline
                                                  : nullptr)));
     if (!check_recording(commandBuffer, "vkCmdDraw")) return;
     if (reject_inline_in_secondary_contents(commandBuffer, "vkCmdDraw"))
@@ -23607,15 +23943,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
         ICD_ERROR("vkCmdDraw: no render pass or dynamic rendering is active");
         return;
     }
-    if (!commandBuffer->pipeline ||
-        commandBuffer->pipeline->kind != PipelineKind::Graphics) {
+    if (!commandBuffer->graphics_pipeline ||
+        commandBuffer->graphics_pipeline->kind != PipelineKind::Graphics) {
         ICD_ERROR("vkCmdDraw: no graphics pipeline is bound");
         return;
     }
     if (!check_pipeline_matches_target(commandBuffer,
-                                       commandBuffer->pipeline, "vkCmdDraw"))
+                                       commandBuffer->graphics_pipeline, "vkCmdDraw"))
         return;
-    if (!check_dynamic_pipeline_state(commandBuffer, commandBuffer->pipeline,
+    if (!check_dynamic_pipeline_state(commandBuffer, commandBuffer->graphics_pipeline,
                                       "vkCmdDraw"))
         return;
     if (instanceCount > kMaxInstanceCount) {
@@ -23634,8 +23970,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     if (vertexCount == 0 || instanceCount == 0) return;
     Cmd c;
     c.kind = Cmd::Kind::Draw;
-    c.pipeline = commandBuffer->pipeline;
-    if (!apply_dynamic_state(commandBuffer, commandBuffer->pipeline,
+    c.pipeline = commandBuffer->graphics_pipeline;
+    if (!apply_dynamic_state(commandBuffer, commandBuffer->graphics_pipeline,
                              &c.graphics, "vkCmdDraw"))
         return;
     c.has_graphics_snapshot = true;
@@ -23648,7 +23984,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.instance_count = instanceCount;
     c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
-        "kernel", commandBuffer->pipeline->kernel.name.c_str()));
+        "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -23673,15 +24009,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
                   "active");
         return;
     }
-    if (!commandBuffer->pipeline ||
-        commandBuffer->pipeline->kind != PipelineKind::Graphics) {
+    if (!commandBuffer->graphics_pipeline ||
+        commandBuffer->graphics_pipeline->kind != PipelineKind::Graphics) {
         ICD_ERROR("vkCmdDrawIndexed: no graphics pipeline is bound");
         return;
     }
     if (!check_pipeline_matches_target(
-            commandBuffer, commandBuffer->pipeline, "vkCmdDrawIndexed"))
+            commandBuffer, commandBuffer->graphics_pipeline, "vkCmdDrawIndexed"))
         return;
-    if (!check_dynamic_pipeline_state(commandBuffer, commandBuffer->pipeline,
+    if (!check_dynamic_pipeline_state(commandBuffer, commandBuffer->graphics_pipeline,
                                       "vkCmdDrawIndexed"))
         return;
     if (instanceCount > kMaxInstanceCount) {
@@ -23717,8 +24053,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     }
     Cmd c;
     c.kind = Cmd::Kind::Draw;
-    c.pipeline = commandBuffer->pipeline;
-    if (!apply_dynamic_state(commandBuffer, commandBuffer->pipeline,
+    c.pipeline = commandBuffer->graphics_pipeline;
+    if (!apply_dynamic_state(commandBuffer, commandBuffer->graphics_pipeline,
                              &c.graphics, "vkCmdDrawIndexed"))
         return;
     c.has_graphics_snapshot = true;
@@ -23736,7 +24072,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     c.instance_count = instanceCount;
     c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
-        "kernel", commandBuffer->pipeline->kernel.name.c_str()));
+        "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -24403,9 +24739,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         c.kind = Cmd::Kind::ClearColorImage;
         c.image = img;
         c.clear_color = *pColor;
+        c.image_layout = imageLayout;
         commandBuffer->cmds.push_back(std::move(c));
     }
-    img->layout = imageLayout;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
@@ -24465,9 +24801,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
             (r.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
         c.depth_clear.depthStencil.depth = pDepthStencil->depth;
         c.depth_clear.depthStencil.stencil = pDepthStencil->stencil;
+        c.image_layout = imageLayout;
         commandBuffer->cmds.push_back(std::move(c));
     }
-    img->layout = imageLayout;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
@@ -24991,6 +25327,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             return;
         }
     }
+    std::vector<Cmd::ImageLayoutTransition> barrier_transitions;
     for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
         const VkImageMemoryBarrier& ib = pImageMemoryBarriers[i];
         VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
@@ -25044,13 +25381,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       bar_mips, bar_layers);
             return;
         }
-        // Layout transitions are validated no-ops: every supported layout
-        // addresses the same linear device memory, and the backend is
-        // synchronous.
-        img->layout = ib.newLayout;
+        // Layout transitions are deferred to execution: every supported
+        // layout addresses the same linear device memory, but an earlier
+        // command in this buffer must still observe the layout in effect at
+        // its position in the command stream.
+        barrier_transitions.push_back({img, ib.newLayout});
     }
     Cmd c;
     c.kind = Cmd::Kind::Barrier;
+    c.image_layout_transitions = std::move(barrier_transitions);
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -25115,6 +25454,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
             return;
         }
     }
+    std::vector<Cmd::ImageLayoutTransition> barrier2_transitions;
     for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
         const VkImageMemoryBarrier2& ib =
             pDependencyInfo->pImageMemoryBarriers[i];
@@ -25170,10 +25510,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                       bar2_mips, bar2_layers);
             return;
         }
-        img->layout = ib.newLayout;
+        barrier2_transitions.push_back({img, ib.newLayout});
     }
     Cmd c;
     c.kind = Cmd::Kind::Barrier;
+    c.image_layout_transitions = std::move(barrier2_transitions);
     commandBuffer->cmds.push_back(std::move(c));
 }
 

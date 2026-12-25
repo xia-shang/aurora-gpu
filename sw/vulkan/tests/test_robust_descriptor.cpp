@@ -351,11 +351,15 @@ bool create_compute_pipeline_blob(Ctx& ctx, VkDescriptorSetLayout set_layout,
                                   VkPipelineLayout* layout,
                                   VkPipeline* pipeline,
                                   const std::vector<uint8_t>& spv,
-                                  const std::string& label) {
+                                  const std::string& label,
+                                  uint32_t push_size = 0) {
+    VkPushConstantRange pcr{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_size};
     VkPipelineLayoutCreateInfo pli{};
     pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pli.setLayoutCount = 1;
     pli.pSetLayouts = &set_layout;
+    pli.pushConstantRangeCount = push_size ? 1u : 0u;
+    pli.pPushConstantRanges = push_size ? &pcr : nullptr;
     VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, layout));
     if (spv.empty()) {
         std::fprintf(stderr, "FAIL: %s is empty\n", label.c_str());
@@ -387,14 +391,15 @@ bool create_compute_pipeline_blob(Ctx& ctx, VkDescriptorSetLayout set_layout,
 
 bool create_compute_pipeline(Ctx& ctx, VkDescriptorSetLayout set_layout,
                              VkPipelineLayout* layout, VkPipeline* pipeline,
-                             const std::string& spv_path) {
+                             const std::string& spv_path,
+                             uint32_t push_size = 0) {
     std::vector<uint8_t> spv = read_file(spv_path);
     if (spv.empty()) {
         std::fprintf(stderr, "FAIL: cannot read %s\n", spv_path.c_str());
         return false;
     }
     return create_compute_pipeline_blob(ctx, set_layout, layout, pipeline,
-                                        spv, spv_path);
+                                        spv, spv_path, push_size);
 }
 
 bool create_pool(Ctx& ctx, VkDescriptorPool* pool) {
@@ -465,7 +470,7 @@ bool test_robust_buffer(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
-                                      spv);
+                                      spv, 12);
     VkDescriptorPool pool = VK_NULL_HANDLE;
     ok = ok && create_pool(ctx, &pool);
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -708,7 +713,7 @@ bool test_image_arrays(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
-                                      spv);
+                                      spv, 16);
     VkDescriptorPool pool = VK_NULL_HANDLE;
     ok = ok && create_pool(ctx, &pool);
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -1028,7 +1033,7 @@ bool test_runtime_arrays(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline_blob(
-        ctx, set_layout, &layout, &pipeline, blob, base);
+        ctx, set_layout, &layout, &pipeline, blob, base, 24);
     VkDescriptorPool pool = VK_NULL_HANDLE;
     ok = ok && create_pool(ctx, &pool);
     VkDescriptorSet set = VK_NULL_HANDLE;
@@ -1365,7 +1370,7 @@ bool test_dynamic_offsets(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
-                                      spv);
+                                      spv, 12);
     VkDescriptorPoolSize ps{};
     ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
     ps.descriptorCount = 16;
@@ -1590,7 +1595,7 @@ bool test_dynamic_offset_range_rejection(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
-                                      spv);
+                                      spv, 12);
     VkDescriptorPoolSize ps{};
     ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
     ps.descriptorCount = 4;
@@ -1720,7 +1725,7 @@ bool test_robust2_partial(Ctx& ctx) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
     bool ok = create_compute_pipeline(ctx, set_layout, &layout, &pipeline,
-                                      spv);
+                                      spv, 12);
     VkDescriptorPool pool = VK_NULL_HANDLE;
     ok = ok && create_pool(ctx, &pool);
     VkDescriptorSet set = VK_NULL_HANDLE;

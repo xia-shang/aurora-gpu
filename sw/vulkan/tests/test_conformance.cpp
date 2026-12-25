@@ -809,6 +809,8 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.maxVertexInputAttributes == 16 &&
                p.limits.maxVertexInputBindings == 4 &&
                p.limits.maxVertexInputBindingStride == 2048 &&
+               p.limits.maxPerStageDescriptorSamplers == 16 &&
+               p.limits.maxDescriptorSetSamplers == 32 &&
                p.limits.maxColorAttachments == 4 &&
                p.limits.maxDrawIndirectCount == 64 &&
                p.limits.maxComputeWorkGroupInvocations == 128 &&
