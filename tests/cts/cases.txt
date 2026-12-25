@@ -493,6 +493,71 @@ dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3_float_fragment
 dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat2x3_float_fragment
 dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3x4_float_fragment
 
+# Vulkan 1.3 inline uniform blocks: features/limits/maintenance3, descriptor
+# writes/copies and byte-offset/copy-size validation, and pipeline statistics
+# query pools (compute/draw/vertex-only, 32/64-bit, copy/dstoffset, reset).
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_4
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_8
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_16
+dEQP-VK.binding_model.inline_uniform_blocks.write_offset_nonzero
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_4
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_8
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_16
+dEQP-VK.binding_model.inline_uniform_blocks.copy_at_offset_nonzero
+dEQP-VK.binding_model.inline_uniform_blocks.copy_from_offset_nonzero
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array2
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array2
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array2
+dEQP-VK.api.info.get_physical_device_properties2.features.inline_uniform_block_features
+dEQP-VK.api.info.vulkan1p2_limits_validation.ext_inline_uniform_block
+dEQP-VK.api.info.vulkan1p3_limits_validation.max_inline_uniform_total_size
+dEQP-VK.api.device_init.create_device_unsupported_features.inline_uniform_block_features
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_no_variable_size
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_extra_bindings_no_variable_size
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_extra_bindings
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_primary
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.32bits_primary
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.64bits_primary_with_no_color_attachments
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.32bits_cmdcopyquerypoolresults_primary
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.64bits_dstoffset_cmdcopyquerypoolresults_primary
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_primitives.primary.32bits_point_list
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_primitives.primary.64bits_triangle_list_clear_color
+dEQP-VK.query_pool.statistics_query.vertex_only.vertex_shader_invocations.primary.32bits_line_strip
+dEQP-VK.query_pool.statistics_query.vertex_only.vertex_shader_invocations.primary.64bits_triangle_strip
+dEQP-VK.query_pool.statistics_query.host_query_reset.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_vertices.64bits_primary
+dEQP-VK.query_pool.statistics_query.reset_before_copy.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.reset_before_copy.input_assembly_vertices.64bits_primary
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
