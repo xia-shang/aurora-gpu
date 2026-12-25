@@ -782,6 +782,8 @@ public:
             r.graphics.discard_offset = discard_offset_;
             r.graphics.has_frag_depth = has_frag_depth_;
             r.graphics.frag_depth_offset = frag_depth_offset_;
+            r.graphics.early_fragment_tests = early_fragment_tests_;
+            r.graphics.has_storage_side_effects = has_storage_side_effects_;
         }
         if (push_access_end_ > 0) {
             r.graphics.push_constant_access_offset = push_access_min_;
@@ -889,10 +891,39 @@ private:
                     return true;
                 }
                 if (a[1] == 7 || a[1] == 8) return true;  // OriginUpperLeft
+                if (a[1] == 9) {  // EarlyFragmentTests
+                    // Perform depth bounds/stencil/depth tests and occlusion
+                    // sample counting before fragment shading.  The ICD
+                    // implements the generic semantics on both backends; any
+                    // FragDepth write has no effect on those early tests.
+                    if (exec_model_ != ExecutionModelFragment)
+                        return fail(error, "EarlyFragmentTests execution mode "
+                                           "is only valid in fragment shaders");
+                    early_fragment_tests_ = true;
+                    return true;
+                }
                 if (a[1] == 12) {  // DepthReplacing (gl_FragDepth write)
                     if (exec_model_ != ExecutionModelFragment)
                         return fail(error, "DepthReplacing execution mode is "
                                            "only valid in fragment shaders");
+                    return true;
+                }
+                if (a[1] == 14 || a[1] == 15 || a[1] == 16) {
+                    // DepthGreater / DepthLess / DepthUnchanged are promises
+                    // about FragDepth relative to the interpolated depth.
+                    // They are accepted for fragment stages and may be
+                    // combined with DepthReplacing; at most one relation is
+                    // valid (SPIR-V validation rule).
+                    if (exec_model_ != ExecutionModelFragment)
+                        return fail(error, "depth relation execution mode " +
+                                           std::to_string(a[1]) +
+                                           " is only valid in fragment "
+                                           "shaders");
+                    if (depth_relation_ != 0 && depth_relation_ != a[1])
+                        return fail(error,
+                                    "conflicting fragment depth relation "
+                                    "execution modes");
+                    depth_relation_ = a[1];
                     return true;
                 }
                 return fail(error, "unsupported execution mode " +
@@ -3607,6 +3638,27 @@ private:
         bind_parameters(f, param_tys, error);
         const bool zero_wg = entry && workgroup_zero_init_;
         bool first = true;
+        if (entry && graphics_) {
+            // A graphics stage runs as a whole-block grid; mask padded
+            // invocations so out-of-range lanes cannot execute storage stores
+            // or atomics.  Keep the guard in its own entry block so the
+            // original SPIR-V block labels remain the predecessors named by
+            // lowered LLVM phis.
+            os_ << "gfx_entry:\n";
+            if (!emit_function_prologue(f, entry, error)) return false;
+            if (entry && has_cache_policy_) {
+                os_ << "  call void @aurora.cache_policy(i32 "
+                    << cache_policy_ << ")\n";
+            }
+            os_ << "  %gfx_inv = call i32 "
+                   "@aurora.graphics_invocation_index()\n";
+            os_ << "  %gfx_cnt = call i32 "
+                   "@aurora.graphics_invocation_count()\n";
+            os_ << "  %gfx_oob = icmp uge i32 %gfx_inv, %gfx_cnt\n";
+            os_ << "  br i1 %gfx_oob, label %gfx_exit, label %bb"
+                << (f.blocks.empty() ? 0u : f.blocks.front().id) << "\n";
+            first = false;
+        }
         if (zero_wg) {
             os_ << "wg_entry:\n";
             if (!emit_function_prologue(f, entry, error)) return false;
@@ -3638,6 +3690,11 @@ private:
             }
         }
         for (const std::string& block : switch_blocks_) os_ << block;
+        // Single exit block for graphics entry points: every OpReturn/OpKill
+        // branches here so the CFG has one post-dominant exit after all body
+        // blocks (the mask-stack region for the invocation guard encloses the
+        // whole shader body).
+        if (entry && graphics_) os_ << "gfx_exit:\n  ret void\n";
         os_ << "}\n";
         return true;
     }
@@ -3711,6 +3768,8 @@ private:
                  "declare i32 @aurora.num_workgroups_y()",
                  "declare i32 @aurora.num_workgroups_z()",
                  "declare i32 @aurora.local_index()",
+                 "declare i32 @aurora.graphics_invocation_index()",
+                 "declare i32 @aurora.graphics_invocation_count()",
                  "declare i32 @aurora.vertex_index()",
                  "declare i32 @aurora.instance_index()",
                  "declare i32 @aurora.push_i32(i32)",
@@ -7169,6 +7228,9 @@ private:
         Ptr p = pit->second;
         Emitted v;
         if (!operand(value_id, &v, error)) return false;
+        if (p.space == Ptr::Space::Storage ||
+            p.space == Ptr::Space::Physical)
+            has_storage_side_effects_ = true;
         if (p.space == Ptr::Space::Push ||
             p.space == Ptr::Space::InputBuiltin ||
             p.space == Ptr::Space::InlineUniform)
@@ -7773,6 +7835,10 @@ private:
         if (pit == ptrs_.end())
             return fail(error, "atomic operand is not a pointer");
         Ptr p = pit->second;
+        if (p.space == Ptr::Space::ImageTexel ||
+            p.space == Ptr::Space::Storage ||
+            p.space == Ptr::Space::Physical)
+            has_storage_side_effects_ = true;
         if (p.space == Ptr::Space::ImageTexel) {
             const bool is_r32u =
                 p.storage_format ==
@@ -11369,6 +11435,7 @@ private:
     }
 
     bool image_write_storage(const Insn& ins, std::string* error) {
+        has_storage_side_effects_ = true;
         if (ins.args.size() < 3)
             return fail(error, "malformed OpImageWrite");
         Emitted image, coord, texel;
@@ -14144,7 +14211,10 @@ private:
             case OpSwitch:
                 return lower_switch(ins, error);
             case OpReturn:
-                emit_line("ret void");
+                if (graphics_ && emit_fn_ == entry_fn_)
+                    emit_line("br label %gfx_exit");
+                else
+                    emit_line("ret void");
                 return true;
             case OpReturnValue: {
                 if (ins.args.empty())
@@ -14181,10 +14251,10 @@ private:
                              std::to_string(discard_offset_) + ")");
                 emit_line("store i32 1, ptr " + ptr + ", align 4");
                 emit_line("call void @aurora.discard()");
-                // AISA KILL removes the lane from the active mask, so even
-                // after helper-function inlining no later instruction executes
-                // for the terminated invocation.
-                emit_line("ret void");
+                if (graphics_ && emit_fn_ == entry_fn_)
+                    emit_line("br label %gfx_exit");
+                else
+                    emit_line("ret void");
                 return true;
             }
             case OpDemoteToHelperInvocation: {
@@ -14311,6 +14381,9 @@ private:
     bool uses_sample_mask_in_ = false;
     bool has_sample_mask_ = false;
     bool has_frag_depth_ = false;
+    bool early_fragment_tests_ = false;
+    bool has_storage_side_effects_ = false;
+    uint32_t depth_relation_ = 0;
     bool has_cache_policy_ = false;
     uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;

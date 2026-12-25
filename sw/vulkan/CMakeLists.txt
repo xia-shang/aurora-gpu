@@ -432,6 +432,29 @@ add_custom_command(
 add_custom_target(shader_robust2_graphics ALL
   DEPENDS "${DEMO_SPV_DIR}/robust2_graphics.spv")
 
+# Graphics-stage storage writes/atomics and EarlyFragmentTests shaders.
+foreach(spec "gfx_storage.vert:gfx_storage_vert:vertex"
+        "gfx_storage.frag:gfx_storage_frag:fragment"
+        "gfx_early.vert:gfx_early_vert:vertex"
+        "gfx_early.frag:gfx_early_frag:fragment"
+        "gfx_early_discard.frag:gfx_early_discard_frag:fragment"
+        "gfx_late.frag:gfx_late_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+
 # Flat/integer varying breadth shaders.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -980,6 +1003,23 @@ if(SPIRV_AS)
 else()
   add_custom_target(shader_bda_ptr_ops)
 endif()
+if(SPIRV_AS)
+  foreach(shader gfx_bad_early_vert gfx_bad_depth_modes)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (negative execution mode)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  endforeach()
+else()
+  add_custom_target(shader_gfx_bad_early_vert)
+  add_custom_target(shader_gfx_bad_depth_modes)
+endif()
 
 # Batch-15 R1/R5 hand-written SPIR-V negatives (uniform read-only/no-Block and
 # unsupported float OpSpecConstantOp).
@@ -1198,7 +1238,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
   shader_subgroup_graphics
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
-  shader_demote_helper shader_terminate_invocation)
+  shader_demote_helper shader_terminate_invocation
+  shader_gfx_storage_vert shader_gfx_storage_frag
+  shader_gfx_early_vert shader_gfx_early_frag
+  shader_gfx_early_discard_frag shader_gfx_late_frag
+  shader_gfx_bad_early_vert shader_gfx_bad_depth_modes)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -1486,6 +1530,18 @@ target_compile_definitions(test_robustness2 PRIVATE
 add_dependencies(test_robustness2 shader_robust2_vec shader_robust2_graphics
   shader_storage_image_robust shader_depth_tri_vert)
 add_test(NAME robustness2_host COMMAND test_robustness2)
+
+add_executable(test_graphics_storage tests/test_graphics_storage.cpp)
+target_include_directories(test_graphics_storage PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_graphics_storage PRIVATE vulkan_aurora)
+target_compile_definitions(test_graphics_storage PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_graphics_storage
+  shader_gfx_storage_vert shader_gfx_storage_frag
+  shader_gfx_early_vert shader_gfx_early_frag
+  shader_gfx_early_discard_frag shader_gfx_late_frag)
+add_test(NAME graphics_storage_host COMMAND test_graphics_storage)
 
 add_executable(test_dynamic_state tests/test_dynamic_state.cpp)
 target_include_directories(test_dynamic_state PRIVATE
@@ -3493,6 +3549,16 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/robustness2")
   set_tests_properties(robustness2_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  add_test(NAME graphics_storage_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_graphics_storage_rtl.py"
+            "$<TARGET_FILE:test_graphics_storage>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/graphics_storage")
+  set_tests_properties(graphics_storage_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

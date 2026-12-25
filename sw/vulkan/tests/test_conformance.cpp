@@ -268,6 +268,8 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         f2.features.shaderFloat64, f2.features.geometryShader,
         f2.features.robustBufferAccess,
         f2.features.shaderStorageBufferArrayDynamicIndexing,
+        f2.features.fragmentStoresAndAtomics,
+        f2.features.vertexPipelineStoresAndAtomics,
         f16i8.shaderFloat16, f16i8.shaderInt8,
         s16.storageBuffer16BitAccess,
         s16.uniformAndStorageBuffer16BitAccess,
@@ -296,6 +298,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     EXPECT(f2.features.shaderInt64 == VK_TRUE &&
                f2.features.shaderFloat64 == VK_FALSE,
            "core int64/float64 feature consistency");
+    EXPECT(f2.features.fragmentStoresAndAtomics == VK_TRUE &&
+               f2.features.vertexPipelineStoresAndAtomics == VK_TRUE,
+           "graphics-stage storage/atomic features advertised");
     EXPECT(s16.storagePushConstant16 == VK_TRUE &&
                s16.storageInputOutput16 == VK_FALSE &&
                s8.storagePushConstant8 == VK_TRUE,
@@ -863,7 +868,9 @@ bool test_limits_and_features(Ctx& ctx) {
                f.sampleRateShading == VK_TRUE && f.alphaToOne == VK_TRUE &&
                f.wideLines == VK_TRUE &&
                f.shaderSampledImageArrayDynamicIndexing == VK_TRUE &&
-               f.shaderStorageImageArrayDynamicIndexing == VK_TRUE,
+               f.shaderStorageImageArrayDynamicIndexing == VK_TRUE &&
+               f.fragmentStoresAndAtomics == VK_TRUE &&
+               f.vertexPipelineStoresAndAtomics == VK_TRUE,
            "implemented core features advertised");
     VkPhysicalDeviceTextureCompressionASTCHDRFeatures hf{};
     hf.sType =

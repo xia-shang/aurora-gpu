@@ -180,6 +180,15 @@ constexpr uint32_t GRAPHICS_OUT_STRIDE = GRAPHICS_ABI + 0x18; // u32
 // one vertex-stage launch per draw instance, so the value is a launch
 // constant rather than an invocation-index derivation.
 constexpr uint32_t GRAPHICS_INSTANCE_INDEX = GRAPHICS_ABI + 0x1c; // u32
+// Number of live invocations in this stage launch.  A workgroup-mode kernel
+// is launched in whole blocks, so the shader prologue masks lanes whose
+// invocation index is >= this count; otherwise padded lanes would execute
+// storage-buffer/image stores and atomics for nonexistent vertices/fragments.
+constexpr uint32_t GRAPHICS_INVOCATION_COUNT = GRAPHICS_ABI + 0x20; // u32
+// Base vertex index added to the staged invocation index to form
+// gl_VertexIndex (firstVertex for non-indexed draws, minimum effective index
+// for indexed draws).
+constexpr uint32_t GRAPHICS_VERTEX_INDEX_BASE = GRAPHICS_ABI + 0x24; // u32
 
 // Sampled-image descriptor (class-5 TEX/TLD), filled by the ICD from a
 // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER / SAMPLED_IMAGE binding.  The

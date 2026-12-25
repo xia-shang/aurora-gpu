@@ -68,6 +68,8 @@ struct Ctx {
         VkPhysicalDeviceFeatures f{};
         f.occlusionQueryPrecise = VK_TRUE;
         f.wideLines = VK_TRUE;
+        f.fragmentStoresAndAtomics = VK_TRUE;
+        f.vertexPipelineStoresAndAtomics = VK_TRUE;
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -238,7 +240,9 @@ bool test_device_and_queries(Ctx& ctx) {
                    f.sparseBinding == VK_FALSE &&
                    f.wideLines == VK_TRUE &&
                    f.pipelineStatisticsQuery == VK_TRUE &&
-                   f.shaderStorageImageExtendedFormats == VK_TRUE,
+                   f.shaderStorageImageExtendedFormats == VK_TRUE &&
+                   f.fragmentStoresAndAtomics == VK_TRUE &&
+                   f.vertexPipelineStoresAndAtomics == VK_TRUE,
                "feature query reports implemented/unsupported core features "
                "truthfully");
     }
@@ -465,12 +469,15 @@ bool test_device_and_queries(Ctx& ctx) {
         VkPhysicalDeviceFeatures2 wide2{};
         wide2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         wide2.features.wideLines = VK_TRUE;
+        wide2.features.fragmentStoresAndAtomics = VK_TRUE;
+        wide2.features.vertexPipelineStoresAndAtomics = VK_TRUE;
         d = base;
         d.pNext = &wide2;
         VkDevice wide_dev = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDevice(ctx.phys, &d, nullptr, &wide_dev),
                       VK_SUCCESS,
-                      "wideLines enabled via Features2 accepted");
+                      "wideLines and graphics-stage stores/atomics enabled "
+                      "via Features2 accepted");
         if (wide_dev) vkDestroyDevice(wide_dev, nullptr);
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;

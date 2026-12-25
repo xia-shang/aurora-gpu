@@ -642,6 +642,16 @@ struct ImageResolveRegion {
     uint32_t height = 0;
 };
 
+// One resolved vkCmdClearAttachments operation, captured at record time
+// against the active render-pass/dynamic-rendering attachment image.
+struct AttachmentClearOp {
+    VkImage_T* image = nullptr;
+    VkImageAspectFlags aspect = 0;  // COLOR_BIT, DEPTH_BIT, STENCIL_BIT
+    VkClearColorValue color{};
+    VkClearDepthStencilValue depth_stencil{};
+    VkRect2D rect{};
+};
+
 struct Cmd {
     enum class Kind {
         Dispatch,
@@ -651,6 +661,7 @@ struct Cmd {
         Barrier,
         ClearColorImage,
         ClearDepthStencilImage,
+        ClearAttachment,
         CopyImageToBuffer,
         CopyBufferToImage,
         CopyImage,
@@ -693,6 +704,8 @@ struct Cmd {
     uint32_t fill = 0;
     uint64_t update_offset = 0;
     std::vector<uint8_t> update_data;
+
+    std::vector<AttachmentClearOp> attachment_clears;
 
     // Images.
     VkImage_T* image = nullptr;
@@ -1355,9 +1368,14 @@ VkPhysicalDevice_T* physical_device() {
         // honest for this bounded integer slice (RGBA8_UNORM remains the
         // default float storage format).
         f.shaderStorageImageExtendedFormats = VK_TRUE;
-        // Fragment-stage storage-buffer/image writes and atomics are lowered
-        // through the same storage paths as compute shaders on both backends.
+        // Graphics-stage storage writes/atomics execute through the same AISA
+        // global STG/ATOM path as compute on RefBackend and the RTL SIMT
+        // core, with descriptors populated for both vertex and fragment
+        // launches.  The two core bits are honest for the supported
+        // vertex/fragment stage subset (geometry/tessellation stages are not
+        // implemented).
         f.fragmentStoresAndAtomics = VK_TRUE;
+        f.vertexPipelineStoresAndAtomics = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -6510,29 +6528,32 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  uint32_t stencil_read_mask, uint32_t stencil_write_mask,
                  uint32_t stencil_sfail, uint32_t stencil_zfail,
                  uint32_t stencil_zpass, uint32_t x, uint32_t y,
-                 float frag_depth, uint8_t* depth_pixels) {
+                 float frag_depth, uint8_t* depth_pixels,
+                 uint32_t sample_index = 0, uint32_t sample_count = 1) {
     uint32_t* depth32_ptr = nullptr;
     uint8_t* stencil_ptr = nullptr;
     uint8_t* depth16_ptr = nullptr;
+    // MSAA storage is interleaved per pixel: slot = x * samples + sample.
+    const uint64_t slot =
+        static_cast<uint64_t>(x) * sample_count + sample_index;
     if (depth) {
         if (depth_format == 3) {
             // S8_UINT stencil-only: one byte per pixel, no depth aspect.
             stencil_ptr = depth_pixels +
-                          static_cast<uint64_t>(y) * depth->row_pitch +
-                          static_cast<uint64_t>(x);
+                          static_cast<uint64_t>(y) * depth->row_pitch + slot;
         } else if (depth_format == 4) {
             // D16_UNORM host-only depth: 16-bit UNORM storage.
             depth16_ptr =
                 depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
-                static_cast<uint64_t>(x) * 2;
+                slot * 2;
         } else if (depth_format == 0 || depth_format == 1) {
             depth32_ptr = reinterpret_cast<uint32_t*>(
                 depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
-                static_cast<uint64_t>(x) * 4);
+                slot * 4);
         } else {
             depth32_ptr = reinterpret_cast<uint32_t*>(
                 depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
-                static_cast<uint64_t>(x) * 8);
+                slot * 8);
             stencil_ptr = reinterpret_cast<uint8_t*>(depth32_ptr) + 4;
         }
     }
@@ -6679,7 +6700,9 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 uint32_t instance_index = 0,
                                 uint64_t stats_addr = 0,
                                 uint32_t stats_mask = 0,
-                                uint32_t stats_kind = 0) {
+                                uint32_t stats_kind = 0,
+                                uint32_t live_invocations = 0,
+                                uint32_t vertex_index_base = 0) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
     kernel.pipeline_stats_addr = stats_addr;
@@ -6704,6 +6727,9 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
     put_u64(aurora::abi::GRAPHICS_OUT_BASE, out_base);
     put_u32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
     put_u32(aurora::abi::GRAPHICS_INSTANCE_INDEX, instance_index);
+    put_u32(aurora::abi::GRAPHICS_INVOCATION_COUNT,
+            live_invocations ? live_invocations : invocations);
+    put_u32(aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, vertex_index_base);
     if (push && push_bytes) {
         if (push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES)
             push_bytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
@@ -7882,13 +7908,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImage_T* depth_image = target.has_depth ? target.depth : nullptr;
-    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable ||
-         p->graphics.depth_bounds_enable) &&
-        !depth_image) {
-        *error = "vkCmdDraw: the pipeline enables depth testing/bounds but "
-                 "the active rendering has no depth attachment";
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
+    // Depth test/write/bounds state is ignored when the active render pass
+    // has no depth attachment (Vulkan fragment operations skip those tests).
     std::vector<uint32_t> color_formats(color_count, 0);
     for (uint32_t i = 0; i < color_count; ++i) {
         VkImage_T* ci = target.colors[i];
@@ -7926,13 +7947,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  " is not a ROP v2 depth attachment";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    const bool stencil_used = p->graphics.stencil_test_enable;
-    if (stencil_used &&
-        !(depth_image && is_stencil_image_format(depth_image->info.format))) {
+    const bool stencil_requested = p->graphics.stencil_test_enable;
+    if (stencil_requested && depth_image &&
+        !is_stencil_image_format(depth_image->info.format)) {
         *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT or "
                  "D32_SFLOAT_S8_UINT depth attachment";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    const bool stencil_used =
+        stencil_requested && depth_image &&
+        is_stencil_image_format(depth_image->info.format);
     const uint32_t samples = image_sample_count(image);
     if (samples != 1 && samples != 4 && samples != 8) {
         *error = "vkCmdDraw: the RTL graphics backend supports 1x, 4x and "
@@ -7996,10 +8020,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "record";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (p->has_fragment && fi.has_frag_depth) {
+    if (p->has_fragment && fi.has_frag_depth && !fi.early_fragment_tests) {
         *error = "vkCmdDraw: gl_FragDepth writes are supported on the host "
                  "RefBackend only (the RTL path consumes the interpolated "
-                 "clip depth)";
+                 "clip depth); with EarlyFragmentTests the FragDepth write "
+                 "has no effect and is allowed";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
@@ -8086,7 +8111,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             in_stride, vout.base + static_cast<uint64_t>(inst) *
                                        instance_vout_bytes,
             out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
-            error, cmd.first_instance + inst, stats_addr, stats_mask, 0);
+            error, cmd.first_instance + inst, stats_addr, stats_mask, 0,
+            vcount, din.fetch_first);
         if (vr != VK_SUCCESS) return vr;
     }
     std::vector<uint8_t> vdata(vout_bytes);
@@ -8572,12 +8598,41 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // fragment records with a final block 2/3 extension line (3/4 non-flat
     // varying locations) cannot be compacted at a different stride without
     // losing that extension, so they defer early-Z/Hi-Z loudly to late-Z.
+    const bool early_tests = fi.early_fragment_tests;
+    const bool early_tests_test_enabled =
+        depth_image != nullptr &&
+        (p->graphics.depth_test_enable || stencil_used);
+    const bool ez_test_enabled =
+        early_tests ? early_tests_test_enabled
+                    : p->graphics.depth_test_enable;
+    // A fragment shader with storage side effects must not be skipped by a
+    // late-Z optimization; it only runs for early-test survivors when the
+    // shader itself declares EarlyFragmentTests.  EarlyFragmentTests is
+    // required semantic early testing, not an optional optimization.
+    const bool ez_allowed =
+        early_tests || !fi.has_storage_side_effects;
     const bool ez_eligible =
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
-        p->graphics.depth_test_enable &&
+        ez_test_enabled && ez_allowed &&
         stencil_early_z_safe && !fi.has_derivatives && !rtl_interp3 &&
         !noteq_depth_write_deferred && !alpha_early_z_unsafe &&
-        rtl_graphics_early_z();    if (ez_eligible) {
+        rtl_graphics_early_z();
+    if (early_tests) {
+        if (msaa) {
+            *error = "vkCmdDraw: RTL EarlyFragmentTests at 4x/8x MSAA is not "
+                     "implemented (use the host RefBackend)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (early_tests_test_enabled && !ez_eligible) {
+            *error = "vkCmdDraw: RTL EarlyFragmentTests requires the 1x "
+                     "early-Z test pass, which cannot represent this "
+                     "pipeline (mutating stencil ops, derivatives, alpha-to-"
+                     "coverage/one, NOTEQUAL with depth writes, 3+ smooth "
+                     "varyings, or AURORA_VK_EARLY_Z=0)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (ez_eligible) {
         aurora::RopJob ez;
         ez.early_z = true;
         ez.fragment_base = frag_buf.base;
@@ -8614,7 +8669,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // stencil states, carries bounded per-tile masked stencil min/max so a
         // tile is rejected only when no covered sample can pass both tests.
         // Non-monotone depth compares stay on the exact early-Z path loudly.
-        ez.hiz_enable = rtl_graphics_hiz() && hz_monotone;
+        // Hi-Z is defined only for a depth-enabled early-Z job; a
+        // stencil-only early test uses the exact per-fragment path.
+        ez.hiz_enable = rtl_graphics_hiz() && hz_monotone &&
+                        p->graphics.depth_test_enable;
         if (rtl_graphics_hiz() && !hz_monotone)
             std::fprintf(stderr,
                          "aurora-gfx-rtl: Hi-Z deferred for non-monotone "
@@ -8679,6 +8737,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "aurora-gfx-rtl: early-Z deferred for NOTEQUAL depth "
                          "compare with depth writes (same-draw ordering); "
                          "shading every rasterized fragment\n");
+        } else if (fi.has_storage_side_effects) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for fragment "
+                         "storage side effects (late-Z semantics); shading "
+                         "every rasterized fragment\n");
         }
     }
 
@@ -8716,6 +8779,85 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      static_cast<unsigned long long>(ez_hz_l2_rejected),
                      static_cast<unsigned long long>(ez_hz_levels));
         return VK_SUCCESS;
+    }
+    // EarlyFragmentTests performs the depth/stencil test, depth/stencil
+    // writes, and occlusion sample counting before fragment shading.  The
+    // early-Z pass above filtered and compacted the surviving records without
+    // changing attachments; this zero-colour-mask ROP pass now applies the
+    // writes and query count in fragment order before the shader runs.  The
+    // final ROP after shading only writes colour.
+    if (early_tests) {
+        aurora::RopJob pre;
+        pre.fragment_base = frag_buf.base;
+        pre.count_addr = count_buf.base;
+        pre.color_base = image->device_address;
+        pre.width = width;
+        pre.height = height;
+        pre.depth_enable = depth_test_used && depth_image != nullptr;
+        pre.depth_write = depth_test_used && depth_image != nullptr &&
+                          p->graphics.depth_write_enable;
+        pre.depth_func = depth_func;
+        pre.color_format = color_format;
+        pre.color_count = color_count;
+        const uint64_t mrt_bases[4] = {
+            target.colors[0]->device_address,
+            color_count > 1 ? target.colors[1]->device_address : 0,
+            color_count > 2 ? target.colors[2]->device_address : 0,
+            color_count > 3 ? target.colors[3]->device_address : 0};
+        pre.color_base1 = mrt_bases[1];
+        pre.color_base2 = mrt_bases[2];
+        pre.color_base3 = mrt_bases[3];
+        pre.color_format1 = color_count > 1 ? color_formats[1] : 0;
+        pre.color_format2 = color_count > 2 ? color_formats[2] : 0;
+        pre.color_format3 = color_count > 3 ? color_formats[3] : 0;
+        // Zero colour masks: the early pass only performs depth/stencil writes
+        // and query counting; colour is written after shading.
+        pre.write_mask = 0;
+        pre.write_mask1 = 0;
+        pre.write_mask2 = 0;
+        pre.write_mask3 = 0;
+        pre.depth_format = depth_format;
+        pre.samples = samples;
+        pre.sample_mask = p->graphics.sample_mask &
+                          (samples == 8 ? 0xFFu
+                                        : (samples == 4 ? 0xFu : 0x1u));
+        pre.depth_bounds_enable = p->graphics.depth_bounds_enable;
+        pre.depth_bounds_min = depth_bounds_min_raw;
+        pre.depth_bounds_max = depth_bounds_max_raw;
+        pre.depth_bias = depth_bias_units;
+        pre.query_addr =
+            (qstate && qstate->active && qstate->pool &&
+             qstate->pool->type == VK_QUERY_TYPE_OCCLUSION)
+                ? qstate->result_addr
+                : 0;
+        if (depth_image != nullptr) {
+            if (depth_format == 1) {
+                pre.depth_base = depth_image->device_address;
+            } else if (depth_format == 2) {
+                pre.depth_base = depth_scratch.base;
+                pre.stencil_base = stencil_scratch.base;
+            } else {
+                pre.depth_base = depth_scratch.base;
+            }
+        }
+        if (stencil_used) {
+            const VkStencilOpState& st = p->graphics.stencil;
+            pre.stencil_enable = true;
+            pre.stencil_func = static_cast<uint32_t>(st.compareOp);
+            pre.stencil_ref = st.reference;
+            pre.stencil_read_mask = st.compareMask;
+            pre.stencil_write_mask = st.writeMask;
+            pre.stencil_sfail = static_cast<uint32_t>(st.failOp);
+            pre.stencil_zfail = static_cast<uint32_t>(st.depthFailOp);
+            pre.stencil_zpass = static_cast<uint32_t>(st.passOp);
+        }
+        const aurora::DispatchResult pre_result =
+            device->backend->rop(pre, device->memory);
+        if (!pre_result.ok) {
+            *error = "RTL early fragment tests: " +
+                     pre_result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
     }
     std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
     if (!device->memory.read(frag_buf.base, frags.data(), frags.size(), &err)) {
@@ -9024,6 +9166,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     VkResult desc_result =
         fill_pipeline_descriptors(device, cmd, p, &fconst, error);
     if (desc_result != VK_SUCCESS) return desc_result;
+    {
+        const uint32_t live = kept_count;
+        const uint32_t vbase = 0;
+        std::memcpy(fconst.data() + aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                    &live, 4);
+        std::memcpy(fconst.data() + aurora::abi::GRAPHICS_VERTEX_INDEX_BASE,
+                    &vbase, 4);
+    }
     const uint32_t fpush = p->layout ? p->layout->push_size : 0;
     if (fpush) {
         std::memcpy(fconst.data() + aurora::abi::PUSH_CONSTANT, cmd.push,
@@ -9135,8 +9285,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.color_base = image->device_address;
     rj2.width = width;
     rj2.height = height;
-    rj2.depth_enable = depth_test_used && depth_image != nullptr;
-    rj2.depth_write = depth_test_used && depth_image != nullptr &&
+    const bool late_tests = !early_tests;
+    rj2.depth_enable =
+        late_tests && depth_test_used && depth_image != nullptr;
+    rj2.depth_write = late_tests && depth_test_used &&
+                      depth_image != nullptr &&
                       p->graphics.depth_write_enable;
     rj2.depth_func = depth_func;
     rj2.blend_mode = p->graphics.blend_enable ? p->graphics.blend_mode : 0;
@@ -9175,16 +9328,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                       (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
     rj2.alpha_to_coverage = p->graphics.alpha_to_coverage;
     rj2.alpha_to_one = p->graphics.alpha_to_one;
-    rj2.depth_bounds_enable = p->graphics.depth_bounds_enable;
+    rj2.depth_bounds_enable =
+        late_tests && p->graphics.depth_bounds_enable;
     rj2.depth_bounds_min = depth_bounds_min_raw;
     rj2.depth_bounds_max = depth_bounds_max_raw;
     rj2.depth_bias = depth_bias_units;
     // G6.9b: only the final (late) ROP job accumulates the active occlusion
-    // query result counter; the early-Z pass above never receives it.
-    rj2.query_addr = (qstate && qstate->active && qstate->pool &&
-                      qstate->pool->type == VK_QUERY_TYPE_OCCLUSION)
-                         ? qstate->result_addr
-                         : 0;
+    // query result counter; the early-Z pass never receives it.  With
+    // EarlyFragmentTests sample counting already ran in the pre-shading ROP.
+    rj2.query_addr =
+        (late_tests && qstate && qstate->active && qstate->pool &&
+         qstate->pool->type == VK_QUERY_TYPE_OCCLUSION)
+            ? qstate->result_addr
+            : 0;
     if (depth_image != nullptr) {
         if (depth_format == 1) {
             // Packed D24S8 is the ROP's native layout: operate in place.
@@ -9196,7 +9352,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             rj2.depth_base = depth_scratch.base;
         }
     }
-    if (stencil_used) {
+    if (stencil_used && late_tests) {
         const VkStencilOpState& st = p->graphics.stencil;
         rj2.stencil_enable = true;
         rj2.stencil_func = static_cast<uint32_t>(st.compareOp);
@@ -9874,13 +10030,6 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                  std::to_string(color_count);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable ||
-         p->graphics.depth_bounds_enable) &&
-        !depth_image) {
-        *error = "vkCmdDraw: the pipeline enables depth testing/bounds but "
-                 "the active rendering has no depth attachment";
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
     std::vector<uint32_t> color_formats(color_count, 0);
     for (uint32_t i = 0; i < color_count; ++i) {
         VkImage_T* ci = target.colors[i];
@@ -9923,7 +10072,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
         p->graphics.depth_bounds_enable && depth_aspect;
     const bool effective_stencil =
         p->graphics.stencil_test_enable && stencil_aspect;
-    if (p->graphics.stencil_test_enable && !stencil_aspect &&
+    if (p->graphics.stencil_test_enable && depth_image && !stencil_aspect &&
         !(depth_image && is_x8d24_format(depth_image->info.format))) {
         *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT or "
                  "D32_SFLOAT_S8_UINT depth attachment";
@@ -10057,7 +10206,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
             in_stride ? vin.base : 0, in_stride,
             vout.base + static_cast<uint64_t>(inst) * instance_vout_bytes,
             out_stride, cmd.push, p->layout ? p->layout->push_size : 0, error,
-            cmd.first_instance + inst);
+            cmd.first_instance + inst, 0, 0, 0, vcount, din.fetch_first);
         if (vr != VK_SUCCESS) return vr;
     }
     std::vector<uint8_t> vdata(vout_bytes);
@@ -10283,6 +10432,129 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
 
+    float* depth_pixels = nullptr;
+    if (depth_image) {
+        depth_pixels = reinterpret_cast<float*>(
+            image_pixels(device, depth_image, &err));
+        if (!depth_pixels) {
+            *error = "depth attachment: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    const bool host_depth32 = depth_format == 2;
+    const bool host_depth16 = depth_format == 4;
+    auto host_depth_raw = [host_depth32, host_depth16](float v) -> uint32_t {
+        if (!(v >= 0.0f)) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        return host_depth32 ? depth32_from_float(v)
+               : host_depth16 ? depth16_from_float(v)
+                              : depth24_from_float(v);
+    };
+    const uint32_t depth_bounds_min_raw =
+        host_depth_raw(p->graphics.depth_bounds_min);
+    const uint32_t depth_bounds_max_raw =
+        host_depth_raw(p->graphics.depth_bounds_max);
+    const int32_t depth_bias_units =
+        p->graphics.depth_bias_constant == 0.0f
+            ? 0
+            : static_cast<int32_t>(
+                  std::llround(p->graphics.depth_bias_constant));
+
+    // SPIR-V EarlyFragmentTests: depth bounds/stencil/depth tests, attachment
+    // writes and occlusion sample counting execute before fragment shading.
+    // Compacting the surviving records here means the shader (including its
+    // storage/atomic side effects) only runs for fragments that pass the
+    // early tests, while early depth/stencil writes and query counts still
+    // happen even if the shader later discards or alpha-to-coverage removes
+    // the fragment.  FragDepth writes have no effect on these early tests.
+    if (fi.early_fragment_tests && stats.fragments != 0) {
+        std::vector<VkImage_T*> early_colors;
+        std::vector<uint8_t*> early_color_pixels;
+        std::vector<uint32_t> early_color_formats;
+        std::vector<uint32_t> early_blend_modes;
+        std::vector<VkColorComponentFlags> early_write_masks;
+        std::vector<uint32_t> early_words;
+        std::vector<float> early_color_f32;
+        const VkStencilOpState& early_st = p->graphics.stencil;
+        auto early_sample_passes = [&](uint32_t x, uint32_t y, float depth,
+                                       uint32_t sample_index,
+                                       uint32_t sample_count) -> bool {
+            if (p->graphics.depth_clamp_enable) {
+                if (depth < 0.0f) depth = 0.0f;
+                if (depth > 1.0f) depth = 1.0f;
+            } else if (!(depth >= 0.0f && depth <= 1.0f)) {
+                return false;
+            }
+            return host_rop_1x(
+                early_colors, early_color_pixels, early_color_formats,
+                early_blend_modes, early_write_masks, early_words,
+                early_words, early_color_f32, depth_image, depth_format,
+                effective_depth_test, effective_depth_write, depth_func,
+                effective_depth_bounds, depth_bounds_min_raw,
+                depth_bounds_max_raw, depth_bias_units, effective_stencil,
+                static_cast<uint32_t>(early_st.compareOp),
+                early_st.reference, early_st.compareMask,
+                early_st.writeMask,
+                static_cast<uint32_t>(early_st.failOp),
+                static_cast<uint32_t>(early_st.depthFailOp),
+                static_cast<uint32_t>(early_st.passOp), x, y, depth,
+                reinterpret_cast<uint8_t*>(depth_pixels), sample_index,
+                sample_count);
+        };
+        std::vector<uint8_t> kept_fragments;
+        std::vector<aurora::RasterSampleInfo> kept_samples;
+        kept_fragments.reserve(fragments.size());
+        kept_samples.reserve(sample_info.size());
+        const uint32_t early_frag_count = stats.fragments;
+        for (uint32_t i = 0; i < early_frag_count; ++i) {
+            const uint8_t* rec =
+                fragments.data() + static_cast<size_t>(i) * frag_stride;
+            uint32_t x = 0, y = 0;
+            std::memcpy(&x, rec + 0, 4);
+            std::memcpy(&y, rec + 4, 4);
+            if (x >= target.width || y >= target.height) continue;
+            if (target.samples == 1) {
+                if ((p->graphics.sample_mask & 1u) == 0) continue;
+                float depth = 0.0f;
+                std::memcpy(&depth, rec + 8, 4);
+                if (!early_sample_passes(x, y, depth, 0, 1)) continue;
+                if (query_active) ++query_count;
+                kept_fragments.insert(kept_fragments.end(), rec,
+                                      rec + frag_stride);
+            } else {
+                if (i >= sample_info.size()) {
+                    *error = "early fragment tests: missing per-sample "
+                             "coverage for fragment " +
+                             std::to_string(i);
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                uint32_t coverage =
+                    sample_info[i].coverage_mask & p->graphics.sample_mask;
+                uint32_t pass_mask = 0;
+                for (uint32_t s = 0; s < target.samples; ++s) {
+                    if ((coverage & (1u << s)) == 0) continue;
+                    if (!early_sample_passes(x, y, sample_info[i].depth[s],
+                                             s, target.samples))
+                        continue;
+                    pass_mask |= 1u << s;
+                    if (query_active) ++query_count;
+                }
+                if (pass_mask == 0) continue;
+                aurora::RasterSampleInfo kept = sample_info[i];
+                kept.coverage_mask = pass_mask;
+                kept_samples.push_back(kept);
+                kept_fragments.insert(kept_fragments.end(), rec,
+                                      rec + frag_stride);
+            }
+        }
+        fragments.swap(kept_fragments);
+        sample_info.swap(kept_samples);
+        stats.fragments = frag_stride == 0
+                              ? 0
+                              : static_cast<uint32_t>(fragments.size() /
+                                                      frag_stride);
+    }
+
     // ---- fragment stage on RefBackend ----
     if (stats.fragments != 0) {
         const uint32_t fblock = p->fragment_kernel.launch.block[0]
@@ -10313,7 +10585,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                                     fstaging.base, frag_stride, color_out.base,
                                     frag_out_stride, cmd.push,
                                     p->layout ? p->layout->push_size : 0,
-                                    error);
+                                    error, 0, 0, 0, 0, stats.fragments, 0);
         if (vr != VK_SUCCESS) return vr;
         std::vector<uint8_t> colors(color_bytes);
         if (!device->memory.read(color_out.base, colors.data(), color_bytes,
@@ -10325,33 +10597,6 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
         const uint32_t width = target.width;
         const uint32_t height = target.height;
         const uint32_t samples = target.samples;
-        float* depth_pixels = nullptr;
-        if (depth_image) {
-            depth_pixels = reinterpret_cast<float*>(image_pixels(
-                device, depth_image, &err));
-            if (!depth_pixels) {
-                *error = "depth attachment: " + err;
-                return VK_ERROR_DEVICE_LOST;
-            }
-        }
-        const bool host_depth32 = depth_format == 2;
-        const bool host_depth16 = depth_format == 4;
-        auto host_depth_raw = [host_depth32, host_depth16](float v) -> uint32_t {
-            if (!(v >= 0.0f)) v = 0.0f;
-            if (v > 1.0f) v = 1.0f;
-            return host_depth32 ? depth32_from_float(v)
-                   : host_depth16 ? depth16_from_float(v)
-                                  : depth24_from_float(v);
-        };
-        const uint32_t depth_bounds_min_raw =
-            host_depth_raw(p->graphics.depth_bounds_min);
-        const uint32_t depth_bounds_max_raw =
-            host_depth_raw(p->graphics.depth_bounds_max);
-        const int32_t depth_bias_units =
-            p->graphics.depth_bias_constant == 0.0f
-                ? 0
-                : static_cast<int32_t>(
-                      std::llround(p->graphics.depth_bias_constant));
         for (uint32_t i = 0; i < stats.fragments; ++i) {
             const uint8_t* rec =
                 fragments.data() + static_cast<size_t>(i) * frag_stride;
@@ -10375,14 +10620,17 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                 if (fi.has_sample_mask && (shader_sample_mask & 1u) == 0)
                     continue;
                 float depth = 0.0f;
-                std::memcpy(&depth, rec + 8, 4);
-                if (fi.has_frag_depth)
-                    std::memcpy(&depth, out_rec + fi.frag_depth_offset, 4);
-                if (p->graphics.depth_clamp_enable) {
-                    if (depth < 0.0f) depth = 0.0f;
-                    if (depth > 1.0f) depth = 1.0f;
-                } else if (depth < 0.0f || depth > 1.0f) {
-                    continue;
+                if (!fi.early_fragment_tests) {
+                    std::memcpy(&depth, rec + 8, 4);
+                    if (fi.has_frag_depth)
+                        std::memcpy(&depth,
+                                    out_rec + fi.frag_depth_offset, 4);
+                    if (p->graphics.depth_clamp_enable) {
+                        if (depth < 0.0f) depth = 0.0f;
+                        if (depth > 1.0f) depth = 1.0f;
+                    } else if (depth < 0.0f || depth > 1.0f) {
+                        continue;
+                    }
                 }
                 std::vector<uint8_t*> color_ptrs;
                 std::vector<uint32_t> word0s(color_count, 0);
@@ -10411,20 +10659,23 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                         masks[t] = p->graphics.color_write_masks[t];
                 }
                 const VkStencilOpState& st = p->graphics.stencil;
+                const bool late = !fi.early_fragment_tests;
                 const bool passed = host_rop_1x(
                     target.colors, color_ptrs, color_formats, bmodes, masks,
-                    word0s, word1s, color_f32, depth_image, depth_format,
-                    effective_depth_test, effective_depth_write, depth_func,
-                    effective_depth_bounds,
+                    word0s, word1s, color_f32,
+                    late ? depth_image : nullptr, depth_format,
+                    late && effective_depth_test,
+                    late && effective_depth_write, depth_func,
+                    late && effective_depth_bounds,
                     depth_bounds_min_raw, depth_bounds_max_raw,
-                    depth_bias_units, effective_stencil,
+                    depth_bias_units, late && effective_stencil,
                     static_cast<uint32_t>(st.compareOp), st.reference,
                     st.compareMask, st.writeMask,
                     static_cast<uint32_t>(st.failOp),
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
                     reinterpret_cast<uint8_t*>(depth_pixels));
-                if (passed) ++query_count;
+                if (passed && !fi.early_fragment_tests) ++query_count;
             } else {
                 if (i >= sample_info.size()) {
                     *error = "ROP: missing per-sample coverage for fragment " +
@@ -10481,18 +10732,19 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                     if (t < p->graphics.color_write_masks.size())
                         masks[t] = p->graphics.color_write_masks[t];
                 }
+                const bool late = !fi.early_fragment_tests;
                 const bool depth_active =
-                    depth_pixels &&
+                    late && depth_pixels &&
                     (effective_depth_test || effective_depth_write);
                 const bool stencil_active =
-                    depth_pixels && effective_stencil;
+                    late && depth_pixels && effective_stencil;
                 uint8_t* const depth_bytes =
                     reinterpret_cast<uint8_t*>(depth_pixels);
                 const VkStencilOpState& st_state = p->graphics.stencil;
                 for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     float depth = info.depth[s];
-                    if (fi.has_frag_depth)
+                    if (fi.has_frag_depth && !fi.early_fragment_tests)
                         std::memcpy(&depth, out_rec + fi.frag_depth_offset,
                                     4);
                     bool depth_ok = true;
@@ -10601,8 +10853,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                         }
                     }
                     // Occlusion query counts each covered sample that passes
-                    // the depth/stencil test (MSAA 4x/8x).
-                    ++query_count;
+                    // the depth/stencil test (MSAA 4x/8x).  Early fragment
+                    // tests already performed this count before shading.
+                    if (!fi.early_fragment_tests) ++query_count;
                     for (uint32_t t = 0; t < color_count; ++t) {
                         VkImage_T* ci = target.colors[t];
                         const uint64_t bpp =
@@ -10905,6 +11158,60 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 if (r != VK_SUCCESS) return r;
                 c.image->layout = c.image_layout;
+                break;
+            }
+            case Cmd::Kind::ClearAttachment: {
+                if (cond_skip) break;
+                for (const AttachmentClearOp& op : c.attachment_clears) {
+                    if (!op.image || !is_obj(&op.image->h, ObjType::Image) ||
+                        !op.image->bound) {
+                        *error = "vkCmdClearAttachments: attachment image is "
+                                 "not bound";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const bool full_area =
+                        rect_is_full_image(op.image, op.rect);
+                    VkResult r;
+                    if ((op.aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0) {
+                        if (device->backend->rtl_graphics() && full_area) {
+                            r = execute_rtl_clear_color(device, op.image,
+                                                        op.color, error);
+                        } else {
+                            r = execute_clear_color_rect(device, op.image,
+                                                         op.color, op.rect,
+                                                         error);
+                        }
+                    } else {
+                        const bool clear_depth =
+                            (op.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                            format_has_depth_aspect(op.image->info.format);
+                        const bool clear_stencil =
+                            (op.aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                            format_has_stencil_aspect(
+                                op.image->info.format);
+                        if (!clear_depth && !clear_stencil) {
+                            *error = "vkCmdClearAttachments: image format %d "
+                                     "has none of the requested aspects";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        if (device->backend->rtl_graphics() && full_area) {
+                            r = execute_rtl_clear_depth(
+                                device, op.image,
+                                op.depth_stencil.depth,
+                                static_cast<uint8_t>(
+                                    op.depth_stencil.stencil),
+                                clear_depth, clear_stencil, error);
+                        } else {
+                            r = execute_clear_depth_rect(
+                                device, op.image,
+                                op.depth_stencil.depth,
+                                static_cast<uint8_t>(
+                                    op.depth_stencil.stencil),
+                                clear_depth, clear_stencil, op.rect, error);
+                        }
+                    }
+                    if (r != VK_SUCCESS) return r;
+                }
                 break;
             }
             case Cmd::Kind::BeginRenderPass: {
@@ -13671,6 +13978,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         f.alphaToOne = VK_FALSE;
         f.wideLines = VK_FALSE;
         f.fragmentStoresAndAtomics = VK_FALSE;
+        f.vertexPipelineStoresAndAtomics = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -13728,6 +14036,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.alphaToOne = VK_FALSE;
                 allowed_features.wideLines = VK_FALSE;
                 allowed_features.fragmentStoresAndAtomics = VK_FALSE;
+                allowed_features.vertexPipelineStoresAndAtomics = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -20097,7 +20406,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 const bool x8_depth_only =
                     pipeline_depth_format ==
                     VK_FORMAT_X8_D24_UNORM_PACK32;
-                if (!pipeline_has_depth ||
+                if (pipeline_has_depth &&
                     (!stencil_capable && !x8_depth_only)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
                               "requires a D24_UNORM_S8_UINT or "
@@ -20147,13 +20456,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            if (depth_used && !pipeline_has_depth) {
-                ICD_ERROR("vkCreateGraphicsPipelines: depth testing is "
-                          "enabled but the pipeline has no depth "
-                          "attachment");
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
+            // Vulkan allows depth test/write state on a pipeline whose
+            // render pass has no depth attachment; those tests and writes
+            // are simply skipped at draw time (same for stencil below).
+            (void)depth_used;
         }
         const bool uses_color_attachments =
             dynamic_pipeline || subpass_active_colors > 0;
@@ -28402,10 +28708,115 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         ICD_ERROR("vkCmdClearAttachments: null pRects");
         return;
     }
-    if (attachmentCount == 0 && rectCount == 0) return;
-    ICD_ERROR("vkCmdClearAttachments: attachment clears are not supported by "
-              "the Aurora graphics subset (use vkCmdClearColorImage/"
-              "vkCmdClearDepthStencilImage outside a render pass)");
+    if (attachmentCount == 0 || rectCount == 0) return;
+    VkCommandBuffer_T* cb =
+        reinterpret_cast<VkCommandBuffer_T*>(commandBuffer);
+    if (!cb->active_render_pass && !cb->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdClearAttachments: requires an active render pass or "
+                  "dynamic rendering");
+        return;
+    }
+    std::vector<VkImageView_T*> color_views;
+    VkImageView_T* depth_view = nullptr;
+    if (cb->active_dynamic_rendering) {
+        color_views = cb->active_color_views;
+        depth_view = cb->active_depth_view;
+    } else if (cb->active_framebuffer) {
+        color_views = cb->active_framebuffer->color_views;
+        if (color_views.empty() && cb->active_framebuffer->color_view)
+            color_views.push_back(cb->active_framebuffer->color_view);
+        depth_view = cb->active_framebuffer->depth_view;
+    }
+    VkRect2D clip = cb->active_render_area;
+    if (!cb->active_render_area_valid) {
+        clip = {{0, 0}, {0x7FFFFFFFu, 0x7FFFFFFFu}};
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::ClearAttachment;
+    for (uint32_t a = 0; a < attachmentCount; ++a) {
+        const VkClearAttachment& att = pAttachments[a];
+        const VkImageAspectFlags aspect = att.aspectMask;
+        const bool color = (aspect & VK_IMAGE_ASPECT_COLOR_BIT) != 0;
+        const bool depth = (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+        const bool stencil = (aspect & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+        if (aspect == 0 || (color && (depth || stencil)) ||
+            (aspect & ~(VK_IMAGE_ASPECT_COLOR_BIT |
+                        VK_IMAGE_ASPECT_DEPTH_BIT |
+                        VK_IMAGE_ASPECT_STENCIL_BIT)) != 0) {
+            ICD_ERROR("vkCmdClearAttachments: attachment %u aspectMask 0x%x "
+                      "is not color or depth/stencil", a,
+                      static_cast<unsigned>(aspect));
+            return;
+        }
+        VkImage_T* image = nullptr;
+        if (color) {
+            if (att.colorAttachment >= color_views.size() ||
+                !color_views[att.colorAttachment] ||
+                !color_views[att.colorAttachment]->image) {
+                ICD_ERROR("vkCmdClearAttachments: colour attachment %u is not "
+                          "active", att.colorAttachment);
+                return;
+            }
+            image = color_views[att.colorAttachment]->image;
+        } else {
+            if (!depth_view || !depth_view->image) {
+                ICD_ERROR("vkCmdClearAttachments: no active depth/stencil "
+                          "attachment");
+                return;
+            }
+            image = depth_view->image;
+        }
+        if (!is_obj(&image->h, ObjType::Image) || !image->bound) {
+            ICD_ERROR("vkCmdClearAttachments: attachment image is not bound");
+            return;
+        }
+        const VkImageAspectFlags allowed = image_allowed_aspect_mask(image);
+        const VkImageAspectFlags want =
+            color ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT)
+                  : aspect;
+        if ((want & ~allowed) != 0) {
+            ICD_ERROR("vkCmdClearAttachments: image format %d lacks aspect "
+                      "0x%x", static_cast<int>(image->info.format),
+                      static_cast<unsigned>(want));
+            return;
+        }
+        for (uint32_t r = 0; r < rectCount; ++r) {
+            const VkClearRect& cr = pRects[r];
+            if (cr.baseArrayLayer != 0 || cr.layerCount != 1) {
+                ICD_ERROR("vkCmdClearAttachments: only baseArrayLayer 0 / "
+                          "layerCount 1 is supported (got %u/%u)",
+                          cr.baseArrayLayer, cr.layerCount);
+                return;
+            }
+            int64_t x0 = std::max<int64_t>(cr.rect.offset.x, clip.offset.x);
+            int64_t y0 = std::max<int64_t>(cr.rect.offset.y, clip.offset.y);
+            int64_t x1 = std::min<int64_t>(
+                static_cast<int64_t>(cr.rect.offset.x) + cr.rect.extent.width,
+                static_cast<int64_t>(clip.offset.x) + clip.extent.width);
+            int64_t y1 = std::min<int64_t>(
+                static_cast<int64_t>(cr.rect.offset.y) + cr.rect.extent.height,
+                static_cast<int64_t>(clip.offset.y) + clip.extent.height);
+            if (x1 <= x0 || y1 <= y0) continue;
+            AttachmentClearOp op;
+            op.image = image;
+            op.aspect =
+                color ? static_cast<VkImageAspectFlags>(
+                            VK_IMAGE_ASPECT_COLOR_BIT)
+                      : aspect;
+            op.rect = {{static_cast<int32_t>(x0),
+                        static_cast<int32_t>(y0)},
+                       {static_cast<uint32_t>(x1 - x0),
+                        static_cast<uint32_t>(y1 - y0)}};
+            if (color) {
+                op.color = att.clearValue.color;
+            } else {
+                op.depth_stencil = att.clearValue.depthStencil;
+            }
+            c.attachment_clears.push_back(op);
+        }
+    }
+    if (!c.attachment_clears.empty())
+        cb->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(

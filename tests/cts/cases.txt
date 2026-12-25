@@ -574,6 +574,25 @@ dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.shared_memory_blocks.w
 dEQP-VK.rasterization.frag_side_effects.color_at_beginning.demote
 dEQP-VK.rasterization.frag_side_effects.color_at_beginning.terminate_invocation
 
+# Graphics-stage storage/atomics and early fragment tests: vertex/fragment
+# SSBO binding access and early depth/stencil/discard tests.
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_depth_no_attachment
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_stencil_no_attachment
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_depth_no_attachment
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil_no_attachment
+dEQP-VK.fragment_operations.early_fragment.discard_no_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.discard_no_early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_stencil
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.vertex.single_descriptor.offset_view_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment.single_descriptor.offset_view_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.vertex.single_descriptor.offset_view_nonzero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment.single_descriptor.offset_view_nonzero
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host

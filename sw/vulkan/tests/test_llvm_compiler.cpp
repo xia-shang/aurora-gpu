@@ -1144,6 +1144,8 @@ void test_matrix_graphics() {
     put_u32(vk.constants, aurora::abi::GRAPHICS_IN_STRIDE, kRecord);
     put_u64(vk.constants, aurora::abi::GRAPHICS_OUT_BASE, out_base);
     put_u32(vk.constants, aurora::abi::GRAPHICS_OUT_STRIDE, kRecord);
+    put_u32(vk.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT, kThreads);
+    put_u32(vk.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0);
     put_u32(vk.constants, aurora::abi::HEADER_GRID, 1);
     put_u32(vk.constants, aurora::abi::HEADER_GRID + 4, 1);
     put_u32(vk.constants, aurora::abi::HEADER_GRID + 8, 1);
@@ -1240,6 +1242,55 @@ void test_graphics() {
         CHECK(cube.result.graphics.push_constant_bytes == 64,
               "cube push-constant block size");
 
+    {
+        // Graphics-stage storage side-effect metadata and EarlyFragmentTests
+        // execution mode flags are reported from the SPIR-V front-end.
+        auto gs_v = llvm_compile(shader("gfx_storage.vert.spv"));
+        CHECK(gs_v.result.ok,
+              ("gfx_storage.vert: " + gs_v.result.error).c_str());
+        if (gs_v.result.ok) {
+            CHECK(gs_v.result.graphics.has_storage_side_effects,
+                  "vertex storage writes/atomics set side-effect metadata");
+            CHECK(gs_v.spirv_ir.find("@aurora.graphics_invocation_count") !=
+                      std::string::npos,
+                  "graphics prologue reads the live invocation count");
+        }
+        auto gs_f = llvm_compile(shader("gfx_storage.frag.spv"));
+        CHECK(gs_f.result.ok,
+              ("gfx_storage.frag: " + gs_f.result.error).c_str());
+        if (gs_f.result.ok) {
+            CHECK(gs_f.result.graphics.has_storage_side_effects,
+                  "fragment storage writes/atomics set side-effect metadata");
+        }
+        auto early = llvm_compile(shader("gfx_early.frag.spv"));
+        CHECK(early.result.ok,
+              ("gfx_early.frag: " + early.result.error).c_str());
+        if (early.result.ok) {
+            CHECK(early.result.graphics.early_fragment_tests,
+                  "EarlyFragmentTests execution mode recorded");
+            CHECK(early.result.graphics.has_storage_side_effects,
+                  "early fragment atomic sets side-effect metadata");
+        }
+        auto late = llvm_compile(shader("gfx_late.frag.spv"));
+        CHECK(late.result.ok,
+              ("gfx_late.frag: " + late.result.error).c_str());
+        if (late.result.ok) {
+            CHECK(!late.result.graphics.early_fragment_tests,
+                  "late fragment shader has no EarlyFragmentTests mode");
+            CHECK(late.result.graphics.has_storage_side_effects,
+                  "late fragment atomic sets side-effect metadata");
+        }
+        auto bad_vert = llvm_compile(shader("gfx_bad_early_vert.spv"));
+        CHECK(!bad_vert.result.ok &&
+                  bad_vert.result.error.find("EarlyFragmentTests") !=
+                      std::string::npos,
+              "EarlyFragmentTests rejected in a vertex shader");
+        auto bad_rel = llvm_compile(shader("gfx_bad_depth_modes.spv"));
+        CHECK(!bad_rel.result.ok &&
+                  bad_rel.result.error.find("conflicting") !=
+                      std::string::npos,
+              "conflicting fragment depth relation modes rejected");
+    }
     aurora::LlvmCompileResult disc = llvm_compile(shader("discard.frag.spv"));
     CHECK(disc.result.ok, ("discard.frag: " + disc.result.error).c_str());
     if (disc.result.ok) {
@@ -5547,6 +5598,9 @@ void test_i64_graphics() {
             put_u64(vk.constants, aurora::abi::GRAPHICS_OUT_BASE, out_base);
             put_u32(vk.constants, aurora::abi::GRAPHICS_OUT_STRIDE,
                     out_stride);
+            put_u32(vk.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                    kThreads);
+            put_u32(vk.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0);
             put_u32(vk.constants, aurora::abi::HEADER_GRID, 1);
             put_u32(vk.constants, aurora::abi::HEADER_GRID + 4, 1);
             put_u32(vk.constants, aurora::abi::HEADER_GRID + 8, 1);
@@ -5641,6 +5695,10 @@ void test_i64_graphics() {
                 put_u64(fk.constants, aurora::abi::GRAPHICS_OUT_BASE, out_base);
                 put_u32(fk.constants, aurora::abi::GRAPHICS_OUT_STRIDE,
                         out_stride);
+                put_u32(fk.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                        kThreads);
+                put_u32(fk.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE,
+                        0);
                 put_u32(fk.constants, aurora::abi::HEADER_GRID, 1);
                 put_u32(fk.constants, aurora::abi::HEADER_GRID + 4, 1);
                 put_u32(fk.constants, aurora::abi::HEADER_GRID + 8, 1);
@@ -6258,6 +6316,8 @@ static bool run_fragment_stage(const aurora::CompileResult& cr,
     put_u32(k.constants, aurora::abi::GRAPHICS_IN_STRIDE, gi.input_stride);
     put_u64(k.constants, aurora::abi::GRAPHICS_OUT_BASE, out);
     put_u32(k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, gi.output_stride);
+    put_u32(k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT, invocations);
+    put_u32(k.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0);
     for (const auto& b : cr.bindings)
         if (b.set == 0 && b.binding == 0) {
             put_u64(k.constants, b.const_bank_offset, sb);

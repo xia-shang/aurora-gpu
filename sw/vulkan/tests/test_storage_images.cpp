@@ -94,6 +94,9 @@ struct Ctx {
         vkGetPhysicalDeviceFeatures(phys, &feats);
         EXPECT(feats.shaderStorageImageExtendedFormats == VK_TRUE,
                "shaderStorageImageExtendedFormats advertised for R32_UINT");
+        EXPECT(feats.fragmentStoresAndAtomics == VK_TRUE &&
+                   feats.vertexPipelineStoresAndAtomics == VK_TRUE,
+               "graphics-stage storage/atomic core features advertised");
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -102,6 +105,8 @@ struct Ctx {
         qci.pQueuePriorities = &prio;
         VkPhysicalDeviceFeatures enabled{};
         enabled.shaderStorageImageExtendedFormats = VK_TRUE;
+        enabled.fragmentStoresAndAtomics = VK_TRUE;
+        enabled.vertexPipelineStoresAndAtomics = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;

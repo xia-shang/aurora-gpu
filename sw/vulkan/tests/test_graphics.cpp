@@ -5822,13 +5822,15 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "RGBA8 with DEPTH_STENCIL_ATTACHMENT usage rejected");
     }
-    // Depth testing without a depth attachment is rejected at pipeline
-    // creation, not silently ignored.
+    // Vulkan allows depth test/write state when the render pass has no depth
+    // attachment; those tests are skipped at draw time rather than rejecting
+    // pipeline creation.
     {
         VkPipeline p = VK_NULL_HANDLE;
         create_depth_pipeline(ctx, rp, &p, true, true, VK_COMPARE_OP_LESS);
-        EXPECT(p == VK_NULL_HANDLE,
-               "depth test without a depth attachment rejected");
+        EXPECT(p != VK_NULL_HANDLE,
+               "depth test without a depth attachment accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     }
     // Stencil testing is rejected; depth bounds are supported (G6.3b), while
     // an out-of-range bound must fail loudly.

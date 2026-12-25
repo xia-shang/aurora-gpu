@@ -396,6 +396,9 @@ void run_i64_breadth_rtl(aurora::AuroraBackend* backend,
                 put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
                 put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, outb);
                 put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+                put(&k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                    kThreads);
+                put(&k.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0u);
                 put(&k.constants, aurora::abi::PUSH_CONSTANT, mul);
                 put(&k.constants, aurora::abi::PUSH_CONSTANT + 8, add);
                 const aurora::DispatchResult r =
@@ -493,6 +496,9 @@ void run_i64_breadth_rtl(aurora::AuroraBackend* backend,
                 put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
                 put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, outb);
                 put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+                put(&k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                    kThreads);
+                put(&k.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0u);
                 put(&k.constants, aurora::abi::PUSH_CONSTANT, mul);
                 put(&k.constants, aurora::abi::PUSH_CONSTANT + 8, add);
                 const aurora::DispatchResult r =
@@ -2633,6 +2639,9 @@ int main(int argc, char** argv) {
                 put(&vk.constants, aurora::abi::GRAPHICS_IN_STRIDE, kRecord);
                 put(&vk.constants, aurora::abi::GRAPHICS_OUT_BASE, vout);
                 put(&vk.constants, aurora::abi::GRAPHICS_OUT_STRIDE, kRecord);
+                put(&vk.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT,
+                    kThreads);
+                put(&vk.constants, aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, 0u);
                 put(&vk.constants, aurora::abi::HEADER_GRID, 1u);
                 put(&vk.constants, aurora::abi::HEADER_GRID + 4, 1u);
                 put(&vk.constants, aurora::abi::HEADER_GRID + 8, 1u);

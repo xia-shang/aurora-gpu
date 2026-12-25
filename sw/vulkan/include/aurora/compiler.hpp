@@ -275,6 +275,14 @@ struct GraphicsInfo {
     // writes N colour outputs, so it never overlaps a colour slot.
     bool has_discard = false;
     uint32_t discard_offset = 16;
+    // SPIR-V EarlyFragmentTests execution mode: depth bounds/stencil/depth
+    // tests and occlusion sample counting are performed before fragment
+    // shading; FragDepth writes have no effect on those tests.
+    bool early_fragment_tests = false;
+    // True when a graphics shader writes storage resources or executes
+    // atomics.  A late-Z optimization must not skip such a shader for
+    // fragments that fail depth/stencil tests (Vulkan fragment shading rules).
+    bool has_storage_side_effects = false;
     // Fragment shader writes gl_FragDepth (BuiltIn FragDepth): the float
     // value is stored in its own 16-byte output slot at `frag_depth_offset`
     // after colour, discard and sample-mask slots.  The host ROP uses it in

@@ -2281,6 +2281,34 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.graphics_invocation_index") {
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (!graphics_enabled_)
+            return fail("LLVM backend: graphics invocation index used outside "
+                        "a graphics stage");
+        b_.emit(aisa::make_s2r(rd, aisa::SR_TID_X));
+        b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_NTID_X));
+        b_.emit(aisa::make_s2r(kImplScratch1, aisa::SR_CTAID_X));
+        aisa::Instr imad = aisa::make_alu(aisa::alu::IMAD, rd, kImplScratch1,
+                                          kImplScratch0);
+        imad.rc = static_cast<uint8_t>(rd);
+        b_.emit(imad);
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.graphics_invocation_count") {
+        if (!graphics_enabled_)
+            return fail("LLVM backend: graphics invocation count used outside "
+                        "a graphics stage");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(
+                                       abi::GRAPHICS_INVOCATION_COUNT),
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.vertex_index") {
         int rd = alloc_regs(1);
         if (rd < 0) return false;
@@ -2293,6 +2321,17 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                           kImplScratch0);
         imad.rc = static_cast<uint8_t>(rd);
         b_.emit(imad);
+        // VertexIndex = staged record index + firstVertex (or the minimum
+        // effective index of an indexed draw).  The staging ABI publishes
+        // the base in GRAPHICS_VERTEX_INDEX_BASE.
+        int rb = alloc_regs(1);
+        if (rb < 0) return false;
+        b_.emit(aisa::make_ldc(rb,
+                               static_cast<int32_t>(
+                                   abi::GRAPHICS_VERTEX_INDEX_BASE),
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, rb, aisa::TYP_U32));
+        free_regs(rb, 1);
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }

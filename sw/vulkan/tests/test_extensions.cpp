@@ -257,8 +257,10 @@ int main() {
         EXPECT(core.shaderFloat64 == VK_FALSE &&
                    core.shaderInt16 == VK_TRUE,
                "Float64 remains unadvertised; shaderInt16 is advertised");
-        EXPECT(core.fragmentStoresAndAtomics == VK_TRUE,
-               "fragmentStoresAndAtomics advertised");
+        EXPECT(core.fragmentStoresAndAtomics == VK_TRUE &&
+                   core.vertexPipelineStoresAndAtomics == VK_TRUE,
+               "fragmentStoresAndAtomics and vertexPipelineStoresAndAtomics "
+               "advertised");
     }
 
     // ---- cooperative matrix properties -----------------------------------
@@ -559,6 +561,7 @@ int main() {
     zinit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
     zinit.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+    base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
