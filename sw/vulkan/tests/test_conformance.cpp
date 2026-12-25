@@ -1025,7 +1025,9 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                        VK_TRUE &&
                    pd.privateData == VK_TRUE &&
                    ir.robustImageAccess == VK_TRUE &&
-                   mv.multiview == VK_FALSE &&
+                   mv.multiview == VK_TRUE &&
+                   mv.multiviewGeometryShader == VK_FALSE &&
+                   mv.multiviewTessellationShader == VK_FALSE &&
                    tb.texelBufferAlignment == VK_FALSE,
                "standalone feature structs are deterministic and truthful");
     }
@@ -1470,13 +1472,13 @@ bool test_image_query_matrix(Ctx& ctx) {
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 13 &&
+               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 13 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-           "2D linear colour attachment query reports 1x");
+           "2D linear colour attachment query reports 1x and array layers");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 13 &&
+               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 13 &&
                ifp.sampleCounts == (VK_SAMPLE_COUNT_1_BIT |
                                     VK_SAMPLE_COUNT_4_BIT |
                                     VK_SAMPLE_COUNT_8_BIT),
@@ -1492,9 +1494,9 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
                  &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 1 &&
+               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 1 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-           "D16 depth-attachment query is 1x single-mip single-layer");
+           "D16 depth-attachment query is 1x single-mip arrayed");
     EXPECT(query(VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
                ifp.maxArrayLayers == 64 && ifp.sampleCounts ==

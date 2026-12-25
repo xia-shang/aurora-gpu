@@ -4597,8 +4597,8 @@ bool test_array(Ctx& ctx, const char* out_path) {
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
                &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 1,
-           "colour-attachment format properties stay single-layer");
+               ifp.maxArrayLayers == 64,
+           "colour-attachment format properties advertise 64 array layers");
 
     auto pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
                     uint32_t c) -> uint8_t {

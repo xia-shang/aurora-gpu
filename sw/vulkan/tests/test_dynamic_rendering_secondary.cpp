@@ -1085,12 +1085,19 @@ bool test_validation_matrix(GfxContext& ctx) {
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true,
             reinterpret_cast<VkFramebuffer>(static_cast<uintptr_t>(1)));
     });
-    expect_begin_reject("dynamic inheritance subpass != 0 rejected", [&] {
-        return begin_dynamic_secondary(
+    {
+        // VkCommandBufferInheritanceInfo::subpass is ignored in dynamic
+        // rendering (there is no render pass/subpass), so a non-zero value
+        // is accepted rather than rejected.
+        VkResult sr = begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
             VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr, true, VK_NULL_HANDLE,
             VK_NULL_HANDLE, 1);
-    });
+        EXPECT(sr == VK_SUCCESS,
+               "dynamic inheritance ignores VkCommandBufferInheritanceInfo "
+               "subpass");
+        if (sr == VK_SUCCESS) vkEndCommandBuffer(sec);
+    }
     {
         VkResult qr = begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,

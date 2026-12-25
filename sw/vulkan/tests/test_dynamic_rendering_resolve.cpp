@@ -1847,14 +1847,20 @@ void test_validation(GfxContext& ctx) {
         VkRenderingInfo ri = base_ri(ca, 2);
         try_bad(ri);
     }
-    // Combined depth/stencil attachment errors.
+    // Combined depth/stencil attachment errors.  A combined-format
+    // pDepthAttachment without pStencilAttachment is valid per dynamic
+    // rendering rules (the stencil aspect is simply not attached); only a
+    // mismatched stencil view is rejected.
     {
         VkRenderingAttachmentInfo ca = make_attr(c4.view);
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         VkRenderingAttachmentInfo da = make_attr(
             d24.view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         VkRenderingInfo ri = base_ri(&ca, 1);
         ri.pDepthAttachment = &da;
-        try_bad(ri);  // combined depth without pStencilAttachment
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdEndRendering(ctx.cb);
     }
     {
         VkRenderingAttachmentInfo ca = make_attr(c4.view);

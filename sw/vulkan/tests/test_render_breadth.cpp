@@ -1153,6 +1153,18 @@ bool test_partial_resolve_and_ds(Ctx& ctx) {
         reset_cb(ctx);
         return rejected;
     };
+    auto accept_dynamic = [&](VkRenderingInfo good, const char* msg) {
+        reset_cb(ctx);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        if (vkBeginCommandBuffer(ctx.cb, &bi) != VK_SUCCESS) return false;
+        vkCmdBeginRendering(ctx.cb, &good);
+        vkCmdEndRendering(ctx.cb);
+        bool accepted = vkEndCommandBuffer(ctx.cb) == VK_SUCCESS;
+        EXPECT(accepted, msg);
+        reset_cb(ctx);
+        return accepted;
+    };
     // Base valid 4x two-colour dynamic rendering info.
     VkRenderingAttachmentInfo nca[2] = {ca[0], ca[1]};
     VkRenderingInfo nri = ri;
@@ -1328,8 +1340,8 @@ bool test_partial_resolve_and_ds(Ctx& ctx) {
         dsda.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         bad.pDepthAttachment = &dsda;
         bad.pStencilAttachment = nullptr;
-        reject_dynamic(bad, "combined depth/stencil without stencil "
-                            "attachment rejected");
+        accept_dynamic(bad, "combined depth format with depth-only dynamic "
+                            "rendering accepted");
         // Stencil AVERAGE reject
         VkRenderingAttachmentInfo sda = dsda;
         sda.resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;

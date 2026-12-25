@@ -320,6 +320,7 @@ enum SpvDecoration : uint32_t {
 enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
     BuiltInPointSize = 1,
+    BuiltInLayer = 9,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInFragDepth = 22,
@@ -329,6 +330,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInHelperInvocation = 23,
     BuiltInVertexIndex = 42,
     BuiltInInstanceIndex = 43,
+    BuiltInViewIndex = 4440,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupSize = 25,
     BuiltInWorkgroupId = 26,
@@ -778,6 +780,7 @@ public:
             r.graphics.sample_mask_offset = sample_mask_offset_;
             r.graphics.has_position = has_position_;
             r.graphics.push_constant_bytes = push_bytes_;
+            r.graphics.uses_view_index = uses_view_index_;
             r.graphics.has_discard = has_discard_;
             r.graphics.discard_offset = discard_offset_;
             r.graphics.has_frag_depth = has_frag_depth_;
@@ -3255,6 +3258,35 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInViewIndex) {
+                // Core Vulkan 1.1 multiview (SPV_KHR_multiview promoted):
+                // ViewIndex is a 32-bit scalar input in pre-rasterization and
+                // fragment stages.  Geometry/tessellation stages are rejected
+                // earlier as unsupported execution models.
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                    return fail(error,
+                                "ViewIndex must be a scalar 32-bit integer");
+                input_builtins_[id] = builtin;
+                uses_view_index_ = true;
+                return true;
+            }
+            if (builtin == BuiltInLayer) {
+                // Fragment input Layer is the selected layer of the primitive.
+                // The bounded subset has no pre-rasterization Layer output, so
+                // the selected layer is the current view index in a multiview
+                // pass and 0 otherwise (Vulkan interface rules).
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "Layer output requires the shaderOutputLayer "
+                                "feature (not implemented); only the fragment "
+                                "Layer input is supported");
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                    return fail(error,
+                                "Layer must be a scalar 32-bit integer");
+                input_builtins_[id] = builtin;
+                uses_view_index_ = true;
+                return true;
+            }
             if (builtin == BuiltInFragCoord ||
                 builtin == BuiltInFrontFacing) {
                 if (exec_model_ != ExecutionModelFragment)
@@ -3414,6 +3446,11 @@ private:
                 has_frag_depth_ = true;
                 return true;
             }
+            if (dec->builtin == BuiltInLayer)
+                return fail(error,
+                            "Layer output requires the shaderOutputLayer "
+                            "feature (VK_EXT_shader_viewport_layer_array), "
+                            "which is not advertised");
             if (dec->builtin != BuiltInSampleMask)
                 return fail(error, "unsupported output builtin " +
                                        std::to_string(dec->builtin) +
@@ -3772,6 +3809,7 @@ private:
                  "declare i32 @aurora.graphics_invocation_count()",
                  "declare i32 @aurora.vertex_index()",
                  "declare i32 @aurora.instance_index()",
+                 "declare i32 @aurora.view_index()",
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
                  "declare i32 @aurora.inline_i32(i32)",
@@ -5455,6 +5493,15 @@ private:
                 if (component != 0)
                     return fail(error, "InstanceIndex is scalar");
                 *fn = "aurora.instance_index";
+                return true;
+            case BuiltInViewIndex:
+            case BuiltInLayer:
+                if (component != 0)
+                    return fail(error, "ViewIndex/Layer is scalar");
+                // Fragment Layer input equals the selected attachment layer,
+                // which is the view index in a multiview subpass and 0 when
+                // multiview is disabled.
+                *fn = "aurora.view_index";
                 return true;
             default:
                 return fail(error, "unsupported builtin " +
@@ -14384,6 +14431,7 @@ private:
     bool early_fragment_tests_ = false;
     bool has_storage_side_effects_ = false;
     uint32_t depth_relation_ = 0;
+    bool uses_view_index_ = false;
     bool has_cache_policy_ = false;
     uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;

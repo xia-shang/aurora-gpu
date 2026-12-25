@@ -1275,6 +1275,33 @@ add_test(NAME loader_enumeration COMMAND test_loader)
 set_tests_properties(loader_enumeration PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
+# Core Vulkan 1.1 multiview shaders (gl_ViewIndex vertex/fragment, gl_Layer
+# fragment input, and an unsupported pre-rasterization Layer output negative).
+foreach(shader multiview.vert multiview.frag multiview_layer.vert)
+  get_filename_component(shader_ext "${shader}" EXT)
+  string(SUBSTRING "${shader_ext}" 1 -1 shader_stage_ext)
+  string(REPLACE "." "_" shader_target "${shader}")
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+    COMMENT "glslangValidator ${shader}"
+    VERBATIM)
+  add_custom_target(shader_${shader_target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+add_executable(test_multiview tests/test_multiview.cpp)
+target_include_directories(test_multiview PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_multiview PRIVATE vulkan_aurora)
+target_compile_definitions(test_multiview PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_multiview shader_multiview_vert shader_multiview_frag
+                 shader_multiview_layer_vert)
+add_test(NAME multiview_host COMMAND test_multiview)
+
 add_executable(test_graphics tests/test_graphics.cpp)
 target_include_directories(test_graphics PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_graphics PRIVATE vulkan_aurora)
@@ -3462,6 +3489,19 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=16")
+  # Core Vulkan 1.1 multiview host/RTL differential: render-pass/legacy/RP2/
+  # dynamic-rendering viewMask broadcast to 2D-array colour/depth layers,
+  # gl_ViewIndex (vertex+fragment), gl_Layer input and per-view CLEAR.
+  add_test(NAME multiview_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_multiview_rtl.py"
+            "$<TARGET_FILE:test_multiview>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(multiview_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   add_test(NAME queries_rtl
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"

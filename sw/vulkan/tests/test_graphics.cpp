@@ -7167,11 +7167,10 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
             ri.flags = f;
             try_begin(ri);
         }
-        // depth format / extent / samples / resolve / layout
+        // depth layout / extent / samples / resolve / loadOp
         {
             VkRenderingAttachmentInfo d = make_attachment(
-                d24s8_depth.view,
-                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+                d24s8_depth.view, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             d.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             VkRenderingInfo ri = base;
             ri.pDepthAttachment = &d;

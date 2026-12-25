@@ -189,6 +189,13 @@ constexpr uint32_t GRAPHICS_INVOCATION_COUNT = GRAPHICS_ABI + 0x20; // u32
 // gl_VertexIndex (firstVertex for non-indexed draws, minimum effective index
 // for indexed draws).
 constexpr uint32_t GRAPHICS_VERTEX_INDEX_BASE = GRAPHICS_ABI + 0x24; // u32
+// Core Vulkan 1.1 multiview: the index of the view currently being rendered
+// (bit position in the active render-pass/dynamic-rendering view mask), or 0
+// when multiview is disabled.  The ICD launches each view as its own stage
+// job with this value in the constant bank, so gl_ViewIndex (and the
+// fragment gl_Layer input, which equals the selected layer) lower to a single
+// LDC with no per-fragment staging overhead.
+constexpr uint32_t GRAPHICS_VIEW_INDEX = GRAPHICS_ABI + 0x28; // u32
 
 // Sampled-image descriptor (class-5 TEX/TLD), filled by the ICD from a
 // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER / SAMPLED_IMAGE binding.  The

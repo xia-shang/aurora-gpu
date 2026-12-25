@@ -1232,18 +1232,18 @@ bool test_validation(GfxContext& ctx) {
     rpi.pAttachments = atts;
     rpi.pSubpasses = good_subs;
 
-    // Nine (more than eight) subpasses rejected.
+    // Seventeen (more than sixteen) subpasses rejected.
     {
-        VkSubpassDescription subs9[9]{};
-        for (auto& s : subs9) {
+        VkSubpassDescription subs17[17]{};
+        for (auto& s : subs17) {
             s.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
             s.colorAttachmentCount = 1;
             s.pColorAttachments = &c0;
         }
         rpi.attachmentCount = 4;
-        rpi.subpassCount = 9;
-        rpi.pSubpasses = subs9;
-        expect_rp_fail(ctx, rpi, "9 subpasses rejected");
+        rpi.subpassCount = 17;
+        rpi.pSubpasses = subs17;
+        expect_rp_fail(ctx, rpi, "17 subpasses rejected");
     }
     // Zero colour attachments in a subpass rejected.
     {

@@ -299,6 +299,9 @@ struct GraphicsInfo {
     // per-stage ranges.
     uint32_t push_constant_access_offset = 0;
     uint32_t push_constant_access_end = 0;
+    // Shader reads BuiltIn ViewIndex or Layer (SPV_KHR_multiview); Vulkan
+    // requires the device multiview feature to be enabled.
+    bool uses_view_index = false;
 };
 
 struct CompileResult {
