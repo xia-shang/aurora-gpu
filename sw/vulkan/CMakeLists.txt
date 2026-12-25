@@ -903,6 +903,36 @@ foreach(shader bda_breadth bda_atomic bda_graph bda_graphs bda_select bda_atomic
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- Vulkan 1.3 inline uniform block shaders ------------------------------
+foreach(shader inline_uniform_basic inline_uniform_dynamic
+               inline_uniform_mismatch)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (vulkan1.3)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/inline_uniform.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/inline_uniform.${ext}"
+            -o "${DEMO_SPV_DIR}/inline_uniform.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/inline_uniform.${ext}"
+    COMMENT "glslangValidator inline_uniform.${ext} (vulkan1.3 ${stage})"
+    VERBATIM)
+  add_custom_target(shader_inline_uniform_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/inline_uniform.${ext}.spv")
+endforeach()
+
 # Batch-14 shader breadth: 16/8-bit arithmetic, subgroup negative, barrier
 # scope lowering and conformance update-after-bind kernel.
 foreach(shader int16_ops subgroup_bad_i16 memory_barrier conformance_update
@@ -1658,6 +1688,30 @@ add_test(NAME g5_residual_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/g5_residual_rtl" "${AURORA_ROOT}")
 set_tests_properties(g5_residual_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Vulkan 1.3 core inline uniform block slice: descriptor layout/pool/update/
+# copy semantics, constant-bank LDC lowering for compute + graphics, and
+# update-after-bind/variable capacities.  Runs on RefBackend and as an exact
+# RefBackend-vs-RTL SimBackend differential.
+add_executable(test_inline_uniform tests/test_inline_uniform.cpp)
+target_include_directories(test_inline_uniform PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_inline_uniform PRIVATE vulkan_aurora)
+target_compile_definitions(test_inline_uniform PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_inline_uniform
+  shader_inline_uniform_basic shader_inline_uniform_dynamic
+  shader_inline_uniform_mismatch shader_inline_uniform_vert
+  shader_inline_uniform_frag shader_uniform_write shader_uniform_no_block)
+add_test(NAME inline_uniform_host COMMAND test_inline_uniform)
+add_test(NAME inline_uniform_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_inline_uniform_rtl.py"
+          "$<TARGET_FILE:test_inline_uniform>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/inline_uniform_rtl" "${AURORA_ROOT}")
+set_tests_properties(inline_uniform_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

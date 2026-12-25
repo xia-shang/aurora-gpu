@@ -34,6 +34,13 @@ struct BindingSlot {
         // path is read-only and uses the same constant-bank {base,size} slot
         // and robust range guard as storage buffers.
         UniformBuffer = 4,
+        // Vulkan 1.3 inline uniform block (StorageClass Uniform, Block struct
+        // bound to VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK).  Descriptor data
+        // is not backed by a VkBuffer: the ICD copies the binding bytes from
+        // the descriptor set into the constant-bank inline table and the
+        // compiler lowers constant-indexed reads to LDC (see
+        // CompileOptions::inline_uniform_* and abi::INLINE_UNIFORM_TABLE).
+        InlineUniformBlock = 5,
     };
     // SPIR-V sampled-image component type for a SampledImage binding.  The
     // ICD checks it against the bound VkImageView format so a usampler2D
@@ -78,6 +85,11 @@ struct BindingSlot {
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
+    // InlineUniformBlock only: byte size of the Block struct declared by the
+    // shader.  The layout binding's descriptorCount is the byte capacity; the
+    // compiler rejects a block larger than the layout capacity and the ICD
+    // rejects a bound variable-size descriptor smaller than this block.
+    uint32_t inline_size = 0;
     // Descriptor array length (>=1).  The array occupies `count` consecutive
     // 16-byte descriptor slots starting at const_bank_offset.  The ICD fills
     // every slot; the compiler lowers a dynamic array index by selecting
@@ -130,6 +142,16 @@ struct CompileOptions {
     // VkSpecializationInfo.  Only 32/boolean scalar constants are accepted;
     // malformed, duplicate or unbound overrides are rejected loudly.
     std::map<uint32_t, uint32_t> spec_constant_u32;
+    // Vulkan 1.3 inline uniform blocks: (set, binding) -> constant-bank byte
+    // offset of the binding's data in abi::INLINE_UNIFORM_TABLE and the
+    // layout descriptorCount (capacity in bytes).  Presence in
+    // inline_uniform_offsets tells the front-end that a StorageClass Uniform
+    // Block variable at that binding lowers to constant-bank LDC loads rather
+    // than a buffer-backed uniform block.  Populated by the ICD from
+    // VkPipelineLayout; standalone compilation without these maps keeps
+    // treating Uniform blocks as uniform buffers.
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> inline_uniform_offsets;
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> inline_uniform_sizes;
     // Deprecated compatibility knob.  Structured non-uniform branches are now
     // lowered to AISA v2 mask-stack regions; genuinely unstructured divergent
     // CFG is always rejected by the AISA backend.

@@ -2301,6 +2301,24 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.inline_i32" || name == "@aurora.inline_f32") {
+        // Vulkan 1.3 inline uniform block data is copied into the constant
+        // bank; constant-indexed shader reads lower to LDC at the absolute
+        // byte offset assigned in the ABI's inline table.
+        int64_t off = 0;
+        if (!int_arg(0, &off)) return false;
+        if (off < static_cast<int64_t>(abi::INLINE_UNIFORM_TABLE) ||
+            off + 4 > static_cast<int64_t>(abi::INLINE_UNIFORM_TABLE) +
+                           static_cast<int64_t>(abi::INLINE_UNIFORM_CAPACITY))
+            return fail("LLVM backend: inline uniform block constant offset "
+                        "out of range");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(off),
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.atomic_i32") {
         if (args.size() != 7)
             return fail("LLVM backend: @aurora.atomic_i32 expects 7 arguments");
@@ -5344,6 +5362,7 @@ bool Backend::analyze_cfg(const std::string& ir) {
                 ++end;
             const std::string fn = s.substr(at + 1, end - at - 1);
             if (fn == "aurora.push_i32" || fn == "aurora.push_f32" ||
+                fn == "aurora.inline_i32" || fn == "aurora.inline_f32" ||
                 fn.rfind("aurora.workgroup_id_", 0) == 0 ||
                 fn.rfind("aurora.num_workgroups_", 0) == 0)
                 return true;

@@ -1,0 +1,14 @@
+#version 450
+layout(local_size_x = 32) in;
+// Negative case: AISA LDC has immediate offsets, so runtime indexing into an
+// inline uniform block cannot be lowered.  The compiler must reject loudly.
+layout(set = 0, binding = 0, std140) uniform InlineDynamic {
+    int data[4];
+} inb;
+layout(set = 0, binding = 1, std430) buffer Out {
+    int outv;
+} outb;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    outb.outv = inb.data[i];
+}

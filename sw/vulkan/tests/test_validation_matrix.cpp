@@ -290,12 +290,34 @@ bool test_device_and_queries(Ctx& ctx) {
         iub.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
         iub.inlineUniformBlock = VK_TRUE;
+        iub.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
         f2.pNext = &iub;
         d = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "inlineUniformBlock true rejected loudly");
+                      VK_SUCCESS,
+                      "inlineUniformBlock features accepted");
         if (d) vkDestroyDevice(d, nullptr);
+        // Feature gating: a device without inlineUniformBlock cannot use the
+        // descriptor type (VUID-VkDescriptorSetLayoutBinding-
+        // descriptorType-04604).
+        {
+            VkDescriptorSetLayoutBinding ib{};
+            ib.binding = 0;
+            ib.descriptorType = VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
+            ib.descriptorCount = 16;
+            ib.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+            VkDescriptorSetLayoutCreateInfo li{};
+            li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+            li.bindingCount = 1;
+            li.pBindings = &ib;
+            VkDescriptorSetLayout l = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &li,
+                                                      nullptr, &l),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "inline uniform block descriptor type requires the "
+                          "feature");
+            if (l) vkDestroyDescriptorSetLayout(ctx.device, l, nullptr);
+        }
     }
     // Format property and image-format queries.
     {

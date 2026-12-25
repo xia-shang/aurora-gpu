@@ -1013,9 +1013,9 @@ bool test_query_consistency_breadth(Ctx& ctx) {
         f2.pNext = &m4;
         vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
         EXPECT(m4.maintenance4 == VK_TRUE &&
-                   iub.inlineUniformBlock == VK_FALSE &&
+                   iub.inlineUniformBlock == VK_TRUE &&
                    iub.descriptorBindingInlineUniformBlockUpdateAfterBind ==
-                       VK_FALSE &&
+                       VK_TRUE &&
                    pd.privateData == VK_TRUE &&
                    ir.robustImageAccess == VK_TRUE &&
                    mv.multiview == VK_FALSE &&
@@ -1053,7 +1053,9 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                    v13.maintenance4 == VK_TRUE &&
                    v13.privateData == VK_TRUE &&
                    v13.pipelineCreationCacheControl == VK_TRUE &&
-                   v13.inlineUniformBlock == VK_FALSE,
+                   v13.inlineUniformBlock == VK_TRUE &&
+                   v13.descriptorBindingInlineUniformBlockUpdateAfterBind ==
+                       VK_TRUE,
                "promoted 1.2/1.3 feature bits match standalone queries");
     }
 
@@ -1095,6 +1097,9 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                    v12.maxPerStageUpdateAfterBindResources ==
                        di.maxPerStageUpdateAfterBindResources,
                "Vulkan12Properties mirrors float-controls and descriptor-indexing properties");
+        VkPhysicalDeviceInlineUniformBlockProperties iubp{};
+        iubp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
         VkPhysicalDeviceMaintenance4Properties m4p{};
         m4p.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
@@ -1104,6 +1109,7 @@ bool test_query_consistency_breadth(Ctx& ctx) {
         VkPhysicalDeviceVulkan13Properties v13p{};
         v13p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
         tbp.pNext = &m4p;
+        m4p.pNext = &iubp;
         v13p.pNext = &tbp;
         p2.pNext = &v13p;
         vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
@@ -1115,8 +1121,23 @@ bool test_query_consistency_breadth(Ctx& ctx) {
                        tbp.uniformTexelBufferOffsetAlignmentBytes &&
                    v13p.uniformTexelBufferOffsetSingleTexelAlignment ==
                        tbp.uniformTexelBufferOffsetSingleTexelAlignment &&
-                   v13p.maxBufferSize == m4p.maxBufferSize,
-               "Vulkan13Properties mirrors texel-buffer-alignment and maintenance4 properties");
+                   v13p.maxBufferSize == m4p.maxBufferSize &&
+                   v13p.maxInlineUniformBlockSize ==
+                       iubp.maxInlineUniformBlockSize &&
+                   v13p.maxPerStageDescriptorInlineUniformBlocks ==
+                       iubp.maxPerStageDescriptorInlineUniformBlocks &&
+                   v13p.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks ==
+                       iubp.maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks &&
+                   v13p.maxDescriptorSetInlineUniformBlocks ==
+                       iubp.maxDescriptorSetInlineUniformBlocks &&
+                   v13p.maxDescriptorSetUpdateAfterBindInlineUniformBlocks ==
+                       iubp.maxDescriptorSetUpdateAfterBindInlineUniformBlocks &&
+                   iubp.maxInlineUniformBlockSize >= 256 &&
+                   iubp.maxPerStageDescriptorInlineUniformBlocks >= 4 &&
+                   iubp.maxDescriptorSetInlineUniformBlocks >= 4 &&
+                   v13p.maxInlineUniformTotalSize >= 256,
+               "Vulkan13Properties mirrors texel-buffer-alignment, inline "
+               "uniform block and maintenance4 properties");
     }
 
     // Device creation accepts populated promoted feature chains whose only

@@ -1,0 +1,11 @@
+#version 450
+layout(local_size_x = 32) in;
+// Negative case: the pipeline layout declares binding 0 as an inline uniform
+// block, but the shader uses it as a storage buffer.  The ICD must reject the
+// descriptor-kind mismatch loudly.
+layout(set = 0, binding = 0, std430) buffer Ssbo {
+    int data[4];
+} inb;
+void main() {
+    inb.data[0] = int(gl_GlobalInvocationID.x);
+}

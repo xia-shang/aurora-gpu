@@ -127,6 +127,16 @@ constexpr uint32_t DESCRIPTOR_SLOT_BYTES = 16;
 constexpr uint32_t DESCRIPTOR_MAX_SLOTS = 96;     // 0x100..0x700
 constexpr uint32_t PUSH_CONSTANT = 0x800;         // up to 256 bytes
 constexpr uint32_t PUSH_CONSTANT_MAX_BYTES = 256;
+// Vulkan 1.3 inline uniform block data (VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK
+// / Descriptor index 1000138000).  The ICD copies each bound inline block's
+// descriptor bytes here at dispatch/draw time; shaders read them through
+// LDC immediate offsets.  The region starts after the storage-image and
+// robustness/BDA fields (0x1c20) and extends to the end of the 64 KiB bank.
+// Keeping the data in the constant bank means both the RefBackend and the
+// Verilator/RTL SimBackend execute the same LDC path with no MMIO change.
+constexpr uint32_t INLINE_UNIFORM_TABLE = 0x2000;
+constexpr uint32_t INLINE_UNIFORM_CAPACITY =
+    CONST_BANK_BYTES - INLINE_UNIFORM_TABLE;
 // G5.4 robust buffer access / null descriptors: two 64-byte device scratch
 // allocations whose addresses the ICD publishes here when the device enables
 // robustBufferAccess or nullDescriptor.  Out-of-range/null loads select the

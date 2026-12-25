@@ -611,6 +611,7 @@ struct Ptr {
         Function,
         Storage,
         Push,
+        InlineUniform,
         Shared,
         StageIn,
         StageOut,
@@ -627,6 +628,10 @@ struct Ptr {
     std::string llvm;
     std::string dyn;
     int64_t const_offset = 0;
+    // Inline uniform block (Ptr::Space::InlineUniform): constant-bank data
+    // offset and layout descriptorCount (byte capacity).
+    uint32_t inline_base = 0;
+    uint32_t inline_capacity = 0;
     uint32_t builtin = 0;
     // Graphics staging pointer base byte offset; the @aurora.stage_in/out
     // call is emitted lazily at first use so many vertex inputs/outputs do
@@ -2620,6 +2625,13 @@ private:
                 !dit->second.has_set)
                 return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
+            if (v.storage == StorageUniform &&
+                opts_.inline_uniform_offsets.count(
+                    {dit->second.set, dit->second.binding}) != 0) {
+                // The layout binding is VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK:
+                // this StorageClass Uniform Block variable is an inline block.
+                kind = aurora::BindingSlot::Kind::InlineUniformBlock;
+            }
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, storage_format, sampled_arrayed,
                              sampled_cube, sampled_volume, sampled_depth,
@@ -2647,7 +2659,47 @@ private:
             slot.runtime_array = descs[i].runtime_array;
             const uint32_t extra_null =
                 descs[i].image_array ? 1u : 0u;
-            if (!opts_.binding_offsets.empty()) {
+            const bool inline_kind =
+                slot.kind == aurora::BindingSlot::Kind::InlineUniformBlock;
+            if (inline_kind) {
+                auto oit = opts_.inline_uniform_offsets.find(
+                    {slot.set, slot.binding});
+                auto sit = opts_.inline_uniform_sizes.find(
+                    {slot.set, slot.binding});
+                if (oit == opts_.inline_uniform_offsets.end() ||
+                    sit == opts_.inline_uniform_sizes.end())
+                    return fail(error,
+                                "inline uniform block binding is missing "
+                                "constant-bank layout metadata");
+                const uint32_t capacity = sit->second;
+                slot.const_bank_offset = oit->second;
+                slot.count = 1;
+                auto vit = variables_.find(descs[i].id);
+                if (vit == variables_.end())
+                    return fail(error,
+                                "inline uniform block variable is unknown");
+                const Type* ptype = type_of(vit->second.type);
+                if (!ptype || ptype->kind != Type::Pointer ||
+                    !type_of(ptype->elem))
+                    return fail(error,
+                                "inline uniform block variable has a bad "
+                                "type");
+                slot.inline_size = size_bytes(ptype->elem);
+                if (slot.inline_size == 0 ||
+                    slot.inline_size > capacity)
+                    return fail(error,
+                                "inline uniform block size " +
+                                    std::to_string(slot.inline_size) +
+                                    " exceeds layout capacity " +
+                                    std::to_string(capacity));
+                if (slot.const_bank_offset <
+                        aurora::abi::INLINE_UNIFORM_TABLE ||
+                    static_cast<uint64_t>(slot.const_bank_offset) + capacity >
+                        aurora::abi::CONST_BANK_BYTES)
+                    return fail(error,
+                                "inline uniform block constant-bank offset "
+                                "out of range");
+            } else if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
                 if (it == opts_.binding_offsets.end())
                     return fail(error, "pipeline layout has no slot for "
@@ -2668,13 +2720,16 @@ private:
                                     (descs[k].image_array ? 1u : 0u));
                 slot.const_bank_offset = cursor;
             }
-            if (slot.const_bank_offset < 0x100 ||
-                slot.const_bank_offset + 16 * (slot.count + extra_null) > 0x800)
+            if (!inline_kind &&
+                (slot.const_bank_offset < 0x100 ||
+                 slot.const_bank_offset + 16 * (slot.count + extra_null) >
+                     0x800))
                 return fail(error, "descriptor slot offset out of range");
             const uint32_t slot_index =
                 (slot.const_bank_offset - abi::DESCRIPTOR_TABLE) /
                 abi::DESCRIPTOR_SLOT_BYTES;
-            if ((descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
+            if (!inline_kind &&
+                (descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
                  descs[i].kind ==
                      aurora::BindingSlot::Kind::InputAttachment) &&
                 slot_index + slot.count + extra_null >
@@ -2682,16 +2737,20 @@ private:
                 return fail(error,
                             "sampled-image descriptor array exceeds the "
                             "constant-bank TEX table");
-            if (descs[i].kind == aurora::BindingSlot::Kind::StorageImage &&
+            if (!inline_kind &&
+                descs[i].kind == aurora::BindingSlot::Kind::StorageImage &&
                 slot_index + slot.count + extra_null >
                     abi::STORAGE_IMAGE_DESCRIPTOR_MAX)
                 return fail(error,
                             "storage-image descriptor array exceeds the "
                             "constant-bank storage-image table");
             bindings_.push_back(slot);
-            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
-                descs[i].kind ==
-                    aurora::BindingSlot::Kind::InputAttachment)
+            if (inline_kind) {
+                // Inline uniform block data lives in its own constant-bank
+                // table slot; it is not a descriptor-pair slot.
+            } else if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage ||
+                       descs[i].kind ==
+                           aurora::BindingSlot::Kind::InputAttachment)
                 texture_slots_[descs[i].id] = abi::texture_descriptor_offset(
                     slot.const_bank_offset);
             else if (descs[i].kind ==
@@ -3256,6 +3315,8 @@ private:
                  "declare i32 @aurora.instance_index()",
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
+                 "declare i32 @aurora.inline_i32(i32)",
+                 "declare float @aurora.inline_f32(i32)",
                  "declare ptr @aurora.buffer(i32)",
                  "declare ptr @aurora.uniform_buffer(i32)",
                  "declare ptr @aurora.buffer_array(i32, i32, i32)",
@@ -3518,6 +3579,58 @@ private:
                     // keep every 64-bit descriptor pair live at once.
                     // Uniform blocks use the same {base,size} slot with a
                     // read-only Ptr::storage marker (StorageUniform).
+                    // Vulkan 1.3 inline uniform blocks are identified by the
+                    // pipeline-layout map (descriptor type is not encoded in
+                    // SPIR-V): their constant-bank data offset comes from the
+                    // layout and loads lower to LDC instead of a descriptor
+                    // pair + LDG.
+                    auto decit = decorations_.find(kv.first);
+                    const bool is_inline =
+                        v.storage == StorageUniform && decit != decorations_.end() &&
+                        decit->second.has_set && decit->second.has_binding &&
+                        opts_.inline_uniform_offsets.count(
+                            {decit->second.set, decit->second.binding}) != 0;
+                    if (is_inline) {
+                        const std::pair<uint32_t, uint32_t> key = {
+                            decit->second.set, decit->second.binding};
+                        const uint32_t base =
+                            opts_.inline_uniform_offsets.at(key);
+                        auto sit = opts_.inline_uniform_sizes.find(key);
+                        if (sit == opts_.inline_uniform_sizes.end())
+                            return fail(error,
+                                        "inline uniform block variable '" +
+                                            std::to_string(kv.first) +
+                                            "' has no layout byte capacity");
+                        const uint32_t cap = sit->second;
+                        const uint32_t block_bytes = size_bytes(vt->elem);
+                        if (block_bytes == 0 || cap == 0 ||
+                            (cap % 4) != 0)
+                            return fail(error,
+                                        "inline uniform block variable '" +
+                                            std::to_string(kv.first) +
+                                            "' has invalid layout capacity " +
+                                            std::to_string(cap) + " bytes");
+                        if (block_bytes > cap)
+                            return fail(error,
+                                        "inline uniform block variable '" +
+                                            std::to_string(kv.first) +
+                                            "' is " +
+                                            std::to_string(block_bytes) +
+                                            " bytes but the pipeline layout "
+                                            "descriptorCount is " +
+                                            std::to_string(cap) + " bytes");
+                        if (base < aurora::abi::INLINE_UNIFORM_TABLE ||
+                            static_cast<uint64_t>(base) + cap >
+                                aurora::abi::CONST_BANK_BYTES)
+                            return fail(error,
+                                        "inline uniform block constant-bank "
+                                        "range is outside the inline table");
+                        p.space = Ptr::Space::InlineUniform;
+                        p.storage = StorageUniform;
+                        p.inline_base = base;
+                        p.inline_capacity = cap;
+                        break;
+                    }
                     p.space = Ptr::Space::Storage;
                     auto cit = descriptor_counts_.find(kv.first);
                     const uint32_t count =
@@ -4071,6 +4184,14 @@ private:
 
     bool append_dynamic_index(Ptr* p, uint32_t index_id,
                               uint32_t stride, std::string* error) {
+        // Inline uniform block data lives in the constant bank and is read
+        // through immediate-offset LDC (AISA LDC has no register-offset
+        // form), so only compile-time constant indices are executable.
+        if (p->space == Ptr::Space::InlineUniform)
+            return fail(error,
+                        "dynamic indexing into an inline uniform block is "
+                        "not supported (AISA LDC requires constant offsets; "
+                        "use constant member/element indices)");
         Emitted idx;
         if (!operand(index_id, &idx, error)) return false;
         if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
@@ -4800,7 +4921,8 @@ private:
         e.matrix = true;
         e.rows = rows;
         e.ty = llvm_scalar(*st);
-        e.uniform = p.space == Ptr::Space::Push;
+        e.uniform = p.space == Ptr::Space::Push ||
+                    p.space == Ptr::Space::InlineUniform;
         const uint32_t stride =
             p.matrix_stride ? p.matrix_stride : matrix_stride(type_id);
         if (stride == 0) return fail(error, "matrix column stride is unknown");
@@ -4821,6 +4943,10 @@ private:
                 } else if (p.space == Ptr::Space::Push) {
                     if (!load_push_scalar(scalar_id, p.const_offset + off,
                                           &ce, error))
+                        return false;
+                } else if (p.space == Ptr::Space::InlineUniform) {
+                    if (!load_inline_scalar(scalar_id, p,
+                                            p.const_offset + off, &ce, error))
                         return false;
                 } else {
                     Ptr q = p;
@@ -5838,6 +5964,46 @@ private:
             values_[result_id] = e;
             return true;
         }
+        if (p.space == Ptr::Space::InlineUniform) {
+            // Vulkan 1.3 inline uniform block: data is already in the kernel
+            // constant bank; constant-indexed reads lower to LDC.
+            if (!p.dyn.empty())
+                return fail(error,
+                            "dynamic indexing into an inline uniform block "
+                            "is not supported");
+            if (rt->kind == Type::Matrix) {
+                Emitted e;
+                if (!load_matrix(p, result_type, &e, error)) return false;
+                values_[result_id] = e;
+                return true;
+            }
+            if (rt->kind == Type::Vector) {
+                Emitted v;
+                v.ty = llvm_scalar(*type_of(rt->elem));
+                const int64_t stride =
+                    static_cast<int64_t>(size_bytes(rt->elem));
+                if (stride <= 0)
+                    return fail(error,
+                                "inline uniform block vector element has "
+                                "an unknown size");
+                for (uint32_t c = 0; c < rt->count; ++c) {
+                    Emitted ce;
+                    if (!load_inline_scalar(rt->elem, p,
+                                            p.const_offset + stride * c, &ce,
+                                            error))
+                        return false;
+                    v.comps.push_back(ce);
+                }
+                values_[result_id] = v;
+                return true;
+            }
+            Emitted e;
+            if (!load_inline_scalar(result_type, p, p.const_offset, &e,
+                                    error))
+                return false;
+            values_[result_id] = e;
+            return true;
+        }
         if (p.space == Ptr::Space::StageIn &&
             p.builtin == BuiltInFragCoord) {
             auto frag_component = [&](uint32_t c, Emitted* out) -> bool {
@@ -6240,6 +6406,122 @@ private:
                            "16/32-bit float members");
     }
 
+    // Load a scalar from a Vulkan inline uniform block's constant-bank data.
+    // `off` is relative to the block start; the block capacity is the
+    // layout's descriptorCount in bytes.  Only constant-indexed reads are
+    // possible because AISA LDC carries an immediate constant-bank offset.
+    bool load_inline_scalar(uint32_t type_id, const Ptr& p, int64_t off,
+                            Emitted* out, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "inline uniform block member has an "
+                                   "unknown type");
+        uint32_t need = 0;
+        if (t->kind == Type::Bool) {
+            need = 4;
+        } else if (t->kind == Type::Int || t->kind == Type::Float) {
+            if (t->width != 8 && t->width != 16 && t->width != 32 &&
+                t->width != 64)
+                return fail(error,
+                            "inline uniform block members must be 8/16/32/"
+                            "64-bit int or 16/32-bit float");
+            need = t->width / 8;
+        } else {
+            return fail(error,
+                        "inline uniform block load of a non-scalar member");
+        }
+        if (off < 0 ||
+            static_cast<uint64_t>(off) + need > p.inline_capacity)
+            return fail(error,
+                        "inline uniform block access at byte offset " +
+                            std::to_string(off) + " (+" +
+                            std::to_string(need) +
+                            ") exceeds the layout descriptorCount " +
+                            std::to_string(p.inline_capacity) + " bytes");
+        const uint64_t abs = static_cast<uint64_t>(p.inline_base) +
+                             static_cast<uint64_t>(off);
+        if (t->kind == Type::Int && t->width == 32) {
+            if ((off & 3) != 0)
+                return fail(error,
+                            "inline uniform block 32-bit member is not "
+                            "4-byte aligned");
+            return emit_temp("i32",
+                             "call i32 @aurora.inline_i32(i32 " +
+                                 std::to_string(abs) + ")",
+                             true, out);
+        }
+        if (t->kind == Type::Float && t->width == 32) {
+            if ((off & 3) != 0)
+                return fail(error,
+                            "inline uniform block 32-bit float member is not "
+                            "4-byte aligned");
+            return emit_temp("float",
+                             "call float @aurora.inline_f32(i32 " +
+                                 std::to_string(abs) + ")",
+                             true, out);
+        }
+        if (t->kind == Type::Bool) {
+            if ((off & 3) != 0)
+                return fail(error,
+                            "inline uniform block bool member is not "
+                            "4-byte aligned");
+            const std::string word = tmp_expr(
+                "call i32 @aurora.inline_i32(i32 " +
+                std::to_string(abs) + ")");
+            out->ty = "i1";
+            out->uniform = true;
+            out->text = tmp_expr("icmp ne i32 " + word + ", 0");
+            return true;
+        }
+        if (t->kind == Type::Int && t->width == 64) {
+            if ((off & 7) != 0)
+                return fail(error,
+                            "inline uniform block 64-bit member is not "
+                            "8-byte aligned");
+            const std::string lo = tmp_expr(
+                "call i32 @aurora.inline_i32(i32 " +
+                std::to_string(abs) + ")");
+            const std::string hi = tmp_expr(
+                "call i32 @aurora.inline_i32(i32 " +
+                std::to_string(abs + 4) + ")");
+            const std::string lo64 = tmp_expr("zext i32 " + lo + " to i64");
+            const std::string hi64 = tmp_expr("zext i32 " + hi + " to i64");
+            const std::string hshift = tmp_expr("shl i64 " + hi64 + ", 32");
+            out->ty = "i64";
+            out->uniform = true;
+            out->text = tmp_expr("or i64 " + lo64 + ", " + hshift);
+            return true;
+        }
+        // 8/16-bit integers and binary16 floats are extracted from the
+        // containing aligned 32-bit constant-bank word.
+        const uint64_t word_abs = abs & ~uint64_t{3};
+        const uint32_t shift = static_cast<uint32_t>((abs & 3) * 8);
+        if (word_abs + 4 > p.inline_base + p.inline_capacity)
+            return fail(error,
+                        "inline uniform block narrow member crosses the "
+                        "binding capacity");
+        const std::string word = tmp_expr(
+            "call i32 @aurora.inline_i32(i32 " +
+            std::to_string(word_abs) + ")");
+        const std::string shifted =
+            shift == 0 ? word
+                       : tmp_expr("lshr i32 " + word + ", " +
+                                  std::to_string(shift));
+        if (t->kind == Type::Float && t->width == 16) {
+            out->ty = "i16";
+            out->uniform = true;
+            out->text = tmp_expr("trunc i32 " + shifted + " to i16");
+            return true;
+        }
+        const std::string raw_ty = t->width == 8 ? "i8" : "i16";
+        const std::string narrow =
+            tmp_expr("trunc i32 " + shifted + " to " + raw_ty);
+        const std::string ext = t->is_signed ? "sext " : "zext ";
+        out->ty = "i32";
+        out->uniform = true;
+        out->text = tmp_expr(ext + raw_ty + " " + narrow + " to i32");
+        return true;
+    }
+
     // G5.4 robust buffer access: select a valid scratch pointer when the
     // descriptor-relative byte range [offset, offset + size) is outside the
     // descriptor range (or the descriptor is null).  Loads select the
@@ -6335,7 +6617,9 @@ private:
         Ptr p = pit->second;
         Emitted v;
         if (!operand(value_id, &v, error)) return false;
-        if (p.space == Ptr::Space::Push || p.space == Ptr::Space::InputBuiltin)
+        if (p.space == Ptr::Space::Push ||
+            p.space == Ptr::Space::InputBuiltin ||
+            p.space == Ptr::Space::InlineUniform)
             return fail(error, "store to a read-only storage class");
         if (p.space == Ptr::Space::Storage &&
             p.storage == StorageUniform)
@@ -6773,6 +7057,10 @@ private:
                 return fail(error,
                             "OpAtomicLoad on a uniform block is not allowed "
                             "(uniform blocks are read-only)");
+            if (p.space == Ptr::Space::InlineUniform)
+                return fail(error,
+                            "OpAtomicLoad on an inline uniform block is not "
+                            "allowed (uniform blocks are read-only)");
             if (p.space != Ptr::Space::Storage &&
                 p.space != Ptr::Space::Shared &&
                 p.space != Ptr::Space::Physical)
@@ -6844,6 +7132,10 @@ private:
                 return fail(error,
                             "OpAtomicStore on a uniform block is not allowed "
                             "(uniform blocks are read-only)");
+            if (p.space == Ptr::Space::InlineUniform)
+                return fail(error,
+                            "OpAtomicStore on an inline uniform block is not "
+                            "allowed (uniform blocks are read-only)");
             if (p.space != Ptr::Space::Storage &&
                 p.space != Ptr::Space::Shared &&
                 p.space != Ptr::Space::Physical)
@@ -7056,6 +7348,10 @@ private:
             return fail(error,
                         "atomics on a uniform block are not allowed (uniform "
                         "blocks are read-only)");
+        if (p.space == Ptr::Space::InlineUniform)
+            return fail(error,
+                        "atomics on an inline uniform block are not allowed "
+                        "(uniform blocks are read-only)");
         if (p.space != Ptr::Space::Storage && p.space != Ptr::Space::Shared &&
             p.space != Ptr::Space::Physical)
             return fail(error,
