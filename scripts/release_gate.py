@@ -740,7 +740,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("selected", r"CTS: (?:PASS|FAIL) selected=(\d+)", int),
             ("passed", r"CTS: (?:PASS|FAIL) .*?passed=(\d+)", int),
         ),
-        expect={"selected": 247},
+        expect={"selected": 272},
         expect_min={"passed": 1},
         expect_text=("CTS: PASS",),
         collect=("build/release/*/cts-api/report.json",),

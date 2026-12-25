@@ -1914,3 +1914,16 @@ tracked host selection grows from 100 to **247 cases** (total **268 cases**:
 | Image/format query and transfer breadth | 2 GiB `maxResourceSize`, zero-on-error query output, linear 1x vs optimal 1x/4x/8x sample counts, shadow transfer-only usage, `VkFormatProperties3` chaining, and harness verbose-diagnostic parsing. **56** host image/format/layout/transfer/atomic cases pass. Mutable-format/texel-buffer/expanded-format-feature gaps remain documented. |
 | Harness and tracked result | CTS harness self-tests **19/19 PASS** (new token-aware `mma` rejection + verbose diagnostic pending-case test). Local compatibility run: **147 newly added host cases passed**, and the combined tracked host selection **247/247 PASS** (`CTS: PASS selected=247 passed=247 failed=0`); RTL sim selection unchanged **21/21**. `tests.cts.test_run_cts` counts updated to 247/21/268; `scripts/release_gate.py` expected selected count 247. `conformance_claim=false`. |
 | Honest gaps | Still bounded subset; validation layers absent; full 256x256 RTL graphics-draw CTS throughput-blocked; upstream-unpatched pin open (#1/#2). Remaining host gaps include multi-queue sync, mutable-format/expanded format feature matrices, mutable/extended compressed image usage, texel buffers, RGBA32F sampled/storage/MSAA/blend, RTL D16/X8_D24/S8/zero-colour/gl_FragDepth/RGBA32F, RTL rebuild for the point-coverage model change, and broader BDA/GLSL/compiler matrix items. |
+
+## 27. Copy/blit/resolve breadth: 272-case host subset
+
+Status: **PASS for the bounded host compatibility run and targeted host tests;
+no conformance claim.** The copy/blit/resolve slice adds **25** host cases
+(tracked host now **272**, total **293**).
+
+| Area | Result |
+|---|---|
+| Copy/blit fixes | Allow overlapping source regions for buffer<->image copies while still rejecting overlapping destination writes; add mirrored nearest/linear blits, RGBA8↔BGRA8 UNORM alias blits/copies, size-compatible image copies (RGBA8_UINT↔R32_UINT, RGBA8/BGRA8 aliases), bounded same-sample-count MSAA image copies, 4x/8x colour resolve/copy usage patterns, and TRANSFER stage/access in subpass dependencies. |
+| Tests | Targeted host CTest rows `copy_commands2_host`, `copy_commands2_negative_host`, `validation_matrix_host`, `conformance_host`, `texture_array_host`, `storage_images`, `storage_matrix_host`, `multi_subpass_host` **8/8 PASS**; related resolve/MSAA host rows passed per slice. |
+| CTS tracked result | 25 new host copy/blit/resolve cases **25/25 PASS**; local compatibility host selection **272/272 PASS** (`CTS: PASS selected=272 passed=272 failed=0`); RTL sim selection unchanged **21/21**. `tests.cts.test_run_cts` counts updated to 272/21/293; `scripts/release_gate.py` expected selected count 272. `conformance_claim=false`. |
+| Honest gaps | 1D images remain unsupported (`buffer_to_image`/`image_to_buffer` tightly-sized 1D leaves fail); `VK_KHR_maintenance5` remaining-layers copy cases are NotSupported; some resolve leaves require unadvertised `fragmentStoresAndAtomics`; R32_SFLOAT blit and cubic filter remain unadvertised. Full core/extension scope remains an ongoing roadmap, not a conformance claim. |

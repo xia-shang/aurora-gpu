@@ -284,6 +284,35 @@ dEQP-VK.image.atomic_operations.max.2d.notransfer.normal_read.normal_img.r32ui_e
 dEQP-VK.image.atomic_operations.exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result
 dEQP-VK.image.atomic_operations.compare_exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result
 
+# Copy/blit/resolve breadth (verified 1.3.9.2 host run):
+# overlapping source regions, mirrored blits, RGBA8/BGRA8 alias blits/copies,
+# size-compatible image copies and 4x/8x colour resolve/copy patterns.
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.2d_images.regions
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.2d_images.regions
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_x.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_y.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_xy.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_x.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_y.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_xy.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_subregions.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_subregions.linear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.whole_image_diff_format
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_npot_diff_format_noclear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_npot_diff_format_clear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_pot_diff_format_clear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_pot_diff_format_noclear
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.partial.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.partial.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.with_regions.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.with_regions.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.copy_with_regions_before_resolving.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.copy_with_regions_before_resolving.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole_copy_before_resolving_no_cab.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole_copy_before_resolving_no_cab.4_bit
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
