@@ -118,8 +118,8 @@ object HostRegs {
   // register numbers; these registers select the colour/depth format, the
   // stencil state and the fast clear, and expose the v2 counters.
   val ROP_COLOR_FORMAT = 0x0400   // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
-  // 0 D24, 1 D24S8 packed (also X8_D24 depth-only, preserving padding),
-  // 2 D32 (+ separate u8 stencil), 3 S8 stencil-only (1x, no depth aspect).
+  // 0 D24, 1 D24S8, 2 D32 + u8 stencil, 3 D16_UNORM, 4 X8_D24_UNORM_PACK32,
+  // 5 S8_UINT stencil-only (1x, no depth aspect).
   val ROP_DEPTH_FORMAT = 0x0404
   val ROP_STENCIL_ENABLE = 0x0408 // bit0
   val ROP_STENCIL_FUNC = 0x040c   // [2:0] func, [10:3] ref,

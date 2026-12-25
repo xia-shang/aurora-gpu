@@ -5528,7 +5528,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_BLEND_MODE, (uint32_t)num(9, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK, (uint32_t)num(10, 0) & 0xFu);
       host_write(REG_ROP_COLOR_FORMAT, (uint32_t)num(11, 0) & 7u);
-      host_write(REG_ROP_DEPTH_FORMAT, (uint32_t)num(12, 0) & 3u);
+      host_write(REG_ROP_DEPTH_FORMAT, (uint32_t)num(12, 0) & 7u);
       host_write(REG_ROP_STENCIL_ENABLE, (uint32_t)num(13, 0) & 1u);
       host_write(REG_ROP_STENCIL_FUNC,
                  ((uint32_t)num(14, 0) & 7u) |

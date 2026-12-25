@@ -55,8 +55,11 @@ format  name                   layout
 2       ``D32_UNORM``          u32/pixel full 32-bit depth plus a
                                separate u8/pixel stencil buffer at
                                ``stencil_base``
-3       ``S8_UINT``            stencil-only u8/pixel at ``stencil_base``
-                               with no depth aspect (1x only)
+3       ``D16_UNORM``          u16/pixel little-endian depth (1x serial)
+4       ``X8_D24_UNORM_PACK32`` u32/pixel, depth bits 23:0 and ignored
+                               bits 31:24 preserved (1x serial)
+5       ``S8_UINT``            u8/pixel stencil-only at ``stencil_base``
+                               (1x serial; no depth aspect)
 ======  =====================  ==========================================
 
 Depth functions (3 bits): 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
@@ -121,9 +124,10 @@ target rectangle with the raw clear values. The fill is byte-strobed per
 The ROP keeps at most one memory request outstanding. ``passed`` counts
 fragments that pass the enabled stencil and depth tests (every in-range
 fragment when both are disabled). Faults: 1 bad configuration, 2
-out-of-range fragment, 3 unsupported configuration (stencil enabled with the
-D24 storage format); earlier fragments stay applied. ``frag_count == 0``
-completes with ``passed = 0`` and no fault.
+out-of-range fragment, 3 unsupported configuration (aspect violations,
+reserved encodings or MSAA/resolve/opt-in grouping on formats 3..5); earlier
+fragments stay applied. ``frag_count == 0`` completes with ``passed = 0`` and
+no fault.
 
 Run from the repository root::
 
@@ -180,11 +184,13 @@ COLOR_FORMAT_NAMES = {
     COLOR_RGBA16: "RGBA16_UNORM",
 }
 
-# Depth/stencil formats.
-DEPTH_D24 = 0
-DEPTH_D24S8 = 1
-DEPTH_D32 = 2
-DEPTH_S8 = 3
+# Depth/stencil formats (ROP encoding).
+DEPTH_D24 = 0        # u32, low 24 depth, top byte preserved (no stencil)
+DEPTH_D24S8 = 1      # u32, low 24 depth, top 8 stencil
+DEPTH_D32 = 2        # u32 full depth + separate u8 stencil
+DEPTH_D16 = 3        # u16/pixel (1x only)
+DEPTH_X8D24 = 4      # u32, low 24 depth, top 8 ignored/preserved (1x only)
+DEPTH_S8 = 5         # u8/pixel stencil-only at stencil_base (1x only)
 
 # Stencil compare functions (3 bits).
 STENCIL_NEVER = 0
@@ -775,10 +781,11 @@ def valid_config(cfg: RopConfig) -> bool:
                 return False
         elif base & 0x3:
             return False
+    depth_align_mask = 0x1 if cfg.depth_format == DEPTH_D16 else 0x3
     if cfg.clear_mask:
-        if cfg.clear_mask & 0x2 and cfg.depth_base & 0x3:
+        if cfg.clear_mask & 0x2 and (cfg.depth_base & depth_align_mask):
             return False
-    elif cfg.depth_enable and (cfg.depth_base & 0x3):
+    elif cfg.depth_enable and (cfg.depth_base & depth_align_mask):
         return False
     if getattr(cfg, "query_addr", 0) & 0x7:
         return False
@@ -821,20 +828,34 @@ def valid_config(cfg: RopConfig) -> bool:
 
 
 def unsupported_config(cfg: RopConfig) -> bool:
-    """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
-    if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32, DEPTH_S8):
+    """Reject unsupported format/aspect/job combinations loudly (fault 3)."""
+    if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32,
+                                DEPTH_D16, DEPTH_X8D24, DEPTH_S8):
         return True
     if getattr(cfg, "color_count", 1) == 0:
         if cfg.clear_mask & 0x1 or getattr(cfg, "resolve_enable", False):
             return True
-    if cfg.depth_format == DEPTH_S8:
-        if (cfg.depth_enable or cfg.depth_write or (cfg.clear_mask & 0x2) or
-                getattr(cfg, "resolve_depth_mode", 0) or
-                getattr(cfg, "resolve_stencil_mode", 0) or
-                getattr(cfg, "samples", 1) != 1 or
+    stencil_capable = cfg.depth_format in (DEPTH_D24S8, DEPTH_D32, DEPTH_S8)
+    if (cfg.stencil_enable or (cfg.clear_mask & 0x4)) and not stencil_capable:
+        return True
+    if cfg.depth_format == DEPTH_S8 and (
+            cfg.depth_enable or cfg.depth_write or (cfg.clear_mask & 0x2) or
+            cfg.depth_bounds_enable):
+        return True
+    new_depth_fmt = cfg.depth_format in (DEPTH_D16, DEPTH_X8D24, DEPTH_S8)
+    if new_depth_fmt:
+        if (getattr(cfg, "samples", 1) >= 4 or
                 getattr(cfg, "resolve_enable", False) or
-                getattr(cfg, "alpha_to_coverage", False) or
-                getattr(cfg, "alpha_to_one", False) or cfg.depth_bounds_enable):
+                getattr(cfg, "resolve_depth_mode", 0) != 0 or
+                getattr(cfg, "resolve_stencil_mode", 0) != 0 or
+                getattr(cfg, "wide_mode", 0) == 1 or
+                getattr(cfg, "atom_mode", 0) == 1 or
+                getattr(cfg, "full_reserved", False) or
+                getattr(cfg, "ext_blend_enable", False) or
+                getattr(cfg, "full_group_lanes", 0) != 0 or
+                getattr(cfg, "stencil_shadow", False) or
+                getattr(cfg, "partial_enable", False) or
+                getattr(cfg, "alias_check", False)):
             return True
     if getattr(cfg, "color_count", 1) > 1:
         for _base, fmt, _mode, _mask in _color_target_list(cfg)[1:]:
@@ -943,7 +964,13 @@ def unsupported_config(cfg: RopConfig) -> bool:
 
 
 def _depth_max(cfg: RopConfig) -> int:
-    return 0xFFFFFFFF if cfg.depth_format == DEPTH_D32 else 0xFFFFFF
+    if cfg.depth_format == DEPTH_D32:
+        return 0xFFFFFFFF
+    if cfg.depth_format == DEPTH_D16:
+        return 0xFFFF
+    if cfg.depth_format == DEPTH_S8:
+        return 0
+    return 0xFFFFFF
 
 
 def final_depth_value(cfg: RopConfig, src: int) -> int:
@@ -1492,10 +1519,17 @@ def put_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int,
 
 
 def get_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
+    if cfg.depth_format == DEPTH_D16:
+        return struct.unpack_from(
+            "<H", mem, cfg.depth_base + 2 * (y * cfg.width + x))[0]
     return _get_u32(mem, cfg.depth_base + 4 * (y * cfg.width + x))
 
 
 def put_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int) -> None:
+    if cfg.depth_format == DEPTH_D16:
+        struct.pack_into("<H", mem, cfg.depth_base + 2 * (y * cfg.width + x),
+                         value & 0xFFFF)
+        return
     _put_u32(mem, cfg.depth_base + 4 * (y * cfg.width + x), value)
 
 
@@ -1596,18 +1630,31 @@ def resolve_color_value(cfg: RopConfig, samples: list[int],
 
 
 def _read_depth(mem: bytearray, cfg: RopConfig, pixel: int) -> int:
+    if cfg.depth_format == DEPTH_D16:
+        return struct.unpack_from("<H", mem, cfg.depth_base + 2 * pixel)[0]
+    if cfg.depth_format == DEPTH_S8:
+        return 0
     word = _get_u32(mem, cfg.depth_base + 4 * pixel)
-    return word if cfg.depth_format == DEPTH_D32 else word & 0xFFFFFF
+    if cfg.depth_format == DEPTH_D32:
+        return word
+    # D24 / D24S8 / X8_D24: 24-bit depth in the low bits.
+    return word & 0xFFFFFF
 
 
 def _write_depth(mem: bytearray, cfg: RopConfig, pixel: int, value: int) -> None:
+    if cfg.depth_format == DEPTH_D16:
+        struct.pack_into("<H", mem, cfg.depth_base + 2 * pixel,
+                         value & 0xFFFF)
+        return
+    if cfg.depth_format == DEPTH_S8:
+        return
     addr = cfg.depth_base + 4 * pixel
     word = _get_u32(mem, addr)
     if cfg.depth_format == DEPTH_D32:
         _put_u32(mem, addr, value)
     elif cfg.depth_format == DEPTH_D24S8:
         _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
-    else:  # D24: preserve the unused top byte
+    else:  # D24 / X8_D24: preserve the unused top byte
         _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
 
 
@@ -1683,23 +1730,27 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                                                                clears)):
             lines += write_color_rows(base, fmt, c0, color_stride(fmt))
     if cfg.clear_mask & 0x2:
-        if not rect2d:
-            off = (y0 * cfg.width if partial else 0) * s_mult * 4
-            for i in range(values):
-                addr = cfg.depth_base + off + 4 * i
-                old = _get_u32(mem, addr)
-                val = cfg.clear_depth & (0xFFFFFFFF if cfg.depth_format ==
-                                         DEPTH_D32 else 0xFFFFFF)
-                if cfg.depth_format == DEPTH_D32:
-                    _put_u32(mem, addr, val)
-                else:
-                    _put_u32(mem, addr, (old & 0xFF000000) | val)
-            lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+        if cfg.depth_format == DEPTH_D16:
+            val = cfg.clear_depth & 0xFFFF
+            if not rect2d:
+                off = (y0 * cfg.width if partial else 0) * s_mult * 2
+                for i in range(values):
+                    struct.pack_into("<H", mem, cfg.depth_base + off + 2 * i,
+                                     val)
+                lines += _clear_lines_for(cfg.depth_base + off, values * 2)
+            else:
+                for dy in range(h):
+                    row_start = (y0 + dy) * cfg.width + x0
+                    off = row_start * s_mult * 2
+                    for i in range(w * s_mult):
+                        struct.pack_into("<H", mem,
+                                         cfg.depth_base + off + 2 * i, val)
+                    lines += _clear_lines_for(cfg.depth_base + off,
+                                              w * s_mult * 2)
         else:
-            for dy in range(h):
-                row_start = (y0 + dy) * cfg.width + x0
-                off = row_start * s_mult * 4
-                for i in range(w * s_mult):
+            if not rect2d:
+                off = (y0 * cfg.width if partial else 0) * s_mult * 4
+                for i in range(values):
                     addr = cfg.depth_base + off + 4 * i
                     old = _get_u32(mem, addr)
                     val = cfg.clear_depth & (
@@ -1709,8 +1760,23 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                         _put_u32(mem, addr, val)
                     else:
                         _put_u32(mem, addr, (old & 0xFF000000) | val)
-                lines += _clear_lines_for(cfg.depth_base + off,
-                                          w * s_mult * 4)
+                lines += _clear_lines_for(cfg.depth_base + off, values * 4)
+            else:
+                for dy in range(h):
+                    row_start = (y0 + dy) * cfg.width + x0
+                    off = row_start * s_mult * 4
+                    for i in range(w * s_mult):
+                        addr = cfg.depth_base + off + 4 * i
+                        old = _get_u32(mem, addr)
+                        val = cfg.clear_depth & (
+                            0xFFFFFFFF if cfg.depth_format == DEPTH_D32
+                            else 0xFFFFFF)
+                        if cfg.depth_format == DEPTH_D32:
+                            _put_u32(mem, addr, val)
+                        else:
+                            _put_u32(mem, addr, (old & 0xFF000000) | val)
+                    lines += _clear_lines_for(cfg.depth_base + off,
+                                              w * s_mult * 4)
     if cfg.clear_mask & 0x4:
         if cfg.depth_format == DEPTH_D24S8:
             if not rect2d:

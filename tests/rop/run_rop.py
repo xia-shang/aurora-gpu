@@ -45,9 +45,12 @@ from test_rop_model import (  # noqa: E402
     COLOR_RGBA16,
     COLOR_SRGB8A8,
     DEPTH_ALWAYS,
+    DEPTH_D16,
     DEPTH_D24,
     DEPTH_D24S8,
     DEPTH_D32,
+    DEPTH_S8,
+    DEPTH_X8D24,
     DEPTH_EQUAL,
     DEPTH_GEQUAL,
     DEPTH_GREATER,
@@ -1580,6 +1583,145 @@ def build_jobs(mem: bytearray) -> list[Job]:
                     stencil_zpass=STENCIL_KEEP)
         args.update(kw)
         jobs.append(Job(label=label, fragments=[], **args))
+
+    # ---- D16_UNORM / X8_D24_UNORM_PACK32 / S8_UINT (1x serial ROP) ----
+    # D16 clear (2 bytes/pixel outside 64-byte line alignment; preserves the
+    # surrounding bytes), depth test/write, and Hi-Z early-Z with bias.
+    d16_depth = 0x10000
+    jobs.append(Job(
+        label="D16_UNORM fast clear 2-byte layout",
+        frag_base=0, fragments=[], frag_count=0, width=13, height=7,
+        depth_format=DEPTH_D16, depth_base=d16_depth, clear_mask=0x2,
+        clear_depth=0x1234,
+    ))
+    d16_frags = [
+        Fragment(0, 0, depth=0x1233),  # < cleared 0x1234: pass/write
+        Fragment(1, 0, depth=0x1234),  # equal: fails LESS
+        Fragment(2, 0, depth=0x1235),  # greater: fails LESS
+        Fragment(3, 0, depth=0x0800),  # < cleared 0x1234: pass/write
+    ]
+    jobs.append(Job(
+        label="D16_UNORM depth test/write preserves neighbor halfwords",
+        frag_base=alloc_frags(len(d16_frags)), fragments=d16_frags,
+        width=8, height=4, depth_format=DEPTH_D16, depth_base=d16_depth,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        write_mask=0,
+    ))
+    jobs.append(Job(
+        label="D16_UNORM seed depth 100 for Hi-Z",
+        frag_base=0, fragments=[], frag_count=0, width=8, height=8,
+        depth_format=DEPTH_D16, depth_base=d16_depth, clear_mask=0x2,
+        clear_depth=100,
+    ))
+    d16_ez = [Fragment(0, 0, depth=150), Fragment(1, 0, depth=50),
+              Fragment(2, 0, depth=100)]
+    jobs.append(Job(
+        label="D16_UNORM Hi-Z early-Z + bias",
+        frag_base=alloc_frags(len(d16_ez)), fragments=d16_ez,
+        width=8, height=8, depth_format=DEPTH_D16, depth_base=d16_depth,
+        depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+        depth_bias=-1, early_z=True, hiz_enable=True,
+        count_out=0x1F900,
+    ))
+
+    # X8_D24: clear and draw keep the ignored top byte while the low 24 bits
+    # hold depth and drive the comparison/write.
+    x8_depth = 0x10000
+    jobs.append(Job(
+        label="X8_D24 fast clear preserves top byte",
+        frag_base=0, fragments=[], frag_count=0, width=19, height=5,
+        depth_format=DEPTH_X8D24, depth_base=x8_depth, clear_mask=0x2,
+        clear_depth=0xABCDEF,
+    ))
+    jobs.append(Job(
+        label="X8_D24 seed depth 0x000100",
+        frag_base=0, fragments=[], frag_count=0, width=8, height=4,
+        depth_format=DEPTH_X8D24, depth_base=x8_depth, clear_mask=0x2,
+        clear_depth=0x000100,
+    ))
+    x8_frags = [
+        Fragment(0, 0, depth=0x000080),
+        Fragment(1, 0, depth=0x000100),
+        Fragment(2, 0, depth=0x0001FF),
+    ]
+    jobs.append(Job(
+        label="X8_D24 depth test/write preserves top byte",
+        frag_base=alloc_frags(len(x8_frags)), fragments=x8_frags,
+        width=8, height=4, depth_format=DEPTH_X8D24, depth_base=x8_depth,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        write_mask=0,
+    ))
+
+    # S8_UINT stencil-only attachment: clear, REPLACE, and EQUAL/INCR_SAT
+    # with a write mask, all at the separate stencil base with no depth aspect.
+    s8_stencil = 0x14000
+    jobs.append(Job(
+        label="S8_UINT stencil fast clear",
+        frag_base=0, fragments=[], frag_count=0, width=9, height=4,
+        depth_format=DEPTH_S8, stencil_base=s8_stencil, clear_mask=0x4,
+        clear_stencil=0x11,
+    ))
+    s8_replace = [Fragment(0, 0), Fragment(2, 1)]
+    jobs.append(Job(
+        label="S8_UINT stencil ALWAYS/REPLACE",
+        frag_base=alloc_frags(len(s8_replace)), fragments=s8_replace,
+        width=9, height=4, depth_format=DEPTH_S8,
+        stencil_base=s8_stencil, depth_enable=False, depth_write=False,
+        stencil_enable=True, stencil_func=STENCIL_ALWAYS, stencil_ref=0x22,
+        stencil_zpass=STENCIL_REPLACE, stencil_write_mask=0xFF,
+        write_mask=0,
+    ))
+    s8_eq = [Fragment(0, 0), Fragment(1, 0)]
+    jobs.append(Job(
+        label="S8_UINT stencil EQUAL/INCR_SAT masked",
+        frag_base=alloc_frags(len(s8_eq)), fragments=s8_eq,
+        width=9, height=4, depth_format=DEPTH_S8,
+        stencil_base=s8_stencil, depth_enable=False, depth_write=False,
+        stencil_enable=True, stencil_func=STENCIL_EQUAL, stencil_ref=0x22,
+        stencil_read_mask=0xFF, stencil_write_mask=0x0F,
+        stencil_sfail=STENCIL_INCR_SAT, stencil_zfail=STENCIL_KEEP,
+        stencil_zpass=STENCIL_KEEP, write_mask=0,
+    ))
+
+    # Negative matrix for the new formats: aspect violations, MSAA, resolve,
+    # reserved encodings and D16 base misalignment all fault loudly without
+    # touching memory.
+    newfmt_neg = [
+        ("D16 stencil enable rejected", 3,
+         dict(depth_format=DEPTH_D16, stencil_enable=True)),
+        ("D16 stencil clear rejected", 3,
+         dict(depth_format=DEPTH_D16, stencil_base=s8_stencil,
+              clear_mask=0x4)),
+        ("X8_D24 stencil enable rejected", 3,
+         dict(depth_format=DEPTH_X8D24, stencil_enable=True)),
+        ("X8_D24 stencil clear rejected", 3,
+         dict(depth_format=DEPTH_X8D24, stencil_base=s8_stencil,
+              clear_mask=0x4)),
+        ("S8 depth enable rejected", 3,
+         dict(depth_format=DEPTH_S8, stencil_base=s8_stencil,
+              depth_enable=True)),
+        ("S8 depth clear rejected", 3,
+         dict(depth_format=DEPTH_S8, stencil_base=s8_stencil,
+              clear_mask=0x2)),
+        ("D16 MSAA rejected", 3,
+         dict(depth_format=DEPTH_D16, samples=4, clear_mask=0x2,
+              depth_base=d16_depth)),
+        ("D16 misaligned depth base rejected", 1,
+         dict(depth_format=DEPTH_D16, clear_mask=0x2,
+              depth_base=d16_depth + 1)),
+        ("D16 resolve rejected", 3,
+         dict(depth_format=DEPTH_D16, resolve_depth_mode=RESOLVE_MIN)),
+        ("reserved depth format 6 rejected", 3,
+         dict(depth_format=6, clear_mask=0x2)),
+        ("reserved depth format 7 rejected", 3,
+         dict(depth_format=7, clear_mask=0x2)),
+    ]
+    for label, fault, kw in newfmt_neg:
+        args = dict(width=8, height=4, frag_base=0, fragments=[],
+                    frag_count=0, depth_base=d16_depth,
+                    stencil_base=s8_stencil)
+        args.update(kw)
+        jobs.append(Job(label=label, **args))
 
     return jobs
 

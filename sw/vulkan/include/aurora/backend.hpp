@@ -1259,8 +1259,8 @@ struct RopJob {
     // G6.4 ROP v2 state. The defaults are the legacy RGBA8/D24/blend-none
     // subset used by the ICD graphics path.
     uint32_t color_format = 0;    // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
-    // 0 D24, 1 D24S8 packed (also X8_D24 depth-only), 2 D32 + u8 stencil,
-    // 3 S8_UINT stencil-only (u8/pixel at stencil_base, no depth aspect).
+    // 0 D24, 1 D24S8 packed, 2 D32 + u8 stencil, 3 D16_UNORM,
+    // 4 X8_D24_UNORM_PACK32, 5 S8_UINT stencil-only (u8/pixel at stencil_base).
     uint32_t depth_format = 0;
     uint32_t blend_mode = 0;      // 0 none .. 8 one-minus-src-alpha
     bool stencil_enable = false;

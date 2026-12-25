@@ -2052,9 +2052,39 @@ bool host_color_format(VkFormat format, uint32_t* out) {
     return rtl_color_format(format, out);
 }
 
-// ROP v2 depth-format encoding: D24, packed D24S8, or 32-bit depth with a
-// separate u8 stencil.
+// RTL ROP depth-format encoding: D24 (legacy quantised D32 path), packed
+// D24S8, D32 + separate u8 stencil, D16_UNORM (u16/pixel), X8_D24_UNORM_PACK32
+// (u32/pixel, low 24 depth + ignored top byte) and S8_UINT stencil-only
+// (u8/pixel at stencil_base). The first three keep their historical codes.
 bool rtl_depth_format(VkFormat format, uint32_t* out) {
+    switch (format) {
+        case VK_FORMAT_D32_SFLOAT:
+            *out = 0;
+            return true;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            *out = 1;
+            return true;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            *out = 2;
+            return true;
+        case VK_FORMAT_D16_UNORM:
+            *out = 3;
+            return true;
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+            *out = 4;
+            return true;
+        case VK_FORMAT_S8_UINT:
+            *out = 5;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Host RefBackend depth encoding keeps its own historical code assignment:
+// 0 D24 (float-staged), 1 packed D24S8/X8, 2 D32 + separate stencil, 3 S8,
+// 4 D16.
+bool host_depth_format(VkFormat format, uint32_t* out) {
     switch (format) {
         case VK_FORMAT_D32_SFLOAT:
             *out = 0;
@@ -2067,22 +2097,14 @@ bool rtl_depth_format(VkFormat format, uint32_t* out) {
             *out = 2;
             return true;
         case VK_FORMAT_S8_UINT:
-            *out = 3;  // stencil-only 1-byte storage (host path only)
+            *out = 3;
+            return true;
+        case VK_FORMAT_D16_UNORM:
+            *out = 4;
             return true;
         default:
             return false;
     }
-}
-
-// Host RefBackend depth encoding adds D16_UNORM as code 3 (the RTL ROP
-// encodings stay 0..2; the RTL path rejects D16 loudly instead of guessing).
-bool host_depth_format(VkFormat format, uint32_t* out) {
-    if (rtl_depth_format(format, out)) return true;
-    if (format == VK_FORMAT_D16_UNORM) {
-        *out = 4;
-        return true;
-    }
-    return false;
 }
 
 bool is_supported_image_format(VkFormat format) {
@@ -7335,6 +7357,19 @@ uint32_t depth24_to_32(uint32_t depth) {
                                  0xFFFFFFull);
 }
 
+// Quantise a 24-bit rasterizer depth into the 16-bit D16_UNORM storage domain
+// (round-to-nearest, endpoint-preserving), mirroring depth24_to_32 and the
+// ROP's D16 compare/write units.
+uint32_t depth16_from_24(uint32_t depth) {
+    const uint64_t d = depth & 0xFFFFFFu;
+    return static_cast<uint32_t>((d * 65535ull + 0x7FFFFFull) / 0xFFFFFFull);
+}
+
+float depth_from_16(uint32_t depth) {
+    return static_cast<float>(
+        static_cast<double>(depth & 0xFFFFu) / 65535.0);
+}
+
 // Fixed-pattern sample positions in pixel space (top-left origin), matching
 // the rasterizer, RTL and RefBackend.  The two patterns are the same standard
 // 4x and 8x grids documented in docs/05-vulkan.md.
@@ -7578,17 +7613,23 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  std::string* error, uint32_t layer = 0) {
     uint32_t depth_format = 0;
     if (!rtl_depth_format(image->info.format, &depth_format)) {
-        if (image->info.format == VK_FORMAT_D16_UNORM) {
-            *error = "RTL depth clear: D16_UNORM depth attachments are "
-                     "implemented on the host RefBackend only (RTL ROP "
-                     "supports D32_SFLOAT/D24_UNORM_S8_UINT/"
-                     "D32_SFLOAT_S8_UINT)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
         *error = "RTL depth clear: unsupported format " +
                  std::to_string(static_cast<int>(image->info.format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    const bool has_depth_aspect =
+        format_has_depth_aspect(image->info.format);
+    const bool has_stencil_aspect =
+        format_has_stencil_aspect(image->info.format);
+    if (clear_depth && !has_depth_aspect) {
+        *error = "RTL depth clear: the format has no depth aspect";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (clear_stencil && !has_stencil_aspect) {
+        *error = "RTL depth clear: the format has no stencil aspect";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!clear_depth && !clear_stencil) return VK_SUCCESS;
     float value = depth;
     if (!(value >= 0.0f)) value = 0.0f;
     if (value > 1.0f) value = 1.0f;
@@ -7609,10 +7650,10 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
     job.clear_mask = (clear_depth ? 2u : 0u) | (clear_stencil ? 4u : 0u);
 
     const uint64_t layer_offset = image_subresource_offset(image, layer, 0);
-    if (depth_format == 1) {
-        // Packed D24S8 (per-sample u32 words at 4x/8x), or X8_D24_UNORM_PACK32
-        // which shares the low-24-bit depth word and preserves its padding
-        // byte: clear in place.
+    if (depth_format == 1 || depth_format == 4) {
+        // Packed D24S8 (format 1) or X8_D24 (format 4), both u32/pixel.
+        // Run the ROP clear in place with the low-24 depth strobe (and the
+        // top stencil byte for D24S8 when clear_stencil is set).
         job.depth_base = image->device_address + layer_offset;
         job.clear_depth = depth24_from_float(value);
         const aurora::DispatchResult result =
@@ -7625,15 +7666,28 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
     }
 
     if (depth_format == 3) {
-        // S8_UINT stencil-only: one byte per pixel at stencil_base (1x only).
-        job.depth_base = 0;
-        job.stencil_base = image->device_address + layer_offset;
-        job.clear_mask = clear_stencil ? 4u : 0u;
-        job.clear_stencil = stencil;
+        // D16_UNORM: 2-byte little-endian u16/pixel storage, cleared in place
+        // by the ROP's format-3 16-bit clear pattern.
+        job.depth_base = image->device_address + layer_offset;
+        job.clear_depth = depth16_from_float(value) & 0xFFFFu;
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
-            *error = "RTL stencil-only clear: " + result.fault.message;
+            *error = "RTL D16 depth clear: " + result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        return VK_SUCCESS;
+    }
+
+    if (depth_format == 5) {
+        // S8_UINT: stencil-only 1 byte/pixel at the attachment base.
+        job.stencil_base = image->device_address + layer_offset;
+        job.depth_base = 0;
+        job.clear_mask = 4;
+        const aurora::DispatchResult result =
+            device->backend->rop(job, device->memory);
+        if (!result.ok) {
+            *error = "RTL S8 stencil clear: " + result.fault.message;
             return VK_ERROR_DEVICE_LOST;
         }
         return VK_SUCCESS;
@@ -7678,9 +7732,9 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         return VK_SUCCESS;
     }
 
-    // D32_SFLOAT_S8_UINT: interleaved image (8 bytes/sample), separate u32
-    // depth and u8 stencil scratch for the ROP. Preserve whichever aspect is
-    // not cleared.
+    // D32_SFLOAT_S8_UINT (format 2): interleaved image (8 bytes/sample),
+    // separate u32 depth and u8 stencil scratch for the ROP. Preserve whichever
+    // aspect is not cleared.
     ScratchAllocation depth_scratch, stencil_scratch;
     if (!depth_scratch.alloc(&device->memory, values * 4, &err, 64) ||
         !stencil_scratch.alloc(&device->memory, values, &err, 64)) {
@@ -8548,12 +8602,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     uint32_t depth_format = 0;
     if (depth_image &&
         !rtl_depth_format(depth_image->info.format, &depth_format)) {
-        if (depth_image->info.format == VK_FORMAT_D16_UNORM) {
-            *error = "vkCmdDraw: D16_UNORM depth attachments are implemented "
-                     "on the host RefBackend only; the RTL ROP does not "
-                     "implement D16 depth (use AURORA_VK_BACKEND=ref)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
         *error = "vkCmdDraw: depth format " +
                  std::to_string(static_cast<int>(depth_image->info.format)) +
                  " is not a ROP v2 depth attachment";
@@ -8604,6 +8652,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          " is unsupported (RGBA32F is 1x only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
+        }
+        if (depth_image && depth_format > 2) {
+            *error = "vkCmdDraw: D16_UNORM, X8_D24_UNORM_PACK32 and S8_UINT "
+                     "depth/stencil attachments are 1x only on the RTL "
+                     "backend";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (depth_image &&
             ((depth_image->info.format != VK_FORMAT_D32_SFLOAT &&
@@ -9080,23 +9134,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_SUCCESS;
     }
 
-    // D32 (and D32S8) compare and write full 32-bit depth words, but the RTL
-    // rasterizer emits 24-bit depths. Scale each fragment record's depth word
-    // (and each per-sample depth word in the 4x/8x side line) once before the
-    // early-Z pass and the host glue/late ROP so both passes use the same
-    // 32-bit domain as the staged depth attachment.
-    if (depth_format == 2 && produced != 0) {
+    // D32 (and D32S8) compare and write full 32-bit depth words while D16
+    // compares/writes 16-bit UNORM storage; the RTL rasterizer emits 24-bit
+    // depths. Scale each fragment record's depth word (and each per-sample
+    // depth word for D32 at 4x/8x) once before the early-Z pass and the host
+    // glue/late ROP so both passes use the attachment's raw domain.
+    if ((depth_format == 2 || depth_format == 3) && produced != 0) {
         const size_t bytes = static_cast<size_t>(produced) * frag_stride;
         std::vector<uint8_t> frecs(bytes);
         if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err)) {
-            *error = "RTL D32 fragment depth staging: " + err;
+            *error = "RTL depth fragment staging: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
         auto scale_depth24 = [&](uint8_t* rec, size_t off) {
             uint32_t d24 = 0;
             std::memcpy(&d24, rec + off, 4);
-            const uint32_t d32 = depth24_to_32(d24);
-            std::memcpy(rec + off, &d32, 4);
+            const uint32_t scaled = depth_format == 2 ? depth24_to_32(d24)
+                                                      : depth16_from_24(d24);
+            std::memcpy(rec + off, &scaled, 4);
         };
         for (uint32_t i = 0; i < produced; ++i) {
             uint8_t* rec = frecs.data() + static_cast<size_t>(i) * frag_stride;
@@ -9108,7 +9163,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             }
         }
         if (!device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
-            *error = "RTL D32 fragment depth write: " + err;
+            *error = "RTL depth fragment write: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
     }
@@ -9172,21 +9227,29 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // G6.3b: bounds are Vulkan floats in [0,1] and the ROP compares raw
     // attachment units, so quantise once here for both backends. The constant
     // bias is one depth-storage unit per Vulkan r (the fixed-point ULP).
-    const bool depth32 = depth_format == 2;
-    auto depth_raw = [depth32](float v) -> uint32_t {
+    auto depth_raw = [depth_format](float v) -> uint32_t {
         if (!(v >= 0.0f)) v = 0.0f;
         if (v > 1.0f) v = 1.0f;
-        return depth32 ? depth32_from_float(v) : depth24_from_float(v);
+        if (depth_format == 2) return depth32_from_float(v);
+        if (depth_format == 3) return depth16_from_float(v);
+        if (depth_format == 5) return 0;  // stencil-only attachment
+        return depth24_from_float(v);
     };
     const uint32_t depth_bounds_min_raw =
         depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         depth_raw(p->graphics.depth_bounds_max);
+    // Map the RTL encoding to the host bias-domain encoding (D16 -> raw_max
+    // 65535, X8 -> 24-bit domain, S8 -> no depth domain).
+    const uint32_t rtl_bias_fmt = depth_format == 3 ? 4u
+                                 : depth_format == 4 ? 1u
+                                 : depth_format == 5 ? 3u
+                                                     : depth_format;
     const int32_t depth_bias_units = effective_depth_bias_units(
         p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
-        depth_format);
+        rtl_bias_fmt);
     const double rtl_bias_norm =
-        normalized_depth_bias(depth_bias_units, depth_format);
+        normalized_depth_bias(depth_bias_units, rtl_bias_fmt);
 
     // ---- early-Z: test-only pass before the fragment shader ---------------
     // The supported 1x/4x/8x paths run a test-only ROP pass over the rasterized
@@ -9283,9 +9346,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.samples = samples;
         ez.sample_mask = p->graphics.sample_mask &
                          (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
-        ez.depth_base = (depth_format == 1)
-                            ? depth_image->device_address + rtl_depth_layer_off
-                            : (depth_format == 3 ? 0u : depth_scratch.base);
+        if (depth_format == 1 || depth_format == 3 || depth_format == 4) {
+            ez.depth_base = depth_image->device_address + rtl_depth_layer_off;
+        } else if (depth_format == 2) {
+            ez.depth_base = depth_scratch.base;
+        } else if (depth_format == 5) {
+            ez.depth_base = 0;
+            ez.stencil_base = depth_image->device_address + rtl_depth_layer_off;
+        } else {
+            ez.depth_base = depth_scratch.base;
+        }
         ez.depth_bounds_enable = rtl_depth_bounds;
         ez.depth_bounds_min = depth_bounds_min_raw;
         ez.depth_bounds_max = depth_bounds_max_raw;
@@ -9301,9 +9371,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             ez.stencil_zpass = static_cast<uint32_t>(ez_stencil.passOp);
             if (depth_format == 2)
                 ez.stencil_base = stencil_scratch.base;
-            else if (depth_format == 3)
-                ez.stencil_base = depth_image->device_address +
-                                  rtl_depth_layer_off;
+            else if (depth_format == 5)
+                ez.stencil_base =
+                    depth_image->device_address + rtl_depth_layer_off;
         }
         // Hi-Z covers the four monotone depth compares and, for invariant
         // stencil states, carries bounded per-tile masked stencil min/max so a
@@ -9476,16 +9546,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 ? qstate->result_addr
                 : 0;
         if (depth_image != nullptr) {
-            if (depth_format == 1) {
-                pre.depth_base = depth_image->device_address +
-                                 rtl_depth_layer_off;
+            if (depth_format == 1 || depth_format == 3 || depth_format == 4) {
+                pre.depth_base =
+                    depth_image->device_address + rtl_depth_layer_off;
             } else if (depth_format == 2) {
                 pre.depth_base = depth_scratch.base;
                 pre.stencil_base = stencil_scratch.base;
-            } else if (depth_format == 3) {
+            } else if (depth_format == 5) {
                 pre.depth_base = 0;
-                pre.stencil_base = depth_image->device_address +
-                                   rtl_depth_layer_off;
+                pre.stencil_base =
+                    depth_image->device_address + rtl_depth_layer_off;
             } else {
                 pre.depth_base = depth_scratch.base;
             }
@@ -9654,6 +9724,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(&rtl_depth, rec + 8, 4);
         const uint32_t d24 = rtl_depth & 0xFFFFFFu;
         const bool depth_word_is_d32 = (depth_format == 2) && !msaa;
+        const bool depth_word_is_d16 = (depth_format == 3) && !msaa;
 
         uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * rop_stride;
         std::memcpy(out, rec, rop_stride);
@@ -9663,7 +9734,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(fin_rec + 4, &y, 4);
         float frag_depth = depth_word_is_d32
                                ? depth_from_32(rtl_depth)
-                               : depth_from_24(d24);
+                               : depth_word_is_d16
+                                     ? depth_from_16(rtl_depth)
+                                     : depth_from_24(d24);
         if (rtl_bias_norm != 0.0) {
             frag_depth = static_cast<float>(frag_depth + rtl_bias_norm);
             if (!(frag_depth >= 0.0f)) frag_depth = 0.0f;
@@ -10030,18 +10103,17 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             ? qstate->result_addr
             : 0;
     if (depth_image != nullptr) {
-        if (depth_format == 1) {
-            // Packed D24S8 and X8_D24 are the ROP's native layout: operate
-            // in place (X8 preserves its padding byte).
+        if (depth_format == 1 || depth_format == 3 || depth_format == 4) {
+            // Packed D24S8, D16 and X8_D24 are the ROP's native layouts:
+            // operate in place on the attachment image.
             rj2.depth_base = depth_image->device_address + rtl_depth_layer_off;
         } else if (depth_format == 2) {
             rj2.depth_base = depth_scratch.base;
             rj2.stencil_base = stencil_scratch.base;
-        } else if (depth_format == 3) {
-            // S8_UINT stencil-only: one u8/pixel in place at stencilBase.
+        } else if (depth_format == 5) {
             rj2.depth_base = 0;
-            rj2.stencil_base = depth_image->device_address +
-                               rtl_depth_layer_off;
+            rj2.stencil_base =
+                depth_image->device_address + rtl_depth_layer_off;
         } else {
             rj2.depth_base = depth_scratch.base;
         }

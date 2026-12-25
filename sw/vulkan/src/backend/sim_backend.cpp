@@ -1721,26 +1721,30 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     // maps its own u8 buffer below.
     const bool resolve_depth = (job.resolve_depth_mode & 7u) != 0;
     const bool resolve_stencil = (job.resolve_stencil_mode & 7u) != 0;
-    // depth_format 3 is S8_UINT stencil-only: its one-byte-per-pixel storage
+    // depth_format 5 is S8_UINT stencil-only: its one-byte-per-pixel storage
     // lives at stencil_base with no depth array. Format 2 is D32 + separate
-    // stencil; format 1 packs stencil into the depth word (D24S8 / X8_D24).
-    const bool stencil_only = job.depth_format == 3u;
+    // stencil; format 1 packs stencil into the depth word (D24S8); format 4
+    // is X8_D24 depth-only (top byte preserved) and format 3 is D16 (u16).
+    const bool stencil_only = job.depth_format == 5u;
     const bool depth_mapped =
         !stencil_only &&
         (job.depth_enable || (clear && (job.clear_mask & 2u)) ||
          (!clear && job.stencil_enable && job.depth_format == 1u) ||
          (clear && (job.clear_mask & 4u) && job.depth_format == 1u) ||
          (!clear && (resolve_depth || resolve_stencil)));
+    const uint64_t depth_bpp = job.depth_format == 3u ? 2u
+                             : job.depth_format == 5u ? 1u
+                                                      : 4u;
     if (depth_mapped &&
-        !map_address(rel, job.depth_base, pixels * 4 * sample_count,
+        !map_address(rel, job.depth_base, pixels * depth_bpp * sample_count,
                      &depth_img, &err))
         return failure(FaultCode::PageFault, "depth attachment: " + err);
-    const bool sep_stencil =
-        job.depth_format == 2u || job.depth_format == 3u;
-    const bool stencil_needed =
-        (!clear && (job.stencil_enable || resolve_stencil)) ||
-        (clear && (job.clear_mask & 4u));
-    const bool stencil_mapped = sep_stencil && stencil_needed;
+    const bool stencil_mapped =
+        (!clear && job.stencil_enable &&
+         (job.depth_format == 2u || job.depth_format == 5u)) ||
+        (clear && (job.clear_mask & 4u) &&
+         (job.depth_format == 2u || job.depth_format == 5u)) ||
+        (!clear && resolve_stencil && job.depth_format == 2u);
     if (stencil_mapped &&
         !map_address(rel, job.stencil_base, pixels * sample_count,
                      &stencil_img, &err))
@@ -1796,7 +1800,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.blend_mode & 0xFu) + " " +
         std::to_string(job.write_mask & 0xFu) + " " +
         std::to_string(job.color_format & 7u) + " " +
-        std::to_string(job.depth_format & 3u) + " " +
+        std::to_string(job.depth_format & 7u) + " " +
         (job.stencil_enable ? "1" : "0") + " " +
         std::to_string(job.stencil_func & 7u) + " " +
         std::to_string(job.stencil_ref & 0xFFu) + " " +

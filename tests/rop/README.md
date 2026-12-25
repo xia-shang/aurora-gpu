@@ -7,6 +7,13 @@ G6.5j wide-profile counters. `run_rop.py` elaborates the default ROP
 G6.4/G6.5/G6.3 job matrix plus the optional seeded random differential, and
 compares every byte/counter with `tests/test_rop_model.py`.
 
+New depth/stencil attachment formats are covered by the same standalone
+differential and `tests/rop/test_depthfmts_model.py`: D16_UNORM (encoding 3,
+u16/pixel), X8_D24_UNORM_PACK32 (encoding 4, low-24 depth + preserved top
+byte) and S8_UINT (encoding 5, u8/pixel stencil-only at `stencil_base`), all
+1x serial-path jobs with clear, compare/write, Hi-Z, negative aspect/MSAA/
+resolve/reserved/aligned-base matrices and byte-exact model/RTL comparison.
+
 `run_wide.py` builds the opt-in G6.5j profile in a separate directory
 (`AURORA_ROP_WIDE=1`, `hw/build/rop-wide/`) so the default bench artifacts are
 untouched. It runs matching mode-0 (serial), mode-1/group-0 (2-lane pair) and

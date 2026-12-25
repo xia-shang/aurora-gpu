@@ -21,7 +21,7 @@ import subprocess
 import sys
 
 TIMEOUT = 7200
-EXPECTED_FILES = 46
+EXPECTED_FILES = 53
 
 
 def skip(message: str) -> "None":
