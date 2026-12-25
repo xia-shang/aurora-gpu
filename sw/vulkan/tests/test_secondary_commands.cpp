@@ -717,11 +717,11 @@ bool test_positive_and_dumps(GfxContext& ctx) {
     Image color2, depth2;
     VkRenderPass rp2 = VK_NULL_HANDLE;
     VkFramebuffer fb2 = VK_NULL_HANDLE;
-    if (!create_render_pass(ctx, 1, false, &color2, &depth2, nullptr, &rp2,
+    if (!create_render_pass(ctx, 4, false, &color2, &depth2, nullptr, &rp2,
                             &fb2))
         return false;
     VkPipeline pipe2 = VK_NULL_HANDLE;
-    if (!create_pipeline(ctx, rp2, 1, &pipe2)) return false;
+    if (!create_pipeline(ctx, rp2, 4, &pipe2)) return false;
     VkFramebuffer fb_alt = VK_NULL_HANDLE;
     if (!create_framebuffer(ctx, rp, color, depth, nullptr, &fb_alt))
         return false;
