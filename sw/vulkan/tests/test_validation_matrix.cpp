@@ -145,9 +145,14 @@ bool test_device_and_queries(Ctx& ctx) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_R32G32B32A32_SFLOAT, &fp);
-        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+        const VkFormatFeatureFlags rgba32f_features =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        EXPECT(fp.linearTilingFeatures == rgba32f_features &&
+                   fp.optimalTilingFeatures == rgba32f_features &&
                    fp.bufferFeatures == 0,
-               "unsupported image format reports zero features");
+               "RGBA32F reports colour-attachment and transfer features only");
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_R8G8B8A8_UNORM, &fp);
         EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
@@ -587,9 +592,17 @@ bool test_buffer_image_sampler(Ctx& ctx) {
                       "image bad sType rejected");
         i = ici;
         i.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        img = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
-                      VK_ERROR_FORMAT_NOT_SUPPORTED,
-                      "unsupported image format rejected");
+                      VK_SUCCESS, "RGBA32F colour attachment image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        img = VK_NULL_HANDLE;
+        i = ici;
+        i.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        i.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "storage-only RGBA32F image rejected");
         i = ici;
         i.tiling = VK_IMAGE_TILING_OPTIMAL;
         img = VK_NULL_HANDLE;
@@ -1483,7 +1496,7 @@ bool test_pipelines(Ctx& ctx) {
                           "minSampleShading=0 rejected");
         // Dynamic rendering format rules.
         c = gpi;
-        VkFormat bad_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+        VkFormat bad_fmt = VK_FORMAT_R32_SFLOAT;
         VkPipelineRenderingCreateInfo pri2 = pri;
         pri2.pColorAttachmentFormats = &bad_fmt;
         c.pNext = &pri2;

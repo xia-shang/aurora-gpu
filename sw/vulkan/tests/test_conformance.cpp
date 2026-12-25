@@ -792,7 +792,7 @@ const VkFormat kUnsupported[] = {
     VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
     VK_FORMAT_R32G32_SFLOAT,
-    VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8G8_UINT,
+    VK_FORMAT_R8G8_UINT,
     VK_FORMAT_R16G16_UNORM, VK_FORMAT_R32G32_SINT,
 };
 
@@ -947,6 +947,8 @@ bool test_format_matrix(Ctx& ctx) {
            "RGB10A2 feature matrix");
     expect(VK_FORMAT_R16G16B16A16_UNORM, kColorAttach,
            "RGBA16_UNORM feature matrix");
+    expect(VK_FORMAT_R32G32B32A32_SFLOAT, kColorAttach | kTransfer,
+           "RGBA32F feature matrix");
     expect(VK_FORMAT_R8G8B8A8_UINT, kStorage | kTransfer | kSampled,
            "RGBA8_UINT feature matrix");
     expect(VK_FORMAT_R8G8B8A8_SINT, kStorage | kTransfer | kSampled,
@@ -982,7 +984,8 @@ bool test_format_matrix(Ctx& ctx) {
            "D32_SFLOAT shadow+depth feature matrix");
     for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_FORMAT_D32_SFLOAT_S8_UINT})
-        expect(f, kDepthAttach, "D24S8/D32S8 depth-only feature matrix");
+        expect(f, kDepthAttach | kTransfer,
+               "D24S8/D32S8 depth+transfer feature matrix");
     for (VkFormat f : kUnsupported)
         expect(f, 0, "unsupported format has zero features");
     return true;

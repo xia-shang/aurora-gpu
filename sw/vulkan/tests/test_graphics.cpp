@@ -158,6 +158,7 @@ struct Image {
 };
 
 uint32_t test_format_bpp(VkFormat format) {
+    if (format == VK_FORMAT_R32G32B32A32_SFLOAT) return 16u;
     if (format == VK_FORMAT_R16G16B16A16_UNORM ||
         format == VK_FORMAT_D32_SFLOAT_S8_UINT)
         return 8u;
@@ -358,7 +359,8 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
                               VkCullModeFlags cull_mode = VK_CULL_MODE_NONE,
                               VkSampleCountFlagBits samples =
                                   VK_SAMPLE_COUNT_1_BIT,
-                              float line_width = 1.0f) {
+                              float line_width = 1.0f,
+                              bool blend_enable = false) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
@@ -423,7 +425,13 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     ms.rasterizationSamples = samples;
 
     VkPipelineColorBlendAttachmentState cba{};
-    cba.blendEnable = VK_FALSE;
+    cba.blendEnable = blend_enable ? VK_TRUE : VK_FALSE;
+    cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.colorBlendOp = VK_BLEND_OP_ADD;
+    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba.alphaBlendOp = VK_BLEND_OP_ADD;
     cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
                          VK_COLOR_COMPONENT_G_BIT |
                          VK_COLOR_COMPONENT_B_BIT |
@@ -5278,8 +5286,6 @@ bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
     return ok;
 }
 
-// Host RefBackend D16_UNORM depth attachment: 2-byte storage, 16-bit UNORM
-// clear/write/readback, and depth test with the full 0..65535 domain.
 bool test_d16_depth(GfxContext& ctx) {
     Image color, depth;
     if (!create_image(ctx, &color, kW, kH)) return false;
@@ -5399,6 +5405,265 @@ bool test_d16_depth(GfxContext& ctx) {
     return true;
 }
 
+bool test_rgba32f_attachment(GfxContext& ctx) {
+    const VkFormat fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
+    const VkFormatFeatureFlags want =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    EXPECT(fp.linearTilingFeatures == want &&
+               fp.optimalTilingFeatures == want && fp.bufferFeatures == 0,
+           "RGBA32F format properties advertise colour attachment + transfer only");
+    const VkImageUsageFlags all_attachment_usage =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+               all_attachment_usage, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 4096 &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "RGBA32F attachment query is bounded to 1x single-mip/layer");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) == VK_SUCCESS &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "RGBA32F colour attachment query reports 1x only");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_STORAGE_BIT, 0, &ifp) ==
+               VK_ERROR_FORMAT_NOT_SUPPORTED,
+           "RGBA32F storage-only query remains rejected");
+
+    // Negative image creation: no MSAA and no mip ladder.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImage bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                   bad == VK_NULL_HANDLE,
+               "RGBA32F 4x MSAA image rejected");
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.mipLevels = 2;
+        bad = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) != VK_SUCCESS &&
+                   bad == VK_NULL_HANDLE,
+               "RGBA32F mipmapped image rejected");
+    }
+
+    Image img;
+    if (!create_image_format(ctx, &img, kW, kH, fmt, all_attachment_usage,
+                             VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+
+    VkAttachmentDescription att{};
+    att.format = fmt;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 1;
+    rpi.pDependencies = &dep;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp));
+
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    {
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 1;
+        fbi.pAttachments = &img.view;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
+    }
+
+    // Negative pipeline creation: RGBA32F is replace-only and 1x only.
+    {
+        VkPipeline bad = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false,
+                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                   VK_SAMPLE_COUNT_1_BIT, 1.0f, true) &&
+                   bad == VK_NULL_HANDLE,
+               "RGBA32F blend pipeline rejected loudly");
+        bad = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, VK_NULL_HANDLE, &bad,
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, true, true,
+                   fmt, VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                   VK_SAMPLE_COUNT_4_BIT) &&
+                   bad == VK_NULL_HANDLE,
+               "RGBA32F 4x MSAA dynamic pipeline rejected loudly");
+    }
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (!create_graphics_pipeline(ctx, rp, &pipe))
+        return false;
+
+    VkDeviceMemory vmem = VK_NULL_HANDLE;
+    VkBuffer vbuf = make_buffer(ctx, sizeof(kVertices),
+                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vmem);
+    if (!vbuf) return false;
+    {
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vmem, 0, VK_WHOLE_SIZE, 0, &mapped));
+        std::memcpy(mapped, kVertices, sizeof(kVertices));
+        vkUnmapMemory(ctx.device, vmem);
+    }
+
+    const VkDeviceSize readback_bytes =
+        static_cast<VkDeviceSize>(kW) * kH * 16;
+    VkDeviceMemory rmem = VK_NULL_HANDLE;
+    VkBuffer rbuf = make_buffer(ctx, readback_bytes,
+                                VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rmem);
+    if (!rbuf) return false;
+
+    VkClearValue clear{};
+    const float clear_rgba[4] = {-1.25f, 0.125f, 2.5f, 0.5f};
+    std::memcpy(clear.color.float32, clear_rgba, sizeof clear_rgba);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+
+    if (!run_commands(ctx)) return false;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkDeviceSize voff = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vbuf, &voff);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rbuf, 1,
+                           &region);
+    if (!submit(ctx)) return false;
+
+    auto same_f32 = [](float a, float b) {
+        uint32_t ua = 0, ub = 0;
+        std::memcpy(&ua, &a, 4);
+        std::memcpy(&ub, &b, 4);
+        return ua == ub;
+    };
+    {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, rmem, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+            VK_SUCCESS) {
+            ++g_failures;
+            return false;
+        }
+        const float* px = static_cast<const float*>(mapped);
+        const uint32_t corner = 0;
+        bool clear_ok = true;
+        for (int c = 0; c < 4; ++c)
+            if (!same_f32(px[corner * 4 + c], clear_rgba[c])) clear_ok = false;
+        EXPECT(clear_ok,
+               "RGBA32F render-pass clear preserves unclamped float bits");
+        const uint32_t center =
+            (kH / 2) * kW + (kW / 2);
+        const float* cc = px + center * 4;
+        bool center_ok = same_f32(cc[3], 1.0f);
+        for (int c = 0; c < 3; ++c)
+            if (!(cc[c] >= 0.0f && cc[c] <= 1.0f) ||
+                same_f32(cc[c], clear_rgba[c]))
+                center_ok = false;
+        EXPECT(center_ok,
+               "RGBA32F fragment shader output interpolates to the target");
+        vkUnmapMemory(ctx.device, rmem);
+    }
+
+    // Full-image vkCmdClearColorImage on RGBA32F with REMAINING range.
+    if (!run_commands(ctx)) return false;
+    VkClearColorValue clear2{};
+    const float clear2_rgba[4] = {1.5f, -2.25f, 0.125f, 0.5f};
+    std::memcpy(clear2.float32, clear2_rgba, sizeof clear2_rgba);
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                  VK_REMAINING_MIP_LEVELS, 0,
+                                  VK_REMAINING_ARRAY_LAYERS};
+    vkCmdClearColorImage(ctx.cb, img.image, VK_IMAGE_LAYOUT_GENERAL,
+                         &clear2, 1, &range);
+    vkCmdCopyImageToBuffer(ctx.cb, img.image, VK_IMAGE_LAYOUT_GENERAL, rbuf,
+                           1, &region);
+    if (!submit(ctx)) return false;
+    {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, rmem, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+            VK_SUCCESS) {
+            ++g_failures;
+            return false;
+        }
+        const float* px = static_cast<const float*>(mapped);
+        bool all_ok = true;
+        for (uint32_t i = 0; i < kW * kH * 4; ++i) {
+            const float want = clear2_rgba[i & 3u];
+            if (!same_f32(px[i], want)) {
+                all_ok = false;
+                break;
+            }
+        }
+        EXPECT(all_ok,
+               "RGBA32F vkCmdClearColorImage clears every pixel byte-exact");
+        vkUnmapMemory(ctx.device, rmem);
+    }
+
+    vkDestroyBuffer(ctx.device, rbuf, nullptr);
+    vkFreeMemory(ctx.device, rmem, nullptr);
+    vkDestroyBuffer(ctx.device, vbuf, nullptr);
+    vkFreeMemory(ctx.device, vmem, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+    return true;
+}
+
 bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
     // Optimal tiling.
     {
@@ -5422,7 +5687,7 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        ii.format = VK_FORMAT_R32G32_SFLOAT;
         ii.extent = {8, 8, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -8058,13 +8323,18 @@ bool test_state_breadth(GfxContext& ctx) {
         EXPECT(fp2.formatProperties.linearTilingFeatures ==
                    fp.linearTilingFeatures,
                "formatProperties2 echoes formatProperties");
-        VkFormatProperties unsup{};
+        VkFormatProperties rgba32f{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_R32G32B32A32_SFLOAT,
-                                            &unsup);
-        EXPECT(unsup.linearTilingFeatures == 0 && unsup.optimalTilingFeatures == 0 &&
-                   unsup.bufferFeatures == 0,
-               "unsupported RGBA32F format query reports zero features");
+                                            &rgba32f);
+        const VkFormatFeatureFlags rgba32f_want =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+        EXPECT(rgba32f.linearTilingFeatures == rgba32f_want &&
+                   rgba32f.optimalTilingFeatures == rgba32f_want &&
+                   rgba32f.bufferFeatures == 0,
+               "RGBA32F format query reports colour-attachment/transfer only");
         VkImageFormatProperties ifp{};
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    ctx.phys, VK_FORMAT_R8G8B8A8_SINT, VK_IMAGE_TYPE_2D,
@@ -8800,6 +9070,7 @@ int main() {
         ok = ok && test_d16_depth(ctx);
         ok = ok && test_dynamic_rendering(ctx, rp);
         ok = ok && test_queries(ctx);
+        ok = ok && test_rgba32f_attachment(ctx);
         ok = ok && test_unsupported(ctx, rp);
     }
 

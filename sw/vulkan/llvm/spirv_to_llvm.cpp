@@ -578,6 +578,10 @@ struct Ptr {
     std::string dyn;
     int64_t const_offset = 0;
     uint32_t builtin = 0;
+    // Graphics staging pointer base byte offset; the @aurora.stage_in/out
+    // call is emitted lazily at first use so many vertex inputs/outputs do
+    // not keep an address pair live across the whole shader.
+    uint32_t stage_base = 0;
     // G6.2d: fragment input location when this pointer addresses a varying
     // (not a builtin). -1 for everything else.
     int32_t location = -1;
@@ -3316,8 +3320,7 @@ private:
                                 ? 16 * d.location
                                 : 32 + 16 * d.location;
                         p.location = static_cast<int32_t>(d.location);
-                        p.llvm = tmp_expr("call ptr @aurora.stage_in(i32 " +
-                                          std::to_string(base) + ")");
+                        p.stage_base = base;
                     }
                     break;
                 case StorageOutput: {
@@ -3335,8 +3338,7 @@ private:
                                    ? 16 + 16 * d.location
                                    : 16 * d.location;
                     }
-                    p.llvm = tmp_expr("call ptr @aurora.stage_out(i32 " +
-                                      std::to_string(base) + ")");
+                    p.stage_base = base;
                     break;
                 }
                 default:
@@ -3689,6 +3691,14 @@ private:
     // ----- pointer chasing -------------------------------------------------
     void ensure_base(Ptr* p) {
         if (!p->llvm.empty()) return;
+        if (p->space == Ptr::Space::StageIn ||
+            p->space == Ptr::Space::StageOut) {
+            p->llvm = tmp_expr(
+                std::string("call ptr @aurora.") +
+                (p->space == Ptr::Space::StageIn ? "stage_in" : "stage_out") +
+                "(i32 " + std::to_string(p->stage_base) + ")");
+            return;
+        }
         if (p->space == Ptr::Space::Storage) {
             auto it = buffer_slots_.find(p->var_id);
             if (it != buffer_slots_.end()) {
