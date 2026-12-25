@@ -1956,3 +1956,18 @@ now **386**, total **407**).
 | Tests | New `test_core13_api` plus `validation_matrix_host`, `conformance_host`, `occlusion_host`, `queries_host`, `graphics_pipeline` targeted rows: **6/6 PASS**; fixed the secondary-command incompatible-pass fixture to use a differing sample count (**20/20 PASS**). |
 | CTS result | Local 1.3.9.2 host compatibility selection **386/386 PASS** (`CTS: PASS selected=386 passed=386 failed=0`); RTL sim selection unchanged **21/21**. Counts updated in `tests/cts/test_run_cts.py` (386/21/407) and `scripts/release_gate.py` (386). |
 | Honest gaps | Pipeline cache stays header-only (two cache-control CompatibilityWarnings); graphics creation-cache-control leaves remain unsupported due existing `PRESENT_SRC_KHR`/single-stage-path gaps; sparse binding stays unadvertised and rejects loudly; remaining private-data leaves exercise unsupported object types (1D/cube/texel-buffer/immutable-sampler); some memory-requirement leaves hit existing X8_D24 4x/buffer-usage limits; separate-layout split stencil front/back and geometry-shader resolve leaves remain unsupported. These are host-side API/validation/metadata paths with no RTL/ISA/MMIO/firmware or default-contract change. |
+
+## 30. GLSL/SPIR-V compiler ops and vertex-fetch breadth (442-case host subset)
+
+Status: **PASS for the bounded host compatibility run and targeted host/RTL
+tests; no conformance claim.** This stage adds **56** verified host cases
+(tracked host now **442**, total **463**).
+
+| Slice | Result |
+|---|---|
+| GLSL/SPIR-V ops | Spec lowering for `OpFRem`/`OpFMod`, float classification (`OpIsNan`/`OpIsInf`/`OpIsFinite`/`OpIsNormal`/`OpSignBitSet`) and unordered comparisons, `Round`/`RoundEven`, `Radians`/`Degrees`, inverse sqrt, pack/unpack (`Unorm`/`Snorm`/`Half2x16`), `Fma`/`FSign`/`FMix`/`Step`/`SmoothStep`, vector `Length`/`Distance`/`Cross`/`Normalize`/`FaceForward`/`Reflect`/`Refract`, matrix `Determinant`/`MatrixInverse`, `OpOuterProduct`, dynamic vector component read/write, distinct uniform-buffer pointers for uniform `OpSwitch`, private/function vector locals and bool helper argument packing. |
+| Vertex fetch and backend | Accept 32-bit signed/unsigned integer vertex formats, fill omitted vec4 components with `(0,0,0,1)`, accept static `INSTANCE`-rate stride-0 bindings (vertex-rate stride 0 still rejected), and emit explicit `FABS` absolute modifier. |
+| Boolean allocation fix | Keep GPR boolean SSA values when value-register pressure is low, and retain comparison predicates under high GPR pressure so vector-heavy shaders do not fragment aligned 128-bit GPR windows. |
+| Tests and RTL | Targeted `llvm_compiler`, `dynamic_state_host`, `validation_matrix_host`, `g5_residual_host` **4/4 PASS**; `test_sim_backend --glsl-rtl` **PASS (15 checks)** with `glsl_rtl_ops` 9,193 cycles / 12,288 bytes, `glsl_vec_index` 2,025 cycles / 4,096 bytes and `uniform_switch` 1,001 cycles / 16 bytes matching RefBackend. |
+| CTS result | Local 1.3.9.2 host compatibility selection **442/442 PASS** (`CTS: PASS selected=442 passed=442 failed=0`); RTL sim selection unchanged **21/21**. Counts updated in `tests/cts/test_run_cts.py` (442/21/463) and `scripts/release_gate.py` (442). |
+| Honest gaps | RTL FPU lacks `FDIV`/`FSQRT`/`FRCP`/`FRSQRT`/F16 conversion, so host shaders using those remain RefBackend-only while the RTL-compatible op subset is differential-tested; `maxVertexInputBindings=4` still rejects CTS shaders needing more; divergent lane-varying `OpSwitch`, some divergent loop/struct/array locals and vector `OpPhi` remain loud rejects; transcendental GLSL functions and `InterpolateAt*` remain unsupported. |

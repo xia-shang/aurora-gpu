@@ -434,6 +434,65 @@ dEQP-VK.query_pool.occlusion_query.get_reset_results_size_64_stride_32_with_avai
 dEQP-VK.query_pool.occlusion_query.get_reset_results_precise_size_32_wait_queue_without_availability_draw_points
 dEQP-VK.pipeline.monolithic.depth.format.d24_unorm_s8_uint_separate_layouts.compare_ops.triangle_list_always_always_never_greater
 
+# GLSL constants/conversions, float classification, pack/unpack, integer
+# builtins, vector dynamic indexing, outer products and uniform UBO switch.
+dEQP-VK.glsl.constants.float_0_fragment
+dEQP-VK.glsl.constants.float_0_vertex
+dEQP-VK.glsl.constants.int_0_fragment
+dEQP-VK.glsl.constants.bool_0_fragment
+dEQP-VK.glsl.constants.uint_decimal_0_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.float_to_int_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.int_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.uint_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.int_to_uint_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.float_to_bool_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.bool_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_vector.float_to_vec4_fragment
+dEQP-VK.glsl.conversions.vector_to_vector.bvec4_to_uvec4_fragment
+dEQP-VK.glsl.conversions.vector_to_scalar.ivec2_to_int_fragment
+dEQP-VK.glsl.builtin.function.common.isnan.float_highp_compute
+dEQP-VK.glsl.builtin.function.common.isnan.vec4_highp_compute
+dEQP-VK.glsl.builtin.function.common.isinf.float_highp_compute
+dEQP-VK.glsl.builtin.function.common.isinf.vec4_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packunorm2x16_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packsnorm2x16_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packunorm4x8_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packsnorm4x8_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packhalf2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackhalf2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackunorm2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpacksnorm4x8_compute
+dEQP-VK.glsl.switch.basic_uniform_fragment
+dEQP-VK.glsl.functions.datatypes.bool_bvec2_fragment
+dEQP-VK.glsl.functions.overloading.user_func_arg_basic_types_fragment
+dEQP-VK.glsl.functions.control_flow.return_after_break_fragment
+dEQP-VK.glsl.builtin.function.common.sign.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitcount.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitcount.uvec4_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldreverse.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldinsert.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldinsert.uvec2_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldextract.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldextract.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findlsb.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findlsb.uvec4_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findMSB.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findMSB.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.imulextended.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.umulextended.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.uaddcarry.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.usubborrow.uint_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpacksnorm2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackunorm4x8_compute
+dEQP-VK.glsl.indexing.vector_subscript.vec2_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec2_component_write_dynamic_loop_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec3_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec4_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat2_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat2x3_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3x4_float_fragment
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
