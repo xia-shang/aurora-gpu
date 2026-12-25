@@ -140,6 +140,62 @@ bool test_device_and_queries(Ctx& ctx) {
                "feature query reports implemented/unsupported core features "
                "truthfully");
     }
+    // Promoted feature-struct queries are deterministic, all-false known
+    // structs are accepted at device creation, and unsupported true bits
+    // fault loudly.
+    {
+        VkPhysicalDeviceMaintenance4Features m4{};
+        m4.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+        m4.maintenance4 = VK_TRUE;
+        VkPhysicalDeviceImageRobustnessFeatures ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+        m4.pNext = &ir;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &m4;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(m4.maintenance4 == VK_FALSE &&
+                   ir.robustImageAccess == VK_TRUE,
+               "maintenance4 false and imageRobustness true are deterministic");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pNext = &f2;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
+                      VK_SUCCESS,
+                      "all-false maintenance4 pNext struct accepted");
+        if (d) vkDestroyDevice(d, nullptr);
+        VkPhysicalDeviceMaintenance4Features m4_true{};
+        m4_true.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+        m4_true.maintenance4 = VK_TRUE;
+        f2.pNext = &m4_true;
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "maintenance4 true rejected loudly");
+        if (d) vkDestroyDevice(d, nullptr);
+        VkPhysicalDeviceInlineUniformBlockFeatures iub{};
+        iub.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+        iub.inlineUniformBlock = VK_TRUE;
+        f2.pNext = &iub;
+        d = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(ctx.phys, &dci, nullptr, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "inlineUniformBlock true rejected loudly");
+        if (d) vkDestroyDevice(d, nullptr);
+    }
     // Format property and image-format queries.
     {
         VkFormatProperties fp{};

@@ -920,6 +920,361 @@ bool test_limits_and_features(Ctx& ctx) {
     return true;
 }
 
+bool test_query_consistency_breadth(Ctx& ctx) {
+    // Device extension enumeration truncation must write the requested
+    // entries and report VK_INCOMPLETE with *pPropertyCount = written count.
+    {
+        uint32_t total = 0;
+        vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &total,
+                                             nullptr);
+        EXPECT(total > 1, "multiple device extensions enumerated");
+        VkExtensionProperties one{};
+        std::memset(&one, 0xAB, sizeof one);
+        uint32_t count = 1;
+        const VkResult r = vkEnumerateDeviceExtensionProperties(
+            ctx.phys, nullptr, &count, &one);
+        EXPECT(r == VK_INCOMPLETE && count == 1 &&
+                   std::strlen(one.extensionName) > 0 && one.specVersion > 0,
+               "device extension enumeration truncation is VK_INCOMPLETE");
+        EXPECT(vkEnumerateDeviceExtensionProperties(
+                   ctx.phys, "VK_LAYER_not_present", &count, nullptr) ==
+                   VK_ERROR_LAYER_NOT_PRESENT,
+               "named device layer enumeration rejected");
+        uint32_t layerCount = 7;
+        VkLayerProperties layer{};
+        EXPECT(vkEnumerateDeviceLayerProperties(ctx.phys, &layerCount,
+                                                &layer) == VK_SUCCESS &&
+                   layerCount == 0,
+               "device layer enumeration reports zero layers");
+        uint32_t api = 0;
+        EXPECT(vkEnumerateInstanceVersion(&api) == VK_SUCCESS &&
+                   api == VK_API_VERSION_1_3,
+               "instance version query reports 1.3");
+    }
+
+    // Every known feature struct must be written deterministically even when
+    // its feature is unsupported (false), rather than leaking caller bytes.
+    {
+        VkPhysicalDeviceMaintenance4Features m4{};
+        m4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+        m4.maintenance4 = VK_TRUE;  // query must overwrite this
+        VkPhysicalDeviceInlineUniformBlockFeatures iub{};
+        iub.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+        iub.inlineUniformBlock = VK_TRUE;
+        iub.descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+        VkPhysicalDevicePrivateDataFeatures pd{};
+        pd.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+        VkPhysicalDeviceImageRobustnessFeatures ir{};
+        ir.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+        VkPhysicalDeviceMultiviewFeatures mv{};
+        mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+        VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT tb{};
+        tb.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+        m4.pNext = &iub;
+        iub.pNext = &pd;
+        pd.pNext = &ir;
+        ir.pNext = &mv;
+        mv.pNext = &tb;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &m4;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(m4.maintenance4 == VK_FALSE &&
+                   iub.inlineUniformBlock == VK_FALSE &&
+                   iub.descriptorBindingInlineUniformBlockUpdateAfterBind ==
+                       VK_FALSE &&
+                   pd.privateData == VK_FALSE &&
+                   ir.robustImageAccess == VK_TRUE &&
+                   mv.multiview == VK_FALSE &&
+                   tb.texelBufferAlignment == VK_FALSE,
+               "standalone feature structs are deterministic and truthful");
+    }
+
+    // Promoted Vulkan 1.2/1.3 feature bits must match standalone structs and
+    // advertised extensions (drawIndirectCount, ASTC HDR).
+    {
+        VkPhysicalDeviceVulkan13Features v13{};
+        v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        VkPhysicalDeviceVulkan12Features v12{};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceTextureCompressionASTCHDRFeatures astc{};
+        astc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
+        v12.pNext = &v13;
+        v13.pNext = &astc;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &v12;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(v12.timelineSemaphore == VK_TRUE &&
+                   v12.drawIndirectCount == VK_TRUE &&
+                   v12.bufferDeviceAddress == VK_TRUE &&
+                   v13.synchronization2 == VK_TRUE &&
+                   v13.dynamicRendering == VK_TRUE &&
+                   v13.shaderIntegerDotProduct == VK_TRUE &&
+                   v13.robustImageAccess == VK_TRUE &&
+                   v13.textureCompressionASTC_HDR == VK_TRUE &&
+                   astc.textureCompressionASTC_HDR == VK_TRUE &&
+                   v13.inlineUniformBlock == VK_FALSE &&
+                   v13.maintenance4 == VK_FALSE,
+               "promoted 1.2/1.3 feature bits match standalone queries");
+    }
+
+    // Promoted property structs must mirror the standalone extension
+    // properties they aggregate.
+    {
+        VkPhysicalDeviceDescriptorIndexingProperties di{};
+        di.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        VkPhysicalDeviceFloatControlsProperties fc{};
+        fc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        VkPhysicalDeviceVulkan12Properties v12{};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        fc.pNext = &di;
+        v12.pNext = &fc;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &v12;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(v12.denormBehaviorIndependence ==
+                       fc.denormBehaviorIndependence &&
+                   v12.roundingModeIndependence ==
+                       fc.roundingModeIndependence &&
+                   v12.shaderRoundingModeRTEFloat16 ==
+                       fc.shaderRoundingModeRTEFloat16 &&
+                   v12.shaderRoundingModeRTEFloat32 ==
+                       fc.shaderRoundingModeRTEFloat32 &&
+                   v12.shaderDenormPreserveFloat16 ==
+                       fc.shaderDenormPreserveFloat16 &&
+                   v12.shaderDenormPreserveFloat32 ==
+                       fc.shaderDenormPreserveFloat32 &&
+                   v12.maxUpdateAfterBindDescriptorsInAllPools ==
+                       di.maxUpdateAfterBindDescriptorsInAllPools &&
+                   v12.maxPerStageDescriptorUpdateAfterBindStorageBuffers ==
+                       di.maxPerStageDescriptorUpdateAfterBindStorageBuffers &&
+                   v12.maxDescriptorSetUpdateAfterBindSampledImages ==
+                       di.maxDescriptorSetUpdateAfterBindSampledImages &&
+                   v12.maxPerStageUpdateAfterBindResources ==
+                       di.maxPerStageUpdateAfterBindResources,
+               "Vulkan12Properties mirrors float-controls and descriptor-indexing properties");
+        VkPhysicalDeviceMaintenance4Properties m4p{};
+        m4p.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+        VkPhysicalDeviceTexelBufferAlignmentProperties tbp{};
+        tbp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+        VkPhysicalDeviceVulkan13Properties v13p{};
+        v13p.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        tbp.pNext = &m4p;
+        v13p.pNext = &tbp;
+        p2.pNext = &v13p;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(v13p.storageTexelBufferOffsetAlignmentBytes ==
+                       tbp.storageTexelBufferOffsetAlignmentBytes &&
+                   v13p.storageTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.storageTexelBufferOffsetSingleTexelAlignment &&
+                   v13p.uniformTexelBufferOffsetAlignmentBytes ==
+                       tbp.uniformTexelBufferOffsetAlignmentBytes &&
+                   v13p.uniformTexelBufferOffsetSingleTexelAlignment ==
+                       tbp.uniformTexelBufferOffsetSingleTexelAlignment &&
+                   v13p.maxBufferSize == m4p.maxBufferSize,
+               "Vulkan13Properties mirrors texel-buffer-alignment and maintenance4 properties");
+    }
+
+    // Device creation accepts populated promoted feature chains whose only
+    // true bits are the advertised/implemented features, matching CTS.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        auto create_with = [&](VkPhysicalDeviceFeatures2* f2,
+                               VkDevice* out) {
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.pNext = f2;
+            return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+        };
+        // Vulkan 1.1 promoted extension structs (all unsupported bits false).
+        {
+            VkPhysicalDeviceShaderDrawParametersFeatures sdp{};
+            sdp.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+            VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr{};
+            ycbcr.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+            VkPhysicalDeviceProtectedMemoryFeatures pm{};
+            pm.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+            VkPhysicalDeviceVariablePointersFeatures vp{};
+            vp.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+            VkPhysicalDeviceMultiviewFeatures mv{};
+            mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+            VkPhysicalDevice16BitStorageFeatures b16{};
+            b16.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+            VkPhysicalDeviceVulkan11Features v11{};
+            v11.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+            b16.pNext = &mv;
+            mv.pNext = &vp;
+            vp.pNext = &pm;
+            pm.pNext = &ycbcr;
+            ycbcr.pNext = &sdp;
+            sdp.pNext = &v11;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &b16;
+            vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+                   "promoted Vulkan 1.1 feature chain accepted");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+        // Vulkan 1.2 promoted extension structs.
+        {
+            VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+            bda.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+            VkPhysicalDeviceTimelineSemaphoreFeatures ts{};
+            ts.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+            VkPhysicalDeviceHostQueryResetFeatures hqr{};
+            hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+            VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures sds{};
+            sds.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+            VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sset{};
+            sset.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+            VkPhysicalDeviceUniformBufferStandardLayoutFeatures ubsl{};
+            ubsl.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+            VkPhysicalDeviceImagelessFramebufferFeatures ifb{};
+            ifb.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+            VkPhysicalDeviceVulkanMemoryModelFeatures vmm{};
+            vmm.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+            VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
+            sbl.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+            VkPhysicalDeviceDescriptorIndexingFeatures di{};
+            di.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+            VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
+            f16i8.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+            VkPhysicalDeviceShaderAtomicInt64Features ai64{};
+            ai64.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+            VkPhysicalDevice8BitStorageFeatures b8{};
+            b8.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+            VkPhysicalDeviceVulkan12Features v12{};
+            v12.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            b8.pNext = &ai64;
+            ai64.pNext = &f16i8;
+            f16i8.pNext = &di;
+            di.pNext = &sbl;
+            sbl.pNext = &vmm;
+            vmm.pNext = &ifb;
+            ifb.pNext = &ubsl;
+            ubsl.pNext = &sset;
+            sset.pNext = &sds;
+            sds.pNext = &hqr;
+            hqr.pNext = &ts;
+            ts.pNext = &bda;
+            bda.pNext = &v12;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &b8;
+            vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+                   "promoted Vulkan 1.2 feature chain accepted");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+        // Vulkan 1.3 promoted extension structs.
+        {
+            VkPhysicalDeviceMaintenance4Features m4{};
+            m4.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+            VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
+            dot.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+            VkPhysicalDeviceDynamicRenderingFeatures dr{};
+            dr.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+            VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures ziw{};
+            ziw.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+            VkPhysicalDeviceTextureCompressionASTCHDRFeatures astc{};
+            astc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
+            VkPhysicalDeviceSynchronization2Features s2{};
+            s2.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+            VkPhysicalDeviceSubgroupSizeControlFeatures ssc{};
+            ssc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+            VkPhysicalDeviceShaderTerminateInvocationFeatures term{};
+            term.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+            VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{};
+            demote.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+            VkPhysicalDevicePrivateDataFeatures pd{};
+            pd.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+            VkPhysicalDevicePipelineCreationCacheControlFeatures pccc{};
+            pccc.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+            VkPhysicalDeviceImageRobustnessFeatures ir{};
+            ir.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+            VkPhysicalDeviceInlineUniformBlockFeatures iub{};
+            iub.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+            VkPhysicalDeviceVulkan13Features v13{};
+            v13.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            term.pNext = &demote;
+            demote.pNext = &pd;
+            pd.pNext = &pccc;
+            pccc.pNext = &s2;
+            s2.pNext = &ziw;
+            ziw.pNext = &ir;
+            ir.pNext = &ssc;
+            ssc.pNext = &iub;
+            iub.pNext = &astc;
+            astc.pNext = &dr;
+            dr.pNext = &dot;
+            dot.pNext = &m4;
+            m4.pNext = &v13;
+            VkPhysicalDeviceFeatures2 f2{};
+            f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+            f2.pNext = &term;
+            vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+                   "promoted Vulkan 1.3 feature chain accepted");
+            if (d) vkDestroyDevice(d, nullptr);
+        }
+    }
+    return true;
+}
+
 bool test_format_matrix(Ctx& ctx) {
     auto expect = [&](VkFormat fmt, VkFormatFeatureFlags want,
                       const char* label) {
@@ -1546,7 +1901,7 @@ int main() {
     if (!query_matrix(ctx, &dump)) ++g_failures;
     bool ok = test_limits_and_features(ctx) && test_format_matrix(ctx) &&
               test_image_query_matrix(ctx) && test_create_negative_matrix(ctx) &&
-              test_sampler_limits(ctx);
+              test_sampler_limits(ctx) && test_query_consistency_breadth(ctx);
     if (!ok) ++g_failures;
     test_device_validation(ctx);
     if (!test_update_after_bind_and_lifetime(ctx, &dump)) {

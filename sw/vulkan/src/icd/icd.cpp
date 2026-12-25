@@ -11850,6 +11850,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                // VK_KHR_draw_indirect_count is advertised and its indirect
+                // draw count path is implemented; the promoted 1.2 feature
+                // bit must match the extension enumeration.
+                f->drawIndirectCount = VK_TRUE;
                 f->timelineSemaphore = VK_TRUE;
                 f->shaderFloat16 = VK_TRUE;
                 f->shaderInt8 = VK_TRUE;
@@ -11888,6 +11892,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->synchronization2 = VK_TRUE;
                 f->shaderIntegerDotProduct = VK_TRUE;
                 f->dynamicRendering = VK_TRUE;
+                // The bounded 2D nearest ASTC HDR RGBA16F path is implemented
+                // as both the core 1.3 feature and VK_EXT_texture_compression_astc_hdr.
+                f->textureCompressionASTC_HDR = VK_TRUE;
                 // S6.4: storage-image out-of-range loads return zero and
                 // writes/atomics are discarded on both backends.
                 f->robustImageAccess = VK_TRUE;
@@ -12059,6 +12066,141 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->textureCompressionASTC_HDR = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVariablePointersFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceProtectedMemoryFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderAtomicInt64Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceImagelessFramebufferFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceHostQueryResetFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevicePrivateDataFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceInlineUniformBlockFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceMaintenance4Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceImageRobustnessFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+                // S6.4: out-of-range storage-image accesses are guarded on
+                // both backends, matching VkPhysicalDeviceVulkan13Features.
+                f->robustImageAccess = VK_TRUE;
+                break;
+            }
             default:
                 break;  // unknown chains are left untouched
         }
@@ -12108,6 +12250,36 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::snprintf(p->driverInfo, sizeof p->driverInfo,
                               "Aurora Vulkan compute subset");
                 p->conformanceVersion = {1, 3, 0, 0};
+                // Mirror VkPhysicalDeviceFloatControlsProperties exactly so
+                // the promoted 1.2 struct and the standalone query agree.
+                p->denormBehaviorIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->roundingModeIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat16 = VK_TRUE;
+                // Mirror VkPhysicalDeviceDescriptorIndexingProperties.
+                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+                    g_physical.props.limits.maxPerStageDescriptorStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
+                    g_physical.props.limits.maxDescriptorSetStorageBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
+                    g_physical.props.limits.maxPerStageDescriptorSampledImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
+                    g_physical.props.limits.maxPerStageDescriptorStorageImages;
+                p->maxDescriptorSetUpdateAfterBindSampledImages =
+                    g_physical.props.limits.maxDescriptorSetSampledImages;
+                p->maxDescriptorSetUpdateAfterBindStorageImages =
+                    g_physical.props.limits.maxDescriptorSetStorageImages;
+                p->maxPerStageUpdateAfterBindResources =
+                    g_physical.props.limits.maxPerStageResources;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+                    g_physical.props.limits.maxDescriptorSetStorageBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+                    g_physical.props.limits.maxDescriptorSetUniformBuffersDynamic;
                 p->maxTimelineSemaphoreValueDifference =
                     std::numeric_limits<uint64_t>::max();
                 p->supportedDepthResolveModes =
@@ -12166,6 +12338,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::memset(p, 0, sizeof *p);
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+                // Mirror VkPhysicalDeviceTexelBufferAlignmentProperties.
+                p->storageTexelBufferOffsetAlignmentBytes = 16;
+                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->uniformTexelBufferOffsetAlignmentBytes = 16;
+                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
@@ -12565,19 +12742,16 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
         *pPropertyCount = count;
         return VK_SUCCESS;
     }
-    if (*pPropertyCount < count) {
-        *pPropertyCount = count;
-        return VK_INCOMPLETE;
-    }
-    for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t n = *pPropertyCount < count ? *pPropertyCount : count;
+    for (uint32_t i = 0; i < n; ++i) {
         std::memset(&pProperties[i], 0, sizeof pProperties[i]);
         std::snprintf(pProperties[i].extensionName,
                       sizeof pProperties[i].extensionName, "%s",
                       kDeviceExtensions[i].name);
         pProperties[i].specVersion = kDeviceExtensions[i].spec_version;
     }
-    *pPropertyCount = count;
-    return VK_SUCCESS;
+    *pPropertyCount = n;
+    return n < count ? VK_INCOMPLETE : VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -12745,6 +12919,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan12Features*>(s);
                 VkPhysicalDeviceVulkan12Features allowed{};
+                allowed.drawIndirectCount = VK_TRUE;
                 allowed.timelineSemaphore = VK_TRUE;
                 if (f->timelineSemaphore) timeline_enabled = true;
                 allowed.shaderFloat16 = VK_TRUE;
@@ -12786,6 +12961,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceVulkan13Features allowed{};
                 allowed.synchronization2 = VK_TRUE;
                 allowed.shaderIntegerDotProduct = VK_TRUE;
+                allowed.textureCompressionASTC_HDR = VK_TRUE;
                 allowed.dynamicRendering = VK_TRUE;
                 allowed.robustImageAccess = VK_TRUE;
                 if (f->robustImageAccess)
@@ -12949,6 +13125,201 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 // The bounded 2D nearest ASTC HDR RGBA16F subset is
                 // implemented on both backends; the feature bit is supported.
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(s);
+                if (nonzero(&f->multiview,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceMultiviewFeatures, multiview))) {
+                    ICD_ERROR("vkCreateDevice: multiview is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceVariablePointersFeatures*>(s);
+                if (nonzero(&f->variablePointersStorageBuffer,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceVariablePointersFeatures, variablePointersStorageBuffer))) {
+                    ICD_ERROR("vkCreateDevice: variable pointers is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceProtectedMemoryFeatures*>(s);
+                if (nonzero(&f->protectedMemory,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceProtectedMemoryFeatures, protectedMemory))) {
+                    ICD_ERROR("vkCreateDevice: protected memory is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(s);
+                if (nonzero(&f->samplerYcbcrConversion,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceSamplerYcbcrConversionFeatures, samplerYcbcrConversion))) {
+                    ICD_ERROR("vkCreateDevice: sampler YCbCr conversion is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
+                if (nonzero(&f->shaderDrawParameters,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderDrawParametersFeatures, shaderDrawParameters))) {
+                    ICD_ERROR("vkCreateDevice: shaderDrawParameters is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderAtomicInt64Features*>(s);
+                if (nonzero(&f->shaderBufferInt64Atomics,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderAtomicInt64Features, shaderBufferInt64Atomics))) {
+                    ICD_ERROR("vkCreateDevice: shader atomic int64 is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
+                if (nonzero(&f->scalarBlockLayout,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceScalarBlockLayoutFeatures, scalarBlockLayout))) {
+                    ICD_ERROR("vkCreateDevice: scalar block layout is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceVulkanMemoryModelFeatures*>(s);
+                if (nonzero(&f->vulkanMemoryModel,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceVulkanMemoryModelFeatures, vulkanMemoryModel))) {
+                    ICD_ERROR("vkCreateDevice: Vulkan memory model is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceImagelessFramebufferFeatures*>(s);
+                if (nonzero(&f->imagelessFramebuffer,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceImagelessFramebufferFeatures, imagelessFramebuffer))) {
+                    ICD_ERROR("vkCreateDevice: imageless framebuffer is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
+                if (nonzero(&f->uniformBufferStandardLayout,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceUniformBufferStandardLayoutFeatures, uniformBufferStandardLayout))) {
+                    ICD_ERROR("vkCreateDevice: uniform buffer standard layout is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
+                if (nonzero(&f->separateDepthStencilLayouts,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures, separateDepthStencilLayouts))) {
+                    ICD_ERROR("vkCreateDevice: separate depth/stencil layouts is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceHostQueryResetFeatures*>(s);
+                if (nonzero(&f->hostQueryReset,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceHostQueryResetFeatures, hostQueryReset))) {
+                    ICD_ERROR("vkCreateDevice: host query reset is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
+                if (nonzero(&f->shaderTerminateInvocation,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderTerminateInvocationFeatures, shaderTerminateInvocation))) {
+                    ICD_ERROR("vkCreateDevice: shader terminate invocation is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
+                if (nonzero(&f->shaderDemoteToHelperInvocation,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures, shaderDemoteToHelperInvocation))) {
+                    ICD_ERROR("vkCreateDevice: shader demote to helper invocation is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDevicePrivateDataFeatures*>(s);
+                if (nonzero(&f->privateData,
+                            sizeof(*f) - offsetof(VkPhysicalDevicePrivateDataFeatures, privateData))) {
+                    ICD_ERROR("vkCreateDevice: private data is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
+                if (nonzero(&f->pipelineCreationCacheControl,
+                            sizeof(*f) - offsetof(VkPhysicalDevicePipelineCreationCacheControlFeatures, pipelineCreationCacheControl))) {
+                    ICD_ERROR("vkCreateDevice: pipeline creation cache control is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
+                if (nonzero(&f->shaderZeroInitializeWorkgroupMemory,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures, shaderZeroInitializeWorkgroupMemory))) {
+                    ICD_ERROR("vkCreateDevice: workgroup memory zero initialization is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceSubgroupSizeControlFeatures*>(s);
+                if (nonzero(&f->subgroupSizeControl,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceSubgroupSizeControlFeatures, subgroupSizeControl))) {
+                    ICD_ERROR("vkCreateDevice: subgroup size control is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceInlineUniformBlockFeatures*>(s);
+                if (nonzero(&f->inlineUniformBlock,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceInlineUniformBlockFeatures, inlineUniformBlock))) {
+                    ICD_ERROR("vkCreateDevice: inline uniform block is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(s);
+                if (nonzero(&f->maintenance4,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceMaintenance4Features, maintenance4))) {
+                    ICD_ERROR("vkCreateDevice: maintenance4 is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
+                if (nonzero(&f->texelBufferAlignment,
+                            sizeof(*f) - offsetof(VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT, texelBufferAlignment))) {
+                    ICD_ERROR("vkCreateDevice: texel buffer alignment is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
+                const auto* f = reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(s);
+                if (f->robustImageAccess)
+                    robust_image_access_requested = true;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
