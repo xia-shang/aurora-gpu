@@ -112,6 +112,14 @@ struct Kernel {
     uint64_t max_instructions = 50'000'000;
     LaunchConfig launch;
     std::string listing;  // optional human-readable disassembly (diagnostics)
+    // Pipeline-statistics query context for the RTL counter path. When
+    // stats_addr is non-zero SimBackend programs the hardware PipelineStats
+    // unit to accumulate this launch's hardware counters into the packed
+    // result words before returning. stats_kind is 1=compute, 2=vertex,
+    // 3=fragment (0 = no launch-kind contribution).
+    uint64_t pipeline_stats_addr = 0;
+    uint32_t pipeline_stats_mask = 0;
+    uint32_t pipeline_stats_kind = 0;
 };
 
 // Layout of the Aurora Vulkan constant bank.  The SPIR-V compiler emits LDC
@@ -1189,6 +1197,14 @@ struct RasterJob {
     // per-instance vertex record count. Zero means a no-op draw.
     uint32_t instance_count = 1;
     uint32_t instance_stride = 0;
+    // Logical input-assembly vertex/index count for pipeline-statistics
+    // IA_VERTICES accumulation in the RTL assembler (0 falls back to
+    // index_count/vertex_count semantics in the caller).
+    uint32_t input_count = 0;
+    // Pipeline-statistics query result base/mask for the RTL assembler
+    // hardware counter flush (0 disables).
+    uint64_t pipeline_stats_addr = 0;
+    uint32_t pipeline_stats_mask = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid
@@ -1344,6 +1360,12 @@ struct AuroraBackend {
                              std::string* error);
     virtual bool query_end(Memory& memory, uint64_t result_addr,
                            std::string* error);
+    // Core pipeline-statistics query begin: zero the packed result storage
+    // (words consecutive little-endian u64 counters) through the backend's
+    // device path. RefBackend zeroes host device memory; SimBackend drives
+    // the RTL PipelineStats hardware zero command.
+    virtual bool pipeline_stats_begin(Memory& memory, uint64_t result_addr,
+                                      uint32_t words, std::string* error);
     // G6.9c conditional rendering: evaluate the little-endian 32-bit predicate
     // word at `predicate_addr` from device memory. `*run` receives the enable
     // decision (predicate != 0 XOR invert). The default implementation reads

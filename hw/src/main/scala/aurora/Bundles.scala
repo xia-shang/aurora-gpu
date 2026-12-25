@@ -168,6 +168,9 @@ class KernelLaunch(c: AuroraConfig) extends Bundle {
     * context's configured spill window. When set the CU restores the full
     * SIMT checkpoint from memory before executing the same workgroup again. */
   val checkpointRestore = Bool()
+  /** Pipeline-statistics launch kind (0 none, 1 compute, 2 vertex,
+    * 3 fragment) for the hardware CU-launch counter path. */
+  val kind = UInt(2.W)
 }
 
 /** One workgroup's completion.

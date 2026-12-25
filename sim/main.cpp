@@ -63,6 +63,7 @@ static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
 static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
 static constexpr uint16_t REG_ASM_ATTR3_OFF = 0x208c;
 static constexpr uint16_t REG_ASM_ATTR4_OFF = 0x2090;
+static constexpr uint16_t REG_ASM_INPUT_COUNT = 0x2094;
 static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
 static constexpr uint16_t REG_ASM_PRIM_TOTAL = 0x2060;
 static constexpr uint16_t REG_ASM_INDEXED = 0x2064;
@@ -5222,6 +5223,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint32_t asm_depth_clamp = 0;
       uint32_t asm_instance_count = 1;
       uint32_t asm_instance_stride = 0;
+      uint32_t asm_input_count = 0;
       std::string ptag;
       if (ss >> ptag) {
         if (ptag != "P") {
@@ -5260,6 +5262,15 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 (uint32_t)std::strtoul(istride.c_str(), nullptr, 0);
         }
       }
+      ss >> std::ws;
+      if (ss.peek() == 'I') {
+        std::string itag, ival;
+        if (!(ss >> itag >> ival)) {
+          fprintf(stderr, "script %d: bad A I input count\n", lineno);
+          return false;
+        }
+        asm_input_count = (uint32_t)std::strtoul(ival.c_str(), nullptr, 0);
+      }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
       host_write(REG_ASM_IN_STRIDE, (uint32_t)std::strtoul(is.c_str(), nullptr, 0));
@@ -5289,6 +5300,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ASM_DEPTH_CLAMP, asm_depth_clamp);
       host_write(REG_ASM_INSTANCE_COUNT, asm_instance_count);
       host_write(REG_ASM_INSTANCE_STRIDE, asm_instance_stride);
+      host_write(REG_ASM_INPUT_COUNT, asm_input_count);
       host_write(REG_ASM_START, 1);
       uint64_t ta = cycle_count;
       if (!wait_status(REG_ASM_STATUS, 0x2, 0x4, ta, max_cycles, "assemble"))

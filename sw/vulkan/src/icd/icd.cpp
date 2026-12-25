@@ -591,6 +591,11 @@ struct VkPipeline_T {
     aurora::Kernel fragment_kernel;
     aurora::GraphicsInfo vertex_info;
     aurora::GraphicsInfo fragment_info;
+    // Vertex-only graphics pipelines (no fragment shader stage) are a bounded
+    // Vulkan form: the vertex stage executes and pipeline-statistics counters
+    // reflect input assembly/vertex work, but no fragment work or colour
+    // writes occur.
+    bool has_fragment = true;
 };
 
 struct VkPipelineCache_T {
@@ -1015,12 +1020,40 @@ struct VkEvent_T {
     bool device_only = false;
 };
 
-// A query pool is a device-memory array of 64-bit results. Timestamp pools
-// use the RTL CP TIMESTAMP command on the simulator and the host steady clock
-// on the reference backend. Occlusion pools accumulate passed fragments (1x)
-// or passed samples (4x/8x) into the same u64 storage slot: the RTL ROP does a
-// real 64-bit device-memory increment, and SimBackend maps begin/end to CP
-// QUERY_BEGIN/QUERY_END commands. Pipeline-statistics pools remain rejected.
+// Core pipeline-statistics counter bit indices (VK_QUERY_PIPELINE_STATISTIC_*).
+// Each pool slot stores popcount(pipelineStatistics) packed u64 counters in
+// ascending bit order, matching the Vulkan result layout.
+constexpr uint32_t kPipelineStatisticCount = 11;
+constexpr uint32_t kPipelineStatisticAllMask =
+    (1u << kPipelineStatisticCount) - 1u;
+constexpr uint32_t kStatInputAssemblyVertices = 0;
+constexpr uint32_t kStatInputAssemblyPrimitives = 1;
+constexpr uint32_t kStatVertexShaderInvocations = 2;
+constexpr uint32_t kStatGeometryShaderInvocations = 3;
+constexpr uint32_t kStatGeometryShaderPrimitives = 4;
+constexpr uint32_t kStatClippingInvocations = 5;
+constexpr uint32_t kStatClippingPrimitives = 6;
+constexpr uint32_t kStatFragmentShaderInvocations = 7;
+constexpr uint32_t kStatTessControlPatches = 8;
+constexpr uint32_t kStatTessEvaluationInvocations = 9;
+constexpr uint32_t kStatComputeShaderInvocations = 10;
+
+uint32_t pipeline_statistic_words(VkQueryPipelineStatisticFlags flags) {
+    uint32_t n = 0;
+    for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
+        if (flags & (1u << b)) ++n;
+    return n ? n : 1u;
+}
+
+// A query pool is a device-memory array of packed u64 result slots. Timestamp
+// and occlusion pools use one slot per query; pipeline-statistics pools use
+// popcount(pipelineStatistics) packed slots per query. Timestamp pools use the
+// RTL CP TIMESTAMP command on the simulator and the host steady clock on the
+// reference backend. Occlusion pools accumulate passed fragments (1x) or
+// passed samples (4x/8x) into their slot: the RTL ROP does a real 64-bit
+// device-memory increment, and SimBackend maps begin/end to CP QUERY_BEGIN/
+// QUERY_END commands. Pipeline-statistics counters are accumulated by the ICD
+// execution path from the bounded graphics/compute work actually executed.
 // Query availability is tracked per index because submission is synchronous:
 // a query becomes available when its EndQuery executes and remains so until a
 // reset makes it unavailable again.
@@ -1029,20 +1062,24 @@ struct VkQueryPool_T {
     VkDevice_T* device = nullptr;
     VkQueryType type = VK_QUERY_TYPE_TIMESTAMP;
     uint32_t count = 0;
+    uint32_t words = 1;  // u64 slots per query
+    VkQueryPipelineStatisticFlags statistics = 0;
     uint64_t base = 0;  // device address of the result array
     std::vector<uint8_t> available;
 };
 
 // Execution-time query state shared across the commands of one command buffer
-// submission. Vulkan requires only one occlusion query active at a time; the
-// result address is captured at BeginQuery so draws between begin/end update
-// the same device-memory slot.
+// submission. Vulkan requires only one query active at a time; the result
+// address is captured at BeginQuery so draws/dispatches between begin/end
+// update the same query slot. Pipeline-statistics counters accumulate in the
+// per-statistic array and are committed in pool bit order at EndQuery.
 struct QueryExecuteState {
     bool active = false;
     VkQueryPool_T* pool = nullptr;
     uint32_t index = 0;
     uint64_t result_addr = 0;
     VkQueryControlFlags flags = 0;
+    uint64_t stats[kPipelineStatisticCount] = {};
 };
 
 // VkPrivateDataSlot stores an opaque uint64_t per (object, slot).  The slot
@@ -1053,6 +1090,14 @@ struct VkPrivateDataSlot_T {
     VkDevice_T* device = nullptr;
     uint64_t slot_id = 0;
 };
+inline void add_pipeline_statistic(QueryExecuteState* q, uint32_t which,
+                                   uint64_t value) {
+    if (!q || !q->active || !q->pool ||
+        q->pool->type != VK_QUERY_TYPE_PIPELINE_STATISTICS ||
+        which >= kPipelineStatisticCount)
+        return;
+    q->stats[which] += value;
+}
 
 struct VkDevice_T {
     ObjHeader h;
@@ -1102,6 +1147,7 @@ struct VkDevice_T {
     uint64_t next_private_data_slot_id = 1;
     uint32_t private_data_slot_count = 0;
     uint32_t private_data_reserved_slots = 0;
+    bool pipeline_statistics = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null sampled
     // image descriptors.  Released in vkDestroyDevice.
@@ -1276,6 +1322,9 @@ VkPhysicalDevice_T* physical_device() {
         // G6.9b: the occlusion counter is exact (64-bit accumulation), so the
         // precise occlusion-query control flag is supported and advertised.
         f.occlusionQueryPrecise = VK_TRUE;
+        // Core pipeline-statistics queries are implemented with bounded
+        // per-stage counters on both RefBackend and the RTL execution path.
+        f.pipelineStatisticsQuery = VK_TRUE;
         // G6.5: sample-rate shading is supported for 4x/8x MSAA with
         // minSampleShading in (0, 1] (lowest N covered samples, replicated).
         f.sampleRateShading = VK_TRUE;
@@ -2576,6 +2625,7 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_EXT_robustness2", 1},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_EXT_multi_draw", 1},
+    {"VK_EXT_host_query_reset", 1},
     {"VK_KHR_cooperative_matrix", 2},
     // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
     {"VK_EXT_texture_compression_astc_hdr", 1},
@@ -5121,7 +5171,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
 }
 
 VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
-                          std::string* error) {
+                          QueryExecuteState* qstate, std::string* error) {
     if (!cmd.pipeline) {
         *error = "vkCmdDispatch without a bound compute pipeline";
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -5152,6 +5202,14 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
     kernel.launch.block[1] = p->local_size[1];
     kernel.launch.block[2] = p->local_size[2];
     kernel.max_instructions = 100'000'000;
+    if (qstate && qstate->active && qstate->pool &&
+        qstate->pool->type == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        // RTL hardware counter path: the SimBackend programs PipelineStats to
+        // add this dispatch's CU launch invocations to the packed result.
+        kernel.pipeline_stats_addr = qstate->result_addr;
+        kernel.pipeline_stats_mask = qstate->pool->statistics;
+        kernel.pipeline_stats_kind = 1;  // compute
+    }
 
     aurora::DispatchResult r = device->backend->dispatch(kernel, device->memory);
     if (!r.ok) {
@@ -5164,6 +5222,13 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
         *error = buf;
         return VK_ERROR_DEVICE_LOST;
     }
+    // PipelineStatistics COMPUTE_SHADER_INVOCATIONS counts every compute
+    // shader invocation launched by this dispatch (workgroups * local size).
+    const uint64_t invocations =
+        static_cast<uint64_t>(cmd.gx) * cmd.gy * cmd.gz *
+        p->local_size[0] * p->local_size[1] * p->local_size[2];
+    add_pipeline_statistic(qstate, kStatComputeShaderInvocations,
+                           invocations);
     return VK_SUCCESS;
 }
 
@@ -6595,9 +6660,15 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 uint32_t in_stride, uint64_t out_base,
                                 uint32_t out_stride, const uint8_t* push,
                                 uint32_t push_bytes, std::string* error,
-                                uint32_t instance_index = 0) {
+                                uint32_t instance_index = 0,
+                                uint64_t stats_addr = 0,
+                                uint32_t stats_mask = 0,
+                                uint32_t stats_kind = 0) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
+    kernel.pipeline_stats_addr = stats_addr;
+    kernel.pipeline_stats_mask = stats_mask;
+    kernel.pipeline_stats_kind = stats_kind;
     const uint32_t block = kernel.launch.block[0] ? kernel.launch.block[0] : 64;
     kernel.launch.block[0] = block;
     kernel.launch.block[1] = 1;
@@ -7578,6 +7649,38 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
 }
 
 
+// Accumulate bounded core pipeline-statistics counters for one graphics draw.
+// Input-assembly vertices/primitives, vertex-shader invocations and clipping
+// counters are derived from the same validated draw/primitive metadata that
+// feeds both the host and RTL execution paths; the fragment-shader invocation
+// count comes from the rasterizer/glue for the path actually executed. Stages
+// this bounded device does not implement (geometry and tessellation) report
+// zero, matching their disabled feature bits.
+void record_graphics_pipeline_stats(QueryExecuteState* q,
+                                    const VkPipeline_T* p, const Cmd& cmd,
+                                    const DrawInputs& din,
+                                    uint64_t fragment_invocations) {
+    if (!q || !q->active || !q->pool ||
+        q->pool->type != VK_QUERY_TYPE_PIPELINE_STATISTICS)
+        return;
+    const uint64_t input_count =
+        cmd.indexed ? static_cast<uint64_t>(cmd.index_count)
+                    : static_cast<uint64_t>(cmd.vertex_count);
+    const uint64_t instances = static_cast<uint64_t>(cmd.instance_count);
+    const uint64_t vertices = input_count * instances;
+    const uint64_t primitives =
+        static_cast<uint64_t>(din.prim_count) * instances;
+    add_pipeline_statistic(q, kStatInputAssemblyVertices, vertices);
+    add_pipeline_statistic(q, kStatInputAssemblyPrimitives, primitives);
+    add_pipeline_statistic(q, kStatVertexShaderInvocations, vertices);
+    // Clipping counters describe primitive assembly/clipping, which still
+    // runs for a vertex-only pipeline (the fragment stage is simply absent).
+    add_pipeline_statistic(q, kStatClippingInvocations, primitives);
+    add_pipeline_statistic(q, kStatClippingPrimitives, primitives);
+    add_pipeline_statistic(q, kStatFragmentShaderInvocations,
+                           p && p->has_fragment ? fragment_invocations : 0);
+}
+
 // One draw target: either the render-pass framebuffer or the attachments of
 // the active VkRenderingInfo.  Both feed the identical RTL/RefBackend path.
 struct RenderTarget {
@@ -7865,17 +7968,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
-        fi.stage != aurora::GraphicsInfo::Fragment) {
+        (p->has_fragment && fi.stage != aurora::GraphicsInfo::Fragment)) {
         *error = "vkCmdDraw: pipeline stage metadata is missing";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (fi.input_stride < 16 || (fi.input_stride % 16) != 0 || !vi.has_position) {
+    if (!vi.has_position ||
+        (p->has_fragment &&
+         (fi.input_stride < 16 || (fi.input_stride % 16) != 0))) {
         *error = "vkCmdDraw: the RTL graphics backend needs a vertex shader "
                  "writing gl_Position and a 16-byte-aligned fragment input "
                  "record";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (fi.has_frag_depth) {
+    if (p->has_fragment && fi.has_frag_depth) {
         *error = "vkCmdDraw: gl_FragDepth writes are supported on the host "
                  "RefBackend only (the RTL path consumes the interpolated "
                  "clip depth)";
@@ -7887,7 +7992,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     VkResult vr = prepare_draw_inputs(device, cmd, p, &din, error);
     if (vr != VK_SUCCESS) return vr;
     const uint32_t vcount = din.staged_count;
-    if (din.prim_count == 0) return VK_SUCCESS;
+    if (din.prim_count == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     const uint32_t instances = cmd.instance_count;
     const uint32_t total_input_tris = din.prim_count * instances;
     if ((din.prim_count != 0 &&
@@ -7916,6 +8024,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // instance. Each launch stages that instance's per-vertex and
     // per-instance (divisor) attributes and writes its VS records into a
     // contiguous per-instance block at vout.base + i * vpadded * out_stride.
+    const bool stats_query_active =
+        qstate && qstate->active && qstate->pool &&
+        qstate->pool->type == VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    const uint64_t stats_addr = stats_query_active ? qstate->result_addr : 0;
+    const uint32_t stats_mask =
+        stats_query_active ? qstate->pool->statistics : 0;
     ScratchAllocation vin, vout;
     if (in_stride != 0) {
         const size_t vin_bytes =
@@ -7956,7 +8070,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             in_stride, vout.base + static_cast<uint64_t>(inst) *
                                        instance_vout_bytes,
             out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
-            error, cmd.first_instance + inst);
+            error, cmd.first_instance + inst, stats_addr, stats_mask, 0);
         if (vr != VK_SUCCESS) return vr;
     }
     std::vector<uint8_t> vdata(vout_bytes);
@@ -7964,13 +8078,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         *error = "RTL vertex output readback: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-
     // ---- primitive assembly on the RTL: near/far + guard-band clip, ------
     // culling, perspective divide and viewport transform all execute in the
     // PrimitiveAssembler. The host only validates the shader interface here.
     const VkViewport vp = effective_viewport(cmd);
     const VkRect2D sc = effective_scissor(cmd);
-    if (sc.extent.width == 0 || sc.extent.height == 0) return VK_SUCCESS;
+    if (sc.extent.width == 0 || sc.extent.height == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     const bool cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
     const bool cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
     const bool front_ccw =
@@ -8065,7 +8181,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t rop_stride = msaa ? 128u : 64u;
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
-    const uint64_t fs_stride = fi.input_stride;
+    const uint64_t fs_stride = p->has_fragment ? fi.input_stride : 16u;
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
     const bool depth_test_used =
         p->graphics.depth_test_enable || p->graphics.depth_write_enable;
@@ -8140,6 +8256,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.prim_count = din.prim_count;
     rj.instance_count = instances;
     rj.instance_stride = static_cast<uint32_t>(instance_vout_bytes);
+    rj.input_count = cmd.indexed ? cmd.index_count : cmd.vertex_count;
+    rj.pipeline_stats_addr = stats_addr;
+    rj.pipeline_stats_mask = stats_mask;
     rj.indexed = cmd.indexed;
     rj.vertex_base_index = din.base_vertex;
     rj.vertex_offset = cmd.vertex_offset;
@@ -8279,6 +8398,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  " fragments but the staging buffer holds " +
                  std::to_string(frag_cap);
         return VK_ERROR_DEVICE_LOST;
+    }
+    if (!p->has_fragment) {
+        // Vertex-only pipeline: the RTL vertex stage and primitive assembler
+        // ran (their hardware counters were flushed by the raster script),
+        // but no fragment stage or ROP executes.
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
     }
 
     // D32 (and D32S8) compare and write full 32-bit depth words, but the RTL
@@ -8545,6 +8671,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // for) launches no FS and runs no normal ROP.  It still happened, so
         // keep one draw line per raster: the stage accounting in
         // run_graphics_rtl.py and the early-Z counters depend on it.
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         std::fprintf(stderr,
                      "aurora-gfx-rtl: draw %u vertices, %u/%u triangles, "
                      "0 fragments (0 passed), vs=%llu raster=%llu "
@@ -8848,7 +8975,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ++kept_count;
     }
 
-    if (kept_count == 0) return VK_SUCCESS;
+    if (kept_count == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     // Compact the surviving fragment records so the ROP sees exactly them.
     if (!device->memory.write(frag_buf.base, kept.data(),
                               static_cast<size_t>(kept_count) * rop_stride,
@@ -8894,6 +9024,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     sj.out_stride = fout_stride;
     sj.invocations = invocations;
     sj.block = kRtlRasterBlock;
+    sj.fragment.pipeline_stats_addr = stats_addr;
+    sj.fragment.pipeline_stats_mask = stats_mask;
+    sj.fragment.pipeline_stats_kind = 3;  // fragment
     const aurora::DispatchResult shade_result =
         device->backend->shade(sj, device->memory);
     if (!shade_result.ok) {
@@ -9190,6 +9323,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  static_cast<unsigned long long>(ez_hz_l2_tiles),
                  static_cast<unsigned long long>(ez_hz_l2_rejected),
                  static_cast<unsigned long long>(ez_hz_levels));
+    record_graphics_pipeline_stats(qstate, p, cmd, din, kept_count);
     return VK_SUCCESS;
 }
 
@@ -9841,7 +9975,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
-        fi.stage != aurora::GraphicsInfo::Fragment) {
+        (p->has_fragment && fi.stage != aurora::GraphicsInfo::Fragment)) {
         *error = "vkCmdDraw: pipeline stage metadata is missing";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -9849,7 +9983,10 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     DrawInputs din;
     VkResult prep = prepare_draw_inputs(device, cmd, p, &din, error);
     if (prep != VK_SUCCESS) return prep;
-    if (din.prim_count == 0) return VK_SUCCESS;
+    if (din.prim_count == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     const uint32_t vcount = din.staged_count;
     const uint32_t instances = cmd.instance_count;
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
@@ -9911,6 +10048,10 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "vertex output readback: " + err;
         return VK_ERROR_DEVICE_LOST;
+    }
+    if (!p->has_fragment) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
     }
 
     // ---- primitive assembly: expand the topology into a triangle list and
@@ -9979,7 +10120,10 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     // ---- software rasterizer ----
     const VkViewport vp = effective_viewport(cmd);
     const VkRect2D sc = effective_scissor(cmd);
-    if (sc.extent.width == 0 || sc.extent.height == 0) return VK_SUCCESS;
+    if (sc.extent.width == 0 || sc.extent.height == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     aurora::RasterConfig cfg;
     cfg.target_width = target.width;
     cfg.target_height = target.height;
@@ -10495,6 +10639,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_DEVICE_LOST;
         }
     }
+    record_graphics_pipeline_stats(qstate, p, cmd, din, stats.fragments);
     return VK_SUCCESS;
 }
 
@@ -10601,7 +10746,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     }
                     run = &effective;
                 }
-                VkResult r = execute_dispatch(device, *run, error);
+                VkResult r = execute_dispatch(device, *run, &qstate, error);
                 aurora::trace::Args args;
                 args.str("kernel", run->pipeline && !run->pipeline->kernel.name.empty()
                                        ? run->pipeline->kernel.name.c_str()
@@ -11486,43 +11631,73 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                      VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
                 const bool wide =
                     (c.query_result_flags & VK_QUERY_RESULT_64_BIT) != 0;
+                const bool partial =
+                    (c.query_result_flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
                 const uint64_t value_bytes = wide ? 8u : 4u;
-                const uint64_t elem_bytes =
-                    value_bytes + (with_avail ? 4u : 0u);
+                const uint64_t result_bytes =
+                    static_cast<uint64_t>(q->words) * value_bytes;
+                const uint64_t avail_bytes = with_avail ? value_bytes : 0u;
                 for (uint32_t i = 0; i < c.query_count; ++i) {
                     const uint32_t index = c.query_index + i;
                     const bool avail = q->available[index] != 0;
-                    uint64_t value = 0;
-                    if (avail) {
-                        std::string qerr;
-                        if (!device->memory.read(
-                                q->base + static_cast<uint64_t>(index) * 8,
-                                &value, sizeof value, &qerr)) {
-                            *error = "vkCmdCopyQueryPoolResults: " + qerr;
-                            return VK_ERROR_DEVICE_LOST;
-                        }
-                    }
-                    std::vector<uint8_t> elem(
-                        static_cast<size_t>(elem_bytes), 0);
-                    if (wide) {
-                        std::memcpy(elem.data(), &value, 8);
-                    } else {
-                        const uint32_t lo = static_cast<uint32_t>(value);
-                        std::memcpy(elem.data(), &lo, 4);
-                    }
-                    if (with_avail) {
-                        const uint32_t a = avail ? 1u : 0u;
-                        std::memcpy(elem.data() + value_bytes, &a, 4);
-                    }
                     const uint64_t at = dst->device_address +
                                         c.query_dst_offset +
                                         static_cast<uint64_t>(i) *
                                             c.query_stride;
-                    std::string derr;
-                    if (!device->memory.write(at, elem.data(), elem.size(),
-                                              &derr)) {
-                        *error = "vkCmdCopyQueryPoolResults: " + derr;
-                        return VK_ERROR_DEVICE_LOST;
+                    if (avail || partial) {
+                        std::vector<uint8_t> results(
+                            static_cast<size_t>(result_bytes), 0);
+                        if (avail) {
+                            for (uint32_t w = 0; w < q->words; ++w) {
+                                uint64_t value = 0;
+                                std::string qerr;
+                                const uint64_t src =
+                                    q->base +
+                                    (static_cast<uint64_t>(index) * q->words +
+                                     w) *
+                                        8ull;
+                                if (!device->memory.read(src, &value,
+                                                         sizeof value, &qerr)) {
+                                    *error = "vkCmdCopyQueryPoolResults: " +
+                                             qerr;
+                                    return VK_ERROR_DEVICE_LOST;
+                                }
+                                uint8_t* out =
+                                    results.data() +
+                                    static_cast<size_t>(w) * value_bytes;
+                                if (wide) {
+                                    std::memcpy(out, &value, 8);
+                                } else {
+                                    const uint32_t lo =
+                                        static_cast<uint32_t>(value);
+                                    std::memcpy(out, &lo, 4);
+                                }
+                            }
+                        }
+                        std::string derr;
+                        if (!device->memory.write(at, results.data(),
+                                                  results.size(), &derr)) {
+                            *error = "vkCmdCopyQueryPoolResults: " + derr;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                    }
+                    if (with_avail) {
+                        std::vector<uint8_t> ab(
+                            static_cast<size_t>(avail_bytes), 0);
+                        if (wide) {
+                            const uint64_t a = avail ? 1ull : 0ull;
+                            std::memcpy(ab.data(), &a, 8);
+                        } else {
+                            const uint32_t a = avail ? 1u : 0u;
+                            std::memcpy(ab.data(), &a, 4);
+                        }
+                        std::string derr;
+                        if (!device->memory.write(at + result_bytes,
+                                                  ab.data(), ab.size(),
+                                                  &derr)) {
+                            *error = "vkCmdCopyQueryPoolResults: " + derr;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
                     }
                 }
                 break;
@@ -11536,24 +11711,37 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "before submission";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (q->type != VK_QUERY_TYPE_OCCLUSION ||
+                if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
+                     q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
                     c.query_index >= q->count) {
-                    *error = "vkCmdBeginQuery: invalid occlusion query";
+                    *error = "vkCmdBeginQuery: invalid occlusion or "
+                             "pipeline-statistics query";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (qstate.active) {
-                    *error = "vkCmdBeginQuery: another occlusion query is "
-                             "already active";
+                    *error = "vkCmdBeginQuery: another query is already "
+                             "active";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 const uint64_t addr =
-                    q->base + static_cast<uint64_t>(c.query_index) * 8;
+                    q->base +
+                    static_cast<uint64_t>(c.query_index) * q->words * 8ull;
                 std::string qerr;
-                if (!device->backend->query_begin(device->memory, addr,
-                                                  &qerr)) {
-                    *error = "vkCmdBeginQuery: " + qerr;
-                    return VK_ERROR_DEVICE_LOST;
+                if (q->type == VK_QUERY_TYPE_OCCLUSION) {
+                    if (!device->backend->query_begin(device->memory, addr,
+                                                      &qerr)) {
+                        *error = "vkCmdBeginQuery: " + qerr;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                } else {
+                    if (!device->backend->pipeline_stats_begin(
+                            device->memory, addr, q->words, &qerr)) {
+                        *error = "vkCmdBeginQuery: " + qerr;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
                 }
+                for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
+                    qstate.stats[b] = 0;
                 q->available[c.query_index] = 0;
                 qstate.active = true;
                 qstate.pool = q;
@@ -11573,23 +11761,47 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "before submission";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (q->type != VK_QUERY_TYPE_OCCLUSION ||
+                if ((q->type != VK_QUERY_TYPE_OCCLUSION &&
+                     q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) ||
                     c.query_index >= q->count) {
-                    *error = "vkCmdEndQuery: invalid occlusion query";
+                    *error = "vkCmdEndQuery: invalid occlusion or "
+                             "pipeline-statistics query";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (!qstate.active || qstate.pool != q ||
                     qstate.index != c.query_index) {
-                    *error = "vkCmdEndQuery: no matching active occlusion "
-                             "query";
+                    *error = "vkCmdEndQuery: no matching active query";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 std::string qerr;
-                if (!device->backend->query_end(device->memory,
-                                                qstate.result_addr, &qerr)) {
-                    *error = "vkCmdEndQuery: " + qerr;
-                    return VK_ERROR_DEVICE_LOST;
+                if (q->type == VK_QUERY_TYPE_OCCLUSION) {
+                    if (!device->backend->query_end(
+                            device->memory, qstate.result_addr, &qerr)) {
+                        *error = "vkCmdEndQuery: " + qerr;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                } else if (!device->backend->rtl_graphics()) {
+                    // Host RefBackend: commit the bounded counters computed
+                    // by the ICD execution path into packed pool order. The
+                    // RTL backends already added each stage's hardware
+                    // counters to the result memory through PipelineStats.
+                    uint32_t slot = 0;
+                    for (uint32_t b = 0; b < kPipelineStatisticCount; ++b) {
+                        if (!(q->statistics & (1u << b))) continue;
+                        const uint64_t value = qstate.stats[b];
+                        const uint64_t at =
+                            qstate.result_addr +
+                            static_cast<uint64_t>(slot) * 8ull;
+                        if (!device->memory.write(at, &value, sizeof value,
+                                                  &qerr)) {
+                            *error = "vkCmdEndQuery: " + qerr;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                        ++slot;
+                    }
                 }
+                for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
+                    qstate.stats[b] = 0;
                 q->available[c.query_index] = 1;
                 qstate.active = false;
                 qstate.pool = nullptr;
@@ -11621,11 +11833,15 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 std::string err;
                 if (count) {
-                    std::vector<uint64_t> zero(count, 0);
-                    if (!device->memory.write(q->base + first * 8ull,
-                                              zero.data(),
-                                              zero.size() * sizeof(uint64_t),
-                                              &err)) {
+                    const uint64_t slots =
+                        static_cast<uint64_t>(count) * q->words;
+                    std::vector<uint64_t> zero(
+                        static_cast<size_t>(slots), 0);
+                    if (!device->memory.write(
+                            q->base + static_cast<uint64_t>(first) * q->words *
+                                          8ull,
+                            zero.data(), zero.size() * sizeof(uint64_t),
+                            &err)) {
                         *error = "vkCmdResetQueryPool: " + err;
                         return VK_ERROR_DEVICE_LOST;
                     }
@@ -12368,6 +12584,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // bit must match the extension enumeration.
                 f->drawIndirectCount = VK_TRUE;
                 f->timelineSemaphore = VK_TRUE;
+                f->hostQueryReset = VK_TRUE;
                 f->shaderFloat16 = VK_TRUE;
                 f->shaderInt8 = VK_TRUE;
                 f->storageBuffer8BitAccess = VK_TRUE;
@@ -12662,6 +12879,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceHostQueryResetFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+                // vkResetQueryPool is implemented for the bounded query pools
+                // and is also core Vulkan 1.2 host query reset.
                 f->hostQueryReset = VK_TRUE;
                 break;
             }
@@ -13395,17 +13614,20 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool null_requested = false;
     bool inherited_conditional_requested = false;
     bool bda_requested = false;
+    bool pipeline_stats_requested = false;
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
         robust_requested = f.robustBufferAccess == VK_TRUE;
+        pipeline_stats_requested = f.pipelineStatisticsQuery == VK_TRUE;
         // The optional core features that are executed: dynamic indexing of
-        // buffer/image descriptor arrays, robust buffer access and precise
-        // occlusion queries.
+        // buffer/image descriptor arrays, robust buffer access, precise
+        // occlusion queries and pipeline-statistics queries.
         f.robustBufferAccess = VK_FALSE;
         f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
         f.shaderSampledImageArrayDynamicIndexing = VK_FALSE;
         f.shaderStorageImageArrayDynamicIndexing = VK_FALSE;
         f.occlusionQueryPrecise = VK_FALSE;
+        f.pipelineStatisticsQuery = VK_FALSE;
         f.sampleRateShading = VK_FALSE;
         f.shaderInt64 = VK_FALSE;
         f.shaderInt16 = VK_FALSE;
@@ -13449,6 +13671,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceFeatures allowed_features = f2->features;
                 robust_requested =
                     allowed_features.robustBufferAccess == VK_TRUE;
+                pipeline_stats_requested =
+                    allowed_features.pipelineStatisticsQuery == VK_TRUE;
                 allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
                     VK_FALSE;
@@ -13457,6 +13681,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderStorageImageArrayDynamicIndexing =
                     VK_FALSE;
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
+                allowed_features.pipelineStatisticsQuery = VK_FALSE;
                 allowed_features.sampleRateShading = VK_FALSE;
                 allowed_features.shaderInt64 = VK_FALSE;
                 allowed_features.shaderInt16 = VK_FALSE;
@@ -13499,6 +13724,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceVulkan12Features allowed{};
                 allowed.drawIndirectCount = VK_TRUE;
                 allowed.timelineSemaphore = VK_TRUE;
+                allowed.hostQueryReset = VK_TRUE;
                 if (f->timelineSemaphore) timeline_enabled = true;
                 allowed.shaderFloat16 = VK_TRUE;
                 allowed.shaderInt8 = VK_TRUE;
@@ -13989,6 +14215,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->inline_uniform_block = inline_uniform_block_requested;
     dev->descriptor_binding_inline_uniform_block_update_after_bind =
         inline_block_uab_requested;
+    dev->pipeline_statistics = pipeline_stats_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -18839,9 +19066,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 break;
             continue;
         }
-        if (ci.stageCount != 2 || !ci.pStages) {
-            ICD_ERROR("vkCreateGraphicsPipelines: exactly a vertex and a "
-                      "fragment stage are required (got %u)",
+        if ((ci.stageCount != 1 && ci.stageCount != 2) || !ci.pStages) {
+            ICD_ERROR("vkCreateGraphicsPipelines: one vertex stage plus an "
+                      "optional fragment stage are required (got %u stages)",
                       ci.stageCount);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -19104,9 +19331,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (!vs || !fs) {
-            ICD_ERROR("vkCreateGraphicsPipelines: a vertex and a fragment "
-                      "stage are required");
+        const bool has_fragment = fs != nullptr;
+        if (!vs || (ci.stageCount == 2 && !fs)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: a vertex stage is required "
+                      "and a two-stage pipeline needs a fragment stage");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
@@ -19117,7 +19345,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             if (!st->pName || st->pName[0] == '\0') return false;
             return true;
         };
-        if (!module_ok(vs) || !module_ok(fs)) {
+        if (!module_ok(vs) || (has_fragment && !module_ok(fs))) {
             ICD_ERROR("vkCreateGraphicsPipelines: invalid shader module or "
                       "missing entry point");
             overall = VK_ERROR_INITIALIZATION_FAILED;
@@ -19949,7 +20177,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             cba = cbs.pAttachments[0];
-        } else if (ci.pColorBlendState) {
+        } else if (ci.pColorBlendState && subpass_declared_colors > 0) {
+            // A subpass with zero declared colour attachments ignores colour
+            // blend state (spec: colour blend state applies only when the
+            // pipeline has colour attachments); a declared-but-UNUSED slot
+            // keeps the attachmentCount/logicOp validation.
             const VkPipelineColorBlendStateCreateInfo* ps =
                 ci.pColorBlendState;
             if (ps->logicOpEnable != VK_FALSE ||
@@ -19995,11 +20227,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             return true;
         };
         aurora::CompileResult vcr, fcr;
-        if (!compile_stage(vs, &vcr) || !compile_stage(fs, &fcr)) {
+        if (!compile_stage(vs, &vcr)) {
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (vcr.uses_bda || fcr.uses_bda) {
+        if (has_fragment && !compile_stage(fs, &fcr)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (vcr.uses_bda || (has_fragment && fcr.uses_bda)) {
             if (!d->buffer_device_address) {
                 ICD_ERROR("graphics pipeline rejected: PhysicalStorageBuffer "
                           "requires the bufferDeviceAddress feature to be "
@@ -20018,7 +20254,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        if (fcr.graphics.stage != aurora::GraphicsInfo::Fragment) {
+        if (has_fragment &&
+            fcr.graphics.stage != aurora::GraphicsInfo::Fragment) {
             ICD_ERROR("vkCreateGraphicsPipelines: fragment stage module is not "
                       "a Fragment SPIR-V entry point");
             overall = VK_ERROR_INITIALIZATION_FAILED;
@@ -20044,14 +20281,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         // Every fragment varying must be written by the vertex stage.
         bool varyings_ok = true;
-        for (uint32_t loc : fcr.graphics.input_locations) {
-            if (std::find(vcr.graphics.output_locations.begin(),
-                          vcr.graphics.output_locations.end(),
-                          loc) == vcr.graphics.output_locations.end()) {
-                ICD_ERROR("vkCreateGraphicsPipelines: fragment input location "
-                          "%u is not written by the vertex stage",
-                          loc);
-                varyings_ok = false;
+        if (has_fragment) {
+            for (uint32_t loc : fcr.graphics.input_locations) {
+                if (std::find(vcr.graphics.output_locations.begin(),
+                              vcr.graphics.output_locations.end(),
+                              loc) == vcr.graphics.output_locations.end()) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: fragment input "
+                              "location %u is not written by the vertex stage",
+                              loc);
+                    varyings_ok = false;
+                }
             }
         }
         if (!varyings_ok) {
@@ -20096,6 +20335,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->dynamic_depth_format = pipeline_depth_format;
         p->dynamic_stencil_format = pipeline_stencil_format;
         p->dynamic_samples = pipeline_samples;
+        p->has_fragment = has_fragment;
         p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
                                     vis.pVertexBindingDescriptions +
                                         vis.vertexBindingDescriptionCount);
@@ -20220,9 +20460,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             k->max_instructions = 100'000'000;
         };
         fill_kernel(&p->vertex_kernel, vcr);
-        fill_kernel(&p->fragment_kernel, fcr);
+        if (has_fragment) fill_kernel(&p->fragment_kernel, fcr);
         p->vertex_info = vcr.graphics;
-        p->fragment_info = fcr.graphics;
+        if (has_fragment) p->fragment_info = fcr.graphics;
         // Descriptor bindings used by either stage (the ICD fills the same
         // constant-bank slots for both stage launches).  If both stages
         // declare the same binding, keep the larger shader-visible array
@@ -20239,7 +20479,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             p->used_bindings.push_back(b);
         };
         for (const aurora::BindingSlot& b : vcr.bindings) add_binding(b);
-        for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
+        if (has_fragment)
+            for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
         std::string binding_error;
         if (!validate_used_binding_kinds(layout, p->used_bindings,
                                          &binding_error)) {
@@ -20989,7 +21230,7 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cb->active_query_pool) {
-        ICD_ERROR("vkEndCommandBuffer: an occlusion query is still active");
+        ICD_ERROR("vkEndCommandBuffer: a query is still active");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cb->active_conditional) {
@@ -27043,12 +27284,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
         ICD_ERROR("vkCreateQueryPool: bad sType or unsupported pNext");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateQueryPool: unsupported flags 0x%x",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     if (pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP &&
-        pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION) {
+        pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION &&
+        pCreateInfo->queryType != VK_QUERY_TYPE_PIPELINE_STATISTICS) {
         ICD_ERROR("vkCreateQueryPool: query type %d is not implemented; only "
-                  "VK_QUERY_TYPE_TIMESTAMP and VK_QUERY_TYPE_OCCLUSION are "
-                  "bounded by implemented counters (pipeline-statistics "
-                  "pools are rejected)",
+                  "timestamp, occlusion and pipeline-statistics pools are "
+                  "supported",
                   static_cast<int>(pCreateInfo->queryType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -27056,12 +27303,38 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
         ICD_ERROR("vkCreateQueryPool: queryCount must be non-zero");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->pipelineStatistics != 0) {
-        ICD_ERROR("vkCreateQueryPool: pipelineStatistics are not supported");
+    const VkQueryPipelineStatisticFlags stats = pCreateInfo->pipelineStatistics;
+    if (pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        if (!d->pipeline_statistics) {
+            ICD_ERROR("vkCreateQueryPool: a pipeline-statistics pool requires "
+                      "the core pipelineStatisticsQuery feature to be enabled "
+                      "at device creation");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (stats == 0) {
+            ICD_ERROR("vkCreateQueryPool: pipelineStatistics must enable at "
+                      "least one statistic for a pipeline-statistics pool");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((stats & ~static_cast<VkQueryPipelineStatisticFlags>(
+                         kPipelineStatisticAllMask)) != 0) {
+            ICD_ERROR("vkCreateQueryPool: unsupported pipelineStatistics "
+                      "flags 0x%x (supported mask 0x%x)",
+                      static_cast<unsigned>(stats),
+                      static_cast<unsigned>(kPipelineStatisticAllMask));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    } else if (stats != 0) {
+        ICD_ERROR("vkCreateQueryPool: pipelineStatistics must be zero for "
+                  "timestamp and occlusion query pools");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
-    const uint64_t bytes = static_cast<uint64_t>(pCreateInfo->queryCount) * 8ull;
+    const uint32_t words =
+        pCreateInfo->queryType == VK_QUERY_TYPE_PIPELINE_STATISTICS
+            ? pipeline_statistic_words(stats)
+            : 1u;
+    const uint64_t bytes = static_cast<uint64_t>(pCreateInfo->queryCount) *
+                           static_cast<uint64_t>(words) * 8ull;
     if (bytes > kHeapSize) {
         ICD_ERROR("vkCreateQueryPool: query pool is too large");
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -27078,6 +27351,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
     q->device = d;
     q->type = pCreateInfo->queryType;
     q->count = pCreateInfo->queryCount;
+    q->words = words;
+    q->statistics = stats;
     q->base = base;
     q->available.assign(q->count, 0);
     *pQueryPool = reinterpret_cast<VkQueryPool>(q);
@@ -27126,11 +27401,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
     // the RTL image for subsequent commands, so the device-visible reset is
     // coherent on both backends.
     std::string err;
-    std::vector<uint64_t> zero(queryCount, 0);
-    if (queryCount &&
-        !q->device->memory.write(q->base + static_cast<uint64_t>(firstQuery) * 8,
-                                 zero.data(), zero.size() * sizeof(uint64_t),
-                                 &err)) {
+    const uint64_t slots =
+        static_cast<uint64_t>(queryCount) * static_cast<uint64_t>(q->words);
+    std::vector<uint64_t> zero(static_cast<size_t>(slots), 0);
+    if (slots &&
+        !q->device->memory.write(
+            q->base + static_cast<uint64_t>(firstQuery) * q->words * 8ull,
+            zero.data(), zero.size() * sizeof(uint64_t), &err)) {
         ICD_ERROR("vkResetQueryPool: %s", err.c_str());
         return;
     }
@@ -27155,22 +27432,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
     }
     if (queryCount == 0) return VK_SUCCESS;
     if (!pData) return VK_ERROR_INITIALIZATION_FAILED;
+    // Spec query result layout: each query is its packed 32/64-bit values
+    // followed optionally by a same-width availability value; the element
+    // stride applies only between queries (single-query stride may be zero).
     const bool with_availability =
         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
     const bool wide = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+    const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
+    const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
     const size_t value_bytes = wide ? 8u : 4u;
-    const size_t elem_bytes = value_bytes + (with_availability ? 4u : 0u);
-    if (stride < elem_bytes) {
+    const size_t result_bytes =
+        static_cast<size_t>(q->words) * value_bytes;
+    const size_t avail_bytes = with_availability ? value_bytes : 0u;
+    const size_t elem_bytes = result_bytes + avail_bytes;
+    if (queryCount > 1 && stride < elem_bytes) {
         ICD_ERROR("vkGetQueryPoolResults: stride %llu is smaller than the "
                   "%zu-byte result element",
                   static_cast<unsigned long long>(stride), elem_bytes);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (queryCount > 0 &&
-        dataSize < stride * (queryCount - 1) + elem_bytes) {
+    if (dataSize < stride * (queryCount - 1) + elem_bytes) {
         ICD_ERROR("vkGetQueryPoolResults: dataSize %zu is too small for %u "
-                  "queries at stride %llu",
-                  dataSize, queryCount, static_cast<unsigned long long>(stride));
+                  "queries at stride %llu (element %zu bytes)",
+                  dataSize, queryCount,
+                  static_cast<unsigned long long>(stride), elem_bytes);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (flags & ~(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
@@ -27180,7 +27465,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
                   static_cast<unsigned>(flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
     bool any_available = false;
     bool all_available = true;
     for (uint32_t i = 0; i < queryCount; ++i) {
@@ -27190,53 +27474,59 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
         const bool avail = q->available[index] != 0;
         any_available = any_available || avail;
         all_available = all_available && avail;
-        if (avail) {
-            uint64_t value = 0;
+        // If WAIT and PARTIAL are both clear, result values for unavailable
+        // queries are not written; availability is still returned if asked.
+        const bool write_values = avail || partial;
+        uint64_t values[kPipelineStatisticCount] = {};
+        if (write_values && avail) {
             std::string err;
-            if (!q->device->memory.read(q->base + static_cast<uint64_t>(index) * 8,
-                                        &value, sizeof value, &err)) {
-                ICD_ERROR("vkGetQueryPoolResults: %s", err.c_str());
-                return VK_ERROR_DEVICE_LOST;
+            for (uint32_t w = 0; w < q->words; ++w) {
+                const uint64_t at =
+                    q->base + (static_cast<uint64_t>(index) * q->words + w) *
+                                  8ull;
+                if (!q->device->memory.read(at, &values[w], sizeof values[w],
+                                            &err)) {
+                    ICD_ERROR("vkGetQueryPoolResults: %s", err.c_str());
+                    return VK_ERROR_DEVICE_LOST;
+                }
             }
+        } else if (write_values) {
+            // PARTIAL on an unavailable query returns a well-defined
+            // intermediate value (zero counters in the bounded synchronous
+            // implementation) without exposing stale pool storage.
+        }
+        if (write_values) {
+            for (uint32_t w = 0; w < q->words; ++w) {
+                uint8_t* dst = out + static_cast<size_t>(w) * value_bytes;
+                if (wide) {
+                    std::memcpy(dst, &values[w], 8);
+                } else {
+                    const uint32_t lo = static_cast<uint32_t>(values[w]);
+                    std::memcpy(dst, &lo, 4);
+                }
+            }
+        }
+        if (with_availability) {
+            const uint64_t a = avail ? 1ull : 0ull;
+            uint8_t* dst = out + result_bytes;
             if (wide) {
-                std::memcpy(out, &value, 8);
+                std::memcpy(dst, &a, 8);
             } else {
-                const uint32_t lo = static_cast<uint32_t>(value);
-                std::memcpy(out, &lo, 4);
-            }
-            if (with_availability) {
-                const uint32_t a = 1u;
-                std::memcpy(out + value_bytes, &a, 4);
-            }
-        } else {
-            // Spec: result values of unavailable queries are not written
-            // unless PARTIAL is set; availability is always written when
-            // requested.
-            if (partial) {
-                uint64_t zero = 0;
-                if (wide)
-                    std::memcpy(out, &zero, 8);
-                else
-                    std::memcpy(out, &zero, 4);
-            }
-            if (with_availability) {
-                const uint32_t a = 0u;
-                std::memcpy(out + value_bytes, &a, 4);
+                const uint32_t lo = static_cast<uint32_t>(a);
+                std::memcpy(dst, &lo, 4);
             }
         }
     }
-    if (!all_available) {
-        if (flags & VK_QUERY_RESULT_WAIT_BIT) {
-            // Submission is synchronous, so an unwritten query can only mean
-            // the writer has not been submitted yet.  Report it instead of
-            // blocking forever (the same policy as vkWaitForFences).
-            ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
-                     "yet written; returning VK_NOT_READY");
-        }
-        if (partial) return any_available ? VK_SUCCESS : VK_NOT_READY;
-        return VK_NOT_READY;
+    if (all_available) return VK_SUCCESS;
+    if (partial) return any_available ? VK_SUCCESS : VK_NOT_READY;
+    if (wait) {
+        // Submission is synchronous, so an unwritten query can only mean the
+        // writer has not been submitted yet. Report it instead of blocking
+        // forever (the same policy as vkWaitForFences).
+        ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
+                 "yet written; returning VK_NOT_READY");
     }
-    return VK_SUCCESS;
+    return VK_NOT_READY;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
@@ -27321,11 +27611,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
     commandBuffer->cmds.push_back(std::move(c));
 }
 
-// G6.9b occlusion queries. Only occlusion pools can be begun/ended; timestamp
-// pools use vkCmdWriteTimestamp and pipeline-statistics pools remain rejected
-// at creation. Begin/end may be recorded inside a render pass/dynamic
-// rendering or outside, but a query cannot span that boundary, be nested, or
-// overlap another active query.
+// G6.9b occlusion and core pipeline-statistics queries. Only occlusion and
+// pipeline-statistics pools can be begun/ended; timestamp pools use
+// vkCmdWriteTimestamp. Begin/end may be recorded inside a render
+// pass/dynamic rendering or outside, but a query cannot span that boundary,
+// be nested, or overlap another active query.
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
     VkQueryControlFlags flags) {
@@ -27336,10 +27626,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
         ICD_ERROR("vkCmdBeginQuery: invalid query pool");
         return;
     }
-    if (q->type != VK_QUERY_TYPE_OCCLUSION) {
-        ICD_ERROR("vkCmdBeginQuery: query type %d is not an occlusion pool "
-                  "(timestamp queries use vkCmdWriteTimestamp; pipeline "
-                  "statistics are rejected)",
+    if (q->type != VK_QUERY_TYPE_OCCLUSION &&
+        q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        ICD_ERROR("vkCmdBeginQuery: query type %d is not an occlusion or "
+                  "pipeline-statistics pool (timestamp queries use "
+                  "vkCmdWriteTimestamp)",
                   static_cast<int>(q->type));
         return;
     }
@@ -27383,8 +27674,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
         ICD_ERROR("vkCmdEndQuery: invalid query pool");
         return;
     }
-    if (q->type != VK_QUERY_TYPE_OCCLUSION) {
-        ICD_ERROR("vkCmdEndQuery: query type %d is not an occlusion pool",
+    if (q->type != VK_QUERY_TYPE_OCCLUSION &&
+        q->type != VK_QUERY_TYPE_PIPELINE_STATISTICS) {
+        ICD_ERROR("vkCmdEndQuery: query type %d is not an occlusion or "
+                  "pipeline-statistics pool",
                   static_cast<int>(q->type));
         return;
     }
@@ -27572,8 +27865,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
     const bool with_avail =
         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
     const uint64_t value_bytes = wide ? 8u : 4u;
-    const uint64_t elem_bytes = value_bytes + (with_avail ? 4u : 0u);
-    if (queryCount > 0 && stride < elem_bytes) {
+    const uint64_t result_bytes =
+        static_cast<uint64_t>(q->words) * value_bytes;
+    const uint64_t avail_bytes = with_avail ? value_bytes : 0u;
+    const uint64_t elem_bytes = result_bytes + avail_bytes;
+    if (queryCount > 1 && stride < elem_bytes) {
         ICD_ERROR("vkCmdCopyQueryPoolResults: stride %llu is smaller than the "
                   "%llu-byte result element",
                   static_cast<unsigned long long>(stride),

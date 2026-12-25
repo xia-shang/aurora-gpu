@@ -408,8 +408,10 @@ QueryResult read_query(GfxContext& ctx, VkQueryPool pool, uint32_t index) {
     VkResult res = vkGetQueryPoolResults(
         ctx.device, pool, index, 1, sizeof r, &r, sizeof r,
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    EXPECT(res == VK_SUCCESS || res == VK_NOT_READY,
-           "vkGetQueryPoolResults succeeds or reports unavailable");
+    // With WITH_AVAILABILITY and no WAIT/PARTIAL, an unavailable query still
+    // writes availability (0) and returns VK_NOT_READY per the spec.
+    EXPECT(res == (r.available ? VK_SUCCESS : VK_NOT_READY),
+           "vkGetQueryPoolResults availability result matches spec");
     return r;
 }
 
@@ -484,7 +486,7 @@ bool test_validation(GfxContext& ctx) {
     VkQueryPool bad_pool = VK_NULL_HANDLE;
     EXPECT(vkCreateQueryPool(ctx.device, &bad, nullptr, &bad_pool) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
-           "pipeline-statistics pool still rejected");
+           "pipeline-statistics pool requires enabled feature bit");
 
     VkQueryPool pool = VK_NULL_HANDLE;
     if (!make_occlusion_pool(ctx, 8, &pool)) return false;

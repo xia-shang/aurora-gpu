@@ -265,6 +265,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.launch.bits.blockZ := Mux(phase === pFs, 1.U(10.W), reqReg.blockZ)
   io.launch.bits.entryPc := Mux(phase === pFs, reqReg.fsEntryPc, reqReg.entryPc)
   io.launch.bits.checkpointRestore := ckptRestoreLaunch && phase === pDispatch
+  io.launch.bits.kind := Mux(phase === pDispatch, 1.U,
+    Mux(phase === pVs, 2.U, 3.U))
 
   io.wgDone.ready := state === sWait
 

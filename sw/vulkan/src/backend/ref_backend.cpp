@@ -3574,6 +3574,17 @@ bool AuroraBackend::query_end(Memory&, uint64_t, std::string*) {
     return true;
 }
 
+bool AuroraBackend::pipeline_stats_begin(Memory& memory, uint64_t result_addr,
+                                         uint32_t words, std::string* error) {
+    for (uint32_t i = 0; i < words; ++i) {
+        const uint64_t zero = 0;
+        if (!memory.write(result_addr + static_cast<uint64_t>(i) * 8ull,
+                          &zero, sizeof zero, error))
+            return false;
+    }
+    return true;
+}
+
 bool AuroraBackend::conditional_begin(Memory& memory, uint64_t predicate_addr,
                                       bool invert, bool* run,
                                       std::string* error) {

@@ -38,6 +38,17 @@ class TestHostMmioWindows(unittest.TestCase):
     def window(self, lo, hi):
         return range(self.regs[lo], self.regs[hi])
 
+    def test_pipeline_stats_window_closure(self):
+        self.assertEqual(self.regs["PS_BASE"], self.regs["PS_ADDR"])
+        win = range(self.regs["PS_BASE"], self.regs["PS_END"])
+        for name, addr in self.regs.items():
+            if name in ("PS_BASE", "PS_END"):
+                continue
+            if addr in win:
+                self.assertTrue(name.startswith("PS_"),
+                                f"{name} overlaps the pipeline-statistics window")
+        self.assertEqual(self.regs["PS_END"] - self.regs["PS_BASE"], 0x18)
+
     def test_registers_present(self):
         for name in (
             "L2_SLICE_BASE", "L2_SLICE_STRIDE", "L2_SLICE_END",
@@ -121,6 +132,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3",
             "ROP_RESOLVE_BASE1", "ROP_RESOLVE_BASE3", "ROP_QUERY_ADDR",
             "ROP_QUERY_LAST", "ROP_RESOLVE_DEPTH_MODE",
+            "PS_BASE", "PS_ADDR", "PS_MASK", "PS_KIND", "PS_CMD",
+            "PS_ZERO_WORDS", "PS_STATUS", "PS_END",
             "ROP_RESOLVE_STENCIL_MODE", "ROP_RESOLVE_DEPTH_BASE",
             "ROP_RESOLVE_STENCIL_BASE", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
             "RASTER_PRIMKIND", "RASTER_POINTSIZE", "RASTER_LINEWIDTH",

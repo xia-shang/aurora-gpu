@@ -460,7 +460,8 @@ QueryResult read_query(Ctx& ctx, VkQueryPool pool, uint32_t index) {
     VkResult res = vkGetQueryPoolResults(
         ctx.device, pool, index, 1, sizeof r, &r, sizeof r,
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    EXPECT(res == VK_SUCCESS, "vkGetQueryPoolResults succeeds");
+    EXPECT(res == (r.available ? VK_SUCCESS : VK_NOT_READY),
+           "vkGetQueryPoolResults availability result matches spec");
     return r;
 }
 

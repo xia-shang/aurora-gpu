@@ -1325,6 +1325,17 @@ add_dependencies(test_multi_subpass shader_depth_tri_vert
   shader_subpass_masked_frag)
 add_test(NAME multi_subpass_host COMMAND test_multi_subpass)
 
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/stats_nop.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/stats_nop.comp"
+          -o "${DEMO_SPV_DIR}/stats_nop.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/stats_nop.comp"
+  COMMENT "glslangValidator stats_nop.comp"
+  VERBATIM)
+add_custom_target(shader_stats_nop ALL
+  DEPENDS "${DEMO_SPV_DIR}/stats_nop.spv")
+
 add_executable(test_occlusion tests/test_occlusion.cpp)
 target_include_directories(test_occlusion PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_occlusion PRIVATE vulkan_aurora)
@@ -1333,6 +1344,20 @@ target_compile_definitions(test_occlusion PRIVATE
 add_dependencies(test_occlusion shader_depth_tri_vert shader_depth_tri_frag
   shader_occ_discard_frag)
 add_test(NAME occlusion_host COMMAND test_occlusion)
+
+# Core pipeline-statistics queries: feature/device enablement and pool flag
+# validation, compute plus graphics counter values, packed multi-counter
+# result layout, 32/64-bit get/copy, availability/WAIT/PARTIAL/reset and
+# begin/end negative matrix on RefBackend.
+add_executable(test_pipeline_statistics tests/test_pipeline_statistics.cpp)
+target_include_directories(test_pipeline_statistics PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_pipeline_statistics PRIVATE vulkan_aurora)
+target_compile_definitions(test_pipeline_statistics PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_pipeline_statistics shader_stats_nop
+  shader_depth_tri_vert shader_depth_tri_frag)
+add_test(NAME pipeline_statistics_host COMMAND test_pipeline_statistics)
 
 # G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit
 # device-memory predicate, inverted flag, occlusion-query gating and compute
@@ -3384,6 +3409,28 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Core pipeline-statistics queries on the RTL SimBackend: hardware
+  # PipelineStats zero/add result-memory writes driven by CU launches,
+  # PrimitiveAssembler IA/clipping counters and the CP/raster path.
+  add_test(NAME pipeline_statistics_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_pipeline_statistics>")
+  set_tests_properties(pipeline_statistics_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Directed hardware PipelineStats test: CP DISPATCH -> CU launch counter
+  # add into packed result memory and hardware zero command. Skips (77)
+  # without the simulator.
+  add_test(NAME pipeline_stats_hw_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/run_pipeline_stats_rtl.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(pipeline_stats_hw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
   # G6.9g render-pass secondary command buffers: inline-vs-secondary and
   # RefBackend-vs-RTL byte-exact colour/depth/resolve dumps plus the
   # validation matrix; skips (77) without AURORA_SIM.

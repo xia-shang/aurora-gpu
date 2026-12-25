@@ -1015,8 +1015,8 @@ QueryResult64 read_query64(GfxContext& ctx, VkQueryPool pool, uint32_t query) {
     VkResult res = vkGetQueryPoolResults(
         ctx.device, pool, query, 1, sizeof r, &r, sizeof r,
         VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
-    EXPECT(res == VK_SUCCESS || res == VK_NOT_READY,
-           "vkGetQueryPoolResults returned success or unavailable");
+    EXPECT(res == (r.available ? VK_SUCCESS : VK_NOT_READY),
+           "vkGetQueryPoolResults availability result matches spec");
     return r;
 }
 

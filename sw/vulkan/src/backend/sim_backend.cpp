@@ -408,6 +408,24 @@ struct Relocated {
     std::map<uint64_t, Placement> placements;
 };
 
+// RTL PipelineStats host-register window (Host.scala PS_*).
+constexpr uint16_t kPsAddr = 0x2c00;
+constexpr uint16_t kPsMask = 0x2c04;
+constexpr uint16_t kPsKind = 0x2c08;
+constexpr uint16_t kPsCmd = 0x2c0c;
+constexpr uint16_t kPsStatus = 0x2c14;
+constexpr uint16_t kPsZeroWords = 0x2c10;
+constexpr uint32_t kPsCmdAdd = 1u;
+constexpr uint32_t kPsCmdZero = 2u;
+constexpr uint32_t kPsStatusDoneNoFault = 0x6u;  // mask bits done(1)+fault(2)
+constexpr uint32_t kPsStatusWantDone = 0x2u;
+
+uint32_t popcount_mask(uint32_t mask) {
+    uint32_t n = 0;
+    for (; mask; mask &= mask - 1) ++n;
+    return n;
+}
+
 class SimBackendImpl : public AuroraBackend {
 public:
     explicit SimBackendImpl(SimPaths paths) : p_(std::move(paths)) {}
@@ -436,6 +454,8 @@ public:
                      std::string* error) override;
     bool query_end(Memory& memory, uint64_t result_addr,
                    std::string* error) override;
+    bool pipeline_stats_begin(Memory& memory, uint64_t result_addr,
+                              uint32_t words, std::string* error) override;
     bool conditional_begin(Memory& memory, uint64_t predicate_addr,
                            bool invert, bool* run,
                            std::string* error) override;
@@ -1062,20 +1082,45 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     std::memcpy(rel.image.data() + kCodeBase, kernel.code.data(),
                 static_cast<size_t>(code_bytes));
 
-    std::string script;
-    if (grid[1] == 1 && grid[2] == 1 && block[1] == 1 && block[2] == 1) {
-        script = "L " + hex64(kCodeBase) + " " +
-                 std::to_string(grid[0]) + " " +
-                 std::to_string(block[0]) + " " + hex64(kConstBase) +
-                 " " + std::to_string(kernel.entry_pc) + "\n";
-    } else {
-        script = "L3 " + hex64(kCodeBase) + " " +
-                 std::to_string(grid[0]) + " " + std::to_string(grid[1]) +
-                 " " + std::to_string(grid[2]) + " " +
-                 std::to_string(block[0]) + " " + std::to_string(block[1]) +
-                 " " + std::to_string(block[2]) + " " + hex64(kConstBase) +
-                 " " + std::to_string(kernel.entry_pc) + "\n";
+    std::string stats_pre, stats_post;
+    if (kernel.pipeline_stats_addr != 0 && kernel.pipeline_stats_mask != 0) {
+        uint64_t simg = 0;
+        const uint64_t words = popcount_mask(kernel.pipeline_stats_mask);
+        if (!map_address(rel, kernel.pipeline_stats_addr, words * 8ull, &simg,
+                         &err)) {
+            return failure(FaultCode::PageFault,
+                           "pipeline-statistics result: " + err);
+        }
+        stats_pre = "W " + hex64(kPsAddr) + " " + hex64(simg) + "\n" +
+                    "W " + hex64(kPsMask) + " " +
+                    std::to_string(kernel.pipeline_stats_mask) + "\n" +
+                    "W " + hex64(kPsKind) + " " +
+                    std::to_string(kernel.pipeline_stats_kind) + "\n";
+        // Flush the L2 after the hardware read-modify-write so the saved
+        // device image contains the updated query result words.
+        stats_post = "W " + hex64(kPsCmd) + " " +
+                     std::to_string(kPsCmdAdd) + "\n" + "X " +
+                     hex64(kPsStatus) + " " +
+                     std::to_string(kPsStatusDoneNoFault) + " " +
+                     std::to_string(kPsStatusWantDone) + "\n" +
+                     "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
+                     hex64(kPsMask) + " 0\n";
     }
+    std::string script = stats_pre;
+    if (grid[1] == 1 && grid[2] == 1 && block[1] == 1 && block[2] == 1) {
+        script += "L " + hex64(kCodeBase) + " " +
+                  std::to_string(grid[0]) + " " +
+                  std::to_string(block[0]) + " " + hex64(kConstBase) +
+                  " " + std::to_string(kernel.entry_pc) + "\n";
+    } else {
+        script += "L3 " + hex64(kCodeBase) + " " +
+                  std::to_string(grid[0]) + " " + std::to_string(grid[1]) +
+                  " " + std::to_string(grid[2]) + " " +
+                  std::to_string(block[0]) + " " + std::to_string(block[1]) +
+                  " " + std::to_string(block[2]) + " " + hex64(kConstBase) +
+                  " " + std::to_string(kernel.entry_pc) + "\n";
+    }
+    script += stats_post;
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
@@ -1315,8 +1360,28 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     const uint64_t exit_word = aisa::make_exit().encode();
     std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
 
-    std::string script = "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) +
-                         " 0\n";
+    std::string rstats_pre, rstats_post;
+    if (job.pipeline_stats_addr != 0 && job.pipeline_stats_mask != 0) {
+        uint64_t simg = 0;
+        const uint64_t words = popcount_mask(job.pipeline_stats_mask);
+        if (!map_address(rel, job.pipeline_stats_addr, words * 8ull, &simg,
+                         &err))
+            return failure(FaultCode::PageFault,
+                           "pipeline-statistics result: " + err);
+        rstats_pre = "W " + hex64(kPsAddr) + " " + hex64(simg) + "\n" +
+                     "W " + hex64(kPsMask) + " " +
+                     std::to_string(job.pipeline_stats_mask) + "\n" +
+                     "W " + hex64(kPsKind) + " 0\n";
+        rstats_post = "W " + hex64(kPsCmd) + " " +
+                      std::to_string(kPsCmdAdd) + "\n" + "X " +
+                      hex64(kPsStatus) + " " +
+                      std::to_string(kPsStatusDoneNoFault) + " " +
+                      std::to_string(kPsStatusWantDone) + "\n" +
+                      "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
+                      hex64(kPsMask) + " 0\n";
+    }
+    std::string script = rstats_pre + "L " + hex64(kCodeBase) + " 1 1 " +
+                         hex64(kConstBase) + " 0\n";
     if (job.assemble) {
         script += "A " + hex64(vb) + " " + std::to_string(job.vertex_count) +
                   " " + std::to_string(job.in_stride) + " " + hex64(tri) + " " +
@@ -1363,7 +1428,12 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.primitive_restart ? 1 : 0) + " " +
                   std::to_string(job.depth_clamp ? 1 : 0) + " " +
                   std::to_string(job.instance_count) + " " +
-                  std::to_string(job.instance_stride) + "\n";
+                  std::to_string(job.instance_stride) + " I " +
+                  std::to_string(job.input_count != 0
+                                     ? job.input_count
+                                     : (job.indexed ? job.index_count
+                                                    : job.vertex_count)) +
+                  "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +
@@ -1388,6 +1458,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) + "\n";
     }
+    script += rstats_post;
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -1490,10 +1561,33 @@ DispatchResult SimBackendImpl::shade(const ShadeJob& job, Memory& memory) {
         return failure(FaultCode::PageFault, "fragment output staging: " + err);
     }
 
+    std::string stats_pre, stats_post;
+    if (job.fragment.pipeline_stats_addr != 0 &&
+        job.fragment.pipeline_stats_mask != 0) {
+        uint64_t simg = 0;
+        const uint64_t words = popcount_mask(job.fragment.pipeline_stats_mask);
+        if (!map_address(rel, job.fragment.pipeline_stats_addr, words * 8ull,
+                         &simg, &err)) {
+            return failure(FaultCode::PageFault,
+                           "pipeline-statistics result: " + err);
+        }
+        stats_pre = "W " + hex64(kPsAddr) + " " + hex64(simg) + "\n" +
+                    "W " + hex64(kPsMask) + " " +
+                    std::to_string(job.fragment.pipeline_stats_mask) + "\n" +
+                    "W " + hex64(kPsKind) + " " +
+                    std::to_string(job.fragment.pipeline_stats_kind) + "\n";
+        stats_post = "W " + hex64(kPsCmd) + " " +
+                     std::to_string(kPsCmdAdd) + "\n" + "X " +
+                     hex64(kPsStatus) + " " +
+                     std::to_string(kPsStatusDoneNoFault) + " " +
+                     std::to_string(kPsStatusWantDone) + "\n" +
+                     "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
+                     hex64(kPsMask) + " 0\n";
+    }
     const std::string script =
-        "L " + hex64(kCodeBase) + " " + std::to_string(grid) + " " +
+        stats_pre + "L " + hex64(kCodeBase) + " " + std::to_string(grid) + " " +
         std::to_string(job.block) + " " + hex64(kConstBase) + " " +
-        std::to_string(job.fragment.entry_pc) + "\n";
+        std::to_string(job.fragment.entry_pc) + "\n" + stats_post;
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -1930,6 +2024,46 @@ bool SimBackendImpl::query_end(Memory& memory, uint64_t result_addr,
                  "aurora-rtl: query end at image 0x%llx, %llu CP cycles\n",
                  static_cast<unsigned long long>(dest_img),
                  static_cast<unsigned long long>(cycles));
+    return true;
+}
+
+bool SimBackendImpl::pipeline_stats_begin(Memory& memory,
+                                          uint64_t result_addr,
+                                          uint32_t words,
+                                          std::string* error) {
+    if (words == 0) return true;
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err)) {
+        if (error) *error = err;
+        return false;
+    }
+    uint64_t dest_img = 0;
+    if (!map_address(rel, result_addr, static_cast<uint64_t>(words) * 8ull,
+                     &dest_img, &err)) {
+        if (error) *error = "pipeline-statistics begin result: " + err;
+        return false;
+    }
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script =
+        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
+        "W " + hex64(kPsAddr) + " " + hex64(dest_img) + "\n" + "W " +
+        hex64(kPsZeroWords) + " " + std::to_string(words) + "\n" + "W " +
+        hex64(kPsCmd) + " " + std::to_string(kPsCmdZero) + "\n" + "X " +
+        hex64(kPsStatus) + " " + std::to_string(kPsStatusDoneNoFault) + " " +
+        std::to_string(kPsStatusWantDone) + "\n" +
+        "W 0x1300 3\nC 5\nX 0x1304 2 0\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL PipelineStats zero: " + err;
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: pipeline-statistics begin zeroed %u u64 at image "
+                 "0x%llx\n",
+                 words, static_cast<unsigned long long>(dest_img));
     return true;
 }
 

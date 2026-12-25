@@ -237,6 +237,7 @@ bool test_device_and_queries(Ctx& ctx) {
                    f.shaderInt16 == VK_TRUE &&
                    f.sparseBinding == VK_FALSE &&
                    f.wideLines == VK_TRUE &&
+                   f.pipelineStatisticsQuery == VK_TRUE &&
                    f.shaderStorageImageExtendedFormats == VK_TRUE,
                "feature query reports implemented/unsupported core features "
                "truthfully");
@@ -2325,13 +2326,22 @@ bool test_pipelines(Ctx& ctx) {
         c.pVertexInputState = &vis2;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
                           "attribute location 16 rejected");
-        // Missing graphics stage / duplicate stage.
+        // A vertex-only graphics pipeline is a bounded valid form; duplicate
+        // vertex stages remain rejected.
         c = gpi;
         VkPipelineShaderStageCreateInfo one_stage[1] = {stages[0]};
         c.stageCount = 1;
         c.pStages = one_stage;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "missing fragment stage rejected");
+        {
+            VkPipeline vertex_only = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(
+                              ctx.device, VK_NULL_HANDLE, 1, &c, nullptr,
+                              &vertex_only),
+                          VK_SUCCESS,
+                          "vertex-only graphics pipeline accepted");
+            if (vertex_only)
+                vkDestroyPipeline(ctx.device, vertex_only, nullptr);
+        }
         c = gpi;
         VkPipelineShaderStageCreateInfo dup_stage[2] = {stages[0], stages[0]};
         c.pStages = dup_stage;

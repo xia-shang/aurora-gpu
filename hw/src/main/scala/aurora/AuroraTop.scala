@@ -276,7 +276,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val vaiommuArbSlot = sharedL0iArbSlot + 1
   val vaiOpt: Option[Vaiommu] =
     if (c.vaiommu) Some(Module(new Vaiommu(c))) else None
-  val arbPorts = sharedL0iArbSlot + 1 + (if (c.vaiommu) 1 else 0)
+  // Core pipeline-statistics hardware counter engine. Its memory master is
+  // appended after every pre-existing arbiter slot; while idle it issues no
+  // requests, preserving default arbitration order and cycle contracts.
+  val pstats = Module(new PipelineStats(c))
+  val psArbSlot = vaiommuArbSlot + (if (c.vaiommu) 1 else 0)
+  val arbPorts = psArbSlot + 1
   val arb = Module(new MemArbiter(c, arbPorts))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
@@ -324,6 +329,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   if (c.vaiommu) {
     arb.io.in(vaiommuArbSlot) <> vaiOpt.get.io.mem
   }
+  arb.io.in(psArbSlot) <> pstats.io.mem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -727,6 +733,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmAttr4Off = RegInit(0.U(16.W))
   val asmTopology = RegInit(0.U(4.W))
   val asmPrimCount = RegInit(0.U(32.W))
+  val asmInputCount = RegInit(0.U(32.W))
   val asmIndexed = RegInit(false.B)
   val asmIndexBase = RegInit(0.U(32.W))
   val asmIndexFormat = RegInit(false.B)
@@ -822,6 +829,19 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G6.9b occlusion-query counter address and last added count.
   val ropQueryAddr = RegInit(0.U(32.W))
   val ropQueryLast = RegInit(0.U(32.W))
+  // Core pipeline-statistics query/hardware counter control (0x2c00 window).
+  val psAddr = RegInit(0.U(32.W))
+  val psMask = RegInit(0.U(11.W))
+  val psKind = RegInit(0.U(2.W))
+  val psZeroWords = RegInit(0.U(4.W))
+  val psDone = RegInit(false.B)
+  val psFault = RegInit(0.U(8.W))
+  val psStartAdd = RegInit(false.B)
+  val psStartZero = RegInit(false.B)
+  val psClearPending = RegInit(false.B)
+  psStartAdd := false.B
+  psStartZero := false.B
+  psClearPending := false.B
   // G6.5 depth/stencil resolve extension registers (0x049c..0x04a8).
   val ropResolveDepthMode = RegInit(0.U(3.W))
   val ropResolveStencilMode = RegInit(0.U(3.W))
@@ -2266,6 +2286,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_RESOLVE_BASE3.U(16.W) -> ropResolveBase3,
       HostRegs.ROP_QUERY_ADDR.U(16.W) -> ropQueryAddr,
       HostRegs.ROP_QUERY_LAST.U(16.W) -> ropQueryLast,
+      HostRegs.PS_ADDR.U(16.W) -> psAddr,
+      HostRegs.PS_MASK.U(16.W) -> Cat(0.U(21.W), psMask),
+      HostRegs.PS_KIND.U(16.W) -> Cat(0.U(30.W), psKind),
+      HostRegs.PS_ZERO_WORDS.U(16.W) -> Cat(0.U(28.W), psZeroWords),
+      HostRegs.PS_STATUS.U(16.W) ->
+        Cat(0.U(16.W), psFault, 0.U(5.W), psFault =/= 0.U, psDone,
+            pstats.io.busy),
       HostRegs.ROP_RESOLVE_DEPTH_MODE.U(16.W) ->
         Cat(0.U(29.W), ropResolveDepthMode),
       HostRegs.ROP_RESOLVE_STENCIL_MODE.U(16.W) ->
@@ -2984,6 +3011,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_DEPTH_CLAMP.U(16.W)) { asmDepthClamp := io.host.wdata(0) }
       is(HostRegs.ASM_INSTANCE_COUNT.U(16.W)) { asmInstanceCount := io.host.wdata }
       is(HostRegs.ASM_INSTANCE_STRIDE.U(16.W)) { asmInstanceStride := io.host.wdata }
+      is(HostRegs.ASM_INPUT_COUNT.U(16.W)) { asmInputCount := io.host.wdata }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -3101,6 +3129,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_COLOR0_2.U(16.W)) { ropClearColor0_2 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_COLOR0_3.U(16.W)) { ropClearColor0_3 := io.host.wdata }
       is(HostRegs.ROP_QUERY_ADDR.U(16.W)) { ropQueryAddr := io.host.wdata }
+      is(HostRegs.PS_ADDR.U(16.W)) { psAddr := io.host.wdata }
+      is(HostRegs.PS_MASK.U(16.W)) { psMask := io.host.wdata(10, 0) }
+      is(HostRegs.PS_KIND.U(16.W)) { psKind := io.host.wdata(1, 0) }
+      is(HostRegs.PS_ZERO_WORDS.U(16.W)) {
+        psZeroWords := io.host.wdata(3, 0)
+      }
+      is(HostRegs.PS_CMD.U(16.W)) {
+        when(io.host.wdata(0)) {
+          psStartAdd := true.B
+          psDone := false.B
+          psFault := 0.U
+        }
+        when(io.host.wdata(1)) {
+          psStartZero := true.B
+          psDone := false.B
+          psFault := 0.U
+        }
+        when(io.host.wdata(2)) {
+          psClearPending := true.B
+          psDone := false.B
+          psFault := 0.U
+        }
+      }
       is(HostRegs.ROP_RESOLVE_DEPTH_MODE.U(16.W)) {
         ropResolveDepthMode := io.host.wdata(2, 0)
       }
@@ -3597,6 +3648,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   hostLaunch.bits.blockZ := launchBlockZ
   hostLaunch.bits.entryPc := launchEntry
   hostLaunch.bits.checkpointRestore := false.B
+  hostLaunch.bits.kind := psKind
 
   val launchSrc = Wire(Decoupled(new KernelLaunch(c)))
   launchSrc.valid := Mux(cpEnableSrc, cp.io.launch.valid, hostLaunch.valid)
@@ -3614,6 +3666,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   launchSrc.bits.entryPc := Mux(cpEnableSrc, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
   launchSrc.bits.checkpointRestore := Mux(cpEnableSrc,
     cp.io.launch.bits.checkpointRestore, false.B)
+  launchSrc.bits.kind := Mux(cpEnableSrc, cp.io.launch.bits.kind,
+    hostLaunch.bits.kind)
 
   // Workgroup dispatch: at most one new workgroup per cycle, lowest idle CU.
   val idle = VecInit((0 until c.numCU).map(i => !cuBusy(i)))
@@ -3747,6 +3801,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.start := asmStart && !asm.io.busy
   asm.io.inBase := Cat(0.U((c.addrBits - 32).W), asmInBase)
   asm.io.vertexCount := asmVCount
+  asm.io.inputCount := asmInputCount
   asm.io.primCount := asmPrimCount
   asm.io.topology := asmTopology
   asm.io.indexed := asmIndexed
@@ -3925,6 +3980,61 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     ropHizLevels := rop.io.zHzLevels
     ropQueryLast := rop.io.queryLast
     when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
+  }
+
+  // ------------------------------------- core pipeline-statistics hardware
+  // Hardware event streams feed the PipelineStats counter engine:
+  //  - CU launch scheduler: launched block lanes counted as compute (1),
+  //    vertex (2) or fragment (3) invocations from the KernelLaunch kind;
+  //  - PrimitiveAssembler completion: input-assembly vertices/primitives and
+  //    clipping invocations/primitives for the host-stage RTL path;
+  //  - CP DRAW raster start: input primitives/clipping counters for the CP
+  //    DRAW path (the CP descriptor carries a pre-transformed triangle list).
+  // Pending counters only accumulate while PS_MASK arms a query.
+  val psLaunchLanes = Wire(UInt(64.W))
+  psLaunchLanes :=
+    launchSrc.bits.blockX.pad(64) * launchSrc.bits.blockY.pad(64) *
+      launchSrc.bits.blockZ.pad(64)
+  val psLaunchKind = launchSrc.bits.kind
+  val psAsmDone = asm.io.done && asm.io.fault === 0.U
+  val psCpRasterStart = cpEnableSrc && raster.io.start && !raster.io.busy
+  val psCpTriCount = cp.io.raster.triCount.pad(64)
+  val psAddVec = Wire(Vec(11, UInt(64.W)))
+  for (i <- 0 until 11) psAddVec(i) := 0.U(64.W)
+  psAddVec(0) :=
+    Mux(psAsmDone, asm.io.statVertices, 0.U(64.W)) +
+      Mux(psCpRasterStart, psCpTriCount * 3.U, 0.U(64.W))
+  psAddVec(1) :=
+    Mux(psAsmDone, asm.io.statPrimitives, 0.U(64.W)) +
+      Mux(psCpRasterStart, psCpTriCount, 0.U(64.W))
+  psAddVec(2) :=
+    Mux(!cpEnableSrc && psAsmDone, asm.io.statVertices, 0.U(64.W)) +
+      Mux(cpEnableSrc && launchFire && psLaunchKind === 2.U, psLaunchLanes,
+          0.U(64.W))
+  psAddVec(5) :=
+    Mux(psAsmDone, asm.io.statClippingInvocations, 0.U(64.W)) +
+      Mux(psCpRasterStart, psCpTriCount, 0.U(64.W))
+  psAddVec(6) :=
+    Mux(psAsmDone, asm.io.statClippingPrimitives, 0.U(64.W)) +
+      Mux(psCpRasterStart, psCpTriCount, 0.U(64.W))
+  psAddVec(7) :=
+    Mux(launchFire && psLaunchKind === 3.U, psLaunchLanes, 0.U(64.W))
+  psAddVec(10) :=
+    Mux(launchFire && psLaunchKind === 1.U, psLaunchLanes, 0.U(64.W))
+  val psArmed = psMask =/= 0.U
+  val psAddGated = Wire(Vec(11, UInt(64.W)))
+  for (i <- 0 until 11)
+    psAddGated(i) := Mux(psArmed, psAddVec(i), 0.U(64.W))
+  pstats.io.addr := Cat(0.U((c.addrBits - 32).W), psAddr)
+  pstats.io.mask := psMask
+  pstats.io.zeroWords := psZeroWords
+  pstats.io.startAdd := psStartAdd
+  pstats.io.startZero := psStartZero
+  pstats.io.clearPending := psClearPending
+  pstats.io.add := psAddGated
+  when(pstats.io.done) {
+    psDone := true.B
+    psFault := pstats.io.fault
   }
 
   // ------------------------------------------------------ L2 release logic

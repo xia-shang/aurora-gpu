@@ -1,0 +1,7 @@
+#version 450
+// Minimal compute shader used by the core pipeline-statistics query tests:
+// it has no descriptor bindings so dispatch timing depends only on the
+// local_size/grid product counted by the QUERY_PIPELINE_STATISTIC_COMPUTE_
+// SHADER_INVOCATIONS counter.
+layout(local_size_x = 4, local_size_y = 2, local_size_z = 1) in;
+void main() {}

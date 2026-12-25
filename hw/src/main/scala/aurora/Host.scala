@@ -398,6 +398,7 @@ object HostRegs {
   // triangles in instance-major order.
   val ASM_INSTANCE_COUNT = 0x2084 // number of instances (0 = no-op draw)
   val ASM_INSTANCE_STRIDE = 0x2088 // bytes between per-instance vertex blocks
+  val ASM_INPUT_COUNT = 0x2094    // logical IA vertices/indices (0 = unknown)
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)
@@ -2323,6 +2324,22 @@ object HostRegs {
                                      //    submitted[15:0] | last latency[31:16]
   val CQ_END = 0x2b80
   val CQ_CAP_VALUE = 0x00108401L
+
+  // Core pipeline-statistics hardware counter window (0x2c00..0x2c17),
+  // assigned after the CQ block. PS_ADDR is the base of the packed u64 query
+  // result, PS_MASK the enabled VkQueryPipelineStatisticFlagBits mask, PS_KIND
+  // selects the host launch stage (0 none, 1 compute, 2 vertex, 3 fragment),
+  // and PS_CMD writes bit0 = add pending counters, bit1 = zero PS_ZERO_WORDS
+  // results, bit2 = clear pending/status. The PipelineStats module performs
+  // the device-memory read-modify-write/strobe writes.
+  val PS_BASE = 0x2c00
+  val PS_ADDR = 0x2c00            // RW packed result base address
+  val PS_MASK = 0x2c04            // RW 11-bit pipeline-statistics mask
+  val PS_KIND = 0x2c08            // RW host kernel stage kind (0..3)
+  val PS_CMD = 0x2c0c             // W1P bit0 add, bit1 zero, bit2 clear
+  val PS_ZERO_WORDS = 0x2c10      // RW u64 words to zero on PS_CMD.bit1
+  val PS_STATUS = 0x2c14          // RO bit0 busy, bit1 done, bit2 fault
+  val PS_END = 0x2c18
 
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000

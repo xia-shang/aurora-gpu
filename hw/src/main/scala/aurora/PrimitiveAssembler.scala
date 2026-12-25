@@ -15,6 +15,9 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val start = Input(Bool())
   val inBase = Input(UInt(c.addrBits.W))
   val vertexCount = Input(UInt(32.W))
+  // Logical input-assembly vertex/index count for the pipeline-statistics
+  // IA_VERTICES counter (per instance; 0 when not supplied).
+  val inputCount = Input(UInt(32.W))
   // Number of primitives to assemble. The host derives it from the vertex or
   // index count and the topology, so the block only has to iterate.
   val primCount = Input(UInt(32.W))
@@ -88,6 +91,13 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val triCount = Output(UInt(32.W))
   val fault = Output(UInt(8.W))
   val dbgState = Output(UInt(6.W))
+  // Hardware pipeline-statistics counters for the last job:
+  // IA vertices/primitives and clipping invocations/primitives. These are
+  // consumed by the top-level PipelineStats unit only when a query is armed.
+  val statVertices = Output(UInt(64.W))
+  val statPrimitives = Output(UInt(64.W))
+  val statClippingInvocations = Output(UInt(64.W))
+  val statClippingPrimitives = Output(UInt(64.W))
   /** Graphics translation fault from the top-level memory translator (0 none,
     * 4 = Sv39 translation fault). Checked while busy in any wait state. */
   val memFault = Input(UInt(8.W))
@@ -257,6 +267,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   val inBase = RegInit(0.U(c.addrBits.W))
   val vertexCount = RegInit(0.U(32.W))
+  val inputCount = RegInit(0.U(32.W))
+  val statVerticesReg = RegInit(0.U(64.W))
+  val statPrimitivesReg = RegInit(0.U(64.W))
+  val statClippingInvocationsReg = RegInit(0.U(64.W))
   val primCount = RegInit(0.U(32.W))
   val topology = RegInit(0.U(4.W))
   val indexed = RegInit(false.B)
@@ -343,6 +357,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   io.triCount := outTris
   io.fault := fault
   io.dbgState := state
+  io.statVertices := statVerticesReg
+  io.statPrimitives := statPrimitivesReg
+  io.statClippingInvocations := statClippingInvocationsReg
+  io.statClippingPrimitives := outTris.pad(64)
   io.mem.resp.ready := true.B
 
   done := false.B
@@ -694,6 +712,18 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.start && !busy) {
         inBase := io.inBase
         vertexCount := io.vertexCount
+        inputCount := io.inputCount
+        val statVerts = Wire(UInt(64.W))
+        statVerts := io.inputCount.pad(64) *
+          Mux(io.instanceCount === 0.U, 0.U(64.W),
+              io.instanceCount.pad(64))
+        val statPrims = Wire(UInt(64.W))
+        statPrims := io.primCount.pad(64) *
+          Mux(io.instanceCount === 0.U, 0.U(64.W),
+              io.instanceCount.pad(64))
+        statVerticesReg := statVerts
+        statPrimitivesReg := statPrims
+        statClippingInvocationsReg := statPrims
         primCount := io.primCount
         topology := io.topology
         indexed := io.indexed
