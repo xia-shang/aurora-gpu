@@ -118,12 +118,14 @@ object HostRegs {
   // register numbers; these registers select the colour/depth format, the
   // stencil state and the fast clear, and expose the v2 counters.
   val ROP_COLOR_FORMAT = 0x0400   // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
-  val ROP_DEPTH_FORMAT = 0x0404   // 0 D24, 1 D24S8, 2 D32 (+ u8 stencil)
+  // 0 D24, 1 D24S8 packed (also X8_D24 depth-only, preserving padding),
+  // 2 D32 (+ separate u8 stencil), 3 S8 stencil-only (1x, no depth aspect).
+  val ROP_DEPTH_FORMAT = 0x0404
   val ROP_STENCIL_ENABLE = 0x0408 // bit0
   val ROP_STENCIL_FUNC = 0x040c   // [2:0] func, [10:3] ref,
                                   // [18:11] read mask, [26:19] write mask
   val ROP_STENCIL_OPS = 0x0410    // [2:0] sfail, [5:3] zfail, [8:6] zpass
-  val ROP_STENCIL_BASE = 0x0414   // u8/pixel stencil buffer (D32)
+  val ROP_STENCIL_BASE = 0x0414   // u8/pixel stencil buffer (D32 or S8)
   val ROP_CLEAR = 0x0418          // bit0 colour, bit1 depth, bit2 stencil
   val ROP_CLEAR_COLOR0 = 0x041c   // raw storage word (RGBA16: R|G<<16); RGBA32F R
   val ROP_CLEAR_COLOR1 = 0x0420   // raw storage word (RGBA16: B|A<<16); RGBA32F B
@@ -140,7 +142,8 @@ object HostRegs {
   val ROP_RESOLVE_ENABLE = 0x0444 // RW bit0
   // G6.9 multiple render targets (1x, up to four colour attachments). Target 0
   // keeps the legacy colour-base/format/blend/mask registers above.
-  val ROP_COLOR_COUNT = 0x0448     // RW 1..4
+  // ROP_COLOR_COUNT is 0..4; 0 is a zero-colour depth/stencil-only job.
+  val ROP_COLOR_COUNT = 0x0448     // RW 0..4
   val ROP_COLOR_BASE1 = 0x044c     // RW target 1 base
   val ROP_COLOR_BASE2 = 0x0450     // RW target 2 base
   val ROP_COLOR_BASE3 = 0x0454     // RW target 3 base

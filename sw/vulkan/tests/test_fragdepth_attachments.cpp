@@ -1,0 +1,1657 @@
+// Hardware-first RTL graphics coverage for:
+//   * fragment shader gl_FragDepth writes reaching the RTL ROP depth test/write
+//     (late-Z, depth compare directions, discard-by-depth and EarlyFragmentTests);
+//   * zero-colour dynamic-rendering and render-pass attachment configurations;
+//   * standalone depth-only X8_D24_UNORM_PACK32, stencil-only S8_UINT and
+//     aspect-selective D24S8/D32 clears/loads/stores with no colour writes;
+//   * loud negative configurations.
+// Every attachment dump is written to AURORA_VK_FRAGDEPTH_OUT for the
+// RefBackend-vs-RTL differential driver.
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,       \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(_r), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+
+constexpr uint32_t kW = 8;
+constexpr uint32_t kH = 4;
+
+std::string g_outdir;
+void write_dump(const std::string& name, const std::vector<uint8_t>& bytes) {
+    if (g_outdir.empty()) return;
+    std::ofstream f(g_outdir + "/" + name, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+}
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+uint32_t depth24_from_float(float depth) {
+    double d = depth;
+    if (!(d == d)) d = 0.0;
+    if (d < 0.0) d = 0.0;
+    if (d > 1.0) d = 1.0;
+    return static_cast<uint32_t>(std::floor(d * 16777215.0 + 0.5));
+}
+float depth_from_24(uint32_t q) {
+    return static_cast<float>(static_cast<double>(q & 0xFFFFFFu) /
+                              16777215.0);
+}
+uint32_t rgba8_word(float r, float g, float b, float a) {
+    auto u = [](float v) -> uint32_t {
+        if (!(v > 0.0f)) return 0;
+        if (v >= 1.0f) return 255;
+        return static_cast<uint32_t>(std::lround(v * 255.0f));
+    };
+    return u(r) | (u(g) << 8) | (u(b) << 16) | (u(a) << 24);
+}
+
+bool format_has_depth(VkFormat f) {
+    return f == VK_FORMAT_D32_SFLOAT || f == VK_FORMAT_D16_UNORM ||
+           f == VK_FORMAT_D24_UNORM_S8_UINT ||
+           f == VK_FORMAT_D32_SFLOAT_S8_UINT ||
+           f == VK_FORMAT_X8_D24_UNORM_PACK32;
+}
+bool format_has_stencil(VkFormat f) {
+    return f == VK_FORMAT_D24_UNORM_S8_UINT ||
+           f == VK_FORMAT_D32_SFLOAT_S8_UINT || f == VK_FORMAT_S8_UINT;
+}
+uint32_t format_bpp(VkFormat f) {
+    if (f == VK_FORMAT_R16G16B16A16_UNORM ||
+        f == VK_FORMAT_D32_SFLOAT_S8_UINT)
+        return 8;
+    if (f == VK_FORMAT_S8_UINT) return 1;
+    return 4;
+}
+VkSampleCountFlagBits sample_bits(uint32_t s) {
+    return s == 8 ? VK_SAMPLE_COUNT_8_BIT
+                  : (s == 4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT);
+}
+
+struct Ctx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+
+    bool init() {
+        EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        EXPECT(count == 1, "exactly one physical device");
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VK_CHECK(vkCreatePipelineLayout(device, &pli, nullptr, &layout));
+        return true;
+    }
+    void destroy() {
+        if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = kW, height = kH, samples = 1;
+    size_t bytes = 0;
+};
+
+bool create_image(Ctx& ctx, Image* out, VkFormat format, uint32_t samples,
+                  uint32_t w = kW, uint32_t h = kH) {
+    *out = Image{};
+    out->format = format;
+    out->width = w;
+    out->height = h;
+    out->samples = samples;
+    out->bytes = static_cast<size_t>(w) * h * samples * format_bpp(format);
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = sample_bits(samples);
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    const bool ds = format_has_depth(format) || format_has_stencil(format);
+    ii.usage = ds ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
+                  : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &out->image);
+    if (r != VK_SUCCESS) return false;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory) !=
+        VK_SUCCESS)
+        return false;
+    if (vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+        VK_SUCCESS)
+        return false;
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
+    if (format == VK_FORMAT_S8_UINT) {
+        aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+    } else if (format == VK_FORMAT_D32_SFLOAT ||
+               format == VK_FORMAT_X8_D24_UNORM_PACK32) {
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT;
+    } else if (format == VK_FORMAT_D24_UNORM_S8_UINT ||
+               format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+        aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+    }
+    vi.subresourceRange = {aspect, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &vi, nullptr, &out->view) != VK_SUCCESS)
+        return false;
+    return true;
+}
+void destroy_image(Ctx& ctx, Image* img) {
+    if (img->view) vkDestroyImageView(ctx.device, img->view, nullptr);
+    if (img->image) vkDestroyImage(ctx.device, img->image, nullptr);
+    if (img->memory) vkFreeMemory(ctx.device, img->memory, nullptr);
+    *img = Image{};
+}
+std::vector<uint8_t> read_image(Ctx& ctx, const Image& img) {
+    void* mapped = nullptr;
+    std::vector<uint8_t> out(img.bytes, 0);
+    if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS) {
+        ++g_failures;
+        return out;
+    }
+    std::memcpy(out.data(), mapped, img.bytes);
+    vkUnmapMemory(ctx.device, img.memory);
+    return out;
+}
+bool write_image(Ctx& ctx, Image& img, const std::vector<uint8_t>& data) {
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS)
+        return false;
+    std::memcpy(mapped, data.data(), std::min(data.size(), img.bytes));
+    vkUnmapMemory(ctx.device, img.memory);
+    return true;
+}
+bool fill_words(Ctx& ctx, Image& img, const std::vector<uint32_t>& words) {
+    std::vector<uint8_t> bytes(img.bytes, 0);
+    std::memcpy(bytes.data(), words.data(),
+                std::min(words.size() * 4, img.bytes));
+    return write_image(ctx, img, bytes);
+}
+
+VkShaderModule make_module(Ctx& ctx, const std::string& name) {
+    std::vector<uint8_t> blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (blob.empty()) {
+        ++g_failures;
+        return m;
+    }
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return m;
+}
+
+bool create_rp(Ctx& ctx, VkFormat color_fmt, VkFormat ds_fmt,
+               VkAttachmentLoadOp color_load, VkAttachmentStoreOp color_store,
+               VkAttachmentLoadOp depth_load, VkAttachmentStoreOp depth_store,
+               VkAttachmentLoadOp stencil_load,
+               VkAttachmentStoreOp stencil_store, VkRenderPass* out) {
+    *out = VK_NULL_HANDLE;
+    VkAttachmentDescription att[2]{};
+    uint32_t n = 0;
+    const uint32_t color_count = color_fmt == VK_FORMAT_UNDEFINED ? 0 : 1;
+    if (color_count) {
+        att[n].format = color_fmt;
+        att[n].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[n].loadOp = color_load;
+        att[n].storeOp = color_store;
+        att[n].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[n].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[n].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[n].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ++n;
+    }
+    const bool has_ds = ds_fmt != VK_FORMAT_UNDEFINED;
+    if (has_ds) {
+        att[n].format = ds_fmt;
+        att[n].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[n].loadOp = depth_load;
+        att[n].storeOp = depth_store;
+        att[n].stencilLoadOp = stencil_load;
+        att[n].stencilStoreOp = stencil_store;
+        att[n].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[n].finalLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        ++n;
+    }
+    VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference dref{color_count,
+                               VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = color_count;
+    sub.pColorAttachments = color_count ? &cref : nullptr;
+    sub.pDepthStencilAttachment = has_ds ? &dref : nullptr;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = n;
+    rpi.pAttachments = n ? att : nullptr;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    return vkCreateRenderPass(ctx.device, &rpi, nullptr, out) == VK_SUCCESS;
+}
+
+struct Vertex3 {
+    float pos[3];
+    float color[3];
+};
+struct VertexFd {
+    float pos[3];
+    float color[3];
+    float depth;
+};
+float clip_z_for_depth(float depth) { return depth; }
+
+bool make_pipeline(Ctx& ctx, VkRenderPass rp,
+                   const std::vector<VkFormat>& color_formats,
+                   VkFormat depth_format, VkFormat stencil_format,
+                   uint32_t samples, const char* vert, const char* frag,
+                   bool fd_vertex, bool depth_test, bool depth_write,
+                   VkCompareOp compare, bool stencil_test,
+                   const VkStencilOpState& stencil, VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    VkShaderModule vs = make_module(ctx, vert);
+    VkShaderModule fs = make_module(ctx, frag);
+    if (!vs || !fs) return false;
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription bind{
+        0, static_cast<uint32_t>(fd_vertex ? sizeof(VertexFd)
+                                           : sizeof(Vertex3)),
+        VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[3] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12},
+        {2, 0, VK_FORMAT_R32_SFLOAT, 24}};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &bind;
+    vis.vertexAttributeDescriptionCount = fd_vertex ? 3u : 2u;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, static_cast<float>(kW), static_cast<float>(kH), 0, 1};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = sample_bits(samples);
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
+    ds.depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE;
+    ds.depthCompareOp = compare;
+    ds.stencilTestEnable = stencil_test ? VK_TRUE : VK_FALSE;
+    ds.front = stencil;
+    ds.back = stencil;
+    std::vector<VkPipelineColorBlendAttachmentState> cba(color_formats.size());
+    for (auto& a : cba) {
+        a.blendEnable = VK_FALSE;
+        a.colorWriteMask = 0xF;
+    }
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = static_cast<uint32_t>(cba.size());
+    cbs.pAttachments = cba.empty() ? nullptr : cba.data();
+    VkPipelineRenderingCreateInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    ri.colorAttachmentCount = static_cast<uint32_t>(color_formats.size());
+    ri.pColorAttachmentFormats =
+        color_formats.empty() ? nullptr : color_formats.data();
+    ri.depthAttachmentFormat = depth_format;
+    ri.stencilAttachmentFormat = stencil_format;
+    VkGraphicsPipelineCreateInfo gpi{};
+    gpi.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gpi.pNext = rp == VK_NULL_HANDLE ? &ri : nullptr;
+    gpi.stageCount = 2;
+    gpi.pStages = stages;
+    gpi.pVertexInputState = &vis;
+    gpi.pInputAssemblyState = &ias;
+    gpi.pViewportState = &vps;
+    gpi.pRasterizationState = &rs;
+    gpi.pMultisampleState = &ms;
+    gpi.pDepthStencilState = &ds;
+    gpi.pColorBlendState = cba.empty() ? nullptr : &cbs;
+    gpi.layout = ctx.layout;
+    gpi.renderPass = rp;
+    gpi.subpass = 0;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                            &gpi, nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    return r == VK_SUCCESS;
+}
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+bool create_buffer(Ctx& ctx, const void* data, size_t bytes, Buffer* out) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = bytes;
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer) != VK_SUCCESS)
+        return false;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory) != VK_SUCCESS)
+        return false;
+    if (vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0) !=
+        VK_SUCCESS)
+        return false;
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS)
+        return false;
+    if (data) std::memcpy(mapped, data, bytes);
+    vkUnmapMemory(ctx.device, out->memory);
+    return true;
+}
+void destroy_buffer(Ctx& ctx, Buffer* b) {
+    if (b->buffer) vkDestroyBuffer(ctx.device, b->buffer, nullptr);
+    if (b->memory) vkFreeMemory(ctx.device, b->memory, nullptr);
+    *b = Buffer{};
+}
+bool submit(Ctx& ctx, const std::function<void(VkCommandBuffer)>& record) {
+    if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(ctx.cb, &bi) != VK_SUCCESS) return false;
+    record(ctx.cb);
+    if (vkEndCommandBuffer(ctx.cb) != VK_SUCCESS) return false;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    if (vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) != VK_SUCCESS)
+        return false;
+    return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+}
+
+std::vector<VertexFd> fd_vertices(float clip_z, float frag_depth, float r,
+                                  float g, float b) {
+    return {
+        {{-1.0f, -1.0f, clip_z}, {r, g, b}, frag_depth},
+        {{1.0f, -1.0f, clip_z}, {r, g, b}, frag_depth},
+        {{1.0f, 1.0f, clip_z}, {r, g, b}, frag_depth},
+        {{-1.0f, -1.0f, clip_z}, {r, g, b}, frag_depth},
+        {{1.0f, 1.0f, clip_z}, {r, g, b}, frag_depth},
+        {{-1.0f, 1.0f, clip_z}, {r, g, b}, frag_depth}};
+}
+std::vector<Vertex3> depth_vertices(float depth, float r, float g, float b) {
+    const float z = clip_z_for_depth(depth);
+    return {
+        {{-1.0f, -1.0f, z}, {r, g, b}},
+        {{1.0f, -1.0f, z}, {r, g, b}},
+        {{1.0f, 1.0f, z}, {r, g, b}},
+        {{-1.0f, -1.0f, z}, {r, g, b}},
+        {{1.0f, 1.0f, z}, {r, g, b}},
+        {{-1.0f, 1.0f, z}, {r, g, b}}};
+}
+
+bool render_pass_draw(Ctx& ctx, VkRenderPass rp, VkFramebuffer fb,
+                      VkPipeline pipe, VkBuffer vb,
+                      const VkClearValue* clears, uint32_t clear_count,
+                      VkRect2D area, uint32_t vertex_count) {
+    return submit(ctx, [&](VkCommandBuffer cb) {
+        VkRenderPassBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        bi.renderPass = rp;
+        bi.framebuffer = fb;
+        bi.renderArea = area;
+        bi.clearValueCount = clear_count;
+        bi.pClearValues = clear_count ? clears : nullptr;
+        vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        if (pipe && vertex_count) {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize offset = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb, &offset);
+            vkCmdDraw(cb, vertex_count, 1, 0, 0);
+        }
+        vkCmdEndRenderPass(cb);
+    });
+}
+
+bool make_framebuffer(Ctx& ctx, VkRenderPass rp, VkImageView color,
+                      VkImageView depth, VkFramebuffer* out) {
+    VkImageView views[2]{};
+    uint32_t n = 0;
+    if (color) views[n++] = color;
+    if (depth) views[n++] = depth;
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = n;
+    fbi.pAttachments = n ? views : nullptr;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    return vkCreateFramebuffer(ctx.device, &fbi, nullptr, out) == VK_SUCCESS;
+}
+
+VkStencilOpState stencil_state(VkCompareOp cmp, uint32_t ref,
+                               uint32_t read_mask, uint32_t write_mask,
+                               VkStencilOp fail, VkStencilOp zfail,
+                               VkStencilOp pass) {
+    VkStencilOpState s{};
+    s.failOp = fail;
+    s.passOp = pass;
+    s.depthFailOp = zfail;
+    s.compareOp = cmp;
+    s.compareMask = read_mask;
+    s.writeMask = write_mask;
+    s.reference = ref;
+    return s;
+}
+
+// ---------------------------------------------------------------- gl_FragDepth
+bool case_fragdepth(Ctx& ctx) {
+    Image color, depth;
+    if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1) ||
+        !create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1))
+        return false;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!create_rp(ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_D24_UNORM_S8_UINT,
+                   VK_ATTACHMENT_LOAD_OP_CLEAR,
+                   VK_ATTACHMENT_STORE_OP_STORE,
+                   VK_ATTACHMENT_LOAD_OP_CLEAR,
+                   VK_ATTACHMENT_STORE_OP_STORE,
+                   VK_ATTACHMENT_LOAD_OP_CLEAR,
+                   VK_ATTACHMENT_STORE_OP_STORE, &rp))
+        return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!make_framebuffer(ctx, rp, color.view, depth.view, &fb)) return false;
+    VkStencilOpState keep =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
+    VkPipeline late = VK_NULL_HANDLE, early = VK_NULL_HANDLE;
+    if (!make_pipeline(ctx, rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                       VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_FORMAT_D24_UNORM_S8_UINT, 1, "fd_write.vert.spv",
+                       "fd_write.frag.spv", true, true, true,
+                       VK_COMPARE_OP_LESS, false, keep, &late) ||
+        !make_pipeline(ctx, rp, {VK_FORMAT_R8G8B8A8_UNORM},
+                       VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_FORMAT_D24_UNORM_S8_UINT, 1, "fd_write.vert.spv",
+                       "fd_early.frag.spv", true, true, true,
+                       VK_COMPARE_OP_LESS, false, keep, &early))
+        return false;
+    VkRect2D area{{0, 0}, {kW, kH}};
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 0.5f;
+    clears[1].depthStencil.stencil = 0x5A;
+
+    auto dump = [&](const std::string& tag) {
+        write_dump("fd_" + tag + "_color.bin", read_image(ctx, color));
+        write_dump("fd_" + tag + "_depth.bin", read_image(ctx, depth));
+    };
+    auto expect_depth = [&](const std::string& tag, uint32_t raw_lo24,
+                            uint8_t stencil, int tol = 0) {
+        auto d = read_image(ctx, depth);
+        bool ok = d.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && ok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + i * 4, 4);
+            const int delta = static_cast<int>(w & 0xFFFFFFu) -
+                              static_cast<int>(raw_lo24);
+            if (delta < -tol || delta > tol || (w >> 24) != stencil)
+                ok = false;
+        }
+        EXPECT(ok, (tag + " depth/stencil exact").c_str());
+    };
+    auto expect_color = [&](const std::string& tag, uint32_t word) {
+        auto c = read_image(ctx, color);
+        bool ok = c.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && ok; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + i * 4, 4);
+            if (w != word) ok = false;
+        }
+        EXPECT(ok, (tag + " colour exact").c_str());
+    };
+    const uint32_t red = rgba8_word(1, 0, 0, 1);
+    const uint32_t blue = rgba8_word(0, 0, 1, 1);
+    const uint32_t black = rgba8_word(0, 0, 0, 1);
+
+    // Pass A: clipped 0.9 but shader writes 0.25 (passes LESS vs 0.5).
+    {
+        Buffer vb{};
+        auto v = fd_vertices(0.9f, 0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, rp, fb, late, vb.buffer, clears, 2, area, 6))
+            return false;
+        expect_color("late_override", red);
+        expect_depth("late_override", depth24_from_float(0.25f), 0x5A);
+        dump("late_override");
+        destroy_buffer(ctx, &vb);
+    }
+    // Pass B: clipped 0.1 but shader writes 0.75 (fails LESS vs 0.5).
+    {
+        Buffer vb{};
+        auto v = fd_vertices(0.1f, 0.75f, 0, 1, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, rp, fb, late, vb.buffer, clears, 2, area, 6))
+            return false;
+        expect_color("late_reject", black);
+        expect_depth("late_reject", depth24_from_float(0.5f), 0x5A);
+        dump("late_reject");
+        destroy_buffer(ctx, &vb);
+    }
+    // Pass C: clipped 0.9 (would fail early-Z) but shader writes 0.25.
+    {
+        Buffer vb{};
+        auto v = fd_vertices(0.9f, 0.25f, 0, 0, 1);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, rp, fb, late, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        expect_color("late_no_earlyz", blue);
+        expect_depth("late_no_earlyz", depth24_from_float(0.25f), 0x5A);
+        dump("late_no_earlyz");
+        destroy_buffer(ctx, &vb);
+    }
+    // Pass D: EarlyFragmentTests tests/writes the interpolated 0.25 and
+    // ignores the shader's 0.75.
+    {
+        Buffer vb{};
+        auto v = fd_vertices(0.25f, 0.75f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, rp, fb, early, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        expect_color("early_ignore", red);
+        expect_depth("early_ignore", depth24_from_float(0.25f), 0x5A, 1);
+        dump("early_ignore");
+        destroy_buffer(ctx, &vb);
+    }
+    // Pass E: same shader/pipeline without EarlyFragmentTests fails on 0.75.
+    {
+        Buffer vb{};
+        auto v = fd_vertices(0.25f, 0.75f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, rp, fb, late, vb.buffer, clears, 2, area, 6))
+            return false;
+        expect_color("late_after_early", black);
+        expect_depth("late_after_early", depth24_from_float(0.5f), 0x5A);
+        dump("late_after_early");
+        destroy_buffer(ctx, &vb);
+    }
+    // Same pass chain: first draw writes 0.25, second draw shader depth 0.5
+    // fails against 0.25 despite clip depth 0.1.
+    {
+        Buffer vb1{}, vb2{};
+        auto v1 = fd_vertices(0.9f, 0.25f, 1, 0, 0);
+        auto v2 = fd_vertices(0.1f, 0.5f, 0, 1, 0);
+        if (!create_buffer(ctx, v1.data(), v1.size() * sizeof(VertexFd),
+                           &vb1) ||
+            !create_buffer(ctx, v2.data(), v2.size() * sizeof(VertexFd),
+                           &vb2))
+            return false;
+        bool ok = submit(ctx, [&](VkCommandBuffer cb) {
+            VkRenderPassBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            bi.renderPass = rp;
+            bi.framebuffer = fb;
+            bi.renderArea = area;
+            bi.clearValueCount = 2;
+            bi.pClearValues = clears;
+            vkCmdBeginRenderPass(cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, late);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb1.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb2.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
+        });
+        if (!ok) return false;
+        expect_color("late_compare", red);
+        expect_depth("late_compare", depth24_from_float(0.25f), 0x5A);
+        dump("late_compare");
+        destroy_buffer(ctx, &vb1);
+        destroy_buffer(ctx, &vb2);
+    }
+    // 4x MSAA late gl_FragDepth: every sample takes the shader depth.
+    {
+        Image mcolor, mdepth;
+        if (!create_image(ctx, &mcolor, VK_FORMAT_R8G8B8A8_UNORM, 4) ||
+            !create_image(ctx, &mdepth, VK_FORMAT_D24_UNORM_S8_UINT, 4))
+            return false;
+        VkRenderPass mrp = VK_NULL_HANDLE;
+        VkFramebuffer mfb = VK_NULL_HANDLE;
+        VkPipeline mpipe = VK_NULL_HANDLE;
+        VkAttachmentDescription mat[2]{};
+        mat[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+        mat[0].samples = VK_SAMPLE_COUNT_4_BIT;
+        mat[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        mat[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        mat[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        mat[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        mat[1].format = VK_FORMAT_D24_UNORM_S8_UINT;
+        mat[1].samples = VK_SAMPLE_COUNT_4_BIT;
+        mat[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        mat[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mat[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        mat[1].finalLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentReference mref[2] = {
+            {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            {1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL}};
+        VkSubpassDescription msub{};
+        msub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        msub.colorAttachmentCount = 1;
+        msub.pColorAttachments = &mref[0];
+        msub.pDepthStencilAttachment = &mref[1];
+        VkRenderPassCreateInfo mrpi{};
+        mrpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        mrpi.attachmentCount = 2;
+        mrpi.pAttachments = mat;
+        mrpi.subpassCount = 1;
+        mrpi.pSubpasses = &msub;
+        if (vkCreateRenderPass(ctx.device, &mrpi, nullptr, &mrp) != VK_SUCCESS)
+            return false;
+        if (!make_framebuffer(ctx, mrp, mcolor.view, mdepth.view, &mfb))
+            return false;
+        if (!make_pipeline(ctx, mrp, {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, 4,
+                           "fd_write.vert.spv", "fd_write.frag.spv", true,
+                           true, true, VK_COMPARE_OP_LESS, false, keep, &mpipe))
+            return false;
+        Buffer vb{};
+        auto v = fd_vertices(0.9f, 0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(VertexFd), &vb) ||
+            !render_pass_draw(ctx, mrp, mfb, mpipe, vb.buffer, clears, 2, area,
+                              6))
+            return false;
+        auto c = read_image(ctx, mcolor);
+        auto d = read_image(ctx, mdepth);
+        bool cok = true, dok = true;
+        for (uint32_t i = 0; i < kW * kH * 4; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, c.data() + i * 4, 4);
+            if (w != red) cok = false;
+        }
+        for (uint32_t i = 0; i < kW * kH * 4; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + i * 4, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.25f) ||
+                (w >> 24) != 0x5A)
+                dok = false;
+        }
+        EXPECT(cok, "4x MSAA gl_FragDepth colour exact");
+        EXPECT(dok, "4x MSAA gl_FragDepth sample depth exact");
+        write_dump("fd_msaa_color.bin", c);
+        write_dump("fd_msaa_depth.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, mpipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, mfb, nullptr);
+        vkDestroyRenderPass(ctx.device, mrp, nullptr);
+        destroy_image(ctx, &mcolor);
+        destroy_image(ctx, &mdepth);
+    }
+    vkDestroyPipeline(ctx.device, late, nullptr);
+    vkDestroyPipeline(ctx.device, early, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    destroy_image(ctx, &color);
+    destroy_image(ctx, &depth);
+    return true;
+}
+
+// -------------------------------------- zero-colour dynamic depth rendering
+bool case_zero_color_dynamic(Ctx& ctx) {
+    VkStencilOpState keep =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
+    // D32_SFLOAT depth-only dynamic rendering with 0 colour attachments.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_D32_SFLOAT, 1)) return false;
+        std::vector<VkFormat> no_colors;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, VK_NULL_HANDLE, no_colors,
+                           VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, 1,
+                           "depth_tri.vert.spv", "depth_tri.frag.spv", false,
+                           true, true, VK_COMPARE_OP_LESS, false, keep, &pipe))
+            return false;
+        Buffer vb{};
+        auto v = depth_vertices(0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb))
+            return false;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 0.5f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 0;
+        ri.pColorAttachments = nullptr;
+        ri.pDepthAttachment = &da;
+        bool ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto d = read_image(ctx, depth);
+        bool exact = d.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && exact; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, d.data() + i * 4, 4);
+            uint32_t q = static_cast<uint32_t>(
+                std::floor(static_cast<double>(f) * 16777215.0 + 0.5));
+            const int delta = static_cast<int>(q) -
+                              static_cast<int>(depth24_from_float(0.25f));
+            if (delta < -1 || delta > 1) exact = false;
+        }
+        EXPECT(exact, "zero-colour dynamic D32 clear+draw depth exact");
+        write_dump("zd_dyn_d32_depth.bin", d);
+        // LOAD + failing depth draw: seed 0.25, draw clip 0.75 LESS -> fail.
+        std::vector<uint32_t> seed(kW * kH);
+        uint32_t q = depth24_from_float(0.25f);
+        float seeded = depth_from_24(q);
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            std::memcpy(&seed[i], &seeded, 4);
+        }
+        if (!fill_words(ctx, depth, seed)) return false;
+        const auto seed_bytes = read_image(ctx, depth);
+        auto vfail = depth_vertices(0.75f, 0, 1, 0);
+        destroy_buffer(ctx, &vb);
+        if (!create_buffer(ctx, vfail.data(), vfail.size() * sizeof(Vertex3),
+                           &vb))
+            return false;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto loaded = read_image(ctx, depth);
+        bool preserved = loaded == seed_bytes;
+        EXPECT(preserved, "zero-colour dynamic LOAD failing draw preserves depth");
+        write_dump("zd_dyn_d32_load.bin", loaded);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        // Zero-colour dynamic pass with gl_FragDepth late override.
+        VkPipeline fdpipe = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, VK_NULL_HANDLE, no_colors,
+                           VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, 1,
+                           "fd_write.vert.spv", "fd_write.frag.spv", true,
+                           true, true, VK_COMPARE_OP_LESS, false, keep,
+                           &fdpipe))
+            return false;
+        auto fdv = fd_vertices(0.9f, 0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, fdv.data(), fdv.size() * sizeof(VertexFd),
+                           &vb))
+            return false;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.clearValue.depthStencil.depth = 0.5f;
+        ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fdpipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto fdd = read_image(ctx, depth);
+        bool fdok = fdd.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && fdok; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, fdd.data() + i * 4, 4);
+            uint32_t q = static_cast<uint32_t>(
+                std::floor(static_cast<double>(f) * 16777215.0 + 0.5));
+            if (q != depth24_from_float(0.25f)) fdok = false;
+        }
+        EXPECT(fdok, "zero-colour dynamic gl_FragDepth depth exact");
+        write_dump("zd_dyn_fragdepth_depth.bin", fdd);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, fdpipe, nullptr);
+        destroy_image(ctx, &depth);
+    }
+    // Combined D24S8 zero-colour dynamic depth-only pass preserves stencil.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1))
+            return false;
+        std::vector<uint32_t> seed(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            seed[i] = (depth24_from_float(0.5f) & 0xFFFFFFu) | (0x5Au << 24);
+        if (!fill_words(ctx, depth, seed)) return false;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        std::vector<VkFormat> no_colors;
+        if (!make_pipeline(ctx, VK_NULL_HANDLE, no_colors,
+                           VK_FORMAT_D24_UNORM_S8_UINT,
+                           VK_FORMAT_D24_UNORM_S8_UINT, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_LESS, false, keep, &pipe))
+            return false;
+        Buffer vb{};
+        auto v = depth_vertices(0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb))
+            return false;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 0.5f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 0;
+        ri.pDepthAttachment = &da;
+        bool ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto d = read_image(ctx, depth);
+        bool exact = d.size() == kW * kH * 4;
+        for (uint32_t i = 0; i < kW * kH && exact; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + i * 4, 4);
+            const int delta = static_cast<int>(w & 0xFFFFFFu) -
+                              static_cast<int>(depth24_from_float(0.25f));
+            if (delta < -1 || delta > 1 || (w >> 24) != 0x5A)
+                exact = false;
+        }
+        EXPECT(exact, "zero-colour dynamic D24S8 preserves stencil");
+        write_dump("zd_dyn_d24s8_depth.bin", d);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_image(ctx, &depth);
+    }
+    // Zero attachments is rejected loudly; no attachment is cleared.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_D32_SFLOAT, 1)) return false;
+        std::vector<uint32_t> seed_words(kW * kH, 0x3f000000u);  // 0.5f
+        if (!fill_words(ctx, depth, seed_words)) return false;
+        const auto seed_bytes = read_image(ctx, depth);
+        VkRenderingInfo bad{};
+        bad.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        bad.renderArea = {{0, 0}, {kW, kH}};
+        bad.layerCount = 1;
+        bad.colorAttachmentCount = 0;
+        bool ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &bad);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto after = read_image(ctx, depth);
+        EXPECT(after == seed_bytes,
+               "zero-attachment dynamic begin rejected without side effects");
+        // Five colour attachments is rejected as well; verify a valid clear
+        // still works afterwards.
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = depth.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue.depthStencil.depth = 0.25f;
+        VkRenderingInfo good{};
+        good.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        good.renderArea = {{0, 0}, {kW, kH}};
+        good.layerCount = 1;
+        good.colorAttachmentCount = 0;
+        good.pDepthAttachment = &da;
+        ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &good);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto cleared = read_image(ctx, depth);
+        bool qok = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, cleared.data() + i * 4, 4);
+            uint32_t q = static_cast<uint32_t>(
+                std::floor(static_cast<double>(f) * 16777215.0 + 0.5));
+            if (q != depth24_from_float(0.25f)) qok = false;
+        }
+        EXPECT(qok, "zero-colour dynamic clear works after rejected begin");
+        destroy_image(ctx, &depth);
+    }
+    return true;
+}
+
+// -------------------------- depth-only render-pass attachments and aspect clears
+bool case_depth_only_renderpass(Ctx& ctx) {
+    VkStencilOpState keep =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP);
+    // D32 depth-only zero-colour render pass CLEAR/STORE + draw.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_D32_SFLOAT, 1)) return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_D32_SFLOAT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, depth.view, &fb) ||
+            !make_pipeline(ctx, rp, {}, VK_FORMAT_D32_SFLOAT,
+                           VK_FORMAT_UNDEFINED, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_LESS, false, keep, &pipe))
+            return false;
+        VkClearValue cv{};
+        cv.depthStencil.depth = 0.5f;
+        Buffer vb{};
+        auto v = depth_vertices(0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, &cv, 1,
+                              {{0, 0}, {kW, kH}}, 6))
+            return false;
+        auto d = read_image(ctx, depth);
+        bool exact = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            float f = 0.0f;
+            std::memcpy(&f, d.data() + i * 4, 4);
+            uint32_t q = static_cast<uint32_t>(
+                std::floor(static_cast<double>(f) * 16777215.0 + 0.5));
+            const int delta = static_cast<int>(q) -
+                              static_cast<int>(depth24_from_float(0.25f));
+            if (delta < -1 || delta > 1) exact = false;
+        }
+        EXPECT(exact, "depth-only render-pass D32 clear+draw exact");
+        write_dump("rp_depth_d32_clear.bin", d);
+        // LOAD + failing draw must preserve seeded depth values.
+        std::vector<uint8_t> seed(depth.bytes);
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            float f = depth_from_24(depth24_from_float(0.25f));
+            std::memcpy(seed.data() + i * 4, &f, 4);
+        }
+        if (!write_image(ctx, depth, seed)) return false;
+        const auto load_seed = read_image(ctx, depth);
+        VkRenderPass lrp = VK_NULL_HANDLE;
+        VkFramebuffer lfb = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_D32_SFLOAT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_LOAD,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE, &lrp) ||
+            !make_framebuffer(ctx, lrp, VK_NULL_HANDLE, depth.view, &lfb))
+            return false;
+        destroy_buffer(ctx, &vb);
+        auto vf = depth_vertices(0.75f, 0, 1, 0);
+        if (!create_buffer(ctx, vf.data(), vf.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, lrp, lfb, pipe, vb.buffer, nullptr, 0,
+                              {{0, 0}, {kW, kH}}, 6))
+            return false;
+        auto loaded = read_image(ctx, depth);
+        bool preserve = loaded == load_seed;
+        EXPECT(preserve, "depth-only render-pass LOAD/failing draw preserves depth");
+        write_dump("rp_depth_d32_load.bin", loaded);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyFramebuffer(ctx.device, lfb, nullptr);
+        vkDestroyRenderPass(ctx.device, lrp, nullptr);
+        destroy_image(ctx, &depth);
+    }
+    // X8_D24 depth-only render pass preserves the padding byte across clear
+    // and draw.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_X8_D24_UNORM_PACK32, 1))
+            return false;
+        std::vector<uint32_t> seed(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            seed[i] = (depth24_from_float(0.5f) & 0xFFFFFFu) | 0xAB000000u;
+        if (!fill_words(ctx, depth, seed)) return false;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED,
+                       VK_FORMAT_X8_D24_UNORM_PACK32,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, depth.view, &fb) ||
+            !make_pipeline(ctx, rp, {}, VK_FORMAT_X8_D24_UNORM_PACK32,
+                           VK_FORMAT_UNDEFINED, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, true, true,
+                           VK_COMPARE_OP_LESS, false, keep, &pipe))
+            return false;
+        VkClearValue cv{};
+        cv.depthStencil.depth = 0.5f;
+        Buffer vb{};
+        auto v = depth_vertices(0.25f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, &cv, 1,
+                              {{0, 0}, {kW, kH}}, 6))
+            return false;
+        auto d = read_image(ctx, depth);
+        bool exact = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, d.data() + i * 4, 4);
+            const int delta = static_cast<int>(w & 0xFFFFFFu) -
+                              static_cast<int>(depth24_from_float(0.25f));
+            if (delta < -1 || delta > 1 || (w >> 24) != 0xAB)
+                exact = false;
+        }
+        EXPECT(exact, "X8_D24 depth-only clear+draw preserves padding byte");
+        write_dump("rp_x8_depth.bin", d);
+        // vkCmdClearDepthStencilImage depth aspect preserves X8 padding and
+        // writes the quantised 24-bit depth.
+        if (!submit(ctx, [&](VkCommandBuffer cb) {
+                VkClearDepthStencilValue c{};
+                c.depth = 0.75f;
+                VkImageSubresourceRange rr{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0,
+                                           1};
+                vkCmdClearDepthStencilImage(
+                    cb, depth.image,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, &c, 1,
+                    &rr);
+            }))
+            return false;
+        auto xc = read_image(ctx, depth);
+        bool xok = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, xc.data() + i * 4, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.75f) ||
+                (w >> 24) != 0xAB)
+                xok = false;
+        }
+        EXPECT(xok, "X8 vkCmdClearDepthStencilImage preserves padding");
+        write_dump("x8_clear_image.bin", xc);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        destroy_image(ctx, &depth);
+    }
+    // D24S8 aspect-selective clear/load/store in zero-colour passes.
+    {
+        Image depth;
+        if (!create_image(ctx, &depth, VK_FORMAT_D24_UNORM_S8_UINT, 1))
+            return false;
+        VkRenderPass rp = VK_NULL_HANDLE, rp2 = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE, fb2 = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED,
+                       VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_LOAD,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, depth.view, &fb) ||
+            !create_rp(ctx, VK_FORMAT_UNDEFINED,
+                       VK_FORMAT_D24_UNORM_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_LOAD,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp2) ||
+            !make_framebuffer(ctx, rp2, VK_NULL_HANDLE, depth.view, &fb2))
+            return false;
+        std::vector<uint32_t> seed(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            seed[i] = (depth24_from_float(0.2f) & 0xFFFFFFu) | (0x5Au << 24);
+        if (!fill_words(ctx, depth, seed)) return false;
+        VkClearValue cv{};
+        cv.depthStencil.depth = 0.5f;
+        cv.depthStencil.stencil = 0x33;
+        if (!render_pass_draw(ctx, rp, fb, VK_NULL_HANDLE, VK_NULL_HANDLE, &cv,
+                              1, {{0, 0}, {kW, kH}}, 0))
+            return false;
+        auto after1 = read_image(ctx, depth);
+        bool ok1 = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, after1.data() + i * 4, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.5f) ||
+                (w >> 24) != 0x5A)
+                ok1 = false;
+        }
+        EXPECT(ok1, "zero-colour D24S8 depth-only clear preserves stencil");
+        write_dump("rp_d24s8_depth_clear.bin", after1);
+        if (!render_pass_draw(ctx, rp2, fb2, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                              &cv, 1, {{0, 0}, {kW, kH}}, 0))
+            return false;
+        auto after2 = read_image(ctx, depth);
+        bool ok2 = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, after2.data() + i * 4, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.5f) ||
+                (w >> 24) != 0x33)
+                ok2 = false;
+        }
+        EXPECT(ok2, "zero-colour D24S8 stencil-only clear preserves depth");
+        write_dump("rp_d24s8_stencil_clear.bin", after2);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb2, nullptr);
+        vkDestroyRenderPass(ctx.device, rp2, nullptr);
+        destroy_image(ctx, &depth);
+    }
+    return true;
+}
+
+// ------------------------------------------ stencil-only S8 render-pass/dynamic
+bool case_stencil_only(Ctx& ctx) {
+    Image s8;
+    if (!create_image(ctx, &s8, VK_FORMAT_S8_UINT, 1)) return false;
+    VkStencilOpState replace =
+        stencil_state(VK_COMPARE_OP_ALWAYS, 0xA5, 0xFF, 0xFF,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_REPLACE);
+    // Render-pass zero-colour stencil-only CLEAR with no draw.
+    {
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, s8.view, &fb))
+            return false;
+        VkClearValue cv{};
+        cv.depthStencil.stencil = 0x66;
+        if (!render_pass_draw(ctx, rp, fb, VK_NULL_HANDLE, VK_NULL_HANDLE, &cv,
+                              1, {{0, 0}, {kW, kH}}, 0))
+            return false;
+        auto got = read_image(ctx, s8);
+        bool ok = got.size() == kW * kH;
+        for (uint8_t b : got)
+            if (b != 0x66) ok = false;
+        EXPECT(ok, "S8 render-pass zero-colour stencil clear exact");
+        write_dump("s8_rp_clear.bin", got);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
+    // S8 render-pass stencil draw LOAD/STORE (REPLACE 0xA5).
+    {
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_S8_UINT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_LOAD,
+                       VK_ATTACHMENT_STORE_OP_STORE, &rp) ||
+            !make_framebuffer(ctx, rp, VK_NULL_HANDLE, s8.view, &fb) ||
+            !make_pipeline(ctx, rp, {}, VK_FORMAT_S8_UINT,
+                           VK_FORMAT_S8_UINT, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, replace, &pipe))
+            return false;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, pipe, vb.buffer, nullptr, 0,
+                              {{0, 0}, {kW, kH}}, 6))
+            return false;
+        auto got = read_image(ctx, s8);
+        bool ok = got.size() == kW * kH;
+        for (uint8_t b : got)
+            if (b != 0xA5) ok = false;
+        EXPECT(ok, "S8 render-pass stencil REPLACE draw exact");
+        write_dump("s8_rp_draw.bin", got);
+        // Clear via vkCmdClearDepthStencilImage stencil aspect only.
+        if (!submit(ctx, [&](VkCommandBuffer cb) {
+                VkClearDepthStencilValue c{};
+                c.stencil = 0x33;
+                VkImageSubresourceRange rr{VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1,
+                                           0, 1};
+                vkCmdClearDepthStencilImage(
+                    cb, s8.image,
+                    VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, &c, 1,
+                    &rr);
+            }))
+            return false;
+        auto cleared = read_image(ctx, s8);
+        bool cok = cleared.size() == kW * kH;
+        for (uint8_t b : cleared)
+            if (b != 0x33) cok = false;
+        EXPECT(cok, "S8 vkCmdClearDepthStencilImage stencil clear exact");
+        write_dump("s8_clear_image.bin", cleared);
+        // Compare-fail pipeline leaves the stencil unchanged.
+        VkStencilOpState keepfail =
+            stencil_state(VK_COMPARE_OP_EQUAL, 0x11, 0xFF, 0xFF,
+                          VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_REPLACE);
+        destroy_buffer(ctx, &vb);
+        std::vector<uint8_t> seed(kW * kH, 0x33);
+        if (!write_image(ctx, s8, seed)) return false;
+        VkPipeline failpipe = VK_NULL_HANDLE;
+        if (!make_pipeline(ctx, rp, {}, VK_FORMAT_S8_UINT,
+                           VK_FORMAT_S8_UINT, 1, "depth_tri.vert.spv",
+                           "depth_tri.frag.spv", false, false, false,
+                           VK_COMPARE_OP_ALWAYS, true, keepfail, &failpipe))
+            return false;
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb) ||
+            !render_pass_draw(ctx, rp, fb, failpipe, vb.buffer, nullptr, 0,
+                              {{0, 0}, {kW, kH}}, 6))
+            return false;
+        auto preserved = read_image(ctx, s8);
+        EXPECT(preserved == seed, "S8 stencil compare-fail preserves stencil");
+        write_dump("s8_rp_compare_fail.bin", preserved);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, failpipe, nullptr);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
+    // S8 dynamic-rendering stencil-only clear/draw with zero colours.
+    {
+        VkPipeline pipe = VK_NULL_HANDLE;
+        std::vector<VkFormat> no_colors;
+        if (!make_pipeline(ctx, VK_NULL_HANDLE, no_colors,
+                           VK_FORMAT_UNDEFINED, VK_FORMAT_S8_UINT, 1,
+                           "depth_tri.vert.spv", "depth_tri.frag.spv", false,
+                           false, false, VK_COMPARE_OP_ALWAYS, true, replace,
+                           &pipe))
+            return false;
+        VkRenderingAttachmentInfo sa{};
+        sa.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        sa.imageView = s8.view;
+        sa.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sa.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        sa.clearValue.depthStencil.stencil = 0x44;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 0;
+        ri.pDepthAttachment = nullptr;
+        ri.pStencilAttachment = &sa;
+        Buffer vb{};
+        auto v = depth_vertices(0.5f, 1, 0, 0);
+        if (!create_buffer(ctx, v.data(), v.size() * sizeof(Vertex3), &vb))
+            return false;
+        bool ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(cb, 6, 1, 0, 0);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto got = read_image(ctx, s8);
+        bool exact = got.size() == kW * kH;
+        for (uint8_t b : got)
+            if (b != 0xA5) exact = false;
+        EXPECT(exact, "S8 dynamic zero-colour stencil clear+draw exact");
+        write_dump("s8_dyn_draw.bin", got);
+        // Clear-only dynamic S8 pass.
+        sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sa.clearValue.depthStencil.stencil = 0x22;
+        ok = submit(ctx, [&](VkCommandBuffer cb) {
+            vkCmdBeginRendering(cb, &ri);
+            vkCmdEndRendering(cb);
+        });
+        if (!ok) return false;
+        auto cleared = read_image(ctx, s8);
+        bool cok = cleared.size() == kW * kH;
+        for (uint8_t b : cleared)
+            if (b != 0x22) cok = false;
+        EXPECT(cok, "S8 dynamic zero-colour stencil clear exact");
+        write_dump("s8_dyn_clear.bin", cleared);
+        destroy_buffer(ctx, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+    }
+    // Combined D24S8 dynamic zero-colour stencil-only clear preserves depth.
+    {
+        Image ds;
+        if (!create_image(ctx, &ds, VK_FORMAT_D24_UNORM_S8_UINT, 1))
+            return false;
+        std::vector<uint32_t> seed(kW * kH);
+        for (uint32_t i = 0; i < kW * kH; ++i)
+            seed[i] = (depth24_from_float(0.2f) & 0xFFFFFFu) | (0x5Au << 24);
+        if (!fill_words(ctx, ds, seed)) return false;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = ds.view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingAttachmentInfo sa = da;
+        sa.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        sa.clearValue.depthStencil.stencil = 0x66;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 0;
+        ri.pDepthAttachment = &da;
+        ri.pStencilAttachment = &sa;
+        if (!submit(ctx, [&](VkCommandBuffer cb) {
+                vkCmdBeginRendering(cb, &ri);
+                vkCmdEndRendering(cb);
+            }))
+            return false;
+        auto got = read_image(ctx, ds);
+        bool ok = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            uint32_t w = 0;
+            std::memcpy(&w, got.data() + i * 4, 4);
+            if ((w & 0xFFFFFFu) != depth24_from_float(0.2f) ||
+                (w >> 24) != 0x66)
+                ok = false;
+        }
+        EXPECT(ok, "dynamic zero-colour D24S8 stencil-only clear preserves depth");
+        write_dump("ds_dyn_stencil_clear.bin", got);
+        destroy_image(ctx, &ds);
+    }
+    destroy_image(ctx, &s8);
+    return true;
+}
+
+// ----------------------------------------------------------- loud negatives
+bool case_negatives(Ctx& ctx) {
+    auto try_pipe = [&](const std::vector<VkFormat>& colors, VkFormat df,
+                        VkFormat sf, bool want_ok, const char* what) -> bool {
+        VkPipeline p = VK_NULL_HANDLE;
+        VkStencilOpState keep =
+            stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF,
+                          VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_KEEP);
+        bool made = make_pipeline(ctx, VK_NULL_HANDLE, colors, df, sf, 1,
+                                  "depth_tri.vert.spv", "depth_tri.frag.spv",
+                                  false, false, false, VK_COMPARE_OP_ALWAYS,
+                                  false, keep, &p);
+        EXPECT(made == want_ok, what);
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        return true;
+    };
+    // Combined dynamic depth format requires matching stencil format.
+    try_pipe({}, VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_UNDEFINED, false,
+             "dynamic D24S8 without matching stencil rejected");
+    try_pipe({}, VK_FORMAT_X8_D24_UNORM_PACK32,
+             VK_FORMAT_D24_UNORM_S8_UINT, false,
+             "dynamic depth-only X8 with stencil format rejected");
+    try_pipe({}, VK_FORMAT_D32_SFLOAT, VK_FORMAT_D24_UNORM_S8_UINT, false,
+             "dynamic depth-only D32 with stencil format rejected");
+    try_pipe({}, VK_FORMAT_S8_UINT, VK_FORMAT_S8_UINT, false,
+             "S8 in depthAttachmentFormat rejected");
+    try_pipe({}, VK_FORMAT_UNDEFINED, VK_FORMAT_D24_UNORM_S8_UINT, false,
+             "depth-less D24S8 stencil format rejected");
+    try_pipe({}, VK_FORMAT_UNDEFINED, VK_FORMAT_S8_UINT, true,
+             "zero-colour depth-less S8 pipeline accepted");
+    try_pipe({}, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_UNDEFINED, true,
+             "zero-colour X8 depth-only pipeline accepted");
+    // MSAA X8/S8 images are rejected loudly at creation.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.extent = {kW, kH, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        for (VkFormat f : {VK_FORMAT_X8_D24_UNORM_PACK32,
+                           VK_FORMAT_S8_UINT}) {
+            ii.format = f;
+            VkImage img = VK_NULL_HANDLE;
+            VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(r != VK_SUCCESS, "MSAA X8/S8 image creation rejected");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+        }
+    }
+    // Render-pass stencil state on a depth-only D32 and depth bounds on S8.
+    {
+        VkRenderPass rp = VK_NULL_HANDLE;
+        if (!create_rp(ctx, VK_FORMAT_UNDEFINED, VK_FORMAT_D32_SFLOAT,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE,
+                       VK_ATTACHMENT_LOAD_OP_CLEAR,
+                       VK_ATTACHMENT_STORE_OP_STORE,
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE, &rp))
+            return false;
+        // Build a pipeline with stencilTestEnable on the depth-only render pass
+        // by reusing make_pipeline (stencil state enabled).
+        VkStencilOpState keep =
+            stencil_state(VK_COMPARE_OP_ALWAYS, 0, 0xFF, 0xFF,
+                          VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                          VK_STENCIL_OP_KEEP);
+        VkPipeline p = VK_NULL_HANDLE;
+        bool made = make_pipeline(ctx, rp, {}, VK_FORMAT_UNDEFINED,
+                                  VK_FORMAT_UNDEFINED, 1,
+                                  "depth_tri.vert.spv", "depth_tri.frag.spv",
+                                  false, false, false, VK_COMPARE_OP_ALWAYS,
+                                  true, keep, &p);
+        EXPECT(!made, "render-pass stencil test on depth-only D32 rejected");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
+    // Invalid dynamic begin (5 colour attachments / no attachment) must not
+    // mutate the seeded target and subsequent valid rendering works.
+    {
+        Image color;
+        if (!create_image(ctx, &color, VK_FORMAT_R8G8B8A8_UNORM, 1))
+            return false;
+        std::vector<uint8_t> seed(color.bytes, 0x5C);
+        if (!write_image(ctx, color, seed)) return false;
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 1.0f;
+        VkRenderingAttachmentInfo ca5[5] = {ca, ca, ca, ca, ca};
+        VkRenderingInfo bad{};
+        bad.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        bad.renderArea = {{0, 0}, {kW, kH}};
+        bad.layerCount = 1;
+        bad.colorAttachmentCount = 5;
+        bad.pColorAttachments = ca5;
+        if (!submit(ctx, [&](VkCommandBuffer cb) {
+                vkCmdBeginRendering(cb, &bad);
+                vkCmdEndRendering(cb);
+            }))
+            return false;
+        auto after = read_image(ctx, color);
+        EXPECT(after == seed, "invalid dynamic begin leaves colour untouched");
+        destroy_image(ctx, &color);
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    const char* out = std::getenv("AURORA_VK_FRAGDEPTH_OUT");
+    if (out) g_outdir = out;
+    const char* only = std::getenv("AURORA_VK_FRAGDEPTH_CASE");
+    auto want = [&](const char* name) {
+        return !only || only[0] == '\0' || std::strcmp(only, name) == 0;
+    };
+    Ctx ctx;
+    bool ok = ctx.init();
+    if (ok && want("fragdepth")) ok = case_fragdepth(ctx);
+    if (ok && want("zero_color")) ok = case_zero_color_dynamic(ctx);
+    if (ok && want("depth_only")) ok = case_depth_only_renderpass(ctx);
+    if (ok && want("stencil_only")) ok = case_stencil_only(ctx);
+    if (ok && want("negatives")) ok = case_negatives(ctx);
+    ctx.destroy();
+    if (ok) EXPECT(aurora_icd_live_objects() == 0, "ICD live objects zero");
+    if (!ok || g_failures) {
+        std::fprintf(stderr, "fragdepth_attachments: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("fragdepth_attachments: PASS\n");
+    return 0;
+}

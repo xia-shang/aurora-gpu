@@ -7565,12 +7565,6 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  float depth, uint8_t stencil,
                                  bool clear_depth, bool clear_stencil,
                                  std::string* error, uint32_t layer = 0) {
-    if (is_x8d24_format(image->info.format) ||
-        is_s8_uint_format(image->info.format)) {
-        *error = "RTL depth/stencil clear does not support X8_D24_UNORM_PACK32 "
-                 "or S8_UINT (host RefBackend only)";
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
     uint32_t depth_format = 0;
     if (!rtl_depth_format(image->info.format, &depth_format)) {
         if (image->info.format == VK_FORMAT_D16_UNORM) {
@@ -7605,13 +7599,30 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
 
     const uint64_t layer_offset = image_subresource_offset(image, layer, 0);
     if (depth_format == 1) {
-        // Packed D24S8 (per-sample u32 words at 4x/8x): clear in place.
+        // Packed D24S8 (per-sample u32 words at 4x/8x), or X8_D24_UNORM_PACK32
+        // which shares the low-24-bit depth word and preserves its padding
+        // byte: clear in place.
         job.depth_base = image->device_address + layer_offset;
         job.clear_depth = depth24_from_float(value);
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
             *error = "RTL depth/stencil clear: " + result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        return VK_SUCCESS;
+    }
+
+    if (depth_format == 3) {
+        // S8_UINT stencil-only: one byte per pixel at stencil_base (1x only).
+        job.depth_base = 0;
+        job.stencil_base = image->device_address + layer_offset;
+        job.clear_mask = clear_stencil ? 4u : 0u;
+        job.clear_stencil = stencil;
+        const aurora::DispatchResult result =
+            device->backend->rop(job, device->memory);
+        if (!result.ok) {
+            *error = "RTL stencil-only clear: " + result.fault.message;
             return VK_ERROR_DEVICE_LOST;
         }
         return VK_SUCCESS;
@@ -8272,11 +8283,6 @@ struct RenderTarget {
 bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
                            std::string* error) {
     if (cmd.dynamic_rendering) {
-        if (cmd.color_views.empty()) {
-            *error = "vkCmdDraw: dynamic rendering has no colour attachment "
-                     "views";
-            return false;
-        }
         t->colors.clear();
         t->color_views = cmd.color_views;
         for (size_t i = 0; i < cmd.color_views.size(); ++i) {
@@ -8304,29 +8310,44 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
             }
             t->colors.push_back(v->image);
         }
-        t->color = t->colors[0];
-        t->width = t->color->info.extent.width;
-        t->height = t->color->info.extent.height;
-        t->samples = image_sample_count(t->color);
-        t->has_depth = cmd.has_depth;
+        t->color = t->colors.empty() ? nullptr : t->colors[0];
+        // Dynamic rendering can bind zero colour attachments: depth/stencil
+        // attachments then provide the target extent. A stencil-only S8_UINT
+        // attachment is stored through the single depth/stencil image slot.
+        VkImageView_T* depth_slot_view = nullptr;
+        if (cmd.has_depth) {
+            depth_slot_view = cmd.depth_view;
+        } else if (cmd.has_stencil) {
+            depth_slot_view = cmd.stencil_view;
+        }
+        t->depth_view = depth_slot_view;
+        t->depth = nullptr;
+        t->has_depth = false;
         t->has_stencil = cmd.has_stencil;
-        t->depth_view = cmd.depth_view;
-        if (t->has_depth) {
-            if (!cmd.depth_view ||
-                !is_obj(&cmd.depth_view->h, ObjType::ImageView) ||
-                !cmd.depth_view->image ||
-                !is_obj(&cmd.depth_view->image->h, ObjType::Image)) {
+        if (depth_slot_view) {
+            if (!is_obj(&depth_slot_view->h, ObjType::ImageView) ||
+                !depth_slot_view->image ||
+                !is_obj(&depth_slot_view->image->h, ObjType::Image)) {
                 *error = "vkCmdDraw: dynamic rendering has no valid depth "
                          "attachment view";
                 return false;
             }
-            t->depth = cmd.depth_view->image;
+            t->depth = depth_slot_view->image;
             if (!t->depth->bound) {
                 *error = "vkCmdDraw: dynamic depth attachment image is not "
                          "bound";
                 return false;
             }
+            t->has_depth = true;
         }
+        VkImage_T* anchor = t->color ? t->color : t->depth;
+        if (!anchor) {
+            *error = "vkCmdDraw: dynamic rendering has no attachment target";
+            return false;
+        }
+        t->width = anchor->info.extent.width;
+        t->height = anchor->info.extent.height;
+        t->samples = image_sample_count(anchor);
         return true;
     }
     VkFramebuffer_T* fb = cmd.framebuffer;
@@ -8437,18 +8458,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (target.has_depth && target.depth)
         rtl_depth_layer_off =
             image_subresource_offset(target.depth, rtl_depth_layer, 0);
-    if (target.has_depth && target.depth &&
-        (is_x8d24_format(target.depth->info.format) ||
-         is_s8_uint_format(target.depth->info.format))) {
-        *error = "vkCmdDraw: the RTL graphics backend does not support "
-                 "X8_D24_UNORM_PACK32 or S8_UINT depth/stencil attachments "
-                 "(host RefBackend only)";
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    VkImage_T* image = target.color;
+    VkImage_T* image = target.color ? target.color : target.depth;
     const uint32_t color_count = static_cast<uint32_t>(target.colors.size());
-    if (color_count < 1 || color_count > 4) {
-        *error = "vkCmdDraw: the RTL graphics backend supports 1..4 colour "
+    if (color_count > 4) {
+        *error = "vkCmdDraw: the RTL graphics backend supports 0..4 colour "
                  "attachments";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -8483,7 +8496,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " extent differs from the framebuffer";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (image_sample_count(ci) != image_sample_count(image)) {
+        if (image_sample_count(ci) != target.samples) {
             *error = "vkCmdDraw: colour attachment " + std::to_string(i) +
                      " sample count differs from attachment 0";
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -8520,7 +8533,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "is supported";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    const uint32_t color_format = color_formats[0];
+    const uint32_t color_format = color_count > 0 ? color_formats[0] : 0;
     uint32_t depth_format = 0;
     if (depth_image &&
         !rtl_depth_format(depth_image->info.format, &depth_format)) {
@@ -8535,19 +8548,29 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  " is not a ROP v2 depth attachment";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    // In dynamic rendering the stencil aspect is bound only when
-    // pStencilAttachment is provided (combined depth/stencil formats may be
-    // used depth-only); a stencil-enabled pipeline is ignored when no stencil
-    // attachment is attached.
+    // Depth/stencil state only applies to a format with the matching aspect.
+    // Standalone X8_D24 is depth-only, S8_UINT is stencil-only, and combined
+    // D24S8/D32S8 formats may bind only one aspect in dynamic rendering.
+    const bool depth_aspect =
+        depth_image && format_has_depth_aspect(depth_image->info.format);
+    const bool stencil_aspect =
+        depth_image && format_has_stencil_aspect(depth_image->info.format);
+    const bool rtl_depth_test =
+        p->graphics.depth_test_enable && depth_aspect;
+    const bool rtl_depth_write =
+        p->graphics.depth_write_enable && depth_aspect;
+    const bool rtl_depth_bounds =
+        p->graphics.depth_bounds_enable && depth_aspect;
     const bool stencil_requested = p->graphics.stencil_test_enable;
-    const bool stencil_used = stencil_requested && target.has_stencil;
-    if (stencil_used &&
-        !(depth_image && is_stencil_image_format(depth_image->info.format))) {
-        *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT or "
-                 "D32_SFLOAT_S8_UINT depth attachment";
+    const bool stencil_used = stencil_requested && target.has_stencil &&
+                              stencil_aspect;
+    if (stencil_requested && target.has_stencil && !stencil_aspect &&
+        !(depth_image && is_x8d24_format(depth_image->info.format))) {
+        *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT, "
+                 "D32_SFLOAT_S8_UINT or S8_UINT stencil attachment";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    const uint32_t samples = image_sample_count(image);
+    const uint32_t samples = target.samples;
     if (samples != 1 && samples != 4 && samples != 8) {
         *error = "vkCmdDraw: the RTL graphics backend supports 1x, 4x and "
                  "fixed-pattern 8x MSAA only";
@@ -8609,14 +8632,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         *error = "vkCmdDraw: the RTL graphics backend needs a vertex shader "
                  "writing gl_Position and a 16-byte-aligned fragment input "
                  "record";
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    if (!p->graphics.rasterizer_discard && p->has_fragment &&
-        fi.has_frag_depth && !fi.early_fragment_tests) {
-        *error = "vkCmdDraw: gl_FragDepth writes are supported on the host "
-                 "RefBackend only (the RTL path consumes the interpolated "
-                 "clip depth); with EarlyFragmentTests the FragDepth write "
-                 "has no effect and is allowed";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
@@ -8819,12 +8834,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = p->has_fragment ? fi.input_stride : 16u;
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
-    const bool depth_test_used =
-        p->graphics.depth_test_enable || p->graphics.depth_write_enable;
+    const bool depth_test_used = depth_aspect &&
+        (p->graphics.depth_test_enable || p->graphics.depth_write_enable);
     const bool depth_used = depth_image != nullptr &&
                             (depth_test_used || stencil_used);
     uint32_t depth_func = 2;  // ALWAYS
-    if (p->graphics.depth_test_enable &&
+    if (rtl_depth_test &&
         !rtl_depth_function(p->graphics.depth_compare_op, &depth_func)) {
         *error = "vkCmdDraw: the RTL ROP supports all eight depth "
                  "comparisons; this one is not encodable";
@@ -9011,6 +9026,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "fragment output record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (fi.has_frag_depth && fi.frag_depth_offset + 4u > fout_stride) {
+        *error = "vkCmdDraw: fragment depth output staging does not fit the "
+                 "fragment output record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -9187,8 +9207,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                              depth_func == 2u || depth_func == 4u ||
                              depth_func == 5u;
     const bool noteq_depth_write_deferred =
-        depth_func == 7u && p->graphics.depth_test_enable &&
-        p->graphics.depth_write_enable;
+        depth_func == 7u && rtl_depth_test && rtl_depth_write;
     const bool alpha_early_z_unsafe =
         p->graphics.alpha_to_coverage || p->graphics.alpha_to_one;
     uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
@@ -9204,16 +9223,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool early_tests = fi.early_fragment_tests;
     const bool early_tests_test_enabled =
         depth_image != nullptr &&
-        (p->graphics.depth_test_enable || stencil_used);
+        (depth_test_used || stencil_used);
     const bool ez_test_enabled =
-        early_tests ? early_tests_test_enabled
-                    : p->graphics.depth_test_enable;
+        early_tests ? early_tests_test_enabled : rtl_depth_test;
     // A fragment shader with storage side effects must not be skipped by a
     // late-Z optimization; it only runs for early-test survivors when the
-    // shader itself declares EarlyFragmentTests.  EarlyFragmentTests is
-    // required semantic early testing, not an optional optimization.
+    // shader itself declares EarlyFragmentTests.  gl_FragDepth writes change
+    // the tested depth in the late-Z path, so such fragments must shade
+    // before the depth test unless EarlyFragmentTests ignores FragDepth.
+    // EarlyFragmentTests is required semantic early testing, not an optional
+    // optimization.
     const bool ez_allowed =
-        early_tests || !fi.has_storage_side_effects;
+        early_tests || (!fi.has_storage_side_effects && !fi.has_frag_depth);
     const bool ez_eligible =
         produced != 0 && (samples == 1 || msaa) && depth_image != nullptr &&
         ez_test_enabled && ez_allowed &&
@@ -9240,10 +9261,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.early_z = true;
         ez.fragment_base = frag_buf.base;
         ez.count_addr = count_buf.base;
-        ez.color_base = rtl_color_device_addr(0);
+        ez.color_count = color_count;
+        ez.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
         ez.width = width;
         ez.height = height;
-        ez.depth_enable = p->graphics.depth_test_enable;
+        ez.depth_enable = rtl_depth_test;
         ez.depth_write = false;
         ez.depth_func = depth_func;
         ez.depth_format = depth_format;
@@ -9252,8 +9274,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
         ez.depth_base = (depth_format == 1)
                             ? depth_image->device_address + rtl_depth_layer_off
-                            : depth_scratch.base;
-        ez.depth_bounds_enable = p->graphics.depth_bounds_enable;
+                            : (depth_format == 3 ? 0u : depth_scratch.base);
+        ez.depth_bounds_enable = rtl_depth_bounds;
         ez.depth_bounds_min = depth_bounds_min_raw;
         ez.depth_bounds_max = depth_bounds_max_raw;
         ez.depth_bias = depth_bias_units;
@@ -9268,6 +9290,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             ez.stencil_zpass = static_cast<uint32_t>(ez_stencil.passOp);
             if (depth_format == 2)
                 ez.stencil_base = stencil_scratch.base;
+            else if (depth_format == 3)
+                ez.stencil_base = depth_image->device_address +
+                                  rtl_depth_layer_off;
         }
         // Hi-Z covers the four monotone depth compares and, for invariant
         // stencil states, carries bounded per-tile masked stencil min/max so a
@@ -9276,7 +9301,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // Hi-Z is defined only for a depth-enabled early-Z job; a
         // stencil-only early test uses the exact per-fragment path.
         ez.hiz_enable = rtl_graphics_hiz() && hz_monotone &&
-                        p->graphics.depth_test_enable;
+                        rtl_depth_test;
         if (rtl_graphics_hiz() && !hz_monotone)
             std::fprintf(stderr,
                          "aurora-gfx-rtl: Hi-Z deferred for non-monotone "
@@ -9310,7 +9335,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_DEVICE_LOST;
         }
     } else if (produced != 0 &&
-               (p->graphics.depth_test_enable || stencil_used) &&
+               (rtl_depth_test || stencil_used) &&
                rtl_graphics_early_z()) {
         if (stencil_used && !stencil_early_z_safe) {
             std::fprintf(stderr,
@@ -9346,6 +9371,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "aurora-gfx-rtl: early-Z deferred for fragment "
                          "storage side effects (late-Z semantics); shading "
                          "every rasterized fragment\n");
+        } else if (fi.has_frag_depth) {
+            std::fprintf(stderr,
+                         "aurora-gfx-rtl: early-Z deferred for gl_FragDepth "
+                         "writes (late-Z semantics); shading every rasterized "
+                         "fragment\n");
         }
     }
 
@@ -9394,20 +9424,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         aurora::RopJob pre;
         pre.fragment_base = frag_buf.base;
         pre.count_addr = count_buf.base;
-        pre.color_base = image->device_address;
+        pre.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
         pre.width = width;
         pre.height = height;
         pre.depth_enable = depth_test_used && depth_image != nullptr;
         pre.depth_write = depth_test_used && depth_image != nullptr &&
-                          p->graphics.depth_write_enable;
+                          rtl_depth_write;
         pre.depth_func = depth_func;
         pre.color_format = color_format;
         pre.color_count = color_count;
         const uint64_t mrt_bases[4] = {
-            target.colors[0]->device_address,
-            color_count > 1 ? target.colors[1]->device_address : 0,
-            color_count > 2 ? target.colors[2]->device_address : 0,
-            color_count > 3 ? target.colors[3]->device_address : 0};
+            color_count > 0 ? rtl_color_device_addr(0) : 0,
+            color_count > 1 ? rtl_color_device_addr(1) : 0,
+            color_count > 2 ? rtl_color_device_addr(2) : 0,
+            color_count > 3 ? rtl_color_device_addr(3) : 0};
         pre.color_base1 = mrt_bases[1];
         pre.color_base2 = mrt_bases[2];
         pre.color_base3 = mrt_bases[3];
@@ -9425,7 +9455,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         pre.sample_mask = p->graphics.sample_mask &
                           (samples == 8 ? 0xFFu
                                         : (samples == 4 ? 0xFu : 0x1u));
-        pre.depth_bounds_enable = p->graphics.depth_bounds_enable;
+        pre.depth_bounds_enable = rtl_depth_bounds;
         pre.depth_bounds_min = depth_bounds_min_raw;
         pre.depth_bounds_max = depth_bounds_max_raw;
         pre.depth_bias = depth_bias_units;
@@ -9436,10 +9466,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 : 0;
         if (depth_image != nullptr) {
             if (depth_format == 1) {
-                pre.depth_base = depth_image->device_address;
+                pre.depth_base = depth_image->device_address +
+                                 rtl_depth_layer_off;
             } else if (depth_format == 2) {
                 pre.depth_base = depth_scratch.base;
                 pre.stencil_base = stencil_scratch.base;
+            } else if (depth_format == 3) {
+                pre.depth_base = 0;
+                pre.stencil_base = depth_image->device_address +
+                                   rtl_depth_layer_off;
             } else {
                 pre.depth_base = depth_scratch.base;
             }
@@ -9850,12 +9885,38 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 continue;
             }
         }
+        // gl_FragDepth replaces the interpolated clip depth for the late-Z ROP
+        // depth test/write, matching the host reference. EarlyFragmentTests
+        // performs the early test/write with the interpolated depth and
+        // ignores the shader FragDepth output.
+        bool use_frag_depth = fi.has_frag_depth && !fi.early_fragment_tests &&
+                              depth_aspect && depth_image != nullptr;
+        float shader_depth = 0.0f;
+        if (use_frag_depth) {
+            std::memcpy(&shader_depth, crec + fi.frag_depth_offset, 4);
+            if (p->graphics.depth_clamp_enable) {
+                if (shader_depth < 0.0f) shader_depth = 0.0f;
+                if (shader_depth > 1.0f) shader_depth = 1.0f;
+            } else if (shader_depth < 0.0f || shader_depth > 1.0f) {
+                continue;
+            }
+        }
         visible.resize(static_cast<size_t>(visible_count + 1) * rop_stride);
         uint8_t* dst_rec = visible.data() +
                            static_cast<size_t>(visible_count) * rop_stride;
         std::memcpy(dst_rec, rec, rop_stride);
         if (fi.has_sample_mask && msaa) {
             std::memcpy(dst_rec + 64, &masked_coverage, 4);
+        }
+        if (use_frag_depth) {
+            const uint32_t depth_raw =
+                depth_format == 2 ? depth32_from_float(shader_depth)
+                                  : depth24_from_float(shader_depth);
+            std::memcpy(dst_rec + 8, &depth_raw, 4);
+            if (msaa) {
+                for (uint32_t s = 0; s < samples; ++s)
+                    std::memcpy(dst_rec + 64 + 4 * (1u + s), &depth_raw, 4);
+            }
         }
         // G6.9 MRT source words: target 0 -> word 6 (byte 24), targets 1..3
         // -> words 9..11 (bytes 36/40/44). RGBA16 stays target-0 only and
@@ -9900,22 +9961,21 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     aurora::RopJob rj2;
     rj2.fragment_base = frag_buf.base;
     rj2.count_addr = count_buf.base;
-    rj2.color_base = rtl_color_device_addr(0);
+    rj2.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
     rj2.width = width;
     rj2.height = height;
     const bool late_tests = !early_tests;
     rj2.depth_enable =
         late_tests && depth_test_used && depth_image != nullptr;
     rj2.depth_write = late_tests && depth_test_used &&
-                      depth_image != nullptr &&
-                      p->graphics.depth_write_enable;
+                      depth_image != nullptr && rtl_depth_write;
     rj2.depth_func = depth_func;
     rj2.blend_mode = p->graphics.blend_enable ? p->graphics.blend_mode : 0;
     rj2.write_mask = p->graphics.color_write_mask;
     rj2.color_format = color_format;
     rj2.color_count = color_count;
     const uint64_t mrt_bases[4] = {
-        rtl_color_device_addr(0),
+        color_count > 0 ? rtl_color_device_addr(0) : 0,
         color_count > 1 ? rtl_color_device_addr(1) : 0,
         color_count > 2 ? rtl_color_device_addr(2) : 0,
         color_count > 3 ? rtl_color_device_addr(3) : 0};
@@ -9946,8 +10006,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                       (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
     rj2.alpha_to_coverage = p->graphics.alpha_to_coverage;
     rj2.alpha_to_one = p->graphics.alpha_to_one;
-    rj2.depth_bounds_enable =
-        late_tests && p->graphics.depth_bounds_enable;
+    rj2.depth_bounds_enable = late_tests && rtl_depth_bounds;
     rj2.depth_bounds_min = depth_bounds_min_raw;
     rj2.depth_bounds_max = depth_bounds_max_raw;
     rj2.depth_bias = depth_bias_units;
@@ -9961,11 +10020,17 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             : 0;
     if (depth_image != nullptr) {
         if (depth_format == 1) {
-            // Packed D24S8 is the ROP's native layout: operate in place.
+            // Packed D24S8 and X8_D24 are the ROP's native layout: operate
+            // in place (X8 preserves its padding byte).
             rj2.depth_base = depth_image->device_address + rtl_depth_layer_off;
         } else if (depth_format == 2) {
             rj2.depth_base = depth_scratch.base;
             rj2.stencil_base = stencil_scratch.base;
+        } else if (depth_format == 3) {
+            // S8_UINT stencil-only: one u8/pixel in place at stencilBase.
+            rj2.depth_base = 0;
+            rj2.stencil_base = depth_image->device_address +
+                               rtl_depth_layer_off;
         } else {
             rj2.depth_base = depth_scratch.base;
         }
@@ -10007,10 +10072,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             for (const VkImageView_T* rv : *resolve_views)
                 if (!rv) partial_resolve = true;
         }
-        if (!rect_is_full_image(image, cmd.render_area))
+        if (!image || !rect_is_full_image(image, cmd.render_area))
             partial_resolve = true;
     }
-    if (!partial_resolve && resolve_views &&
+    if (!partial_resolve && resolve_views && color_count > 0 &&
         resolve_views->size() == color_count) {
         const std::vector<VkImageView_T*>& rvs = *resolve_views;
         auto resolve_layer_addr = [&](VkImageView_T* rv) -> uint64_t {
@@ -10038,7 +10103,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     // ---- dequantise the RTL depth/stencil buffers back into the image ------
-    if (depth_used && p->graphics.depth_write_enable && depth_format == 0) {
+    if (depth_used && rtl_depth_write && depth_format == 0) {
         std::vector<uint32_t> d24(static_cast<size_t>(pixels) * samples);
         if (!device->memory.read(depth_scratch.base, d24.data(),
                                  d24.size() * 4, &err)) {
@@ -10072,8 +10137,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_DEVICE_LOST;
         }
         dst += rtl_depth_layer_off;
-        const bool write_depth =
-            p->graphics.depth_write_enable && depth_test_used;
+        const bool write_depth = rtl_depth_write && depth_test_used;
         for (size_t i = 0; i < depth_values; ++i) {
             if (write_depth) {
                 const float d = depth_from_32(d32[i]);
@@ -12156,9 +12220,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     } else {
-                        target = c.dynamic_rendering ? c.depth_view
-                                                     : (fb ? fb->depth_view
-                                                           : nullptr);
+                        target = c.dynamic_rendering
+                                     ? (c.depth_view ? c.depth_view
+                                                     : c.stencil_view)
+                                     : (fb ? fb->depth_view : nullptr);
                         if (!target || !target->image ||
                             !is_depth_image_format(
                                 target->image->info.format)) {
@@ -12633,10 +12698,6 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::BeginRendering: {
-                if (c.color_views.empty()) {
-                    *error = "vkCmdBeginRendering: no colour attachments";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
                 for (size_t i = 0; i < c.color_views.size(); ++i) {
                     VkImageView_T* view = c.color_views[i];
                     if (!view ||
@@ -12753,9 +12814,56 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     }
                     depth_img->layout = c.depth_layout;
                 } else if (c.has_stencil) {
-                    *error = "vkCmdBeginRendering: stencil attachment requires "
-                             "a depth attachment";
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                    // Standalone stencil-only attachment (S8_UINT): clear the
+                    // stencil aspect directly without requiring a colour or
+                    // depth target.
+                    if (!c.stencil_view ||
+                        !is_obj(&c.stencil_view->h, ObjType::ImageView) ||
+                        !c.stencil_view->image ||
+                        !is_obj(&c.stencil_view->image->h, ObjType::Image)) {
+                        *error = "vkCmdBeginRendering: invalid stencil "
+                                 "attachment view";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    VkImage_T* stencil_img = c.stencil_view->image;
+                    if (!stencil_img->bound) {
+                        *error = "vkCmdBeginRendering: stencil attachment image "
+                                 "is not bound";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    const bool clear_stencil =
+                        format_has_stencil_aspect(stencil_img->info.format) &&
+                        c.stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    if (clear_stencil) {
+                        const float depth = c.depth_clear.depthStencil.depth;
+                        const uint8_t stencil = static_cast<uint8_t>(
+                            c.stencil_clear.depthStencil.stencil);
+                        const bool full_area =
+                            rect_is_full_image(stencil_img, c.render_area);
+                        uint32_t bits = c.view_mask ? c.view_mask : 1u;
+                        while (bits) {
+                            const uint32_t view_index =
+                                c.view_mask
+                                    ? static_cast<uint32_t>(
+                                          __builtin_ctz(bits))
+                                    : 0u;
+                            bits &= bits - 1;
+                            const uint32_t layer =
+                                c.stencil_view->base_array_layer + view_index;
+                            VkResult r;
+                            if (device->backend->rtl_graphics() && full_area) {
+                                r = execute_rtl_clear_depth(
+                                    device, stencil_img, depth, stencil, false,
+                                    true, error, layer);
+                            } else {
+                                r = execute_clear_depth_rect(
+                                    device, stencil_img, depth, stencil, false,
+                                    true, c.render_area, error, layer);
+                            }
+                            if (r != VK_SUCCESS) return r;
+                        }
+                    }
+                    stencil_img->layout = c.stencil_layout;
                 }
                 exec_dynamic_rendering = true;
                 break;
@@ -12872,6 +12980,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     c.depth_view->image &&
                     is_obj(&c.depth_view->image->h, ObjType::Image)) {
                     c.depth_view->image->layout = c.depth_layout;
+                } else if (c.has_stencil && c.stencil_view &&
+                    is_obj(&c.stencil_view->h, ObjType::ImageView) &&
+                    c.stencil_view->image &&
+                    is_obj(&c.stencil_view->image->h, ObjType::Image)) {
+                    c.stencil_view->image->layout = c.stencil_layout;
                 }
                 exec_dynamic_rendering = false;
                 break;
@@ -13337,16 +13450,29 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "rendering at execution time";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    if (c.color_views.empty() || !c.color_views[0] ||
-                        !c.color_views[0]->image ||
-                        !is_obj(&c.color_views[0]->image->h,
-                                ObjType::Image)) {
-                        *error = "vkCmdExecuteCommands: invalid dynamic "
-                                 "rendering colour attachment at execution";
+                    VkImage_T* exec_anchor = nullptr;
+                    if (!c.color_views.empty() && c.color_views[0]) {
+                        if (!c.color_views[0]->image ||
+                            !is_obj(&c.color_views[0]->image->h,
+                                    ObjType::Image)) {
+                            *error = "vkCmdExecuteCommands: invalid dynamic "
+                                     "rendering colour attachment at "
+                                     "execution";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        exec_anchor = c.color_views[0]->image;
+                    } else if (c.has_depth && c.depth_view) {
+                        exec_anchor = c.depth_view->image;
+                    } else if (c.has_stencil && c.stencil_view) {
+                        exec_anchor = c.stencil_view->image;
+                    }
+                    if (!exec_anchor || !exec_anchor->bound) {
+                        *error = "vkCmdExecuteCommands: dynamic rendering has "
+                                 "no valid attachment target at execution";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     const VkSampleCountFlagBits active_samples =
-                        c.color_views[0]->image->info.samples;
+                        exec_anchor->info.samples;
                     const VkFormat want_depth =
                         c.has_depth ? c.depth_format : VK_FORMAT_UNDEFINED;
                     const VkFormat want_stencil =
@@ -20922,11 +21048,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 }
             }
             pipeline_view_mask = ri->viewMask;
-            if (ri->colorAttachmentCount < 1 ||
-                ri->colorAttachmentCount > 4 ||
-                !ri->pColorAttachmentFormats) {
+            if (ri->colorAttachmentCount > 4 ||
+                (ri->colorAttachmentCount > 0 &&
+                 !ri->pColorAttachmentFormats)) {
                 ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
-                          "supports 1..4 colour attachments (got %u)",
+                          "supports 0..4 colour attachments (got %u)",
                           ri->colorAttachmentCount);
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
@@ -20956,10 +21082,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
             if (!formats_ok) continue;
             if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED) {
-                if (!is_depth_image_format(ri->depthAttachmentFormat)) {
+                if (!is_depth_image_format(ri->depthAttachmentFormat) ||
+                    !format_has_depth_aspect(ri->depthAttachmentFormat)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: dynamic depth format "
-                              "%d is not supported (D16_UNORM, D32_SFLOAT, "
-                              "D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT)",
+                              "%d is not supported (depth aspect required: "
+                              "D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT, "
+                              "D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32)",
                               static_cast<int>(ri->depthAttachmentFormat));
                     overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
                     continue;
@@ -20967,9 +21095,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 pipeline_depth_format = ri->depthAttachmentFormat;
                 pipeline_has_depth = true;
             }
-            // Dynamic rendering's combined depth/stencil formats require the
-            // same explicit format on both pipeline aspects; depth-only D32
-            // keeps stencilAttachmentFormat UNDEFINED.
+            // Combined depth/stencil formats require the same explicit format
+            // on both pipeline aspects; depth-only formats keep
+            // stencilAttachmentFormat UNDEFINED. A standalone stencil-only
+            // pipeline uses depthAttachmentFormat UNDEFINED and
+            // stencilAttachmentFormat S8_UINT.
+            if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED &&
+                !is_stencil_image_format(ri->stencilAttachmentFormat)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic stencil "
+                          "format %d is not a stencil format",
+                          static_cast<int>(ri->stencilAttachmentFormat));
+                overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                continue;
+            }
             if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED &&
                 is_stencil_image_format(ri->depthAttachmentFormat)) {
                 if (ri->stencilAttachmentFormat !=
@@ -20983,12 +21121,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     continue;
                 }
             } else if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) {
-                ICD_ERROR("vkCreateGraphicsPipelines: dynamic "
-                          "stencilAttachmentFormat %d requires a matching "
-                          "combined depth/stencil depthAttachmentFormat",
-                          static_cast<int>(ri->stencilAttachmentFormat));
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
+                if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+                    ri->stencilAttachmentFormat != VK_FORMAT_S8_UINT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: depth-less dynamic "
+                              "stencilAttachmentFormat %d must be S8_UINT "
+                              "with depthAttachmentFormat UNDEFINED (got "
+                              "depth %d)",
+                              static_cast<int>(ri->stencilAttachmentFormat),
+                              static_cast<int>(ri->depthAttachmentFormat));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
             }
             pipeline_stencil_format = ri->stencilAttachmentFormat;
         } else {
@@ -21026,7 +21169,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             if (subpass_active_colors > 0)
                 pipeline_color_formats = rp->color_formats;
             pipeline_depth_format = rp->depth_format;
-            pipeline_has_depth = rp->has_depth;
+            pipeline_has_depth = rp->has_depth &&
+                format_has_depth_aspect(rp->depth_format);
             if (rp->has_depth && is_stencil_image_format(rp->depth_format))
                 pipeline_stencil_format = rp->depth_format;
         }
@@ -21120,7 +21264,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
 
         // Fixed-function state accepted by the software rasterizer.
         const bool subpass_omits_blend_state =
-            !dynamic_pipeline && subpass_active_colors == 0;
+            dynamic_pipeline ? pipeline_color_formats.empty()
+                             : subpass_active_colors == 0;
         if (!ci.pVertexInputState || !ci.pInputAssemblyState ||
             !ci.pViewportState || !ci.pRasterizationState ||
             !ci.pMultisampleState ||
@@ -21840,6 +21985,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
+            if (pipeline_color_formats.empty()) {
+                ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
+                          "alpha-to-one require a colour attachment (target "
+                          "0 alpha drives coverage)");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
         }
         if (ms.sampleShadingEnable != VK_FALSE) {
             // G6.5 fractional sample-rate shading: minSampleShading must be
@@ -21880,7 +22032,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             if (ds.stencilTestEnable != VK_FALSE &&
                 !dyn_stencil_test) {
                 const bool stencil_capable =
-                    is_stencil_image_format(pipeline_depth_format);
+                    is_stencil_image_format(pipeline_depth_format) ||
+                    is_stencil_image_format(pipeline_stencil_format);
                 // X8_D24_UNORM_PACK32 has no stencil aspect; dEQP's simple
                 // depth case derives stencilTestEnable from the attachment
                 // layout, so the depth-only pipeline ignores stencil state.
@@ -21943,7 +22096,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (void)depth_used;
         }
         const bool uses_color_attachments =
-            dynamic_pipeline || subpass_active_colors > 0;
+            dynamic_pipeline ? !pipeline_color_formats.empty()
+                             : subpass_active_colors > 0;
         bool pipeline_uses_dual_source = false;
         VkPipelineColorBlendStateCreateInfo cbs{};
         VkPipelineColorBlendAttachmentState cba{};
@@ -23028,17 +23182,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                 }
                 inherited_view_mask = iri->viewMask;
             }
-            if (iri->colorAttachmentCount < 1 ||
-                iri->colorAttachmentCount > 4 ||
-                !iri->pColorAttachmentFormats) {
+            if (iri->colorAttachmentCount > 4 ||
+                (iri->colorAttachmentCount > 0 &&
+                 !iri->pColorAttachmentFormats)) {
                 ICD_ERROR("vkBeginCommandBuffer: dynamic rendering secondary "
-                          "inheritance supports 1..4 colour formats (got %u)",
+                          "inheritance supports 0..4 colour formats (got %u)",
                           iri->colorAttachmentCount);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            inherited_color_formats.assign(
-                iri->pColorAttachmentFormats,
-                iri->pColorAttachmentFormats + iri->colorAttachmentCount);
+            if (iri->colorAttachmentCount > 0)
+                inherited_color_formats.assign(
+                    iri->pColorAttachmentFormats,
+                    iri->pColorAttachmentFormats + iri->colorAttachmentCount);
             for (uint32_t i = 0; i < inherited_color_formats.size(); ++i) {
                 const VkFormat f = inherited_color_formats[i];
                 if (!is_color_attachment_format(f)) {
@@ -23059,34 +23214,44 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
             inherited_depth_format = iri->depthAttachmentFormat;
             inherited_stencil_format = iri->stencilAttachmentFormat;
             if (inherited_depth_format != VK_FORMAT_UNDEFINED) {
-                if (!is_depth_image_format(inherited_depth_format)) {
+                if (!is_depth_image_format(inherited_depth_format) ||
+                    !format_has_depth_aspect(inherited_depth_format)) {
                     ICD_ERROR("vkBeginCommandBuffer: inherited dynamic depth "
-                              "format %d is not supported (D16_UNORM, "
-                              "D32_SFLOAT, D24_UNORM_S8_UINT, "
-                              "D32_SFLOAT_S8_UINT)",
+                              "format %d is not supported (depth aspect "
+                              "required: D16_UNORM, D32_SFLOAT, "
+                              "D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT, "
+                              "X8_D24_UNORM_PACK32)",
                               static_cast<int>(inherited_depth_format));
                     return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 }
-                if (is_stencil_image_format(inherited_depth_format)) {
-                    if (inherited_stencil_format != inherited_depth_format) {
-                        ICD_ERROR("vkBeginCommandBuffer: combined dynamic "
-                                  "depth/stencil format %d requires "
-                                  "stencilAttachmentFormat to match (got %d)",
-                                  static_cast<int>(inherited_depth_format),
-                                  static_cast<int>(inherited_stencil_format));
-                        return VK_ERROR_FEATURE_NOT_PRESENT;
-                    }
-                } else if (inherited_stencil_format != VK_FORMAT_UNDEFINED) {
-                    ICD_ERROR("vkBeginCommandBuffer: inherited dynamic "
-                              "stencilAttachmentFormat %d requires a matching "
-                              "combined depth/stencil depthAttachmentFormat",
+            }
+            if (inherited_stencil_format != VK_FORMAT_UNDEFINED &&
+                !is_stencil_image_format(inherited_stencil_format)) {
+                ICD_ERROR("vkBeginCommandBuffer: inherited dynamic "
+                          "stencil format %d is not a stencil format",
+                          static_cast<int>(inherited_stencil_format));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if (inherited_depth_format != VK_FORMAT_UNDEFINED &&
+                is_stencil_image_format(inherited_depth_format)) {
+                if (inherited_stencil_format != inherited_depth_format) {
+                    ICD_ERROR("vkBeginCommandBuffer: combined dynamic "
+                              "depth/stencil format %d requires "
+                              "stencilAttachmentFormat to match (got %d)",
+                              static_cast<int>(inherited_depth_format),
                               static_cast<int>(inherited_stencil_format));
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
             } else if (inherited_stencil_format != VK_FORMAT_UNDEFINED) {
-                ICD_ERROR("vkBeginCommandBuffer: inherited dynamic stencil "
-                          "attachment requires a depth attachment format");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
+                if (inherited_depth_format != VK_FORMAT_UNDEFINED ||
+                    inherited_stencil_format != VK_FORMAT_S8_UINT) {
+                    ICD_ERROR("vkBeginCommandBuffer: depth-less inherited "
+                              "dynamic stencil format %d must be S8_UINT "
+                              "with depth UNDEFINED (got depth %d)",
+                              static_cast<int>(inherited_stencil_format),
+                              static_cast<int>(inherited_depth_format));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
             }
             if (iri->rasterizationSamples != VK_SAMPLE_COUNT_1_BIT &&
                 iri->rasterizationSamples != VK_SAMPLE_COUNT_4_BIT &&
@@ -23584,6 +23749,16 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                       what, static_cast<int>(p->dynamic_samples),
                       static_cast<int>(
                           cb->active_depth_view->image->info.samples));
+            return false;
+        }
+        if (cb->active_has_stencil && cb->active_stencil_view &&
+            cb->active_stencil_view->image &&
+            cb->active_stencil_view->image->info.samples != p->dynamic_samples) {
+            ICD_ERROR("%s: pipeline sample count %d does not match the dynamic "
+                      "stencil attachment sample count %d",
+                      what, static_cast<int>(p->dynamic_samples),
+                      static_cast<int>(
+                          cb->active_stencil_view->image->info.samples));
             return false;
         }
         return true;
@@ -26042,11 +26217,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                   commandBufferCount);
         return;
     }
+    VkImageView_T* active_anchor_view = nullptr;
+    if (!cb->active_color_views.empty() && cb->active_color_views[0])
+        active_anchor_view = cb->active_color_views[0];
+    else if (cb->active_has_depth && cb->active_depth_view)
+        active_anchor_view = cb->active_depth_view;
+    else if (cb->active_has_stencil && cb->active_stencil_view)
+        active_anchor_view = cb->active_stencil_view;
     const VkSampleCountFlagBits active_samples =
-        (cb->active_color_views.empty() || !cb->active_color_views[0] ||
-         !cb->active_color_views[0]->image)
-            ? VK_SAMPLE_COUNT_1_BIT
-            : cb->active_color_views[0]->image->info.samples;
+        (active_anchor_view && active_anchor_view->image)
+            ? active_anchor_view->image->info.samples
+            : VK_SAMPLE_COUNT_1_BIT;
     auto validate_dynamic_secondary = [&](VkCommandBuffer_T* sec,
                                           uint32_t i) -> bool {
         if (!sec->inherited_dynamic_rendering ||
@@ -26400,10 +26581,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         }
         return true;
     };
-    if (pRenderingInfo->colorAttachmentCount < 1 ||
-        pRenderingInfo->colorAttachmentCount > 4 ||
-        !pRenderingInfo->pColorAttachments) {
-        ICD_ERROR("vkCmdBeginRendering: 1..4 colour attachments are supported "
+    if (pRenderingInfo->colorAttachmentCount > 4 ||
+        (pRenderingInfo->colorAttachmentCount > 0 &&
+         !pRenderingInfo->pColorAttachments)) {
+        ICD_ERROR("vkCmdBeginRendering: 0..4 colour attachments are supported "
                   "(got %u)",
                   pRenderingInfo->colorAttachmentCount);
         return;
@@ -26691,11 +26872,6 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             color_resolve_layouts.push_back(ca.resolveImageLayout);
         }
     }
-    if (!validate_render_area("vkCmdBeginRendering",
-                              pRenderingInfo->renderArea,
-                              color_images[0]->info.extent.width,
-                              color_images[0]->info.extent.height))
-        return;
     VkImageView_T* depth_view = nullptr;
     VkImage_T* depth_image = nullptr;
     VkImageLayout depth_layout =
@@ -26754,10 +26930,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "created with DEPTH_STENCIL_ATTACHMENT usage");
             return;
         }
-        if (!is_depth_image_format(depth_image->info.format)) {
+        if (!is_depth_image_format(depth_image->info.format) ||
+            !format_has_depth_aspect(depth_image->info.format)) {
             ICD_ERROR("vkCmdBeginRendering: depth format %d is not supported "
-                      "(D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT, "
-                      "D32_SFLOAT_S8_UINT)",
+                      "(depth aspect required: D16_UNORM, D32_SFLOAT, "
+                      "D24_UNORM_S8_UINT, D32_SFLOAT_S8_UINT, "
+                      "X8_D24_UNORM_PACK32; S8_UINT is stencil-only)",
                       static_cast<int>(depth_image->info.format));
             return;
         }
@@ -26894,11 +27072,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         depth_layout = da.imageLayout;
-        if (depth_image->info.extent.width !=
-                color_images[0]->info.extent.width ||
-            depth_image->info.extent.height !=
-                color_images[0]->info.extent.height ||
-            depth_image->info.samples != color_images[0]->info.samples) {
+        if (!color_images.empty() &&
+            (depth_image->info.extent.width !=
+                 color_images[0]->info.extent.width ||
+             depth_image->info.extent.height !=
+                 color_images[0]->info.extent.height ||
+             depth_image->info.samples != color_images[0]->info.samples)) {
             ICD_ERROR("vkCmdBeginRendering: depth attachment extent/samples "
                       "must match colour attachment 0");
             return;
@@ -26944,11 +27123,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             ICD_ERROR("vkCmdBeginRendering: bad stencil attachment sType");
             return;
         }
-        if (!depth_image ||
-            !is_stencil_image_format(depth_image->info.format)) {
+        if (depth_image &&
+            !format_has_stencil_aspect(depth_image->info.format)) {
             ICD_ERROR("vkCmdBeginRendering: a stencil attachment requires a "
                       "combined D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT depth "
-                      "attachment");
+                      "attachment, or a standalone S8_UINT attachment without "
+                      "pDepthAttachment");
             return;
         }
         stencil_view =
@@ -26966,7 +27146,16 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         stencil_image = stencil_view->image;
-        if (stencil_view != depth_view || stencil_image != depth_image) {
+        const bool stencil_only_s8 = depth_image == nullptr;
+        if (stencil_only_s8) {
+            if (!is_s8_uint_format(stencil_image->info.format)) {
+                ICD_ERROR("vkCmdBeginRendering: depth-less stencil attachment "
+                          "format %d must be S8_UINT",
+                          static_cast<int>(stencil_image->info.format));
+                return;
+            }
+        } else if (stencil_view != depth_view ||
+                   stencil_image != depth_image) {
             ICD_ERROR("vkCmdBeginRendering: combined depth/stencil requires "
                       "pStencilAttachment to use the same image view as "
                       "pDepthAttachment");
@@ -26975,6 +27164,38 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         if (!stencil_image->bound) {
             ICD_ERROR("vkCmdBeginRendering: stencil attachment image is not "
                       "bound");
+            return;
+        }
+        if (!(stencil_image->info.usage &
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+            ICD_ERROR("vkCmdBeginRendering: stencil attachment image was not "
+                      "created with DEPTH_STENCIL_ATTACHMENT usage");
+            return;
+        }
+        if (!dynamic_attachment_view_ok(stencil_view, "stencil", 0))
+            return;
+        if (stencil_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
+            stencil_image->info.samples != VK_SAMPLE_COUNT_4_BIT &&
+            stencil_image->info.samples != VK_SAMPLE_COUNT_8_BIT) {
+            ICD_ERROR("vkCmdBeginRendering: stencil attachment sample count %d "
+                      "is outside the 1x/4x/8x subset",
+                      static_cast<int>(stencil_image->info.samples));
+            return;
+        }
+        if (stencil_only_s8 &&
+            stencil_image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("vkCmdBeginRendering: S8_UINT stencil-only attachments "
+                      "must be 1x");
+            return;
+        }
+        if (!color_images.empty() &&
+            (stencil_image->info.extent.width !=
+                 color_images[0]->info.extent.width ||
+             stencil_image->info.extent.height !=
+                 color_images[0]->info.extent.height ||
+             stencil_image->info.samples != color_images[0]->info.samples)) {
+            ICD_ERROR("vkCmdBeginRendering: stencil attachment extent/samples "
+                      "must match colour attachment 0");
             return;
         }
         if (sa.imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
@@ -27014,6 +27235,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "be null when resolveMode is NONE");
                 return;
             }
+        } else if (!depth_image) {
+            ICD_ERROR("vkCmdBeginRendering: S8_UINT stencil-only attachments "
+                      "do not support dynamic stencil resolve");
+            return;
         } else {
             if (sa.resolveImageView == VK_NULL_HANDLE) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve "
@@ -27107,6 +27332,19 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         stencil_store_op = sa.storeOp;
         stencil_clear = sa.clearValue;
     }
+    VkImage_T* render_anchor =
+        !color_images.empty() ? color_images[0]
+                              : (depth_image ? depth_image : stencil_image);
+    if (!render_anchor) {
+        ICD_ERROR("vkCmdBeginRendering: zero colour attachments require a "
+                  "depth or stencil attachment");
+        return;
+    }
+    if (!validate_render_area("vkCmdBeginRendering",
+                              pRenderingInfo->renderArea,
+                              render_anchor->info.extent.width,
+                              render_anchor->info.extent.height))
+        return;
     // P2 format/attachment-alias rules: every distinct attachment role and
     // resolve destination must reference a distinct image.  The combined
     // depth/stencil pair is the sole intentional duplicate (same view/image)
@@ -27126,6 +27364,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                                  "colour resolve", i});
         if (depth_image)
             slots.push_back({depth_image, "depth/stencil", 0});
+        else if (stencil_image)
+            slots.push_back({stencil_image, "stencil", 0});
         if (depth_resolve_view)
             slots.push_back({depth_resolve_view->image, "depth resolve", 0});
         if (stencil_resolve_view &&
@@ -27158,7 +27398,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.color_load_ops = color_load_ops;
     c.color_store_ops = color_store_ops;
     c.clear_values = color_clears;
-    c.clear_value = color_clears[0];
+    c.clear_value = color_clears.empty() ? VkClearValue{} : color_clears[0];
     c.depth_view = depth_view;
     c.has_depth = depth_image != nullptr;
     c.depth_layout = depth_layout;
@@ -27166,7 +27406,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.has_stencil = stencil_image != nullptr;
     c.stencil_layout = stencil_layout;
     c.depth_format = depth_image ? depth_image->info.format
-                                 : VK_FORMAT_UNDEFINED;
+                    : (stencil_image ? stencil_image->info.format
+                                     : VK_FORMAT_UNDEFINED);
     c.depth_load_op = depth_load_op;
     c.depth_store_op = depth_store_op;
     c.depth_clear = depth_clear;
@@ -30657,9 +30898,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                 return;
             }
         } else {
-            const bool has_depth =
-                dynamic ? commandBuffer->active_has_depth : (sub && sub->has_depth);
-            if (!has_depth) {
+            const bool has_ds =
+                dynamic ? (commandBuffer->active_has_depth ||
+                           commandBuffer->active_has_stencil)
+                        : (sub && sub->has_depth);
+            if (!has_ds) {
                 ICD_ERROR("vkCmdClearAttachments: depth/stencil clear requires "
                           "an active depth/stencil attachment");
                 return;

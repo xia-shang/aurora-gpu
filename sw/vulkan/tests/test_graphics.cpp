@@ -7556,8 +7556,8 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
             return r;
         };
         EXPECT(try_pipeline({}, VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_D32_SFLOAT,
-                            VK_FORMAT_UNDEFINED) != VK_SUCCESS,
-               "dynamic pipeline with zero colour attachments rejected");
+                            VK_FORMAT_UNDEFINED) == VK_SUCCESS,
+               "dynamic pipeline with zero colour attachments accepted");
         std::vector<VkFormat> five(
             5, VK_FORMAT_R8G8B8A8_UNORM);
         EXPECT(try_pipeline(five, VK_SAMPLE_COUNT_1_BIT,

@@ -1259,7 +1259,9 @@ struct RopJob {
     // G6.4 ROP v2 state. The defaults are the legacy RGBA8/D24/blend-none
     // subset used by the ICD graphics path.
     uint32_t color_format = 0;    // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16, 4 RGBA32F
-    uint32_t depth_format = 0;    // 0 D24, 1 D24S8, 2 D32 + u8 stencil
+    // 0 D24, 1 D24S8 packed (also X8_D24 depth-only), 2 D32 + u8 stencil,
+    // 3 S8_UINT stencil-only (u8/pixel at stencil_base, no depth aspect).
+    uint32_t depth_format = 0;
     uint32_t blend_mode = 0;      // 0 none .. 8 one-minus-src-alpha
     bool stencil_enable = false;
     uint32_t stencil_func = 7;    // 0 NEVER .. 7 ALWAYS
@@ -1280,8 +1282,9 @@ struct RopJob {
     uint32_t clear_color1_hi = 0;
     uint32_t clear_depth = 0;
     uint32_t clear_stencil = 0;
-    // G6.9 multiple render targets. `color_count` is 1..4 on the 1x path;
-    // target 0 uses the legacy color_base/color_format/blend_mode/write_mask
+    // G6.9 multiple render targets. `color_count` is 0..4; 0 is a
+    // zero-colour depth/stencil-only job with no colour target or writes.
+    // Target 0 uses the legacy color_base/color_format/blend_mode/write_mask
     // fields and targets 1..3 use the fields below. The ROP reads the fragment
     // stream once and writes every target from the same depth decision.
     uint32_t color_count = 1;

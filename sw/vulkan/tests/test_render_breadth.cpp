@@ -1038,22 +1038,8 @@ bool test_partial_resolve_and_ds(Ctx& ctx) {
         dsi.pColorAttachments = nullptr;
         dsi.pDepthAttachment = &da;
         dsi.pStencilAttachment = &sa;
-        // Dynamic rendering with no colour attachment is outside this subset;
-        // exercise depth/stencil ops through a 1x D32 colour companion.
-        // (The attachment rules still require 1..4 colour attachments.)
-        // Use the existing 1-color target to keep the bounded contract.
-        Image dummy;
-        if (!create_image(ctx, &dummy, f0, 1,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
-            return false;
-        VkRenderingAttachmentInfo dca{};
-        dca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
-        dca.imageView = dummy.view;
-        dca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        dca.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        dca.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        dsi.colorAttachmentCount = 1;
-        dsi.pColorAttachments = &dca;
+        // Zero-colour dynamic rendering executes depth/stencil load/store
+        // directly without requiring a colour target.
         if (!begin_cb(ctx)) return false;
         vkCmdBeginRendering(ctx.cb, &dsi);
         vkCmdEndRendering(ctx.cb);
@@ -1077,7 +1063,6 @@ bool test_partial_resolve_and_ds(Ctx& ctx) {
         EXPECT(got == want,
                "combined D24S8 load/store operations match the exact model");
         write_dump("breadth_ds_case" + std::to_string(c) + ".bin", got);
-        destroy_image(ctx, &dummy);
     }
     // D32_SFLOAT_S8_UINT partial clear once.
     {

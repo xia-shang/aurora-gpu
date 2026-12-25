@@ -50,10 +50,13 @@ format  name                   layout
                                preserved (no stencil; stencil enable is a
                                fault 3 configuration error)
 1       ``D24S8_UNORM``        u32/pixel, depth bits 23:0, stencil bits
-                               31:24
+                               31:24 (also X8_D24 depth-only, preserving the
+                               padding byte)
 2       ``D32_UNORM``          u32/pixel full 32-bit depth plus a
                                separate u8/pixel stencil buffer at
                                ``stencil_base``
+3       ``S8_UINT``            stencil-only u8/pixel at ``stencil_base``
+                               with no depth aspect (1x only)
 ======  =====================  ==========================================
 
 Depth functions (3 bits): 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
@@ -181,6 +184,7 @@ COLOR_FORMAT_NAMES = {
 DEPTH_D24 = 0
 DEPTH_D24S8 = 1
 DEPTH_D32 = 2
+DEPTH_S8 = 3
 
 # Stencil compare functions (3 bits).
 STENCIL_NEVER = 0
@@ -539,6 +543,8 @@ class RopResult:
 
 def _color_target_list(cfg: RopConfig):
     """Active colour attachments as (base, format, blend_mode, write_mask)."""
+    if getattr(cfg, "color_count", 1) == 0:
+        return []
     vals = [(cfg.color_base, cfg.color_format, cfg.blend_mode, cfg.write_mask)]
     if getattr(cfg, "color_count", 1) > 1:
         vals.append((cfg.color_base1, cfg.color_format1,
@@ -553,6 +559,8 @@ def _color_target_list(cfg: RopConfig):
 
 
 def _clear_color_list(cfg: RopConfig):
+    if getattr(cfg, "color_count", 1) == 0:
+        return []
     vals = [cfg.clear_color0]
     if getattr(cfg, "color_count", 1) > 1:
         vals.append(cfg.clear_color0_1)
@@ -564,6 +572,8 @@ def _clear_color_list(cfg: RopConfig):
 
 
 def _resolve_base_list(cfg: RopConfig):
+    if getattr(cfg, "color_count", 1) == 0:
+        return []
     vals = [cfg.resolve_base]
     if getattr(cfg, "color_count", 1) > 1:
         vals.append(cfg.resolve_base1)
@@ -638,7 +648,7 @@ def _alias_bad(cfg: RopConfig) -> bool:
         (cfg.stencil_enable and cfg.depth_format == DEPTH_D24S8) or \
         cfg.resolve_depth_mode != 0 or cfg.resolve_stencil_mode != 0
     depth_size = pix * samples * 4
-    stencil_used = cfg.depth_format == DEPTH_D32 and (
+    stencil_used = cfg.depth_format in (DEPTH_D32, DEPTH_S8) and (
         cfg.stencil_enable or (cfg.clear_mask & 0x4) or
         cfg.resolve_stencil_mode != 0)
     stencil_size = pix * samples
@@ -755,7 +765,7 @@ def valid_config(cfg: RopConfig) -> bool:
     """Structural checks only (dimensions and buffer alignment)."""
     if not (0 < cfg.width <= MAX_DIM and 0 < cfg.height <= MAX_DIM):
         return False
-    if not (1 <= getattr(cfg, "color_count", 1) <= 4):
+    if not (0 <= getattr(cfg, "color_count", 1) <= 4):
         return False
     if not cfg.clear_mask and cfg.frag_base & 0x3F:
         return False
@@ -812,8 +822,20 @@ def valid_config(cfg: RopConfig) -> bool:
 
 def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
-    if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32):
+    if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32, DEPTH_S8):
         return True
+    if getattr(cfg, "color_count", 1) == 0:
+        if cfg.clear_mask & 0x1 or getattr(cfg, "resolve_enable", False):
+            return True
+    if cfg.depth_format == DEPTH_S8:
+        if (cfg.depth_enable or cfg.depth_write or (cfg.clear_mask & 0x2) or
+                getattr(cfg, "resolve_depth_mode", 0) or
+                getattr(cfg, "resolve_stencil_mode", 0) or
+                getattr(cfg, "samples", 1) != 1 or
+                getattr(cfg, "resolve_enable", False) or
+                getattr(cfg, "alpha_to_coverage", False) or
+                getattr(cfg, "alpha_to_one", False) or cfg.depth_bounds_enable):
+            return True
     if getattr(cfg, "color_count", 1) > 1:
         for _base, fmt, _mode, _mask in _color_target_list(cfg)[1:]:
             if fmt == COLOR_RGBA16:
@@ -1481,7 +1503,7 @@ def get_pixel_stencil(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
     pixel = y * cfg.width + x
     if cfg.depth_format == DEPTH_D24S8:
         return (_get_u32(mem, cfg.depth_base + 4 * pixel) >> 24) & 0xFF
-    if cfg.depth_format == DEPTH_D32:
+    if cfg.depth_format in (DEPTH_D32, DEPTH_S8):
         return mem[cfg.stencil_base + pixel]
     return 0
 
@@ -1492,7 +1514,7 @@ def put_pixel_stencil(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int
         word = _get_u32(mem, cfg.depth_base + 4 * pixel)
         _put_u32(mem, cfg.depth_base + 4 * pixel,
                  (word & 0xFFFFFF) | ((value & 0xFF) << 24))
-    elif cfg.depth_format == DEPTH_D32:
+    elif cfg.depth_format in (DEPTH_D32, DEPTH_S8):
         mem[cfg.stencil_base + pixel] = value & 0xFF
 
 
@@ -1712,7 +1734,7 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                                  ((cfg.clear_stencil & 0xFF) << 24))
                     lines += _clear_lines_for(cfg.depth_base + off,
                                               w * s_mult * 4)
-        elif cfg.depth_format == DEPTH_D32:
+        elif cfg.depth_format in (DEPTH_D32, DEPTH_S8):
             base = cfg.stencil_base
             if not rect2d:
                 off = (y0 * cfg.width if partial else 0) * s_mult
@@ -5990,6 +6012,75 @@ class TestRopFullBreadth(unittest.TestCase):
             self.assertEqual(r1.fault, 0)
             self.assertEqual(bytes(m0), bytes(m1), samples)
             self.assertEqual(r1.passed, r0.passed)
+
+
+class TestColorlessStencilOnly(unittest.TestCase):
+    def test_zero_colour_depth_only_job(self) -> None:
+        mem = bytearray(0x4000)
+        cfg = RopConfig(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                        frag_count=1, width=4, height=4, color_count=0,
+                        depth_enable=True, depth_write=True,
+                        depth_func=DEPTH_LESS)
+        _put_u32(mem, cfg.depth_base, 0x800000)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=0x400000)])
+        color_before = bytes(mem[cfg.color_base:cfg.color_base + 64])
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(_get_u32(mem, cfg.depth_base), 0x400000)
+        self.assertEqual(bytes(mem[cfg.color_base:cfg.color_base + 64]),
+                         color_before)
+
+    def test_zero_colour_clear_and_rejections(self) -> None:
+        mem = bytearray(0x4000)
+        base = dict(width=4, height=4, color_count=0, color_base=0x1000,
+                    depth_base=0x2000, stencil_base=0x3000)
+        for b in range(0x1000, 0x1040):
+            mem[b] = 0xA5
+        r = run_rop(mem, RopConfig(**base, clear_mask=0x2, clear_depth=0x123456))
+        self.assertEqual(r.fault, FAULT_NONE)
+        self.assertEqual(_get_u32(mem, 0x2000) & 0xFFFFFF, 0x123456)
+        self.assertTrue(all(x == 0xA5 for x in mem[0x1000:0x1040]))
+        # A colour clear or resolve with no colour target faults loudly.
+        for kw in (dict(clear_mask=0x1), dict(resolve_enable=True, samples=4)):
+            m = bytearray(0x4000)
+            before = bytes(m)
+            r = run_rop(m, RopConfig(**base, **kw))
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(m), before)
+
+    def test_s8_stencil_only_draw_and_clear(self) -> None:
+        mem = bytearray(0x5000)
+        cfg = RopConfig(frag_base=0, color_base=0x1000, depth_base=0x2000,
+                        stencil_base=0x3000, frag_count=1, width=4, height=4,
+                        color_count=0, depth_format=DEPTH_S8,
+                        stencil_enable=True, stencil_func=STENCIL_ALWAYS,
+                        stencil_ref=0x5A, stencil_write_mask=0xFF,
+                        stencil_zpass=STENCIL_REPLACE)
+        mem[0x3000:0x3010] = bytes([0x11] * 16)
+        write_fragments(mem, 0, [Fragment(2, 2)])
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(get_pixel_stencil(mem, cfg, 2, 2), 0x5A)
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 0x11)
+        # Clear the stencil-only buffer without touching the would-be depth.
+        mem[0x2000:0x2010] = bytes([0x77] * 16)
+        r = run_rop(mem, RopConfig(**dict(
+            width=4, height=4, color_count=0, depth_format=DEPTH_S8,
+            stencil_base=0x3000, clear_mask=0x4, clear_stencil=0x3C)))
+        self.assertEqual(r.fault, FAULT_NONE)
+        self.assertTrue(all(b == 0x3C for b in mem[0x3000:0x3010]))
+        self.assertTrue(all(b == 0x77 for b in mem[0x2000:0x2010]))
+        # S8 depth/MSAA/resolve combinations reject loudly without writes.
+        for kw in (dict(depth_enable=True), dict(depth_write=True),
+                   dict(samples=4), dict(clear_mask=0x2),
+                   dict(resolve_stencil_mode=RESOLVE_SAMPLE_ZERO, samples=1)):
+            m = bytearray(0x5000)
+            before = bytes(m)
+            r = run_rop(m, RopConfig(**dict(
+                width=4, height=4, color_count=0, depth_format=DEPTH_S8,
+                stencil_base=0x3000, **kw)))
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED)
+            self.assertEqual(bytes(m), before)
 
 
 if __name__ == "__main__":

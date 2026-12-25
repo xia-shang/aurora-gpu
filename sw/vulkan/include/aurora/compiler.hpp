@@ -297,8 +297,9 @@ struct GraphicsInfo {
     bool has_storage_side_effects = false;
     // Fragment shader writes gl_FragDepth (BuiltIn FragDepth): the float
     // value is stored in its own 16-byte output slot at `frag_depth_offset`
-    // after colour, discard and sample-mask slots.  The host ROP uses it in
-    // place of the interpolated clip depth; the RTL path rejects it loudly.
+    // after colour, discard and sample-mask slots.  The host ROP and the RTL
+    // ROP both use it in place of the interpolated clip depth on the late-Z
+    // path; EarlyFragmentTests keeps the interpolated early depth.
     bool has_frag_depth = false;
     uint32_t frag_depth_offset = 0;
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.

@@ -5503,6 +5503,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       //           wideMode (token 64, G6.5j ROP_WIDE_CTL, default 0) ...
       //           fullResolve (token 79); tokens 80/81 are RGBA32F clear
       //           high words for ROP_CLEAR_COLOR0_HI / ROP_CLEAR_COLOR1_HI]
+      // depthFormat token 12 also accepts 3 (S8 stencil-only) and
+      // colorCount token 38 accepts 0 (zero-colour depth/stencil-only).
       // The fragment count is read from the rasterizer's count word, exactly
       // like LF, so the host does not have to duplicate it.  The optional
       // fields are the G6.4 ROP v2 configuration; absent values keep the

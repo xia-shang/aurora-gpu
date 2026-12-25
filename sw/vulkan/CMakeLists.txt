@@ -509,6 +509,23 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
 
+# gl_FragDepth / attachment-breadth shaders.
+foreach(pair "fd_write.vert:vertex" "fd_write.frag:fragment" "fd_early.frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 name)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${name} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+
 # Vertex-fetch default-component / instance-rate zero-stride shader.
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/vec4_default.vert.spv"
@@ -1567,6 +1584,18 @@ target_compile_definitions(test_render_breadth PRIVATE
 add_dependencies(test_render_breadth shader_depth_tri_vert
   shader_depth_tri_frag shader_mrt_depth_frag)
 add_test(NAME render_breadth_host COMMAND test_render_breadth)
+
+add_executable(test_fragdepth_attachments
+  tests/test_fragdepth_attachments.cpp)
+target_include_directories(test_fragdepth_attachments PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_fragdepth_attachments PRIVATE vulkan_aurora)
+target_compile_definitions(test_fragdepth_attachments PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_fragdepth_attachments shader_depth_tri_vert
+  shader_depth_tri_frag shader_fd_write.vert shader_fd_write.frag
+  shader_fd_early.frag)
+add_test(NAME fragdepth_attachments_host COMMAND test_fragdepth_attachments)
 
 add_executable(test_robustness2 tests/test_robustness2.cpp)
 target_include_directories(test_robustness2 PRIVATE
@@ -3519,6 +3548,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=16")
+  # gl_FragDepth / zero-colour / depth-only / stencil-only RTL differential.
+  add_test(NAME fragdepth_attachments_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_fragdepth_attachments_rtl.py"
+            "$<TARGET_FILE:test_fragdepth_attachments>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(fragdepth_attachments_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Core Vulkan 1.1 multiview host/RTL differential: render-pass/legacy/RP2/
   # dynamic-rendering viewMask broadcast to 2D-array colour/depth layers,
   # gl_ViewIndex (vertex+fragment), gl_Layer input and per-view CLEAR.

@@ -1136,11 +1136,14 @@ bool test_validation_matrix(GfxContext& ctx) {
                                        VK_FORMAT_UNDEFINED,
                                        VK_SAMPLE_COUNT_1_BIT, 0, 1);
     });
-    expect_begin_reject("zero inherited colour formats rejected", [&] {
-        return begin_dynamic_secondary(sec, {}, VK_FORMAT_UNDEFINED,
-                                       VK_FORMAT_UNDEFINED,
-                                       VK_SAMPLE_COUNT_1_BIT);
-    });
+    {
+        VkResult zr = begin_dynamic_secondary(sec, {}, VK_FORMAT_UNDEFINED,
+                                              VK_FORMAT_UNDEFINED,
+                                              VK_SAMPLE_COUNT_1_BIT);
+        EXPECT(zr == VK_SUCCESS,
+               "zero inherited colour formats accepted");
+        if (zr == VK_SUCCESS) vkEndCommandBuffer(sec);
+    }
     expect_begin_reject("five inherited colour formats rejected", [&] {
         return begin_dynamic_secondary(sec, five_formats, VK_FORMAT_UNDEFINED,
                                        VK_FORMAT_UNDEFINED,

@@ -2258,8 +2258,15 @@ bool test_pipelines(Ctx& ctx) {
         pri2 = pri;
         pri2.colorAttachmentCount = 0;
         c.pNext = &pri2;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "zero dynamic colour attachments rejected");
+        {
+            VkPipeline zp = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(
+                              ctx.device, VK_NULL_HANDLE, 1, &c, nullptr,
+                              &zp),
+                          VK_SUCCESS,
+                          "zero dynamic colour attachments accepted");
+            if (zp) vkDestroyPipeline(ctx.device, zp, nullptr);
+        }
         pri2 = pri;
         VkFormat two_fmts[2] = {VK_FORMAT_R8G8B8A8_UNORM,
                                 VK_FORMAT_R16G16B16A16_UNORM};

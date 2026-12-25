@@ -1679,9 +1679,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
             return failure(FaultCode::PageFault, "fragment count word: " + err);
     }
     const uint64_t sample_count = job_msaa ? static_cast<uint64_t>(job.samples) : 1u;
-    if (job.color_count < 1 || job.color_count > 4)
+    if (job.color_count > 4)
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL ROP accepts 1..4 colour attachments");
+                       "the RTL ROP accepts 0..4 colour attachments");
     // G6.8/G6.9/G6.12: colour formats other than RGBA8 are 1x render
     // targets. RGBA16 stores two u32 words per pixel. At 4x/8x every active
     // target is N interleaved samples in its own format (4 bytes/sample, or
@@ -1693,7 +1693,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     };
     const uint64_t color_bpp = msaa_bpp(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
-    if ((!clear || (job.clear_mask & 1u)) &&
+    const bool color_mapped =
+        job.color_count > 0 && (!clear || (job.clear_mask & 1u));
+    if (color_mapped &&
         !map_address(rel, job.color_base, pixels * color_bpp * sample_count,
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
@@ -1704,7 +1706,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                                      job.color_base2, job.color_base3};
     uint64_t* color_imgs[4] = {&color_img, &color_img1, &color_img2,
                                &color_img3};
-    if (!clear || (job.clear_mask & 1u)) {
+    if (color_mapped) {
         for (uint32_t t = 1; t < job.color_count; ++t) {
             if (!map_address(rel, color_bases[t],
                              pixels * color_bpps[t] * sample_count,
@@ -1719,19 +1721,26 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     // maps its own u8 buffer below.
     const bool resolve_depth = (job.resolve_depth_mode & 7u) != 0;
     const bool resolve_stencil = (job.resolve_stencil_mode & 7u) != 0;
+    // depth_format 3 is S8_UINT stencil-only: its one-byte-per-pixel storage
+    // lives at stencil_base with no depth array. Format 2 is D32 + separate
+    // stencil; format 1 packs stencil into the depth word (D24S8 / X8_D24).
+    const bool stencil_only = job.depth_format == 3u;
     const bool depth_mapped =
-        job.depth_enable || (clear && (job.clear_mask & 2u)) ||
-        (!clear && job.stencil_enable && job.depth_format == 1u) ||
-        (clear && (job.clear_mask & 4u) && job.depth_format == 1u) ||
-        (!clear && (resolve_depth || resolve_stencil));
+        !stencil_only &&
+        (job.depth_enable || (clear && (job.clear_mask & 2u)) ||
+         (!clear && job.stencil_enable && job.depth_format == 1u) ||
+         (clear && (job.clear_mask & 4u) && job.depth_format == 1u) ||
+         (!clear && (resolve_depth || resolve_stencil)));
     if (depth_mapped &&
         !map_address(rel, job.depth_base, pixels * 4 * sample_count,
                      &depth_img, &err))
         return failure(FaultCode::PageFault, "depth attachment: " + err);
-    const bool stencil_mapped =
-        (!clear && job.stencil_enable && job.depth_format == 2u) ||
-        (clear && (job.clear_mask & 4u) && job.depth_format == 2u) ||
-        (!clear && resolve_stencil && job.depth_format == 2u);
+    const bool sep_stencil =
+        job.depth_format == 2u || job.depth_format == 3u;
+    const bool stencil_needed =
+        (!clear && (job.stencil_enable || resolve_stencil)) ||
+        (clear && (job.clear_mask & 4u));
+    const bool stencil_mapped = sep_stencil && stencil_needed;
     if (stencil_mapped &&
         !map_address(rel, job.stencil_base, pixels * sample_count,
                      &stencil_img, &err))
