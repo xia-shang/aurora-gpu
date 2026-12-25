@@ -334,12 +334,15 @@ class Fragment:
     color1: int = 0  # MRT target 1 source, word 9
     color2: int = 0  # MRT target 2 source, word 10
     color3: int = 0  # MRT target 3 source, word 11
+    # Dual-source Location 0 Index 1 packed source (words 12/13 low/high).
+    src1: int = 0
 
     def words(self) -> list[int]:
         words = [self.x, self.y, self.depth, self.tri,
                  self.vertex_color, self.invw, self.color,
                  self.color64 & _M32, (self.color64 >> 32) & _M32,
-                 self.color1, self.color2, self.color3]
+                 self.color1, self.color2, self.color3,
+                 self.src1 & _M32, (self.src1 >> 32) & _M32]
         return [w & _M32 for w in words] + [0] * (FRAG_WORDS - len(words))
 
     def record(self) -> bytes:
@@ -365,7 +368,8 @@ def fragment_from_record(record: bytes) -> Fragment:
     color64 = (words[7] & _M32) | ((words[8] & _M32) << 32)
     return Fragment(words[0], words[1], words[2], words[3],
                     words[4], words[5], words[6], color64,
-                    color1=words[9], color2=words[10], color3=words[11])
+                    color1=words[9], color2=words[10], color3=words[11],
+                    src1=(words[12] & _M32) | ((words[13] & _M32) << 32))
 
 
 @dataclass
@@ -481,6 +485,12 @@ class RopConfig:
     # logicOp, logicEnable). Factors 0..14, ops 0..4, logic ops 0..15.
     ext_blend: tuple = ((0, 0, 0, 0, False),) * 4
     ext_const_color: int = 0xFFFFFFFF
+    # Default-profile extended blend/logic/dual-source words (ROP_BLEND0..3,
+    # bit31 marker) and the two RGBA16 UNORM constant words (R|G<<16,
+    # B|A<<16). Zero keeps legacy blend_mode behavior.
+    blend_ext: tuple = (0, 0, 0, 0)
+    blend_const0: int = 0
+    blend_const1: int = 0
     full_group_lanes: int = 0  # 0 legacy, 1 oct normal, 2 oct early-Z/Hi-Z, 3 oct MSAA normal/MRT
     full_reserved: bool = False
     stencil_shadow: bool = False
@@ -747,6 +757,54 @@ def _ext_blend_bad(cfg: RopConfig) -> bool:
     return False
 
 
+def _new_blend_bad(cfg: RopConfig) -> bool:
+    words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+    active = range(min(getattr(cfg, "color_count", 1), 4))
+    any_marker = False
+    logic_ens = []
+    logic_ops = []
+    for t in active:
+        w = words[t] if t < len(words) else 0
+        w &= _M32
+        if w & 0x80000000:
+            any_marker = True
+            sf = w & 0x1F
+            df = (w >> 5) & 0x1F
+            saf = (w >> 10) & 0x1F
+            daf = (w >> 15) & 0x1F
+            cop = (w >> 20) & 7
+            aop = (w >> 23) & 7
+            if sf > 18 or df > 18 or saf > 18 or daf > 18:
+                return True
+            if cop > 4 or aop > 4:
+                return True
+            logic_ens.append(bool((w >> 30) & 1))
+            logic_ops.append((w >> 26) & 0xF)
+        else:
+            if w & 0x7FFFFFF0:
+                return True
+            logic_ens.append(False)
+            logic_ops.append(0)
+    if any(logic_ens):
+        if not all(logic_ens):
+            return True
+        if len(set(logic_ops)) > 1:
+            return True
+    if any_marker and (
+            getattr(cfg, "wide_mode", 0) != 0 or
+            getattr(cfg, "ext_blend_enable", False) or
+            getattr(cfg, "full_group_lanes", 0) != 0 or
+            getattr(cfg, "stencil_shadow", False) or
+            getattr(cfg, "partial_enable", False) or
+            getattr(cfg, "alias_check", False) or
+            getattr(cfg, "wide4_mode", 0) != 0 or
+            getattr(cfg, "wide4_normal_mode", 0) != 0 or
+            getattr(cfg, "atom_mode", 0) != 0 or
+            getattr(cfg, "full_reserved", False)):
+        return True
+    return False
+
+
 def _full_bad(cfg: RopConfig) -> bool:
     if getattr(cfg, "full_reserved", False):
         return True
@@ -831,6 +889,8 @@ def unsupported_config(cfg: RopConfig) -> bool:
     """Reject unsupported format/aspect/job combinations loudly (fault 3)."""
     if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32,
                                 DEPTH_D16, DEPTH_X8D24, DEPTH_S8):
+        return True
+    if _new_blend_bad(cfg):
         return True
     if getattr(cfg, "color_count", 1) == 0:
         if cfg.clear_mask & 0x1 or getattr(cfg, "resolve_enable", False):
@@ -1355,20 +1415,49 @@ def _ext_channel(sf: int, df: int, op: int, s: int, d: int, a: int,
     return max(0, min(M, v))
 
 
+def pack_blend_ext(sf: int = 0, df: int = 0, saf: int = 0, daf: int = 0,
+                   cop: int = 0, aop: int = 0, logic: int = 0,
+                   logic_en: bool = False) -> int:
+    """Pack the default-profile per-target extended blend/logic word."""
+    w = 0x80000000
+    w |= (sf & 0x1F)
+    w |= (df & 0x1F) << 5
+    w |= (saf & 0x1F) << 10
+    w |= (daf & 0x1F) << 15
+    w |= (cop & 0x7) << 20
+    w |= (aop & 0x7) << 23
+    w |= (logic & 0xF) << 26
+    if logic_en:
+        w |= 1 << 30
+    return w & _M32
+
+
+def pack_blend_const16(r: int, g: int, b: int, a: int) -> tuple[int, int]:
+    """Pack four 16-bit UNORM constant components into (const0, const1)."""
+    return ((r & 0xFFFF) | ((g & 0xFFFF) << 16),
+            (b & 0xFFFF) | ((a & 0xFFFF) << 16))
+
+
 def _const_rgba8(cfg: RopConfig):
     c = getattr(cfg, "ext_const_color", 0xFFFFFFFF) & _M32
     return (c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, (c >> 24) & 0xFF)
 
 
 def blend_color_ext(cfg: RopConfig, target: int, src: int, dst: int,
-                    write_mask: int, color_format: int) -> int:
-    """Blend one packed colour value with the opt-in extended matrix.
+                    write_mask: int, color_format: int,
+                    src1: int = 0) -> int:
+    """Blend one packed colour value with the extended matrices.
 
-    When ``ext_blend_enable`` is false this is exactly the legacy
-    ``blend_color``. When enabled, per-target (srcFactor, dstFactor, blendOp,
-    logicOp, logicEnable) selects the exact factor/op or raw-bit logic-op
-    path. Logic ops bypass sRGB decode/encode and operate on stored raw bits.
+    The default-profile marked per-target word (``blend_ext`` bit31) selects
+    the full generic factor/op/logic matrix with dual source. Otherwise the
+    opt-in wide ``ext_blend_enable`` tuple or the legacy 4-bit blend mode is
+    used exactly as before.
     """
+    words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+    w = (words[target] if target < len(words) else 0) & _M32
+    if w & 0x80000000:
+        return blend_color_ext2(cfg, target, src, dst, write_mask,
+                                color_format, src1)
     if not getattr(cfg, "ext_blend_enable", False):
         return blend_color(cfg.blend_mode if target == 0 else
                            getattr(cfg, f"blend_mode{target}", 0),
@@ -1458,6 +1547,195 @@ def blend_color_ext(cfg: RopConfig, target: int, src: int, dst: int,
                                     (sa, da, cc[3]))):
         b = _ext_channel(sf, df, op, s, d, sa, da, c, ca8, 255)
         out |= ((b if (mask >> ch) & 1 else d) & 0xFF) << (8 * ch)
+    return out & _M32
+
+
+def _ext2_scale_const(c16: int, M: int) -> int:
+    return (c16 * M + 32767) // 65535
+
+
+def _ext2_factor(f: int, s: int, d: int, a: int, da: int, s1: int,
+                 a1: int, c: int, ca: int, M: int, alpha_ch: bool) -> int:
+    if f == 0:
+        return 0
+    if f == 1:
+        return M
+    if f == 2:
+        return s
+    if f == 3:
+        return M - s
+    if f == 4:
+        return d
+    if f == 5:
+        return M - d
+    if f == 6:
+        return a
+    if f == 7:
+        return M - a
+    if f == 8:
+        return da
+    if f == 9:
+        return M - da
+    if f == 10:
+        return c
+    if f == 11:
+        return M - c
+    if f == 12:
+        return ca
+    if f == 13:
+        return M - ca
+    if f == 14:
+        return M if alpha_ch else min(a, M - da)
+    if f == 15:
+        return s1
+    if f == 16:
+        return M - s1
+    if f == 17:
+        return a1
+    if f == 18:
+        return M - a1
+    return 0
+
+
+def _ext2_channel(sf: int, df: int, op: int, s: int, d: int, a: int,
+                  da: int, s1: int, a1: int, c: int, ca: int, M: int,
+                  alpha_ch: bool) -> int:
+    fs = _ext2_factor(sf, s, d, a, da, s1, a1, c, ca, M, alpha_ch)
+    fd = _ext2_factor(df, s, d, a, da, s1, a1, c, ca, M, alpha_ch)
+    sp = s * fs
+    dp = d * fd
+
+    def rd(num: int) -> int:
+        return min(M, (num + M // 2) // M)
+
+    if op == 3:
+        return rd(min(sp, dp))
+    if op == 4:
+        return rd(max(sp, dp))
+    if op == 1:
+        return 0 if sp < dp else rd(sp - dp)
+    if op == 2:
+        return 0 if dp < sp else rd(dp - sp)
+    return rd(sp + dp)
+
+
+def blend_color_ext2(cfg: RopConfig, target: int, src: int, dst: int,
+                     write_mask: int, color_format: int,
+                     src1: int = 0) -> int:
+    words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+    w = (words[target] if target < len(words) else 0) & _M32
+    sf = w & 0x1F
+    df = (w >> 5) & 0x1F
+    saf = (w >> 10) & 0x1F
+    daf = (w >> 15) & 0x1F
+    cop = (w >> 20) & 7
+    aop = (w >> 23) & 7
+    logic = (w >> 26) & 0xF
+    logic_en = bool((w >> 30) & 1)
+    mask = write_mask & 0xF
+    c0 = getattr(cfg, "blend_const0", 0) & _M32
+    c1 = getattr(cfg, "blend_const1", 0) & _M32
+    cr = c0 & 0xFFFF
+    cg = (c0 >> 16) & 0xFFFF
+    cb = c1 & 0xFFFF
+    ca = (c1 >> 16) & 0xFFFF
+    if logic_en:
+        if color_format == COLOR_RGBA16:
+            r = _logic_op(logic, src & _M64, dst & _M64, 64)
+            out = 0
+            for ch in range(4):
+                v = (r >> (16 * ch)) & 0xFFFF
+                d = (dst >> (16 * ch)) & 0xFFFF
+                out |= ((v if (mask >> ch) & 1 else d) << (16 * ch))
+            return out & _M64
+        r = _logic_op(logic, src & _M32, dst & _M32, 32)
+        if color_format == COLOR_RGB10A2:
+            out = 0
+            for ch, (off, width) in enumerate(((0, 10), (10, 10),
+                                               (20, 10), (30, 2))):
+                fm = (1 << width) - 1
+                v = (r >> off) & fm
+                d = (dst >> off) & fm
+                out |= ((v if (mask >> ch) & 1 else d) << off)
+            return out & _M32
+        out = 0
+        for ch in range(4):
+            v = (r >> (8 * ch)) & 0xFF
+            d = (dst >> (8 * ch)) & 0xFF
+            out |= ((v if (mask >> ch) & 1 else d) << (8 * ch))
+        return out & _M32
+    if color_format == COLOR_RGBA16:
+        sr, sg, sb, sa = unpack_rgba16(src)
+        dr, dg, db, da = unpack_rgba16(dst)
+        xr, xg, xb, xa = unpack_rgba16(src1)
+        cols = ((sr, dr, xr, cr, 0),
+                (sg, dg, xg, cg, 1),
+                (sb, db, xb, cb, 2),
+                (sa, da, xa, ca, 3))
+        out = 0
+        for s, d, s1c, c, ch in cols:
+            if ch < 3:
+                b = _ext2_channel(sf, df, cop, s, d, sa, da, s1c, xa, c, ca,
+                                  0xFFFF, False)
+            else:
+                b = _ext2_channel(saf, daf, aop, s, d, sa, da, s1c, xa, ca,
+                                  ca, 0xFFFF, True)
+            out |= ((b if (mask >> ch) & 1 else d) & 0xFFFF) << (16 * ch)
+        return out & _M64
+    if color_format == COLOR_RGB10A2:
+        sr, sg, sb, sa = unpack_rgb10a2(src)
+        dr, dg, db, da = unpack_rgb10a2(dst)
+        xr, xg, xb, xa = unpack_rgb10a2(src1)
+        cr10 = _ext2_scale_const(cr, 1023)
+        cg10 = _ext2_scale_const(cg, 1023)
+        cb10 = _ext2_scale_const(cb, 1023)
+        ca10 = _ext2_scale_const(ca, 1023)
+        ca3 = _ext2_scale_const(ca, 3)
+        sa10 = sa * 341
+        da10 = da * 341
+        xa10 = xa * 341
+        out = 0
+        for ch, (s, d, s1c, c) in enumerate(((sr, dr, xr, cr10),
+                                             (sg, dg, xg, cg10),
+                                             (sb, db, xb, cb10))):
+            b = _ext2_channel(sf, df, cop, s, d, sa10, da10, s1c, xa10, c,
+                              ca10, 1023, False)
+            out |= ((b if (mask >> ch) & 1 else d) & 0x3FF) << (10 * ch)
+        b = _ext2_channel(saf, daf, aop, sa, da, sa, da, xa, xa, ca3, ca3, 3,
+                          True)
+        out |= ((b if (mask >> 3) & 1 else da) & 0x3) << 30
+        return out & _M32
+    sr, sg, sb, sa = unpack_rgba(src)
+    dr, dg, db, da = unpack_rgba(dst)
+    xr, xg, xb, xa = unpack_rgba(src1)
+    if color_format == COLOR_SRGB8A8:
+        c16 = (cr, cg, cb)
+        out = 0
+        for ch, (s, d, s1c) in enumerate(((sr, dr, xr), (sg, dg, xg),
+                                          (sb, db, xb))):
+            b16 = _ext2_channel(sf, df, cop, SRGB_DECODE16[s],
+                                SRGB_DECODE16[d], sa * 257, da * 257,
+                                SRGB_DECODE16[s1c], xa * 257, c16[ch], ca,
+                                0xFFFF, False)
+            value = srgb_encode16(b16) if (mask >> ch) & 1 else d
+            out |= value << (8 * ch)
+        c8a = _ext2_scale_const(ca, 255)
+        b = _ext2_channel(saf, daf, aop, sa, da, sa, da, xa, xa, c8a, c8a,
+                          255, True)
+        out |= (b if (mask >> 3) & 1 else da) << 24
+        return out & _M32
+    c8 = (_ext2_scale_const(cr, 255), _ext2_scale_const(cg, 255),
+          _ext2_scale_const(cb, 255))
+    c8a = _ext2_scale_const(ca, 255)
+    out = 0
+    for ch, (s, d, s1c) in enumerate(((sr, dr, xr), (sg, dg, xg),
+                                      (sb, db, xb))):
+        b = _ext2_channel(sf, df, cop, s, d, sa, da, s1c, xa, c8[ch], c8a,
+                          255, False)
+        out |= ((b if (mask >> ch) & 1 else d) & 0xFF) << (8 * ch)
+    b = _ext2_channel(saf, daf, aop, sa, da, sa, da, xa, xa, c8a, c8a, 255,
+                      True)
+    out |= ((b if (mask >> 3) & 1 else da) & 0xFF) << 24
     return out & _M32
 
 
@@ -1946,7 +2224,8 @@ def _run_rop_msaa(mem: bytearray, cfg: RopConfig) -> RopResult:
                 if getattr(cfg, "alpha_to_one", False):
                     src_color = apply_alpha_to_one(tfmt, src_color)
                 out_color = blend_color_ext(cfg, t, src_color, dst_color,
-                                            tmask, tfmt)
+                                            tmask, tfmt,
+                                            frag.src1 if t == 0 else 0)
                 if tmask:
                     put_sample_color(mem, cfg, pixel, s, out_color, tfmt,
                                      tbase)
@@ -2846,7 +3125,8 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             if getattr(cfg, "alpha_to_one", False):
                 src_color = apply_alpha_to_one(tfmt, src_color)
             out_color = blend_color_ext(cfg, t, src_color, dst_color,
-                                        tmask, tfmt)
+                                        tmask, tfmt,
+                                        frag.src1 if t == 0 else 0)
             if tmask:
                 if tfmt == COLOR_RGBA16:
                     _put_u64(mem, color_addr, out_color)
@@ -6078,6 +6358,251 @@ class TestRopFullBreadth(unittest.TestCase):
             self.assertEqual(r1.fault, 0)
             self.assertEqual(bytes(m0), bytes(m1), samples)
             self.assertEqual(r1.passed, r0.passed)
+
+
+class TestRopBlendDefault(unittest.TestCase):
+    """Default-profile generic blend/logic/dual-source extended matrix."""
+
+    def _test_logic_ops_all_formats(self) -> None:
+        def truth(op: int, sv: int, dv: int, bits: int) -> int:
+            mask = (1 << bits) - 1
+            s = sv & mask
+            d = dv & mask
+            return {
+                0: 0,
+                1: s & d,
+                2: s & ~d,
+                3: s,
+                4: ~s & d,
+                5: d,
+                6: s ^ d,
+                7: s | d,
+                8: ~(s | d),
+                9: ~(s ^ d),
+                10: ~d,
+                11: s | ~d,
+                12: ~s,
+                13: ~s | d,
+                14: ~(s & d),
+                15: mask,
+            }[op] & mask
+
+        cases = (
+            (COLOR_RGBA8, rgba(0x12, 0x34, 0x56, 0x78),
+             rgba(0x9A, 0xBC, 0xDE, 0xF0), 32, 0xF),
+            (COLOR_RGB10A2, rgb10a2(300, 200, 100, 2),
+             rgb10a2(150, 400, 50, 1), 32, 0xF),
+            (COLOR_SRGB8A8, rgba(0x20, 0x40, 0x60, 0x80),
+             rgba(0xE0, 0xC0, 0xA0, 0x70), 32, 0xF),
+            (COLOR_RGBA16, rgba16(0x1234, 0x5678, 0x9ABC, 0xDEF0),
+             rgba16(0x1111, 0x2222, 0x3333, 0x4444), 64, 0xF),
+        )
+        for fmt, src, dst, bits, mask in cases:
+            for op in range(16):
+                w = pack_blend_ext(logic=op, logic_en=True)
+                cfg = RopConfig(frag_count=1, width=2, height=1,
+                                color_format=fmt, write_mask=mask,
+                                blend_ext=(w, 0, 0, 0))
+                mem = bytearray(0x5000)
+                if fmt == COLOR_RGBA16:
+                    _put_u64(mem, cfg.color_base, dst)
+                    write_fragments(mem, 0, [Fragment(0, 0, color64=src)])
+                    r = run_rop(mem, cfg)
+                    self.assertEqual(r.fault, FAULT_NONE)
+                    got = _get_u64(mem, cfg.color_base)
+                    ds = dst
+                    ss = src
+                else:
+                    _put_u32(mem, cfg.color_base, dst)
+                    write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                    r = run_rop(mem, cfg)
+                    self.assertEqual(r.fault, FAULT_NONE)
+                    got = _get_u32(mem, cfg.color_base)
+                    ds = dst
+                    ss = src
+                if fmt == COLOR_RGB10A2:
+                    out = 0
+                    raw = truth(op, ss, ds, 32)
+                    for ch, (off, wdt) in enumerate(((0, 10), (10, 10),
+                                                     (20, 10), (30, 2))):
+                        fm = (1 << wdt) - 1
+                        v = ((raw if (mask >> ch) & 1 else ds) >> off) & fm
+                        out |= v << off
+                    exp = out
+                elif fmt == COLOR_RGBA16:
+                    raw = truth(op, ss, ds, 64)
+                    exp = 0
+                    for ch in range(4):
+                        off = 16 * ch
+                        v = ((raw if (mask >> ch) & 1 else ds) >> off) & 0xFFFF
+                        exp |= v << off
+                else:
+                    raw = truth(op, ss, ds, 32)
+                    exp = 0
+                    for ch in range(4):
+                        off = 8 * ch
+                        v = ((raw if (mask >> ch) & 1 else ds) >> off) & 0xFF
+                        exp |= v << off
+                self.assertEqual(got, exp, f"{fmt} logic op {op}")
+
+    def test_logic_ops_all_formats(self) -> None:
+        self._test_logic_ops_all_formats()
+
+    def test_all_channel_factor_op_matrix(self) -> None:
+        # Exhaustive 19x19 factor pairs x five ops across all channel maxima
+        # and both colour/alpha factor contexts. Constants and dual-source
+        # operands are chosen to exercise every factor branch.
+        for M in (255, 3, 1023, 65535):
+            for alpha_ch in (False, True):
+                for sf in range(19):
+                    for df in range(19):
+                        for op in range(5):
+                            s = max(0, M - 37)
+                            d = max(0, M - 91)
+                            a = max(0, M - 17)
+                            da = max(0, M - 53)
+                            s1 = max(0, M - 71)
+                            a1 = max(0, M - 29)
+                            c = max(0, M - 113)
+                            ca = max(0, M - 67)
+                            v = _ext2_channel(sf, df, op, s, d, a, da,
+                                              s1, a1, c, ca, M, alpha_ch)
+                            self.assertGreaterEqual(v, 0)
+                            self.assertLessEqual(v, M)
+
+    def test_generic_blend_all_formats_and_constants(self) -> None:
+        c0, c1 = pack_blend_const16(0x8000, 0x4000, 0x2000, 0xC000)
+        cases = (
+            (COLOR_RGBA8, rgba(200, 100, 50, 128),
+             rgba(20, 60, 180, 200), 255, 0xF),
+            (COLOR_RGB10A2, rgb10a2(900, 400, 100, 2),
+             rgb10a2(100, 700, 900, 1), 1023, 0xF),
+            (COLOR_SRGB8A8, rgba(200, 100, 50, 128),
+             rgba(20, 60, 180, 200), 255, 0xF),
+            (COLOR_RGBA16, rgba16(0xC000, 0x8000, 0x4000, 0xA000),
+             rgba16(0x1000, 0x7000, 0xF000, 0x6000), 65535, 0xF),
+        )
+        ops = (0, 1, 2, 3, 4)
+        for fmt, src, dst, _m, mask in cases:
+            for op in ops:
+                for sf, df in ((10, 1), (6, 7), (14, 18), (2, 5)):
+                    w = pack_blend_ext(sf=sf, df=df, saf=2, daf=3,
+                                       cop=op, aop=op)
+                    cfg = RopConfig(frag_count=1, width=2, height=1,
+                                    color_format=fmt, write_mask=mask,
+                                    blend_ext=(w, 0, 0, 0),
+                                    blend_const0=c0, blend_const1=c1)
+                    mem = bytearray(0x5000)
+                    if fmt == COLOR_RGBA16:
+                        _put_u64(mem, cfg.color_base, dst)
+                        write_fragments(mem, 0, [Fragment(0, 0, color64=src)])
+                    else:
+                        _put_u32(mem, cfg.color_base, dst)
+                        write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                    r = run_rop(mem, cfg)
+                    self.assertEqual(r.fault, FAULT_NONE)
+                    got = (_get_u64(mem, cfg.color_base) if fmt == COLOR_RGBA16
+                           else _get_u32(mem, cfg.color_base))
+                    exp = blend_color_ext2(cfg, 0, src, dst, mask, fmt)
+                    self.assertEqual(got, exp, f"fmt={fmt} op={op} sf={sf}")
+            # Disabled-channel masks preserve the destination fields.
+            w = pack_blend_ext(sf=10, df=1, saf=12, daf=13, cop=0, aop=4)
+            cfg = RopConfig(frag_count=1, width=2, height=1,
+                            color_format=fmt, write_mask=0x7,
+                            blend_ext=(w, 0, 0, 0),
+                            blend_const0=c0, blend_const1=c1)
+            mem = bytearray(0x5000)
+            if fmt == COLOR_RGBA16:
+                _put_u64(mem, cfg.color_base, dst)
+                write_fragments(mem, 0, [Fragment(0, 0, color64=src)])
+            else:
+                _put_u32(mem, cfg.color_base, dst)
+                write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+            r = run_rop(mem, cfg)
+            self.assertEqual(r.fault, FAULT_NONE)
+            got = (_get_u64(mem, cfg.color_base) if fmt == COLOR_RGBA16
+                   else _get_u32(mem, cfg.color_base))
+            exp = blend_color_ext2(cfg, 0, src, dst, 0x7, fmt)
+            self.assertEqual(got, exp)
+            if fmt == COLOR_RGBA16:
+                self.assertEqual((got >> 48) & 0xFFFF, (dst >> 48) & 0xFFFF)
+            elif fmt == COLOR_RGB10A2:
+                self.assertEqual((got >> 30) & 3, (dst >> 30) & 3)
+            else:
+                self.assertEqual((got >> 24) & 0xFF, (dst >> 24) & 0xFF)
+
+    def test_dual_source_mrt_and_constant_factors(self) -> None:
+        # Two targets: target 0 dual-source SRC1_COLOR + ONE, target 1
+        # independent CONSTANT_COLOR/ONE_MINUS_CONSTANT_ALPHA MIN.
+        w0 = pack_blend_ext(sf=15, df=1, saf=17, daf=0, cop=0, aop=0)
+        w1 = pack_blend_ext(sf=10, df=1, saf=12, daf=13, cop=1, aop=4)
+        c0, c1 = pack_blend_const16(0x4000, 0x8000, 0xC000, 0x2000)
+        cfg = RopConfig(frag_count=1, width=2, height=1, color_count=2,
+                        color_base=0x1000, color_base1=0x2000,
+                        color_base2=0, color_base3=0,
+                        write_mask=0xF, write_mask1=0xF,
+                        blend_ext=(w0, w1, 0, 0),
+                        blend_const0=c0, blend_const1=c1)
+        src0 = rgba(200, 100, 50, 128)
+        src1 = rgba(100, 200, 50, 64)
+        dst0 = rgba(10, 20, 30, 40)
+        dst1 = rgba(150, 120, 90, 80)
+        mem = bytearray(0x5000)
+        _put_u32(mem, cfg.color_base, dst0)
+        _put_u32(mem, cfg.color_base1, dst1)
+        write_fragments(mem, 0, [Fragment(0, 0, color=src0,
+                                          src1=src1, color1=src0)])
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        exp0 = blend_color_ext2(cfg, 0, src0, dst0, 0xF, COLOR_RGBA8, src1)
+        exp1 = blend_color_ext2(cfg, 1, src0, dst1, 0xF, COLOR_RGBA8, 0)
+        self.assertEqual(_get_u32(mem, cfg.color_base), exp0)
+        self.assertEqual(_get_u32(mem, cfg.color_base1), exp1)
+        # Source 1 factors actually change target 0 (white * green = green).
+        wsrc = pack_blend_ext(sf=15, df=0, saf=17, daf=0)
+        cfg2 = RopConfig(frag_count=1, width=2, height=1,
+                         blend_ext=(wsrc, 0, 0, 0))
+        mem2 = bytearray(0x5000)
+        _put_u32(mem2, cfg2.color_base, rgba(255, 0, 0, 255))
+        write_fragments(mem2, 0, [Fragment(0, 0, color=rgba(255, 255, 255, 255),
+                                          src1=rgba(0, 255, 0, 255))])
+        r2 = run_rop(mem2, cfg2)
+        self.assertEqual(r2.fault, FAULT_NONE)
+        self.assertEqual(_get_u32(mem2, cfg2.color_base), rgba(0, 255, 0, 255))
+
+    def test_new_ext_negative_matrix(self) -> None:
+        base = dict(frag_count=1, width=2, height=1, color_format=COLOR_RGBA8)
+        bad_words = [
+            pack_blend_ext(sf=19), pack_blend_ext(df=19),
+            pack_blend_ext(saf=19), pack_blend_ext(daf=19),
+            pack_blend_ext(cop=5), pack_blend_ext(aop=5),
+            0x00000010,  # marker clear with a reserved high bit set
+        ]
+        for w in bad_words:
+            mem = bytearray(0x4000)
+            mem[0x1000] = 0xAA
+            before = bytes(mem)
+            cfg = RopConfig(**base, blend_ext=(w, 0, 0, 0))
+            r = run_rop(mem, cfg)
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED, hex(w))
+            self.assertEqual(bytes(mem), before)
+        # Global logic enable/op must agree across active targets.
+        wlogic = pack_blend_ext(logic=6, logic_en=True)
+        wbad = pack_blend_ext(logic=7, logic_en=True)
+        for words in ((wlogic, wbad), (wlogic, 0), (0, wlogic)):
+            mem = bytearray(0x4000)
+            cfg = RopConfig(**base, color_count=2, color_base1=0x2000,
+                            blend_ext=words + (0, 0))
+            r = run_rop(mem, cfg)
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED, str(words))
+        # New-profile words reject combination with wide/atom grouping.
+        for kw in (dict(wide_mode=1), dict(ext_blend_enable=True),
+                   dict(atom_mode=ATOM_MODE_ON)):
+            mem = bytearray(0x4000)
+            cfg = RopConfig(**base, blend_ext=(pack_blend_ext(sf=6, df=1), 0,
+                                               0, 0), **kw)
+            r = run_rop(mem, cfg)
+            self.assertEqual(r.fault, FAULT_UNSUPPORTED, str(kw))
 
 
 class TestColorlessStencilOnly(unittest.TestCase):

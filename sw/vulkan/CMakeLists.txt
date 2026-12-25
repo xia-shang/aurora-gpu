@@ -3467,6 +3467,25 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Default-profile generic blend/logic/dual-source raw ROP differential.
+  add_test(NAME rop_blend_raw_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_rop_blend.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(rop_blend_raw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Core logicOp / dualSrcBlend / generic blend-factor matrix on the RTL ICD
+  # path (bounded blend-only mode keeps the row focused and fast).
+  add_test(NAME core_raster_rop_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}" "$<TARGET_FILE:test_core_raster_rop>")
+  set_tests_properties(core_raster_rop_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_CORE_BLEND_QUICK=1;AURORA_VK_CORE_SIZE=2")
   # G6.8: ROP v2 formats/blend/stencil/fast-clear/write-mask differential.
   add_test(NAME rop_v2_rtl
     COMMAND Python3::Interpreter

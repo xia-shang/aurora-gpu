@@ -122,6 +122,9 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_FULL_FAST_FRAGS", "ROP_FULL_FALLBACK_FRAGS",
             "ROP_FULL_HAZARDS", "ROP_FULL_COLLISIONS", "ROP_FULL_REJECTS",
             "ROP_FULL_END",
+            "ROP_BLEND_BASE", "ROP_BLEND_CFG", "ROP_BLEND_CTL",
+            "ROP_BLEND_CONST0", "ROP_BLEND_CONST1", "ROP_BLEND0",
+            "ROP_BLEND1", "ROP_BLEND2", "ROP_BLEND3", "ROP_BLEND_END",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
@@ -1232,6 +1235,16 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_HIZ_L2_TILES": "ROP_HIZ_L2_TILES",
             "REG_ROP_HIZ_L2_TILES_REJECTED": "ROP_HIZ_L2_TILES_REJECTED",
             "REG_ROP_HIZ_LEVELS": "ROP_HIZ_LEVELS",
+            "REG_ROP_BLEND_BASE": "ROP_BLEND_BASE",
+            "REG_ROP_BLEND_CFG": "ROP_BLEND_CFG",
+            "REG_ROP_BLEND_CTL": "ROP_BLEND_CTL",
+            "REG_ROP_BLEND_CONST0": "ROP_BLEND_CONST0",
+            "REG_ROP_BLEND_CONST1": "ROP_BLEND_CONST1",
+            "REG_ROP_BLEND0": "ROP_BLEND0",
+            "REG_ROP_BLEND1": "ROP_BLEND1",
+            "REG_ROP_BLEND2": "ROP_BLEND2",
+            "REG_ROP_BLEND3": "ROP_BLEND3",
+            "REG_ROP_BLEND_END": "ROP_BLEND_END",
             "REG_MCU_EXT_IDLE_CTL": "MCU_EXT_IDLE_CTL",
             "REG_MCU_EXT_IDLE_STATUS": "MCU_EXT_IDLE_STATUS",
             "REG_MCU_EXT_IDLE_COUNT": "MCU_EXT_IDLE_COUNT",
@@ -2864,6 +2877,39 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertEqual(self.regs["ROP_FULL_END"], 0x2A40)
         self.assertGreaterEqual(self.regs["ROP_FULL_BASE"], 0x2A00)
         self.assertLessEqual(self.regs["ROP_FULL_END"], 0x2A40)
+    def test_rop_blend_window_disjoint(self):
+        # Default-profile extended blend/logic/dual-source window occupies the
+        # disjoint 0x2900..0x291f reservation (8 words, end 0x2920).
+        win = set(self.window("ROP_BLEND_BASE", "ROP_BLEND_END"))
+        self.assertEqual(len(win), 0x20)
+        self.assertEqual(self.regs["ROP_BLEND_BASE"], 0x2900)
+        self.assertEqual(self.regs["ROP_BLEND_CFG"], 0x2900)
+        self.assertEqual(self.regs["ROP_BLEND_CTL"], 0x2904)
+        self.assertEqual(self.regs["ROP_BLEND_CONST0"], 0x2908)
+        self.assertEqual(self.regs["ROP_BLEND_CONST1"], 0x290C)
+        self.assertEqual(self.regs["ROP_BLEND0"], 0x2910)
+        self.assertEqual(self.regs["ROP_BLEND3"], 0x291C)
+        self.assertEqual(self.regs["ROP_BLEND_END"], 0x2920)
+        self.assertTrue(all(0x2900 <= a < 0x2920 for a in win))
+        for name, addr in self.regs.items():
+            if name.startswith("ROP_BLEND") or name.endswith("_END"):
+                continue
+            self.assertNotIn(addr, win, f"{name} overlaps ROP_BLEND window")
+        blocks = {
+            "ATSPRI": set(self.window("ATSPRI_BASE", "ATSPRI_END")),
+            "ROP_FULL": set(self.window("ROP_FULL_BASE", "ROP_FULL_END")),
+            "CQ": set(self.window("CQ_BASE", "CQ_END")),
+            "L0I": set(self.window("L0I_SHARED_BASE", "L0I_SHARED_END")),
+        }
+        for name, block in blocks.items():
+            self.assertFalse(win & block, f"ROP_BLEND overlaps {name}")
+        # The L1 line128 free tail at 0x2940..0x297f stays unallocated.
+        self.assertFalse([a for a in self.regs.values()
+                          if 0x2940 <= a < 0x2980])
+        top = read(ROOT / "hw/src/main/scala/aurora/AuroraTop.scala")
+        self.assertIn("HostRegs.ROP_BLEND_CTL", top)
+        self.assertIn("HostRegs.ROP_BLEND3", top)
+
     def test_cq_multiring_window_disjoint(self):
         # G7.4b scatter-gather multi-ring CQ writer/DMA in the assigned free
         # reservation 0x2b40..0x2b7f (16 32-bit registers).

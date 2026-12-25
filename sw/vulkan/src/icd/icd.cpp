@@ -7562,6 +7562,32 @@ bool valid_blend_op(VkBlendOp op) {
     return op >= VK_BLEND_OP_ADD && op <= VK_BLEND_OP_MAX;
 }
 
+// Default-profile RTL ROP extended blend/logic word (see RopConfig.blendMode).
+// bit31 marker, bit30 logic enable, [29:26] logic op, [25:23] alpha op,
+// [22:20] colour op, [19:15] dst alpha factor, [14:10] src alpha factor,
+// [9:5] dst colour factor, [4:0] src colour factor.
+uint32_t rtl_pack_blend_ext(const VkPipelineColorBlendAttachmentState& ba,
+                            bool logic_enable, VkLogicOp logic_op) {
+    uint32_t w = 0x80000000u;
+    if (logic_enable) {
+        w |= (1u << 30) | ((static_cast<uint32_t>(logic_op) & 0xFu) << 26);
+        return w;
+    }
+    w |= static_cast<uint32_t>(ba.srcColorBlendFactor) & 0x1Fu;
+    w |= (static_cast<uint32_t>(ba.dstColorBlendFactor) & 0x1Fu) << 5;
+    w |= (static_cast<uint32_t>(ba.srcAlphaBlendFactor) & 0x1Fu) << 10;
+    w |= (static_cast<uint32_t>(ba.dstAlphaBlendFactor) & 0x1Fu) << 15;
+    w |= (static_cast<uint32_t>(ba.colorBlendOp) & 0x7u) << 20;
+    w |= (static_cast<uint32_t>(ba.alphaBlendOp) & 0x7u) << 23;
+    return w;
+}
+
+uint32_t rtl_blend_unorm16(float v) {
+    if (!(v > 0.0f)) return 0u;
+    if (v >= 1.0f) return 65535u;
+    return static_cast<uint32_t>(std::llround(static_cast<double>(v) * 65535.0));
+}
+
 // G6.8 fast clear on the RTL ROP. Colour clears hit the attachment bytes
 // directly; D24S8 is already in the packed ROP layout, D32 depth is staged
 // through a u32 scratch (the ROP clears 24 or 32 bits) and D32+S8 also uses a
@@ -8600,6 +8626,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "per fragment record; at most one RGBA32F colour attachment "
                  "is supported";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (p->fragment_info.has_dual_source && rgba32f_attachments > 0) {
+        *error = "vkCmdDraw: dual-source fragment output (Location 0, "
+                 "Index 1) cannot share the RTL fragment record with an "
+                 "RGBA32F colour attachment";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t color_format = color_count > 0 ? color_formats[0] : 0;
     uint32_t depth_format = 0;
@@ -10029,6 +10061,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(dst_rec + kMrtWordByte[t], &word0, 4);
             }
         }
+        if (fi.has_dual_source && color_count > 0) {
+            float s1[4] = {0, 0, 0, 0};
+            std::memcpy(s1, crec + fi.dual_source_offset, 16);
+            uint32_t sw0 = 0, sw1 = 0;
+            pack_color_source(target.colors[0]->info.format, s1, &sw0, &sw1);
+            std::memcpy(dst_rec + 48, &sw0, 4);
+            std::memcpy(dst_rec + 52, &sw1, 4);
+        }
         ++visible_count;
     }
     if (visible_count == 0) {
@@ -10057,7 +10097,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.depth_write = late_tests && depth_test_used &&
                       depth_image != nullptr && rtl_depth_write;
     rj2.depth_func = depth_func;
-    rj2.blend_mode = p->graphics.blend_enable ? p->graphics.blend_mode : 0;
     rj2.write_mask = p->graphics.color_write_mask;
     rj2.color_format = color_format;
     rj2.color_count = color_count;
@@ -10079,14 +10118,55 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     };
     auto gfx_blend = [&](uint32_t t) -> uint32_t {
         if (t >= p->graphics.blend_enables.size()) return 0;
-        return p->graphics.blend_enables[t] ? p->graphics.blend_modes[t] : 0;
+        if (t < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[t])
+            return 0;
+        return p->graphics.blend_enables[t] && t < p->graphics.blend_modes.size()
+                   ? p->graphics.blend_modes[t]
+                   : 0;
     };
     rj2.write_mask1 = gfx_mask(1);
     rj2.write_mask2 = gfx_mask(2);
     rj2.write_mask3 = gfx_mask(3);
+    rj2.blend_mode = gfx_blend(0);
     rj2.blend_mode1 = gfx_blend(1);
     rj2.blend_mode2 = gfx_blend(2);
     rj2.blend_mode3 = gfx_blend(3);
+    // Default-profile extended blend/logic/dual-source per-target words.
+    // Legacy-representable blend states keep the 4-bit mode above and leave
+    // these zero; generic factors/ops, constant factors, dual-source and
+    // logicOp use the marked 32-bit word with the shared RGBA16 constant.
+    uint32_t blend_ext_words[4] = {0, 0, 0, 0};
+    const bool logic_enable = p->graphics.logic_op_enable;
+    const VkLogicOp logic_op = p->graphics.logic_op;
+    for (uint32_t t = 0; t < color_count && t < 4; ++t) {
+        const bool generic =
+            t < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[t] &&
+            t < p->graphics.blend_attachments.size();
+        const bool blend_enable =
+            t < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[t];
+        if (logic_enable && t < p->graphics.blend_attachments.size()) {
+            blend_ext_words[t] = rtl_pack_blend_ext(
+                p->graphics.blend_attachments[t], true, logic_op);
+        } else if (blend_enable && generic) {
+            blend_ext_words[t] = rtl_pack_blend_ext(
+                p->graphics.blend_attachments[t], false, logic_op);
+        }
+    }
+    rj2.blend_ext0 = blend_ext_words[0];
+    rj2.blend_ext1 = blend_ext_words[1];
+    rj2.blend_ext2 = blend_ext_words[2];
+    rj2.blend_ext3 = blend_ext_words[3];
+    {
+        const uint32_t c0 = rtl_blend_unorm16(p->graphics.blend_constants[0]);
+        const uint32_t c1 = rtl_blend_unorm16(p->graphics.blend_constants[1]);
+        const uint32_t c2 = rtl_blend_unorm16(p->graphics.blend_constants[2]);
+        const uint32_t c3 = rtl_blend_unorm16(p->graphics.blend_constants[3]);
+        rj2.blend_const0 = c0 | (c1 << 16);
+        rj2.blend_const1 = c2 | (c3 << 16);
+    }
     rj2.depth_format = depth_format;
     rj2.samples = samples;
     rj2.sample_mask = p->graphics.sample_mask &
@@ -22451,14 +22531,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
-            if (cbs.logicOpEnable != VK_FALSE &&
-                d->backend->rtl_graphics()) {
-                ICD_ERROR("vkCreateGraphicsPipelines: logicOp is not "
-                          "representable by the default 134-port RTL ROP "
-                          "block ABI; host RefBackend only");
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
             blend_modes.assign(cbs.attachmentCount, 0);
             blend_generic.assign(cbs.attachmentCount, false);
             bool blend_ok = true;
@@ -22539,14 +22611,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 if (!rtl_blend_mode(ba, &blend_modes[i])) {
                     blend_modes[i] = 0;
                     blend_generic[i] = true;
-                    if (d->backend->rtl_graphics()) {
-                        ICD_ERROR("vkCreateGraphicsPipelines: colour "
-                                  "attachment %u blend factors/ops are not "
-                                  "representable by the default 134-port RTL "
-                                  "ROP block ABI", i);
-                        blend_ok = false;
-                        break;
-                    }
                 }
             }
             if (!blend_ok) {
@@ -22675,16 +22739,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (d->backend->rtl_graphics() &&
-            (fcr.graphics.has_dual_source || vcr.graphics.has_point_size)) {
-            // largePoints per-vertex PointSize and dual-source outputs are
-            // carried by host/shader staging; the default RTL rasterizer/ROP
-            // block ABI does not accept them yet. Reject loudly rather than
-            // silently using a scalar size or zero source1.
-            if (fcr.graphics.has_dual_source) {
+        if (fcr.graphics.has_dual_source) {
+            bool dual_fmt4 = false;
+            for (VkFormat f : pipeline_color_formats)
+                if (is_rgba32f_image_format(f)) dual_fmt4 = true;
+            if (dual_fmt4) {
                 ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment "
-                          "output is not representable by the default RTL ROP "
-                          "block ABI; host RefBackend only");
+                          "output (Location 0, Index 1) cannot share the ROP "
+                          "fragment record with an RGBA32F colour attachment");
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
@@ -24619,10 +24681,6 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             if (enabled)
                 return reject("logicOpEnable requires every attachment "
                               "blendEnable to be VK_FALSE");
-        if (cb->device && cb->device->backend &&
-            cb->device->backend->rtl_graphics())
-            return reject("logicOp is not representable by the default "
-                          "134-port RTL ROP block ABI");
     }
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)

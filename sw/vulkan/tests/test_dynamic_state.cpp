@@ -1353,9 +1353,9 @@ bool test_dynamic_stride_viewport_count(Ctx& ctx) {
 
 // Slice 6: vkCmdSetBlendConstants / VK_DYNAMIC_STATE_BLEND_CONSTANTS.
 // The four floats are stored on the command buffer and snapshotted per draw.
-// The bounded ROP blend-mode subset has no constant-factor operand, so
-// blending with supported factors (SRC_ALPHA) works while CONSTANT_COLOR/
-// CONSTANT_ALPHA factors remain loudly rejected at pipeline creation.
+// Both the legacy ROP blend-mode subset (SRC_ALPHA) and the generic
+// CONSTANT_COLOR/CONSTANT_ALPHA factor path are exercised; the latter is
+// accepted on the host RefBackend and the RTL default profile.
 bool test_dynamic_blend_constants(Ctx& ctx) {
     Image target;
     if (!create_color(ctx, &target)) return false;
@@ -1414,7 +1414,7 @@ bool test_dynamic_blend_constants(Ctx& ctx) {
            "dynamic blend constants snapshot draws with live blend state");
 
     // Constant blend factors are part of the generic Vulkan blend factor
-    // matrix and are accepted on the host Reference backend.
+    // matrix and are accepted on both the host and RTL backends.
     PipeSpec constant_spec;
     constant_spec.dynamic_states = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     constant_spec.blend_enable = true;
@@ -1426,7 +1426,7 @@ bool test_dynamic_blend_constants(Ctx& ctx) {
     VkPipeline bad = VK_NULL_HANDLE;
     EXPECT(create_pipe(ctx, constant_spec, &bad) == VK_SUCCESS &&
                bad != VK_NULL_HANDLE,
-           "constant blend factors accepted on host generic blend path");
+           "constant blend factors accepted on the generic blend path");
     if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
 
     vkDestroyPipeline(ctx.device, pipe, nullptr);

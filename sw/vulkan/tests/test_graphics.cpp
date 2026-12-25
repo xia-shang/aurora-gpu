@@ -6687,21 +6687,23 @@ bool test_mrt(GfxContext& ctx, const char* outdir) {
     VkPipelineColorBlendAttachmentState cba[4]{};
     cba[0].blendEnable = VK_FALSE;
     cba[0].colorWriteMask = 0xF;
+    // Generic factor/op matrix on the RGB10A2 secondary target.
     cba[1].blendEnable = VK_TRUE;
-    cba[1].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
-    cba[1].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba[1].srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    cba[1].dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
     cba[1].colorBlendOp = VK_BLEND_OP_ADD;
-    cba[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA_SATURATE;
     cba[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     cba[1].alphaBlendOp = VK_BLEND_OP_ADD;
     cba[1].colorWriteMask = 0x7;  // RGB only: alpha keeps the destination
+    // Generic factor/op matrix on the sRGB secondary target.
     cba[2].blendEnable = VK_TRUE;
-    cba[2].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba[2].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba[2].colorBlendOp = VK_BLEND_OP_ADD;
-    cba[2].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba[2].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-    cba[2].alphaBlendOp = VK_BLEND_OP_ADD;
+    cba[2].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR;
+    cba[2].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+    cba[2].colorBlendOp = VK_BLEND_OP_SUBTRACT;
+    cba[2].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR;
+    cba[2].dstAlphaBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+    cba[2].alphaBlendOp = VK_BLEND_OP_MIN;
     cba[2].colorWriteMask = 0xF;
     cba[3].blendEnable = VK_FALSE;
     cba[3].colorWriteMask = 0x5;  // R and B only

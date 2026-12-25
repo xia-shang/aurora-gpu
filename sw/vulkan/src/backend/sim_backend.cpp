@@ -1860,10 +1860,19 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         (job.alpha_to_coverage ? "1" : "0") + " " +
         (job.alpha_to_one ? "1" : "0") + " " +
         // Optional tokens 64..79 (wide/atom/full controls) stay zero on the
-        // ICD SimBackend path; RGBA32F clear high words land at 80/81.
+        // ICD SimBackend path; RGBA32F clear high words land at 80/81, then
+        // tokens 82..88 carry the default-profile extended blend window.
         "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 " +
         std::to_string(job.clear_color0_hi) + " " +
-        std::to_string(job.clear_color1_hi) + "\n";
+        std::to_string(job.clear_color1_hi) + " " +
+        std::to_string(job.blend_const0) + " " +
+        std::to_string(job.blend_const1) + " " +
+        std::to_string(job.blend_ext0) + " " +
+        std::to_string(job.blend_ext1) + " " +
+        std::to_string(job.blend_ext2) + " " +
+        std::to_string(job.blend_ext3) + " " +
+        ((job.blend_ext0 | job.blend_ext1 | job.blend_ext2 |
+          job.blend_ext3) ? "1" : "0") + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))

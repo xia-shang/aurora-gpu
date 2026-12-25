@@ -830,6 +830,27 @@ object HostRegs {
   val ROP_FULL_COLLISIONS = 0x2a38
   val ROP_FULL_REJECTS = 0x2a3c
   val ROP_FULL_END = 0x2a40
+  // Default-profile extended ROP blend/logic/dual-source window in the
+  // disjoint free 0x2900..0x291f range (8 words, END 0x2920; disjoint from
+  // ATSPRI ending 0x2900, MEMHINT/L0I/ROP windows and CQ at 0x2b40).
+  // CFG reports capability: bit0 supported, [7:4] max colour targets=4,
+  // [11:8] version=1, [23:16] feature mask=0xff. CTL bit0 enables the
+  // extended per-target words; reserved CTL bits fault 3 at the next ROP
+  // start. CONST0/1 carry 16-bit R G and B A constant channels (UNORM);
+  // BLEND0..3 carry the 32-bit per-target word:
+  //   bit31 marker, bit30 logic enable, [29:26] logic op, [25:23] alpha op,
+  //   [22:20] colour op, [19:15] dst alpha factor, [14:10] src alpha factor,
+  //   [9:5] dst colour factor, [4:0] src colour factor.
+  val ROP_BLEND_BASE = 0x2900
+  val ROP_BLEND_CFG = 0x2900
+  val ROP_BLEND_CTL = 0x2904
+  val ROP_BLEND_CONST0 = 0x2908
+  val ROP_BLEND_CONST1 = 0x290c
+  val ROP_BLEND0 = 0x2910
+  val ROP_BLEND1 = 0x2914
+  val ROP_BLEND2 = 0x2918
+  val ROP_BLEND3 = 0x291c
+  val ROP_BLEND_END = 0x2920
   // G3.2/G3.1b opt-in banked vector RF / operand-collector evidence and
   // control window (0x20a0..0x20d4), in the free tail between the sector-fill
   // window and the COPY/FILL window. `RF_CFG` reports configured banks /

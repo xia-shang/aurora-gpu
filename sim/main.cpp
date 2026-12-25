@@ -248,6 +248,16 @@ static constexpr uint16_t REG_ROP_FULL_HAZARDS = 0x2a34;
 static constexpr uint16_t REG_ROP_FULL_COLLISIONS = 0x2a38;
 static constexpr uint16_t REG_ROP_FULL_REJECTS = 0x2a3c;
 static constexpr uint16_t REG_ROP_FULL_END = 0x2a40;
+static constexpr uint16_t REG_ROP_BLEND_BASE = 0x2900;
+static constexpr uint16_t REG_ROP_BLEND_CFG = 0x2900;
+static constexpr uint16_t REG_ROP_BLEND_CTL = 0x2904;
+static constexpr uint16_t REG_ROP_BLEND_CONST0 = 0x2908;
+static constexpr uint16_t REG_ROP_BLEND_CONST1 = 0x290c;
+static constexpr uint16_t REG_ROP_BLEND0 = 0x2910;
+static constexpr uint16_t REG_ROP_BLEND1 = 0x2914;
+static constexpr uint16_t REG_ROP_BLEND2 = 0x2918;
+static constexpr uint16_t REG_ROP_BLEND3 = 0x291c;
+static constexpr uint16_t REG_ROP_BLEND_END = 0x2920;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -5618,6 +5628,15 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_FULL_CONST, (uint32_t)num(77, 0));
       host_write(REG_ROP_FULL_PARTIAL, (uint32_t)num(78, 0));
       host_write(REG_ROP_FULL_RESOLVE, (uint32_t)num(79, 0));
+      // Default-profile extended blend window optional tokens 82..88:
+      // blendConst0/1, blend0..3 words and CTL enable bit.
+      host_write(REG_ROP_BLEND_CONST0, (uint32_t)num(82, 0));
+      host_write(REG_ROP_BLEND_CONST1, (uint32_t)num(83, 0));
+      host_write(REG_ROP_BLEND0, (uint32_t)num(84, 0));
+      host_write(REG_ROP_BLEND1, (uint32_t)num(85, 0));
+      host_write(REG_ROP_BLEND2, (uint32_t)num(86, 0));
+      host_write(REG_ROP_BLEND3, (uint32_t)num(87, 0));
+      host_write(REG_ROP_BLEND_CTL, (uint32_t)num(88, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

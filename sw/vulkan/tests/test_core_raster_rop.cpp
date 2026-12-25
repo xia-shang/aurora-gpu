@@ -7,6 +7,7 @@
 // paired with negative valid-usage checks where practical.
 #include <vulkan/vulkan.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -36,8 +37,8 @@ int g_failures = 0;
         }                                                                    \
     } while (0)
 
-constexpr uint32_t kW = 16;
-constexpr uint32_t kH = 16;
+uint32_t kW = 16;
+uint32_t kH = 16;
 
 std::vector<uint8_t> read_file(const char* path) {
     std::ifstream f(path, std::ios::binary);
@@ -995,35 +996,27 @@ void test_independent_and_dual(Ctx& c) {
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkResult dual_result = VK_SUCCESS;
     VkPipeline pd = make_pipe(c, dd, &layout, &dual_result);
-    if (c.rtl_backend) {
-        // The default 134-port RTL ROP block ABI has no second colour source:
-        // dual-source must fail loudly rather than silently draw host-only.
-        EXPECT(dual_result == VK_ERROR_FEATURE_NOT_PRESENT &&
-                   pd == VK_NULL_HANDLE,
-               "dualSrcBlend rejected loudly on the RTL backend");
-    } else {
-        VK_CHECK(dual_result);
-        // Output 0 is white, output 1 is green; SRC1_COLOR scales output 0 by
-        // output 1, so the blended result is green (and black if output 1 were
-        // dropped).
-        float pc[8] = {1, 1, 1, 1, 0, 1, 0, 1};
-        c.begin();
-        begin_pass(c, rp1, fb1, {{{0, 0, 0, 1}}});
-        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pd);
-        vkCmdPushConstants(c.cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
-                           sizeof pc, pc);
-        VkDeviceSize off = 0;
-        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
-        vkCmdDraw(c.cb, 3, 1, 0, 0);
-        vkCmdEndRenderPass(c.cb);
-        c.submit();
-        c.read_color(dc, p0);
-        EXPECT(p0[(8 * kW + 8) * 4 + 1] == 255 &&
-                   p0[(8 * kW + 8) * 4 + 0] == 0,
-               "dualSrcBlend SRC1_COLOR selects the Location 0 Index 1 "
-               "output");
-        vkDestroyPipeline(c.device, pd, nullptr);
-    }
+    VK_CHECK(dual_result);
+    // Output 0 is white, output 1 is green; SRC1_COLOR scales output 0 by
+    // output 1, so the blended result is green (and black if output 1 were
+    // dropped).
+    float pc[8] = {1, 1, 1, 1, 0, 1, 0, 1};
+    c.begin();
+    begin_pass(c, rp1, fb1, {{{0, 0, 0, 1}}});
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pd);
+    vkCmdPushConstants(c.cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                       sizeof pc, pc);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(c.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(c.cb);
+    c.submit();
+    c.read_color(dc, p0);
+    EXPECT(p0[(8 * kW + 8) * 4 + 1] == 255 &&
+               p0[(8 * kW + 8) * 4 + 0] == 0,
+           "dualSrcBlend SRC1_COLOR selects the Location 0 Index 1 "
+           "output");
+    vkDestroyPipeline(c.device, pd, nullptr);
     if (layout) vkDestroyPipelineLayout(c.device, layout, nullptr);
 
     // Second attachment using SRC1 factors is invalid (max dual-src 1).
@@ -1136,66 +1129,60 @@ void test_logic_op(Ctx& c) {
     d.cbs.logicOp = VK_LOGIC_OP_XOR;
     VkResult logic_result = VK_SUCCESS;
     VkPipeline p = make_pipe(c, d, nullptr, &logic_result);
-    if (c.rtl_backend) {
-        EXPECT(logic_result == VK_ERROR_FEATURE_NOT_PRESENT &&
-                   p == VK_NULL_HANDLE,
-               "logicOp rejected loudly on the RTL backend");
-    } else {
-        VK_CHECK(logic_result);
+    VK_CHECK(logic_result);
+    c.begin();
+    begin_pass(c, rp, fb, {{{1, 0, 0, 1}}});
+    draw_tri(c, p, vb);
+    vkCmdEndRenderPass(c.cb);
+    c.submit();
+    std::vector<uint8_t> px;
+    c.read_color(color, px);
+    const uint8_t* q = &px[(8 * kW + 8) * 4];
+    EXPECT(q[0] == 255 && q[1] == 0 && q[2] == 255 && q[3] == 0,
+           "logicOp XOR combines stored red clear with blue source");
+    vkDestroyPipeline(c.device, p, nullptr);
+    // Exercise every core VkLogicOp against stored red and source blue.
+    for (int op = int(VK_LOGIC_OP_CLEAR); op <= int(VK_LOGIC_OP_SET);
+         ++op) {
+        PipeDesc od = d;
+        od.cbs.logicOp = static_cast<VkLogicOp>(op);
+        VkPipeline op_p = make_pipe(c, od);
         c.begin();
         begin_pass(c, rp, fb, {{{1, 0, 0, 1}}});
-        draw_tri(c, p, vb);
+        draw_tri(c, op_p, vb);
         vkCmdEndRenderPass(c.cb);
         c.submit();
-        std::vector<uint8_t> px;
         c.read_color(color, px);
-        const uint8_t* q = &px[(8 * kW + 8) * 4];
-        EXPECT(q[0] == 255 && q[1] == 0 && q[2] == 255 && q[3] == 0,
-               "logicOp XOR combines stored red clear with blue source");
-        vkDestroyPipeline(c.device, p, nullptr);
-        // Exercise every core VkLogicOp against stored red and source blue.
-        for (int op = int(VK_LOGIC_OP_CLEAR); op <= int(VK_LOGIC_OP_SET);
-             ++op) {
-            PipeDesc od = d;
-            od.cbs.logicOp = static_cast<VkLogicOp>(op);
-            VkPipeline op_p = make_pipe(c, od);
-            c.begin();
-            begin_pass(c, rp, fb, {{{1, 0, 0, 1}}});
-            draw_tri(c, op_p, vb);
-            vkCmdEndRenderPass(c.cb);
-            c.submit();
-            c.read_color(color, px);
-            const uint32_t sd = 0xFF0000FFu; // stored red R=FF A=FF
-            const uint32_t ss = 0xFFFF0000u; // source blue B=FF A=FF
-            uint32_t bits = 0;
-            switch (od.cbs.logicOp) {
-                case VK_LOGIC_OP_CLEAR: bits = 0; break;
-                case VK_LOGIC_OP_AND: bits = ss & sd; break;
-                case VK_LOGIC_OP_AND_REVERSE: bits = ss & ~sd; break;
-                case VK_LOGIC_OP_COPY: bits = ss; break;
-                case VK_LOGIC_OP_AND_INVERTED: bits = ~ss & sd; break;
-                case VK_LOGIC_OP_NO_OP: bits = sd; break;
-                case VK_LOGIC_OP_XOR: bits = ss ^ sd; break;
-                case VK_LOGIC_OP_OR: bits = ss | sd; break;
-                case VK_LOGIC_OP_NOR: bits = ~(ss | sd); break;
-                case VK_LOGIC_OP_EQUIVALENT: bits = ~(ss ^ sd); break;
-                case VK_LOGIC_OP_INVERT: bits = ~sd; break;
-                case VK_LOGIC_OP_OR_REVERSE: bits = ss | ~sd; break;
-                case VK_LOGIC_OP_COPY_INVERTED: bits = ~ss; break;
-                case VK_LOGIC_OP_OR_INVERTED: bits = ~ss | sd; break;
-                case VK_LOGIC_OP_NAND: bits = ~(ss & sd); break;
-                case VK_LOGIC_OP_SET: bits = 0xFFFFFFFFu; break;
-                default: break;
-            }
-            const uint8_t* oq = &px[(8 * kW + 8) * 4];
-            const uint32_t got = uint32_t(oq[0]) |
-                                 (uint32_t(oq[1]) << 8) |
-                                 (uint32_t(oq[2]) << 16) |
-                                 (uint32_t(oq[3]) << 24);
-            EXPECT(got == bits,
-                   "logicOp output matches the spec truth table");
-            vkDestroyPipeline(c.device, op_p, nullptr);
+        const uint32_t sd = 0xFF0000FFu; // stored red R=FF A=FF
+        const uint32_t ss = 0xFFFF0000u; // source blue B=FF A=FF
+        uint32_t bits = 0;
+        switch (od.cbs.logicOp) {
+            case VK_LOGIC_OP_CLEAR: bits = 0; break;
+            case VK_LOGIC_OP_AND: bits = ss & sd; break;
+            case VK_LOGIC_OP_AND_REVERSE: bits = ss & ~sd; break;
+            case VK_LOGIC_OP_COPY: bits = ss; break;
+            case VK_LOGIC_OP_AND_INVERTED: bits = ~ss & sd; break;
+            case VK_LOGIC_OP_NO_OP: bits = sd; break;
+            case VK_LOGIC_OP_XOR: bits = ss ^ sd; break;
+            case VK_LOGIC_OP_OR: bits = ss | sd; break;
+            case VK_LOGIC_OP_NOR: bits = ~(ss | sd); break;
+            case VK_LOGIC_OP_EQUIVALENT: bits = ~(ss ^ sd); break;
+            case VK_LOGIC_OP_INVERT: bits = ~sd; break;
+            case VK_LOGIC_OP_OR_REVERSE: bits = ss | ~sd; break;
+            case VK_LOGIC_OP_COPY_INVERTED: bits = ~ss; break;
+            case VK_LOGIC_OP_OR_INVERTED: bits = ~ss | sd; break;
+            case VK_LOGIC_OP_NAND: bits = ~(ss & sd); break;
+            case VK_LOGIC_OP_SET: bits = 0xFFFFFFFFu; break;
+            default: break;
         }
+        const uint8_t* oq = &px[(8 * kW + 8) * 4];
+        const uint32_t got = uint32_t(oq[0]) |
+                             (uint32_t(oq[1]) << 8) |
+                             (uint32_t(oq[2]) << 16) |
+                             (uint32_t(oq[3]) << 24);
+        EXPECT(got == bits,
+               "logicOp output matches the spec truth table");
+        vkDestroyPipeline(c.device, op_p, nullptr);
     }
     // logicOpEnable with blendEnable is invalid usage.
     PipeDesc bad = d;
@@ -1266,6 +1253,469 @@ void test_logic_op(Ctx& c) {
     c.destroy_image(color);
     c.destroy_buffer(vb);
     std::printf("core_raster_rop: logic op PASS\n");
+}
+
+void test_generic_blend_matrix(Ctx& c) {
+    Image color = c.make_color();
+    VkRenderPass rp = c.make_rp(1);
+    VkFramebuffer fb = c.make_fb(rp, {&color});
+    Buffer vb = c.make_buffer(sizeof(V4PC) * 3,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    V4PC verts[3] = {{{-1, -1, 0, 1}, {0, 0, 0, 1}},
+                     {{1, -1, 0, 1}, {0, 0, 0, 1}},
+                     {{0, 1, 0, 1}, {0, 0, 0, 1}}};
+    void* mp = nullptr;
+    VK_CHECK(vkMapMemory(c.device, vb.memory, 0, sizeof verts, 0, &mp));
+    std::memcpy(mp, verts, sizeof verts);
+    vkUnmapMemory(c.device, vb.memory);
+
+    auto u8 = [](float v) -> int {
+        if (!(v > 0.0f)) return 0;
+        if (v >= 1.0f) return 255;
+        return static_cast<int>(std::lround(static_cast<double>(v) * 255.0));
+    };
+    auto pack_f4 = [&](const float v[4]) -> uint32_t {
+        return static_cast<uint32_t>(u8(v[0])) |
+               (static_cast<uint32_t>(u8(v[1])) << 8) |
+               (static_cast<uint32_t>(u8(v[2])) << 16) |
+               (static_cast<uint32_t>(u8(v[3])) << 24);
+    };
+    auto factor = [](int f, int s, int d, int a, int da, int s1, int a1,
+                     int cn, int ca, int M, bool alpha_ch) -> int {
+        switch (f) {
+            case 0: return 0;
+            case 1: return M;
+            case 2: return s;
+            case 3: return M - s;
+            case 4: return d;
+            case 5: return M - d;
+            case 6: return a;
+            case 7: return M - a;
+            case 8: return da;
+            case 9: return M - da;
+            case 10: return cn;
+            case 11: return M - cn;
+            case 12: return ca;
+            case 13: return M - ca;
+            case 14: return alpha_ch ? M : std::min(a, M - da);
+            case 15: return s1;
+            case 16: return M - s1;
+            case 17: return a1;
+            case 18: return M - a1;
+            default: return 0;
+        }
+    };
+    auto channel = [&](int sf, int df, int op, int s, int d, int a, int da,
+                       int s1, int a1, int cn, int ca, int M,
+                       bool alpha_ch) -> int {
+        const int fs = factor(sf, s, d, a, da, s1, a1, cn, ca, M, alpha_ch);
+        const int fd = factor(df, s, d, a, da, s1, a1, cn, ca, M, alpha_ch);
+        const int sp = s * fs;
+        const int dp = d * fd;
+        auto rd = [&](int num) { return std::min(M, (num + M / 2) / M); };
+        if (op == 3) return rd(std::min(sp, dp));
+        if (op == 4) return rd(std::max(sp, dp));
+        if (op == 1) return sp < dp ? 0 : rd(sp - dp);
+        if (op == 2) return dp < sp ? 0 : rd(dp - sp);
+        return rd(sp + dp);
+    };
+    auto blend_rgba8 = [&](const VkPipelineColorBlendAttachmentState& ba,
+                           uint32_t src_word, uint32_t src1_word,
+                           uint32_t dst_word, const float bc[4]) -> uint32_t {
+        const int M = 255;
+        auto ch = [](uint32_t w, int c) { return int((w >> (8 * c)) & 0xFF); };
+        const int sr = ch(src_word, 0), sg = ch(src_word, 1);
+        const int sb = ch(src_word, 2), sa = ch(src_word, 3);
+        const int dr = ch(dst_word, 0), dg = ch(dst_word, 1);
+        const int db = ch(dst_word, 2), da = ch(dst_word, 3);
+        const int xr = ch(src1_word, 0), xg = ch(src1_word, 1);
+        const int xb = ch(src1_word, 2), xa = ch(src1_word, 3);
+        const int cr = u8(bc[0]), cg = u8(bc[1]), cb = u8(bc[2]);
+        const int ca = u8(bc[3]);
+        const int sc[4] = {sr, sg, sb, sa};
+        const int dc[4] = {dr, dg, db, da};
+        const int xc[4] = {xr, xg, xb, xa};
+        const int cc[4] = {cr, cg, cb, ca};
+        const int sf = int(ba.srcColorBlendFactor);
+        const int df = int(ba.dstColorBlendFactor);
+        const int saf = int(ba.srcAlphaBlendFactor);
+        const int daf = int(ba.dstAlphaBlendFactor);
+        const int cop = int(ba.colorBlendOp);
+        const int aop = int(ba.alphaBlendOp);
+        if (!ba.blendEnable) return src_word;
+        uint32_t out = 0;
+        for (int k = 0; k < 3; ++k) {
+            const int v = channel(sf, df, cop, sc[k], dc[k], sa, da,
+                                  xc[k], xa, cc[k], ca, M, false);
+            out |= uint32_t((ba.colorWriteMask >> k) & 1u ? v : dc[k])
+                   << (8 * k);
+        }
+        const int av = channel(saf, daf, aop, sa, da, sa, da, xa, xa,
+                               ca, ca, M, true);
+        out |= uint32_t((ba.colorWriteMask >> 3) & 1u ? av : da) << 24;
+        return out;
+    };
+
+    const float src0[4] = {0.75f, 0.5f, 0.25f, 0.5f};
+    const float src1[4] = {0.5f, 0.25f, 0.75f, 0.5f};
+    const float clear0[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    const uint32_t src_word = pack_f4(src0);
+    const uint32_t src1_word = pack_f4(src1);
+    const uint32_t dst_word = pack_f4(clear0);
+    const float exact_bc[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+
+    auto run_case = [&](const char* label,
+                        VkPipelineColorBlendAttachmentState ba,
+                        const float bc[4], uint32_t expected,
+                        bool check_expected, int tol = 0) {
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_dual.frag.spv";
+        d.cbas = {ba};
+        for (int i = 0; i < 4; ++i) d.cbs.blendConstants[i] = bc[i];
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipe(c, d, &layout, &r);
+        EXPECT(r == VK_SUCCESS && p != VK_NULL_HANDLE, label);
+        if (r != VK_SUCCESS || p == VK_NULL_HANDLE) {
+            if (layout) vkDestroyPipelineLayout(c.device, layout, nullptr);
+            return;
+        }
+        float pc[8] = {src0[0], src0[1], src0[2], src0[3],
+                       src1[0], src1[1], src1[2], src1[3]};
+        c.begin();
+        begin_pass(c, rp, fb, {{{clear0[0], clear0[1], clear0[2],
+                                  clear0[3]}}});
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdPushConstants(c.cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof pc, pc);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(c.cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        std::vector<uint8_t> px;
+        c.read_color(color, px);
+        const uint8_t* q = &px[(8 * kW + 8) * 4];
+        const uint32_t got = uint32_t(q[0]) | (uint32_t(q[1]) << 8) |
+                             (uint32_t(q[2]) << 16) |
+                             (uint32_t(q[3]) << 24);
+        if (check_expected) {
+            bool match = true;
+            if (tol == 0) {
+                match = got == expected;
+            } else {
+                for (int k = 0; k < 4; ++k) {
+                    const int ga = int((got >> (8 * k)) & 0xFF);
+                    const int ea = int((expected >> (8 * k)) & 0xFF);
+                    if (std::abs(ga - ea) > tol) match = false;
+                }
+            }
+            EXPECT(match, label);
+            if (!match) {
+                std::fprintf(stderr,
+                             "  %s: got=0x%08x expected=0x%08x\n", label,
+                             got, expected);
+            }
+        }
+        vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyPipelineLayout(c.device, layout, nullptr);
+    };
+
+    // All 19 core blend factor values as both source and destination factors
+    // (with ONE as the opposite factor) and all five blend ops, including
+    // dual-source SRC1 factors and constant color/alpha.
+    const VkBlendFactor factors[19] = {
+        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+        VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+        VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+        VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+        VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+        VK_BLEND_FACTOR_CONSTANT_COLOR,
+        VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+        VK_BLEND_FACTOR_CONSTANT_ALPHA,
+        VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+        VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+        VK_BLEND_FACTOR_SRC1_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
+        VK_BLEND_FACTOR_SRC1_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA};
+    for (int i = 0; i < 19; ++i) {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = factors[i];
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = factors[i];
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        const uint32_t exp = blend_rgba8(ba, src_word, src1_word, dst_word,
+                                         exact_bc);
+        char label[64];
+        std::snprintf(label, sizeof label, "generic blend src factor %d", i);
+        run_case(label, ba, exact_bc, exp, true);
+    }
+    for (int i = 0; i < 19; ++i) {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.dstColorBlendFactor = factors[i];
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.dstAlphaBlendFactor = factors[i];
+        ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        const uint32_t exp = blend_rgba8(ba, src_word, src1_word, dst_word,
+                                         exact_bc);
+        char label[64];
+        std::snprintf(label, sizeof label, "generic blend dst factor %d", i);
+        run_case(label, ba, exact_bc, exp, true);
+    }
+    const VkBlendOp ops[5] = {VK_BLEND_OP_ADD, VK_BLEND_OP_SUBTRACT,
+                              VK_BLEND_OP_REVERSE_SUBTRACT,
+                              VK_BLEND_OP_MIN, VK_BLEND_OP_MAX};
+    for (int i = 0; i < 5; ++i) {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        ba.colorBlendOp = ops[i];
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+        ba.alphaBlendOp = ops[i];
+        const uint32_t exp = blend_rgba8(ba, src_word, src1_word, dst_word,
+                                         exact_bc);
+        char label[64];
+        std::snprintf(label, sizeof label, "generic blend op %d", i);
+        run_case(label, ba, exact_bc, exp, true);
+    }
+    // Constant color/alpha factors with exact 0/1 constants on colour/alpha.
+    {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        ba.alphaBlendOp = VK_BLEND_OP_SUBTRACT;
+        const float bc[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+        const uint32_t exp = blend_rgba8(ba, src_word, src1_word, dst_word,
+                                         bc);
+        run_case("constant colour/alpha factors", ba, bc, exp, true);
+    }
+    // Fractional constants quantize consistently on the integer datapath;
+    // the host reference may differ by at most one 8-bit LSB, so verify the
+    // factor is active and close to the exact rational result.
+    {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        const float bc[4] = {0.5f, 0.25f, 0.75f, 0.5f};
+        const uint32_t exp = blend_rgba8(ba, src_word, src1_word, dst_word,
+                                         bc);
+        run_case("fractional constant factors", ba, bc, exp, true, 1);
+    }
+    // Dynamic VK_DYNAMIC_STATE_BLEND_CONSTANTS with a constant-factor draw:
+    // the two snapshots must produce distinct, exact results.
+    {
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_COLOR;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        ba.alphaBlendOp = VK_BLEND_OP_ADD;
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_dual.frag.spv";
+        d.cbas = {ba};
+        d.dyn = {VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipe(c, d, &layout, &r);
+        VK_CHECK(r);
+        const float sets[2][4] = {{1.0f, 0.0f, 0.0f, 1.0f},
+                                  {0.0f, 1.0f, 0.0f, 1.0f}};
+        for (int k = 0; k < 2; ++k) {
+            float pc[8] = {src0[0], src0[1], src0[2], src0[3],
+                           src1[0], src1[1], src1[2], src1[3]};
+            c.begin();
+            begin_pass(c, rp, fb, {{{clear0[0], clear0[1], clear0[2],
+                                      clear0[3]}}});
+            vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            vkCmdPushConstants(c.cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                               sizeof pc, pc);
+            vkCmdSetBlendConstants(c.cb, sets[k]);
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+            vkCmdDraw(c.cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(c.cb);
+            c.submit();
+            std::vector<uint8_t> px;
+            c.read_color(color, px);
+            const uint8_t* q = &px[(8 * kW + 8) * 4];
+            const uint32_t got = uint32_t(q[0]) | (uint32_t(q[1]) << 8) |
+                                 (uint32_t(q[2]) << 16) |
+                                 (uint32_t(q[3]) << 24);
+            const uint32_t exp = blend_rgba8(ba, src_word, src1_word,
+                                             dst_word, sets[k]);
+            EXPECT(got == exp, "dynamic blend constants snapshot draw");
+        }
+        vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyPipelineLayout(c.device, layout, nullptr);
+    }
+    // Logic op is covered exhaustively in test_logic_op; MRT generic blend
+    // is covered in test_graphics::test_mrt and tests/graphics/run_rop_blend.py.
+    // Negative: dual-source output cannot share the fragment record with an
+    // RGBA32F attachment on the bounded RTL path (and is rejected loudly).
+    if (c.rtl_backend) {
+        PipeDesc d;
+        d.rp = VK_NULL_HANDLE;
+        d.dynamic_rendering = true;
+        d.color_formats = 1;
+        d.dyn_color[0] = VK_FORMAT_R32G32B32A32_SFLOAT;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_dual.frag.spv";
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        d.cbas = {ba};
+        VkResult r = VK_SUCCESS;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline p = make_pipe(c, d, &layout, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && p == VK_NULL_HANDLE,
+               "dual-source output with RGBA32F rejected loudly");
+        if (p) vkDestroyPipeline(c.device, p, nullptr);
+        if (layout) vkDestroyPipelineLayout(c.device, layout, nullptr);
+    }
+    vkDestroyFramebuffer(c.device, fb, nullptr);
+    vkDestroyRenderPass(c.device, rp, nullptr);
+    c.destroy_image(color);
+    c.destroy_buffer(vb);
+    std::printf("core_raster_rop: generic blend matrix PASS\n");
+}
+
+void test_rtl_blend_quick(Ctx& c) {
+    // Tiny 2x2 (or env-sized) RTL differential: render-pass generic +
+    // dual-source + constant blend and dynamic-rendering logicOp.
+    Buffer vb = c.make_buffer(sizeof(V4PC) * 3,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    V4PC v[3] = {{{-1, -1, 0, 1}, {0, 0, 1, 1}},
+                 {{3, -1, 0, 1}, {0, 0, 1, 1}},
+                 {{-1, 3, 0, 1}, {0, 0, 1, 1}}};
+    void* mp = nullptr;
+    VK_CHECK(vkMapMemory(c.device, vb.memory, 0, sizeof v, 0, &mp));
+    std::memcpy(mp, v, sizeof v);
+    vkUnmapMemory(c.device, vb.memory);
+
+    // ---- render pass: generic factors + dual source + constant --------
+    {
+        Image color = c.make_color();
+        VkRenderPass rp = c.make_rp(1);
+        VkFramebuffer fb = c.make_fb(rp, {&color});
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        ba.blendEnable = VK_TRUE;
+        ba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC1_COLOR;
+        ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+        ba.colorBlendOp = VK_BLEND_OP_ADD;
+        ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC1_ALPHA;
+        ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        ba.alphaBlendOp = VK_BLEND_OP_MIN;
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_dual.frag.spv";
+        d.cbas = {ba};
+        d.cbs.blendConstants[0] = 0.0f;
+        d.cbs.blendConstants[1] = 0.0f;
+        d.cbs.blendConstants[2] = 0.0f;
+        d.cbs.blendConstants[3] = 1.0f;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline p = make_pipe(c, d, &layout);
+        float pc[8] = {1, 1, 1, 1, 0, 1, 0, 1};
+        c.begin();
+        begin_pass(c, rp, fb, {{{0, 0, 1, 1}}});
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        vkCmdPushConstants(c.cb, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                           sizeof pc, pc);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(c.cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        std::vector<uint8_t> px;
+        c.read_color(color, px);
+        const uint8_t* q = &px[0];
+        EXPECT(q[0] == 0 && q[1] == 255 && q[2] == 0 && q[3] == 255,
+               "RTL render-pass generic dual-source/constant blend");
+        vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyPipelineLayout(c.device, layout, nullptr);
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        c.destroy_image(color);
+    }
+    // ---- dynamic rendering: logicOp XOR ---------------------------------
+    {
+        Image color = c.make_color();
+        PipeDesc d;
+        d.rp = VK_NULL_HANDLE;
+        d.dynamic_rendering = true;
+        d.color_formats = 1;
+        d.dyn_color[0] = VK_FORMAT_R8G8B8A8_UNORM;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_rast.frag.spv";
+        VkPipelineColorBlendAttachmentState ba{};
+        ba.colorWriteMask = 0xF;
+        d.cbas = {ba};
+        d.cbs.logicOpEnable = VK_TRUE;
+        d.cbs.logicOp = VK_LOGIC_OP_XOR;
+        VkPipeline p = make_pipe(c, d);
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue.color.float32[0] = 1.0f;
+        ca.clearValue.color.float32[1] = 0.0f;
+        ca.clearValue.color.float32[2] = 0.0f;
+        ca.clearValue.color.float32[3] = 1.0f;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        c.begin();
+        vkCmdBeginRendering(c.cb, &ri);
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(c.cb, 3, 1, 0, 0);
+        vkCmdEndRendering(c.cb);
+        c.submit();
+        std::vector<uint8_t> px;
+        c.read_color(color, px);
+        const uint8_t* q = &px[0];
+        EXPECT(q[0] == 255 && q[1] == 0 && q[2] == 255 && q[3] == 0,
+               "RTL dynamic-rendering logicOp XOR");
+        vkDestroyPipeline(c.device, p, nullptr);
+        c.destroy_image(color);
+    }
+    c.destroy_buffer(vb);
+    std::printf("core_raster_rop: RTL blend quick differential PASS\n");
 }
 
 void test_multi_viewport(Ctx& c) {
@@ -1511,17 +1961,42 @@ void test_feature_gating(Ctx& main_ctx) {
 }  // namespace
 
 int main() {
+    if (const char* sz = std::getenv("AURORA_VK_CORE_SIZE")) {
+        const int n = std::atoi(sz);
+        if (n > 0 && n <= 128) {
+            kW = static_cast<uint32_t>(n);
+            kH = static_cast<uint32_t>(n);
+        }
+    }
     Ctx ctx;
     if (!ctx.init()) return 1;
-    test_features(ctx);
-    test_rasterizer_discard(ctx);
-    test_depth_clamp_bias(ctx);
-    test_polygon_mode(ctx);
-    test_large_points(ctx);
+    if (std::getenv("AURORA_VK_CORE_BLEND_QUICK") != nullptr) {
+        test_rtl_blend_quick(ctx);
+        ctx.destroy();
+        if (g_failures != 0) {
+            std::fprintf(stderr, "test_core_raster_rop: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_core_raster_rop: PASS\n");
+        return 0;
+    }
+    const bool blend_only =
+        std::getenv("AURORA_VK_CORE_BLEND_ONLY") != nullptr;
+    if (!blend_only) {
+        test_features(ctx);
+        test_rasterizer_discard(ctx);
+        test_depth_clamp_bias(ctx);
+        test_polygon_mode(ctx);
+        test_large_points(ctx);
+    }
     test_independent_and_dual(ctx);
     test_logic_op(ctx);
-    test_multi_viewport(ctx);
-    test_feature_gating(ctx);
+    test_generic_blend_matrix(ctx);
+    if (!blend_only) {
+        test_multi_viewport(ctx);
+        test_feature_gating(ctx);
+    }
     ctx.destroy();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_core_raster_rop: %d failure(s)\n",

@@ -28,10 +28,15 @@ class RopConfig(c: AuroraConfig) extends Record {
   // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER, 5 GEQUAL, 6 EQUAL,
   // 7 NOTEQUAL. The low two values match the G6 encoding.
   val depthFunc = UInt(3.W)
-  // 0 none, 1 src-alpha, 2 additive, 3 min, 4 max, 5 subtract,
-  // 6 reverse-subtract, 7 dst-alpha, 8 one-minus-src-alpha; 9..15 reserved
-  // (behave as none). Values 0..2 match the G6 encoding.
-  val blendMode = UInt(4.W)
+  // Low 32 bits: legacy blend mode 0..15, or the default-profile extended
+  // blend/logic word when bit31 is set (src-color[4:0], dst-color[9:5],
+  // src-alpha[14:10], dst-alpha[19:15], color-op[22:20], alpha-op[25:23],
+  // logic-op[29:26], logic-enable[30], extended marker[31]). The high 32
+  // bits of target 0 carry the R/G 16-bit constant halves and target 1's
+  // high word carries B/A; widening these existing ports carries the whole
+  // extended blend configuration without adding a single ROP port.
+  // 0 none .. 8 one-minus-src-alpha; 9..15 reserved (behave as none).
+  val blendMode = UInt(64.W)
   val writeMask = UInt(4.W) // bit0 R, bit1 G, bit2 B, bit3 A
 
   // G6.4 colour and depth/stencil formats. Code 4 is the 128-bit
@@ -94,9 +99,9 @@ class RopConfig(c: AuroraConfig) extends Record {
   val colorFormat1 = UInt(3.W)
   val colorFormat2 = UInt(3.W)
   val colorFormat3 = UInt(3.W)
-  val blendMode1 = UInt(4.W)
-  val blendMode2 = UInt(4.W)
-  val blendMode3 = UInt(4.W)
+  val blendMode1 = UInt(64.W)
+  val blendMode2 = UInt(64.W)
+  val blendMode3 = UInt(64.W)
   val writeMask1 = UInt(4.W)
   val writeMask2 = UInt(4.W)
   val writeMask3 = UInt(4.W)
@@ -715,7 +720,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val depthEnable = RegInit(false.B)
   val depthWrite = RegInit(false.B)
   val depthFunc = RegInit(0.U(3.W))
-  val blendMode = RegInit(0.U(4.W))
+  val blendMode = RegInit(0.U(32.W))
   val writeMask = RegInit(0.U(4.W))
   val colorFormat = RegInit(0.U(3.W))
   // G6.9 MRT state: per-target base/format/blend/mask plus the active target
@@ -723,7 +728,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val colorCount = RegInit(1.U(3.W))
   val colorBaseV = RegInit(VecInit(Seq.fill(4)(0.U(c.addrBits.W))))
   val colorFormatV = RegInit(VecInit(Seq.fill(4)(0.U(3.W))))
-  val blendModeV = RegInit(VecInit(Seq.fill(4)(0.U(4.W))))
+  val blendModeV = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
   val writeMaskV = RegInit(VecInit(Seq.fill(4)(0.U(4.W))))
   val clearColor0V = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
   val colorIdx = RegInit(0.U(2.W))
@@ -924,6 +929,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val latFullExtBlend = RegInit(false.B)
   val latFullConst = RegInit(0.U(32.W))
   val latFullBlend = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  // Default-profile extended blend configuration: 16-bit RGBA constant
+  // halves latched from the widened blendMode/blendMode1 upper words.
+  val latExtConst = RegInit(0.U(64.W))
   // Batch 13 oct-lane (8-fragment) 1x normal/early-Z/Hi-Z state.
   val o8FragLine = RegInit(VecInit(Seq.fill(8)(0.U(c.dataBits.W))))
   val o8X = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
@@ -1852,6 +1860,228 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (out(31, 0), out(63, 32))
   }
 
+  // ------------------------- default-profile extended blend/logic matrix
+  // The new 32-bit per-target word (bit31 marker) supports independent
+  // colour/alpha factors and ops, all 19 core VkBlendFactor values (including
+  // SRC1_COLOR/ALPHA and their inverses), the 16 logic operations and a
+  // 64-bit 16-bit-per-channel constant (R|G<<16, B|A<<16). The legacy wide
+  // fullBlend encoding above remains unchanged for the opt-in profile.
+  def ext2ScaleConst(c16: UInt, M: Int): UInt = {
+    val num = c16.pad(32) * M.U(32.W) + 32767.U(32.W)
+    (num / 65535.U(32.W))(15, 0)
+  }
+
+  def ext2Factor(f: UInt, s: UInt, d: UInt, a: UInt, da: UInt,
+                 s1: UInt, a1: UInt, c: UInt, ca: UInt, M: Int,
+                 alphaCh: Boolean): UInt = {
+    val S = s.pad(16); val D = d.pad(16); val A = a.pad(16)
+    val DA = da.pad(16); val S1 = s1.pad(16); val A1 = a1.pad(16)
+    val C = c.pad(16); val CA = ca.pad(16)
+    val mu = M.U(16.W)
+    val sat = Mux(A < (mu - DA), A, mu - DA)
+    val satF = if (alphaCh) mu else sat
+    MuxLookup(f, 0.U(16.W))(Seq(
+      0.U -> 0.U(16.W),
+      1.U -> mu,
+      2.U -> S,
+      3.U -> (mu - S),
+      4.U -> D,
+      5.U -> (mu - D),
+      6.U -> A,
+      7.U -> (mu - A),
+      8.U -> DA,
+      9.U -> (mu - DA),
+      10.U -> C,
+      11.U -> (mu - C),
+      12.U -> CA,
+      13.U -> (mu - CA),
+      14.U -> satF,
+      15.U -> S1,
+      16.U -> (mu - S1),
+      17.U -> A1,
+      18.U -> (mu - A1)
+    ))
+  }
+
+  def ext2BlendCh(sf: UInt, df: UInt, op: UInt, s: UInt, d: UInt,
+                  a: UInt, da: UInt, s1: UInt, a1: UInt, c: UInt,
+                  ca: UInt, M: Int, alphaCh: Boolean): UInt = {
+    val S = s.pad(16); val D = d.pad(16)
+    val fs = ext2Factor(sf, S, D, a, da, s1, a1, c, ca, M, alphaCh)
+    val fd = ext2Factor(df, S, D, a, da, s1, a1, c, ca, M, alphaCh)
+    val sp = S * fs
+    val dp = D * fd
+    val mu = M.U(33.W)
+    val half = (M / 2).U(33.W)
+    def roundDiv(num: UInt): UInt = {
+      val sum = num.pad(33) + half
+      val q = sum / mu
+      Mux(q > mu, mu, q)(15, 0)
+    }
+    val addv = roundDiv(sp.pad(33) + dp.pad(33))
+    val subv = Mux(sp >= dp, roundDiv((sp - dp)), 0.U(16.W))
+    val rsubv = Mux(dp >= sp, roundDiv((dp - sp)), 0.U(16.W))
+    val mn = Mux(sp < dp, roundDiv(sp), roundDiv(dp))
+    val mx = Mux(sp > dp, roundDiv(sp), roundDiv(dp))
+    MuxLookup(op, addv)(Seq(
+      0.U -> addv, 1.U -> subv, 2.U -> rsubv, 3.U -> mn, 4.U -> mx
+    ))
+  }
+
+  def ext2Blend8Word(src: UInt, src1: UInt, dst: UInt, cfg: UInt,
+                     const64: UInt, mask: UInt, fmt: UInt): UInt = {
+    val sf = cfg(4, 0); val df = cfg(9, 5)
+    val saf = cfg(14, 10); val daf = cfg(19, 15)
+    val cop = cfg(22, 20); val aop = cfg(25, 23)
+    val logic = cfg(29, 26); val logicEn = cfg(30)
+    val cr16 = const64(15, 0); val cg16 = const64(31, 16)
+    val cb16 = const64(47, 32); val ca16 = const64(63, 48)
+    val c8r = ext2ScaleConst(cr16, 255)
+    val c8g = ext2ScaleConst(cg16, 255)
+    val c8b = ext2ScaleConst(cb16, 255)
+    val c8a = ext2ScaleConst(ca16, 255)
+    val logicOut = extLogic(logic, src, dst, 32)
+    val srgb = fmt === 2.U
+    val sa = src(31, 24); val da = dst(31, 24); val s1a = src1(31, 24)
+    val chRes = VecInit((0 until 3).map { i =>
+      val s = src(8 * i + 7, 8 * i)
+      val d = dst(8 * i + 7, 8 * i)
+      val s1 = src1(8 * i + 7, 8 * i)
+      val c8 = Mux(i.U(2.W) === 0.U(2.W), c8r,
+        Mux(i.U(2.W) === 1.U(2.W), c8g, c8b))
+      val c16 = Mux(i.U(2.W) === 0.U(2.W), cr16,
+        Mux(i.U(2.W) === 1.U(2.W), cg16, cb16))
+      val blend = Mux(srgb,
+        srgbEncode(ext2BlendCh(sf, df, cop, srgbDecode(s), srgbDecode(d),
+          (sa * 257.U)(15, 0), (da * 257.U)(15, 0), srgbDecode(s1),
+          (s1a * 257.U)(15, 0), c16, ca16, 65535, false)),
+        ext2BlendCh(sf, df, cop, s, d, sa, da, s1, s1a, c8, c8a,
+                    255, false)(7, 0))
+      val l = logicOut(8 * i + 7, 8 * i)
+      val v = Mux(logicEn, l, blend)
+      Mux(mask(i), v, d)
+    })
+    val alphaBlend = ext2BlendCh(saf, daf, aop, sa, da, sa, da, s1a, s1a,
+                                 c8a, c8a, 255, true)(7, 0)
+    val alphaLogic = logicOut(31, 24)
+    val alpha = Mux(mask(3), Mux(logicEn, alphaLogic, alphaBlend), da)
+    Cat(alpha, chRes(2), chRes(1), chRes(0))
+  }
+
+  def ext2Blend10Word(src: UInt, src1: UInt, dst: UInt, cfg: UInt,
+                      const64: UInt, mask: UInt): UInt = {
+    val sf = cfg(4, 0); val df = cfg(9, 5)
+    val saf = cfg(14, 10); val daf = cfg(19, 15)
+    val cop = cfg(22, 20); val aop = cfg(25, 23)
+    val logic = cfg(29, 26); val logicEn = cfg(30)
+    val cr16 = const64(15, 0); val cg16 = const64(31, 16)
+    val cb16 = const64(47, 32); val ca16 = const64(63, 48)
+    val cr10 = ext2ScaleConst(cr16, 1023)
+    val cg10 = ext2ScaleConst(cg16, 1023)
+    val cb10 = ext2ScaleConst(cb16, 1023)
+    val ca10 = ext2ScaleConst(ca16, 1023)
+    val ca3 = ext2ScaleConst(ca16, 3)
+    val logicOut = extLogic(logic, src, dst, 32)
+    val srcA = src(31, 30); val dstA = dst(31, 30)
+    val src1A = src1(31, 30)
+    val a10 = srcA * 341.U
+    val da10 = dstA * 341.U
+    val s1a10 = src1A * 341.U
+    val chRes = VecInit((0 until 3).map { i =>
+      val off = 10 * i
+      val s = src(off + 9, off)
+      val d = dst(off + 9, off)
+      val s1 = src1(off + 9, off)
+      val c = Mux(i.U(2.W) === 0.U(2.W), cr10,
+        Mux(i.U(2.W) === 1.U(2.W), cg10, cb10))
+      val blend = ext2BlendCh(sf, df, cop, s, d, a10, da10, s1, s1a10,
+                              c, ca10, 1023, false)(9, 0)
+      val l = logicOut(off + 9, off)
+      val v = Mux(logicEn, l, blend)
+      Mux(mask(i), v, d)
+    })
+    val alphaBlend = ext2BlendCh(saf, daf, aop, srcA, dstA, srcA, dstA,
+                                 src1A, src1A, ca3, ca3, 3, true)(1, 0)
+    val alphaLogic = logicOut(31, 30)
+    val alpha = Mux(mask(3), Mux(logicEn, alphaLogic, alphaBlend), dstA)
+    Cat(alpha, chRes(2), chRes(1), chRes(0))
+  }
+
+  def ext2Blend16Words(src: UInt, src1: UInt, dst: UInt, cfg: UInt,
+                       const64: UInt, mask: UInt): (UInt, UInt) = {
+    val sf = cfg(4, 0); val df = cfg(9, 5)
+    val saf = cfg(14, 10); val daf = cfg(19, 15)
+    val cop = cfg(22, 20); val aop = cfg(25, 23)
+    val logic = cfg(29, 26); val logicEn = cfg(30)
+    val cr16 = const64(15, 0); val cg16 = const64(31, 16)
+    val cb16 = const64(47, 32); val ca16 = const64(63, 48)
+    val logicOut = extLogic(logic, src, dst, 64)
+    val srcA = src(63, 48); val dstA = dst(63, 48)
+    val src1A = src1(63, 48)
+    val chRes = VecInit((0 until 4).map { i =>
+      val off = 16 * i
+      val s = src(off + 15, off)
+      val d = dst(off + 15, off)
+      val s1 = src1(off + 15, off)
+      val c16 = Mux(i.U(2.W) === 0.U(2.W), cr16,
+        Mux(i.U(2.W) === 1.U(2.W), cg16,
+          Mux(i.U(2.W) === 2.U(2.W), cb16, ca16)))
+      val blend = if (i < 3)
+        ext2BlendCh(sf, df, cop, s, d, srcA, dstA, s1, src1A, c16, ca16,
+                    65535, false)
+      else
+        ext2BlendCh(saf, daf, aop, s, d, srcA, dstA, s1, src1A, ca16, ca16,
+                    65535, true)
+      val l = logicOut(off + 15, off)
+      val v = Mux(logicEn, l, blend)
+      Mux(mask(i), v, d)
+    })
+    val out = Cat(chRes(3), chRes(2), chRes(1), chRes(0))
+    (out(31, 0), out(63, 32))
+  }
+
+  // Select the new default-profile extended word (bit31), the legacy wide
+  // opt-in fullBlend matrix, or the legacy 4-bit blend mode per target.
+  def blend8Select(src: UInt, src1: UInt, dst: UInt, rawCfg: UInt,
+                   oldCfg: UInt, oldConst: UInt, newConst: UInt,
+                   mask: UInt, fmt: UInt, oldExtSel: Bool): UInt = {
+    val leg = blend8Word(src, dst, rawCfg(3, 0), mask, fmt)
+    val newR = ext2Blend8Word(src, src1, dst, rawCfg, newConst, mask, fmt)
+    if (c.ropWide) {
+      val oldR = extBlend8Word(src, dst, oldCfg, oldConst, mask, fmt)
+      Mux(rawCfg(31), newR, Mux(oldExtSel, oldR, leg))
+    } else {
+      Mux(rawCfg(31), newR, leg)
+    }
+  }
+
+  def blend10Select(src: UInt, src1: UInt, dst: UInt, rawCfg: UInt,
+                    oldCfg: UInt, oldConst: UInt, newConst: UInt,
+                    mask: UInt, oldExtSel: Bool): UInt = {
+    val leg = blend10Word(src, dst, rawCfg(3, 0), mask)
+    val newR = ext2Blend10Word(src, src1, dst, rawCfg, newConst, mask)
+    if (c.ropWide) {
+      val oldR = extBlend10Word(src, dst, oldCfg, oldConst, mask)
+      Mux(rawCfg(31), newR, Mux(oldExtSel, oldR, leg))
+    } else {
+      Mux(rawCfg(31), newR, leg)
+    }
+  }
+
+  def blend16Select(src: UInt, src1: UInt, dst: UInt, rawCfg: UInt,
+                    oldCfg: UInt, oldConst: UInt, newConst: UInt,
+                    mask: UInt, oldExtSel: Bool): (UInt, UInt) = {
+    val leg = blend16Words(src, dst, rawCfg(3, 0), mask)
+    val (n0, n1) = ext2Blend16Words(src, src1, dst, rawCfg, newConst, mask)
+    if (c.ropWide) {
+      val (o0, o1) = extBlend16Words(src, dst, oldCfg, oldConst, mask)
+      (Mux(rawCfg(31), n0, Mux(oldExtSel, o0, leg._1)),
+       Mux(rawCfg(31), n1, Mux(oldExtSel, o1, leg._2)))
+    } else {
+      (Mux(rawCfg(31), n0, leg._1), Mux(rawCfg(31), n1, leg._2))
+    }
+  }
+
   // ------------------------------------------- G6.5j.4b atomic colour RMW
   // Byte-wise unsigned ops for RGBA8_UINT, 16/32-bit signed/unsigned ops,
   // wrapping ADD, and bounded RGBA16F 64-bit EXCH/CAS. CAS compares the full
@@ -2266,6 +2496,38 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     ((io.cfg.colorCount > 1.U) && fullExtCfgBad(fullBlendV(1))) ||
     ((io.cfg.colorCount > 2.U) && fullExtCfgBad(fullBlendV(2))) ||
     ((io.cfg.colorCount > 3.U) && fullExtCfgBad(fullBlendV(3))))
+  // Default-profile extended blend word validation (active targets only).
+  // A word with bit31 clear must keep bits[30:4] zero (legacy 0..15 only);
+  // a marked word validates all four 5-bit factors (0..18) and both 3-bit
+  // ops (0..4). The global logic enable/op must agree on every active
+  // target. New-profile words cannot combine with the opt-in wide/atom
+  // grouping paths (those retain their own legacy/old-full encodings).
+  val ext2RawWords = Seq(io.cfg.blendMode(31, 0), io.cfg.blendMode1(31, 0),
+                         io.cfg.blendMode2(31, 0), io.cfg.blendMode3(31, 0))
+  val ext2Active = (0 until 4).map(t => io.cfg.colorCount > t.U(3.W))
+  def ext2WordFieldBad(w: UInt): Bool =
+    (w(4, 0) > 18.U) || (w(9, 5) > 18.U) ||
+      (w(14, 10) > 18.U) || (w(19, 15) > 18.U) ||
+      (w(22, 20) > 4.U) || (w(25, 23) > 4.U)
+  val anyExt2Word = (0 until 4).map(t =>
+    ext2Active(t) && ext2RawWords(t)(31)).reduce(_ || _)
+  val ext2FieldBad = (0 until 4).map { t =>
+    val w = ext2RawWords(t)
+    val badMarked = w(31) && ext2WordFieldBad(w)
+    val badLegacy = !w(31) && w(30, 4).orR
+    ext2Active(t) && (badMarked || badLegacy)
+  }.reduce(_ || _)
+  val anyExt2Logic = (0 until 4).map(t =>
+    ext2Active(t) && ext2RawWords(t)(31) && ext2RawWords(t)(30))
+    .reduce(_ || _)
+  val ext2LogicBad = anyExt2Logic && (0 until 4).map { t =>
+    val w = ext2RawWords(t)
+    val ok = w(31) && w(30) && (w(29, 26) === ext2RawWords(0)(29, 26))
+    ext2Active(t) && !ok
+  }.reduce(_ || _)
+  val ext2ComboBad = anyExt2Word && (
+    (c.ropWide.B && ((io.cfg.wideMode =/= 0.U) || (fullCtl =/= 0.U))) ||
+      (c.ropAtom.B && (atomMode =/= 0.U)))
   val fullGroupBad =
     ((fullGroupLanes =/= 0.U) && (io.cfg.wideMode =/= 1.U)) ||
     ((fullGroupLanes === 3.U) &&
@@ -2295,10 +2557,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     ((io.cfg.colorCount > 2.U) && (io.cfg.colorFormat2 > 4.U)) ||
     ((io.cfg.colorCount > 3.U) && (io.cfg.colorFormat3 > 4.U))
   val fmt4BlendBad =
-    (fmt4Target0 && (io.cfg.blendMode =/= 0.U)) ||
-    (fmt4Target1 && (io.cfg.blendMode1 =/= 0.U)) ||
-    (fmt4Target2 && (io.cfg.blendMode2 =/= 0.U)) ||
-    (fmt4Target3 && (io.cfg.blendMode3 =/= 0.U))
+    (fmt4Target0 && (io.cfg.blendMode(31, 0) =/= 0.U)) ||
+    (fmt4Target1 && (io.cfg.blendMode1(31, 0) =/= 0.U)) ||
+    (fmt4Target2 && (io.cfg.blendMode2(31, 0) =/= 0.U)) ||
+    (fmt4Target3 && (io.cfg.blendMode3(31, 0) =/= 0.U))
   def colorAlignBadOf(base: UInt, fmt: UInt): Bool =
     Mux(fmt === 4.U, base(3, 0) =/= 0.U,
       Mux(fmt === 3.U, base(2, 0) =/= 0.U, base(1, 0) =/= 0.U))
@@ -2649,7 +2911,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // attachment aliasing fault 3 before memory.
     (c.ropWide.B && (fullCtlReserved || fullGroupBad || fullExtBad ||
       fullRectBad || fullResolveMaskBad ||
-      (fullAliasCheck && fullAliasBad)))
+      (fullAliasCheck && fullAliasBad))) ||
+    ext2FieldBad || ext2LogicBad || ext2ComboBad
 
   // ------------------------------------------------------ fast-clear pattern
   val clearFmt4Words = Seq(
@@ -2815,7 +3078,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         depthEnable := io.cfg.depthEnable
         depthWrite := io.cfg.depthWrite
         depthFunc := io.cfg.depthFunc
-        blendMode := io.cfg.blendMode
+        blendMode := io.cfg.blendMode(31, 0)
         writeMask := io.cfg.writeMask
         colorFormat := io.cfg.colorFormat
         depthFormat := io.cfg.depthFormat
@@ -2861,8 +3124,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                                   io.cfg.colorBase2, io.cfg.colorBase3))
         colorFormatV := VecInit(Seq(io.cfg.colorFormat, io.cfg.colorFormat1,
                                     io.cfg.colorFormat2, io.cfg.colorFormat3))
-        blendModeV := VecInit(Seq(io.cfg.blendMode, io.cfg.blendMode1,
-                                  io.cfg.blendMode2, io.cfg.blendMode3))
+        blendModeV := VecInit(Seq(io.cfg.blendMode(31, 0),
+                                  io.cfg.blendMode1(31, 0),
+                                  io.cfg.blendMode2(31, 0),
+                                  io.cfg.blendMode3(31, 0)))
+        latExtConst := Cat(io.cfg.blendMode1(63, 32),
+                           io.cfg.blendMode(63, 32))
         writeMaskV := VecInit(Seq(io.cfg.writeMask, io.cfg.writeMask1,
                                   io.cfg.writeMask2, io.cfg.writeMask3))
         clearColor0V := VecInit(Seq(io.cfg.clearColor0(31, 0),
@@ -4146,10 +4413,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sColorWr) {
       val idxWord = colorWordIdx
       val curMask = writeMaskV(colorIdx)
-      val curMode = blendModeV(colorIdx)
+      val curWord = blendModeV(colorIdx)
       val curFmt = colorFormatV(colorIdx)
-      val useExt = c.ropWide.B && latFullExtBlend
-      val extCfg = latFullBlend(colorIdx)
+      val oldExtSel = c.ropWide.B && latFullExtBlend
+      val oldExtCfg = latFullBlend(colorIdx)
+      // Source 1 is carried in fragment-record words 12/13 (target 0 only;
+      // RGBA32F with a dual-source output is rejected before staging).
+      val src1_32 = Mux(colorIdx === 0.U, wordOf(fragLine, 12), 0.U(32.W))
+      val src1_64 = Mux(colorIdx === 0.U,
+        Cat(wordOf(fragLine, 13), wordOf(fragLine, 12)), 0.U(64.W))
       val atomAddrNow = atomElemAddrOf(pixel)
       val atomDstNow = atomReadElem(colorLine, atomAddrNow)
       val atomCmp = wordOf(fragLine, 4)
@@ -4189,12 +4461,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
               val widx1 = (idxWord + (2 * s + 1).U)(3, 0)
               val d0 = readWord(colorLine, widx)
               val d1 = readWord(colorLine, widx1)
-              val (s0, s1) = blend16Words(src64One, Cat(d1, d0), curMode,
-                                          curMask)
-              val (e0, e1) = extBlend16Words(src64One, Cat(d1, d0), extCfg,
-                                             latFullConst, curMask)
-              words(widx) := Mux(useExt, e0, s0)
-              words(widx1) := Mux(useExt, e1, s1)
+              val (b0, b1) = blend16Select(src64One, src1_64, Cat(d1, d0),
+                curWord, oldExtCfg, latFullConst, latExtConst, curMask,
+                oldExtSel)
+              words(widx) := b0
+              words(widx1) := b1
             }
           }
           val bstrbs = (0 until 8).map { s =>
@@ -4210,14 +4481,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
             when(samplePass(s)) {
               val widx = (idxWord + s.U)(3, 0)
               val dst = readWord(colorLine, widx)
-              val stdB = Mux(curFmt === 1.U,
-                blend10Word(src32One, dst, curMode, curMask),
-                blend8Word(src32One, dst, curMode, curMask, curFmt))
-              val extB = Mux(curFmt === 1.U,
-                extBlend10Word(src32One, dst, extCfg, latFullConst, curMask),
-                extBlend8Word(src32One, dst, extCfg, latFullConst, curMask,
-                              curFmt))
-              words(widx) := Mux(useExt, extB, stdB)
+              val blended = Mux(curFmt === 1.U,
+                blend10Select(src32One, src1_32, dst, curWord, oldExtCfg,
+                  latFullConst, latExtConst, curMask, oldExtSel),
+                blend8Select(src32One, src1_32, dst, curWord, oldExtCfg,
+                  latFullConst, latExtConst, curMask, curFmt, oldExtSel))
+              words(widx) := blended
             }
           }
           val mstrbMask = Mux(curFmt === 1.U, 0xF.U(4.W), curMask)
@@ -4254,27 +4523,19 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         }.elsewhen(curFmt === 3.U) {
           val d0 = readWord(colorLine, idxWord)
           val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
-          val (s0, s1) = blend16Words(src64One, Cat(d1, d0), curMode,
-                                      curMask)
-          val (e0, e1) = extBlend16Words(src64One, Cat(d1, d0), extCfg,
-                                         latFullConst, curMask)
-          val n0 = Mux(useExt, e0, s0)
-          val n1 = Mux(useExt, e1, s1)
+          val (n0, n1) = blend16Select(src64One, src1_64, Cat(d1, d0),
+            curWord, oldExtCfg, latFullConst, latExtConst, curMask,
+            oldExtSel)
           io.mem.req.bits.data := replaceWordPair(colorLine, idxWord, n0, n1)
           io.mem.req.bits.strb :=
             (bytePairMask(curMask).pad(64) << (idxWord << 2))(63, 0)
         }.otherwise {
           val dst = readWord(colorLine, idxWord)
-          val stdB = Mux(curFmt === 1.U,
-                         blend10Word(src32One, dst, curMode, curMask),
-                         blend8Word(src32One, dst, curMode, curMask,
-                                    curFmt))
-          val extB = Mux(curFmt === 1.U,
-                         extBlend10Word(src32One, dst, extCfg, latFullConst,
-                                        curMask),
-                         extBlend8Word(src32One, dst, extCfg, latFullConst,
-                                       curMask, curFmt))
-          val blended = Mux(useExt, extB, stdB)
+          val blended = Mux(curFmt === 1.U,
+            blend10Select(src32One, src1_32, dst, curWord, oldExtCfg,
+              latFullConst, latExtConst, curMask, oldExtSel),
+            blend8Select(src32One, src1_32, dst, curWord, oldExtCfg,
+              latFullConst, latExtConst, curMask, curFmt, oldExtSel))
           // The 10:10:10:2 fields are not byte-aligned, so an enabled field
           // writes the whole 32-bit pixel word (disabled fields carry the
           // destination value).
@@ -5070,7 +5331,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }.elsewhen(wStep === 11.U) {
         val fmt = colorFormatV(0)
         val cMask = writeMaskV(0)
-        val cMode = blendModeV(0)
+        val cMode = blendModeV(0)(3, 0)
         val extCfg = latFullBlend(0)
         val useExt = latFullExtBlend
         val lane0Active = wPass0 && cMask.orR
@@ -5433,7 +5694,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(qStep === 21.U) {
         val cMask = writeMaskV(0)
         val fmt = colorFormatV(0)
-        val cMode = blendModeV(0)
+        val cMode = blendModeV(0)(3, 0)
         val extCfg = latFullBlend(0)
         val useExt = latFullExtBlend
         var cUpd: Seq[UInt] = Seq.empty[UInt]
@@ -6588,7 +6849,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val ownerC = PriorityEncoder(candC)
       val baseC = m8CData(ownerC(2, 0))
       val fmt = m8FmtOf(t)
-      val mode = blendModeV(t)
+      val mode = blendModeV(t)(3, 0)
       val mask = writeMaskV(t)
       val extCfg = latFullBlend(t)
       val useExt = latFullExtBlend
@@ -7137,7 +7398,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
       when(o8Step === 41.U) {
         val cMask = writeMaskV(0)
-        val cMode = blendModeV(0)
+        val cMode = blendModeV(0)(3, 0)
         val fmt = o8Fmt
         val extCfg = latFullBlend(0)
         val useExt = latFullExtBlend

@@ -1297,6 +1297,16 @@ struct RopJob {
     uint32_t blend_mode1 = 0;
     uint32_t blend_mode2 = 0;
     uint32_t blend_mode3 = 0;
+    // Default-profile extended blend/logic/dual-source words (the low-32
+    // encoding documented on RopConfig.blendMode). Non-zero words mark the
+    // extended path; legacy jobs leave all five fields zero so the RTL uses
+    // the 4-bit blend_mode subset unchanged.
+    uint32_t blend_ext0 = 0;
+    uint32_t blend_ext1 = 0;
+    uint32_t blend_ext2 = 0;
+    uint32_t blend_ext3 = 0;
+    uint32_t blend_const0 = 0;
+    uint32_t blend_const1 = 0;
     uint32_t write_mask1 = 0xF;
     uint32_t write_mask2 = 0xF;
     uint32_t write_mask3 = 0xF;

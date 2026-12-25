@@ -825,6 +825,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropBlendMode1 = RegInit(0.U(4.W))
   val ropBlendMode2 = RegInit(0.U(4.W))
   val ropBlendMode3 = RegInit(0.U(4.W))
+  // Default-profile extended blend/logic/dual-source window (0x2900..0x291c).
+  val ropBlendCtlRaw = RegInit(0.U(32.W))
+  val ropBlendConst0 = RegInit(0.U(32.W))
+  val ropBlendConst1 = RegInit(0.U(32.W))
+  val ropBlendCfg0 = RegInit(0.U(32.W))
+  val ropBlendCfg1 = RegInit(0.U(32.W))
+  val ropBlendCfg2 = RegInit(0.U(32.W))
+  val ropBlendCfg3 = RegInit(0.U(32.W))
   val ropWriteMask1 = RegInit(0xF.U(4.W))
   val ropWriteMask2 = RegInit(0xF.U(4.W))
   val ropWriteMask3 = RegInit(0xF.U(4.W))
@@ -2377,6 +2385,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Mux(c.ropWide.B, ropFullPartialRaw, 0.U(32.W)),
       HostRegs.ROP_FULL_RESOLVE.U(16.W) ->
         Mux(c.ropWide.B, ropFullResolveRaw, 0.U(32.W)),
+      HostRegs.ROP_BLEND_CFG.U(16.W) -> "h00ff0141".U(32.W),
+      HostRegs.ROP_BLEND_CTL.U(16.W) -> ropBlendCtlRaw,
+      HostRegs.ROP_BLEND_CONST0.U(16.W) -> ropBlendConst0,
+      HostRegs.ROP_BLEND_CONST1.U(16.W) -> ropBlendConst1,
+      HostRegs.ROP_BLEND0.U(16.W) -> ropBlendCfg0,
+      HostRegs.ROP_BLEND1.U(16.W) -> ropBlendCfg1,
+      HostRegs.ROP_BLEND2.U(16.W) -> ropBlendCfg2,
+      HostRegs.ROP_BLEND3.U(16.W) -> ropBlendCfg3,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -3114,6 +3130,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_FULL_RESOLVE.U(16.W)) {
         when(c.ropWide.B) { ropFullResolveRaw := io.host.wdata }
       }
+      is(HostRegs.ROP_BLEND_CTL.U(16.W)) { ropBlendCtlRaw := io.host.wdata }
+      is(HostRegs.ROP_BLEND_CONST0.U(16.W)) {
+        ropBlendConst0 := io.host.wdata
+      }
+      is(HostRegs.ROP_BLEND_CONST1.U(16.W)) {
+        ropBlendConst1 := io.host.wdata
+      }
+      is(HostRegs.ROP_BLEND0.U(16.W)) { ropBlendCfg0 := io.host.wdata }
+      is(HostRegs.ROP_BLEND1.U(16.W)) { ropBlendCfg1 := io.host.wdata }
+      is(HostRegs.ROP_BLEND2.U(16.W)) { ropBlendCfg2 := io.host.wdata }
+      is(HostRegs.ROP_BLEND3.U(16.W)) { ropBlendCfg3 := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_BASE2.U(16.W)) { ropResolveBase2 := io.host.wdata }
@@ -3866,7 +3893,33 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.depthEnable := Mux(cpEnableSrc, cp.io.rop.depthEnable, ropDepthEnable)
   rop.io.cfg.depthWrite := Mux(cpEnableSrc, cp.io.rop.depthWrite, ropDepthWrite)
   rop.io.cfg.depthFunc := Mux(cpEnableSrc, cp.io.rop.depthFunc, ropDepthFunc)
-  rop.io.cfg.blendMode := Mux(cpEnableSrc, cp.io.rop.blendMode, ropBlendMode)
+  // Default-profile extended blend configuration rides in the widened
+  // blendMode ports without adding ROP ports: low 32 bits carry the word,
+  // high 32 bits of target 0/1 carry the RGBA16 constant halves. When CTL
+  // bit0 is clear the top drives the legacy 4-bit mode zero-extended so
+  // legacy/CP jobs are byte-for-byte unchanged; reserved CTL bits inject an
+  // invalid src factor word so the ROP faults 3 loudly.
+  val ropBlendExtOn = ropBlendCtlRaw(0)
+  val ropBlendCtlBad = ropBlendCtlRaw(31, 1).orR
+  val ropBlendBadWord = "h8000001F".U(32.W)
+  val ropBlendWord0 = Mux(cpEnableSrc, Cat(0.U(28.W), cp.io.rop.blendMode),
+    Mux(ropBlendCtlBad, ropBlendBadWord,
+      Mux(ropBlendExtOn, ropBlendCfg0, Cat(0.U(28.W), ropBlendMode))))
+  val ropBlendWord1 = Mux(cpEnableSrc, 0.U(32.W),
+    Mux(ropBlendCtlBad, ropBlendBadWord,
+      Mux(ropBlendExtOn, ropBlendCfg1, Cat(0.U(28.W), ropBlendMode1))))
+  val ropBlendWord2 = Mux(cpEnableSrc, 0.U(32.W),
+    Mux(ropBlendCtlBad, ropBlendBadWord,
+      Mux(ropBlendExtOn, ropBlendCfg2, Cat(0.U(28.W), ropBlendMode2))))
+  val ropBlendWord3 = Mux(cpEnableSrc, 0.U(32.W),
+    Mux(ropBlendCtlBad, ropBlendBadWord,
+      Mux(ropBlendExtOn, ropBlendCfg3, Cat(0.U(28.W), ropBlendMode3))))
+  rop.io.cfg.blendMode := Cat(Mux(cpEnableSrc, 0.U(32.W), ropBlendConst0),
+                              ropBlendWord0)
+  rop.io.cfg.blendMode1 := Cat(Mux(cpEnableSrc, 0.U(32.W), ropBlendConst1),
+                               ropBlendWord1)
+  rop.io.cfg.blendMode2 := Cat(0.U(32.W), ropBlendWord2)
+  rop.io.cfg.blendMode3 := Cat(0.U(32.W), ropBlendWord3)
   rop.io.cfg.writeMask := Mux(cpEnableSrc, cp.io.rop.writeMask, ropWriteMask)
   // G6.4 formats/stencil/clear are host-MMIO only; the CP DRAW descriptor
   // still carries the legacy RGBA8/D24/blend subset.
@@ -3955,9 +4008,6 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.colorFormat1 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat1)
   rop.io.cfg.colorFormat2 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat2)
   rop.io.cfg.colorFormat3 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat3)
-  rop.io.cfg.blendMode1 := Mux(cpEnableSrc, 0.U, ropBlendMode1)
-  rop.io.cfg.blendMode2 := Mux(cpEnableSrc, 0.U, ropBlendMode2)
-  rop.io.cfg.blendMode3 := Mux(cpEnableSrc, 0.U, ropBlendMode3)
   rop.io.cfg.writeMask1 := Mux(cpEnableSrc, 0xF.U, ropWriteMask1)
   rop.io.cfg.writeMask2 := Mux(cpEnableSrc, 0xF.U, ropWriteMask2)
   rop.io.cfg.writeMask3 := Mux(cpEnableSrc, 0xF.U, ropWriteMask3)
