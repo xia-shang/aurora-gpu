@@ -622,6 +622,42 @@ dEQP-VK.multiview.draw_indexed.no_queries.max_multi_view_view_count
 dEQP-VK.multiview.draw_indirect.no_queries.8_1_1_8
 dEQP-VK.multiview.draw_indirect_indexed.no_queries.1_2_4_8
 
+# Core rasterization/ROP state: depth clamp/bias clamp, polygon/culling line
+# and point modes, rasterizer discard query behavior, clipping large points.
+dEQP-VK.dynamic_state.monolithic.rs_state.depth_bias_clamp
+dEQP-VK.dynamic_state.monolithic.rs_state.nonzero_depth_bias_clamp
+dEQP-VK.dynamic_state.monolithic.discard.stencil
+dEQP-VK.dynamic_state.monolithic.discard.viewport
+dEQP-VK.dynamic_state.monolithic.discard.scissor
+dEQP-VK.dynamic_state.monolithic.discard.blend
+dEQP-VK.dynamic_state.monolithic.discard.line
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm_depth_bias_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_depth_bias_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_depth_bias_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint_clamp_input_positive
+dEQP-VK.rasterization.culling.front_triangles_line
+dEQP-VK.rasterization.culling.front_triangles_point
+dEQP-VK.rasterization.culling.front_triangle_strip_point
+dEQP-VK.rasterization.culling.back_triangles_line
+dEQP-VK.rasterization.culling.back_triangles_point
+dEQP-VK.rasterization.culling.back_triangle_strip_line
+dEQP-VK.rasterization.discard.triangle_list.query_pipeline_false
+dEQP-VK.rasterization.discard.triangle_strip.query_pipeline_false
+dEQP-VK.rasterization.discard.triangle_fan.query_pipeline_false
+dEQP-VK.rasterization.discard.line_list.query_pipeline_false
+dEQP-VK.rasterization.discard.line_strip.query_pipeline_false
+dEQP-VK.rasterization.discard.point_list.query_pipeline_false
+dEQP-VK.clipping.clip_volume.depth_clamp.point_list
+dEQP-VK.clipping.clip_volume.depth_clamp.triangle_list
+dEQP-VK.clipping.clip_volume.clipped.large_points
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host

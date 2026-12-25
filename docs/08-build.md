@@ -169,7 +169,7 @@ The ICD can run its compute dispatches on the simulator built above:
 sw/vulkan/scripts/fetch-vulkan.sh                  # Vulkan headers + glslang
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
 cmake --build build/vulkan -j"$(nproc)"
-ctest --test-dir build/vulkan --output-on-failure  # 285 configured entries;
+ctest --test-dir build/vulkan --output-on-failure  # 286 configured entries;
                                                    # 170 SKIP_RETURN_CODE rows
 
 AURORA_VK_BACKEND=sim AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
