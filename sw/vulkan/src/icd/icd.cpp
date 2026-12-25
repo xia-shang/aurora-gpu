@@ -2027,14 +2027,15 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         return (usage & ~storage_only_allowed) == 0;
     }
     if (is_shadow_sample_format(format) &&
-        (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
-        // G6.6e: shadow-sampled scalar images may be uploaded and sampled.
+        // G6.6e: shadow-sampled scalar images may be uploaded, sampled and
+        // transferred; transfer-only usage (no SAMPLED bit) is legal too for
+        // the bounded transfer/layout paths (R8/R16/D32 shadow role).
         const VkImageUsageFlags allowed =
             VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        return (usage & ~allowed) == 0;
+        return usage != 0 && (usage & ~allowed) == 0;
     }
     if (is_depth_image_format(format)) {
         // Depth/stencil images use the linear packed-depth layout for
@@ -2141,6 +2142,11 @@ uint32_t vertex_format_components(VkFormat format) {
 uint64_t image_byte_size(uint32_t width, uint32_t height) {
     return static_cast<uint64_t>(width) * 4ull * height;
 }
+
+// VkImageFormatProperties::maxResourceSize reports an upper bound on the
+// resource size; the bounded subset advertises the Vulkan 1.3 minimum floor
+// (2 GiB) rather than the smaller theoretical extent estimate.
+constexpr VkDeviceSize kMaxImageResourceSize = 1ull << 31;
 
 // Mip ladder layout.  Level 0 uses the image row pitch; each next level halves
 // the extents (minimum 1) and is tightly packed at (width>>i)*4 bytes/row.
@@ -11782,6 +11788,7 @@ vkGetPhysicalDeviceImageFormatProperties(
     (void)physicalDevice;
     if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
+    VkImageFormatProperties out{};
     const VkImageCreateFlags allowed_flags =
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
@@ -11805,12 +11812,12 @@ vkGetPhysicalDeviceImageFormatProperties(
                      static_cast<int>(format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        pImageFormatProperties->maxExtent = {4096, 4096, 1};
-        pImageFormatProperties->maxMipLevels = 1;
-        pImageFormatProperties->maxArrayLayers = 1;
-        pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-        pImageFormatProperties->maxResourceSize =
-            image_byte_size(4096, 4096) * 8;
+        out.maxExtent = {4096, 4096, 1};
+        out.maxMipLevels = 1;
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
         return VK_SUCCESS;
     }
     if (volume_query) {
@@ -11825,24 +11832,24 @@ vkGetPhysicalDeviceImageFormatProperties(
                      static_cast<int>(format), static_cast<unsigned>(usage));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        pImageFormatProperties->maxExtent = {
+        out.maxExtent = {
             4096, 4096, static_cast<uint32_t>(aurora::abi::TEXTURE_MAX_DEPTH)};
-        pImageFormatProperties->maxMipLevels =
+        out.maxMipLevels =
             is_integer_sampled_format(format)
                 ? 1u
                 : max_mip_levels_for(4096, 4096,
                                      aurora::abi::TEXTURE_MAX_DEPTH);
-        pImageFormatProperties->maxArrayLayers = 1;
-        pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
-        pImageFormatProperties->maxResourceSize =
-            image_byte_size(4096, 4096) * 8;
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
         return VK_SUCCESS;
     }
     const bool d16_depth_query =
         format == VK_FORMAT_D16_UNORM &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
-    pImageFormatProperties->maxExtent = {4096, 4096, 1};
-    pImageFormatProperties->maxMipLevels =
+    out.maxExtent = {4096, 4096, 1};
+    out.maxMipLevels =
         (d16_depth_query ||
          (usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
          is_integer_sampled_format(format) ||
@@ -11871,20 +11878,25 @@ vkGetPhysicalDeviceImageFormatProperties(
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
     }
-    pImageFormatProperties->maxArrayLayers =
+    out.maxArrayLayers =
         cube_query ? 60u : (array_capable ? 64u : 1u);
     // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
     const bool attachment_only =
         usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ||
         usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    pImageFormatProperties->sampleCounts =
-        (attachment_only && !d16_depth_query &&
-         !is_rgba32f_image_format(format))
-            ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
-               VK_SAMPLE_COUNT_8_BIT)
-            : VK_SAMPLE_COUNT_1_BIT;
-    pImageFormatProperties->maxResourceSize = image_byte_size(4096, 4096) * 8;
+    // Fixed-pattern 4x/8x attachments are advertised for optimal tiling only;
+    // linear tiling reports 1x; D16 depth and RGBA32F are 1x only.
+    out.sampleCounts =
+        (d16_depth_query || tiling != VK_IMAGE_TILING_OPTIMAL ||
+         is_rgba32f_image_format(format))
+            ? VK_SAMPLE_COUNT_1_BIT
+            : (attachment_only
+                   ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                      VK_SAMPLE_COUNT_8_BIT)
+                   : VK_SAMPLE_COUNT_1_BIT);
+    out.maxResourceSize = kMaxImageResourceSize;
+    *pImageFormatProperties = out;
     return VK_SUCCESS;
 }
 
@@ -12649,6 +12661,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(
     if (!pProps) return;
     vkGetPhysicalDeviceFormatProperties(physicalDevice, format,
                                         &pProps->formatProperties);
+    // Vulkan 1.3 / VK_KHR_format_feature_flags2: mirror the core format
+    // feature flags into any chained VkFormatProperties3 output structure.
+    for (VkBaseOutStructure* s =
+             reinterpret_cast<VkBaseOutStructure*>(pProps->pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+            auto* f3 = reinterpret_cast<VkFormatProperties3*>(s);
+            f3->linearTilingFeatures =
+                pProps->formatProperties.linearTilingFeatures;
+            f3->optimalTilingFeatures =
+                pProps->formatProperties.optimalTilingFeatures;
+            f3->bufferFeatures = pProps->formatProperties.bufferFeatures;
+        }
+    }
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL

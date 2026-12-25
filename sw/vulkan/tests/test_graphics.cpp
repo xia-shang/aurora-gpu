@@ -197,7 +197,7 @@ bool create_image_format(GfxContext& ctx, Image* out, uint32_t w, uint32_t h,
            "format properties advertise the linear attachment feature");
     VkImageFormatProperties ifp{};
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
-               ctx.phys, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
+               ctx.phys, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                usage, 0, &ifp) == VK_SUCCESS,
            "vkGetPhysicalDeviceImageFormatProperties accepts the combination");
     EXPECT((ifp.sampleCounts & samples) != 0,

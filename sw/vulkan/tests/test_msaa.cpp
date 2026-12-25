@@ -640,14 +640,14 @@ bool test_capabilities(GfxContext& ctx) {
     VkImageFormatProperties ifp{};
     VkResult r = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
     EXPECT(r == VK_SUCCESS &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
            "colour attachment image format properties advertise 4x/8x");
     r = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TYPE_2D,
-        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
         &ifp);
     EXPECT(r == VK_SUCCESS &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
@@ -655,7 +655,13 @@ bool test_capabilities(GfxContext& ctx) {
            "depth attachment image format properties advertise 4x/8x");
     r = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-        VK_IMAGE_TILING_LINEAR,
+        VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
+    EXPECT(r == VK_SUCCESS &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "linear colour attachment image format properties report 1x");
+    r = vkGetPhysicalDeviceImageFormatProperties(
+        ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+        VK_IMAGE_TILING_OPTIMAL,
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
         &ifp);
     EXPECT(r == VK_SUCCESS &&
