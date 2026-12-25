@@ -55,7 +55,15 @@ EXTERNAL_DEQP = (
     ROOT / "external" / "vk-gl-cts" / "build" / "external" / "vulkancts"
     / "modules" / "vulkan" / "deqp-vk"
 )
-FORBIDDEN = ("cooperative_matrix", ".tensor.", "tensor_", "_tensor", "mma")
+FORBIDDEN = ("cooperative_matrix", ".tensor.", "tensor_", "_tensor")
+# Match a standalone lower-case mma token without rejecting ordinary words
+# such as "command"/"commands" in command-buffer/copy_commands2 case names.
+FORBIDDEN_MMA = re.compile(r"(?<![A-Za-z0-9])mma(?![A-Za-z0-9])")
+
+
+def forbidden_case(name: str) -> bool:
+    return any(token in name for token in FORBIDDEN) or bool(
+        FORBIDDEN_MMA.search(name))
 STATUSES = (
     "Pass", "Fail", "NotSupported", "QualityWarning", "CompatibilityWarning",
     "InternalError", "Timeout", "Crash", "ResourceError",
@@ -125,7 +133,7 @@ def parse_cases(path: Path) -> tuple[list[dict], dict]:
             raise HarnessError(f"{path}:{lineno}: case outside a [host]/[sim] section")
         if not line.startswith("dEQP-VK."):
             raise HarnessError(f"{path}:{lineno}: not a dEQP-VK case: {line!r}")
-        if any(token in line for token in FORBIDDEN):
+        if forbidden_case(line):
             raise HarnessError(
                 f"{path}:{lineno}: tensor/cooperative-matrix case is out of scope: {line}")
         if (section, line) in seen:
@@ -220,13 +228,12 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str], list[str]
     parse_errors: list[str] = []
     lines = text.splitlines()
     pending: str | None = None
-    pending_age = 0
     for line in lines:
         stripped = line.strip()
         m = CASE_RE.match(stripped)
         if m:
             name, rest = m.group(1), m.group(2).strip()
-            pending, pending_age = name, 0
+            pending = name
             if name not in order:
                 order.append(name)
             status = next((s for s in STATUSES
@@ -254,10 +261,6 @@ def parse_results(text: str) -> tuple[dict[str, str], dict, list[str], list[str]
                         f"duplicate result line for {pending}: {status}")
                 results[pending] = status
                 pending = None
-            else:
-                pending_age += 1
-                if pending_age > 20:
-                    pending = None
     summary = {"raw": None, "passed": None, "total": None,
                "failed": None, "not_supported": None, "warnings": None}
     sm = SUMMARY_RE.search(text)

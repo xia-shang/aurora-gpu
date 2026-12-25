@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -20,6 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = ROOT / "tests" / "cts" / "run_cts.py"
 FAKE = ROOT / "tests" / "cts" / "fake_deqp.py"
+sys.path.insert(0, str(ROOT / "tests" / "cts"))
+import run_cts  # noqa: E402
 
 
 class CtsHarnessTest(unittest.TestCase):
@@ -170,6 +173,14 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout)
         self.assertIn("expired", proc.stdout)
 
+    def test_verbose_diagnostics_between_case_and_status(self) -> None:
+        text = ("Test case 'dEQP-VK.fake.verbose'..\n" +
+                "".join("aurora-icd: info: verbose line\n" for _ in range(50)) +
+                "  Pass (Pass)\n")
+        results, _summary, _validation, errors = run_cts.parse_results(text)
+        self.assertEqual(results, {"dEQP-VK.fake.verbose": "Pass"})
+        self.assertEqual(errors, [])
+
     def test_tensor_case_is_rejected(self) -> None:
         proc, report = self._run(
             "[host]\ndEQP-VK.compute.pipeline.cooperative_matrix.fp16\n")
@@ -260,8 +271,12 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertEqual(data["cases_file"]["counts"], {"host": 100, "sim": 21})
         self.assertEqual(data["cases_file"]["selected"], 121)
         text = (ROOT / "tests" / "cts" / "cases.txt").read_text()
-        for token in ("cooperative_matrix", ".tensor.", "mma"):
-            self.assertNotIn(token, text)
+        case_lines = "\n".join(
+            raw.split("#", 1)[0] for raw in text.splitlines())
+        for token in ("cooperative_matrix", ".tensor.", "tensor_", "_tensor"):
+            self.assertNotIn(token, case_lines)
+        self.assertIsNone(
+            re.search(r"(?<![A-Za-z0-9])mma(?![A-Za-z0-9])", case_lines))
 
 
 if __name__ == "__main__":
