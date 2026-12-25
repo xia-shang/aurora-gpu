@@ -5154,10 +5154,30 @@ bool test_array(Ctx& ctx, const char* out_path) {
         expect_image_fail("multisampled array", k2D, 2,
                           VK_SAMPLE_COUNT_4_BIT, 0, base_usage,
                           VK_FORMAT_R8G8B8A8_UNORM);
-        expect_image_fail("array colour attachment", k2D, 2,
-                          VK_SAMPLE_COUNT_1_BIT, 0,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                          VK_FORMAT_R8G8B8A8_UNORM);
+        // 2D array images may declare colour/depth attachment usage at
+        // creation time (CTS object-management image_2d); layered render
+        // targets still reject arrayLayers != 1 at framebuffer/dynamic
+        // rendering time.
+        {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = k2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 2;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r =
+                vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(r == VK_SUCCESS,
+                   "array colour attachment usage is allowed at image create");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+        }
         expect_image_fail("array storage usage", k2D, 2,
                           VK_SAMPLE_COUNT_1_BIT, 0,
                           VK_IMAGE_USAGE_STORAGE_BIT,
