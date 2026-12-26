@@ -48,7 +48,7 @@ duplicate live roadmap/status snapshots across other documents.
   **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and Verilator 911.781 s (final merged build);
   exact smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence
   is in `docs/06` §22-§51. Local ignored dEQP 1.3.9.2 compatibility runs pass the
-  tracked host subset **691/691** (expanded API/object/copy/blit, entry points,
+  tracked host subset **791/791** (expanded API/object/copy/blit, entry points,
   image/render-pass/format/D16/RGBA32F/BGRA8 breadth, descriptor indexing,
   RowMajor BDA, draw/raster/culling/scissor, dynamic rendering/state,
   sync/timeline/event/query, compute/SSBO, limits/features, graphics UBO and
@@ -267,7 +267,7 @@ architecture reference, not a second roadmap.
 
 ### 6.3 Backlog (0 local board items; future work in GitHub Issues)
 
-No open local board backlog items remain. The bounded CTS closure (host 691/691
+No open local board backlog items remain. The bounded CTS closure (host 791/791
 including expanded API/copy/sync/compute, entry-point, dynamic-state, render-pass, format/image, BDA and graphics breadth; fast RTL sim 21/21; `cts_deqp_api` PASS) is
 recorded in `docs/06` §22-§39; the explicitly deferred residual gap (full 256x256
 graphics-draw CTS on the default `-O0` RTL simulator, validation-layer-clean
