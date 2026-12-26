@@ -190,12 +190,12 @@ are `geometry_staging_host` and `geometry_staging_rtl`.
 |---|---|---|
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
-| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend and the bounded RTL SimBackend path), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
+| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend and the bounded RTL SimBackend path), linear 1D and 2D images (1D: sampled/transfer and single-layer RGBA8/BGRA8/sRGB colour attachments, shadow formats, mips/layers; 2D: RGBA8 colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded fixed/runtime descriptor arrays**, **non-zero dynamic buffer offsets**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state plus bounded dynamic viewport/scissor/count forms, line width, cull/front-face, depth test/write/compare/bounds/bias, stencil test/op/masks/reference, primitive topology/restart and vertex binding stride, combined image samplers); **indirect draw/indexed draw/dispatch, bounded indirect-count and `VK_EXT_multi_draw` host arrays** | Full subset below |
 | Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; fixed-pattern 4×/8× MSAA (1..4 colour targets in RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 with RGBA16 at target 0, shared depth, per-attachment resolves); depth/stencil resolve attachments with bounded `VkResolveMode` modes; dynamic rendering (`VkRenderingInfo`, 1–4 colour + optional D32/D24S8/D32S8 depth with optional all-or-none AVERAGE colour resolves and bounded depth/stencil resolve, per-attachment load/store/clear, 4×/8× MSAA MRT, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | partial/unmatched resolves, subpasses, quads/lines |
 | Textures / samplers | **G6 software + RTL TMU increments 1–12 (G6.6b–s):** sampled 2D images, bounded 2D arrays (up to 64 layers) and bounded cube/cube-array images (6 faces per cube up to 60 face layers) (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR all 14 standard 2D footprints 4x4..12x12 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, constant Lod 0/Grad to `TEX`/`TEX.GRAD` and nonzero/dynamic Lod to `TXL`, and `OpImageFetch` to `TLD`. Integer `usampler2D`/`usampler2DArray`/`usamplerCube[Array]`/`isampler2D[Array]` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. G6.6j adds `sampler2DArray`/`usampler2DArray`/`isampler2DArray`/`sampler2DArrayShadow`, vec3/ivec3/vec4 coordinates and layer selection; G6.6k adds `samplerCube`/`samplerCubeArray` (+ integer/shadow variants) with vec3/vec4 direction coordinates, exact fixed-point face selection (`+X,-X,+Y,-Y,+Z,-Z`, signed sc/tc, Q16.16 S/T), cube layer `face + cubeIndex*6`, tightly packed layer-major mip layouts, seamless cross-face filtering within a cube (G6.6n) and deterministic code-3 faults for zero directions/out-of-range cube indices. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, the TMU selects the mip, G6.6o forms the derivative covariance for rotated elliptical anisotropy (major-eigenvector taps, minor-axis LOD, bounded 1/2/4/8-tap budget) and supports implicit-LOD cube/cube-array shadow compare through `TEX.CUBE`; G6.6l adds bounded 3D volumes (depth 1..256, z-slice mips, trilinear U/V/W) and G6.6p extends the bounded anisotropy contract to volumes (U/V/W footprint, capped UV×W sub-samples) and shadow-compare anisotropy on 2D/array/cube/cube-array/volume depth formats; G6.6s adds an opt-in 2/4-slice texture requester front-end over the shared sampler/cache (default one-TMU behavior unchanged) and G6.6q.3 adds an opt-in bounded shared read-only L0 texture line cache over shared L1T (`AURORA_SHARED_L0T=1`, `L0T_SHARED_*` window); G6.9g/rptmux adds additive internal ASTC HDR RGBA16F descriptor IDs `64..77` (2D) and `78..91` (2D-slice volumes, nearest-only exact half→float32 TEX/TLD, no Vulkan format token) and an opt-in physical 4-TMU/SM profile (`AURORA_PHYS_TMU=4`, four independent samplers/private caches + round-robin memory arbiter) | R8/RG8 integer formats, anisotropy above 8 taps, 3D/multisample-array images, Vulkan ASTC RGBA16F/HDR `VkFormat` imports, true 3D ASTC block footprints, BC6H/BC7, compressed 3D volumes, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| Query pools | Timestamp, occlusion and pipeline-statistics pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; pipeline-statistics pools count IA/VS/FS/ROP invariants on host and through the RTL `PipelineStats` hardware counters; core `inheritedQueries` is advertised and secondary command buffers may record query/timestamp commands, extend inherited primary occlusion/pipeline-statistics coverage over render-pass/dynamic-rendering spans per spec scope, and execute direct `vkCmdDispatch` in non-rendering secondaries; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating) is implemented on host and RTL. See §5.5 and §5.6 | 64-bit/compare-op conditional predicates, inherited/secondary conditional rendering, indirect compute dispatch in secondaries |
+| Query pools | Timestamp, occlusion and pipeline-statistics pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; pipeline-statistics pools count IA/VS/FS/ROP invariants on host and through the RTL `PipelineStats` hardware counters; core `inheritedQueries` is advertised and secondary command buffers may record query/timestamp commands, extend inherited primary occlusion/pipeline-statistics coverage over render-pass/dynamic-rendering spans per spec scope, and execute direct `vkCmdDispatch` in non-rendering secondaries; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating, render-pass/dynamic-rendering/non-rendering secondary-local regions and `inheritedConditionalRendering`) is implemented on host and RTL. See §5.5 and §5.6 | 64-bit/compare-op conditional predicates, indirect compute dispatch in secondaries |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, **scalar 64-bit integer ops/builtins/conversions and i64<->f32** (`shaderInt64`, including bitfield/reverse/count, carry/borrow/extended multiply, rotates and 64-bit push constants), **read-only uniform buffer blocks** (std140/std430, dynamic offsets, robust guards), **8/16-bit storage push constants**, **wave32 subgroup `GroupNonUniform` vote/ballot/shuffle/quad/reduction/scan + 8/16-bit extended result types and subgroup builtins**, **bounded scalar 32/64-bit integer/boolean `OpSpecConstantOp` default folding**, seventeen bounded storage-image formats (RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, RGBA16F/UINT/SINT, and R8/R16/RG16 UINT/SINT/SFLOAT) with `OpImageRead`/`OpImageWrite`/`OpImageQuerySize`, R32_UINT and R32_SINT `OpImageTexelPointer` and bounded `ADD/SUB/MIN/MAX/AND/OR/XOR/EXCH/CAS` image atomics, **generic `PhysicalStorageBuffer` pointer graphs (`OpConvertUToPtr`/`OpConvertPtrToU`/`OpBitcast`, `OpPtrAccessChain`/`OpInBoundsPtrAccessChain`, pointer compare/diff/phi, traffic through `PhysicalStorageBuffer` and scalar/vector 16-byte-aligned accesses, plus physical atomics on RefBackend and RTL SimBackend)**, **dynamic storage-buffer and fixed/runtime sampled/storage-image descriptor-array indexing, non-zero dynamic buffer descriptor offsets, robust/null buffer guards, and robustBufferAccess2/robustImageAccess2 scalarised 128-bit/OOB guards**; vertex/fragment staging subset (scalar 64-bit arithmetic with 32-bit stage I/O); `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops); 64-bit stage I/O and `Float64` rejected |
 | CTS | Not started | No conformance claim |
 
@@ -1199,14 +1199,18 @@ always a 32-bit word: nonzero runs, zero skips, and the inverted bit flips the
 decision; there is no 64-bit predicate, compare operator or predicate-word
 change mid-region (the condition is sampled when the begin command executes).
 `vkCmdEndConditionalRenderingEXT` ends the region. Both commands are supported
-inside or outside render passes and dynamic rendering, but a condition cannot
-span either boundary (begin/end render pass/dynamic rendering are rejected
-while it is active), cannot be nested, and cannot be left open at
-`vkEndCommandBuffer` or ended without a begin; conditional rendering commands inside a secondary command buffer remain
-outside the subset, while dynamic-rendering secondary command buffers inherit
-`VkCommandBufferInheritanceConditionalRenderingInfoEXT` matching the active
-primary conditional region with strict mismatch rejection; render-pass and
-other draw-only secondary command buffers remain under §6.
+inside or outside render passes and dynamic rendering, and also in render-pass,
+dynamic-rendering and non-rendering secondary command buffers (self-contained
+secondary-local regions execute through the same backend begin/end path and
+map to CP `COND_BEGIN`/`COND_END`). A condition cannot span a render-pass or
+dynamic-rendering boundary (begin/end render pass/dynamic rendering are
+rejected while it is active), cannot be nested, and cannot be left open at
+`vkEndCommandBuffer` or ended without a begin. `VkCommandBufferInheritanceConditionalRenderingInfoEXT`
+with `conditionalRenderingEnable` permits executing the secondary both inside
+and outside an active primary conditional region; `VK_FALSE`/absent rejects
+execution while a primary region is active. Execute-time prevalidation rejects
+inheritance mismatch, destroyed/re-recorded secondaries and nested or
+unpaired local regions atomically across a secondary list.
 
 While the predicate disables execution, the ICD skips all work commands:
 draws (direct/indirect/indexed), compute dispatches (direct/indirect), buffer
@@ -1238,10 +1242,20 @@ gating with both nonzero and zero counts, conditional compute dispatch and
 the record validation matrix (`conditional_host`, `conditional_rtl`).
 
 Remaining conditional gaps: only the 32-bit EXT predicate form (no future
-64-bit/compare-op extensions), no conditional secondary command-buffer
-inheritance, no conditional render-pass begin/end commands (boundaries are
-forbidden), and
-pending replay/render-pass recording validation beyond the bounded checks.
+64-bit/compare-op extensions); boundaries remain forbidden; non-local
+inheritance of an active primary region with mismatched fields is rejected.
+
+Bounded core 1D images/views are implemented on host RefBackend and RTL
+SimBackend (`docs/06` §45): `VK_IMAGE_TYPE_1D` linear 4096×1×1 images with
+width-halving mips, 1..64 layers and `VK_IMAGE_VIEW_TYPE_1D`/`1D_ARRAY`
+subset views in RGBA8/BGRA8 UNORM/SRGB/UINT/SINT plus R8/R16/D16/D32 shadow
+formats, sampled/transfer usage and single-layer RGBA8/BGRA8/sRGB colour
+attachments. The SPIR-V compiler accepts `OpTypeImage` `1D`/`1DArray`,
+`sampler1D`/`sampler1DArray`, 1D gradients and shadow/integer fetch and maps
+them onto the existing height-1 2D TMU descriptor/TEX/TLD/TEX.GRAD/TXL ABI
+with `V=0` fixed. 1D blit/resolve, storage images, MSAA, depth attachments,
+compressed/numeric/narrow/storage-only formats, cube/2D-array create flags and
+arrayed 1D colour attachments remain loud rejections.
 
 ### 5.7 Subgroup operations (G5 general-compute increment)
 
@@ -1312,20 +1326,26 @@ matrix.  Exact results are in [`06-verification.md`](06-verification.md).
 ### 5.9 Bounded dynamic state, multi-draw and query breadth (G5 S6.5)
 
 **Dynamic state.** `VkPipelineDynamicStateCreateInfo` accepts the bounded
-core subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
+core plus `VK_EXT_extended_dynamic_state`/`VK_EXT_extended_dynamic_state2`
+subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
 `VIEWPORT_WITH_COUNT`, `SCISSOR_WITH_COUNT`, `CULL_MODE`, `FRONT_FACE`,
 `DEPTH_TEST_ENABLE`, `DEPTH_WRITE_ENABLE`, `DEPTH_COMPARE_OP`,
 `DEPTH_BOUNDS_TEST_ENABLE`, `DEPTH_BOUNDS`, `DEPTH_BIAS_ENABLE`,
 `DEPTH_BIAS`, `STENCIL_TEST_ENABLE`, `STENCIL_OP`,
 `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`,
-`PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE` and
-`VERTEX_INPUT_BINDING_STRIDE`.  Static viewport/scissor state may be omitted
-for states declared dynamic; every other dynamic state (for example
-`BLEND_CONSTANTS`, extended-dynamic-state3 colour-write/blend-enable/sample-
-mask forms, rasterizer discard, depth-clamp extension, patch-control points
-or non-stride vertex-input layout forms) is rejected at pipeline creation with
-`VK_ERROR_FEATURE_NOT_PRESENT` and a loud diagnostic.  Duplicate or conflated
-entries (`VIEWPORT` with `VIEWPORT_WITH_COUNT`, repeated enums) are rejected.
+`PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE`,
+`VERTEX_INPUT_BINDING_STRIDE`, `DEPTH_CLAMP_ENABLE`, `POLYGON_MODE`,
+`RASTERIZER_DISCARD_ENABLE`, `LOGIC_OP` and `PATCH_CONTROL_POINTS` (feature
+query truthfully reports `extendedDynamicState=TRUE`,
+`extendedDynamicState2=TRUE`, `extendedDynamicState2LogicOp=TRUE`,
+`extendedDynamicState2PatchControlPoints=FALSE`; patch-control-points
+pipelines/setters reject loudly without tessellation/geometry stages).
+Static viewport/scissor state may be omitted for states declared dynamic; every
+other dynamic state (for example `BLEND_CONSTANTS`, EDS3 colour-write/blend-
+enable/sample-mask forms or non-stride vertex-input layout forms) is rejected
+at pipeline creation with `VK_ERROR_FEATURE_NOT_PRESENT` and a loud
+diagnostic.  Duplicate or conflated entries (`VIEWPORT` with
+`VIEWPORT_WITH_COUNT`, repeated enums) are rejected.
 The commands `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdSetLineWidth`,
 `vkCmdSetViewportWithCount`, `vkCmdSetScissorWithCount`, `vkCmdSetCullMode`,
 `vkCmdSetFrontFace`, `vkCmdSetDepthTestEnable`, `vkCmdSetDepthWriteEnable`,
@@ -1772,10 +1792,11 @@ CPU model.
    timestamp and bounded occlusion query pools plus dynamic rendering and
    `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, conditional
    draw/dispatch, occlusion-query-result gating) are implemented on host and
-   RTL. Pipeline-statistics queries, 64-bit/compare-op conditional forms,
-   secondary conditional inheritance, `vkCmdWriteTimestamp2` and
-   `vkCmdWaitEvents2` remain open; render-pass and dynamic-rendering draw-only
-   secondary command buffers are implemented in §6.
+   RTL. Pipeline-statistics queries, secondary conditional rendering/inheritance,
+   `vkCmdWriteTimestamp2`, `vkCmdPipelineBarrier2`, `vkCmdSetEvent2`/
+   `vkCmdWaitEvents2`/`vkCmdResetEvent2` and render-pass/dynamic-rendering
+   secondary command buffers are implemented; 64-bit/compare-op conditional
+   forms remain open.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
    deliverable**; results will be published per subset.

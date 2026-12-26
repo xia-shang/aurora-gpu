@@ -41,13 +41,13 @@ duplicate live roadmap/status snapshots across other documents.
 - **Board:** Backlog 0 / Ready 0 / In progress 0 / Review 0 / Done 142
   (batch 14 seven tasks, batch 15 eleven tasks and the CTS closure task
   archived Done; no open backlog items remain).
-- **Verification snapshot:** Python **1,317 tests / 5 skipped** (non-legacy
-  release-gate denominator **1,288** PASS); configured Vulkan CTest **299 rows /
-  177 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **111
+- **Verification snapshot:** Python **1,326 tests / 5 skipped** (non-legacy
+  release-gate denominator **1,297** PASS); configured Vulkan CTest **303 rows /
+  179 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **111
   rows: 107 PASS + 4 SKIP**; fresh unified default RTL build rc=0 with ABI
   **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and Verilator 640.703 s (narrow-colour default build);
   exact smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence
-  is in `docs/06` §22-§39. Local ignored dEQP 1.3.9.2 compatibility runs pass the
+  is in `docs/06` §22-§45. Local ignored dEQP 1.3.9.2 compatibility runs pass the
   tracked host subset **692/692** (expanded API/object/copy/blit, entry points,
   image/render-pass/format/D16/RGBA32F/BGRA8 breadth, descriptor indexing,
   RowMajor BDA, draw/raster/culling/scissor, dynamic rendering/state,
