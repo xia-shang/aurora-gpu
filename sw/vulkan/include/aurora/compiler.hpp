@@ -361,6 +361,10 @@ struct GraphicsInfo {
     // Shader reads BuiltIn ViewIndex or Layer (SPV_KHR_multiview); Vulkan
     // requires the device multiview feature to be enabled.
     bool uses_view_index = false;
+    // Vertex shader reads Vulkan 1.1 shaderDrawParameters BuiltIns
+    // (BaseVertex, BaseInstance and/or DrawIndex).  The device must enable
+    // the shaderDrawParameters feature; the ICD fills the launch constants.
+    bool uses_shader_draw_parameters = false;
 };
 
 struct CompileResult {

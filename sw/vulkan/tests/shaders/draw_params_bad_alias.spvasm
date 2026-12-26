@@ -1,0 +1,17 @@
+; Negative SPIR-V: BaseVertex aliased with a Location decoration.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %bv
+               OpDecorate %bv BuiltIn BaseVertex
+               OpDecorate %bv Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %bv = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bv
+               OpReturn
+               OpFunctionEnd

@@ -333,6 +333,9 @@ enum SpvBuiltIn : uint32_t {
     BuiltInHelperInvocation = 23,
     BuiltInVertexIndex = 42,
     BuiltInInstanceIndex = 43,
+    BuiltInBaseVertex = 4424,
+    BuiltInBaseInstance = 4425,
+    BuiltInDrawIndex = 4426,
     BuiltInViewIndex = 4440,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupSize = 25,
@@ -850,6 +853,8 @@ public:
             r.graphics.has_viewport_index = vertex_viewport_index_output_;
             r.graphics.viewport_index_offset =
                 vertex_viewport_index_output_ ? viewport_index_offset_ : 0u;
+            r.graphics.uses_shader_draw_parameters =
+                uses_shader_draw_parameters_;
             r.graphics.has_dual_source = fragment_dual_source_output_;
             r.graphics.dual_source_offset = dual_source_offset_;
             r.graphics.push_constant_bytes = push_bytes_;
@@ -911,6 +916,8 @@ private:
         switch (op) {
             case OpCapability: {
                 if (a.empty()) return fail(error, "malformed OpCapability");
+                if (a[0] == 4427)  // DrawParameters (SPV_KHR_shader_draw_parameters)
+                    has_draw_parameters_cap_ = true;
                 if (a[0] == 6)
                     return fail(error,
                                 "SPIR-V capability Kernel is not supported by "
@@ -2830,6 +2837,14 @@ private:
         // BuiltIn PrimitiveId is a standalone fragment-stage Input variable.
         // Reject malformed declarations (non-variable targets, output/other
         // storage classes, struct members) before per-variable preparation.
+        // The Vulkan 1.1 shaderDrawParameters builtins are standalone vertex
+        // Input variables and must not appear on outputs or struct members.
+        auto draw_parameter_builtin_name = [](uint32_t b) -> const char* {
+            if (b == BuiltInBaseVertex) return "BaseVertex";
+            if (b == BuiltInBaseInstance) return "BaseInstance";
+            if (b == BuiltInDrawIndex) return "DrawIndex";
+            return nullptr;
+        };
         for (const auto& kv : decorations_) {
             const Decoration& d = kv.second;
             if (d.has_builtin && d.builtin == BuiltInPrimitiveId) {
@@ -2844,11 +2859,34 @@ private:
                                 "(only the fragment shader input is "
                                 "supported)");
             }
+            if (d.has_builtin) {
+                const char* name = draw_parameter_builtin_name(d.builtin);
+                if (name) {
+                    auto vit = variables_.find(kv.first);
+                    if (vit == variables_.end())
+                        return fail(error,
+                                    std::string(name) +
+                                        " BuiltIn decoration must target a "
+                                        "Input variable");
+                    if (vit->second.storage != StorageInput)
+                        return fail(error,
+                                    std::string(name) +
+                                        " must be an Input variable "
+                                        "(the vertex-stage builtin is an "
+                                        "input, not an output)");
+                }
+            }
             for (const auto& mb : d.member_builtins) {
                 if (mb.second == BuiltInPrimitiveId)
                     return fail(error,
                                 "PrimitiveId must be a standalone Input "
                                 "variable, not a struct member");
+                const char* name = draw_parameter_builtin_name(mb.second);
+                if (name)
+                    return fail(error,
+                                std::string(name) +
+                                    " must be a standalone Input variable, "
+                                    "not a struct member");
             }
         }
         // Resolve OpTypeArray lengths first (needed by size_bytes).
@@ -4094,6 +4132,58 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInBaseVertex ||
+                builtin == BuiltInBaseInstance ||
+                builtin == BuiltInDrawIndex) {
+                const char* bname =
+                    builtin == BuiltInBaseVertex
+                        ? "BaseVertex"
+                        : (builtin == BuiltInBaseInstance ? "BaseInstance"
+                                                          : "DrawIndex");
+                if (!has_draw_parameters_cap_)
+                    return fail(error,
+                                std::string(bname) +
+                                    " requires the SPIR-V DrawParameters "
+                                    "capability "
+                                    "(SPV_KHR_shader_draw_parameters)");
+                if (exec_model_ != ExecutionModelVertex)
+                    return fail(error,
+                                std::string(bname) +
+                                    " is a vertex-stage builtin (fragment, "
+                                    "compute and pre-rasterization stages are "
+                                    "unsupported)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
+                    !pt->is_signed)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must be a signed 32-bit scalar integer");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must not carry a Location/Index "
+                                    "decoration (a builtin cannot alias a "
+                                    "location)");
+                if (dec->has_flat || dec->has_noperspective ||
+                    dec->has_centroid || dec->has_sample)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must not carry an interpolation "
+                                    "qualifier");
+                bool& declared =
+                    builtin == BuiltInBaseVertex
+                        ? declared_base_vertex_
+                        : (builtin == BuiltInBaseInstance
+                               ? declared_base_instance_
+                               : declared_draw_index_);
+                if (declared)
+                    return fail(error,
+                                "multiple vertex " + std::string(bname) +
+                                    " declarations are not supported");
+                declared = true;
+                input_builtins_[id] = builtin;
+                uses_shader_draw_parameters_ = true;
+                return true;
+            }
             if (builtin == BuiltInPrimitiveId) {
                 if (exec_model_ != ExecutionModelFragment)
                     return fail(error,
@@ -4307,6 +4397,20 @@ private:
                         const std::string& label, std::string* error) {
         (void)v;
         if (dec && dec->has_builtin) {
+            if (dec->builtin == BuiltInBaseVertex ||
+                dec->builtin == BuiltInBaseInstance ||
+                dec->builtin == BuiltInDrawIndex) {
+                const char* bname =
+                    dec->builtin == BuiltInBaseVertex
+                        ? "BaseVertex"
+                        : (dec->builtin == BuiltInBaseInstance
+                               ? "BaseInstance"
+                               : "DrawIndex");
+                return fail(error,
+                            std::string(bname) +
+                                " is a vertex-stage input builtin and "
+                                "cannot be an output");
+            }
             if (dec->builtin == BuiltInFragDepth) {
                 if (exec_model_ != ExecutionModelFragment)
                     return fail(error,
@@ -4840,6 +4944,9 @@ private:
                  "declare i32 @aurora.graphics_invocation_count()",
                  "declare i32 @aurora.vertex_index()",
                  "declare i32 @aurora.instance_index()",
+                 "declare i32 @aurora.base_vertex()",
+                 "declare i32 @aurora.base_instance()",
+                 "declare i32 @aurora.draw_index()",
                  "declare i32 @aurora.view_index()",
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
@@ -7204,6 +7311,21 @@ private:
                     return fail(error, "InstanceIndex is scalar");
                 *fn = "aurora.instance_index";
                 return true;
+            case BuiltInBaseVertex:
+                if (component != 0)
+                    return fail(error, "BaseVertex is scalar");
+                *fn = "aurora.base_vertex";
+                return true;
+            case BuiltInBaseInstance:
+                if (component != 0)
+                    return fail(error, "BaseInstance is scalar");
+                *fn = "aurora.base_instance";
+                return true;
+            case BuiltInDrawIndex:
+                if (component != 0)
+                    return fail(error, "DrawIndex is scalar");
+                *fn = "aurora.draw_index";
+                return true;
             case BuiltInViewIndex:
             case BuiltInLayer:
                 if (component != 0)
@@ -8655,6 +8777,30 @@ private:
                     return true;
                 }
                 return fail(error, "subgroup mask builtin must load as uvec4");
+            }
+            if (p.builtin == BuiltInBaseVertex ||
+                p.builtin == BuiltInBaseInstance ||
+                p.builtin == BuiltInDrawIndex) {
+                const char* bname =
+                    p.builtin == BuiltInBaseVertex
+                        ? "BaseVertex"
+                        : (p.builtin == BuiltInBaseInstance ? "BaseInstance"
+                                                            : "DrawIndex");
+                if (rt->kind != Type::Int || rt->width != 32 ||
+                    !rt->is_signed)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must load as a signed 32-bit integer");
+                if (p.component != 0)
+                    return fail(error,
+                                std::string(bname) + " is a scalar builtin");
+                std::string fn;
+                if (!builtin_fn(p.builtin, 0, &fn, error)) return false;
+                Emitted e;
+                if (!emit_temp("i32", "call i32 @" + fn + "()", false, &e))
+                    return false;
+                values_[result_id] = e;
+                return true;
             }
             if (p.builtin == BuiltInPrimitiveId) {
                 if (rt->kind != Type::Int || rt->width != 32 ||
@@ -17016,6 +17162,11 @@ private:
     bool has_storage_side_effects_ = false;
     uint32_t depth_relation_ = 0;
     bool uses_view_index_ = false;
+    bool has_draw_parameters_cap_ = false;
+    bool uses_shader_draw_parameters_ = false;
+    bool declared_base_vertex_ = false;
+    bool declared_base_instance_ = false;
+    bool declared_draw_index_ = false;
     bool has_cache_policy_ = false;
     uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;

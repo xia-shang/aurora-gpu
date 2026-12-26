@@ -222,6 +222,15 @@ constexpr uint32_t GRAPHICS_VERTEX_INDEX_BASE = GRAPHICS_ABI + 0x24; // u32
 // fragment gl_Layer input, which equals the selected layer) lower to a single
 // LDC with no per-fragment staging overhead.
 constexpr uint32_t GRAPHICS_VIEW_INDEX = GRAPHICS_ABI + 0x28; // u32
+// Core Vulkan 1.1 shaderDrawParameters vertex-stage BuiltIns, filled per draw
+// launch from the actual draw arguments: gl_BaseVertex (firstVertex for a
+// non-indexed draw, vertexOffset for an indexed draw), gl_BaseInstance
+// (firstInstance) and gl_DrawIndex (zero-based draw index inside an indirect
+// or multi-draw command, zero for a direct draw).  Both backends execute the
+// identical LDC path from the constant bank.
+constexpr uint32_t GRAPHICS_BASE_VERTEX = GRAPHICS_ABI + 0x2c;   // u32
+constexpr uint32_t GRAPHICS_BASE_INSTANCE = GRAPHICS_ABI + 0x30; // u32
+constexpr uint32_t GRAPHICS_DRAW_INDEX = GRAPHICS_ABI + 0x34;    // u32
 
 // Sampled-image descriptor (class-5 TEX/TLD), filled by the ICD from a
 // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER / SAMPLED_IMAGE binding.  The

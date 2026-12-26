@@ -1162,6 +1162,9 @@ struct Cmd {
     // recorded no-op and is never submitted to the backend.
     uint32_t instance_count = 1;
     uint32_t first_instance = 0;
+    // Zero-based draw index for gl_DrawIndex: zero for direct draws, the
+    // command index within an indirect or multi-draw call otherwise.
+    uint32_t draw_index = 0;
 
     // G6.1b indexed draw state captured at record time.
     bool indexed = false;
@@ -1791,6 +1794,10 @@ struct VkDevice_T {
     // the extension exposes both ViewportIndex and Layer outputs and Layer is
     // not implemented (CTS feature/extension consistency requires both bits).
     bool shader_output_viewport_index = false;
+    // Core Vulkan 1.1 shaderDrawParameters (promoted
+    // VK_KHR_shader_draw_parameters): gl_BaseVertex/gl_BaseInstance/
+    // gl_DrawIndex vertex inputs.
+    bool shader_draw_parameters = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
     bool depth_bias_clamp = false;
@@ -4472,6 +4479,9 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_EXT_shader_demote_to_helper_invocation", 1},
     {"VK_KHR_shader_terminate_invocation", 1},
     {"VK_KHR_zero_initialize_workgroup_memory", 1},
+    // Promoted Vulkan 1.1 shaderDrawParameters: vertex-stage BaseVertex,
+    // BaseInstance and DrawIndex inputs on host and RTL.
+    {"VK_KHR_shader_draw_parameters", 1},
 };
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
@@ -7817,6 +7827,9 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
             d.instance_count = a.instanceCount;
             d.first_instance = a.firstInstance;
         }
+        // gl_DrawIndex is the original command index in the indirect array,
+        // even when earlier zero-instance/zero-index commands were skipped.
+        d.draw_index = i;
         draws->push_back(std::move(d));
     }
     return VK_SUCCESS;
@@ -9552,7 +9565,10 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 uint32_t stats_kind = 0,
                                 uint32_t live_invocations = 0,
                                 uint32_t vertex_index_base = 0,
-                                uint32_t view_index = 0) {
+                                uint32_t view_index = 0,
+                                uint32_t base_vertex = 0,
+                                uint32_t base_instance = 0,
+                                uint32_t draw_index = 0) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
     kernel.pipeline_stats_addr = stats_addr;
@@ -9581,6 +9597,9 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
             live_invocations ? live_invocations : invocations);
     put_u32(aurora::abi::GRAPHICS_VERTEX_INDEX_BASE, vertex_index_base);
     put_u32(aurora::abi::GRAPHICS_VIEW_INDEX, view_index);
+    put_u32(aurora::abi::GRAPHICS_BASE_VERTEX, base_vertex);
+    put_u32(aurora::abi::GRAPHICS_BASE_INSTANCE, base_instance);
+    put_u32(aurora::abi::GRAPHICS_DRAW_INDEX, draw_index);
     if (push && push_bytes) {
         if (push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES)
             push_bytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
@@ -11371,7 +11390,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                        instance_vout_bytes,
             out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
             error, cmd.first_instance + inst, stats_addr, stats_mask, 0,
-            vcount, din.fetch_first, cmd.view_index);
+            vcount, din.fetch_first, cmd.view_index,
+            cmd.indexed ? static_cast<uint32_t>(cmd.vertex_offset)
+                        : cmd.first_vertex,
+            cmd.first_instance, cmd.draw_index);
         if (vr != VK_SUCCESS) return vr;
     }
     if (p->graphics.rasterizer_discard) return VK_SUCCESS;
@@ -13791,7 +13813,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             vout.base + static_cast<uint64_t>(inst) * instance_vout_bytes,
             out_stride, cmd.push, p->layout ? p->layout->push_size : 0, error,
             cmd.first_instance + inst, 0, 0, 0, vcount, din.fetch_first,
-            cmd.view_index);
+            cmd.view_index,
+            cmd.indexed ? static_cast<uint32_t>(cmd.vertex_offset)
+                        : cmd.first_vertex,
+            cmd.first_instance, cmd.draw_index);
         if (vr != VK_SUCCESS) return vr;
     }
     // rasterizerDiscardEnable discards every primitive after vertex
@@ -18639,6 +18664,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // Bounded VK_KHR_variable_pointers / core Vulkan 1.1 feature.
                 f->variablePointersStorageBuffer = VK_TRUE;
                 f->variablePointers = VK_TRUE;
+                f->shaderDrawParameters = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
@@ -19047,6 +19073,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                f->shaderDrawParameters = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
@@ -20170,6 +20197,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool mirror_clamp_ext_enabled = false;
     bool external_memory_ext_enabled = false;
     bool external_memory_fd_ext_enabled = false;
+    bool shader_draw_parameters_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -20183,6 +20211,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             external_memory_ext_enabled = true;
         if (std::strcmp(name, "VK_KHR_external_memory_fd") == 0)
             external_memory_fd_ext_enabled = true;
+        if (std::strcmp(name, "VK_KHR_shader_draw_parameters") == 0)
+            shader_draw_parameters_ext_enabled = true;
     }
     const bool core_1_1_instance =
         phys_dev->instance_api_version >= VK_API_VERSION_1_1;
@@ -20311,6 +20341,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool logic_op_enabled = false;
     bool multi_viewport_enabled = false;
     bool shader_output_viewport_index_requested = false;
+    bool shader_draw_parameters_requested = false;
+    bool v11_feature_struct_present = false;
+    bool v11_shader_draw_parameters = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.depthClamp == VK_TRUE) depth_clamp_enabled = true;
         if (f.depthBiasClamp == VK_TRUE) depth_bias_clamp_enabled = true;
@@ -20439,6 +20472,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan11Features*>(s);
+                v11_feature_struct_present = true;
                 VkPhysicalDeviceVulkan11Features allowed{};
                 allowed.storageBuffer16BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
@@ -20460,6 +20494,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->variablePointers) {
                     variable_pointers_requested = true;
                     variable_pointers_storage_buffer_requested = true;
+                }
+                allowed.shaderDrawParameters = VK_TRUE;
+                if (f->shaderDrawParameters != VK_FALSE &&
+                    f->shaderDrawParameters != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: shaderDrawParameters must be a "
+                              "boolean value");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->shaderDrawParameters) {
+                    shader_draw_parameters_requested = true;
+                    v11_shader_draw_parameters = true;
                 }
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
@@ -20820,11 +20865,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
-                if (nonzero(&f->shaderDrawParameters,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderDrawParametersFeatures, shaderDrawParameters))) {
-                    ICD_ERROR("vkCreateDevice: shaderDrawParameters is not supported");
+                if (f->shaderDrawParameters != VK_FALSE &&
+                    f->shaderDrawParameters != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: shaderDrawParameters must be a "
+                              "boolean value");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (f->shaderDrawParameters)
+                    shader_draw_parameters_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
@@ -21240,6 +21288,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "requires the Vulkan 1.1 protectedMemory feature");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (shader_draw_parameters_ext_enabled && v11_feature_struct_present &&
+        !v11_shader_draw_parameters) {
+        ICD_ERROR("vkCreateDevice: VK_KHR_shader_draw_parameters with "
+                  "VkPhysicalDeviceVulkan11Features requires "
+                  "shaderDrawParameters = VK_TRUE");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkDevice_T* dev = new_obj<VkDevice_T>();
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
@@ -21317,6 +21372,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->external_memory =
         core_1_1_instance || external_memory_ext_enabled;
     dev->external_memory_fd = external_memory_fd_ext_enabled;
+    dev->shader_draw_parameters =
+        shader_draw_parameters_requested ||
+        shader_draw_parameters_ext_enabled;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -30440,6 +30498,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if ((vcr.graphics.uses_shader_draw_parameters ||
+             (has_fragment && fcr.graphics.uses_shader_draw_parameters)) &&
+            !d->shader_draw_parameters) {
+            ICD_ERROR("vkCreateGraphicsPipelines: shader reads "
+                      "gl_BaseVertex/gl_BaseInstance/gl_DrawIndex but the "
+                      "shaderDrawParameters feature is not enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         if (fcr.graphics.has_dual_source && !d->dual_src_blend) {
             ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment output "
                       "(Location 0, Index 1) requires the dualSrcBlend feature");
@@ -37648,8 +37715,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(
                         static_cast<size_t>(i) * stride,
                     sizeof info);
         if (info.vertexCount == 0) continue;
+        const size_t before = commandBuffer->cmds.size();
         vkCmdDraw(commandBuffer, info.vertexCount, instanceCount,
                   info.firstVertex, firstInstance);
+        if (commandBuffer->cmds.size() > before)
+            commandBuffer->cmds.back().draw_index = i;
     }
 }
 
@@ -37682,8 +37752,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiIndexedEXT(
         if (info.indexCount == 0) continue;
         const int32_t voff =
             pVertexOffset ? pVertexOffset[i] : info.vertexOffset;
+        const size_t before = commandBuffer->cmds.size();
         vkCmdDrawIndexed(commandBuffer, info.indexCount, instanceCount,
                          info.firstIndex, voff, firstInstance);
+        if (commandBuffer->cmds.size() > before)
+            commandBuffer->cmds.back().draw_index = i;
     }
 }
 

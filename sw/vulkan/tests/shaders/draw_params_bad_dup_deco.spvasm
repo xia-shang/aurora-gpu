@@ -1,0 +1,17 @@
+; Negative SPIR-V: duplicate BuiltIn decoration on a draw-parameter input.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %bv
+               OpDecorate %bv BuiltIn BaseVertex
+               OpDecorate %bv BuiltIn BaseVertex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %bv = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bv
+               OpReturn
+               OpFunctionEnd

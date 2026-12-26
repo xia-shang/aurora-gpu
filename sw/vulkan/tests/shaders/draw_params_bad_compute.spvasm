@@ -1,0 +1,17 @@
+; Negative SPIR-V: BaseInstance input declared in a compute shader.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %bi
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %bi BuiltIn BaseInstance
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %bi = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bi
+               OpReturn
+               OpFunctionEnd

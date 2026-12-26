@@ -1,0 +1,19 @@
+; Negative SPIR-V: two separate vertex BaseVertex input variables.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %a %b
+               OpDecorate %a BuiltIn BaseVertex
+               OpDecorate %b BuiltIn BaseVertex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+          %a = OpVariable %_ptr_In_int Input
+          %b = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %va = OpLoad %int %a
+         %vb = OpLoad %int %b
+               OpReturn
+               OpFunctionEnd

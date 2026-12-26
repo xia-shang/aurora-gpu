@@ -1,0 +1,17 @@
+; Negative SPIR-V: BaseInstance declared as an integer vector.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %bi
+               OpDecorate %bi BuiltIn BaseInstance
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+        %ivec2 = OpTypeVector %int 2
+%_ptr_In_iv2 = OpTypePointer Input %ivec2
+         %bi = OpVariable %_ptr_In_iv2 Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %ivec2 %bi
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,17 @@
+; Negative SPIR-V: DrawIndex aliased with an Index decoration.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %di
+               OpDecorate %di BuiltIn DrawIndex
+               OpDecorate %di Index 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %di = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %di
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,32 @@
+; Negative SPIR-V: store into a read-only BaseInstance input variable.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %pervertex_var %bi
+               OpDecorate %bi BuiltIn BaseInstance
+               OpDecorate %pervertex Block
+               OpMemberDecorate %pervertex 0 BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+         %int = OpTypeInt 32 1
+    %pervertex = OpTypeStruct %v4float
+%_ptr_Out_pervertex = OpTypePointer Output %pervertex
+%_ptr_Out_v4 = OpTypePointer Output %v4float
+%_ptr_In_int = OpTypePointer Input %int
+%pervertex_var = OpVariable %_ptr_Out_pervertex Output
+         %bi = OpVariable %_ptr_In_int Input
+        %uint = OpTypeInt 32 0
+        %zero = OpConstant %uint 0
+        %c0i = OpConstant %int 0
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpStore %bi %c0i
+         %pp = OpAccessChain %_ptr_Out_v4 %pervertex_var %zero
+               OpStore %pp %color
+               OpReturn
+               OpFunctionEnd

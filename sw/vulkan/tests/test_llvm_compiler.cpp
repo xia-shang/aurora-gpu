@@ -7300,6 +7300,97 @@ std::vector<uint8_t> float_class_spirv() {
     return bytes;
 }
 
+// Core Vulkan 1.1 shaderDrawParameters intrinsics and negative matrix
+// through the full SPIR-V -> LLVM IR -> opt -> AISA pipeline.
+void test_draw_parameters() {
+    aurora::LlvmCompileResult pack =
+        llvm_compile(shader("draw_params_pack.vert.spv"));
+    CHECK(pack.result.ok,
+          ("draw_params_pack.vert: " + pack.result.error).c_str());
+    if (pack.result.ok) {
+        CHECK(pack.result.graphics.uses_shader_draw_parameters,
+              "draw_params_pack.vert metadata uses_shader_draw_parameters");
+        CHECK(pack.spirv_ir.find("call i32 @aurora.base_vertex()") !=
+                  std::string::npos,
+              "BaseVertex lowers to @aurora.base_vertex()");
+        CHECK(pack.spirv_ir.find("call i32 @aurora.base_instance()") !=
+                  std::string::npos,
+              "BaseInstance lowers to @aurora.base_instance()");
+        CHECK(pack.spirv_ir.find("call i32 @aurora.draw_index()") !=
+                  std::string::npos,
+              "DrawIndex lowers to @aurora.draw_index()");
+        CHECK(!pack.result.code.empty(), "draw_params_pack.vert emits AISA");
+        CHECK(pack.result.listing.find("LDC") != std::string::npos,
+              "draw-parameter builtins lower to constant-bank LDC");
+    }
+    for (const char* file : {"draw_params_base_vertex.vert.spv",
+                             "draw_params_base_instance.vert.spv",
+                             "draw_params_draw_index.vert.spv",
+                             "draw_params_all.vert.spv"}) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(file));
+        CHECK(lr.result.ok,
+              (std::string(file) + ": " + lr.result.error).c_str());
+        CHECK(lr.result.graphics.uses_shader_draw_parameters &&
+                  !lr.result.code.empty(),
+              (std::string(file) + ": draw-parameter metadata + code").c_str());
+    }
+    aurora::LlvmCompileResult frag =
+        llvm_compile(shader("draw_params.frag.spv"));
+    CHECK(frag.result.ok,
+          ("draw_params.frag: " + frag.result.error).c_str());
+    if (frag.result.ok) {
+        CHECK(!frag.result.graphics.uses_shader_draw_parameters,
+              "draw_params.frag has no draw-parameter metadata");
+    }
+    struct Negative {
+        const char* file;
+        const char* needle;
+        const char* label;
+    };
+    const Negative kNeg[] = {
+        {"draw_params_bad_frag.spv", "vertex-stage builtin",
+         "fragment BaseVertex rejected"},
+        {"draw_params_bad_compute.spv", "vertex-stage builtin",
+         "compute BaseInstance rejected"},
+        {"draw_params_bad_frag_out.spv", "Input variable",
+         "fragment BaseVertex output rejected"},
+        {"draw_params_bad_uint.spv", "signed 32-bit",
+         "unsigned BaseVertex rejected"},
+        {"draw_params_bad_vec.spv", "signed 32-bit",
+         "vector BaseInstance rejected"},
+        {"draw_params_bad_i64.spv", "signed 32-bit",
+         "int64 DrawIndex rejected"},
+        {"draw_params_bad_alias.spv", "Location/Index",
+         "BaseVertex/Location alias rejected"},
+        {"draw_params_bad_index.spv", "Location/Index",
+         "DrawIndex/Index alias rejected"},
+        {"draw_params_bad_interp.spv", "interpolation qualifier",
+         "BaseInstance interpolation qualifier rejected"},
+        {"draw_params_bad_dup_var.spv", "multiple vertex BaseVertex",
+         "duplicate BaseVertex declarations rejected"},
+        {"draw_params_bad_dup_deco.spv", "duplicate BuiltIn decoration",
+         "duplicate BaseVertex BuiltIn decoration rejected"},
+        {"draw_params_bad_struct.spv", "standalone Input variable",
+         "struct-member BaseVertex rejected"},
+        {"draw_params_bad_store.spv", "read-only",
+         "store to BaseInstance input rejected"},
+        {"draw_params_bad_nocap.spv", "DrawParameters capability",
+         "BaseVertex without DrawParameters capability rejected"},
+        {"draw_params_bad_load_type.spv", "signed 32-bit integer",
+         "malformed BaseVertex OpLoad result type rejected"},
+        {"draw_params_bad_geom.spv", "execution model 3",
+         "geometry draw-parameter builtin rejected"},
+    };
+    for (const Negative& n : kNeg) {
+        aurora::LlvmCompileResult bad = llvm_compile(shader(n.file));
+        CHECK(!bad.result.ok, n.label);
+        CHECK(bad.result.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + bad.result.error).c_str());
+    }
+    std::printf("  draw_parameters/LLVM: 3 constant-bank intrinsics, preserved "
+                "metadata, 16 negatives rejected\n");
+}
+
 void test_glsl_ops() {
     // OpFRem raw SPIR-V path (GLSL has no direct operator for it).
     {
@@ -8092,6 +8183,7 @@ int main() {
     test_glsl_vector_ops();
     test_glsl_vec_index();
     test_primitive_id();
+    test_draw_parameters();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

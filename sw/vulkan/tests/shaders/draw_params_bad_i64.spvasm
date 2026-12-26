@@ -1,0 +1,17 @@
+; Negative SPIR-V: DrawIndex declared 64-bit instead of int32.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpCapability Int64
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %di
+               OpDecorate %di BuiltIn DrawIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %int64 = OpTypeInt 64 1
+%_ptr_In_i64 = OpTypePointer Input %int64
+         %di = OpVariable %_ptr_In_i64 Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int64 %di
+               OpReturn
+               OpFunctionEnd

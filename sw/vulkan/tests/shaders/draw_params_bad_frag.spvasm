@@ -1,0 +1,26 @@
+; Negative SPIR-V: BaseVertex input declared in a fragment shader.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out %bv
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+               OpDecorate %bv BuiltIn BaseVertex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+         %int = OpTypeInt 32 1
+%_ptr_Out_v4 = OpTypePointer Output %v4float
+%_ptr_In_int = OpTypePointer Input %int
+        %out = OpVariable %_ptr_Out_v4 Output
+         %bv = OpVariable %_ptr_In_int Input
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bv
+               OpStore %out %color
+               OpReturn
+               OpFunctionEnd

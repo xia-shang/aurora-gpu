@@ -1,0 +1,17 @@
+; Negative SPIR-V: draw-parameter builtin in an unsupported geometry stage.
+               OpCapability Shader
+               OpCapability Geometry
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Geometry %main "main" %bv
+               OpDecorate %bv BuiltIn BaseVertex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %bv = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bv
+               OpReturn
+               OpFunctionEnd

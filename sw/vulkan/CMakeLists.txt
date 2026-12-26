@@ -1267,6 +1267,55 @@ foreach(shader primitive_id_bad_vert primitive_id_bad_compute
   endif()
 endforeach()
 
+# Core Vulkan 1.1 shaderDrawParameters (BaseVertex/BaseInstance/DrawIndex)
+# positive probes and negative declaration/type/stage SPIR-V matrix.
+set(AURORA_DRAW_PARAMS_SHADER_TARGETS)
+foreach(shader draw_params_base_vertex.vert
+               draw_params_base_instance.vert
+               draw_params_draw_index.vert
+               draw_params_all.vert
+               draw_params_pack.vert
+               draw_params_pack.frag
+               draw_params.frag)
+  string(REPLACE "." "_" target_suffix "${shader}")
+  set(target "shader_${target_suffix}")
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+    COMMENT "glslangValidator ${shader} (vulkan1.1 draw params)"
+    VERBATIM)
+  add_custom_target(${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  list(APPEND AURORA_DRAW_PARAMS_SHADER_TARGETS ${target})
+endforeach()
+foreach(shader draw_params_bad_frag draw_params_bad_compute
+               draw_params_bad_frag_out draw_params_bad_uint
+               draw_params_bad_vec draw_params_bad_i64
+               draw_params_bad_alias draw_params_bad_index
+               draw_params_bad_interp draw_params_bad_dup_var
+               draw_params_bad_dup_deco draw_params_bad_struct
+               draw_params_bad_store draw_params_bad_nocap
+               draw_params_bad_load_type draw_params_bad_geom)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.3
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (negative draw parameters)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+  list(APPEND AURORA_DRAW_PARAMS_SHADER_TARGETS shader_${shader})
+endforeach()
+
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
   COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -1404,7 +1453,8 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_primitive_id_bad_frag_out shader_primitive_id_bad_dup_var
   shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
-  shader_primitive_id_bad_geom)
+  shader_primitive_id_bad_geom
+  ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1506,7 +1556,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_primitive_id_bad_frag_out shader_primitive_id_bad_dup_var
   shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
-  shader_primitive_id_bad_geom)
+  shader_primitive_id_bad_geom
+  ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -2084,6 +2135,17 @@ add_dependencies(test_primitive_id shader_primitive_id_vert
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
   shader_primitive_id_bad_geom)
 add_test(NAME primitive_id_host COMMAND test_primitive_id)
+# Core Vulkan 1.1 shaderDrawParameters (gl_BaseVertex/gl_BaseInstance/
+# gl_DrawIndex) host contract, feature/compiler negative matrix and positive
+# direct/indexed/indirect/count/instanced/multi-draw/secondary draws.
+add_executable(test_draw_parameters tests/test_draw_parameters.cpp)
+target_include_directories(test_draw_parameters PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_draw_parameters PRIVATE vulkan_aurora)
+target_compile_definitions(test_draw_parameters PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_draw_parameters ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
+add_test(NAME draw_parameters_host COMMAND test_draw_parameters)
 # Core Vulkan 1.1 descriptor update templates (VK_KHR_descriptor_update_template)
 # host contract/validation/lifetime and RefBackend-vs-RTL execution.
 add_executable(test_descriptor_update_template
@@ -2913,6 +2975,21 @@ add_test(NAME primitive_id_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/primitive_id_rtl")
 set_tests_properties(primitive_id_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Core Vulkan 1.1 shaderDrawParameters RefBackend-vs-RTL differential
+# (extension/promoted feature gating, compiler negative matrix, direct/indexed/
+# instanced/indirect/count/multi-draw/secondary draws; byte-exact dumps and
+# real RTL draw/raster/shade/ROP evidence).
+add_test(NAME draw_parameters_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_draw_parameters_rtl.py"
+          "$<TARGET_FILE:test_draw_parameters>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/draw_parameters_rtl")
+set_tests_properties(draw_parameters_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -2348,6 +2348,21 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.base_vertex" || name == "@aurora.base_instance" ||
+        name == "@aurora.draw_index") {
+        if (!graphics_enabled_)
+            return fail("LLVM backend: shader draw-parameter builtin used "
+                        "outside a graphics stage");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        const uint32_t off =
+            name == "@aurora.base_vertex" ? abi::GRAPHICS_BASE_VERTEX
+            : name == "@aurora.base_instance" ? abi::GRAPHICS_BASE_INSTANCE
+                                              : abi::GRAPHICS_DRAW_INDEX;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(off), aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.view_index") {
         if (!graphics_enabled_)
             return fail("LLVM backend: view_index used outside a graphics "

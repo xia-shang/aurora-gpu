@@ -1831,6 +1831,116 @@ void test_primitive_id() {
                 "matrix ok\n");
 }
 
+// Core Vulkan 1.1 shaderDrawParameters (BaseVertex/BaseInstance/DrawIndex)
+// metadata and negative declaration/type/stage matrix.
+void test_draw_parameters() {
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/draw_params_pack.vert.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("draw_params_pack.vert: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex,
+                  "draw_params_pack.vert stage");
+            CHECK(cr.graphics.uses_shader_draw_parameters,
+                  "draw_params_pack.vert sets uses_shader_draw_parameters");
+            CHECK(cr.graphics.input_locations.size() == 1 &&
+                      cr.graphics.input_locations[0] == 0,
+                  "draw_params_pack.vert keeps only the real vertex input");
+            CHECK(cr.graphics.output_locations.size() == 3 &&
+                      cr.graphics.output_locations[0] == 0 &&
+                      cr.graphics.output_locations[1] == 1 &&
+                      cr.graphics.output_locations[2] == 2,
+                  "draw_params_pack.vert writes three flat varyings");
+            CHECK(cr.graphics.input_stride == 16 &&
+                      cr.graphics.output_stride == 64,
+                  "draw_params_pack.vert preserves vertex records");
+            CHECK(!cr.code.empty(),
+                  "draw_params_pack.vert emits AISA");
+        }
+    }
+    for (const char* file : {"draw_params_base_vertex.vert.spv",
+                             "draw_params_base_instance.vert.spv",
+                             "draw_params_draw_index.vert.spv",
+                             "draw_params_all.vert.spv"}) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok,
+              (std::string(file) + ": " + error_text(cr)).c_str());
+        CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex &&
+                  cr.graphics.uses_shader_draw_parameters &&
+                  cr.graphics.input_stride == 16 &&
+                  cr.graphics.output_stride == 32,
+              (std::string(file) + ": draw-parameter vertex metadata").c_str());
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/draw_params.frag.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("draw_params.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment &&
+                      !cr.graphics.uses_shader_draw_parameters,
+                  "draw_params.frag has no draw-parameter metadata");
+        }
+    }
+    struct Negative {
+        const char* file;
+        const char* needle;
+        const char* label;
+    };
+    const Negative kNeg[] = {
+        {"draw_params_bad_frag.spv", "BaseVertex is a vertex-stage builtin",
+         "fragment BaseVertex rejected"},
+        {"draw_params_bad_compute.spv",
+         "BaseInstance is a vertex-stage builtin",
+         "compute BaseInstance rejected"},
+        {"draw_params_bad_frag_out.spv",
+         "BaseVertex must be an Input variable",
+         "fragment BaseVertex output rejected"},
+        {"draw_params_bad_uint.spv", "BaseVertex must be a signed 32-bit",
+         "unsigned BaseVertex rejected"},
+        {"draw_params_bad_vec.spv", "BaseInstance must be a signed 32-bit",
+         "vector BaseInstance rejected"},
+        {"draw_params_bad_i64.spv", "DrawIndex must be a signed 32-bit",
+         "int64 DrawIndex rejected"},
+        {"draw_params_bad_alias.spv",
+         "BaseVertex must not carry a Location/Index",
+         "BaseVertex/Location alias rejected"},
+        {"draw_params_bad_index.spv",
+         "DrawIndex must not carry a Location/Index",
+         "DrawIndex/Index alias rejected"},
+        {"draw_params_bad_interp.spv",
+         "BaseInstance must not carry an interpolation qualifier",
+         "BaseInstance interpolation qualifier rejected"},
+        {"draw_params_bad_dup_var.spv",
+         "multiple vertex BaseVertex declarations",
+         "duplicate BaseVertex declarations rejected"},
+        {"draw_params_bad_dup_deco.spv", "duplicate BuiltIn decoration",
+         "duplicate BaseVertex BuiltIn decoration rejected"},
+        {"draw_params_bad_struct.spv",
+         "BaseVertex must be a standalone Input variable",
+         "struct-member BaseVertex rejected"},
+        {"draw_params_bad_store.spv", "read-only",
+         "store to BaseInstance input rejected"},
+        {"draw_params_bad_nocap.spv", "DrawParameters capability",
+         "BaseVertex without DrawParameters capability rejected"},
+        {"draw_params_bad_load_type.spv",
+         "BaseVertex must load as a signed 32-bit integer",
+         "malformed BaseVertex OpLoad result type rejected"},
+        {"draw_params_bad_geom.spv", "execution model 3",
+         "geometry draw-parameter builtin rejected"},
+    };
+    for (const Negative& n : kNeg) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + n.file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, n.label);
+        CHECK(cr.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + cr.error).c_str());
+    }
+    std::printf("  draw_parameters: metadata + 16 negative declarations ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -1847,6 +1957,7 @@ int main() {
     test_texel_buffers();
     test_viewport_index();
     test_primitive_id();
+    test_draw_parameters();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);
