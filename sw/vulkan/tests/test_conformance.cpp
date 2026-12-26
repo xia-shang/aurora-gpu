@@ -1354,6 +1354,8 @@ bool test_format_matrix(Ctx& ctx) {
         VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
     const VkFormatFeatureFlags kTexelAtomic =
         VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+    const VkFormatFeatureFlags kMinmax =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     auto expect = [&](VkFormat fmt, VkFormatFeatureFlags want,
                       const char* label,
                       VkFormatFeatureFlags want_buffer = 0) {
@@ -1374,10 +1376,10 @@ bool test_format_matrix(Ctx& ctx) {
            kColorAttach | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                VK_FORMAT_FEATURE_BLIT_DST_BIT | kTransfer | kSampled |
-               kStorage | kLinear,
+               kStorage | kLinear | kMinmax,
            "RGBA8_UNORM feature matrix", kStorageTexel);
     expect(VK_FORMAT_R8G8B8A8_SRGB,
-           kColorAttach | kTransfer | kSampled | kLinear,
+           kColorAttach | kTransfer | kSampled | kLinear | kMinmax,
            "RGBA8_SRGB feature matrix");
     expect(VK_FORMAT_A2B10G10R10_UNORM_PACK32, kColorAttach,
            "RGB10A2 feature matrix");
@@ -1385,9 +1387,9 @@ bool test_format_matrix(Ctx& ctx) {
            "RGBA16_UNORM feature matrix");
     expect(VK_FORMAT_R32G32B32A32_SFLOAT, kColorAttach | kTransfer,
            "RGBA32F feature matrix");
-    expect(VK_FORMAT_R8G8B8A8_UINT, kStorage | kTransfer | kSampled,
+    expect(VK_FORMAT_R8G8B8A8_UINT, kStorage | kTransfer | kSampled | kMinmax,
            "RGBA8_UINT feature matrix");
-    expect(VK_FORMAT_R8G8B8A8_SINT, kStorage | kTransfer | kSampled,
+    expect(VK_FORMAT_R8G8B8A8_SINT, kStorage | kTransfer | kSampled | kMinmax,
            "RGBA8_SINT feature matrix");
     expect(VK_FORMAT_R32_UINT,
            kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
@@ -1408,13 +1410,13 @@ bool test_format_matrix(Ctx& ctx) {
                        VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT})
         expect(f, kStorage | kTransfer, "narrow storage feature matrix");
     for (VkFormat f : kCompressed)
-        expect(f, kTransfer | kSampled | kLinear,
+        expect(f, kTransfer | kSampled | kLinear | kMinmax,
                "BC compressed feature matrix");
     for (VkFormat f : kAstcLdr)
-        expect(f, kTransfer | kSampled | kLinear,
+        expect(f, kTransfer | kSampled | kLinear | kMinmax,
                "ASTC LDR feature matrix");
     for (VkFormat f : kAstcHdr)
-        expect(f, kTransfer | kSampled, "ASTC HDR feature matrix");
+        expect(f, kTransfer | kSampled | kMinmax, "ASTC HDR feature matrix");
     expect(VK_FORMAT_R8_UNORM, kColorAttach | kTransfer | kSampled | kLinear,
            "R8_UNORM colour-attachment + shadow sampled feature matrix");
     expect(VK_FORMAT_R16_UNORM, kTransfer | kSampled | kLinear,
