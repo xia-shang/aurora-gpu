@@ -528,6 +528,10 @@ struct GraphicsPipelineState {
     bool rasterizer_discard = false;
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    // VK_EXT_provoking_vertex (and core default): true selects LAST_VERTEX,
+    // false FIRST_VERTEX.  Each primitive's topology chooses its own
+    // first/last vertex corner.
+    bool provoking_last = true;
     // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
     float line_width = 1.0f;
     uint32_t line_width_fixed = 65536u;
@@ -612,6 +616,7 @@ struct GraphicsPipelineState {
     bool dyn_polygon_mode = false;
     bool dyn_logic_op = false;
     bool dyn_logic_op_enable = false;
+    bool dyn_provoking_vertex_mode = false;
     bool depth_bias_enable = false;
     VkSampleCountFlagBits rasterization_samples =
         VK_SAMPLE_COUNT_1_BIT;
@@ -1116,6 +1121,9 @@ struct VkCommandBuffer_T {
     VkLogicOp dyn_logic_op = VK_LOGIC_OP_CLEAR;
     bool dyn_has_logic_op_enable = false;
     bool dyn_logic_op_enable = false;
+    bool dyn_has_provoking_vertex_mode = false;
+    VkProvokingVertexModeEXT dyn_provoking_vertex_mode =
+        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     bool dyn_has_line_width = false;
     uint32_t dyn_line_width_fixed = 65536u;
     bool dyn_has_blend_constants = false;
@@ -1346,6 +1354,12 @@ struct VkDevice_T {
     bool extended_dynamic_state = false;
     bool extended_dynamic_state2 = false;
     bool extended_dynamic_state2_logic_op = false;
+    // VK_EXT_provoking_vertex feature (provokingVertexLast).  Pipeline
+    // VkPipelineRasterizationProvokingVertexStateCreateInfoEXT mode LAST and
+    // dynamic vkCmdSetProvokingVertexModeEXT(LAST) require this feature;
+    // FIRST only requires the extension to be enabled.  The core default
+    // (no extension struct) remains LAST_VERTEX.
+    bool provoking_vertex_last = false;
     // Core inheritedQueries feature (secondary command buffers executed while
     // the primary has an active query).  occlusionQueryPrecise is tracked for
     // VkCommandBufferInheritanceInfo::queryFlags validation.
@@ -3057,6 +3071,9 @@ const ExtEntry kDeviceExtensions[] = {
     // EDS2 patch-control-points stays unadvertised (no tessellation stages).
     {"VK_EXT_extended_dynamic_state", 1},
     {"VK_EXT_extended_dynamic_state2", 1},
+    // Bounded provoking-vertex mode per pipeline (FIRST/LAST, core default
+    // LAST); transform feedback is not advertised.
+    {"VK_EXT_provoking_vertex", 1},
     // Promoted core 1.2/1.3 features implemented by this ICD.  Advertising
     // the extension names lets applications enable either the extension or
     // the promoted core feature structure.
@@ -3660,6 +3677,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(VkCommandBuffer,
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(VkCommandBuffer, VkLogicOp);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(VkCommandBuffer,
                                                     VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
+    VkCommandBuffer, VkProvokingVertexModeEXT);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     VkDevice, const VkDeviceBufferMemoryRequirements*,
     VkMemoryRequirements2*);
@@ -3935,6 +3954,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetPolygonModeEXT),
     AURORA_FN(vkCmdSetLogicOpEXT),
     AURORA_FN(vkCmdSetLogicOpEnableEXT),
+    AURORA_FN(vkCmdSetProvokingVertexModeEXT),
     AURORA_FN(vkGetDeviceBufferMemoryRequirements),
     AURORA_FN(vkGetDeviceImageMemoryRequirements),
     AURORA_FN(vkGetDeviceImageSparseMemoryRequirements),
@@ -8855,6 +8875,45 @@ VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
 // (if any), validates the effective vertex range and derives the primitive
 // count. The RTL assembler receives the same topology/primitive/base-index
 // values and refetches the indices itself.
+struct ProvokingSlotPair {
+    uint8_t first = 0;
+    uint8_t last = 0;
+};
+
+// Vulkan provoking vertex selection in terms of the three-slot rasterized
+// primitive stored in prim_slots:
+//   triangle list/list-adjacency: first v0, last v2
+//   triangle strip: first v_i of each sliding window (odd triangles swap the
+//     first two rasterized slots for winding, so the unwound window start is
+//     slot 1 there), last v_{i+2}
+//   triangle fan: first v_{i+1}, last v_{i+2}
+//   triangle strip adjacency: first window slot 0, last window slot 4 (slot 1
+//     of the winding-swapped odd tuple)
+//   lines (including adjacency): first endpoint, last endpoint; points v0.
+ProvokingSlotPair topology_provoking_slots(VkPrimitiveTopology topology,
+                                           uint32_t prim) {
+    switch (topology) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+            return {0, 0};
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+            return {0, 1};
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+            return {0, 2};
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP:
+            return {static_cast<uint8_t>((prim & 1u) ? 1u : 0u), 2};
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN:
+            return {1, 2};
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+            return {0, static_cast<uint8_t>((prim & 1u) ? 1u : 2u)};
+        default:
+            return {0, 2};
+    }
+}
+
 struct DrawInputs {
     uint32_t fetch_first = 0;   // effective index of staging record 0
     uint32_t staged_count = 0;  // vertex records the host stages
@@ -8870,6 +8929,10 @@ struct DrawInputs {
     // validation and staged vertex range cover everything the RTL fetches.
     uint32_t fetch_stride = 3;
     std::vector<uint32_t> fetch_slots;
+    // Per-primitive FIRST/LAST provoking-vertex slot in prim_slots (0..2),
+    // computed with segment-local winding/fan parity under primitive restart.
+    std::vector<uint8_t> provoking_first;
+    std::vector<uint8_t> provoking_last;
     std::vector<uint32_t> indices;
 };
 
@@ -8880,16 +8943,24 @@ struct DrawInputs {
 void restart_primitive_slots(VkPrimitiveTopology topology,
                              const std::vector<uint32_t>& indices,
                              uint32_t reset, std::vector<uint32_t>* slots,
-                             std::vector<uint32_t>* fetch_slots) {
+                             std::vector<uint32_t>* fetch_slots,
+                             std::vector<uint8_t>* provoking_first,
+                             std::vector<uint8_t>* provoking_last) {
     slots->clear();
     fetch_slots->clear();
+    provoking_first->clear();
+    provoking_last->clear();
     const uint32_t fstride = topology_fetch_count(topology);
     auto emit = [&](uint32_t a, uint32_t b, uint32_t c,
-                    const uint32_t* fetch) {
+                    const uint32_t* fetch, uint32_t local_prim) {
         slots->push_back(a);
         slots->push_back(b);
         slots->push_back(c);
         fetch_slots->insert(fetch_slots->end(), fetch, fetch + fstride);
+        const ProvokingSlotPair ps =
+            topology_provoking_slots(topology, local_prim);
+        provoking_first->push_back(ps.first);
+        provoking_last->push_back(ps.last);
     };
     size_t begin = 0;
     for (size_t i = 0; i <= indices.size(); ++i) {
@@ -8899,14 +8970,14 @@ void restart_primitive_slots(VkPrimitiveTopology topology,
         if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) {
             for (uint32_t j = 0; j + 1 < len; ++j) {
                 const uint32_t f[2] = {b + j, b + j + 1u};
-                emit(b + j, b + j + 1u, b + j + 1u, f);
+                emit(b + j, b + j + 1u, b + j + 1u, f, j);
             }
         } else if (topology ==
                    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) {
             for (uint32_t j = 0; j + 3 < len; ++j) {
                 const uint32_t f[4] = {b + j, b + j + 1u, b + j + 2u,
                                        b + j + 3u};
-                emit(b + j + 1u, b + j + 2u, b + j + 2u, f);
+                emit(b + j + 1u, b + j + 2u, b + j + 2u, f, j);
             }
         } else if (topology ==
                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) {
@@ -8917,9 +8988,9 @@ void restart_primitive_slots(VkPrimitiveTopology topology,
                 const uint32_t f[6] = {base, base + 1u, base + 2u,
                                        base + 3u, base + 4u, base + 5u};
                 if (j & 1u) {
-                    emit(base, base + 4u, base + 2u, f);
+                    emit(base, base + 4u, base + 2u, f, j);
                 } else {
-                    emit(base, base + 2u, base + 4u, f);
+                    emit(base, base + 2u, base + 4u, f, j);
                 }
             }
         } else if (len >= 3) {
@@ -8935,7 +9006,7 @@ void restart_primitive_slots(VkPrimitiveTopology topology,
                     d = b + j + 2u;
                 }
                 const uint32_t f[3] = {a, c2, d};
-                emit(a, c2, d, f);
+                emit(a, c2, d, f, j);
             }
         }
         begin = i + 1;
@@ -8969,6 +9040,8 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
         out->prim_slots.reserve(3ull * out->prim_count);
         out->fetch_slots.reserve(
             static_cast<size_t>(out->fetch_stride) * out->prim_count);
+        out->provoking_first.reserve(out->prim_count);
+        out->provoking_last.reserve(out->prim_count);
         for (uint32_t t = 0; t < out->prim_count; ++t) {
             uint32_t pos[3];
             topology_positions(topology, t, pos);
@@ -8977,6 +9050,10 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
             topology_fetch_positions(topology, t, fp);
             out->fetch_slots.insert(out->fetch_slots.end(), fp,
                                     fp + out->fetch_stride);
+            const ProvokingSlotPair ps =
+                topology_provoking_slots(topology, t);
+            out->provoking_first.push_back(ps.first);
+            out->provoking_last.push_back(ps.last);
         }
         return VK_SUCCESS;
     }
@@ -9006,13 +9083,17 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
     }
     if (restart) {
         restart_primitive_slots(topology, out->indices, reset,
-                                &out->prim_slots, &out->fetch_slots);
+                                &out->prim_slots, &out->fetch_slots,
+                                &out->provoking_first,
+                                &out->provoking_last);
         out->prim_count = static_cast<uint32_t>(out->prim_slots.size() / 3);
     } else {
         out->prim_count = topology_primitive_count(topology, cmd.index_count);
         out->prim_slots.reserve(3ull * out->prim_count);
         out->fetch_slots.reserve(
             static_cast<size_t>(out->fetch_stride) * out->prim_count);
+        out->provoking_first.reserve(out->prim_count);
+        out->provoking_last.reserve(out->prim_count);
         for (uint32_t t = 0; t < out->prim_count; ++t) {
             uint32_t pos[3];
             topology_positions(topology, t, pos);
@@ -9021,6 +9102,10 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
             topology_fetch_positions(topology, t, fp);
             out->fetch_slots.insert(out->fetch_slots.end(), fp,
                                     fp + out->fetch_stride);
+            const ProvokingSlotPair ps =
+                topology_provoking_slots(topology, t);
+            out->provoking_first.push_back(ps.first);
+            out->provoking_last.push_back(ps.last);
         }
     }
     if (out->prim_count == 0) return VK_SUCCESS;
@@ -9872,7 +9957,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.cull_front = cull_front;
     rj.cull_back = cull_back;
     rj.front_ccw = front_ccw;
-    rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
+    rj.provoking_last = p->graphics.provoking_last;
     rj.guard = 2;
     const uint32_t rtl_varying_base = vertex_varying_base(vi);
     rj.payload_offset =
@@ -10707,17 +10792,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             const bool flat = is_flat(loc);
             const bool centroid = !flat && is_centroid(loc);
             const bool noperspective = is_noperspective(loc);
+            const uint8_t prov_slot =
+                rj.provoking_last ? din.provoking_last[local_prim]
+                                  : din.provoking_first[local_prim];
             const double ql0 = centroid && centroid_point ? cl0 : l0;
             const double ql1 = centroid && centroid_point ? cl1 : l1;
             const double ql2 = centroid && centroid_point ? cl2 : l2;
             const double qdenom = centroid && centroid_point ? cdenom : denom;
             for (int c = 0; c < 4; ++c) {
                 if (flat) {
-                    // Vulkan default LAST_VERTEX: a line's provoking vertex
-                    // is its second endpoint; points and the existing
-                    // triangle path keep vertex 0.
-                    value[c] = (is_line && rj.provoking_last) ? v[1][c]
-                                                              : v[0][c];
+                    // Topology-correct FIRST/LAST provoking vertex for every
+                    // list/strip/fan/adjacency primitive, including polygon
+                    // modes and indexed restart segments.
+                    value[c] = v[prov_slot][c];
                 } else if (noperspective) {
                     const double a = ql0 * v[0][c];
                     const double b = ql1 * v[1][c];
@@ -11993,8 +12080,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     };
     std::vector<aurora::RasterVertex> rverts(
         3ull * din.prim_count * instances);
+    std::vector<uint8_t> host_provoking_slot;
+    host_provoking_slot.reserve(
+        static_cast<size_t>(din.prim_count) * instances);
     for (uint32_t inst = 0; inst < instances; ++inst) {
         for (uint32_t t = 0; t < din.prim_count; ++t) {
+            host_provoking_slot.push_back(
+                p->graphics.provoking_last ? din.provoking_last[t]
+                                           : din.provoking_first[t]);
             for (uint32_t k = 0; k < 3; ++k) {
                 const uint32_t slot = prim_slot(t, k);
                 if (slot >= vcount) {
@@ -12133,7 +12226,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                   ? 2u
                                   : 0u);
     cfg.depth_clamp = p->graphics.depth_clamp_enable;
-    cfg.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX
+    cfg.provoking_last = p->graphics.provoking_last;
+    cfg.provoking_slot = std::move(host_provoking_slot);
     std::vector<uint32_t> varying_offsets;
     varying_offsets.reserve(frag_locs.size());
     for (uint32_t loc : frag_locs) varying_offsets.push_back(32u + 16u * loc);
@@ -16673,6 +16767,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->extendedDynamicState2PatchControlPoints = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+                // Both bounded FIRST/LAST modes are implemented.  Transform
+                // feedback is not supported, so that feature stays false.
+                f->provokingVertexLast = VK_TRUE;
+                f->transformFeedbackPreservesProvokingVertex = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
@@ -17019,6 +17125,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_RESOLVE_MODE_MAX_BIT;
                 p->independentResolveNone = VK_TRUE;
                 p->independentResolve = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceProvokingVertexPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT;
+                // Each pipeline stores its own FIRST/LAST mode, including
+                // across pipeline switches in one render pass.
+                p->provokingVertexModePerPipeline = VK_TRUE;
+                p->transformFeedbackPreservesTriangleFanProvokingVertex =
+                    VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
@@ -17584,6 +17703,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool extended_dynamic_state_requested = false;
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
+    bool provoking_vertex_last_requested = false;
     bool fragment_stores_enabled = false;
     bool scalar_block_layout_enabled = false;
     bool uniform_buffer_standard_layout_enabled = false;
@@ -18253,6 +18373,32 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
+                if (f->transformFeedbackPreservesProvokingVertex) {
+                    ICD_ERROR("vkCreateDevice: "
+                              "transformFeedbackPreservesProvokingVertex is "
+                              "not supported (no transform feedback stage)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->provokingVertexLast) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_provoking_vertex") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: provokingVertexLast "
+                                  "requires the VK_EXT_provoking_vertex "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    provoking_vertex_last_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -18346,6 +18492,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->extended_dynamic_state2 = extended_dynamic_state2_requested;
     dev->extended_dynamic_state2_logic_op =
         extended_dynamic_state2_logic_op_requested;
+    dev->provoking_vertex_last = provoking_vertex_last_requested;
     (void)fragment_stores_enabled;
     dev->scalar_block_layout = scalar_block_layout_enabled;
     dev->uniform_buffer_standard_layout =
@@ -24251,6 +24398,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_polygon_mode = false;
         bool dyn_logic_op = false;
         bool dyn_logic_op_enable = false;
+        bool dyn_provoking_vertex_mode = false;
+        // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
+        bool pipeline_provoking_last = true;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -24404,6 +24554,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         if (dyn_logic_op_enable) { dyn_ok = false; break; }
                         dyn_logic_op_enable = true;
                         flag = &dyn_logic_op_enable; break;
+                    case VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT:
+                        if (dyn_provoking_vertex_mode) {
+                            dyn_ok = false; break;
+                        }
+                        if (!d->enabled_extensions.count(
+                                "VK_EXT_provoking_vertex")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_PROVOKING_VERTEX_"
+                                      "MODE_EXT requires the "
+                                      "VK_EXT_provoking_vertex extension to "
+                                      "be enabled");
+                            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_provoking_vertex_mode = true;
+                        flag = &dyn_provoking_vertex_mode; break;
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
                                   "is not supported (viewport/scissor count, "
@@ -24435,6 +24602,105 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ci.pRasterizationState->sType ==
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO &&
             ci.pRasterizationState->rasterizerDiscardEnable != VK_FALSE;
+        // Rasterization pNext chain: default line rasterization state and
+        // VkPipelineRasterizationProvokingVertexStateCreateInfoEXT (bounded
+        // FIRST/LAST with extension and feature validation per VUID
+        // 04883).  Transform feedback stream state stays rejected loudly.
+        bool raster_pnext_ok = true;
+        if (ci.pRasterizationState &&
+            ci.pRasterizationState->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO) {
+            bool line_state_seen = false;
+            bool provoking_state_seen = false;
+            for (const VkBaseInStructure* s =
+                     reinterpret_cast<const VkBaseInStructure*>(
+                         ci.pRasterizationState->pNext);
+                 s; s = s->pNext) {
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
+                              "rasterization pNext is not supported");
+                    raster_pnext_ok = false;
+                    break;
+                }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    const auto* line = reinterpret_cast<
+                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
+                        s);
+                    if (line_state_seen ||
+                        line->lineRasterizationMode !=
+                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT ||
+                        line->stippledLineEnable != VK_FALSE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate or "
+                                  "non-default line rasterization state "
+                                  "requires VK_EXT_line_rasterization/"
+                                  "VK_KHR_line_rasterization, which is not "
+                                  "advertised");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    line_state_seen = true;
+                    continue;
+                }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
+                    const auto* pv = reinterpret_cast<
+                        const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(
+                        s);
+                    if (provoking_state_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRasterizationProvokingVertexState"
+                                  "CreateInfoEXT in pNext");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    if (!d->enabled_extensions.count(
+                            "VK_EXT_provoking_vertex")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineRasterizationProvokingVertexState"
+                                  "CreateInfoEXT requires the "
+                                  "VK_EXT_provoking_vertex extension to be "
+                                  "enabled");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    if (pv->provokingVertexMode ==
+                        VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT) {
+                        pipeline_provoking_last = false;
+                    } else if (pv->provokingVertexMode ==
+                               VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) {
+                        if (!d->provoking_vertex_last) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_"
+                                      "EXT requires the provokingVertexLast "
+                                      "feature to be enabled");
+                            raster_pnext_ok = false;
+                            break;
+                        }
+                        pipeline_provoking_last = true;
+                    } else {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "provokingVertexMode %d",
+                                  static_cast<int>(
+                                      pv->provokingVertexMode));
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    provoking_state_seen = true;
+                    continue;
+                }
+                ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
+                          "rasterization pNext structure sType %u",
+                          static_cast<unsigned>(s->sType));
+                raster_pnext_ok = false;
+                break;
+            }
+        }
+        if (!raster_pnext_ok) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         auto state_type_ok = [&](const void* pnext, VkStructureType stype,
                                  const char* name, bool allow_divisor,
                                  bool allow_line_state = false) {
@@ -24488,9 +24754,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                            "input assembly", false) ||
             ci.pRasterizationState->sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
-            !state_type_ok(ci.pRasterizationState->pNext,
-                           VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
-                           "rasterization", false, true) ||
             ci.pMultisampleState->sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO ||
             !state_type_ok(ci.pMultisampleState->pNext,
@@ -24867,7 +25130,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
              (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0) ||
             (!dyn_front_face &&
              (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
-              rs.frontFace != VK_FRONT_FACE_CLOCKWISE))) {
+              rs.frontFace != VK_FRONT_FACE_CLOCKWISE)) ||
+            (dyn_provoking_vertex_mode &&
+             !d->enabled_extensions.count("VK_EXT_provoking_vertex"))) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterization state is "
                       "invalid or requires an unenabled feature (polygon mode "
                       "FILL/LINE/POINT needs fillModeNonSolid, non-zero "
@@ -25536,6 +25801,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.scissors = static_scissors;
         p->graphics.polygon_mode =
             dyn_polygon_mode ? VK_POLYGON_MODE_FILL : rs.polygonMode;
+        p->graphics.provoking_last = pipeline_provoking_last;
         p->graphics.rasterizer_discard =
             static_rasterizer_discard && !dyn_rasterizer_discard;
         p->graphics.depth_clamp_enable =
@@ -25590,6 +25856,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_polygon_mode = dyn_polygon_mode;
         p->graphics.dyn_logic_op = dyn_logic_op;
         p->graphics.dyn_logic_op_enable = dyn_logic_op_enable;
+        p->graphics.dyn_provoking_vertex_mode = dyn_provoking_vertex_mode;
         p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;
@@ -26493,6 +26760,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_polygon_mode = false;
     cb->dyn_has_logic_op = false;
     cb->dyn_has_logic_op_enable = false;
+    cb->dyn_has_provoking_vertex_mode = false;
+    cb->dyn_provoking_vertex_mode =
+        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
@@ -26650,6 +26920,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_polygon_mode = false;
     cb->dyn_has_logic_op = false;
     cb->dyn_has_logic_op_enable = false;
+    cb->dyn_has_provoking_vertex_mode = false;
+    cb->dyn_provoking_vertex_mode =
+        VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     cb->dyn_vertex_strides.clear();
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
@@ -27400,6 +27673,29 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             if (enabled)
                 return reject("logicOpEnable requires every attachment "
                               "blendEnable to be VK_FALSE");
+    }
+    if (gs->dyn_provoking_vertex_mode) {
+        if (!cb->dyn_has_provoking_vertex_mode)
+            return reject("dynamic provoking vertex mode was not set before "
+                          "draw");
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_provoking_vertex"))
+            return reject("dynamic provoking vertex mode requires the "
+                          "VK_EXT_provoking_vertex extension");
+        if (cb->dyn_provoking_vertex_mode !=
+                VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+            cb->dyn_provoking_vertex_mode !=
+                VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT)
+            return reject("dynamic provoking vertex mode is invalid");
+        if (cb->dyn_provoking_vertex_mode ==
+                VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT &&
+            !cb->device->provoking_vertex_last)
+            return reject("dynamic LAST_VERTEX provoking vertex mode "
+                          "requires the provokingVertexLast feature");
+        gs->provoking_last =
+            cb->dyn_provoking_vertex_mode ==
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     }
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
@@ -34953,6 +35249,39 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPatchControlPointsEXT(
     ICD_ERROR("vkCmdSetPatchControlPointsEXT: patchControlPoints=%u requires "
               "tessellation stages, which are not supported",
               patchControlPoints);
+
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
+    VkCommandBuffer commandBuffer,
+    VkProvokingVertexModeEXT provokingVertexMode) {
+    if (!check_recording(commandBuffer,
+                         "vkCmdSetProvokingVertexModeEXT"))
+        return;
+    if (provokingVertexMode !=
+            VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
+        provokingVertexMode !=
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) {
+        ICD_ERROR("vkCmdSetProvokingVertexModeEXT: invalid mode %d",
+                  static_cast<int>(provokingVertexMode));
+        return;
+    }
+    if (!commandBuffer->device ||
+        !commandBuffer->device->enabled_extensions.count(
+            "VK_EXT_provoking_vertex")) {
+        ICD_ERROR("vkCmdSetProvokingVertexModeEXT: requires the "
+                  "VK_EXT_provoking_vertex extension to be enabled");
+        return;
+    }
+    if (provokingVertexMode ==
+            VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT &&
+        !commandBuffer->device->provoking_vertex_last) {
+        ICD_ERROR("vkCmdSetProvokingVertexModeEXT: LAST_VERTEX mode "
+                  "requires the provokingVertexLast feature to be enabled");
+        return;
+    }
+    commandBuffer->dyn_provoking_vertex_mode = provokingVertexMode;
+    commandBuffer->dyn_has_provoking_vertex_mode = true;
 }
 
 // ---------------------------------------------------------------------------

@@ -1135,16 +1135,48 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       for (k <- 0 until 3) {
         when(k.U < nVerts) { poly(0)(k) := pickV(k) }
       }
-      // Vulkan's flat provoking vertex: the last vertex by default. Points
-      // have a single vertex; lines use the second vertex (LAST_VERTEX) or
-      // the first (FIRST_VERTEX); triangles keep the existing rule. The main
-      // primitive's last vertex is p2/p4 for adjacency lines/triangles.
-      provPayload := Mux(isPoint, pickV(0).payload,
-        Mux(isLine, Mux(provokingLast, pickV(1).payload, pickV(0).payload),
-          Mux(provokingLast, pickV(2).payload, pickV(0).payload)))
-      val pickVpIndex = Mux(isPoint, pickV(0).vpIndex,
-        Mux(isLine, Mux(provokingLast, pickV(1).vpIndex, pickV(0).vpIndex),
-          Mux(provokingLast, pickV(2).vpIndex, pickV(0).vpIndex)))
+      // Vulkan provoking vertex selection among the three rasterized slots:
+      //   list/adjacency-list triangle: first slot 0, last slot 2
+      //   triangle strip: first is the unwound window start (slot 0 even,
+      //     slot 1 on odd winding-swapped triangles), last slot 2
+      //   triangle fan: first is the first rim vertex (slot 1), last slot 2
+      //   adjacency triangle strip: last is slot 2 even, slot 1 odd
+      //   lines (including adjacency): first slot 0, last slot 1; points 0.
+      val provFirst = MuxLookup(topology, 0.U(2.W))(Seq(
+        0.U -> 0.U(2.W),
+        1.U -> Mux(segPrim(0), 1.U(2.W), 0.U(2.W)),
+        2.U -> 1.U(2.W),
+        3.U -> 0.U(2.W),
+        4.U -> 0.U(2.W),
+        5.U -> 0.U(2.W),
+        6.U -> 0.U(2.W),
+        7.U -> 0.U(2.W),
+        8.U -> 0.U(2.W),
+        9.U -> 0.U(2.W)
+      ))
+      val provLast = MuxLookup(topology, 2.U(2.W))(Seq(
+        0.U -> 2.U(2.W),
+        1.U -> 2.U(2.W),
+        2.U -> 2.U(2.W),
+        3.U -> 0.U(2.W),
+        4.U -> 1.U(2.W),
+        5.U -> 1.U(2.W),
+        6.U -> 1.U(2.W),
+        7.U -> 1.U(2.W),
+        8.U -> 2.U(2.W),
+        9.U -> Mux(segPrim(0), 1.U(2.W), 2.U(2.W))
+      ))
+      val provSlot = Mux(provokingLast, provLast, provFirst)
+      provPayload := MuxLookup(provSlot, 0.U(32.W))(Seq(
+        0.U -> pickV(0).payload,
+        1.U -> pickV(1).payload,
+        2.U -> pickV(2).payload
+      ))
+      val pickVpIndex = MuxLookup(provSlot, 0.U(32.W))(Seq(
+        0.U -> pickV(0).vpIndex,
+        1.U -> pickV(1).vpIndex,
+        2.U -> pickV(2).vpIndex
+      ))
       provVpIndex := pickVpIndex
       srcSel := 0.U
       nPoly := nVerts

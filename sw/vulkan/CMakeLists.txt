@@ -486,6 +486,23 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/flat_varying.${ext}.spv")
 endforeach()
 
+# VK_EXT_provoking_vertex flat varying shaders.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/provoking.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
+            -o "${DEMO_SPV_DIR}/provoking.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
+    COMMENT "glslangValidator provoking.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_provoking_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/provoking.${ext}.spv")
+endforeach()
+
 # Core rasterization/ROP feature slice shaders.
 foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_frag:fragment" "core_pointsize.vert:core_pointsize_vert:vertex" "core_dual.frag:core_dual_frag:fragment")
   string(REPLACE ":" ";" parts "${spec}")
@@ -1861,6 +1878,19 @@ add_dependencies(test_index_type_uint8 shader_core_rast_vert
   shader_core_rast_frag shader_uint8_index_instanced_vert)
 add_test(NAME index_type_uint8_host COMMAND test_index_type_uint8)
 
+# VK_EXT_provoking_vertex host contract, FIRST/LAST draws across
+# list/strip/fan/adjacency/line/polygon/dynamic/per-pipeline modes and loud
+# negative feature/extension/enum matrix.
+add_executable(test_provoking_vertex tests/test_provoking_vertex.cpp)
+target_include_directories(test_provoking_vertex PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_provoking_vertex PRIVATE vulkan_aurora)
+target_compile_definitions(test_provoking_vertex PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_provoking_vertex shader_provoking_vert
+  shader_provoking_frag)
+add_test(NAME provoking_vertex_host COMMAND test_provoking_vertex)
+
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2478,6 +2508,19 @@ add_test(NAME viewport_index_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/viewport_index_rtl")
 set_tests_properties(viewport_index_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# VK_EXT_provoking_vertex RefBackend-vs-RTL differential (FIRST/LAST flat
+# colours across list/strip/fan/adjacency/line/polygon/dynamic/per-pipeline
+# draws, byte-exact dumps and the negative feature/extension/enum matrix).
+add_test(NAME provoking_vertex_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_provoking_vertex_rtl.py"
+          "$<TARGET_FILE:test_provoking_vertex>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/provoking_vertex_rtl")
+set_tests_properties(provoking_vertex_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

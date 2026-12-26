@@ -113,8 +113,16 @@ struct RasterConfig {
     // butt-capped fixed-point rectangle test (see rasterizer.cpp).
     float line_width = 1.0f;
     // Vulkan provoking vertex: the second line vertex when true (LAST_VERTEX,
-    // the default), the first when false. Unused by points.
+    // the default), the first when false. Unused by points and by triangles
+    // when `provoking_slot` is populated.
     bool provoking_last = true;
+    // Per-primitive provoking-vertex slot (0..2) within each three-vertex
+    // record passed to rasterize_triangle_list.  When non-empty its size must
+    // equal vertex_count/3; it selects which original vertex's flat varyings
+    // survive clipping (triangles), which endpoint supplies flat line
+    // varyings (0/1), or slot 0 for points.  Empty preserves slot 0 for
+    // triangles/points and `provoking_last` for lines.
+    std::vector<uint8_t> provoking_slot;
     // Per-varying interpolation mode, parallel to `varying_offsets`:
     // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
     // 2 = noperspective (linear in screen space).  Empty means all smooth.

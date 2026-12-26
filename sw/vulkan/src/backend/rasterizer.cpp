@@ -390,6 +390,18 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
     }
+    if (!config.provoking_slot.empty()) {
+        if (config.provoking_slot.size() != vertex_count / 3) {
+            *error = "provoking slot array must match the primitive count";
+            return false;
+        }
+        for (uint8_t slot : config.provoking_slot) {
+            if (slot > 2) {
+                *error = "provoking slot must be 0, 1 or 2";
+                return false;
+            }
+        }
+    }
     const double eps = static_cast<double>(config.w_epsilon);
     if (eps <= 0.0) {
         *error = "near-plane epsilon must be positive";
@@ -468,6 +480,11 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             local.degenerate++;
             continue;
         }
+        const uint8_t prov_slot =
+            config.provoking_slot.empty()
+                ? ((config.prim_kind == 2 && config.provoking_last) ? 1u
+                                                                    : 0u)
+                : config.provoking_slot[t];
         if (config.prim_kind != 0) {
             auto viewport_depth = [&vp, &config](double ndc_z) {
                 double d = static_cast<double>(vp.min_depth) +
@@ -600,7 +617,6 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             const double len2 = dx * dx + dy * dy;
             const double invw0 = 1.0 / sv[0].w;
             const double invw1 = 1.0 / sv[1].w;
-            const uint32_t prov = config.provoking_last ? 1u : 0u;
             const bool wide = config.line_width > 1.0f;
             int64_t bx0, bx1, by0, by1;
             if (wide) {
@@ -679,12 +695,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::vector<double> vary(4u * varying_count);
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         const uint8_t mode = varying_mode(v);
-                        const ScreenVertex& fv = sv[prov];
                         for (uint32_t c = 0; c < 4; ++c) {
                             const double a0 = sv[0].vary[4 * v + c];
                             const double a1 = sv[1].vary[4 * v + c];
                             if (mode == 1) {
-                                vary[4 * v + c] = fv.vary[4 * v + c];
+                                vary[4 * v + c] =
+                                    poly_in[prov_slot].vary[4 * v + c];
                             } else if (mode == 2) {
                                 vary[4 * v + c] =
                                     (1.0 - t) * a0 + t * a1;
@@ -819,7 +835,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             auto varying_value = [&](uint32_t v, uint32_t c, double qx,
                                      double qy) -> float {
                 const uint8_t mode = varying_mode(v);
-                if (mode == 1) return sv[0].vary[4 * v + c];
+                if (mode == 1)
+                    return poly_in[prov_slot].vary[4 * v + c];
                 const double qe0 = edge(sv[1].x, sv[1].y, sv[2].x, sv[2].y,
                                         qx, qy);
                 const double qe1 = edge(sv[2].x, sv[2].y, sv[0].x, sv[0].y,
@@ -930,7 +947,10 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         std::vector<double> vary(4u * varying_count);
                         for (uint32_t v = 0; v < varying_count; ++v)
                             for (uint32_t c = 0; c < 4; ++c)
-                                vary[4 * v + c] = p.vary[4 * v + c];
+                                vary[4 * v + c] =
+                                    varying_mode(v) == 1
+                                        ? poly_in[prov_slot].vary[4 * v + c]
+                                        : p.vary[4 * v + c];
                         for (int64_t py2 = pminy; py2 <= pmaxy; ++py2) {
                             for (int64_t px2 = pminx; px2 <= pmaxx; ++px2) {
                                 const double qx =
@@ -1039,8 +1059,6 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             const double depth = viewport_depth(
                                 (1.0 - t) * A.z + t * B.z);
                             std::vector<double> vary(4u * varying_count);
-                            const ScreenVertex& fv =
-                                config.provoking_last ? B : A;
                             for (uint32_t v = 0; v < varying_count; ++v) {
                                 const uint8_t mode = varying_mode(v);
                                 for (uint32_t c = 0; c < 4; ++c) {
@@ -1048,7 +1066,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                     const double a1 = B.vary[4 * v + c];
                                     if (mode == 1)
                                         vary[4 * v + c] =
-                                            fv.vary[4 * v + c];
+                                            poly_in[prov_slot].vary[4 * v + c];
                                     else if (mode == 2)
                                         vary[4 * v + c] =
                                             (1.0 - t) * a0 + t * a1;

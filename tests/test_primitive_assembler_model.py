@@ -358,6 +358,33 @@ def topology_fetch_positions(topology: str, prim: int) -> tuple[int, ...]:
     return topology_positions(topology, prim)
 
 
+def provoking_slots(topology: str,
+                    positions: tuple[int, int, int]) -> tuple[int, int]:
+    """FIRST/LAST provoking slot (0..2) within one primitive's tuple.
+
+    Vulkan selects the unwound input-order corner rather than the
+    winding-corrected triangle corner: triangle strips use window slots 0/2
+    (their odd triangle swaps slots 0/1, so FIRST is slot 1 there), fans use
+    rim slots 1/2, and adjacency triangle strips swap LAST to slot 1 on odd
+    windows. Restart keeps positions monotonic inside each segment, so the
+    strip/adjacency-strip slots are the minimum/maximum position.
+    """
+    if topology in ("list", "triangle_list_adjacency"):
+        return (0, 2)
+    if topology in ("strip", "triangle_strip_adjacency"):
+        first = min(range(3), key=lambda i: positions[i])
+        last = max(range(3), key=lambda i: positions[i])
+        return (first, last)
+    if topology == "fan":
+        return (1, 2)
+    if topology == "point":
+        return (0, 0)
+    if topology in ("line_list", "line_strip",
+                    "line_list_adjacency", "line_strip_adjacency"):
+        return (0, 1)
+    raise ValueError(f"unknown topology {topology!r}")
+
+
 def index_reset_value(index_format: int) -> int:
     """Primitive-restart reset value for UINT16/UINT32/UINT8 (formats 0/1/2)."""
     if index_format == 0:
@@ -548,15 +575,10 @@ def assemble(
     line = topology in ("line_list", "line_strip",
                         "line_list_adjacency", "line_strip_adjacency")
 
-    def selected_slot(t: int, verts: list[ClipVertex]) -> int:
+    def selected_slot(t: int, prov_pos: int) -> int:
         if vp_indexes is None:
             return 0
-        if point:
-            sel = vp_indexes[slot(t, 0)]
-        elif line:
-            sel = vp_indexes[slot(t, 1 if provoking_last else 0)]
-        else:
-            sel = vp_indexes[slot(t, 2 if provoking_last else 0)]
+        sel = vp_indexes[slot(t, prov_pos)]
         if sel < 0 or sel >= viewport_count:
             return -1
         return sel
@@ -566,7 +588,10 @@ def assemble(
         verts = [raw[slot(t, k)] for k in range(count)]
         if any(v is None for v in verts):
             continue
-        sel = selected_slot(t, verts)
+        first_slot, last_slot = provoking_slots(
+            topology, (slots[3 * t], slots[3 * t + 1], slots[3 * t + 2]))
+        prov_pos = last_slot if provoking_last else first_slot
+        sel = selected_slot(t, prov_pos)
         if sel < 0:
             continue
         vsel = vp if vp_indexes is None else viewports[sel]
@@ -587,10 +612,7 @@ def assemble(
                 tri_scissors.append(scissor)
             continue
         if line:
-            # Vulkan LAST_VERTEX_CONVENTION (the default): a line's flat
-            # attributes come from the second vertex; FIRST_VERTEX uses the
-            # first.
-            prov = verts[1].payload if provoking_last else verts[0].payload
+            prov = verts[prov_pos].payload
             provoking.append(prov)
             poly = clip_line(verts[0], verts[1], guard, depth_clamp)
             if len(poly) < 2:
@@ -607,7 +629,7 @@ def assemble(
                 tri_scissors.append(scissor)
             continue
         tri = verts
-        prov = tri[2].payload if provoking_last else tri[0].payload
+        prov = tri[prov_pos].payload
         # Triangle clipping is unchanged: the G6.1 path does not expose depth
         # clamp in this Python model.
         poly = clip_polygon(
@@ -861,8 +883,82 @@ class TestTopology(unittest.TestCase):
         first = assemble(verts, topology="strip", provoking_last=False,
                          payloads=[0x11, 0x22, 0x33, 0x44])
         self.assertEqual(first.triangles[0][0].payload, 0x11)
-        # The odd strip triangle is (v2, v1, v3): its first vertex is v2.
-        self.assertEqual(first.triangles[1][0].payload, 0x33)
+        # Strip FIRST_VERTEX follows the unwound sliding window start: the
+        # odd triangle is window (v1, v2, v3) (raster order v2, v1, v3), so
+        # its first vertex is v1 (slot 1), not the winding-corrected v2.
+        self.assertEqual(first.triangles[1][0].payload, 0x22)
+
+    def test_provoking_vertex_topologies(self) -> None:
+        verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                 (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)]
+        payloads = [0x11, 0x22, 0x33, 0x44]
+        strip_first = assemble(verts, topology="strip",
+                               payloads=payloads, provoking_last=False)
+        strip_last = assemble(verts, topology="strip", payloads=payloads)
+        self.assertEqual([t[0].payload for t in strip_first.triangles],
+                         [0x11, 0x22])
+        self.assertEqual([t[0].payload for t in strip_last.triangles],
+                         [0x33, 0x44])
+
+        fan_verts = [(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                     (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0)]
+        fan_p = [0x11, 0x22, 0x33, 0x44]
+        fan_first = assemble(fan_verts, topology="fan", payloads=fan_p,
+                             provoking_last=False)
+        fan_last = assemble(fan_verts, topology="fan", payloads=fan_p)
+        self.assertEqual([t[0].payload for t in fan_first.triangles],
+                         [0x22, 0x33])
+        self.assertEqual([t[0].payload for t in fan_last.triangles],
+                         [0x33, 0x44])
+
+        # Adjacency triangle strips: odd LAST is window slot 4 (v6 = 0x44),
+        # not the second main vertex (v4 = 0x33).
+        adj_verts = [(-1.0, -1.0, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0),
+                     (1.0, -1.0, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0),
+                     (-1.0, 1.0, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0),
+                     (1.0, 1.0, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0)]
+        adj_p = [0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3,
+                 0x44, 0xA4]
+        adj_first = assemble(adj_verts, topology="triangle_strip_adjacency",
+                             payloads=adj_p, provoking_last=False)
+        adj_last = assemble(adj_verts, topology="triangle_strip_adjacency",
+                            payloads=adj_p)
+        self.assertEqual(len(adj_first.triangles), 2)
+        self.assertEqual([t[0].payload for t in adj_first.triangles],
+                         [0x11, 0x22])
+        self.assertEqual([t[0].payload for t in adj_last.triangles],
+                         [0x33, 0x44])
+
+    def test_provoking_vertex_restart_parity_and_fan(self) -> None:
+        verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                 (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0),
+                 (0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                 (0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)]
+        indices = [0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7]
+        payloads = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]
+        strip_first = assemble(
+            verts, topology="strip", indices=indices, restart=True,
+            payloads=payloads, provoking_last=False)
+        strip_last = assemble(
+            verts, topology="strip", indices=indices, restart=True,
+            payloads=payloads)
+        # Second segment restarts parity at local j=0: FIRST uses 0x55,
+        # 0x66 (not 0x66, 0x77) and LAST uses 0x77, 0x88.
+        self.assertEqual([t[0].payload for t in strip_first.triangles],
+                         [0x11, 0x22, 0x55, 0x66])
+        self.assertEqual([t[0].payload for t in strip_last.triangles],
+                         [0x33, 0x44, 0x77, 0x88])
+
+        fan_verts = [(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                     (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                     (0.7, 0.7, 0.5, 1.0), (0.0, 0.7, 0.5, 1.0)]
+        fan_first = assemble(
+            fan_verts, topology="fan",
+            indices=[0, 1, 2, 3, 0xFFFF, 0, 4, 5], restart=True,
+            payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+            provoking_last=False)
+        self.assertEqual([t[0].payload for t in fan_first.triangles],
+                         [0x22, 0x33, 0x55])
 
     def test_indexed_list(self) -> None:
         verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),

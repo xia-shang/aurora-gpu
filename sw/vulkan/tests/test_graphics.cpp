@@ -2937,9 +2937,9 @@ bool test_shader_breadth(GfxContext& ctx, VkRenderPass rp) {
                 "back (blue) pixels=%u\n",
                 front_red, front_blue);
 
-    // Flat integer varying: the left triangle (provoking vertex index 0) is
-    // red; the right triangle (provoking vertex index 3) is green even though
-    // its other vertices carry different tags.
+    // Flat integer varying: the left triangle's LAST (default provoking)
+    // vertex tag is 2 (red); the right triangle's last vertex tag is 5
+    // (green); FIRST tags 0/3 would be blue.
     if (!draw_flat_varying(ctx, rp, &px)) return false;
     uint32_t left_red = 0, left_green = 0, right_red = 0, right_green = 0;
     for (uint32_t y = 0; y < kH; ++y) {

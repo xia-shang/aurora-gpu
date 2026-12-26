@@ -942,10 +942,10 @@ def main() -> int:
           struct.unpack_from("<I", strip_last, 16)[0] == 0x33
           and struct.unpack_from("<I", strip_last, 128 + 16)[0] == 0x44,
           "each strip triangle takes its newly added vertex")
-    check("strip provoking vertex first (odd triangle swaps)",
+    check("strip provoking vertex first (unwound window start)",
           struct.unpack_from("<I", strip_first, 16)[0] == 0x11
-          and struct.unpack_from("<I", strip_first, 128 + 16)[0] == 0x33,
-          "the odd strip triangle starts at the shared previous vertex")
+          and struct.unpack_from("<I", strip_first, 128 + 16)[0] == 0x22,
+          "the odd strip triangle's first vertex is window v1")
     restart_last = open(f"{args.out}/restart_strip_u16_records.bin",
                         "rb").read()
     restart_first = open(f"{args.out}/restart_strip_prov_first_records.bin",
@@ -956,7 +956,7 @@ def main() -> int:
           struct.unpack_from("<I", restart_last, 16)[0] == 0x33
           and struct.unpack_from("<I", restart_last, 2 * 128 + 16)[0] == 0x77
           and struct.unpack_from("<I", restart_first, 16)[0] == 0x11
-          and struct.unpack_from("<I", restart_first, 128 + 16)[0] == 0x33
+          and struct.unpack_from("<I", restart_first, 128 + 16)[0] == 0x22
           and struct.unpack_from("<I", restart_first,
                                  2 * 128 + 16)[0] == 0x55,
           "second segment is an even-parity strip again")

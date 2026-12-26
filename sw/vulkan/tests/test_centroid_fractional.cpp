@@ -1116,7 +1116,7 @@ bool run_centroid_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
                     first = lowest_bit(sel, samples);
                 }
                 const float flat_term =
-                    static_cast<float>(tri.attr[0]) > 0.5f ? 0.25f : 0.0f;
+                    static_cast<float>(tri.attr[2]) > 0.5f ? 0.25f : 0.0f;
                 if (n_shade == 0) {
                     uint8_t rgba[4];
                     const double center_persp =
