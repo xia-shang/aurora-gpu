@@ -303,7 +303,7 @@ same change.
 | `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
 | `soc-shared-rtl` | `PASS legacy-shared` + `SOC MATRIX SUMMARY PASS rows=1` (8 evidence + 1 output word; SKIP 77 if firmware/SoC artifacts absent or stale) |
 | `gem5-arch-gate` | 32 golden vectors (`0x20`) |
-| `deqp-vk-api` | 791 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
+| `deqp-vk-api` | 793 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
 | `deqp-vk-sim` | 21 tracked sim cases when `DEQP_VK_BIN` and `aurora_sim` exist; SKIP otherwise |
 
 The four legacy tensor/LLM/MMA/cooperative-matrix entries
@@ -444,7 +444,7 @@ corresponding RTL rows were `SKIP`s.
 | V2 | SKIP (release gate) | merged default fresh build + contracts and host sweep are recorded in `docs/06` §22 (Python 1,300 / non-legacy 1,271; configured CTest 275/165; host 97 PASS + 4 SKIP + 1 honest CTS FAIL; smoke/G3/L1D/L1I/L2 contracts exact); full 275-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP (release gate) | configured CTest **315 rows / 185 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim\|rtl'` is **121 rows: 117 PASS + 4 SKIP** (stale host expectations fixed by `rcfix`; `cts_deqp_api` now passes the 791-case host subset); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`, and locally exercised with 1.3.9.2: host 791/791 PASS, fast RTL sim 21/21 PASS (`docs/06` §22-§52); full RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
+| V5 | SKIP (release gate) | configured CTest **317 rows / 186 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim\|rtl'` is **121 rows: 117 PASS + 4 SKIP** (stale host expectations fixed by `rcfix`; `cts_deqp_api` now passes the 793-case host subset); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`, and locally exercised with 1.3.9.2: host 793/793 PASS, fast RTL sim 21/21 PASS (`docs/06` §22-§54); full RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
