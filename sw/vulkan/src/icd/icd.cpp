@@ -75,6 +75,57 @@ constexpr uint32_t kMaxInlineUniformTotalSize =
 // constant-bank descriptor table as ordinary descriptor sets.
 constexpr uint32_t kMaxPushDescriptors = 32;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
+// AURORA_VK_FORCE_API_VERSION optionally caps the advertised Vulkan API
+// version for CTS milestone runs (for example AURORA_VK_FORCE_API_VERSION=1.1
+// makes dEQP derive usedApiVersion 1.1).  When unset the ICD advertises 1.3
+// exactly as before.  Values must be 1.0, 1.1, 1.2 or 1.3 (an optional .patch
+// suffix is accepted and ignored); malformed or unsupported values fail
+// instance enumeration/creation loudly instead of silently falling back.
+bool parse_forced_api_version(uint32_t* out) {
+    if (!out) return false;
+    const char* env = std::getenv("AURORA_VK_FORCE_API_VERSION");
+    if (!env || !*env) {
+        *out = kApiVersion;
+        return true;
+    }
+    const char* p = env;
+    auto read_number = [&](uint32_t* value, uint32_t max) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t v = 0;
+        while (*p >= '0' && *p <= '9') {
+            v = v * 10u + static_cast<uint32_t>(*p - '0');
+            if (v > max) return false;
+            ++p;
+        }
+        *value = v;
+        return true;
+    };
+    uint32_t major = 0, minor = 0;
+    if (!read_number(&major, 1u) || *p != '.') return false;
+    ++p;
+    if (!read_number(&minor, 9u)) return false;
+    if (*p == '.') {
+        ++p;
+        uint32_t patch = 0;
+        if (!read_number(&patch, 999u)) return false;
+    }
+    if (*p != '\0' || major != 1u || minor > 3u) return false;
+    const uint32_t version = VK_MAKE_API_VERSION(0, major, minor, 0);
+    if (version < VK_API_VERSION_1_0 || version > kApiVersion) return false;
+    *out = version;
+    return true;
+}
+
+uint32_t effective_api_version() {
+    uint32_t version = 0;
+    if (!parse_forced_api_version(&version)) {
+        const char* env = std::getenv("AURORA_VK_FORCE_API_VERSION");
+        ICD_ERROR("AURORA_VK_FORCE_API_VERSION='%s' is invalid (expected 1.0, "
+                  "1.1, 1.2 or 1.3)", env ? env : "");
+        return 0;
+    }
+    return version;
+}
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 // Vulkan's VkPhysicalDeviceMaintenance4Properties::maxBufferSize has a 1 GiB
 // minimum.  Buffer creation is metadata-only until memory is bound, so the
@@ -1657,7 +1708,8 @@ VkPhysicalDevice_T* physical_device() {
         g_physical.h.object_id =
             g_next_object_id.fetch_add(1, std::memory_order_relaxed);
         VkPhysicalDeviceProperties& p = g_physical.props;
-        p.apiVersion = kApiVersion;
+        const uint32_t api_version = effective_api_version();
+        p.apiVersion = api_version ? api_version : kApiVersion;
         p.driverVersion = 1;
         p.vendorID = 0x4155;  // "AU"
         p.deviceID = 0x0001;
@@ -16620,7 +16672,9 @@ vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
     if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
-    *pApiVersion = kApiVersion;
+    const uint32_t api_version = effective_api_version();
+    if (!api_version) return VK_ERROR_INITIALIZATION_FAILED;
+    *pApiVersion = api_version;
     return VK_SUCCESS;
 }
 
@@ -16707,14 +16761,30 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
                   VK_VERSION_MAJOR(requested), VK_VERSION_MINOR(requested));
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
+    const uint32_t effective_api = effective_api_version();
+    if (!effective_api) return VK_ERROR_INITIALIZATION_FAILED;
+    // The override caps the negotiated instance API version.  dEQP's
+    // framework probes an instance at its compiled-in maximum (1.3 here)
+    // before inspecting VkPhysicalDeviceProperties::apiVersion, so a newer
+    // request under AURORA_VK_FORCE_API_VERSION is clamped rather than
+    // rejected; the CTS then derives usedApiVersion from the capped device
+    // version and creates its real instance/device at that version.
+    const uint32_t requested_minor = VK_VERSION_MINOR(requested);
+    const uint32_t effective_minor = VK_VERSION_MINOR(effective_api);
+    const uint32_t negotiated =
+        (VK_VERSION_MAJOR(requested) > VK_VERSION_MAJOR(effective_api) ||
+         (VK_VERSION_MAJOR(requested) == VK_VERSION_MAJOR(effective_api) &&
+          requested_minor > effective_minor))
+            ? effective_api
+            : requested;
     VkInstance_T* inst = new_obj<VkInstance_T>();
     inst->h.type = ObjType::Instance;
-    inst->api_version = requested;
-    physical_device()->instance_api_version = requested;
+    inst->api_version = negotiated;
+    physical_device()->instance_api_version = negotiated;
     *pInstance = reinterpret_cast<VkInstance>(inst);
     trace_span.arg(aurora::trace::Args()
                        .u64("instance", reinterpret_cast<uintptr_t>(inst))
-                       .num("apiVersion", requested));
+                       .num("apiVersion", negotiated));
     return VK_SUCCESS;
 }
 
@@ -18268,6 +18338,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 ObjType::PhysicalDevice))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfo || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPhysicalDevice_T* phys_dev =
+        reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice);
+    const uint32_t instance_api_version = phys_dev->instance_api_version;
     bool mirror_clamp_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
@@ -18473,6 +18546,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                if (instance_api_version < VK_API_VERSION_1_1) {
+                    ICD_ERROR("vkCreateDevice: VkPhysicalDeviceVulkan11Features "
+                              "requires a Vulkan 1.1 instance");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan11Features*>(s);
                 VkPhysicalDeviceVulkan11Features allowed{};
@@ -18497,6 +18575,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                if (instance_api_version < VK_API_VERSION_1_2) {
+                    ICD_ERROR("vkCreateDevice: VkPhysicalDeviceVulkan12Features "
+                              "requires a Vulkan 1.2 instance");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan12Features*>(s);
                 v12_feature_struct_present = true;
@@ -18577,6 +18660,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+                if (instance_api_version < VK_API_VERSION_1_3) {
+                    ICD_ERROR("vkCreateDevice: VkPhysicalDeviceVulkan13Features "
+                              "requires a Vulkan 1.3 instance");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan13Features*>(s);
                 VkPhysicalDeviceVulkan13Features allowed{};
@@ -19331,9 +19419,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
         dev->enabled_extensions.insert(
             pCreateInfo->ppEnabledExtensionNames[i]);
-    dev->instance_api_version =
-        reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
-            ->instance_api_version;
+    dev->instance_api_version = instance_api_version;
     dev->descriptor_update_template_available =
         dev->instance_api_version >= VK_API_VERSION_1_1 ||
         dev->enabled_extensions.count("VK_KHR_descriptor_update_template") !=

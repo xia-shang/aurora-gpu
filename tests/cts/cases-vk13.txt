@@ -1,0 +1,942 @@
+# Aurora tracked dEQP-VK case selection (V5, Vulkan 1.3 graphics + general
+# compute).  This is a *subset*, not the full Vulkan CTS.  Every name below is
+# an exact leaf case from the Khronos VK-GL-CTS case lists; the parameterized
+# leaves are chosen explicitly so the tracked set is bounded and reviewable.
+# dEQP is external and is never vendored by Aurora.
+#
+# The [host] section runs on the host RefBackend (AURORA_VK_BACKEND unset).
+# The [sim] section runs on the RTL SimBackend (AURORA_VK_BACKEND=sim) and
+# needs a fresh build/obj_dir/aurora_sim.  No cooperative-matrix, tensor or
+# MMA case is tracked: those features are not advertised (docs/21).
+#
+# The count of names in each section is part of the release-gate count
+# contract.  Adding or removing a case updates docs/17-release-gate.md and
+# scripts/release_gate.py in the same change.
+
+[host]
+# Instance/device properties and API version negotiation.
+dEQP-VK.api.info.format_properties.undefined
+dEQP-VK.api.info.get_physical_device_properties2.features.core
+dEQP-VK.api.version_check.version
+# Object lifetime: allocation callbacks on a framebuffer.
+dEQP-VK.api.object_management.single_alloc_callbacks.buffer_storage_small
+# Buffer copy path (whole/partial/regions/unaligned regions).
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.whole
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.partial
+# General compute: SSBO copy shapes and empty dispatch.
+dEQP-VK.compute.pipeline.basic.copy_ssbo_single_invocation
+dEQP-VK.compute.pipeline.basic.empty_shader
+dEQP-VK.compute.pipeline.basic.empty_workgroup_x
+# Storage-buffer and uniform-buffer paths.
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_uint
+dEQP-VK.ssbo.layout.single_basic_type.std140.bool
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_uint
+dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_single_invocation
+# Single-queue synchronization on the same submit path.
+dEQP-VK.synchronization.basic.binary_semaphore.one_queue
+dEQP-VK.synchronization.basic.event.host_set_reset
+dEQP-VK.synchronization.basic.event.device_set_reset
+
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.point_list.1
+# Dynamic-rendering primary buffer with GENERAL attachment layout.
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_list.1
+
+# Expanded host API/graphics/compute/sync breadth (verified 1.3.9.2 host run):
+# rasterization/culling/scissor, dynamic rendering, indexed draws, copy/blit,
+# fence/timeline/query/pipeline cache, compute/SSBO, properties2/image objects,
+# vertex/fragment uniform-block shaders and descriptor stage masks.
+dEQP-VK.rasterization.fill_rules.basic_quad
+dEQP-VK.rasterization.fill_rules.basic_quad_reverse
+dEQP-VK.rasterization.culling.back_triangles
+dEQP-VK.rasterization.culling.front_triangles
+dEQP-VK.fragment_operations.scissor.triangles.inside
+dEQP-VK.fragment_operations.scissor.triangles.partially_inside
+dEQP-VK.api.info.get_physical_device_properties2.properties.basic
+dEQP-VK.api.object_management.single_alloc_callbacks.image_2d
+dEQP-VK.ubo.single_basic_type.std140.highp.int.both
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_fan.1
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_fan.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.17
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.17
+dEQP-VK.draw.renderpass.basic_draw.draw.line_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.3
+dEQP-VK.draw.renderpass.basic_draw.draw.point_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.triangle_fan.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.line_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw_indexed.point_list.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_strip.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.triangle_fan.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw_indexed.triangle_list.1
+dEQP-VK.draw.dynamic_rendering.primary_cmd_buff.basic_draw.draw.point_list.1
+dEQP-VK.api.info.extension_core_versions.extension_core_versions
+dEQP-VK.api.object_management.single_alloc_callbacks.descriptor_pool
+dEQP-VK.api.object_management.single_alloc_callbacks.semaphore
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.unaligned_regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer_with_offset.0_0
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.2d_images.whole
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.2d_images.whole
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.whole.nearest
+dEQP-VK.synchronization.basic.fence.one
+dEQP-VK.synchronization.basic.fence.multi
+dEQP-VK.synchronization.basic.timeline_semaphore.one_queue
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_int
+dEQP-VK.ssbo.layout.single_basic_type.std430.bool
+dEQP-VK.synchronization.basic.fence.empty_submit
+dEQP-VK.synchronization.basic.fence.one_signaled
+dEQP-VK.synchronization.basic.fence.multiple_signaled
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_any_current_value
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_all_current_value
+dEQP-VK.synchronization.timeline_semaphore.device_host.misc.initial_value
+dEQP-VK.synchronization2.basic.binary_semaphore.none_wait_submit
+# dEQP-VK.synchronization2.basic.event.none_set_reset omitted: 1.3.9.2 leaf sets
+# VkMemoryBarrier2::dstStageMask to VK_PIPELINE_STAGE_2_HOST_BIT in vkCmdSetEvent2,
+# which current VUID-vkCmdSetEvent2-dstStageMask-09392 forbids and the ICD rejects loudly.
+dEQP-VK.pipeline.monolithic.timestamp.misc_tests.timestamp_only
+dEQP-VK.pipeline.monolithic.cache.compute_tests.compute_stage
+dEQP-VK.renderpass.no_draws.no_draw_clear_load_store
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_invocations
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_rw_single_invocation
+dEQP-VK.compute.pipeline.basic.ssbo_rw_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_local_barrier_single_invocation
+dEQP-VK.compute.pipeline.basic.ssbo_cmd_barrier_single
+dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_multiple_invocations
+dEQP-VK.compute.pipeline.basic.shared_var_single_invocation
+dEQP-VK.compute.pipeline.builtin_var.global_invocation_id
+dEQP-VK.compute.pipeline.builtin_var.local_invocation_index
+dEQP-VK.compute.pipeline.builtin_var.work_group_size
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_float
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_float
+
+# Merged API/compiler/format breadth (verified 1.3.9.2 host run):
+# entry points, dynamic state, blend constants/wideLines, renderpass simple.color,
+# BGRA8 write_ssbo_array.
+dEQP-VK.compute.pipeline.basic.write_ssbo_array
+dEQP-VK.api.version_check.entry_points
+dEQP-VK.dynamic_state.monolithic.vp_state.viewport
+dEQP-VK.dynamic_state.monolithic.general_state.state_persistence
+dEQP-VK.dynamic_state.monolithic.rs_state.line_width
+dEQP-VK.dynamic_state.monolithic.general_state.state_switch
+dEQP-VK.dynamic_state.monolithic.general_state.bind_order
+dEQP-VK.dynamic_state.monolithic.vp_state.scissor
+dEQP-VK.renderpass.dedicated_allocation.simple.color
+dEQP-VK.renderpass.suballocation.simple.color
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.viewport.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.line_width.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.blend_constants.before
+
+# Expanded host Vulkan API breadth (verified 1.3.9.2 host run):
+# D16 depth, render-pass 36-case matrix, RGBA32F + descriptor indexing,
+# RowMajor BDA, limits/features queries, synchronization breadth, and
+# image/format/query/transfer/atomic_operation coverage.
+dEQP-VK.query_pool.occlusion_query.basic_precise
+dEQP-VK.query_pool.occlusion_query.basic_conservative
+dEQP-VK.query_pool.occlusion_query.get_results_precise_size_64_wait_query_with_availability_draw_triangles
+dEQP-VK.query_pool.concurrent_queries.primary_command_buffer
+dEQP-VK.query_pool.concurrent_queries.secondary_command_buffer
+dEQP-VK.pipeline.monolithic.cache.graphics_tests.vertex_stage_fragment_stage
+dEQP-VK.pipeline.monolithic.cache.misc_tests.cache_header_test
+dEQP-VK.renderpass2.dedicated_allocation.simple.color
+dEQP-VK.renderpass2.dedicated_allocation.simple.color_depth
+dEQP-VK.renderpass2.dedicated_allocation.simple.color_depth_stencil
+dEQP-VK.renderpass2.dedicated_allocation.simple.color_stencil
+dEQP-VK.renderpass2.dedicated_allocation.simple.color_unused_omit_blend_state
+dEQP-VK.renderpass2.dedicated_allocation.simple.depth
+dEQP-VK.renderpass2.dedicated_allocation.simple.depth_stencil
+dEQP-VK.renderpass2.dedicated_allocation.simple.no_attachments
+dEQP-VK.renderpass2.dedicated_allocation.simple.stencil
+dEQP-VK.renderpass2.suballocation.simple.color
+dEQP-VK.renderpass2.suballocation.simple.color_depth
+dEQP-VK.renderpass2.suballocation.simple.color_depth_stencil
+dEQP-VK.renderpass2.suballocation.simple.color_stencil
+dEQP-VK.renderpass2.suballocation.simple.color_unused_omit_blend_state
+dEQP-VK.renderpass2.suballocation.simple.depth
+dEQP-VK.renderpass2.suballocation.simple.depth_stencil
+dEQP-VK.renderpass2.suballocation.simple.no_attachments
+dEQP-VK.renderpass2.suballocation.simple.stencil
+dEQP-VK.renderpass.dedicated_allocation.simple.color_depth
+dEQP-VK.renderpass.dedicated_allocation.simple.color_depth_stencil
+dEQP-VK.renderpass.dedicated_allocation.simple.color_stencil
+dEQP-VK.renderpass.dedicated_allocation.simple.color_unused_omit_blend_state
+dEQP-VK.renderpass.dedicated_allocation.simple.depth
+dEQP-VK.renderpass.dedicated_allocation.simple.depth_stencil
+dEQP-VK.renderpass.dedicated_allocation.simple.no_attachments
+dEQP-VK.renderpass.dedicated_allocation.simple.stencil
+dEQP-VK.renderpass.suballocation.simple.color_depth
+dEQP-VK.renderpass.suballocation.simple.color_depth_stencil
+dEQP-VK.renderpass.suballocation.simple.color_stencil
+dEQP-VK.renderpass.suballocation.simple.color_unused_omit_blend_state
+dEQP-VK.renderpass.suballocation.simple.depth
+dEQP-VK.renderpass.suballocation.simple.depth_stencil
+dEQP-VK.renderpass.suballocation.simple.no_attachments
+dEQP-VK.renderpass.suballocation.simple.stencil
+dEQP-VK.descriptor_indexing.storage_buffer
+dEQP-VK.descriptor_indexing.storage_buffer_dynamic
+dEQP-VK.descriptor_indexing.storage_buffer_minNonUniform
+dEQP-VK.descriptor_indexing.storage_buffer_after_bind
+dEQP-VK.dynamic_state.monolithic.rs_state.depth_bias
+dEQP-VK.descriptor_indexing.storage_buffer_lifetime
+dEQP-VK.descriptor_indexing.storage_buffer_after_bind_lifetime
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.load.nostore.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.load.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.baseubo.load.nostore.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.baseubo.load.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.load.store.single.std140.comp_offset_nonzero
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.baseubo.load.store.single.std140.comp_offset_nonzero
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.load.store.multi.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.baseubo.load.store.multi.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.convert.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.baseubo.convert.nostore.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.convertuvec2.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.convertchecku64.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.crossconvertu2p.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set0.depth1.basessbo.crossconvertp2u.store.single.std140.comp
+dEQP-VK.binding_model.buffer_device_address.set3.depth1.basessbo.load.store.single.std140.comp
+dEQP-VK.api.info.get_physical_device_properties2.features.create_device_with_promoted11_structures
+dEQP-VK.api.info.get_physical_device_properties2.features.create_device_with_promoted12_structures
+dEQP-VK.synchronization.basic.event.multi_secondary_command_buffer
+dEQP-VK.synchronization.basic.event.multi_submit_multi_command_buffer
+dEQP-VK.synchronization.basic.event.single_submit_multi_command_buffer
+dEQP-VK.synchronization.basic.fence.multi_waitall_false
+dEQP-VK.synchronization.basic.timeline_semaphore.chain
+dEQP-VK.synchronization.basic.timeline_semaphore.two_threads
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_all_lesser_value
+dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_any_lesser_value
+dEQP-VK.synchronization.timeline_semaphore.device_host.misc.max_difference_value
+dEQP-VK.synchronization.timeline_semaphore.wait.all_signal_from_host
+dEQP-VK.synchronization.timeline_semaphore.wait.one_signal_from_host
+dEQP-VK.synchronization2.basic.binary_semaphore.chain
+dEQP-VK.synchronization2.basic.binary_semaphore.one_queue
+dEQP-VK.synchronization2.basic.binary_semaphore.one_queue_typed
+dEQP-VK.synchronization2.basic.event.device_set_reset
+dEQP-VK.synchronization2.basic.event.multi_secondary_command_buffer
+dEQP-VK.synchronization2.basic.event.multi_secondary_command_buffer_device_only
+dEQP-VK.synchronization2.basic.event.multi_submit_multi_command_buffer
+dEQP-VK.synchronization2.basic.event.multi_submit_multi_command_buffer_device_only
+dEQP-VK.synchronization2.basic.event.single_submit_multi_command_buffer
+dEQP-VK.synchronization2.basic.event.single_submit_multi_command_buffer_device_only
+dEQP-VK.synchronization2.basic.timeline_semaphore.chain
+dEQP-VK.synchronization2.basic.timeline_semaphore.one_queue
+dEQP-VK.api.info.format_properties.r8_uscaled
+dEQP-VK.api.info.format_properties.r8_srgb
+dEQP-VK.api.info.format_properties.b5g6r5_unorm_pack16
+dEQP-VK.api.info.format_properties.r8g8b8_unorm
+dEQP-VK.api.info.format_properties.r8g8b8a8_uscaled
+dEQP-VK.api.info.format_properties.a2r10g10b10_unorm_pack32
+dEQP-VK.api.info.format_properties.b8g8r8a8_snorm
+dEQP-VK.api.info.format_properties.d32_sfloat
+dEQP-VK.api.info.format_properties.depth_stencil
+dEQP-VK.api.info.image_format_properties.2d.linear.r8g8b8a8_unorm
+dEQP-VK.api.info.image_format_properties.2d.linear.r8g8b8a8_srgb
+dEQP-VK.api.info.image_format_properties.2d.linear.b8g8r8a8_unorm
+dEQP-VK.api.info.image_format_properties.2d.linear.r8_unorm
+dEQP-VK.api.info.image_format_properties.2d.linear.r16_unorm
+dEQP-VK.api.info.image_format_properties.2d.linear.d16_unorm
+dEQP-VK.api.info.image_format_properties.2d.linear.d32_sfloat
+dEQP-VK.api.info.image_format_properties.2d.linear.r8g8b8a8_uint
+dEQP-VK.api.info.image_format_properties.3d.linear.r8g8b8a8_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.r8_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.r16_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.d16_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.d32_sfloat
+dEQP-VK.api.info.image_format_properties2.2d.linear.r8g8b8a8_unorm
+dEQP-VK.api.info.image_format_properties2.3d.linear.r8g8b8a8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.optimal.r8_unorm
+dEQP-VK.api.info.sparse_image_format_properties2.2d.linear.r8g8b8a8_unorm
+dEQP-VK.api.info.sparse_image_format_properties2.2d.optimal.r8g8b8a8_unorm
+dEQP-VK.api.info.sparse_image_format_properties2.2d.linear.b8g8r8a8_unorm
+dEQP-VK.image.subresource_layout.2d.1_level.r8_unorm
+dEQP-VK.image.subresource_layout.2d.1_level.r8_unorm_offset
+dEQP-VK.image.subresource_layout.2d.1_level.r16_unorm
+dEQP-VK.image.subresource_layout.2d.1_level.r16_unorm_offset
+dEQP-VK.image.subresource_layout.2d.1_level.r8g8b8a8_unorm
+dEQP-VK.image.subresource_layout.2d.1_level.r8g8b8a8_unorm_offset
+dEQP-VK.image.subresource_layout.2d.2_levels.r8g8b8a8_unorm
+dEQP-VK.image.subresource_layout.2d.4_levels.r8g8b8a8_unorm
+dEQP-VK.image.subresource_layout.2d_array.1_level.r8g8b8a8_unorm
+dEQP-VK.image.subresource_layout.3d.1_level.r8g8b8a8_unorm
+dEQP-VK.image.subresource_layout.3d.2_levels.r8g8b8a8_unorm
+dEQP-VK.image.queue_transfer.2d.16x15x1.r8g8b8a8_unorm
+dEQP-VK.image.queue_transfer.2d.16x15x1.b8g8r8a8_unorm
+dEQP-VK.image.queue_transfer.2d.16x15x1.r8_unorm
+dEQP-VK.image.queue_transfer.2d.16x15x1.r16_unorm
+dEQP-VK.image.queue_transfer.2d_array.4x3x2.r8g8b8a8_unorm
+dEQP-VK.image.queue_transfer.2d_array.16x15x16.r8g8b8a8_unorm
+dEQP-VK.image.queue_transfer.3d.16x15x1.r8g8b8a8_unorm
+dEQP-VK.image.queue_transfer.3d.4x3x2.r8g8b8a8_unorm
+dEQP-VK.image.atomic_operations.add.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.add.2d.notransfer.normal_read.normal_img.r32i_end_result
+dEQP-VK.image.atomic_operations.and.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.or.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.xor.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.min.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.max.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result
+dEQP-VK.image.atomic_operations.compare_exchange.2d.notransfer.normal_read.normal_img.r32ui_end_result
+
+# Copy/blit/resolve breadth (verified 1.3.9.2 host run):
+# overlapping source regions, mirrored blits, RGBA8/BGRA8 alias blits/copies,
+# size-compatible image copies and 4x/8x colour resolve/copy patterns.
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.2d_images.regions
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.2d_images.regions
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_x.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_y.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_xy.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_x.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_y.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_xy.linear
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_subregions.nearest
+dEQP-VK.api.copy_and_blit.core.blit_image.simple_tests.mirror_subregions.linear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.whole_image_diff_format
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_npot_diff_format_noclear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_npot_diff_format_clear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_pot_diff_format_clear
+dEQP-VK.api.copy_and_blit.core.image_to_image.simple_tests.partial_image_pot_diff_format_noclear
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.partial.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.partial.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.with_regions.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.with_regions.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.copy_with_regions_before_resolving.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.copy_with_regions_before_resolving.4_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole_copy_before_resolving_no_cab.8_bit
+dEQP-VK.api.copy_and_blit.core.resolve_image.whole_copy_before_resolving_no_cab.4_bit
+
+# Compute/SSBO/UBO + pipeline/cache/push-constant/creation-feedback breadth:
+dEQP-VK.compute.pipeline.basic.max_local_size_x
+dEQP-VK.compute.pipeline.basic.max_local_size_y
+dEQP-VK.compute.pipeline.basic.max_local_size_z
+dEQP-VK.compute.pipeline.basic.shared_var_single_group
+dEQP-VK.compute.pipeline.basic.shared_var_multiple_invocations
+dEQP-VK.compute.pipeline.basic.shared_var_multiple_groups
+dEQP-VK.compute.pipeline.basic.shared_atomic_op_single_invocation
+dEQP-VK.compute.pipeline.basic.shared_atomic_op_multiple_invocations
+dEQP-VK.compute.pipeline.basic.shared_atomic_op_single_group
+dEQP-VK.compute.pipeline.basic.shared_atomic_op_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_local_barrier_single_group
+dEQP-VK.compute.pipeline.basic.ssbo_local_barrier_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_cmd_barrier_multiple
+dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_single_group
+dEQP-VK.compute.pipeline.basic.ubo_to_ssbo_multiple_groups
+dEQP-VK.compute.pipeline.basic.ssbo_unsized_arr_single_invocation
+dEQP-VK.compute.pipeline.basic.ssbo_unsized_arr_multiple_groups
+dEQP-VK.compute.pipeline.basic.write_multiple_arr_single_invocation
+dEQP-VK.compute.pipeline.basic.write_multiple_arr_multiple_groups
+dEQP-VK.compute.pipeline.basic.write_multiple_unsized_arr_single_invocation
+dEQP-VK.compute.pipeline.basic.write_multiple_unsized_arr_multiple_groups
+dEQP-VK.compute.pipeline.basic.branch_past_barrier
+dEQP-VK.compute.pipeline.basic.pkadd_immediate
+dEQP-VK.compute.pipeline.basic.webgl_spirv_loop
+dEQP-VK.compute.pipeline.builtin_var.global_invocation_id_component
+dEQP-VK.compute.pipeline.builtin_var.local_invocation_id
+dEQP-VK.compute.pipeline.builtin_var.local_invocation_id_component
+dEQP-VK.compute.pipeline.builtin_var.work_group_id
+dEQP-VK.compute.pipeline.builtin_var.work_group_id_component
+dEQP-VK.compute.pipeline.builtin_var.num_work_groups
+dEQP-VK.compute.pipeline.builtin_var.num_work_groups_component
+dEQP-VK.compute.pipeline.builtin_var.work_group_size_component
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_vec4
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_vec4
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_ivec4
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_vec2
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_vec3
+dEQP-VK.ssbo.layout.single_basic_type.std140.highp_ivec2
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_int
+dEQP-VK.ssbo.layout.single_basic_type.std430.highp_vec2
+dEQP-VK.ssbo.layout.single_basic_array.std140.float
+dEQP-VK.ssbo.layout.single_basic_array.std430.float
+dEQP-VK.ssbo.layout.basic_unsized_array.std140.float
+dEQP-VK.ssbo.layout.basic_unsized_array.std430.float
+dEQP-VK.ssbo.layout.instance_array_basic_type.std140.float
+dEQP-VK.ssbo.layout.instance_array_basic_type.std430.float
+dEQP-VK.ssbo.layout.2_level_array.std140.float
+dEQP-VK.ssbo.layout.2_level_array.std430.float
+dEQP-VK.ssbo.layout.2_level_array.std430.int
+dEQP-VK.ssbo.layout.3_level_array.std140.float
+dEQP-VK.ssbo.layout.3_level_array.std430.float
+dEQP-VK.ssbo.readonly.layout.single_basic_type.std140.highp_float
+dEQP-VK.ssbo.readonly.layout.single_basic_type.std140.highp_int
+dEQP-VK.ubo.single_basic_type.std140.highp.float.both
+dEQP-VK.ubo.single_basic_type.std140.highp.vec4.both
+dEQP-VK.ubo.single_basic_type.std140.highp.uvec4.both
+dEQP-VK.ubo.single_basic_type.std140.highp.int.vertex
+dEQP-VK.ubo.single_basic_type.std140.highp.int.fragment
+dEQP-VK.ubo.single_basic_type.std140.highp.int.vertex_comp_access
+dEQP-VK.ubo.single_basic_type.std140.lowp.int.both
+dEQP-VK.ubo.single_basic_array.std140.float.both
+dEQP-VK.ubo.single_basic_array.std140.float.vertex
+dEQP-VK.ubo.single_struct.per_block_buffer.std140_both
+dEQP-VK.ubo.single_struct.per_block_buffer.std140_vertex
+dEQP-VK.ubo.multi_basic_types.per_block_buffer.std140_both
+dEQP-VK.ubo.multi_basic_types.single_buffer.std140_both
+dEQP-VK.pipeline.monolithic.cache.graphics_tests.vertex_stage_fragment_stage_externally_synchronized
+dEQP-VK.pipeline.monolithic.cache.misc_tests.invalid_size_test
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.sampled_images_3
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.sampled_images_16
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.storage_images_3
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.storage_images_8
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.samplers_3
+dEQP-VK.pipeline.monolithic.descriptor_limits.compute_shader.samplers_16
+dEQP-VK.pipeline.monolithic.push_constant.compute_pipeline.overwrite
+dEQP-VK.pipeline.monolithic.push_constant.graphics_pipeline.count_2_shaders_vert_frag
+dEQP-VK.pipeline.monolithic.push_constant.lifetime.bind_layout1_push_range0_bind_layout0
+dEQP-VK.pipeline.monolithic.push_constant.lifetime.pipeline_change_diff_range_bind_push_vert_and_comp
+dEQP-VK.pipeline.monolithic.push_constant.lifetime.pipeline_change_same_range_bind_push_vert_and_comp
+dEQP-VK.pipeline.monolithic.push_constant.lifetime.push_range0_bind_layout0_push_diff_overlapping_range1_push_range0
+dEQP-VK.pipeline.monolithic.push_constant.lifetime.push_range0_bind_layout1_overlapping_range_bind_layout0
+dEQP-VK.pipeline.monolithic.creation_feedback.graphics_tests.vertex_stage_fragment_stage
+dEQP-VK.pipeline.monolithic.creation_feedback.graphics_tests.vertex_stage_fragment_stage_delayed_destroy
+dEQP-VK.pipeline.monolithic.creation_feedback.graphics_tests.vertex_stage_fragment_stage_no_cache
+dEQP-VK.pipeline.monolithic.creation_feedback.graphics_tests.vertex_stage_fragment_stage_no_cache_zero_out_feedback_cout
+
+# Vulkan 1.2/1.3 core feature slice: maintenance4, hostQueryReset,
+# privateData, pipelineCreationCacheControl and separateDepthStencilLayouts
+# (features/promotion consistency, object private slots, cache-control
+# results, query reset/availability semantics and separate layout draw).
+dEQP-VK.api.info.get_physical_device_properties2.features.private_data_features
+dEQP-VK.api.info.get_physical_device_properties2.features.maintenance4_features
+dEQP-VK.api.info.get_physical_device_properties2.features.host_query_reset_features
+dEQP-VK.api.info.get_physical_device_properties2.features.separate_depth_stencil_layouts_features
+dEQP-VK.api.info.get_physical_device_properties2.features.pipeline_creation_cache_control_features
+dEQP-VK.api.info.get_physical_device_properties2.features.create_device_with_promoted13_structures
+dEQP-VK.api.info.vulkan1p2.feature_extensions_consistency
+dEQP-VK.api.info.vulkan1p2.property_extensions_consistency
+dEQP-VK.api.info.vulkan1p3.property_extensions_consistency
+dEQP-VK.api.info.vulkan1p3_limits_validation.khr_maintenance4
+dEQP-VK.api.device_init.create_device_unsupported_features.private_data_features
+dEQP-VK.api.device_init.create_device_unsupported_features.maintenance4_features
+dEQP-VK.api.device_init.create_device_unsupported_features.host_query_reset_features
+dEQP-VK.api.device_init.create_device_unsupported_features.separate_depth_stencil_layouts_features
+dEQP-VK.api.device_init.create_device_unsupported_features.pipeline_creation_cache_control_features
+dEQP-VK.api.object_management.private_data.device_memory_small
+dEQP-VK.api.object_management.private_data.buffer_uniform_small
+dEQP-VK.api.object_management.private_data.image_2d
+dEQP-VK.api.object_management.private_data.image_view_2d
+dEQP-VK.api.object_management.private_data.semaphore
+dEQP-VK.api.object_management.private_data.fence
+dEQP-VK.api.object_management.private_data.query_pool
+dEQP-VK.api.object_management.private_data.shader_module
+dEQP-VK.api.object_management.private_data.pipeline_cache
+dEQP-VK.api.object_management.private_data.render_pass
+dEQP-VK.api.object_management.private_data.command_buffer_secondary
+dEQP-VK.api.invariance.memory_requirements_matching
+dEQP-VK.pipeline.monolithic.creation_cache_control.compute_pipelines.single_pipeline_no_compile
+dEQP-VK.pipeline.monolithic.creation_cache_control.compute_pipelines.batch_pipelines_early_return
+dEQP-VK.query_pool.occlusion_query.get_reset_results_size_32_stride_16_without_availability
+dEQP-VK.query_pool.occlusion_query.get_reset_results_size_32_stride_16_with_availability
+dEQP-VK.query_pool.occlusion_query.get_reset_results_size_64_stride_32_with_availability
+dEQP-VK.query_pool.occlusion_query.get_reset_results_precise_size_32_wait_queue_without_availability_draw_points
+dEQP-VK.pipeline.monolithic.depth.format.d24_unorm_s8_uint_separate_layouts.compare_ops.triangle_list_always_always_never_greater
+
+# GLSL constants/conversions, float classification, pack/unpack, integer
+# builtins, vector dynamic indexing, outer products and uniform UBO switch.
+dEQP-VK.glsl.constants.float_0_fragment
+dEQP-VK.glsl.constants.float_0_vertex
+dEQP-VK.glsl.constants.int_0_fragment
+dEQP-VK.glsl.constants.bool_0_fragment
+dEQP-VK.glsl.constants.uint_decimal_0_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.float_to_int_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.int_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.uint_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.int_to_uint_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.float_to_bool_fragment
+dEQP-VK.glsl.conversions.scalar_to_scalar.bool_to_float_fragment
+dEQP-VK.glsl.conversions.scalar_to_vector.float_to_vec4_fragment
+dEQP-VK.glsl.conversions.vector_to_vector.bvec4_to_uvec4_fragment
+dEQP-VK.glsl.conversions.vector_to_scalar.ivec2_to_int_fragment
+dEQP-VK.glsl.builtin.function.common.isnan.float_highp_compute
+dEQP-VK.glsl.builtin.function.common.isnan.vec4_highp_compute
+dEQP-VK.glsl.builtin.function.common.isinf.float_highp_compute
+dEQP-VK.glsl.builtin.function.common.isinf.vec4_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packunorm2x16_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packsnorm2x16_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packunorm4x8_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packsnorm4x8_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.packhalf2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackhalf2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackunorm2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpacksnorm4x8_compute
+dEQP-VK.glsl.switch.basic_uniform_fragment
+dEQP-VK.glsl.functions.datatypes.bool_bvec2_fragment
+dEQP-VK.glsl.functions.overloading.user_func_arg_basic_types_fragment
+dEQP-VK.glsl.functions.control_flow.return_after_break_fragment
+dEQP-VK.glsl.builtin.function.common.sign.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitcount.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitcount.uvec4_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldreverse.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldinsert.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldinsert.uvec2_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldextract.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.bitfieldextract.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findlsb.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findlsb.uvec4_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findMSB.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.findMSB.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.imulextended.int_highp_compute
+dEQP-VK.glsl.builtin.function.integer.umulextended.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.uaddcarry.uint_highp_compute
+dEQP-VK.glsl.builtin.function.integer.usubborrow.uint_highp_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpacksnorm2x16_compute
+dEQP-VK.glsl.builtin.function.pack_unpack.unpackunorm4x8_compute
+dEQP-VK.glsl.indexing.vector_subscript.vec2_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec2_component_write_dynamic_loop_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec3_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.indexing.vector_subscript.vec4_component_write_dynamic_subscript_read_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat2_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat2x3_float_fragment
+dEQP-VK.glsl.matrix.outerproduct.dynamic.highp_mat3x4_float_fragment
+
+# Vulkan 1.3 inline uniform blocks: features/limits/maintenance3, descriptor
+# writes/copies and byte-offset/copy-size validation, and pipeline statistics
+# query pools (compute/draw/vertex-only, 32/64-bit, copy/dstoffset, reset).
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_4
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_8
+dEQP-VK.binding_model.inline_uniform_blocks.write_size_16
+dEQP-VK.binding_model.inline_uniform_blocks.write_offset_nonzero
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_4
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_8
+dEQP-VK.binding_model.inline_uniform_blocks.copy_size_16
+dEQP-VK.binding_model.inline_uniform_blocks.copy_at_offset_nonzero
+dEQP-VK.binding_model.inline_uniform_blocks.copy_from_offset_nonzero
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.compute.inline_uniform_block_array2
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.graphics.inline_uniform_block_array2
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_0
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_1
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_2
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_3
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_4
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_5
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_6
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array0
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array1
+dEQP-VK.binding_model.descriptor_copy.graphics_uab.inline_uniform_block_array2
+dEQP-VK.api.info.get_physical_device_properties2.features.inline_uniform_block_features
+dEQP-VK.api.info.vulkan1p2_limits_validation.ext_inline_uniform_block
+dEQP-VK.api.info.vulkan1p3_limits_validation.max_inline_uniform_total_size
+dEQP-VK.api.device_init.create_device_unsupported_features.inline_uniform_block_features
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_no_variable_size
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_extra_bindings_no_variable_size
+dEQP-VK.api.maintenance3_check.support_count_inline_uniform_block_extra_bindings
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_primary
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.32bits_primary
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.64bits_primary_with_no_color_attachments
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.32bits_cmdcopyquerypoolresults_primary
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.64bits_dstoffset_cmdcopyquerypoolresults_primary
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_primitives.primary.32bits_point_list
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_primitives.primary.64bits_triangle_list_clear_color
+dEQP-VK.query_pool.statistics_query.vertex_only.vertex_shader_invocations.primary.32bits_line_strip
+dEQP-VK.query_pool.statistics_query.vertex_only.vertex_shader_invocations.primary.64bits_triangle_strip
+dEQP-VK.query_pool.statistics_query.host_query_reset.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_vertices.64bits_primary
+dEQP-VK.query_pool.statistics_query.reset_before_copy.compute_shader_invocations.32bits_primary
+dEQP-VK.query_pool.statistics_query.reset_before_copy.input_assembly_vertices.64bits_primary
+
+# Core shader layout and invocation control: scalarBlockLayout,
+# uniformBufferStandardLayout, demote/terminate invocation and zero-initialized
+# workgroup memory.
+dEQP-VK.api.info.get_physical_device_properties2.features.scalar_block_layout_features
+dEQP-VK.api.info.get_physical_device_properties2.features.uniform_buffer_standard_layout_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_demote_to_helper_invocation_features
+dEQP-VK.api.info.get_physical_device_properties2.features.zero_initialize_workgroup_memory_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_terminate_invocation_features
+dEQP-VK.glsl.demote.basic_always
+dEQP-VK.ubo.2_level_array.scalar.vec3.both
+dEQP-VK.ssbo.layout.single_basic_type.scalar.highp_vec3
+dEQP-VK.ssbo.layout.single_basic_array.scalar.vec4
+dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.shared_memory_blocks.workgroup_size_8x4x4
+dEQP-VK.rasterization.frag_side_effects.color_at_beginning.demote
+dEQP-VK.rasterization.frag_side_effects.color_at_beginning.terminate_invocation
+
+# Graphics-stage storage/atomics and early fragment tests: vertex/fragment
+# SSBO binding access and early depth/stencil/discard tests.
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_depth_no_attachment
+dEQP-VK.fragment_operations.early_fragment.no_early_fragment_tests_stencil_no_attachment
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_depth_no_attachment
+dEQP-VK.fragment_operations.early_fragment.early_fragment_tests_stencil_no_attachment
+dEQP-VK.fragment_operations.early_fragment.discard_no_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.discard_no_early_fragment_tests_stencil
+dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_depth
+dEQP-VK.fragment_operations.early_fragment.discard_early_fragment_tests_stencil
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.vertex.single_descriptor.offset_view_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment.single_descriptor.offset_view_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.vertex.single_descriptor.offset_view_nonzero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_buffer.fragment.single_descriptor.offset_view_nonzero
+
+# Core Vulkan 1.1 multiview: masks, vertex/fragment ViewIndex/Layer, depth,
+# clear/load, dynamic rendering, secondary commands, queries and indexed draws.
+dEQP-VK.multiview.masks.no_queries.15
+dEQP-VK.multiview.masks.no_queries.1_2_4_8
+dEQP-VK.multiview.masks.no_queries.5_10_5_10
+dEQP-VK.multiview.masks.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.renderpass2.masks.no_queries.8_1_1_8
+dEQP-VK.multiview.renderpass2.masks.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.dynamic_rendering.masks.no_queries.15_15_15_15
+dEQP-VK.multiview.index.vertex_shader.no_queries.1_2_4_8
+dEQP-VK.multiview.index.fragment_shader.no_queries.5_10_5_10
+dEQP-VK.multiview.renderpass2.index.vertex_shader.no_queries.1_2_4_8
+dEQP-VK.multiview.dynamic_rendering.index.fragment_shader.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.depth.no_queries.3_6_12_9_6_12_9_3_6_12_9_3
+dEQP-VK.multiview.dynamic_rendering.depth.no_queries.3_6_12_9_6_12_9_3_6_12_9_3
+dEQP-VK.multiview.readback_implicit_clear.no_queries.1_2_4_8
+dEQP-VK.multiview.readback_explicit_clear.no_queries.5_10_5_10
+dEQP-VK.multiview.dynamic_rendering.readback_implicit_clear.no_queries.15
+dEQP-VK.multiview.clear_attachments.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.dynamic_rendering.clear_attachments.no_queries.1_2_4_8
+dEQP-VK.multiview.secondary_cmd_buffer.no_queries.5_10_5_10
+dEQP-VK.multiview.dynamic_rendering.secondary_cmd_buffer.no_queries.1_2_4_8
+dEQP-VK.multiview.queries.get_query_pool_results.1_2_4_8
+dEQP-VK.multiview.queries.cmd_copy_query_pool_results.15
+dEQP-VK.multiview.input_instance.no_queries.5_10_5_10
+dEQP-VK.multiview.draw_indexed.no_queries.max_multi_view_view_count
+dEQP-VK.multiview.draw_indirect.no_queries.8_1_1_8
+dEQP-VK.multiview.draw_indirect_indexed.no_queries.1_2_4_8
+
+# Core rasterization/ROP state: depth clamp/bias clamp, polygon/culling line
+# and point modes, rasterizer discard query behavior, clipping large points.
+dEQP-VK.dynamic_state.monolithic.rs_state.depth_bias_clamp
+dEQP-VK.dynamic_state.monolithic.rs_state.nonzero_depth_bias_clamp
+dEQP-VK.dynamic_state.monolithic.discard.stencil
+dEQP-VK.dynamic_state.monolithic.discard.viewport
+dEQP-VK.dynamic_state.monolithic.discard.scissor
+dEQP-VK.dynamic_state.monolithic.discard.blend
+dEQP-VK.dynamic_state.monolithic.discard.line
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d16_unorm_depth_bias_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_depth_bias_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d32_sfloat_depth_bias_clamp_input_positive
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint_clamp_input_negative
+dEQP-VK.draw.renderpass.depth_clamp.d24_unorm_s8_uint_clamp_input_positive
+dEQP-VK.rasterization.culling.front_triangles_line
+dEQP-VK.rasterization.culling.front_triangles_point
+dEQP-VK.rasterization.culling.front_triangle_strip_point
+dEQP-VK.rasterization.culling.back_triangles_line
+dEQP-VK.rasterization.culling.back_triangles_point
+dEQP-VK.rasterization.culling.back_triangle_strip_line
+dEQP-VK.rasterization.discard.triangle_list.query_pipeline_false
+dEQP-VK.rasterization.discard.triangle_strip.query_pipeline_false
+dEQP-VK.rasterization.discard.triangle_fan.query_pipeline_false
+dEQP-VK.rasterization.discard.line_list.query_pipeline_false
+dEQP-VK.rasterization.discard.line_strip.query_pipeline_false
+dEQP-VK.rasterization.discard.point_list.query_pipeline_false
+dEQP-VK.clipping.clip_volume.depth_clamp.point_list
+dEQP-VK.clipping.clip_volume.depth_clamp.triangle_list
+dEQP-VK.clipping.clip_volume.clipped.large_points
+
+# Core inheritedQueries: secondary command buffers inherit active primary
+# pipeline-statistics queries and compute dispatch inside non-rendering
+# secondaries; timestamp secondary reset case.
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.32bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.64bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_primitives.secondary_inherited.32bits_point_list
+dEQP-VK.query_pool.statistics_query.input_assembly_primitives.secondary_inherited.32bits_line_list
+dEQP-VK.query_pool.statistics_query.input_assembly_primitives.secondary_inherited.32bits_triangle_list
+dEQP-VK.query_pool.statistics_query.input_assembly_primitives.secondary_inherited.64bits_triangle_list
+dEQP-VK.query_pool.statistics_query.fragment_shader_invocations.secondary_inherited.32bits_triangle_list
+dEQP-VK.query_pool.statistics_query.fragment_shader_invocations.secondary_inherited.64bits_triangle_list
+dEQP-VK.query_pool.statistics_query.vertex_shader_invocations.secondary_inherited.32bits_triangle_list
+dEQP-VK.query_pool.statistics_query.vertex_shader_invocations.secondary_inherited.64bits_triangle_list
+dEQP-VK.query_pool.statistics_query.host_query_reset.compute_shader_invocations.32bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.host_query_reset.compute_shader_invocations.64bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_vertices.32bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_vertices.64bits_secondary_inherited
+dEQP-VK.query_pool.statistics_query.host_query_reset.fragment_shader_invocations.secondary_inherited.32bits_triangle_list
+dEQP-VK.query_pool.statistics_query.host_query_reset.fragment_shader_invocations.secondary_inherited.64bits_triangle_list
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_primitives.secondary_inherited.32bits_point_list
+dEQP-VK.query_pool.statistics_query.host_query_reset.input_assembly_primitives.secondary_inherited.64bits_triangle_list
+dEQP-VK.query_pool.statistics_query.host_query_reset.vertex_shader_invocations.secondary_inherited.32bits_triangle_list
+dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.32bits_secondary_inherited
+dEQP-VK.pipeline.monolithic.timestamp.misc_tests.two_cmd_buffers_secondary_host_query_reset
+
+# VK_EXT_index_type_uint8 (and VK_KHR alias): advertised feature/device-init
+# queries, UINT8-indexed primitive topologies and strip/fan 0xFF primitive
+# restart/restart-disable cases.  Adjacency topologies stay out (they require
+# geometryShader, which is not advertised).
+dEQP-VK.api.info.get_physical_device_properties2.features.index_type_uint8_features_khr
+dEQP-VK.api.device_init.create_device_unsupported_features.index_type_uint8_features_khr
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.line_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.point_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_triangle_strip
+
+# Narrow R8/R8G8 image format-property queries, R8G8_UNORM 1x colour-attachment
+# render-pass/render-pass2 clear/load/draw cases, and bounded large-point
+# primitive sizes (1.0..64.0 pointSizeRange).  R8_UNORM render-pass format
+# cases stay out: they request mixed colour+sampled usage, while the bounded
+# R8 attachment contract is colour+transfer only; format_properties.r8_unorm/
+# r8g8_unorm also require blend/blit/linear-sampled features that are not
+# advertised.
+dEQP-VK.api.info.image_format_properties.2d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.linear.r8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.optimal.r8g8_unorm
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.rasterization.primitive_size.points.point_size_128
+dEQP-VK.rasterization.primitive_size.points.point_size_256
+dEQP-VK.rasterization.primitive_size.points.point_size_512
+dEQP-VK.rasterization.primitive_size.points.point_size_1024
+dEQP-VK.rasterization.primitive_size.points.point_size_2048
+
+# Secondary/inherited query breadth: frag-invocation occlusion queries in
+# primary/secondary buffers and copied pipeline-statistics results
+# (vkCmdCopyQueryPoolResults with optional dstOffset) inherited from primary
+# command buffers.
+dEQP-VK.query_pool.frag_invocations.occlusion.primary
+dEQP-VK.query_pool.frag_invocations.occlusion.secondary
+dEQP-VK.query_pool.frag_invocations.frag_invs.primary
+dEQP-VK.query_pool.frag_invocations.frag_invs.secondary
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_dstoffset_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_dstoffset_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.32bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.64bits_cmdcopyquerypoolresults_secondary_inherited
+
+# Advertised-extension feature properties2 and device-init unsupported-feature
+# query coverage for the remaining advertised product extensions.
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_float16_int8_features
+dEQP-VK.api.info.get_physical_device_properties2.features.16_bit_storage_features
+dEQP-VK.api.info.get_physical_device_properties2.features.8_bit_storage_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_integer_dot_product_features
+dEQP-VK.api.info.get_physical_device_properties2.features.timeline_semaphore_features
+dEQP-VK.api.info.get_physical_device_properties2.features.synchronization2_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_subgroup_extended_types_features
+dEQP-VK.api.info.get_physical_device_properties2.features.vertex_attribute_divisor_features_khr
+dEQP-VK.api.info.get_physical_device_properties2.features.descriptor_indexing_features
+dEQP-VK.api.info.get_physical_device_properties2.features.conditional_rendering_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.robustness2_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.buffer_device_address_features
+dEQP-VK.api.info.get_physical_device_properties2.features.buffer_device_address_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.multi_draw_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.texture_compression_astchdr_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_float16_int8_features
+dEQP-VK.api.device_init.create_device_unsupported_features.16_bit_storage_features
+dEQP-VK.api.device_init.create_device_unsupported_features.8_bit_storage_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_integer_dot_product_features
+dEQP-VK.api.device_init.create_device_unsupported_features.timeline_semaphore_features
+dEQP-VK.api.device_init.create_device_unsupported_features.synchronization2_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_subgroup_extended_types_features
+dEQP-VK.api.device_init.create_device_unsupported_features.vertex_attribute_divisor_features_khr
+dEQP-VK.api.device_init.create_device_unsupported_features.descriptor_indexing_features
+dEQP-VK.api.device_init.create_device_unsupported_features.conditional_rendering_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.robustness2_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.buffer_device_address_features
+dEQP-VK.api.device_init.create_device_unsupported_features.buffer_device_address_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.multi_draw_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.texture_compression_astchdr_features
+
+# Feature-family host expansion: VK_EXT_provoking_vertex, core texel buffers,
+# 1D images/views, VK_EXT_extended_dynamic_state(2) dynamic/depth-bias state,
+# conditional secondary rendering, synchronization2 barrier/event/timestamp
+# commands, and additional R8G8_UNORM render-pass2 attachment cases.
+# VK_EXT_provoking_vertex: feature/device-init queries.
+dEQP-VK.api.info.get_physical_device_properties2.features.provoking_vertex_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.provoking_vertex_features_ext
+# VK_EXT_provoking_vertex FIRST/LAST/per-pipeline rasterization cases.
+dEQP-VK.rasterization.provoking_vertex.draw.first.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.first.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_strip
+dEQP-VK.rasterization.provoking_vertex.draw.last.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.last.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_strip
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_strip
+# Core Vulkan texel buffers: VkBufferView create/access for bounded uniform R32 and
+# storage RGBA8_UNORM/RGBA16F/R32 formats, plus compute/vertex storage texel access.
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_uint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_sint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_uint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_sint
+dEQP-VK.api.buffer_view.create.suballocation.storage.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.create.suballocation.storage.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_uint
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_sint
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_uint
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_sint
+dEQP-VK.api.buffer_view.access.storage_texel_buffer.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.access.storage_texel_buffer.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_sfloat
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_uint
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_sint
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_texel_buffer.compute.single_descriptor.offset_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_texel_buffer.vertex.single_descriptor.offset_zero
+# Core 1D images/views: 1D/1D-array buffer<->image copies and 1D nearest
+# sampler mag/min filter cases.
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.array_larger_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.array_tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.larger_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.array_larger_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.array_tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.larger_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.tightly_sized_buffer
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.r8g8b8a8_unorm.mag_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.r8g8b8a8_unorm.min_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.b8g8r8a8_unorm.mag_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.b8g8r8a8_unorm.min_filter.nearest
+# VK_EXT_extended_dynamic_state(2) feature/device-init queries, dynamic-state
+# persistence/blend/stencil/image breadth and non-zero depth-bias constant/slope state.
+dEQP-VK.api.info.get_physical_device_properties2.features.extended_dynamic_state_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.extended_dynamic_state2_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.extended_dynamic_state_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.extended_dynamic_state2_features_ext
+dEQP-VK.dynamic_state.monolithic.cb_state.blend_constants
+dEQP-VK.dynamic_state.monolithic.ds_state.stencil_params_advanced
+dEQP-VK.dynamic_state.monolithic.general_state.double_static_bind
+dEQP-VK.dynamic_state.monolithic.general_state.static_stencil_mask_zero
+dEQP-VK.dynamic_state.monolithic.image.blit
+dEQP-VK.dynamic_state.monolithic.image.clear
+dEQP-VK.dynamic_state.monolithic.image.copy
+dEQP-VK.dynamic_state.monolithic.rs_state.nonzero_depth_bias_constant
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.depth_bias.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.depth_bias.after
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.transfer.depth_bias.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.transfer.depth_bias.after
+# VK_EXT_conditional_rendering in secondary/inherited command buffers:
+# secondary-local and inherited conditional dispatch, predicate size/offset breadth.
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_expect_noop.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_inherited_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_inherited_expect_noop.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_local_memory_secondary_buffer_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_local_memory_secondary_buffer_inherited_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_size.secondary.first_byte
+dEQP-VK.conditional_rendering.dispatch.condition_size.inherited.first_byte
+dEQP-VK.conditional_rendering.dispatch.alloc_offset.secondary.nonzero.host_visible
+dEQP-VK.conditional_rendering.dispatch.alloc_offset.secondary_inherited.nonzero.host_visible
+# synchronization2 single-queue barrier/event command breadth and timestamp queries
+# (compute-stage, availability-bit, vertex-stage and draw-indirect cases).
+dEQP-VK.synchronization2.op.single_queue.barrier.write_copy_buffer_read_copy_buffer.buffer_16384
+dEQP-VK.synchronization2.op.single_queue.event.write_copy_buffer_read_copy_buffer.buffer_16384
+dEQP-VK.synchronization2.op.single_queue.barrier.write_copy_buffer_to_image_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.event.write_copy_buffer_to_image_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.barrier.write_clear_attachments_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.event.write_clear_attachments_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.pipeline.monolithic.timestamp.basic_compute_tests.compute_shader_stage_out_of_render_pass
+dEQP-VK.pipeline.monolithic.timestamp.basic_compute_tests.compute_shader_stage_out_of_render_pass_with_availability_bit
+dEQP-VK.pipeline.monolithic.timestamp.basic_graphics_tests.vertex_shader_stage_out_of_render_pass
+dEQP-VK.pipeline.monolithic.timestamp.advanced_graphics_tests.draw_indirect_stage_out_of_render_pass
+# Additional R8G8_UNORM 1x colour-attachment render-pass2 clear/load/store/draw
+# combinations (completing the 9-operation renderpass2 matrix per allocation).
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.clear_draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.clear_draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.draw
+
+[sim]
+# Bounded fast RTL SimBackend selection: API/format/feature queries, object
+# management, buffer copies, zero-work/empty compute dispatch, and device/host
+# event/semaphore synchronization.  These run in bounded time on the default
+# Verilator RTL model.  Full 256x256 graphics draw cases are tracked on the
+# host backend and covered on RTL by the repository's own graphics differentials;
+# running dEQP graphics draw cases on the -O0 default simulator is deferred as a
+# simulator-throughput gap (see docs/17-conformance.md).
+dEQP-VK.api.version_check.version
+dEQP-VK.api.info.format_properties.undefined
+dEQP-VK.api.info.get_physical_device_properties2.features.core
+dEQP-VK.api.object_management.single_alloc_callbacks.buffer_storage_small
+dEQP-VK.api.object_management.single_alloc_callbacks.buffer_uniform_small
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.whole
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.partial
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.unaligned_regions
+dEQP-VK.compute.pipeline.basic.empty_shader
+dEQP-VK.compute.pipeline.basic.empty_workgroup_x
+dEQP-VK.compute.pipeline.basic.empty_workgroup_y
+dEQP-VK.compute.pipeline.basic.empty_workgroup_z
+dEQP-VK.compute.pipeline.basic.empty_workgroup_all
+dEQP-VK.synchronization.basic.event.host_set_reset
+dEQP-VK.synchronization.basic.event.device_set_reset
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer_with_offset.0_0
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer_with_offset.0_1
+dEQP-VK.synchronization.basic.binary_semaphore.one_queue
+dEQP-VK.synchronization.basic.binary_semaphore.chain
+dEQP-VK.synchronization.basic.binary_semaphore.one_queue_typed

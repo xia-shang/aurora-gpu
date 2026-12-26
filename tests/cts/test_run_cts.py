@@ -53,6 +53,7 @@ class CtsHarnessTest(unittest.TestCase):
         env.pop("FAKE_DEQP_EXIT", None)
         env.pop("FAKE_DEQP_DUPLICATE", None)
         env.pop("DEQP_VK_BIN_SHA256", None)
+        env.pop("AURORA_VK_FORCE_API_VERSION", None)
         if env_extra:
             env.update(env_extra)
         cmd = [
@@ -256,6 +257,65 @@ class CtsHarnessTest(unittest.TestCase):
         self.assertTrue(any("conflicting result" in item["error"]
                             for item in report["parse_errors"]))
 
+    def test_default_api_version_1_1_is_propagated(self) -> None:
+        proc, report = self._run("[host]\ndEQP-VK.fake.pass\n")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["api_version"], "1.1")
+        self.assertEqual(report["environment"]["api_version"], "1.1")
+        self.assertEqual(
+            report["runs"][0]["env"]["AURORA_VK_FORCE_API_VERSION"], "1.1")
+        log = Path(report["runs"][0]["log"]).read_text()
+        self.assertIn("# AURORA_VK_FORCE_API_VERSION=1.1", log)
+
+    def test_explicit_api_version_is_propagated(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "", "--api-version", "1.3")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["api_version"], "1.3")
+        self.assertEqual(
+            report["runs"][0]["env"]["AURORA_VK_FORCE_API_VERSION"], "1.3")
+        log = Path(report["runs"][0]["log"]).read_text()
+        self.assertIn("# AURORA_VK_FORCE_API_VERSION=1.3", log)
+
+    def test_invalid_api_version_is_rejected(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n", "", "--api-version", "1.4")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIsNone(report)
+        self.assertIn("unsupported Vulkan API version", proc.stdout)
+
+    def test_api_version_profiles_select_cases_and_archive(self) -> None:
+        def dry_run(version: str, name: str) -> dict:
+            out = self.tmp / name
+            real = subprocess.run(
+                [sys.executable, str(RUNNER), "--dry-run", "--backend", "all",
+                 "--api-version", version, "--out", str(out)],
+                cwd=str(ROOT), text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, timeout=120,
+                env={k: v for k, v in os.environ.items()
+                     if k not in ("DEQP_VK_BIN", "AURORA_VK_FORCE_API_VERSION")})
+            self.assertEqual(real.returncode, 0, real.stdout)
+            return json.loads((out / "report.json").read_text())
+
+        data11 = dry_run("1.1", "profile11")
+        self.assertEqual(data11["api_version"], "1.1")
+        self.assertTrue(data11["cases_file"]["path"].endswith("cases.txt"))
+        self.assertEqual(data11["cases_file"]["counts"],
+                         {"host": 729, "sim": 21})
+        self.assertEqual(data11["cases_file"]["selected"], 750)
+
+        data13 = dry_run("1.3", "profile13")
+        self.assertEqual(data13["api_version"], "1.3")
+        self.assertTrue(
+            data13["cases_file"]["path"].endswith("cases-vk13.txt"))
+        self.assertEqual(data13["cases_file"]["counts"],
+                         {"host": 796, "sim": 21})
+        self.assertEqual(data13["cases_file"]["selected"], 817)
+
+        cts = ROOT / "tests" / "cts"
+        self.assertEqual((cts / "cases.txt").read_text(),
+                         (cts / "cases-vk11.txt").read_text())
+
     def test_repo_tracked_list_is_bounded_and_in_scope(self) -> None:
         proc, report = self._run("", "", "--dry-run")
         # The empty temp case file is rejected; the real file is the subject.
@@ -265,11 +325,13 @@ class CtsHarnessTest(unittest.TestCase):
              "--out", str(self.tmp / "real")],
             cwd=str(ROOT), text=True, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, timeout=120,
-            env={k: v for k, v in os.environ.items() if k != "DEQP_VK_BIN"})
+            env={k: v for k, v in os.environ.items()
+                 if k not in ("DEQP_VK_BIN", "AURORA_VK_FORCE_API_VERSION")})
         self.assertEqual(real.returncode, 0, real.stdout)
         data = json.loads((self.tmp / "real" / "report.json").read_text())
-        self.assertEqual(data["cases_file"]["counts"], {"host": 796, "sim": 21})
-        self.assertEqual(data["cases_file"]["selected"], 817)
+        self.assertEqual(data["api_version"], "1.1")
+        self.assertEqual(data["cases_file"]["counts"], {"host": 729, "sim": 21})
+        self.assertEqual(data["cases_file"]["selected"], 750)
         text = (ROOT / "tests" / "cts" / "cases.txt").read_text()
         case_lines = "\n".join(
             raw.split("#", 1)[0] for raw in text.splitlines())
