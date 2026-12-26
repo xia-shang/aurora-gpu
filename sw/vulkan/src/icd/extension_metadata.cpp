@@ -90,7 +90,6 @@ const char* const kHiddenBelow12[] = {
     "VK_KHR_maintenance4",
     "VK_KHR_shader_terminate_invocation",
     "VK_KHR_zero_initialize_workgroup_memory",
-    "VK_EXT_pipeline_creation_cache_control",
 };
 
 struct DepAtom {
