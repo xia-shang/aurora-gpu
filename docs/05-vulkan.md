@@ -1423,6 +1423,22 @@ outputs and layer output are rejected loudly; the path propagates through
 guarded RTL/backend/script changes without altering the default block ABI or
 contracts.
 
+**Provoking vertex.** `VK_EXT_provoking_vertex` (spec version 1) is
+implemented on host RefBackend and default RTL SimBackend (`docs/06` §51):
+`provokingVertexLast=TRUE` and per-pipeline
+`VkPipelineRasterizationProvokingVertexStateCreateInfoEXT` FIRST/LAST
+selection plus dynamic `VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT` /
+`vkCmdSetProvokingVertexModeEXT` select the provoking vertex for flat varyings
+across triangle lists/strips/fans, adjacency lists/strips, points and lines,
+including primitive-restart segment-local winding/fan parity. Properties
+truthfully report `provokingVertexModePerPipeline=TRUE` and
+`transformFeedbackPreservesProvokingVertex=FALSE`; transform-feedback
+preservation requests and invalid enums/duplicate structs reject loudly.
+`gl_PrimitiveID` remains unsupported by the bounded compiler; geometry and
+tessellation stages stay absent and adjacency remains fetch/validation-only.
+The path propagates through host rasterizer and RTL PrimitiveAssembler/Rasterizer
+without new MMIO/ports and preserves the default LAST_VERTEX behavior and ABI.
+
 **Multi-draw.** `VK_EXT_multi_draw` is advertised and accepted at device
 creation, with `VkPhysicalDeviceMultiDrawFeaturesEXT::multiDraw = VK_TRUE`
 and `VkPhysicalDeviceMultiDrawPropertiesEXT::maxMultiDrawCount = 64`

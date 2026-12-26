@@ -100,7 +100,7 @@ class TestReleaseGateHardening(unittest.TestCase):
     def test_vulkan_ctest_count_contracts_match_cmake(self) -> None:
         names = _cmake_test_names()
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names), 311)
+        self.assertEqual(len(names), 313)
         by_id = _by_id()
         for row in (
             "vulkan-ctest-host",
