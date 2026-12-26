@@ -40,6 +40,10 @@ static constexpr uint16_t REG_RASTER_SAMPLE_SHADING = 0x0528;
 static constexpr uint16_t REG_RASTER_SHADED_SAMPLES = 0x052c;
 static constexpr uint16_t REG_RASTER_POLYGON_MODE = 0x0530;
 static constexpr uint16_t REG_RASTER_POINT_SIZE_VERTEX = 0x0534;
+static constexpr uint16_t REG_RASTER_PER_TRIANGLE_SCISSOR = 0x0538;
+static constexpr uint16_t REG_ASM_VP_INDEX_OFF = 0x053c;
+static constexpr uint16_t REG_ASM_VP_COUNT = 0x0540;
+static constexpr uint16_t REG_ASM_VP_TABLE = 0x0544;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -5129,7 +5133,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               ss >> std::ws;
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
                      ss.peek() != 'V' && ss.peek() != 'G' &&
-                     ss.peek() != 'Q' && ss.peek() != EOF && (ss >> tok)) {
+                     ss.peek() != 'Q' && ss.peek() != 'J' &&
+                     ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -5211,7 +5216,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
         if (ss.peek() != 'P' && ss.peek() != 'G' && ss.peek() != 'Q' &&
-            ss.peek() != EOF) {
+            ss.peek() != 'J' && ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad A K line width\n", lineno);
@@ -5223,25 +5228,57 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       uint32_t asm_polygon_mode = 0;
       uint32_t asm_ps_off = 0;
+      uint32_t asm_vp_idx_off = 0;
+      uint32_t asm_vp_count = 0;
+      uint32_t asm_vp_table = 0;
       ss >> std::ws;
-      while (ss.peek() == 'G' || ss.peek() == 'Q') {
-        std::string gtag, gval;
-        if (!(ss >> gtag >> gval)) {
-          fprintf(stderr, "script %d: bad A G/Q\n", lineno);
+      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J') {
+        std::string gtag;
+        if (!(ss >> gtag)) {
+          fprintf(stderr, "script %d: bad A G/Q/J\n", lineno);
           return false;
         }
-        const uint32_t v =
-            (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
-        if (gtag == "G") asm_polygon_mode = v & 3u;
-        else asm_ps_off = v & 0xFFFFu;
+        if (gtag == "J") {
+          std::string off, cnt, table;
+          if (!(ss >> off >> cnt >> table)) {
+            fprintf(stderr, "script %d: bad A J\n", lineno);
+            return false;
+          }
+          asm_vp_idx_off =
+              (uint32_t)std::strtoul(off.c_str(), nullptr, 0) & 0xFFFFu;
+          asm_vp_count =
+              (uint32_t)std::strtoul(cnt.c_str(), nullptr, 0) & 0x1Fu;
+          asm_vp_table =
+              (uint32_t)std::strtoul(table.c_str(), nullptr, 0);
+        } else {
+          std::string gval;
+          if (!(ss >> gval)) {
+            fprintf(stderr, "script %d: bad A G/Q\n", lineno);
+            return false;
+          }
+          const uint32_t v =
+              (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
+          if (gtag == "G") asm_polygon_mode = v & 3u;
+          else if (gtag == "Q") asm_ps_off = v & 0xFFFFu;
+          else {
+            fprintf(stderr, "script %d: bad A tail tag '%s'\n", lineno,
+                    gtag.c_str());
+            return false;
+          }
+        }
         ss >> std::ws;
       }
       host_write(REG_RASTER_PRIMKIND, asm_prim_kind);
       host_write(REG_RASTER_POLYGON_MODE, asm_polygon_mode);
       host_write(REG_RASTER_POINT_SIZE_VERTEX, asm_ps_off != 0 ? 1u : 0u);
+      host_write(REG_RASTER_PER_TRIANGLE_SCISSOR,
+                 asm_vp_idx_off != 0 ? 1u : 0u);
       host_write(REG_RASTER_POINTSIZE, asm_point_size);
       host_write(REG_RASTER_LINEWIDTH, asm_line_width);
       host_write(REG_ASM_POINTSIZE_OFF, asm_ps_off);
+      host_write(REG_ASM_VP_INDEX_OFF, asm_vp_idx_off);
+      host_write(REG_ASM_VP_COUNT, asm_vp_count);
+      host_write(REG_ASM_VP_TABLE, asm_vp_table);
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
       //     <first index> <vertex offset> <vertex base index> [<restart>
@@ -5411,7 +5448,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               ss >> std::ws;
               while (ss.peek() != 'K' && ss.peek() != 'V' &&
                      ss.peek() != 'G' && ss.peek() != 'Q' &&
-                     ss.peek() != EOF && (ss >> tok)) {
+                     ss.peek() != 'J' && ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -5467,7 +5504,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         r_prim_kind = (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
         r_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
-        if (ss.peek() != 'G' && ss.peek() != 'Q' && ss.peek() != EOF) {
+        if (ss.peek() != 'G' && ss.peek() != 'Q' && ss.peek() != 'J' &&
+            ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad R K line width\n", lineno);
@@ -5478,22 +5516,30 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       uint32_t r_polygon_mode = 0;
       uint32_t r_ps_vertex = 0;
+      uint32_t r_per_tri_scissor = 0;
       ss >> std::ws;
-      while (ss.peek() == 'G' || ss.peek() == 'Q') {
+      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J') {
         std::string gtag, gval;
         if (!(ss >> gtag >> gval)) {
-          fprintf(stderr, "script %d: bad R G/Q\n", lineno);
+          fprintf(stderr, "script %d: bad R G/Q/J\n", lineno);
           return false;
         }
         const uint32_t v =
             (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
         if (gtag == "G") r_polygon_mode = v & 3u;
-        else r_ps_vertex = v != 0 ? 1u : 0u;
+        else if (gtag == "Q") r_ps_vertex = v != 0 ? 1u : 0u;
+        else if (gtag == "J") r_per_tri_scissor = v != 0 ? 1u : 0u;
+        else {
+          fprintf(stderr, "script %d: bad R tail tag '%s'\n", lineno,
+                  gtag.c_str());
+          return false;
+        }
         ss >> std::ws;
       }
       host_write(REG_RASTER_PRIMKIND, r_prim_kind);
       host_write(REG_RASTER_POLYGON_MODE, r_polygon_mode);
       host_write(REG_RASTER_POINT_SIZE_VERTEX, r_ps_vertex);
+      host_write(REG_RASTER_PER_TRIANGLE_SCISSOR, r_per_tri_scissor);
       host_write(REG_RASTER_POINTSIZE, r_point_size);
       host_write(REG_RASTER_LINEWIDTH, r_line_width);
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));

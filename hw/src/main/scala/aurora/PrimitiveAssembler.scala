@@ -93,6 +93,16 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // (1.0..64.0, 1/16-pixel steps) and appends a 64-byte point-size line to
   // every triangle record (words 0..2 hold v0/v1/v2 sizes).
   val pointSizeOffset = Input(UInt(16.W))
+  // Core multiViewport / BuiltIn ViewportIndex: byte offset of the signed
+  // 32-bit viewport index in the vertex-shader output record (0 = absent).
+  // When non-zero the assembler selects the provoking vertex's index in
+  // [0, viewportCount), reads one 64-byte-aligned viewport/scissor slot line
+  // from `viewportTableBase + index*64`, transforms the primitive with that
+  // slot, discards out-of-range primitives, and appends a trailing 64-byte
+  // line carrying the selected scissor rectangle for the Rasterizer.
+  val viewportIndexOffset = Input(UInt(16.W))
+  val viewportCount = Input(UInt(5.W))
+  val viewportTableBase = Input(UInt(c.addrBits.W))
   val busy = Output(Bool())
   val done = Output(Bool())
   val triCount = Output(UInt(32.W))
@@ -198,6 +208,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr4_2 = SInt(32.W)
     val attr4_3 = SInt(32.W)
     val ps = UInt(32.W)
+    val vpIndex = UInt(32.W)
     val finite = Bool()
   }
 
@@ -226,7 +237,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val ps = UInt(32.W)
   }
 
-  private val stEnc = Enum(44)
+  private val stEnc = Enum(50)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -271,6 +282,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sPsWait = stEnc(41)
   val sWrPS = stEnc(42)
   val sWrPSWait = stEnc(43)
+  val sVpReq = stEnc(44)
+  val sVpWait = stEnc(45)
+  val sVpTableReq = stEnc(46)
+  val sVpTableWait = stEnc(47)
+  val sWrVP = stEnc(48)
+  val sWrVPWait = stEnc(49)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -319,6 +336,22 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val attr4Offset = RegInit(0.U(16.W))
   val pointSizeOffset = RegInit(0.U(16.W))
   val hasPointSizeLine = pointSizeOffset =/= 0.U
+  val viewportIndexOffset = RegInit(0.U(16.W))
+  val viewportCount = RegInit(0.U(5.W))
+  val viewportTableBase = RegInit(0.U(c.addrBits.W))
+  val hasVpLine = viewportIndexOffset =/= 0.U
+  // Per-primitive effective viewport/scissor loaded from the slot table.
+  val primVpX = RegInit(0.S(32.W))
+  val primVpY = RegInit(0.S(32.W))
+  val primVpW = RegInit(0.S(32.W))
+  val primVpH = RegInit(0.S(32.W))
+  val primDepthMin = RegInit(0.S(32.W))
+  val primDepthMax = RegInit(0.S(32.W))
+  val primScX = RegInit(0.S(32.W))
+  val primScY = RegInit(0.S(32.W))
+  val primScW = RegInit(0.U(32.W))
+  val primScH = RegInit(0.U(32.W))
+  val provVpIndex = RegInit(0.U(32.W))
   val interp = attrOffset =/= 0.U
   val interp2 = attr2Offset =/= 0.U
   val interp3 = attr3Offset =/= 0.U
@@ -463,7 +496,15 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     (io.pointSizeOffset =/= 0.U &&
       ((io.pointSizeOffset(1, 0) =/= 0.U) ||
        (io.pointSizeOffset > (io.inStride - 4.U)) ||
-       (io.pointSizeOffset(5, 0) > 60.U)))
+       (io.pointSizeOffset(5, 0) > 60.U))) ||
+    // gl_ViewportIndex is one int32 word inside one 64-byte input line and
+    // requires 1..16 viewport slots with a 64-byte-aligned memory table.
+    (io.viewportIndexOffset =/= 0.U &&
+      ((io.viewportIndexOffset(1, 0) =/= 0.U) ||
+       (io.viewportIndexOffset > (io.inStride - 4.U)) ||
+       (io.viewportIndexOffset(5, 0) > 60.U) ||
+       io.viewportCount === 0.U || io.viewportCount > 16.U ||
+       io.viewportTableBase(5, 0) =/= 0.U))
 
   // ----------------------------------------------------- float -> Q32.32
   /** Convert an IEEE-754 binary32 bit pattern to signed Q32.32. Subnormals
@@ -545,11 +586,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       val prod = (t * vp.pad(64))
       clampToS32(((prod >> 16).asSInt + off.pad(64))(63, 0).asSInt)
     }
-    val sx = mapX(ndc16(nx), vpW, vpX)
-    val sy = mapX(ndc16(ny), vpH, vpY)
+    val sx = mapX(ndc16(nx), primVpW, primVpX)
+    val sy = mapX(ndc16(ny), primVpH, primVpY)
 
-    val range = (depthMax.pad(64) - depthMin.pad(64))
-    val dz = (((range * ndc16(nz))(63, 0).asSInt >> 16) + depthMin.pad(64))
+    val range = (primDepthMax.pad(64) - primDepthMin.pad(64))
+    val dz = (((range * ndc16(nz))(63, 0).asSInt >> 16) + primDepthMin.pad(64))
     val depthScaled = ((dz * 16777215.S(64.W))(63, 0).asSInt >> 16)
     val depth = Mux(depthScaled < 0.S, 0.U(24.W),
       Mux(depthScaled > 16777215.S, 16777215.U(24.W),
@@ -717,6 +758,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val psAddr = curVertAddr + pointSizeOffset.pad(c.addrBits)
   val psLineAddr = alignDown64(psAddr)
   val psOff = psAddr(5, 0)
+  val vpAddr = curVertAddr + viewportIndexOffset.pad(c.addrBits)
+  val vpLineAddr = alignDown64(vpAddr)
+  val vpOff = vpAddr(5, 0)
+  val vpTableOffset =
+    (provVpIndex.pad(c.addrBits) * 64.U)(c.addrBits - 1, 0)
+  val vpTableAddr =
+    (viewportTableBase + vpTableOffset)(c.addrBits - 1, 0)
 
   def extractWord(bits: UInt, off: UInt): UInt =
     (bits >> (off << 3))(31, 0)
@@ -727,9 +775,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val baseTriStrideBytes = Mux(interp3, 256.U(16.W),
     Mux(interp2, 192.U(16.W), 128.U(16.W)))
   val triStrideBytes = baseTriStrideBytes +
-    Mux(hasPointSizeLine, 64.U(16.W), 0.U(16.W))
+    Mux(hasPointSizeLine, 64.U(16.W), 0.U(16.W)) +
+    Mux(hasVpLine, 64.U(16.W), 0.U(16.W))
   val triPsLineAddr = (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
     baseTriStrideBytes.pad(c.addrBits))(c.addrBits - 1, 0)
+  val triVpLineAddr = (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
+    baseTriStrideBytes.pad(c.addrBits) +
+    Mux(hasPointSizeLine, 64.U(c.addrBits.W), 0.U(c.addrBits.W)))(
+      c.addrBits - 1, 0)
   def triRecAddr(byte: Int): UInt =
     (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
       byte.U(c.addrBits.W))(c.addrBits - 1, 0)
@@ -806,6 +859,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         attr3Offset := io.attr3Offset
         attr4Offset := io.attr4Offset
         pointSizeOffset := io.pointSizeOffset
+        viewportIndexOffset := io.viewportIndexOffset
+        viewportCount := io.viewportCount
+        viewportTableBase := io.viewportTableBase
+        primVpX := io.vpX
+        primVpY := io.vpY
+        primVpW := io.vpW
+        primVpH := io.vpH
+        primDepthMin := io.depthMin
+        primDepthMax := io.depthMax
+        primScX := 0.S
+        primScY := 0.S
+        primScW := 0.U
+        primScH := 0.U
+        provVpIndex := 0.U
         inTris := io.primCount
         maxOutTris := io.primCount * TrisPerInput.U *
           Mux(io.instanceCount === 0.U, 1.U, io.instanceCount)
@@ -920,9 +987,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr4_2 := 0.S
         inV(vfetch).attr4_3 := 0.S
         inV(vfetch).ps := 65536.U
+        inV(vfetch).vpIndex := 0.U
         when(payloadOffset =/= 0.U) { state := sPayReq }
           .elsewhen(attrOffset =/= 0.U) { state := sAttrReq }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -938,6 +1007,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).payload := extractWord(io.mem.resp.bits.data, payOff)
         when(attrOffset =/= 0.U) { state := sAttrReq }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -958,6 +1028,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr3 := f32ToQ24(extractWord(line, attrOff + 12.U))
         when(attr2Offset =/= 0.U) { state := sAttr2Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -977,6 +1048,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr2_3 := f32ToQ24(extractWord(line, attr2Off + 12.U))
         when(attr3Offset =/= 0.U) { state := sAttr3Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -996,6 +1068,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr3_3 := f32ToQ24(extractWord(line, attr3Off + 12.U))
         when(attr4Offset =/= 0.U) { state := sAttr4Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -1014,6 +1087,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).attr4_2 := f32ToQ24(extractWord(line, attr4Off + 8.U))
         inV(vfetch).attr4_3 := f32ToQ24(extractWord(line, attr4Off + 12.U))
         when(pointSizeOffset =/= 0.U) { state := sPsReq }
+          .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -1028,6 +1102,21 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
         inV(vfetch).ps := f32ToPointSize(extractWord(line, psOff))
+        when(viewportIndexOffset =/= 0.U) { state := sVpReq }
+          .otherwise { state := sNextVert }
+      }
+    }
+
+    is(sVpReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vpLineAddr
+      when(io.mem.req.ready) { state := sVpWait }
+    }
+
+    is(sVpWait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        inV(vfetch).vpIndex := extractWord(line, vpOff)
         state := sNextVert
       }
     }
@@ -1053,6 +1142,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       provPayload := Mux(isPoint, pickV(0).payload,
         Mux(isLine, Mux(provokingLast, pickV(1).payload, pickV(0).payload),
           Mux(provokingLast, pickV(2).payload, pickV(0).payload)))
+      val pickVpIndex = Mux(isPoint, pickV(0).vpIndex,
+        Mux(isLine, Mux(provokingLast, pickV(1).vpIndex, pickV(0).vpIndex),
+          Mux(provokingLast, pickV(2).vpIndex, pickV(0).vpIndex)))
+      provVpIndex := pickVpIndex
       srcSel := 0.U
       nPoly := nVerts
       iEdge := 0.U
@@ -1070,11 +1163,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       val pointOk = (pickV(0).w > 0.S) &&
         Mux(depthClamp, true.B,
           (pickV(0).z >= 0.S) && ((pickV(0).w - pickV(0).z) >= 0.S))
-      when(!vfin) {
+      val vpRangeBad = hasVpLine &&
+        (pickVpIndex >= viewportCount.pad(32))
+      when(vpRangeBad) {
+        // Out-of-range ViewportIndex primitives are discarded (Vulkan leaves
+        // their viewport-transform result undefined).
+        state := sNextTri
+      }.elsewhen(!vfin) {
         state := sNextTri
       }.elsewhen(isPoint) {
         when(pointOk) {
-          state := sXform
+          state := Mux(hasVpLine, sVpTableReq, sXform)
           xfIdx := 0.U
         }.otherwise {
           state := sNextTri
@@ -1124,6 +1223,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.attr4_3 := interpAttr(a.attr4_3, b.attr4_3, t)
       isect.ps := Mux(a.ps === b.ps, a.ps,
         interpAttr(a.ps.asSInt, b.ps.asSInt, t).asUInt)
+      isect.vpIndex := 0.U
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -1147,7 +1247,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(nextOut === 0.U) {
           state := sNextTri
         }.elsewhen(plane === 5.U) {
-          state := sXform
+          state := Mux(hasVpLine, sVpTableReq, sXform)
           xfIdx := 0.U
         }.otherwise {
           plane := plane + 1.U
@@ -1203,6 +1303,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.attr4_3 := interpAttr(a.attr4_3, b.attr4_3, t)
       isect.ps := Mux(a.ps === b.ps, a.ps,
         interpAttr(a.ps.asSInt, b.ps.asSInt, t).asUInt)
+      isect.vpIndex := 0.U
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -1227,10 +1328,34 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         srcSel := ~srcSel
         nPoly := 2.U
         xfIdx := 0.U
-        state := sXform
+        state := Mux(hasVpLine, sVpTableReq, sXform)
       }.otherwise {
         srcSel := ~srcSel
         plane := plane + 1.U
+      }
+    }
+
+    // ---- per-primitive viewport/scissor slot fetch ------------------------
+    is(sVpTableReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := alignDown64(vpTableAddr)
+      when(io.mem.req.ready) { state := sVpTableWait }
+    }
+
+    is(sVpTableWait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        primVpX := wordOf(line, 0).asSInt
+        primVpY := wordOf(line, 1).asSInt
+        primVpW := wordOf(line, 2).asSInt
+        primVpH := wordOf(line, 3).asSInt
+        primDepthMin := wordOf(line, 4).asSInt
+        primDepthMax := wordOf(line, 5).asSInt
+        primScX := wordOf(line, 6).asSInt
+        primScY := wordOf(line, 7).asSInt
+        primScW := wordOf(line, 8)
+        primScH := wordOf(line, 9)
+        state := sXform
       }
     }
 
@@ -1330,6 +1455,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         when(interp2) { state := sWr2 }
           .elsewhen(hasPointSizeLine) { state := sWrPS }
+          .elsewhen(hasVpLine) { state := sWrVP }
           .otherwise { finishPrimitive() }
       }
     }
@@ -1354,6 +1480,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         when(interp3) { state := sWr3 }
           .elsewhen(hasPointSizeLine) { state := sWrPS }
+          .elsewhen(hasVpLine) { state := sWrVP }
           .otherwise { finishPrimitive() }
       }
     }
@@ -1375,6 +1502,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sWr3Wait) {
       when(io.mem.resp.valid) {
         when(hasPointSizeLine) { state := sWrPS }
+          .elsewhen(hasVpLine) { state := sWrVP }
           .otherwise { finishPrimitive() }
       }
     }
@@ -1391,6 +1519,25 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     }
 
     is(sWrPSWait) {
+      when(io.mem.resp.valid) {
+        when(hasVpLine) { state := sWrVP }
+          .otherwise { finishPrimitive() }
+      }
+    }
+
+    is(sWrVP) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := triVpLineAddr
+      io.mem.req.bits.data := VecInit(Seq(
+        primScX.asUInt, primScY.asUInt, primScW, primScH,
+        provVpIndex
+      ) ++ Seq.fill(11)(0.U(32.W))).asUInt
+      io.mem.req.bits.strb := Fill(64, 1.U)
+      when(io.mem.req.ready) { state := sWrVPWait }
+    }
+
+    is(sWrVPWait) {
       when(io.mem.resp.valid) { finishPrimitive() }
     }
 
@@ -1423,6 +1570,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
     // ---- transformed original vertices (host interpolation input) ---------
     is(sTvStart) {
+      primVpX := vpX
+      primVpY := vpY
+      primVpW := vpW
+      primVpH := vpH
+      primDepthMin := depthMin
+      primDepthMax := depthMax
       when(tvIdx >= vertexCount || vertexCount === 0.U) {
         state := sCount
       }.otherwise {
@@ -1452,6 +1605,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         v.attr3_0 := 0.S; v.attr3_1 := 0.S; v.attr3_2 := 0.S; v.attr3_3 := 0.S
         v.attr4_0 := 0.S; v.attr4_1 := 0.S; v.attr4_2 := 0.S; v.attr4_3 := 0.S
         v.ps := 65536.U
+        v.vpIndex := 0.U
         v.finite := fx && fy && fz && fw
         val s = Wire(new ScreenVertex)
         s := toScreen(v)

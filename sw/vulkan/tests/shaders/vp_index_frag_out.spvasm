@@ -1,0 +1,27 @@
+; Negative SPIR-V: Fragment shader writes BuiltIn ViewportIndex output.
+               OpCapability Shader
+               OpCapability ShaderViewportIndex
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %out %vpidx
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %out Location 0
+               OpDecorate %vpidx BuiltIn ViewportIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+        %out = OpVariable %_ptr_Output_v4float Output
+        %int = OpTypeInt 32 1
+%_ptr_Output_int = OpTypePointer Output %int
+      %vpidx = OpVariable %_ptr_Output_int Output
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c1f %c0f %c0f %c1f
+       %c1i = OpConstant %int 1
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+               OpStore %out %color
+               OpStore %vpidx %c1i
+               OpReturn
+               OpFunctionEnd

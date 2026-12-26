@@ -218,12 +218,28 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         *error = "rasterizer target must be 1..4096 pixels";
         return false;
     }
-    if (config.viewport.width <= 0.0f || config.viewport.height <= 0.0f) {
-        *error = "rasterizer viewport width/height must be positive";
-        return false;
-    }
-    if (config.scissor_width == 0 || config.scissor_height == 0) {
-        return true;  // empty scissor: nothing to draw
+    if (!config.viewports.empty()) {
+        if (config.viewports.size() != config.scissors.size() ||
+            config.viewports.size() > 16) {
+            *error = "rasterizer viewport/scissor slot arrays must match and "
+                     "contain 1..16 entries";
+            return false;
+        }
+        for (const RasterViewport& v : config.viewports) {
+            if (!(v.width > 0.0f) || !(v.height > 0.0f)) {
+                *error = "rasterizer viewport width/height must be positive";
+                return false;
+            }
+        }
+    } else {
+        if (config.viewport.width <= 0.0f ||
+            config.viewport.height <= 0.0f) {
+            *error = "rasterizer viewport width/height must be positive";
+            return false;
+        }
+        if (config.scissor_width == 0 || config.scissor_height == 0) {
+            return true;  // empty scissor: nothing to draw
+        }
     }
     if (config.samples != 1 && config.samples != 4 && config.samples != 8) {
         *error = "rasterizer supports sample counts 1, 4 and 8 only (got " +
@@ -380,21 +396,56 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         return false;
     }
 
-    const int64_t sx0 = static_cast<int64_t>(config.scissor_x);
-    const int64_t sy0 = static_cast<int64_t>(config.scissor_y);
-    const int64_t sx1 = sx0 + static_cast<int64_t>(config.scissor_width);
-    const int64_t sy1 = sy0 + static_cast<int64_t>(config.scissor_height);
     const int64_t fbw = static_cast<int64_t>(config.target_width);
     const int64_t fbh = static_cast<int64_t>(config.target_height);
-    const int64_t clip_x0 = std::max<int64_t>(0, sx0);
-    const int64_t clip_y0 = std::max<int64_t>(0, sy0);
-    const int64_t clip_x1 = std::min<int64_t>(fbw, sx1);
-    const int64_t clip_y1 = std::min<int64_t>(fbh, sy1);
-    if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) return true;
+    if (config.viewports.empty()) {
+        const int64_t sx0 = static_cast<int64_t>(config.scissor_x);
+        const int64_t sy0 = static_cast<int64_t>(config.scissor_y);
+        const int64_t sx1 = sx0 + static_cast<int64_t>(config.scissor_width);
+        const int64_t sy1 = sy0 + static_cast<int64_t>(config.scissor_height);
+        const int64_t clip_x0 = std::max<int64_t>(0, sx0);
+        const int64_t clip_y0 = std::max<int64_t>(0, sy0);
+        const int64_t clip_x1 = std::min<int64_t>(fbw, sx1);
+        const int64_t clip_y1 = std::min<int64_t>(fbh, sy1);
+        if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) return true;
+    }
 
     const uint32_t triangles = vertex_count / 3;
     for (uint32_t t = 0; t < triangles; ++t) {
         local.triangles++;
+        RasterViewport vp = config.viewport;
+        int64_t sx0 = static_cast<int64_t>(config.scissor_x);
+        int64_t sy0 = static_cast<int64_t>(config.scissor_y);
+        int64_t sx1 = sx0 + static_cast<int64_t>(config.scissor_width);
+        int64_t sy1 = sy0 + static_cast<int64_t>(config.scissor_height);
+        if (!config.viewports.empty()) {
+            uint32_t prov = 0;
+            if (config.prim_kind == 0)
+                prov = config.provoking_last ? 2u : 0u;
+            else if (config.prim_kind == 2)
+                prov = config.provoking_last ? 1u : 0u;
+            const int32_t idx =
+                vertices[t * 3 + prov].viewport_index;
+            if (idx < 0 ||
+                static_cast<uint32_t>(idx) >= config.viewports.size()) {
+                // Vulkan leaves primitives whose ViewportIndex is outside
+                // [0, viewportCount) undefined; discard them deterministically.
+                local.culled++;
+                continue;
+            }
+            vp = config.viewports[static_cast<uint32_t>(idx)];
+            const RasterScissor& ts =
+                config.scissors[static_cast<uint32_t>(idx)];
+            sx0 = static_cast<int64_t>(ts.x);
+            sy0 = static_cast<int64_t>(ts.y);
+            sx1 = sx0 + static_cast<int64_t>(ts.width);
+            sy1 = sy0 + static_cast<int64_t>(ts.height);
+        }
+        const int64_t clip_x0 = std::max<int64_t>(0, sx0);
+        const int64_t clip_y0 = std::max<int64_t>(0, sy0);
+        const int64_t clip_x1 = std::min<int64_t>(fbw, sx1);
+        const int64_t clip_y1 = std::min<int64_t>(fbh, sy1);
+        if (clip_x1 <= clip_x0 || clip_y1 <= clip_y0) continue;
         ClipVertex poly_in[3];
         bool valid = true;
         for (int k = 0; k < 3; ++k) {
@@ -418,12 +469,11 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             continue;
         }
         if (config.prim_kind != 0) {
-            auto viewport_depth = [&config](double ndc_z) {
-                double d =
-                    static_cast<double>(config.viewport.min_depth) +
-                    (static_cast<double>(config.viewport.max_depth) -
-                     static_cast<double>(config.viewport.min_depth)) *
-                        ndc_z;
+            auto viewport_depth = [&vp, &config](double ndc_z) {
+                double d = static_cast<double>(vp.min_depth) +
+                           (static_cast<double>(vp.max_depth) -
+                            static_cast<double>(vp.min_depth)) *
+                               ndc_z;
                 if (config.depth_clamp) {
                     if (d < 0.0) d = 0.0;
                     if (d > 1.0) d = 1.0;
@@ -480,12 +530,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 }
                 const double invw = 1.0 / p.clip[3];
                 ScreenVertex sv;
-                sv.x = static_cast<double>(config.viewport.x) +
+                sv.x = static_cast<double>(vp.x) +
                        ((p.clip[0] * invw) * 0.5 + 0.5) *
-                           static_cast<double>(config.viewport.width);
-                sv.y = static_cast<double>(config.viewport.y) +
+                           static_cast<double>(vp.width);
+                sv.y = static_cast<double>(vp.y) +
                        ((p.clip[1] * invw) * 0.5 + 0.5) *
-                           static_cast<double>(config.viewport.height);
+                           static_cast<double>(vp.height);
                 sv.z = p.clip[2] * invw;
                 sv.w = p.clip[3];
                 const double ps = p.point_size > 0.0 ? p.point_size
@@ -535,12 +585,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             ScreenVertex sv[2];
             for (int i = 0; i < 2; ++i) {
                 const double invw = 1.0 / seg[i].clip[3];
-                sv[i].x = static_cast<double>(config.viewport.x) +
+                sv[i].x = static_cast<double>(vp.x) +
                           ((seg[i].clip[0] * invw) * 0.5 + 0.5) *
-                              static_cast<double>(config.viewport.width);
-                sv[i].y = static_cast<double>(config.viewport.y) +
+                              static_cast<double>(vp.width);
+                sv[i].y = static_cast<double>(vp.y) +
                           ((seg[i].clip[1] * invw) * 0.5 + 0.5) *
-                              static_cast<double>(config.viewport.height);
+                              static_cast<double>(vp.height);
                 sv[i].z = seg[i].clip[2] * invw;
                 sv[i].w = seg[i].clip[3];
                 sv[i].vary = seg[i].vary;
@@ -663,12 +713,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 const double invw = 1.0 / tri[i]->clip[3];
                 const double ndc_x = tri[i]->clip[0] * invw;
                 const double ndc_y = tri[i]->clip[1] * invw;
-                sv[i].x = static_cast<double>(config.viewport.x) +
+                sv[i].x = static_cast<double>(vp.x) +
                           (ndc_x * 0.5 + 0.5) *
-                              static_cast<double>(config.viewport.width);
-                sv[i].y = static_cast<double>(config.viewport.y) +
+                              static_cast<double>(vp.width);
+                sv[i].y = static_cast<double>(vp.y) +
                           (ndc_y * 0.5 + 0.5) *
-                              static_cast<double>(config.viewport.height);
+                              static_cast<double>(vp.height);
                 sv[i].z = tri[i]->clip[2] * invw;
                 sv[i].w = tri[i]->clip[3];
                 sv[i].vary = tri[i]->vary;
@@ -724,18 +774,17 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                        edge_inside(-e1, sv[0], sv[2]) &&
                        edge_inside(-e2, sv[1], sv[0]);
             };
-            auto viewport_depth = [&config](double ndc_z) {
+            auto viewport_depth = [&vp, &config](double ndc_z) {
                 // NDC z is affine in screen space for a perspective
                 // projection, so it is interpolated with the same
                 // screen-space barycentrics and then mapped through the
                 // viewport depth range:
                 //   z_f = minDepth + (maxDepth - minDepth) * z_ndc
                 // This is the documented Vulkan [0, 1] depth convention.
-                double d =
-                    static_cast<double>(config.viewport.min_depth) +
-                    (static_cast<double>(config.viewport.max_depth) -
-                     static_cast<double>(config.viewport.min_depth)) *
-                        ndc_z;
+                double d = static_cast<double>(vp.min_depth) +
+                           (static_cast<double>(vp.max_depth) -
+                            static_cast<double>(vp.min_depth)) *
+                               ndc_z;
                 // Vulkan depthClampEnable clamps the viewport depth instead
                 // of clipping against the depth planes.
                 if (config.depth_clamp) {

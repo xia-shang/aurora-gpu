@@ -322,6 +322,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
     BuiltInPointSize = 1,
     BuiltInLayer = 9,
+    BuiltInViewportIndex = 10,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInFragDepth = 22,
@@ -802,6 +803,9 @@ public:
             r.graphics.has_position = has_position_;
             r.graphics.has_point_size = vertex_point_size_output_;
             r.graphics.point_size_offset = vertex_point_size_output_ ? 16u : 0u;
+            r.graphics.has_viewport_index = vertex_viewport_index_output_;
+            r.graphics.viewport_index_offset =
+                vertex_viewport_index_output_ ? viewport_index_offset_ : 0u;
             r.graphics.has_dual_source = fragment_dual_source_output_;
             r.graphics.dual_source_offset = dual_source_offset_;
             r.graphics.push_constant_bytes = push_bytes_;
@@ -2700,6 +2704,24 @@ private:
                             written = true;
                 vertex_point_size_output_ = written;
             }
+            if (exec_model_ == ExecutionModelVertex &&
+                viewport_index_declared_) {
+                // The standalone int32 Output variable must actually be
+                // written; a declaration-only interface cannot select a
+                // viewport and is rejected instead of silently using slot 0.
+                bool written = false;
+                for (const Function& f : functions_)
+                    for (const Block& b : f.blocks)
+                        for (const Insn& ins : b.insns)
+                            if (ins.op == OpStore && ins.args.size() >= 2 &&
+                                ins.args[0] == viewport_index_var_id_)
+                                written = true;
+                if (!written)
+                    return fail(error,
+                                "vertex shader declares gl_ViewportIndex but "
+                                "never writes it");
+                vertex_viewport_index_output_ = true;
+            }
             if (!finalize_graphics(error)) return false;
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
@@ -3504,6 +3526,15 @@ private:
                 uses_view_index_ = true;
                 return true;
             }
+            if (builtin == BuiltInViewportIndex) {
+                if (exec_model_ == ExecutionModelFragment)
+                    return fail(error,
+                                "fragment ViewportIndex input is not "
+                                "supported by the bounded compiler");
+                return fail(error,
+                            "ViewportIndex is not a vertex shader input "
+                            "(it is an output builtin)");
+            }
             if (builtin == BuiltInLayer) {
                 // Fragment input Layer is the selected layer of the primitive.
                 // The bounded subset has no pre-rasterization Layer output, so
@@ -3665,7 +3696,6 @@ private:
     bool prepare_output(uint32_t id, const Variable& v, uint32_t vt_pointee,
                         const Type* pt, const Decoration* dec,
                         const std::string& label, std::string* error) {
-        (void)id;
         (void)v;
         if (dec && dec->has_builtin) {
             if (dec->builtin == BuiltInFragDepth) {
@@ -3708,6 +3738,23 @@ private:
                 point_size_member_idx_ = 0xFFFFFFFFu;
                 return true;
             }
+            if (dec->builtin == BuiltInViewportIndex) {
+                if (exec_model_ != ExecutionModelVertex)
+                    return fail(error,
+                                "ViewportIndex output is only supported in "
+                                "vertex shaders (geometry/tessellation and "
+                                "fragment outputs are unsupported)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                    return fail(error,
+                                "gl_ViewportIndex must be a 32-bit integer "
+                                "scalar");
+                if (viewport_index_declared_)
+                    return fail(error,
+                                "multiple gl_ViewportIndex outputs");
+                viewport_index_declared_ = true;
+                viewport_index_var_id_ = id;
+                return true;
+            }
             return fail(error, "unsupported output builtin " +
                                    std::to_string(dec->builtin) +
                                    " on '" + label + "'");
@@ -3733,12 +3780,18 @@ private:
             // writes PointSize; merely declaring the standard gl_PerVertex
             // block must keep the legacy output layout/stride.
             if (sdit != decorations_.end()) {
-                for (const auto& mb : sdit->second.member_builtins)
+                for (const auto& mb : sdit->second.member_builtins) {
                     if (mb.second == BuiltInPointSize) {
                         point_size_declared_ = true;
                         point_size_var_id_ = id;
                         point_size_member_idx_ = mb.first;
+                    } else if (mb.second == BuiltInViewportIndex) {
+                        return fail(error,
+                                    "ViewportIndex must be a standalone "
+                                    "Output variable, not an output-struct "
+                                    "member");
                     }
+                }
             }
             return true;
         }
@@ -3787,14 +3840,18 @@ private:
                 return fail(error, "vertex shader must write gl_Position");
             graphics_in_stride_ =
                 input_locations_.empty() ? 0 : 16 * (max_in_location_ + 1);
-            const uint32_t varying_base = vertex_point_size_output_ ? 32u : 16u;
+            const uint32_t builtin_slots =
+                (vertex_point_size_output_ ? 1u : 0u) +
+                (vertex_viewport_index_output_ ? 1u : 0u);
+            viewport_index_offset_ =
+                vertex_viewport_index_output_
+                    ? (vertex_point_size_output_ ? 32u : 16u)
+                    : 0u;
+            const uint32_t varying_base = 16u + 16u * builtin_slots;
             const uint32_t varying_end =
                 varying_base +
                 16 * (output_locations_.empty() ? 0 : max_out_location_ + 1);
-            graphics_out_stride_ =
-                vertex_point_size_output_ && output_locations_.empty()
-                    ? 32u
-                    : varying_end;
+            graphics_out_stride_ = varying_end;
         } else {
             // G6.2e: the RTL/graphics pipeline interpolates at most four
             // non-flat (smooth/noperspective) fragment input locations; flat
@@ -4763,13 +4820,20 @@ private:
                         base = 16u;
                     } else if (odit != decorations_.end() &&
                                odit->second.has_builtin &&
+                               odit->second.builtin == BuiltInViewportIndex) {
+                        p.builtin = BuiltInViewportIndex;
+                        base = viewport_index_offset_;
+                    } else if (odit != decorations_.end() &&
+                               odit->second.has_builtin &&
                                odit->second.builtin == BuiltInFragDepth) {
                         p.builtin = BuiltInFragDepth;
                         base = frag_depth_offset_;
                     } else if (pt->kind != Type::Struct) {
                         const Decoration& d = decorations_.at(kv.first);
                         if (exec_model_ == ExecutionModelVertex) {
-                            base = (vertex_point_size_output_ ? 32u : 16u) +
+                            base = 16u +
+                                   (vertex_point_size_output_ ? 16u : 0u) +
+                                   (vertex_viewport_index_output_ ? 16u : 0u) +
                                    16 * d.location;
                         } else if (d.has_index && d.index == 1) {
                             base = dual_source_offset_;
@@ -15202,6 +15266,10 @@ private:
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;
     bool vertex_point_size_output_ = false;
+    bool viewport_index_declared_ = false;
+    uint32_t viewport_index_var_id_ = 0;
+    bool vertex_viewport_index_output_ = false;
+    uint32_t viewport_index_offset_ = 0;
     uint32_t discard_offset_ = 16;
     uint32_t max_in_location_ = 0;
     uint32_t max_out_location_ = 0;

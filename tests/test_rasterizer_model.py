@@ -700,6 +700,7 @@ def rasterize(
     centroid=(0, 0),
     sample_shading: bool = False,
     shaded_samples: int = 0,
+    per_triangle_scissors: list[tuple[int, int, int, int] | None] | None = None,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
@@ -783,13 +784,18 @@ def rasterize(
 
     fragments: list[Fragment] = []
     for tri_index, (v0, v1, v2) in enumerate(triangles):
+        tri_scissor = scissor
+        if per_triangle_scissors is not None:
+            if tri_index >= len(per_triangle_scissors):
+                return RasterResult([], FAULT_BAD_CONFIG)
+            tri_scissor = per_triangle_scissors[tri_index]
         if prim_kind == 1:
-            box = point_bbox(v0, point_size, width, height, scissor)
+            box = point_bbox(v0, point_size, width, height, tri_scissor)
         elif prim_kind == 2:
-            box = line_bbox(v0, v1, width, height, scissor,
+            box = line_bbox(v0, v1, width, height, tri_scissor,
                             line_width=line_width)
         else:
-            box = triangle_bbox(v0, v1, v2, width, height, scissor)
+            box = triangle_bbox(v0, v1, v2, width, height, tri_scissor)
         if box is None:
             continue
         min_x, max_x, min_y, max_y = box
@@ -1996,6 +2002,29 @@ class TestFaults(unittest.TestCase):
         result = rasterize([(_v(20, 20), _v(22, 20), _v(20, 22))], 8, 8)
         self.assertEqual(result.fault, FAULT_NONE)
         self.assertEqual(result.frag_count, 0)
+
+
+class TestPerTriangleScissor(unittest.TestCase):
+    def test_scissor_slot_selects_per_triangle(self) -> None:
+        tri = (_v(0, 0), _v(8, 0), _v(0, 8))
+        base = rasterize([tri, tri], 16, 16)
+        sc0 = (0, 0, 2, 2)
+        sc1 = (4, 4, 2, 2)
+        diff = rasterize([tri, tri], 16, 16,
+                         per_triangle_scissors=[sc0, sc1])
+        self.assertEqual(diff.fault, FAULT_NONE)
+        self.assertEqual(
+            set(_pixels(diff)),
+            set(_pixels(rasterize([tri], 16, 16, scissor=sc0))) |
+            set(_pixels(rasterize([tri], 16, 16, scissor=sc1))))
+        # Empty / off-screen per-triangle scissors produce no fragments.
+        empty = rasterize([tri], 16, 16,
+                          per_triangle_scissors=[(0, 0, 0, 0)])
+        self.assertEqual(empty.frag_count, 0)
+        self.assertEqual(base.frag_count > diff.frag_count, True)
+        # Missing slot entry is a loud bad-config fault.
+        bad = rasterize([tri, tri], 16, 16, per_triangle_scissors=[sc0])
+        self.assertEqual(bad.fault, FAULT_BAD_CONFIG)
 
 
 if __name__ == "__main__":

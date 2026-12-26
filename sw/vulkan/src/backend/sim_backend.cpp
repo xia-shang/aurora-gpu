@@ -81,6 +81,9 @@ constexpr uint64_t kBufferBase = 0x00200000ull;     // 2 MiB
 // Scratch command ring for the CP TIMESTAMP script command.  It lives below
 // the code region (1 MiB) and outside every device allocation.
 constexpr uint64_t kTimestampRing = 0x00080000ull;  // 512 KiB
+// 16 x 64-byte viewport/scissor slot table for multiViewport jobs. It lives
+// below the code region and outside every relocated device allocation.
+constexpr uint64_t kViewportTable = 0x00040000ull;  // 256 KiB (16 slots)
 // 64-byte placement: the RTL rasterizer/ROP address 64-byte lines, so their
 // staging buffers must stay 64-byte aligned after relocation.
 constexpr uint64_t kAllocAlign = 64;
@@ -1291,10 +1294,64 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "the per-instance vertex stride is smaller than one "
                        "instance's vertex record block");
     }
+    const bool has_viewport_index = job.viewport_index_offset != 0;
+    if (has_viewport_index) {
+        if (!job.assemble) {
+            return failure(FaultCode::IllegalInstruction,
+                           "ViewportIndex per-primitive selection requires "
+                           "primitive assembly");
+        }
+        if (job.viewport_count < 1 || job.viewport_count > 16 ||
+            job.viewports.size() != job.viewport_count ||
+            job.scissors.size() != job.viewport_count) {
+            return failure(FaultCode::IllegalInstruction,
+                           "multiViewport needs 1..16 matching viewport and "
+                           "scissor slots");
+        }
+        if ((job.viewport_index_offset % 4) != 0 ||
+            job.viewport_index_offset + 4u > job.in_stride) {
+            return failure(FaultCode::IllegalInstruction,
+                           "the vertex ViewportIndex field must be a 4-byte "
+                           "aligned int32 inside the vertex output record");
+        }
+        for (const RtlViewportSlot& v : job.viewports) {
+            if (v.width <= 0 || v.height <= 0) {
+                return failure(FaultCode::IllegalInstruction,
+                               "multiViewport viewport extents must be "
+                               "positive");
+            }
+        }
+    } else if (job.assemble && job.per_triangle_scissor) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the per-triangle scissor line requires a non-zero "
+                       "viewport index offset");
+    }
+    const bool tri_scissor_line =
+        has_viewport_index || job.per_triangle_scissor;
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
         return failure(FaultCode::PageFault, err);
+    if (has_viewport_index) {
+        std::vector<uint32_t> table(16u * 16u, 0);
+        for (uint32_t i = 0; i < job.viewport_count; ++i) {
+            uint32_t* e = table.data() + i * 16u;
+            const RtlViewportSlot& v = job.viewports[i];
+            const RtlScissorSlot& sc = job.scissors[i];
+            e[0] = static_cast<uint32_t>(v.x);
+            e[1] = static_cast<uint32_t>(v.y);
+            e[2] = static_cast<uint32_t>(v.width);
+            e[3] = static_cast<uint32_t>(v.height);
+            e[4] = static_cast<uint32_t>(v.depth_min);
+            e[5] = static_cast<uint32_t>(v.depth_max);
+            e[6] = static_cast<uint32_t>(sc.x);
+            e[7] = static_cast<uint32_t>(sc.y);
+            e[8] = sc.width;
+            e[9] = sc.height;
+        }
+        std::memcpy(rel.image.data() + kViewportTable, table.data(),
+                    table.size() * sizeof(uint32_t));
+    }
     uint64_t vb = 0, frag = 0, count = 0;
     uint64_t tri = 0, tri_count = 0, tv = 0, ib = 0;
     uint32_t assembled = job.triangle_count;
@@ -1317,7 +1374,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
             job.instance_count;
         const uint64_t tri_stride = (job.attr3_offset ? 256u
                                      : job.attr2_offset ? 192u : 128u) +
-                                    (job.point_size_offset ? 64u : 0u);
+                                    (job.point_size_offset ? 64u : 0u) +
+                                    (tri_scissor_line ? 64u : 0u);
         const uint64_t vertex_span =
             static_cast<uint64_t>(job.vertex_count) * job.in_stride;
         const uint64_t instance_span =
@@ -1366,7 +1424,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     } else {
         const uint64_t tri_stride = (job.attr3_offset ? 256u
                                      : job.attr2_offset ? 192u : 128u) +
-                                    (job.point_size_offset ? 64u : 0u);
+                                    (job.point_size_offset ? 64u : 0u) +
+                                    (tri_scissor_line ? 64u : 0u);
         if (!map_address(rel, job.vertex_base,
                          static_cast<uint64_t>(job.triangle_count) *
                              tri_stride, &vb, &err)) {
@@ -1454,6 +1513,11 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   (job.point_size_offset
                        ? " Q " + std::to_string(job.point_size_offset)
                        : std::string()) +
+                  (has_viewport_index
+                       ? " J " + std::to_string(job.viewport_index_offset) +
+                             " " + std::to_string(job.viewport_count) + " " +
+                             hex64(kViewportTable)
+                       : std::string()) +
                   " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +
@@ -1499,7 +1563,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                                    : std::string()) +
                   (job.point_size_offset
                        ? " Q " + std::to_string(job.point_size_offset)
-                       : std::string()) + "\n";
+                       : std::string()) +
+                  (job.per_triangle_scissor ? " J 1" : std::string()) +
+                  "\n";
     }
     script += rstats_post;
     FaultCode run_code = FaultCode::Trap;

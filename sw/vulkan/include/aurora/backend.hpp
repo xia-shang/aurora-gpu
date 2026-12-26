@@ -1073,6 +1073,26 @@ struct DispatchResult {
 // RTL graphics jobs
 // ---------------------------------------------------------------------------
 
+// RTL multiViewport slot parameters (fixed point 16.16 for viewports and
+// int32 framebuffer coordinates for scissors). The PrimitiveAssembler reads
+// the per-viewport table from device memory and appends a per-triangle
+// scissor line so the Rasterizer applies the selected slot's scissor.
+struct RtlViewportSlot {
+    int32_t x = 0;         // 16.16
+    int32_t y = 0;         // 16.16
+    int32_t width = 0;     // 16.16
+    int32_t height = 0;    // 16.16
+    int32_t depth_min = 0; // 16.16
+    int32_t depth_max = 0; // 16.16
+};
+
+struct RtlScissorSlot {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 // One RTL rasterizer job.  `vertex_base` points at `triangle_count` packed
 // 128-byte triangle records (three 32-byte vertex records: 16.16 screen x/y,
 // 24-bit depth from v0, 16.16 invw, RGBA8 colour); the rasterizer writes one
@@ -1112,6 +1132,19 @@ struct RasterJob {
     int32_t viewport_h = 0;       // 16.16
     int32_t depth_min = 0;        // 16.16
     int32_t depth_max = 0;        // 16.16
+    // Core multiViewport + vertex BuiltIn ViewportIndex. When
+    // `viewport_index_offset` is non-zero the vertex output record carries a
+    // signed 32-bit viewport index at that byte offset; the assembler selects
+    // the provoking vertex's index, discards out-of-range primitives, reads
+    // the viewport/scissor parameters from the 64-byte-aligned table at
+    // `viewports`/`scissors` (encoded by SimBackend into the simulator image),
+    // and appends a trailing 64-byte per-triangle scissor line. The Rasterizer
+    // consumes that line when `per_triangle_scissor` is set.
+    uint32_t viewport_index_offset = 0;
+    uint32_t viewport_count = 0;
+    bool per_triangle_scissor = false;
+    std::vector<RtlViewportSlot> viewports;
+    std::vector<RtlScissorSlot> scissors;
     bool cull_front = false;
     bool cull_back = false;
     bool front_ccw = false;

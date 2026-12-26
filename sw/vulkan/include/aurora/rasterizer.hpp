@@ -48,6 +48,13 @@ struct RasterViewport {
     float max_depth = 1.0f;
 };
 
+struct RasterScissor {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 struct RasterConfig {
     uint32_t target_width = 0;
     uint32_t target_height = 0;
@@ -57,6 +64,13 @@ struct RasterConfig {
     uint32_t scissor_width = 0;
     uint32_t scissor_height = 0;
     RasterViewport viewport;
+    // Multi-viewport selection (shaderOutputViewportIndex / BuiltIn
+    // ViewportIndex). When non-empty, viewports/scissors hold the effective
+    // 1..16 slot arrays and each primitive selects one slot from the
+    // provoking vertex's `viewport_index`; the scalar viewport/scissor above
+    // remain the legacy slot-0 path when these vectors are empty.
+    std::vector<RasterViewport> viewports;
+    std::vector<RasterScissor> scissors;
     // Vulkan front-face convention is evaluated in framebuffer coordinates
     // (y grows downwards).  A triangle whose signed area is positive is
     // clockwise on screen.
@@ -129,6 +143,11 @@ struct RasterVertex {
     // Per-vertex gl_PointSize in pixels (0 = use RasterConfig::point_size).
     // Used by POINT_LIST primitives and POLYGON_MODE_POINT triangles.
     float point_size = 0.0f;
+    // Per-vertex BuiltIn ViewportIndex output. The provoking vertex's value
+    // selects viewports[]/scissors[] when the config arrays are populated;
+    // negative or >= the slot count discards the primitive (the Vulkan spec
+    // leaves out-of-range primitive values undefined).
+    int32_t viewport_index = 0;
     // 4 floats per varying slot, in the order the caller passes
     // `varying_offsets` to rasterize_triangle_list().
     std::vector<float> vary;

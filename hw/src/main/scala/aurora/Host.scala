@@ -317,6 +317,15 @@ object HostRegs {
   // per-vertex gl_PointSize transport (the assembler appends a point-size line).
   val RASTER_POLYGON_MODE = 0x0530  // RW 0 fill, 1 line, 2 point
   val RASTER_POINT_SIZE_VERTEX = 0x0534 // RW bit0: trailing point-size line
+  // Core multiViewport + BuiltIn ViewportIndex (shaderOutputViewportIndex):
+  // when the assembler viewport-index offset is non-zero, each triangle
+  // record ends with a trailing 64-byte line carrying the selected
+  // ViewportIndex/scissor slot (words 0..3 = x, y, width, height). The
+  // assembler reads its viewport/scissor slot table from ASM_VP_TABLE.
+  val RASTER_PER_TRIANGLE_SCISSOR = 0x0538 // RW bit0: trailing scissor line
+  val ASM_VP_INDEX_OFF = 0x053c // RW vertex-output ViewportIndex byte offset
+  val ASM_VP_COUNT = 0x0540     // RW 1..16 viewport/scissor slots
+  val ASM_VP_TABLE = 0x0544     // RW 64-byte aligned slot-table base
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

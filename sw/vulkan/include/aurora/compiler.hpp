@@ -288,6 +288,16 @@ struct GraphicsInfo {
     // 16 + 16*location as before).
     bool has_point_size = false;
     uint32_t point_size_offset = 0;
+    // Vertex shader writes gl_ViewportIndex (BuiltIn ViewportIndex,
+    // shaderOutputViewportIndex). The signed 32-bit viewport index lives in
+    // its own 16-byte slot after Position and any PointSize slot:
+    //   16 without PointSize, 32 when PointSize is also present.
+    // Vertex varyings start after both optional slots
+    //   (16 + 16*has_point_size + 16*has_viewport_index + 16*location).
+    // Per primitive the provoking vertex's index selects the viewport and
+    // scissor slot; out-of-range indices discard the primitive.
+    bool has_viewport_index = false;
+    uint32_t viewport_index_offset = 0;
     // Fragment shader writes a dual-source second colour (Location 0,
     // Index 1).  It is stored in a dedicated 16-byte slot at
     // dual_source_offset after the normal attachment colour slots; the host

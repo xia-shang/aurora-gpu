@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import struct
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 M32 = (1 << 32) - 1
 M64 = (1 << 64) - 1
@@ -267,6 +267,11 @@ class Assembled:
     primitive_ids: list[int]
     transformed: list[ScreenVertex]
     provoking_payload: list[int]
+    # MultiViewport selected ViewportIndex and scissor slot per emitted
+    # triangle (parallel to ``triangles``; empty on the legacy slot-0 path).
+    viewport_indices: list[int] = field(default_factory=list)
+    triangle_scissors: list[tuple[int, int, int, int] | None] = field(
+        default_factory=list)
 
 
 def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
@@ -477,6 +482,10 @@ def assemble(
     restart: bool = False,
     index_format: int = 0,
     depth_clamp: bool = False,
+    vp_indexes: list[int] | None = None,
+    viewports: list[Viewport] | None = None,
+    scissors: list[tuple[int, int, int, int]] | None = None,
+    viewport_count: int | None = None,
 ) -> Assembled:
     raw = [
         clip_vertex(
@@ -521,28 +530,61 @@ def assemble(
             return pos
         return vertex_offset + indices[first_index + pos] - vertex_base_index
 
+    if vp_indexes is not None:
+        if viewports is None:
+            raise ValueError("vp_indexes requires viewports")
+        if viewport_count is None:
+            viewport_count = len(viewports)
+        if viewport_count < 1 or viewport_count > 16 or len(viewports) < viewport_count:
+            raise ValueError("viewports must cover 1..16 slots")
+        if scissors is not None and len(scissors) < viewport_count:
+            raise ValueError("scissors must cover viewport_count slots")
     triangles: list[tuple[ScreenVertex, ScreenVertex, ScreenVertex]] = []
     prim_ids: list[int] = []
     provoking: list[int] = []
+    vp_indices: list[int] = []
+    tri_scissors: list[tuple[int, int, int, int] | None] = []
     point = topology == "point"
     line = topology in ("line_list", "line_strip",
                         "line_list_adjacency", "line_strip_adjacency")
+
+    def selected_slot(t: int, verts: list[ClipVertex]) -> int:
+        if vp_indexes is None:
+            return 0
+        if point:
+            sel = vp_indexes[slot(t, 0)]
+        elif line:
+            sel = vp_indexes[slot(t, 1 if provoking_last else 0)]
+        else:
+            sel = vp_indexes[slot(t, 2 if provoking_last else 0)]
+        if sel < 0 or sel >= viewport_count:
+            return -1
+        return sel
+
     for t in range(prim_count):
         count = 1 if point else (2 if line else 3)
         verts = [raw[slot(t, k)] for k in range(count)]
         if any(v is None for v in verts):
             continue
+        sel = selected_slot(t, verts)
+        if sel < 0:
+            continue
+        vsel = vp if vp_indexes is None else viewports[sel]
+        scissor = None if scissors is None else scissors[sel]
         if point:
             prov = verts[0].payload
             provoking.append(prov)
             if not clip_point(verts[0], guard, depth_clamp):
                 continue
-            s = to_screen(verts[0], vp)
+            s = to_screen(verts[0], vsel)
             s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
                              s.attrs, s.attrs2, s.attrs3, s.attrs4)
             # One screen vertex duplicated into the three-slot record ABI.
             triangles.append((s, s, s))
             prim_ids.append(t)
+            if vp_indexes is not None:
+                vp_indices.append(sel)
+                tri_scissors.append(scissor)
             continue
         if line:
             # Vulkan LAST_VERTEX_CONVENTION (the default): a line's flat
@@ -553,13 +595,16 @@ def assemble(
             poly = clip_line(verts[0], verts[1], guard, depth_clamp)
             if len(poly) < 2:
                 continue
-            s0, s1 = to_screen(poly[0], vp), to_screen(poly[1], vp)
+            s0, s1 = to_screen(poly[0], vsel), to_screen(poly[1], vsel)
             s0 = ScreenVertex(s0.sx, s0.sy, s0.depth, s0.invw, prov,
                               s0.attrs, s0.attrs2, s0.attrs3, s0.attrs4)
             s1 = ScreenVertex(s1.sx, s1.sy, s1.depth, s1.invw, prov,
                               s1.attrs, s1.attrs2, s1.attrs3, s1.attrs4)
             triangles.append((s0, s1, s1))
             prim_ids.append(t)
+            if vp_indexes is not None:
+                vp_indices.append(sel)
+                tri_scissors.append(scissor)
             continue
         tri = verts
         prov = tri[2].payload if provoking_last else tri[0].payload
@@ -572,7 +617,7 @@ def assemble(
         provoking.append(prov)
         if len(poly) < 3:
             continue
-        screen = [to_screen(p, vp) for p in poly]
+        screen = [to_screen(p, vsel) for p in poly]
         for k in range(1, len(screen) - 1):
             v0, v1, v2 = screen[0], screen[k], screen[k + 1]
             v0 = ScreenVertex(v0.sx, v0.sy, v0.depth, v0.invw, prov,
@@ -591,7 +636,11 @@ def assemble(
                 continue
             triangles.append((v0, v1, v2))
             prim_ids.append(t)
-    return Assembled(triangles, prim_ids, transformed, provoking)
+            if vp_indexes is not None:
+                vp_indices.append(sel)
+                tri_scissors.append(scissor)
+    return Assembled(triangles, prim_ids, transformed, provoking,
+                     vp_indices, tri_scissors)
 
 
 # ---------------------------------------------------------------------------
@@ -919,6 +968,57 @@ class TestTopology(unittest.TestCase):
             primitive_slots("strip", indices=[0, 1, 2, 0xFFFF, 3, 4],
                             restart=True, index_format=0),
             [(0, 1, 2)])
+
+
+class TestMultiViewport(unittest.TestCase):
+    def test_provoking_viewport_selection_and_scissor_slot(self) -> None:
+        tri = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+               (0.0, 0.5, 0.5, 1.0)]
+        vps = [Viewport(x=0, width=8 << 16), Viewport(x=8 << 16, width=8 << 16)]
+        scs = [(0, 0, 8, 8), (8, 0, 8, 8)]
+        last = assemble(tri, viewports=vps, scissors=scs,
+                        vp_indexes=[0, 1, 2])
+        # LAST_VERTEX (Vulkan default) picks the third vertex's slot 2, which
+        # is outside viewport_count=2 and discards the primitive.
+        self.assertEqual(len(last.triangles), 0)
+        self.assertEqual(last.triangle_scissors, [])
+        valid = assemble(tri, viewports=vps, scissors=scs,
+                         vp_indexes=[0, 1, 1])
+        self.assertEqual(len(valid.triangles), 1)
+        self.assertEqual(valid.viewport_indices, [1])
+        self.assertEqual(valid.triangle_scissors, [(8, 0, 8, 8)])
+        for v in valid.triangles[0]:
+            # Selected viewport 1 starts at x = 8 pixels.
+            self.assertGreaterEqual(v.sx >> 16, 8)
+        first = assemble(tri, viewports=vps, scissors=scs,
+                         vp_indexes=[1, 0, 0], provoking_last=False)
+        self.assertEqual(first.viewport_indices, [1])
+        self.assertEqual(first.triangle_scissors, [(8, 0, 8, 8)])
+        first_bad = assemble(tri, viewports=vps, scissors=scs,
+                             vp_indexes=[-1, 0, 0], provoking_last=False)
+        self.assertEqual(len(first_bad.triangles), 0)
+
+    def test_mixed_primitives_and_points(self) -> None:
+        verts = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+                 (0.0, 0.5, 0.5, 1.0), (-0.5, -0.5, 0.5, 1.0),
+                 (0.5, -0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0)]
+        vps = [Viewport(width=8 << 16), Viewport(x=8 << 16, width=8 << 16)]
+        scs = [(0, 0, 8, 8), (8, 0, 8, 8)]
+        model = assemble(verts, viewports=vps, scissors=scs,
+                         vp_indexes=[0, 0, 0, 1, 1, 1])
+        self.assertEqual(model.primitive_ids, [0, 1])
+        self.assertEqual(model.viewport_indices, [0, 1])
+        self.assertEqual(model.triangle_scissors, scs)
+        pts = [(0.0, 0.0, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0)]
+        pm = assemble(pts, topology="point", viewports=vps, scissors=scs,
+                      vp_indexes=[1, 7])
+        self.assertEqual(pm.viewport_indices, [1])
+        self.assertEqual(pm.triangle_scissors, [scs[1]])
+        lines = [(0.0, 0.0, 0.5, 1.0), (0.5, 0.5, 0.5, 1.0)]
+        lm = assemble(lines, topology="line_list", viewports=vps, scissors=scs,
+                      vp_indexes=[0, 1])
+        self.assertEqual(lm.viewport_indices, [1])
+        self.assertEqual(lm.triangle_scissors, [scs[1]])
 
 
 if __name__ == "__main__":

@@ -1257,7 +1257,10 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_texel_buffer_uniform shader_texel_buffer_storage_u32
   shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
   shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
-  shader_texel_buffer_storage_bad_format)
+  shader_texel_buffer_storage_bad_format
+  shader_viewport_index_vert shader_viewport_index_ext_vert
+  shader_viewport_index_pointsize_vert shader_viewport_index_frag_in
+  shader_vp_index_frag_out shader_vp_index_unwritten_vert)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1393,6 +1396,64 @@ add_test(NAME loader_enumeration COMMAND test_loader)
 set_tests_properties(loader_enumeration PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
+# Core Vulkan 1.2 shaderOutputViewportIndex / multiViewport shaders.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/viewport_index.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index.vert"
+          -o "${DEMO_SPV_DIR}/viewport_index.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index.vert"
+  COMMENT "glslangValidator viewport_index.vert (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_viewport_index_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/viewport_index.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/viewport_index_ext.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index.vert"
+          -o "${DEMO_SPV_DIR}/viewport_index_ext.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index.vert"
+  COMMENT "glslangValidator viewport_index.vert (vulkan1.1 EXT capability)"
+  VERBATIM)
+add_custom_target(shader_viewport_index_ext_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/viewport_index_ext.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/viewport_index_pointsize.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index_pointsize.vert"
+          -o "${DEMO_SPV_DIR}/viewport_index_pointsize.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index_pointsize.vert"
+  COMMENT "glslangValidator viewport_index_pointsize.vert (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_viewport_index_pointsize_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/viewport_index_pointsize.vert.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/viewport_index_frag_in.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index_frag_in.frag"
+          -o "${DEMO_SPV_DIR}/viewport_index_frag_in.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/viewport_index_frag_in.frag"
+  COMMENT "glslangValidator viewport_index_frag_in.frag (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_viewport_index_frag_in ALL
+  DEPENDS "${DEMO_SPV_DIR}/viewport_index_frag_in.frag.spv")
+foreach(shader vp_index_frag_out vp_index_unwritten_vert)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (negative ViewportIndex)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+endforeach()
+
 # Core Vulkan 1.1 multiview shaders (gl_ViewIndex vertex/fragment, gl_Layer
 # fragment input, and an unsupported pre-rasterization Layer output negative).
 foreach(shader multiview.vert multiview.frag multiview_layer.vert)
@@ -1419,6 +1480,19 @@ target_compile_definitions(test_multiview PRIVATE
 add_dependencies(test_multiview shader_multiview_vert shader_multiview_frag
                  shader_multiview_layer_vert)
 add_test(NAME multiview_host COMMAND test_multiview)
+
+add_executable(test_viewport_index tests/test_viewport_index.cpp)
+target_include_directories(test_viewport_index PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_viewport_index PRIVATE vulkan_aurora)
+target_compile_definitions(test_viewport_index PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_viewport_index shader_viewport_index_vert
+  shader_viewport_index_pointsize_vert
+  shader_core_rast_frag shader_core_rast_vert
+  shader_viewport_index_frag_in shader_vp_index_frag_out
+  shader_vp_index_unwritten_vert shader_multiview_layer_vert)
+add_test(NAME viewport_index_host COMMAND test_viewport_index)
 
 add_executable(test_graphics tests/test_graphics.cpp)
 target_include_directories(test_graphics PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -2372,6 +2446,20 @@ add_test(NAME index_type_uint8_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/index_type_uint8_rtl")
 set_tests_properties(index_type_uint8_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Core Vulkan 1.2 shaderOutputViewportIndex / multiViewport RefBackend-vs-RTL
+# differential (static/dynamic slots, provoking selection, out-of-range
+# discard, all 16 slots; byte-exact dumps and real draw/raster/shade/ROP).
+add_test(NAME viewport_index_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_viewport_index_rtl.py"
+          "$<TARGET_FILE:test_viewport_index>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/viewport_index_rtl")
+set_tests_properties(viewport_index_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -915,6 +915,12 @@ struct Cmd {
     VkRect2D render_area{};
     VkViewport viewport{};
     VkRect2D scissor{};
+    // Effective multiViewport arrays (1..16 slots) snapshotted per draw.
+    // Slot 0 mirrors viewport/scissor; primitive selection uses the
+    // provoking vertex's BuiltIn ViewportIndex when the vertex shader writes
+    // it, otherwise slot 0.
+    std::vector<VkViewport> viewports;
+    std::vector<VkRect2D> scissors;
     float line_width = 1.0f;
     uint32_t line_width_fixed = 65536u;
     // G6.10 instancing: the draw covers instance indices
@@ -1347,6 +1353,9 @@ struct VkDevice_T {
     bool shader_zero_initialize_workgroup_memory = false;
     // Core Vulkan 1.1 multiview feature enabled at device creation.
     bool multiview = false;
+    // Core Vulkan 1.2 shaderOutputViewportIndex feature enabled at device
+    // creation (also exposed through VK_EXT_shader_viewport_index_layer).
+    bool shader_output_viewport_index = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
     bool depth_bias_clamp = false;
@@ -3031,6 +3040,9 @@ const ExtEntry kDeviceExtensions[] = {
     // Vulkan 1.3 inline uniform blocks (also core in 1.3).
     {"VK_EXT_inline_uniform_block", 1},
     // Vulkan 1.2/1.3 shader layout and invocation-control features.
+    // VK_EXT_shader_viewport_index_layer promotes to core 1.2
+    // shaderOutputViewportIndex; shaderOutputLayer remains unadvertised.
+    {"VK_EXT_shader_viewport_index_layer", 1},
     {"VK_EXT_scalar_block_layout", 1},
     {"VK_KHR_uniform_buffer_standard_layout", 1},
     {"VK_EXT_shader_demote_to_helper_invocation", 1},
@@ -6115,9 +6127,7 @@ VkViewport effective_viewport(const Cmd& cmd) {
     return cmd.has_graphics_snapshot ? cmd.graphics.viewport : cmd.viewport;
 }
 
-VkRect2D effective_scissor(const Cmd& cmd) {
-    VkRect2D sc = cmd.has_graphics_snapshot ? cmd.graphics.scissor
-                                            : cmd.scissor;
+VkRect2D clip_scissor_to_render_area(const Cmd& cmd, VkRect2D sc) {
     if (!cmd.has_render_area) return sc;
     const int64_t x0 = std::max<int64_t>(sc.offset.x, cmd.render_area.offset.x);
     const int64_t y0 = std::max<int64_t>(sc.offset.y, cmd.render_area.offset.y);
@@ -6133,6 +6143,83 @@ VkRect2D effective_scissor(const Cmd& cmd) {
     return VkRect2D{
         {static_cast<int32_t>(x0), static_cast<int32_t>(y0)},
         {static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)}};
+}
+
+VkRect2D effective_scissor(const Cmd& cmd) {
+    VkRect2D sc = cmd.has_graphics_snapshot ? cmd.graphics.scissor
+                                            : cmd.scissor;
+    return clip_scissor_to_render_area(cmd, sc);
+}
+
+// Effective viewport/scissor array for the draw. Dynamic and static state is
+// snapshotted into cmd.graphics at record time; older non-snapshot commands
+// fall back to their scalar slot 0.
+std::vector<VkViewport> effective_viewports(const Cmd& cmd) {
+    if (cmd.has_graphics_snapshot && !cmd.graphics.viewports.empty())
+        return cmd.graphics.viewports;
+    return {effective_viewport(cmd)};
+}
+
+std::vector<VkRect2D> effective_scissors(const Cmd& cmd) {
+    if (cmd.has_graphics_snapshot && !cmd.graphics.scissors.empty()) {
+        std::vector<VkRect2D> out;
+        out.reserve(cmd.graphics.scissors.size());
+        for (const VkRect2D& sc : cmd.graphics.scissors)
+            out.push_back(clip_scissor_to_render_area(cmd, sc));
+        return out;
+    }
+    return {effective_scissor(cmd)};
+}
+
+// Clip one effective scissor slot to the framebuffer/attachment dimensions
+// and return a non-negative origin plus a possibly zero extent.
+struct EffectiveScissorRect {
+    int32_t x = 0;
+    int32_t y = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+// First varying location in the vertex-shader output record after the
+// optional gl_PointSize and gl_ViewportIndex 16-byte slots.
+uint32_t vertex_varying_base(const aurora::GraphicsInfo& vi) {
+    return 16u + (vi.has_point_size ? 16u : 0u) +
+           (vi.has_viewport_index ? 16u : 0u);
+}
+
+EffectiveScissorRect clip_scissor_to_target(const Cmd& cmd, uint32_t width,
+                                            uint32_t height,
+                                            const VkRect2D& sc) {
+    const int64_t x0 =
+        std::max<int64_t>({sc.offset.x, cmd.has_render_area
+                                             ? cmd.render_area.offset.x
+                                             : 0,
+                           0});
+    const int64_t y0 =
+        std::max<int64_t>({sc.offset.y, cmd.has_render_area
+                                             ? cmd.render_area.offset.y
+                                             : 0,
+                           0});
+    const int64_t x1 = std::min<int64_t>(
+        {static_cast<int64_t>(sc.offset.x) + sc.extent.width,
+         (cmd.has_render_area ? cmd.render_area.offset.x : 0) +
+             (cmd.has_render_area ? cmd.render_area.extent.width
+                                  : static_cast<int64_t>(width)),
+         static_cast<int64_t>(width)});
+    const int64_t y1 = std::min<int64_t>(
+        {static_cast<int64_t>(sc.offset.y) + sc.extent.height,
+         (cmd.has_render_area ? cmd.render_area.offset.y : 0) +
+             (cmd.has_render_area ? cmd.render_area.extent.height
+                                  : static_cast<int64_t>(height)),
+         static_cast<int64_t>(height)});
+    EffectiveScissorRect out;
+    out.x = static_cast<int32_t>(std::max<int64_t>(x0, 0));
+    out.y = static_cast<int32_t>(std::max<int64_t>(y0, 0));
+    out.width =
+        static_cast<uint32_t>(std::max<int64_t>(x1 - std::max<int64_t>(x0, 0), 0));
+    out.height =
+        static_cast<uint32_t>(std::max<int64_t>(y1 - std::max<int64_t>(y0, 0), 0));
+    return out;
 }
 
 struct ScratchAllocation {
@@ -9414,9 +9501,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // PrimitiveAssembler. The host only validates the shader interface here.
     const VkViewport vp = effective_viewport(cmd);
     const VkRect2D sc = effective_scissor(cmd);
-    if (sc.extent.width == 0 || sc.extent.height == 0) {
+    const std::vector<VkViewport> eff_viewports = effective_viewports(cmd);
+    const std::vector<VkRect2D> eff_scissors = effective_scissors(cmd);
+    if (vi.has_viewport_index &&
+        (eff_viewports.size() != eff_scissors.size() ||
+         eff_viewports.empty() || eff_viewports.size() > 16)) {
+        *error = "vkCmdDraw: effective viewport/scissor slots must match and "
+                 "contain 1..16 entries";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!vi.has_viewport_index &&
+        (sc.extent.width == 0 || sc.extent.height == 0)) {
         record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         return VK_SUCCESS;
+    }
+    if (vi.has_viewport_index) {
+        bool any_nonempty = false;
+        for (const VkRect2D& s : eff_scissors) {
+            const EffectiveScissorRect r =
+                clip_scissor_to_target(cmd, width, height, s);
+            if (r.width != 0 && r.height != 0) any_nonempty = true;
+        }
+        if (!any_nonempty) {
+            record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+            return VK_SUCCESS;
+        }
     }
     const bool cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
     const bool cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
@@ -9484,7 +9593,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool rtl_interp4 = rtl_locs.size() >= 4;
     const uint32_t rtl_tri_stride =
         (rtl_interp3 ? 256u : (rtl_interp2 ? 192u : 128u)) +
-        (vi.has_point_size ? 64u : 0u);
+        (vi.has_point_size ? 64u : 0u) +
+        (vi.has_viewport_index ? 64u : 0u);
 
     // 4x/8x MSAA line 1 carries coverage and the per-sample depths. G6.2d
     // derivatives use the next 64-byte line (offset 64 at 1x, 128 at 4x/8x).
@@ -9584,6 +9694,29 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // is carried to the RTL assembler/rasterizer per vertex.
     rj.point_size = 65536u;
     rj.point_size_offset = vi.has_point_size ? vi.point_size_offset : 0u;
+    if (vi.has_viewport_index) {
+        rj.viewport_index_offset = vi.viewport_index_offset;
+        rj.viewport_count = static_cast<uint32_t>(eff_viewports.size());
+        for (size_t i = 0; i < eff_viewports.size(); ++i) {
+            const VkViewport& s_vp = eff_viewports[i];
+            aurora::RtlViewportSlot slot;
+            slot.x = fixed16_16(s_vp.x);
+            slot.y = fixed16_16(s_vp.y);
+            slot.width = fixed16_16(s_vp.width);
+            slot.height = fixed16_16(s_vp.height);
+            slot.depth_min = fixed16_16(s_vp.minDepth);
+            slot.depth_max = fixed16_16(s_vp.maxDepth);
+            rj.viewports.push_back(slot);
+            const EffectiveScissorRect s_sc =
+                clip_scissor_to_target(cmd, width, height, eff_scissors[i]);
+            aurora::RtlScissorSlot sc_slot;
+            sc_slot.x = s_sc.x;
+            sc_slot.y = s_sc.y;
+            sc_slot.width = s_sc.width;
+            sc_slot.height = s_sc.height;
+            rj.scissors.push_back(sc_slot);
+        }
+    }
     rj.polygon_mode = p->graphics.polygon_mode == VK_POLYGON_MODE_LINE
                           ? 1u
                           : (p->graphics.polygon_mode == VK_POLYGON_MODE_POINT
@@ -9651,7 +9784,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.front_ccw = front_ccw;
     rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
     rj.guard = 2;
-    const uint32_t rtl_varying_base = vi.has_point_size ? 32u : 16u;
+    const uint32_t rtl_varying_base = vertex_varying_base(vi);
     rj.payload_offset =
         have_flat ? rtl_varying_base + 16u * flat_loc : 0u;
     rj.attr_offset = rtl_interp ? rtl_varying_base + 16u * rtl_locs[0] : 0u;
@@ -10264,6 +10397,25 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // 24-bit viewport depth and up to four non-flat varying blocks (blocks
         // 0/1 in line 0, blocks 2/3 in the final extension line). The host
         // only rewrites flat provoking values from the original vertex data.
+        VkViewport prim_vp = vp;
+        if (vi.has_viewport_index) {
+            uint32_t prov_k = 0;
+            if (rj.prim_kind == 0)
+                prov_k = rj.provoking_last ? 2u : 0u;
+            else if (rj.prim_kind == 2)
+                prov_k = rj.provoking_last ? 1u : 0u;
+            const size_t pvtx =
+                static_cast<size_t>(frag_inst) * vpadded + prim_slot(prov_k);
+            int32_t pidx = 0;
+            std::memcpy(&pidx,
+                        vdata.data() + pvtx * out_stride +
+                            vi.viewport_index_offset,
+                        4);
+            if (pidx < 0 ||
+                static_cast<size_t>(pidx) >= eff_viewports.size())
+                continue;
+            prim_vp = eff_viewports[static_cast<size_t>(pidx)];
+        }
         double sx[3], sy[3], iw[3];
         for (int k = 0; k < 3; ++k) {
             const size_t vtx =
@@ -10272,12 +10424,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(clip, vdata.data() + vtx * out_stride, 16);
             const double w = clip[3];
             iw[k] = (std::fabs(w) >= 1e-12) ? 1.0 / w : 0.0;
-            sx[k] = static_cast<double>(vp.x) +
+            sx[k] = static_cast<double>(prim_vp.x) +
                     (static_cast<double>(clip[0]) * iw[k] * 0.5 + 0.5) *
-                        static_cast<double>(vp.width);
-            sy[k] = static_cast<double>(vp.y) +
+                        static_cast<double>(prim_vp.width);
+            sy[k] = static_cast<double>(prim_vp.y) +
                     (static_cast<double>(clip[1]) * iw[k] * 0.5 + 0.5) *
-                        static_cast<double>(vp.height);
+                        static_cast<double>(prim_vp.height);
         }
         const double px = static_cast<double>(x) + rec_sx;
         const double py = static_cast<double>(y) + rec_sy;
@@ -11731,9 +11883,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         std::llround(static_cast<double>(ps) * 16.0) / 16.0);
                     rv.point_size = ps;
                 }
+                if (vi.has_viewport_index) {
+                    int32_t vp_index = 0;
+                    std::memcpy(&vp_index, rec + vi.viewport_index_offset, 4);
+                    rv.viewport_index = vp_index;
+                }
                 rv.vary.assign(4ull * frag_locs.size(), 0.0f);
-                const uint32_t vtx_varying_base =
-                    vi.has_point_size ? 32u : 16u;
+                const uint32_t vtx_varying_base = vertex_varying_base(vi);
                 for (size_t li = 0; li < frag_locs.size(); ++li) {
                     const uint32_t loc = frag_locs[li];
                     const bool produced =
@@ -11756,7 +11912,17 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     // ---- software rasterizer ----
     const VkViewport vp = effective_viewport(cmd);
     const VkRect2D sc = effective_scissor(cmd);
-    if (sc.extent.width == 0 || sc.extent.height == 0) {
+    const std::vector<VkViewport> eff_viewports = effective_viewports(cmd);
+    const std::vector<VkRect2D> eff_scissors = effective_scissors(cmd);
+    if (vi.has_viewport_index &&
+        (eff_viewports.size() != eff_scissors.size() ||
+         eff_viewports.empty() || eff_viewports.size() > 16)) {
+        *error = "vkCmdDraw: effective viewport/scissor slots must match and "
+                 "contain 1..16 entries";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!vi.has_viewport_index &&
+        (sc.extent.width == 0 || sc.extent.height == 0)) {
         record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         return VK_SUCCESS;
     }
@@ -11764,23 +11930,30 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     cfg.target_width = target.width;
     cfg.target_height = target.height;
     // P1: clip the pipeline scissor to the active render area and attachment.
-    int64_t sx0 = std::max<int64_t>({sc.offset.x, cmd.render_area.offset.x, 0});
-    int64_t sy0 = std::max<int64_t>({sc.offset.y, cmd.render_area.offset.y, 0});
-    int64_t sx1 = std::min<int64_t>(
-        {static_cast<int64_t>(sc.offset.x) + sc.extent.width,
-         static_cast<int64_t>(cmd.render_area.offset.x) +
-             cmd.render_area.extent.width,
-         static_cast<int64_t>(target.width)});
-    int64_t sy1 = std::min<int64_t>(
-        {static_cast<int64_t>(sc.offset.y) + sc.extent.height,
-         static_cast<int64_t>(cmd.render_area.offset.y) +
-             cmd.render_area.extent.height,
-         static_cast<int64_t>(target.height)});
-    cfg.scissor_x = static_cast<int32_t>(sx0);
-    cfg.scissor_y = static_cast<int32_t>(sy0);
-    cfg.scissor_width = static_cast<uint32_t>(std::max<int64_t>(0, sx1 - sx0));
-    cfg.scissor_height = static_cast<uint32_t>(std::max<int64_t>(0, sy1 - sy0));
+    const EffectiveScissorRect sc0 =
+        clip_scissor_to_target(cmd, target.width, target.height, sc);
+    cfg.scissor_x = sc0.x;
+    cfg.scissor_y = sc0.y;
+    cfg.scissor_width = sc0.width;
+    cfg.scissor_height = sc0.height;
     cfg.viewport = {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth};
+    if (vi.has_viewport_index) {
+        bool any_nonempty = false;
+        for (size_t i = 0; i < eff_viewports.size(); ++i) {
+            const VkViewport& s_vp = eff_viewports[i];
+            cfg.viewports.push_back({s_vp.x, s_vp.y, s_vp.width, s_vp.height,
+                                     s_vp.minDepth, s_vp.maxDepth});
+            const EffectiveScissorRect s_sc =
+                clip_scissor_to_target(cmd, target.width, target.height,
+                                       eff_scissors[i]);
+            if (s_sc.width != 0 && s_sc.height != 0) any_nonempty = true;
+            cfg.scissors.push_back({s_sc.x, s_sc.y, s_sc.width, s_sc.height});
+        }
+        if (!any_nonempty) {
+            record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+            return VK_SUCCESS;
+        }
+    }
     cfg.front_face_ccw = p->graphics.front_face ==
                          VK_FRONT_FACE_COUNTER_CLOCKWISE;
     cfg.cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
@@ -16190,6 +16363,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // scalar and std430 uniform-buffer layouts.
                 f->scalarBlockLayout = VK_TRUE;
                 f->uniformBufferStandardLayout = VK_TRUE;
+                // Vertex-stage SPIR-V BuiltIn ViewportIndex output selects
+                // the viewport/scissor slot per primitive on both backends.
+                // Layer output stays unadvertised/rejected loudly.
+                f->shaderOutputViewportIndex = VK_TRUE;
+                f->shaderOutputLayer = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -17256,6 +17434,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool dual_src_blend_enabled = false;
     bool logic_op_enabled = false;
     bool multi_viewport_enabled = false;
+    bool shader_output_viewport_index_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.depthClamp == VK_TRUE) depth_clamp_enabled = true;
         if (f.depthBiasClamp == VK_TRUE) depth_bias_clamp_enabled = true;
@@ -17432,9 +17611,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->hostQueryReset) host_query_reset_requested = true;
                 allowed.scalarBlockLayout = VK_TRUE;
                 allowed.uniformBufferStandardLayout = VK_TRUE;
+                allowed.shaderOutputViewportIndex = VK_TRUE;
                 if (f->scalarBlockLayout) scalar_block_layout_enabled = true;
                 if (f->uniformBufferStandardLayout)
                     uniform_buffer_standard_layout_enabled = true;
+                if (f->shaderOutputViewportIndex)
+                    shader_output_viewport_index_requested = true;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -18005,6 +18187,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_zero_initialize_workgroup_memory =
         shader_zero_initialize_enabled;
     dev->multiview = multiview_requested;
+    dev->shader_output_viewport_index =
+        shader_output_viewport_index_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -24361,10 +24545,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (!viewport_count_ok || !scissor_count_ok || !counts_match_ok ||
             (!dyn_viewport && !dyn_viewport_count && !vps.pViewports) ||
             (!dyn_scissor && !dyn_scissor_count && !vps.pScissors)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: matching 1..16 viewports "
-                      "and scissors are required (got %u/%u, static or "
-                      "dynamic)",
-                      pipeline_viewport_count, pipeline_scissor_count);
+            ICD_ERROR("vkCreateGraphicsPipelines: 1..16 viewports/scissors "
+                      "are required (got %u/%u, dynamic count viewport=%d "
+                      "scissor=%d)",
+                      pipeline_viewport_count, pipeline_scissor_count,
+                      dyn_viewport_count ? 1 : 0,
+                      dyn_scissor_count ? 1 : 0);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -24418,8 +24604,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
-        VkViewport vp = static_viewports[0];
-        VkRect2D sc = static_scissors[0];
+        VkViewport vp = static_viewports.empty()
+                            ? VkViewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f}
+                            : static_viewports[0];
+        VkRect2D sc = static_scissors.empty()
+                          ? VkRect2D{{0, 0}, {1, 1}}
+                          : static_scissors[0];
         const VkPipelineRasterizationStateCreateInfo& rs =
             *ci.pRasterizationState;
         const VkCullModeFlags cull = dyn_cull_mode
@@ -24988,6 +25178,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (vcr.graphics.has_point_size && !d->large_points) {
             ICD_ERROR("vkCreateGraphicsPipelines: vertex shader gl_PointSize "
                       "output requires the largePoints feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.graphics.has_viewport_index &&
+            !d->shader_output_viewport_index) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex shader "
+                      "gl_ViewportIndex output requires the "
+                      "shaderOutputViewportIndex feature (or "
+                      "VK_EXT_shader_viewport_index_layer) to be enabled");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }

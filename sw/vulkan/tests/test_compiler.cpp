@@ -1508,6 +1508,64 @@ void test_texel_buffers() {
                 "format/op negatives ok\n");
 }
 
+// Core Vulkan 1.2 shaderOutputViewportIndex layout and negative matrix.
+void test_viewport_index() {
+    const auto check_meta = [&](const char* file, bool point_size,
+                                uint32_t vp_off, uint32_t out_stride) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, (std::string(file) + ": " + error_text(cr)).c_str());
+        if (!cr.ok) return;
+        CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex,
+              (std::string(file) + ": vertex metadata").c_str());
+        CHECK(cr.graphics.has_viewport_index,
+              (std::string(file) + ": has_viewport_index").c_str());
+        CHECK(cr.graphics.viewport_index_offset == vp_off,
+              (std::string(file) + ": viewport index offset").c_str());
+        CHECK(cr.graphics.has_point_size == point_size &&
+                  cr.graphics.point_size_offset == (point_size ? 16u : 0u),
+              (std::string(file) + ": point size slot layout").c_str());
+        CHECK(cr.graphics.output_stride == out_stride,
+              (std::string(file) + ": output record stride").c_str());
+        CHECK(cr.graphics.output_locations.size() == 1 &&
+                  cr.graphics.output_locations[0] == 0,
+              (std::string(file) + ": varying location 0").c_str());
+        CHECK(!cr.code.empty(), (std::string(file) + ": AISA emitted").c_str());
+    };
+    check_meta("viewport_index.vert.spv", false, 16, 48);
+    check_meta("viewport_index_ext.vert.spv", false, 16, 48);
+    check_meta("viewport_index_pointsize.vert.spv", true, 32, 64);
+
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/viewport_index_frag_in.frag.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "fragment ViewportIndex input rejected");
+        CHECK(cr.error.find("ViewportIndex") != std::string::npos &&
+                  cr.error.find("fragment") != std::string::npos,
+              "fragment ViewportIndex diagnostic");
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/vp_index_frag_out.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "fragment ViewportIndex output rejected");
+        CHECK(cr.error.find("ViewportIndex") != std::string::npos &&
+                  cr.error.find("vertex shaders") != std::string::npos,
+              "fragment ViewportIndex output diagnostic");
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/vp_index_unwritten_vert.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, "unwritten vertex ViewportIndex rejected");
+        CHECK(cr.error.find("gl_ViewportIndex") != std::string::npos &&
+                  cr.error.find("never writes") != std::string::npos,
+              "unwritten vertex ViewportIndex diagnostic");
+    }
+    std::printf("  viewport_index: metadata/layout + negative builtin matrix ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -1521,6 +1579,7 @@ int main() {
     test_storage_image_r32();
     test_storage_image_g5xc();
     test_texel_buffers();
+    test_viewport_index();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

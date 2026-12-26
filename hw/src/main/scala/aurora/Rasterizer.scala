@@ -76,6 +76,11 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // line (words 0..2) written by the PrimitiveAssembler; pointSize is then
   // only the fallback for direct triangle-record jobs.
   val perVertexPointSize = Input(Bool())
+  // When set, each triangle record ends with a trailing 64-byte line
+  // carrying the selected ViewportIndex/scissor slot (words 0..3 = x, y,
+  // width, height) after the base/point-size lines. Used by the
+  // PrimitiveAssembler's multiViewport mode.
+  val perTriangleScissor = Input(Bool())
   val pointSize  = Input(UInt(32.W))
   val lineWidth  = Input(UInt(32.W))
   // G6.2d/G6.5i: emit a 64-byte derivative line with ddx/ddy for the two
@@ -137,6 +142,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "primKind"   -> primKind,
     "polygonMode" -> polygonMode,
     "perVertexPointSize" -> perVertexPointSize,
+    "perTriangleScissor" -> perTriangleScissor,
     "pointSize"  -> pointSize,
     "lineWidth"  -> lineWidth,
     "busy"       -> busy,
@@ -268,7 +274,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val MaxFrags = 1 << 20
   val MaxDim = 4096
 
-  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFetch3 :: sWait3 :: sFetchPS :: sWaitPS :: Nil = Enum(18)
+  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: sFetch3 :: sWait3 :: sFetchPS :: sWaitPS :: sFetchSC :: sWaitSC :: Nil = Enum(20)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -287,6 +293,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val primKind = RegInit(0.U(2.W))
   val polygonMode = RegInit(0.U(2.W))
   val perVertexPointSize = RegInit(false.B)
+  val perTriangleScissor = RegInit(false.B)
   val subIdx = RegInit(0.U(2.W))
   val pointSize = RegInit(65536.U(32.W))
   val lineWidth = RegInit(65536.U(32.W))
@@ -308,6 +315,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val line2 = RegInit(0.U(c.dataBits.W))
   val line3 = RegInit(0.U(c.dataBits.W))
   val linePS = RegInit(0.U(c.dataBits.W))
+  val lineSC = RegInit(0.U(c.dataBits.W))
   val fragLine = RegInit(0.U(3.W))
 
   val minX = RegInit(0.U(16.W))
@@ -371,13 +379,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val baseTriStrideBytes = Mux(io.interp3, 256.U,
     Mux(io.interp2, 192.U, 128.U))
   val triStrideBytes = baseTriStrideBytes +
-    Mux(perVertexPointSize, 64.U(16.W), 0.U(16.W))
+    Mux(perVertexPointSize, 64.U(16.W), 0.U(16.W)) +
+    Mux(perTriangleScissor, 64.U(16.W), 0.U(16.W))
   val triBase = vertexBase + tri * triStrideBytes
   val vtxLine0 = alignDown64(triBase)
   val vtxLine1 = alignDown64(triBase + 64.U)
   val vtxLine2 = alignDown64(triBase + 128.U)
   val vtxLine3 = alignDown64(triBase + 192.U)
   val vtxLinePS = alignDown64(triBase + baseTriStrideBytes)
+  val vtxLineSC = alignDown64(triBase + baseTriStrideBytes +
+    Mux(perVertexPointSize, 64.U, 0.U))
 
   // Fixed-pattern MSAA doubles the fragment record to 128 bytes: line 0 keeps
   // the A20 fragment fields unchanged, line 1 carries the coverage mask
@@ -508,10 +519,18 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   // Scissor == intersection with the viewport. A negative offset clamps the
   // lower bound to 0; an empty or off-screen extent makes the box empty.
-  val scMinX = Mux(scissorX < 0.S(32.W), 0.S(64.W), scissorX.pad(64))
-  val scMinY = Mux(scissorY < 0.S(32.W), 0.S(64.W), scissorY.pad(64))
-  val scEndX = scissorX.pad(64) + scissorW.pad(64).asSInt
-  val scEndY = scissorY.pad(64) + scissorH.pad(64).asSInt
+  // Per-triangle scissor line overrides the job-global scissor rectangle
+  // for multiViewport draws (words 0..3 = signed x, signed y, width, height).
+  val effScissorX = Mux(perTriangleScissor,
+    wordOf(lineSC, 0).asSInt, scissorX)
+  val effScissorY = Mux(perTriangleScissor,
+    wordOf(lineSC, 1).asSInt, scissorY)
+  val effScissorW = Mux(perTriangleScissor, wordOf(lineSC, 2), scissorW)
+  val effScissorH = Mux(perTriangleScissor, wordOf(lineSC, 3), scissorH)
+  val scMinX = Mux(effScissorX < 0.S(32.W), 0.S(64.W), effScissorX.pad(64))
+  val scMinY = Mux(effScissorY < 0.S(32.W), 0.S(64.W), effScissorY.pad(64))
+  val scEndX = effScissorX.pad(64) + effScissorW.pad(64).asSInt
+  val scEndY = effScissorY.pad(64) + effScissorH.pad(64).asSInt
 
   val boxMinX = maxS(viewMinX, scMinX)
   val boxMaxX = minS(viewMaxX, scEndX - 1.S(64.W))
@@ -1319,6 +1338,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
         primKind := io.primKind
         polygonMode := io.polygonMode
         perVertexPointSize := io.perVertexPointSize
+        perTriangleScissor := io.perTriangleScissor
         subIdx := 0.U
         pointSize := io.pointSize
         lineWidth := io.lineWidth
@@ -1378,7 +1398,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         line1 := io.mem.resp.bits.data
         state := Mux(io.interp2, sFetch2,
-          Mux(perVertexPointSize, sFetchPS, sSetup))
+          Mux(perVertexPointSize, sFetchPS,
+            Mux(perTriangleScissor, sFetchSC, sSetup)))
       }
     }
 
@@ -1393,7 +1414,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         line2 := io.mem.resp.bits.data
         state := Mux(io.interp3, sFetch3,
-          Mux(perVertexPointSize, sFetchPS, sSetup))
+          Mux(perVertexPointSize, sFetchPS,
+            Mux(perTriangleScissor, sFetchSC, sSetup)))
       }
     }
 
@@ -1407,7 +1429,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line3 := io.mem.resp.bits.data
-        state := Mux(perVertexPointSize, sFetchPS, sSetup)
+        state := Mux(perVertexPointSize, sFetchPS,
+          Mux(perTriangleScissor, sFetchSC, sSetup))
       }
     }
 
@@ -1421,6 +1444,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         linePS := io.mem.resp.bits.data
+        state := Mux(perTriangleScissor, sFetchSC, sSetup)
+      }
+    }
+
+    is(sFetchSC) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLineSC
+      when(io.mem.req.ready) { state := sWaitSC }
+    }
+
+    is(sWaitSC) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        lineSC := io.mem.resp.bits.data
         state := sSetup
       }
     }
