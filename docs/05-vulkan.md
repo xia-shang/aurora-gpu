@@ -1330,8 +1330,8 @@ matrix.  Exact results are in [`06-verification.md`](06-verification.md).
 ### 5.9 Bounded dynamic state, multi-draw and query breadth (G5 S6.5)
 
 **Dynamic state.** `VkPipelineDynamicStateCreateInfo` accepts the bounded
-core plus `VK_EXT_extended_dynamic_state`/`VK_EXT_extended_dynamic_state2`
-subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
+core plus `VK_EXT_extended_dynamic_state`/`2`/`3` and
+`VK_EXT_color_write_enable` subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
 `VIEWPORT_WITH_COUNT`, `SCISSOR_WITH_COUNT`, `CULL_MODE`, `FRONT_FACE`,
 `DEPTH_TEST_ENABLE`, `DEPTH_WRITE_ENABLE`, `DEPTH_COMPARE_OP`,
 `DEPTH_BOUNDS_TEST_ENABLE`, `DEPTH_BOUNDS`, `DEPTH_BIAS_ENABLE`,
@@ -1339,15 +1339,19 @@ subset at pipeline creation: `VIEWPORT`, `SCISSOR`, `LINE_WIDTH`,
 `STENCIL_COMPARE_MASK`, `STENCIL_WRITE_MASK`, `STENCIL_REFERENCE`,
 `PRIMITIVE_TOPOLOGY`, `PRIMITIVE_RESTART_ENABLE`,
 `VERTEX_INPUT_BINDING_STRIDE`, `DEPTH_CLAMP_ENABLE`, `POLYGON_MODE`,
-`RASTERIZER_DISCARD_ENABLE`, `LOGIC_OP` and `PATCH_CONTROL_POINTS` (feature
-query truthfully reports `extendedDynamicState=TRUE`,
-`extendedDynamicState2=TRUE`, `extendedDynamicState2LogicOp=TRUE`,
-`extendedDynamicState2PatchControlPoints=FALSE`; patch-control-points
-pipelines/setters reject loudly without tessellation/geometry stages).
+`RASTERIZER_DISCARD_ENABLE`, `LOGIC_OP`, `PATCH_CONTROL_POINTS`,
+`SAMPLE_MASK`, `ALPHA_TO_COVERAGE_ENABLE`, `ALPHA_TO_ONE_ENABLE`,
+`COLOR_WRITE_ENABLE`, `COLOR_WRITE_MASK`, `BLEND_ENABLE`, `BLEND_OP`,
+`SRC_COLOR_BLEND_FACTOR`, `DST_COLOR_BLEND_FACTOR`, `SRC_ALPHA_BLEND_FACTOR`,
+`DST_ALPHA_BLEND_FACTOR` and `PROVOKING_VERTEX_MODE` (feature query truthfully
+reports EDS1/EDS2 bits, EDS3 supported bits and `colorWriteEnable`, with
+patch-control-points and unsupported EDS3 features false/rejected loudly).
 Static viewport/scissor state may be omitted for states declared dynamic; every
-other dynamic state (for example `BLEND_CONSTANTS`, EDS3 colour-write/blend-
-enable/sample-mask forms or non-stride vertex-input layout forms) is rejected
-at pipeline creation with `VK_ERROR_FEATURE_NOT_PRESENT` and a loud
+other dynamic state (for example `BLEND_CONSTANTS` or unsupported EDS3 forms
+such as sample-location/rasterization-sample/tessellation-domain-origin/
+conservative-mode/extra-primitive/depth-clip/line-rasterization/viewport-
+swizzle/coverage/shading-rate and non-stride vertex-input layout forms) is
+rejected at pipeline creation with `VK_ERROR_FEATURE_NOT_PRESENT` and a loud
 diagnostic.  Duplicate or conflated entries (`VIEWPORT` with
 `VIEWPORT_WITH_COUNT`, repeated enums) are rejected.
 The commands `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdSetLineWidth`,
@@ -1397,6 +1401,22 @@ clamp, keeping early-Z/Hi-Z and late ROP consistent without ROP port/ABI or
 cycle change. Static and dynamic state, D24/D24S8/D32/D32S8/D16/X8 and
 early-Z/Hi-Z paths are covered; non-zero slope on point/line topologies and S8
 stencil-only depth bias reject loudly.
+
+**EDS3 / color write enable.** `VK_EXT_extended_dynamic_state3` (spec 2) and
+`VK_EXT_color_write_enable` are implemented on host RefBackend and RTL
+SimBackend (`docs/06` §60) with truthful feature bits for depth clamp,
+polygon mode, sample mask, alpha-to-coverage/one, logic op enable, color blend
+enable/equation, color write mask and provoking vertex mode; unsupported EDS3
+features remain false and reject loudly. Dynamic setters (`vkCmdSetSampleMaskEXT`,
+`vkCmdSetAlphaToCoverageEnableEXT`, `vkCmdSetAlphaToOneEnableEXT`,
+`vkCmdSetColorBlendEnableEXT`, `vkCmdSetColorBlendEquationEXT`,
+`vkCmdSetColorWriteMaskEXT`, `vkCmdSetColorWriteEnableEXT`,
+`vkCmdSetDepthClampEnableEXT`, `vkCmdSetPolygonModeEXT`,
+`vkCmdSetLogicOpEnableEXT`, `vkCmdSetProvokingVertexModeEXT` and static
+`VkPipelineColorWriteCreateInfoEXT`) validate range/enum/extension/feature
+gating, per-attachment state, reset/secondary behavior and snapshot through the
+existing host/RTL draw path; 1× sample-mask-zero suppresses shading on both
+paths.
 
 **Texel buffers.** Bounded core `VkBufferView` + `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`/`STORAGE_TEXEL_BUFFER` support is implemented on host RefBackend and RTL SimBackend (`docs/06` §47). Uniform fetch (`samplerBuffer`/`usamplerBuffer`/`isamplerBuffer` + `OpImageFetch`) covers R32_SFLOAT/UINT/SINT; storage read/write (`imageBuffer` + `OpImageRead`/`OpImageWrite`) covers R32_SFLOAT/UINT/SINT, RGBA8_UNORM and RGBA16F, with `OpImageTexelPointer` R32_UINT/SINT atomics. Format queries advertise `bufferFeatures` uniformly; SPIR-V `OpTypeImage Dim=Buffer` lowers to the existing storage-image descriptor table and guarded `LDG`/`STG`/`ATOM` path with no RTL/MMIO/ISA/backend change. Unsupported formats/usages/operations reject loudly; out-of-range/null R32 fetches return the shared zero-word expansion and writes/atomics are discarded safely.
 
