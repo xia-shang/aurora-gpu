@@ -358,6 +358,18 @@ def main() -> int:
              verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
                     (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
              indices=[0xFFFFFFFF, 0, 1, 2, 2, 1, 3]),
+        # UINT8 (format 2): the index at line offset 63 exercises the final
+        # byte of a 64-byte fetch line; the 63 leading dummy bytes are skipped
+        # by firstIndex=63.
+        dict(name="indexed_list_u8_line63", topology="list", index_format=2,
+             first_index=63,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             indices=[0xEE] + [0xFE] * 62 + [0, 1, 2, 2, 1, 3]),
+        dict(name="indexed_strip_u8", topology="strip", index_format=2,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3]),
         dict(name="indexed_strip_u16", topology="strip", index_format=0,
              verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
                     (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
@@ -389,6 +401,14 @@ def main() -> int:
                     (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0),
                     (0.1, 0.6, 0.5, 1.0), (0.8, 0.6, 0.5, 1.0)],
              indices=[0, 1, 2, 3, 0xFFFFFFFF, 4, 5, 6, 7]),
+        dict(name="restart_strip_u8", topology="strip", index_format=2,
+             restart=True,
+             verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
+                    (-0.8, 0.6, 0.5, 1.0), (-0.1, 0.6, 0.5, 1.0),
+                    (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0),
+                    (0.1, 0.6, 0.5, 1.0), (0.8, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFF, 4, 5, 6, 7],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
         dict(name="restart_strip_degenerate", topology="strip",
              index_format=0, restart=True,
              verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
@@ -418,6 +438,14 @@ def main() -> int:
                     (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0)],
              indices=[0, 1, 2, 3, 0xFFFFFFFF],
              payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="restart_fan_u8", topology="fan", index_format=2,
+             restart=True,
+             verts=[(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                    (0.0, -0.7, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0),
+                    (0.7, 0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                    (0.0, 0.7, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFF, 0, 4, 5, 6],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]),
         # G6.11 points: a point at a pixel centre covers exactly that pixel for
         # PointSize 1; a point on an integer pixel coordinate uses the
         # half-open square [-half, +half) and selects the single lower-left
@@ -737,9 +765,12 @@ def main() -> int:
                                 len(indices) - first_index if indexed else n))
         index_base = INDEX_BASE + ci * INDEX_CASE_STRIDE
         if indexed:
-            fmt = "<H" if index_format == 0 else "<I"
-            size = 2 if index_format == 0 else 4
-            mask = 0xFFFF if index_format == 0 else M32
+            if index_format == 2:
+                fmt, size, mask = "<B", 1, 0xFF
+            elif index_format == 0:
+                fmt, size, mask = "<H", 2, 0xFFFF
+            else:
+                fmt, size, mask = "<I", 4, M32
             for i, value in enumerate(indices):
                 struct.pack_into(fmt, image, index_base + i * size,
                                  value & mask)
@@ -811,7 +842,7 @@ def main() -> int:
                            "triangle_strip_adjacency": 9}[topology],
                      prim_count, 1 if indexed else 0,
                      f"0x{index_base:x}" if indexed else 0,
-                     1 if index_format else 0, first_index, vertex_offset,
+                     index_format, first_index, vertex_offset,
                      vertex_base_index, 1 if restart else 0]
         else:
             if scissor is not None:

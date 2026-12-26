@@ -1275,9 +1275,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "LineWidth must be 1.0..8.0 in 1/16-pixel steps");
     }
-    if (job.indexed && job.index_format > 1) {
+    if (job.indexed && job.index_format > 2) {
         return failure(FaultCode::IllegalInstruction,
-                       "indexed primitive assembly supports UINT16/UINT32 "
+                       "indexed primitive assembly supports UINT8/UINT16/UINT32 "
                        "indices only");
     }
     if (job.assemble && job.instance_count == 0) {
@@ -1344,7 +1344,16 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "assembler transformed vertices: " + err);
         }
         if (job.indexed) {
-            const uint64_t index_size = job.index_format ? 4u : 2u;
+            const uint64_t index_size =
+                job.index_format == 2u ? 1u
+                : job.index_format == 1u ? 4u
+                                         : 2u;
+            if (index_size > 1u &&
+                (job.index_base % index_size) != 0u) {
+                return failure(FaultCode::IllegalInstruction,
+                               "assembler index buffer base is not aligned "
+                               "to the index element size");
+            }
             const uint64_t span =
                 (static_cast<uint64_t>(job.index_first) +
                  static_cast<uint64_t>(job.index_count)) * index_size;

@@ -39,7 +39,9 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // staged vertex records.
   val indexed = Input(Bool())
   val indexBase = Input(UInt(c.addrBits.W))
-  val indexFormat = Input(Bool()) // 0 = UINT16, 1 = UINT32
+  // Index format encoding: 0 = UINT16, 1 = UINT32, 2 = UINT8 (3 = invalid).
+  // The legacy 0/1 encodings are preserved for the host/script ABI.
+  val indexFormat = Input(UInt(2.W))
   val indexFirst = Input(UInt(32.W))
   val vertexOffset = Input(SInt(32.W))
   val vertexBaseIndex = Input(UInt(32.W))
@@ -114,10 +116,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   * For each input primitive (a triangle list, strip or fan) the block
   *
   *  - fetches up to three vertex indices (directly or through an optional
-  *    UINT16/UINT32 index buffer) and the corresponding vertex-shader
+  *    UINT8/UINT16/UINT32 index buffer) and the corresponding vertex-shader
   *    records,
   *  - for indexed strips/fans with `restartEnable`, treats the index type's
-  *    reset value (0xFFFF/0xFFFFFFFF) as a segment boundary, restarting the
+  *    reset value (0xFF/0xFFFF/0xFFFFFFFF) as a segment boundary, restarting the
   *    strip winding parity and the fan origin, and never fetches it as a
   *    vertex,
   *  - converts the IEEE-754 clip-space `x,y,z,w` to signed Q32.32,
@@ -286,7 +288,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val topology = RegInit(0.U(4.W))
   val indexed = RegInit(false.B)
   val indexBase = RegInit(0.U(c.addrBits.W))
-  val indexFormat = RegInit(false.B)
+  val indexFormat = RegInit(0.U(2.W))
   val indexFirst = RegInit(0.U(32.W))
   val vertexOffset = RegInit(0.S(32.W))
   val vertexBaseIndex = RegInit(0.U(32.W))
@@ -425,8 +427,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // strip/fan, line strip, adjacency strips).
     (io.restartEnable && !(io.topology === 1.U || io.topology === 2.U ||
       io.topology === 5.U || io.topology === 7.U || io.topology === 9.U)) ||
-    (io.indexed && (io.indexBase(0) =/= 0.U ||
-      (io.indexFormat && io.indexBase(1, 0) =/= 0.U))) ||
+    // Indexed format 3 is reserved/invalid. UINT16 needs 2-byte alignment,
+    // UINT32 needs 4-byte alignment, and UINT8 has no alignment constraint.
+    (io.indexed && (io.indexFormat === 3.U ||
+      (io.indexFormat === 0.U && io.indexBase(0) =/= 0.U) ||
+      (io.indexFormat === 1.U && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
     (io.vpW <= 0.S) || (io.vpH <= 0.S) ||
     (io.triBase(5, 0) =/= 0.U) || (io.tvBase(5, 0) =/= 0.U) ||
@@ -681,7 +686,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def pickV(k: Int): ClipVertex = inV(mainWinIdx(k))
 
   val idxSlot = indexFirst + primPos
-  val idxShift = Mux(indexFormat, 2.U, 1.U)
+  // 0 = UINT16 (shift 1), 1 = UINT32 (shift 2), 2 = UINT8 (shift 0).
+  val idxShift = MuxLookup(indexFormat, 1.U(2.W))(Seq(
+    0.U(2.W) -> 1.U(2.W),
+    1.U(2.W) -> 2.U(2.W),
+    2.U(2.W) -> 0.U(2.W)))
   val idxAddr = (indexBase.pad(c.addrBits + 4) +
     (idxSlot.pad(c.addrBits + 4) << idxShift))(c.addrBits - 1, 0)
 
@@ -843,14 +852,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sIdxWait) {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
-        val raw = Mux(indexFormat, extractWord(line, idxOff),
-          (line >> (idxOff << 3))(15, 0).pad(32))
+        val idxBitOff = idxOff << 3
+        val raw = MuxLookup(indexFormat, 0.U(32.W))(Seq(
+          0.U(2.W) -> (line >> idxBitOff)(15, 0).pad(32),
+          1.U(2.W) -> extractWord(line, idxOff),
+          2.U(2.W) -> (line >> idxBitOff)(7, 0).pad(32)))
         // Primitive restart is defined only for strip/fan topologies
         // (including adjacency strips). The reset value depends on the index
         // type and is never a vertex index: it ends the current segment and
         // the assembler retries the same output primitive from the index
         // after the reset (so adjacency windows never cross a reset).
-        val resetValue = Mux(indexFormat, "hffffffff".U(32.W), "hffff".U(32.W))
+        val resetValue = MuxLookup(indexFormat, 0.U(32.W))(Seq(
+          0.U(2.W) -> "hffff".U(32.W),
+          1.U(2.W) -> "hffffffff".U(32.W),
+          2.U(2.W) -> "hff".U(32.W)))
         val isRestart = restartEnable && restartable && raw === resetValue
         val effective = vertexOffset.pad(64) + raw.zext.asSInt.pad(64)
         val staged = effective - vertexBaseIndex.pad(64).asSInt

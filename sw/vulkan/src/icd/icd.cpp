@@ -1244,6 +1244,10 @@ struct VkDevice_T {
     uint32_t private_data_slot_count = 0;
     uint32_t private_data_reserved_slots = 0;
     bool pipeline_statistics = false;
+    // VK_EXT_index_type_uint8 / VK_KHR_index_type_uint8 feature.  UINT8
+    // draw indices are accepted only when the extension and this feature were
+    // both enabled at device creation.
+    bool index_type_uint8 = false;
     // Core inheritedQueries feature (secondary command buffers executed while
     // the primary has an active query).  occlusionQueryPrecise is tracked for
     // VkCommandBufferInheritanceInfo::queryFlags validation.
@@ -2874,6 +2878,10 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_cooperative_matrix", 2},
     // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
     {"VK_EXT_texture_compression_astc_hdr", 1},
+    // Bounded UINT8 index buffers (0xFF primitive restart); EXT and KHR are
+    // alias names for the same extension/feature structure.
+    {"VK_EXT_index_type_uint8", 1},
+    {"VK_KHR_index_type_uint8", 1},
     // Promoted core 1.2/1.3 features implemented by this ICD.  Advertising
     // the extension names lets applications enable either the extension or
     // the promoted core feature structure.
@@ -8163,6 +8171,9 @@ void topology_fetch_positions(VkPrimitiveTopology topology, uint32_t prim,
 
 bool index_element_bytes(VkIndexType type, uint32_t* out) {
     switch (type) {
+        case VK_INDEX_TYPE_UINT8_EXT:
+            *out = 1;
+            return true;
         case VK_INDEX_TYPE_UINT16:
             *out = 2;
             return true;
@@ -8177,6 +8188,9 @@ bool index_element_bytes(VkIndexType type, uint32_t* out) {
 // Primitive-restart reset value for the supported index types.
 bool index_restart_value(VkIndexType type, uint32_t* out) {
     switch (type) {
+        case VK_INDEX_TYPE_UINT8_EXT:
+            *out = 0xFFu;
+            return true;
         case VK_INDEX_TYPE_UINT16:
             *out = 0xFFFFu;
             return true;
@@ -8188,15 +8202,40 @@ bool index_restart_value(VkIndexType type, uint32_t* out) {
     }
 }
 
+// RTL/RasterJob index_format encoding. Values 0/1 are the legacy UINT16 and
+// UINT32 encodings; 2 selects UINT8. 3 is reserved/invalid.
+bool index_format_code(VkIndexType type, uint32_t* out) {
+    switch (type) {
+        case VK_INDEX_TYPE_UINT16:
+            *out = 0;
+            return true;
+        case VK_INDEX_TYPE_UINT32:
+            *out = 1;
+            return true;
+        case VK_INDEX_TYPE_UINT8_EXT:
+            *out = 2;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Reads the draw's index values and validates the bound index buffer range.
 VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
                            std::vector<uint32_t>* indices,
                            std::string* error) {
     indices->clear();
+    if (cmd.index_type == VK_INDEX_TYPE_UINT8_EXT &&
+        !device->index_type_uint8) {
+        *error = "vkCmdDrawIndexed: VK_INDEX_TYPE_UINT8_EXT requires the "
+                 "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
+                 "VK_KHR_index_type_uint8 extension";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     uint32_t element = 0;
     if (!index_element_bytes(cmd.index_type, &element)) {
-        *error = "vkCmdDrawIndexed: only UINT16 and UINT32 index buffers are "
-                 "supported";
+        *error = "vkCmdDrawIndexed: only UINT8, UINT16 and UINT32 index "
+                 "buffers are supported";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkBuffer_T* buf = cmd.index_buffer;
@@ -8226,7 +8265,10 @@ VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
     indices->resize(cmd.index_count);
-    if (element == 2) {
+    if (element == 1) {
+        const uint8_t* p = static_cast<const uint8_t*>(src);
+        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+    } else if (element == 2) {
         const uint16_t* p = static_cast<const uint16_t*>(src);
         for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
     } else {
@@ -8369,9 +8411,25 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
     if (vr != VK_SUCCESS) return vr;
     uint32_t reset = 0;
     if (restart && !index_restart_value(cmd.index_type, &reset)) {
-        *error = "vkCmdDrawIndexed: primitive restart needs a UINT16 or "
-                 "UINT32 index buffer";
+        *error = "vkCmdDrawIndexed: primitive restart needs a UINT8, UINT16 "
+                 "or UINT32 index buffer";
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // Every fetched index must fit maxDrawIndexedIndexValue; with primitive
+    // restart enabled the format's reset value is a segment marker rather
+    // than a vertex index and is exempt.
+    {
+        const uint32_t max_index_value =
+            device->props.limits.maxDrawIndexedIndexValue;
+        for (uint32_t raw : out->indices) {
+            if (restart && raw == reset) continue;
+            if (raw > max_index_value) {
+                *error = "vkCmdDrawIndexed: index " + std::to_string(raw) +
+                         " exceeds maxDrawIndexedIndexValue " +
+                         std::to_string(max_index_value);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
     }
     if (restart) {
         restart_primitive_slots(topology, out->indices, reset,
@@ -9138,7 +9196,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.vertex_offset = cmd.vertex_offset;
     rj.index_first = cmd.first_index;
     rj.index_count = cmd.index_count;
-    rj.index_format = cmd.index_type == VK_INDEX_TYPE_UINT32 ? 1u : 0u;
+    if (!index_format_code(cmd.index_type, &rj.index_format)) {
+        *error = "vkCmdDraw: unsupported index type " +
+                 std::to_string(static_cast<int>(cmd.index_type));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     rj.primitive_restart = p->graphics.primitive_restart;
     if (cmd.indexed) {
         rj.index_base = cmd.index_buffer->device_address + cmd.index_offset;
@@ -14820,6 +14882,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->cooperativeMatrixRobustBufferAccess = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceIndexTypeUint8FeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+                f->indexTypeUint8 = VK_TRUE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
@@ -15720,6 +15791,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool pipeline_stats_requested = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
+    bool index_type_uint8_requested = false;
     bool fragment_stores_enabled = false;
     bool scalar_block_layout_enabled = false;
     bool uniform_buffer_standard_layout_enabled = false;
@@ -16299,6 +16371,30 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     robust_image_access_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceIndexTypeUint8FeaturesKHR*>(s);
+                if (f->indexTypeUint8) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i) {
+                        const char* name =
+                            pCreateInfo->ppEnabledExtensionNames[i];
+                        if (std::strcmp(name, "VK_EXT_index_type_uint8") == 0 ||
+                            std::strcmp(name, "VK_KHR_index_type_uint8") == 0)
+                            ext_enabled = true;
+                    }
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: indexTypeUint8 requires "
+                                  "the VK_EXT_index_type_uint8 or "
+                                  "VK_KHR_index_type_uint8 extension to be "
+                                  "enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    index_type_uint8_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -16385,6 +16481,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->pipeline_statistics = pipeline_stats_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
+    dev->index_type_uint8 = index_type_uint8_requested;
     (void)fragment_stores_enabled;
     dev->scalar_block_layout = scalar_block_layout_enabled;
     dev->uniform_buffer_standard_layout =
@@ -28310,6 +28407,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
             .num("offset", static_cast<int64_t>(offset))
             .num("indexType", static_cast<int>(indexType)));
     if (!check_recording(commandBuffer, "vkCmdBindIndexBuffer")) return;
+    if (!buffer) {
+        ICD_ERROR("vkCmdBindIndexBuffer: missing index buffer");
+        return;
+    }
     VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
     if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
         ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
@@ -28322,8 +28423,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
     uint32_t element = 0;
     if (!index_element_bytes(indexType, &element)) {
         ICD_ERROR("vkCmdBindIndexBuffer: index type %d is not supported "
-                  "(UINT16/UINT32 only)",
+                  "(UINT8/UINT16/UINT32 only)",
                   static_cast<int>(indexType));
+        return;
+    }
+    if (indexType == VK_INDEX_TYPE_UINT8_EXT &&
+        !commandBuffer->device->index_type_uint8) {
+        ICD_ERROR("vkCmdBindIndexBuffer: VK_INDEX_TYPE_UINT8_EXT requires the "
+                  "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
+                  "VK_KHR_index_type_uint8 extension to be enabled");
         return;
     }
     if ((offset % element) != 0) {
@@ -28464,9 +28572,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
                   "vkCmdBindIndexBuffer");
         return;
     }
+    if (commandBuffer->index_type == VK_INDEX_TYPE_UINT8_EXT &&
+        !commandBuffer->device->index_type_uint8) {
+        ICD_ERROR("vkCmdDrawIndexed: VK_INDEX_TYPE_UINT8_EXT requires the "
+                  "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
+                  "VK_KHR_index_type_uint8 extension to be enabled");
+        return;
+    }
     if (!index_element_bytes(commandBuffer->index_type, &element)) {
         ICD_ERROR("vkCmdDrawIndexed: index type %d is not supported "
-                  "(UINT16/UINT32 only)",
+                  "(UINT8/UINT16/UINT32 only)",
                   static_cast<int>(commandBuffer->index_type));
         return;
     }
@@ -28546,8 +28661,17 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
                       what);
             return;
         }
+        if (cb->index_type == VK_INDEX_TYPE_UINT8_EXT &&
+            !cb->device->index_type_uint8) {
+            ICD_ERROR("%s: VK_INDEX_TYPE_UINT8_EXT requires the "
+                      "indexTypeUint8 feature and VK_EXT_index_type_uint8/"
+                      "VK_KHR_index_type_uint8 extension to be enabled",
+                      what);
+            return;
+        }
         if (!index_element_bytes(cb->index_type, &element)) {
-            ICD_ERROR("%s: index type %d is not supported (UINT16/UINT32 only)",
+            ICD_ERROR("%s: index type %d is not supported "
+                      "(UINT8/UINT16/UINT32 only)",
                       what, static_cast<int>(cb->index_type));
             return;
         }

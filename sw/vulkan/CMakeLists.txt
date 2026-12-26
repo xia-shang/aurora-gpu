@@ -386,6 +386,18 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/instancing.${ext}.spv")
 endforeach()
 
+# VK_EXT_index_type_uint8 instancing proof (gl_InstanceIndex offset/colour).
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/uint8_index_instanced.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/uint8_index_instanced.vert"
+          -o "${DEMO_SPV_DIR}/uint8_index_instanced.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/uint8_index_instanced.vert"
+  COMMENT "glslangValidator uint8_index_instanced.vert (vertex)"
+  VERBATIM)
+add_custom_target(shader_uint8_index_instanced_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/uint8_index_instanced.vert.spv")
+
 # G6.9 multiple render targets: one fragment shader writing locations 0..3.
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/mrt.frag.spv"
@@ -1671,6 +1683,19 @@ add_dependencies(test_narrow_color shader_core_rast_vert
   shader_core_rast_frag shader_core_pointsize_vert shader_mrt_frag)
 add_test(NAME narrow_color_host COMMAND test_narrow_color)
 
+# VK_EXT_index_type_uint8 / VK_KHR_index_type_uint8 host contract, positive
+# indexed draws (list/strip/fan/restart/offset/instancing/indirect) and loud
+# negative matrix.
+add_executable(test_index_type_uint8 tests/test_index_type_uint8.cpp)
+target_include_directories(test_index_type_uint8 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_index_type_uint8 PRIVATE vulkan_aurora)
+target_compile_definitions(test_index_type_uint8 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_index_type_uint8 shader_core_rast_vert
+  shader_core_rast_frag shader_uint8_index_instanced_vert)
+add_test(NAME index_type_uint8_host COMMAND test_index_type_uint8)
+
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2219,6 +2244,20 @@ add_test(NAME narrow_color_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/narrow_color_rtl")
 set_tests_properties(narrow_color_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# VK_EXT_index_type_uint8 RefBackend-vs-RTL differential (8-bit indexed
+# list/strip/fan/restart/offset/instanced/indirect draws, byte-exact dumps and
+# the negative feature/validation matrix).
+add_test(NAME index_type_uint8_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_index_type_uint8_rtl.py"
+          "$<TARGET_FILE:test_index_type_uint8>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/index_type_uint8_rtl")
+set_tests_properties(index_type_uint8_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

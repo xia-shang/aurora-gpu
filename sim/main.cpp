@@ -5142,6 +5142,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                   shaded_samples = v & 0xFu;
                   break;
                 }
+                // Skip whitespace before peeking for the next optional token;
+                // otherwise a space could make the loop consume the `P`
+                // topology tag as a numeric shading field.
+                ss >> std::ws;
               }
             }
           }
@@ -5275,7 +5279,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         asm_prim_total = (uint32_t)std::strtoul(pc.c_str(), nullptr, 0);
         asm_indexed = (uint32_t)std::strtoul(ind.c_str(), nullptr, 0) & 1u;
         asm_index_base = (uint32_t)std::strtoul(idxb.c_str(), nullptr, 0);
-        asm_index_format = (uint32_t)std::strtoul(idxf.c_str(), nullptr, 0) & 1u;
+        asm_index_format = (uint32_t)std::strtoul(idxf.c_str(), nullptr, 0) & 3u;
         asm_index_first = (uint32_t)std::strtoul(idxfirst.c_str(), nullptr, 0);
         asm_vertex_offset = (int32_t)std::strtol(voff.c_str(), nullptr, 0);
         asm_vertex_base = (uint32_t)std::strtoul(vbase.c_str(), nullptr, 0);

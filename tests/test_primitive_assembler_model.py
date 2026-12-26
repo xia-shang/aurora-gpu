@@ -354,11 +354,13 @@ def topology_fetch_positions(topology: str, prim: int) -> tuple[int, ...]:
 
 
 def index_reset_value(index_format: int) -> int:
-    """Primitive-restart reset value for UINT16/UINT32 (model formats 0/1)."""
+    """Primitive-restart reset value for UINT16/UINT32/UINT8 (formats 0/1/2)."""
     if index_format == 0:
         return 0xFFFF
     if index_format == 1:
         return 0xFFFFFFFF
+    if index_format == 2:
+        return 0xFF
     raise ValueError(f"unknown index format {index_format!r}")
 
 
@@ -871,6 +873,52 @@ class TestTopology(unittest.TestCase):
         self.assertEqual(model.primitive_ids, [0, 1, 2])
         self.assertEqual([t[0].payload for t in model.triangles],
                          [0x33, 0x44, 0x66])
+
+
+    def test_uint8_index_and_restart(self) -> None:
+        self.assertEqual(index_reset_value(2), 0xFF)
+        # UINT8 reset 0xFF splits strip segments and is not a vertex index;
+        # the second segment restarts strip winding parity at slot 5.
+        indices = [0, 1, 2, 3, 0xFF, 4, 5, 6, 7]
+        slots = primitive_slots("strip", indices=indices, restart=True,
+                                index_format=2)
+        self.assertEqual(slots, [(0, 1, 2), (2, 1, 3),
+                                 (5, 6, 7), (7, 6, 8)])
+        # UINT8 primitive restart fan segments restart the origin locally.
+        fan = [0, 1, 2, 3, 0xFF, 0, 4, 5, 6]
+        self.assertEqual(
+            primitive_slots("fan", indices=fan, restart=True, index_format=2),
+            [(0, 1, 2), (0, 2, 3), (5, 6, 7), (5, 7, 8)])
+        # UINT8 restart also applies to adjacency strip windows with the
+        # 0xFF reset value.
+        adj = [0, 1, 2, 3, 4, 5, 6, 7, 0xFF,
+               0, 1, 2, 3, 4, 5, 6, 7]
+        self.assertEqual(
+            primitive_slots("triangle_strip_adjacency", indices=adj,
+                            restart=True, index_format=2),
+            [(0, 2, 4), (2, 6, 4), (9, 11, 13), (11, 15, 13)])
+        # With restart disabled 0xFF is an ordinary index; with UINT16 the
+        # 0xFF value is not the reset marker.
+        verts = [(0.0, 0.0, 0.5, 1.0), (0.4, 0.0, 0.5, 1.0),
+                 (0.2, 0.4, 0.5, 1.0), (-0.4, 0.0, 0.5, 1.0),
+                 (-0.2, 0.4, 0.5, 1.0)]
+        model = assemble(verts, topology="fan",
+                         indices=[0, 1, 2, 0xFF, 0, 3, 4],
+                         payloads=[0x11, 0x22, 0x33, 0x44, 0x55],
+                         restart=True, index_format=2)
+        self.assertEqual(model.primitive_ids, [0, 1])
+        self.assertEqual([t[0].payload for t in model.triangles],
+                         [0x33, 0x55])
+        no_restart = primitive_slots(
+            "list", indices=[0, 0xFF, 2], restart=False, index_format=2)
+        self.assertEqual(no_restart, [(0, 1, 2)])
+        u16 = primitive_slots("strip", indices=[0, 1, 2, 0xFF, 3, 4],
+                              restart=True, index_format=0)
+        self.assertEqual(len(u16), 4)
+        self.assertEqual(
+            primitive_slots("strip", indices=[0, 1, 2, 0xFFFF, 3, 4],
+                            restart=True, index_format=0),
+            [(0, 1, 2)])
 
 
 if __name__ == "__main__":
