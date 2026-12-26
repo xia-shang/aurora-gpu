@@ -1,0 +1,42 @@
+; Positive: Private-storage pointer function parameter aliasing a module
+; Private variable; the helper both writes through the parameter and reads
+; the shared module variable.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+       %void = OpTypeVoid
+      %float = OpTypeFloat 32
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+      %fzero = OpConstant %float 0
+      %ffive = OpConstant %float 5
+      %ftwo = OpConstant %float 2
+%ptrPR_float = OpTypePointer Private %float
+%ptrFN_float = OpTypePointer Function %float
+%fn_private = OpTypeFunction %float %ptrPR_float
+       %Out = OpTypeStruct %float
+  %ptrSB_Out = OpTypePointer StorageBuffer %Out
+%ptrSB_float = OpTypePointer StorageBuffer %float
+     %fnvoid = OpTypeFunction %void
+        %out = OpVariable %ptrSB_Out StorageBuffer
+          %a = OpVariable %ptrPR_float Private %fzero
+     %helper = OpFunction %float None %fn_private
+         %f0 = OpFunctionParameter %ptrPR_float
+   %h_entry = OpLabel
+               OpStore %a %ffive
+               OpStore %f0 %ftwo
+         %rv = OpLoad %float %a
+               OpReturnValue %rv
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+        %ret = OpFunctionCall %float %helper %a
+         %op = OpAccessChain %ptrSB_float %out %int_0
+               OpStore %op %ret
+               OpReturn
+               OpFunctionEnd

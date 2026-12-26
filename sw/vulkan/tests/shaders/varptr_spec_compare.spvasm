@@ -1,0 +1,116 @@
+; Positive: OpPtrEqual / OpPtrNotEqual / OpPtrDiff for StorageBuffer and
+; Workgroup variable pointers, including signed OpPtrDiff low-bit results.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Arr16 ArrayStride 4
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr80 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_3 = OpConstant %uint 3
+      %uint_4 = OpConstant %uint 4
+      %uint_5 = OpConstant %uint 5
+      %uint_6 = OpConstant %uint 6
+      %uint_7 = OpConstant %uint 7
+      %uint_8 = OpConstant %uint 8
+      %uint_9 = OpConstant %uint 9
+      %uint_10 = OpConstant %uint 10
+      %uint_16 = OpConstant %uint 16
+      %uint_80 = OpConstant %uint 80
+      %int_0 = OpConstant %int 0
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr80 = OpTypeArray %uint %uint_80
+       %Data = OpTypeStruct %Arr16
+        %Out = OpTypeStruct %Arr80
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+     %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrSB_Arr16 = OpTypePointer StorageBuffer %Arr16
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+    %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr80 = OpTypePointer StorageBuffer %Arr80
+    %ptrWG_Arr16 = OpTypePointer Workgroup %Arr16
+   %ptrWG_uint = OpTypePointer Workgroup %uint
+       %gid = OpVariable %ptrIN_v3uint Input
+      %data = OpVariable %ptrSB_Data StorageBuffer
+       %out = OpVariable %ptrSB_Out StorageBuffer
+        %wg = OpVariable %ptrWG_Arr16 Workgroup
+      %nullp = OpConstantNull %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+        %xid = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %xid 0
+      %lane8 = OpIAdd %uint %lane %uint_8
+      %arr_s = OpAccessChain %ptrSB_Arr16 %data %int_0
+      %pa_sb = OpAccessChain %ptrSB_uint %arr_s %lane
+      %pb_sb = OpAccessChain %ptrSB_uint %arr_s %lane8
+      %pa_wg = OpAccessChain %ptrWG_uint %wg %lane
+      %pb_wg = OpAccessChain %ptrWG_uint %wg %lane8
+      %same_sb = OpPtrEqual %bool %pa_sb %pa_sb
+      %eq_sb = OpPtrEqual %bool %pa_sb %pb_sb
+      %ne_sb = OpPtrNotEqual %bool %pa_sb %pb_sb
+      %diff_sb = OpPtrDiff %int %pb_sb %pa_sb
+      %udiff_sb = OpPtrDiff %uint %pa_sb %pb_sb
+      %eq_null = OpPtrEqual %bool %pa_sb %nullp
+      %ne_null = OpPtrNotEqual %bool %pa_sb %nullp
+      %same_wg = OpPtrEqual %bool %pa_wg %pa_wg
+      %diff_wg = OpPtrDiff %int %pb_wg %pa_wg
+      %udiff_wg = OpPtrDiff %uint %pa_wg %pb_wg
+       %b0 = OpSelect %uint %same_sb %uint_1 %uint_0
+       %b1 = OpSelect %uint %eq_sb %uint_1 %uint_0
+       %b2 = OpSelect %uint %ne_sb %uint_1 %uint_0
+       %b3 = OpSelect %uint %eq_null %uint_1 %uint_0
+       %b4 = OpSelect %uint %ne_null %uint_1 %uint_0
+       %b5 = OpSelect %uint %same_wg %uint_1 %uint_0
+      %diff_sb_u = OpBitcast %uint %diff_sb
+      %diff_wg_u = OpBitcast %uint %diff_wg
+      %oarr = OpAccessChain %ptrOut_Arr80 %out %int_0
+     %lane10 = OpIMul %uint %lane %uint_10
+        %o0 = OpAccessChain %ptrSB_uint %oarr %lane10
+               OpStore %o0 %b0
+      %i1 = OpIAdd %uint %lane10 %uint_1
+        %o1 = OpAccessChain %ptrSB_uint %oarr %i1
+               OpStore %o1 %b1
+      %i2 = OpIAdd %uint %lane10 %uint_2
+        %o2 = OpAccessChain %ptrSB_uint %oarr %i2
+               OpStore %o2 %b2
+      %i3 = OpIAdd %uint %lane10 %uint_3
+        %o3 = OpAccessChain %ptrSB_uint %oarr %i3
+               OpStore %o3 %diff_sb_u
+      %i4 = OpIAdd %uint %lane10 %uint_4
+        %o4 = OpAccessChain %ptrSB_uint %oarr %i4
+               OpStore %o4 %udiff_sb
+      %i5 = OpIAdd %uint %lane10 %uint_5
+        %o5 = OpAccessChain %ptrSB_uint %oarr %i5
+               OpStore %o5 %b3
+      %i6 = OpIAdd %uint %lane10 %uint_6
+        %o6 = OpAccessChain %ptrSB_uint %oarr %i6
+               OpStore %o6 %b4
+      %i7 = OpIAdd %uint %lane10 %uint_7
+        %o7 = OpAccessChain %ptrSB_uint %oarr %i7
+               OpStore %o7 %b5
+      %i8 = OpIAdd %uint %lane10 %uint_8
+        %o8 = OpAccessChain %ptrSB_uint %oarr %i8
+               OpStore %o8 %diff_wg_u
+      %i9 = OpIAdd %uint %lane10 %uint_9
+        %o9 = OpAccessChain %ptrSB_uint %oarr %i9
+               OpStore %o9 %udiff_wg
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,63 @@
+; Positive: variable pointer values derived from a two-element StorageBuffer
+; descriptor array, stored/loaded through a Function pointer variable and
+; selected dynamically; verifies per-element robust windows.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Block Block
+               OpMemberDecorate %Block 0 Offset 0
+               OpDecorate %bufs DescriptorSet 0
+               OpDecorate %bufs Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr8 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_8 = OpConstant %uint 8
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %v3uint = OpTypeVector %uint 3
+       %Arr8 = OpTypeArray %uint %uint_8
+      %Block = OpTypeStruct %uint
+       %Arr2 = OpTypeArray %Block %uint_2
+        %Out = OpTypeStruct %Arr8
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+  %ptrSB_Arr2 = OpTypePointer StorageBuffer %Arr2
+ %ptrSB_Block = OpTypePointer StorageBuffer %Block
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+    %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr8 = OpTypePointer StorageBuffer %Arr8
+%ptrFN_ptrSB_uint = OpTypePointer Function %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+       %gid = OpVariable %ptrIN_v3uint Input
+      %bufs = OpVariable %ptrSB_Arr2 StorageBuffer
+       %out = OpVariable %ptrSB_Out StorageBuffer
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+        %xid = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %xid 0
+       %band = OpBitwiseAnd %uint %lane %uint_1
+        %odd = OpINotEqual %bool %band %uint_0
+    %buf_idx = OpSelect %int %odd %int_1 %int_0
+         %blk = OpAccessChain %ptrSB_Block %bufs %buf_idx
+          %pf = OpAccessChain %ptrSB_uint %blk %int_0
+          %pv = OpVariable %ptrFN_ptrSB_uint Function
+               OpStore %pv %pf
+          %q1 = OpLoad %ptrSB_uint %pv
+         %sel = OpSelect %ptrSB_uint %odd %q1 %pf
+         %val = OpLoad %uint %sel
+        %oarr = OpAccessChain %ptrOut_Arr8 %out %int_0
+          %op = OpAccessChain %ptrSB_uint %oarr %lane
+               OpStore %op %val
+               OpReturn
+               OpFunctionEnd

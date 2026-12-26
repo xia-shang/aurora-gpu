@@ -121,6 +121,7 @@ message(STATUS "LLVM opt: ${AURORA_LLVM_OPT}")
 add_library(aurora_compiler_llvm STATIC
   llvm/compile_llvm.cpp
   llvm/spirv_module.cpp
+  llvm/pointer_values.cpp
   llvm/spirv_to_llvm.cpp
   llvm/llvm_ir_to_aisa.cpp
   llvm/llvm_toolchain.cpp)
@@ -1203,8 +1204,14 @@ endif()
 # positive and negative SPIR-V assembly shaders.
 set(AURORA_VARPTR_SHADERS
   varptr_storage varptr_storage_phi varptr_guarded varptr_workgroup
+  varptr_spec_returns varptr_spec_returns_array
+  varptr_spec_private_param
+  varptr_spec_workgroup_returns varptr_spec_desc_array varptr_spec_agg_ptr
   varptr_bad_missing_cap varptr_bad_workgroup_cap varptr_bad_storage_class
-  varptr_bad_return varptr_bad_graphics varptr_bad_ptr_convert)
+  varptr_bad_return varptr_bad_graphics varptr_bad_ptr_convert
+  varptr_bad_matrix varptr_bad_block_array varptr_bad_mixed_storage_cap
+  varptr_bad_arraylength_varptr varptr_bad_ptr_var_storage
+  varptr_bad_matrix_ptrchain)
 if(SPIRV_AS)
   foreach(shader IN LISTS AURORA_VARPTR_SHADERS)
     add_custom_command(
@@ -1220,6 +1227,27 @@ if(SPIRV_AS)
   endforeach()
 else()
   foreach(shader IN LISTS AURORA_VARPTR_SHADERS)
+    add_custom_target(shader_${shader})
+  endforeach()
+endif()
+# Pointer comparison/difference instructions are SPIR-V 1.4+ opcodes.
+set(AURORA_VARPTR_SPV15_SHADERS
+  varptr_spec_compare varptr_bad_workgroup_compare_cap)
+if(SPIRV_AS)
+  foreach(shader IN LISTS AURORA_VARPTR_SPV15_SHADERS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (spv1.5)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  endforeach()
+else()
+  foreach(shader IN LISTS AURORA_VARPTR_SPV15_SHADERS)
     add_custom_target(shader_${shader})
   endforeach()
 endif()
@@ -1605,6 +1633,13 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_varptr_workgroup shader_varptr_bad_missing_cap
   shader_varptr_bad_workgroup_cap shader_varptr_bad_storage_class
   shader_varptr_bad_return shader_varptr_bad_graphics shader_varptr_bad_ptr_convert
+  shader_varptr_spec_returns shader_varptr_spec_returns_array
+  shader_varptr_spec_private_param shader_varptr_spec_workgroup_returns
+  shader_varptr_spec_desc_array shader_varptr_spec_agg_ptr
+  shader_varptr_spec_compare shader_varptr_bad_matrix
+  shader_varptr_bad_block_array shader_varptr_bad_mixed_storage_cap
+  shader_varptr_bad_arraylength_varptr shader_varptr_bad_ptr_var_storage
+  shader_varptr_bad_matrix_ptrchain shader_varptr_bad_workgroup_compare_cap
   shader_int16_ops shader_subgroup_bad_i16 shader_memory_barrier
   shader_descriptor_indexing shader_subgroup_vote
   shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float
@@ -2627,7 +2662,14 @@ add_dependencies(test_variable_pointers
   shader_varptr_storage shader_varptr_storage_phi shader_varptr_guarded
   shader_varptr_workgroup shader_varptr_bad_missing_cap
   shader_varptr_bad_workgroup_cap shader_varptr_bad_storage_class
-  shader_varptr_bad_return shader_varptr_bad_graphics shader_varptr_bad_ptr_convert)
+  shader_varptr_bad_return shader_varptr_bad_graphics shader_varptr_bad_ptr_convert
+  shader_varptr_spec_returns shader_varptr_spec_returns_array
+  shader_varptr_spec_private_param shader_varptr_spec_workgroup_returns
+  shader_varptr_spec_desc_array shader_varptr_spec_agg_ptr
+  shader_varptr_spec_compare shader_varptr_bad_matrix
+  shader_varptr_bad_block_array shader_varptr_bad_mixed_storage_cap
+  shader_varptr_bad_arraylength_varptr shader_varptr_bad_ptr_var_storage
+  shader_varptr_bad_matrix_ptrchain shader_varptr_bad_workgroup_compare_cap)
 add_test(NAME variable_pointers_host COMMAND test_variable_pointers)
 
 # Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.

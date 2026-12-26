@@ -1,5 +1,6 @@
-; Negative: returning a variable pointer value from a helper is outside the
-; bounded function-parameter pointer subset and must be rejected loudly.
+; Negative: a helper function returning a Function-storage pointer value is
+; rejected loudly (the pointee would not outlive the call).  StorageBuffer,
+; Workgroup and PhysicalStorageBuffer pointer returns are supported.
                OpCapability Shader
                OpCapability VariablePointersStorageBuffer
                OpMemoryModel Logical GLSL450
@@ -7,16 +8,16 @@
                OpExecutionMode %main LocalSize 1 1 1
        %void = OpTypeVoid
        %uint = OpTypeInt 32 0
-   %ptrSB_uint = OpTypePointer StorageBuffer %uint
-   %fn_ptrSB_uint = OpTypeFunction %ptrSB_uint
+  %ptrFN_uint = OpTypePointer Function %uint
+ %fn_ptrFN_uint = OpTypeFunction %ptrFN_uint
      %fnvoid = OpTypeFunction %void
-      %nullp = OpConstantNull %ptrSB_uint
-     %helper = OpFunction %ptrSB_uint None %fn_ptrSB_uint
+      %nullp = OpConstantNull %ptrFN_uint
+     %helper = OpFunction %ptrFN_uint None %fn_ptrFN_uint
      %h_entry = OpLabel
                OpReturnValue %nullp
                OpFunctionEnd
        %main = OpFunction %void None %fnvoid
       %entry = OpLabel
-          %c = OpFunctionCall %ptrSB_uint %helper
+          %c = OpFunctionCall %ptrFN_uint %helper
                OpReturn
                OpFunctionEnd

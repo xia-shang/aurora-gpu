@@ -25,6 +25,7 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <sstream>
 #include <string>
@@ -33,6 +34,7 @@
 #include "aurora/backend.hpp"
 #include "llvm_backend.hpp"
 #include "spirv_module.hpp"
+#include "pointer_values.hpp"
 
 namespace aurora {
 namespace llvm_backend {
@@ -679,6 +681,15 @@ struct Emitted {
 // SSA pointer; `const_offset` accumulates struct/vector offsets and `dyn`
 // accumulates a dynamic byte offset for the cooperative-matrix intrinsics,
 // which address memory explicitly instead of through a GEP.
+// Scalar-slot backing for a Function/Private variable whose aggregate type
+// contains pointer values.  Each pointer leaf owns its canonical component
+// slots (StorageBuffer: addr[, base, end]; Workgroup: wg; Physical: addr).
+struct PointerAggregateStorage {
+    std::vector<std::vector<std::string>> leaves;
+    std::vector<uint32_t> storages;
+    std::vector<uint32_t> types;
+};
+
 struct Ptr {
     enum class Space {
         Function,
@@ -783,6 +794,19 @@ struct Ptr {
     // window; Workgroup pointers carry a 32-bit shared-memory byte offset;
     // PhysicalStorageBuffer pointer slots keep the 64-bit BDA address.
     bool pointer_var = false;
+    // A logical pointer value produced as a variable pointer by SPIR-V
+    // (OpLoad from a pointer variable, OpSelect/OpPhi/OpFunctionCall,
+    // OpPtrAccessChain, or an access chain derived from one).
+    bool variable_pointer = false;
+    // Function/Private variable whose (possibly nested) aggregate type
+    // contains one or more pointer values.  The root Ptr carries the shared
+    // slot storage; an access chain to one leaf yields a Ptr with
+    // pointer_leaf=true and either a constant leaf index or an index SSA.
+    bool pointer_aggregate = false;
+    bool pointer_leaf = false;
+    std::shared_ptr<PointerAggregateStorage> pa_storage;
+    uint32_t pa_leaf_index = 0;
+    std::string pa_index_expr;
     uint32_t ptr_storage_class = 0;
     uint32_t ptr_pointee_type = 0;
     std::string pv_addr_slot;
@@ -2183,6 +2207,140 @@ private:
                storage == StoragePhysicalStorageBuffer;
     }
 
+    // SPIR-V variable-pointer restrictions (SPIR-V 1.3+ extension rules):
+    // a logical variable pointer must not point to an object that is or
+    // contains an OpTypeMatrix (including a matrix column/element), and must
+    // not point to an array of structures decorated Block/BufferBlock.
+    bool type_contains_matrix(uint32_t type_id, int depth = 0) const {
+        if (depth > 32) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        if (t->kind == Type::Matrix) return true;
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                if (type_contains_matrix(m, depth + 1)) return true;
+            return false;
+        }
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray)
+            return type_contains_matrix(t->elem, depth + 1);
+        return false;
+    }
+
+    bool is_block_structure(uint32_t type_id) const {
+        auto dit = decorations_.find(type_id);
+        if (dit == decorations_.end()) return false;
+        return dit->second.block || dit->second.buffer_block;
+    }
+
+    bool type_is_array_of_block_structure(uint32_t type_id,
+                                          int depth = 0) const {
+        if (depth > 32) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        if (t->kind == Type::Struct) return false;
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray) {
+            const Type* elem = type_of(t->elem);
+            if (!elem) return false;
+            if (elem->kind == Type::Struct)
+                return is_block_structure(t->elem);
+            if (elem->kind == Type::Array ||
+                elem->kind == Type::RuntimeArray)
+                return type_is_array_of_block_structure(t->elem, depth + 1);
+        }
+        return false;
+    }
+
+    bool constant_is_null(uint32_t id) const {
+        auto cit = constants_.find(id);
+        return cit != constants_.end() && cit->second.null_constant;
+    }
+
+    bool type_contains_logical_pointer_value(uint32_t type_id,
+                                             int depth = 0) const {
+        if (depth > 16) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        if (t->kind == Type::Pointer)
+            return t->width == StorageStorageBuffer ||
+                   t->width == StorageWorkgroup;
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                if (type_contains_logical_pointer_value(m, depth + 1))
+                    return true;
+            return false;
+        }
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray ||
+            t->kind == Type::Vector || t->kind == Type::Matrix)
+            return type_contains_logical_pointer_value(t->elem, depth + 1);
+        return false;
+    }
+
+    bool type_contains_pointer_value(uint32_t type_id, int depth = 0) const {
+        if (depth > 16) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        if (t->kind == Type::Pointer) return true;
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                if (type_contains_pointer_value(m, depth + 1)) return true;
+            return false;
+        }
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray)
+            return type_contains_pointer_value(t->elem, depth + 1);
+        if (t->kind == Type::Vector || t->kind == Type::Matrix)
+            return type_contains_pointer_value(t->elem, depth + 1);
+        return false;
+    }
+
+    uint32_t pointer_leaf_count(uint32_t type_id, int depth = 0) const {
+        if (depth > 16) return 0;
+        const Type* t = type_of(type_id);
+        if (!t) return 0;
+        if (t->kind == Type::Pointer)
+            return supported_pointer_value_storage(t->width) ? 1u : 0u;
+        if (t->kind == Type::Struct) {
+            uint64_t total = 0;
+            for (uint32_t m : t->members) {
+                const uint32_t n = pointer_leaf_count(m, depth + 1);
+                if (n == 0 && type_contains_pointer_value(m, depth + 1))
+                    return 0;  // unsupported nested pointer aggregate shape
+                total += n;
+                if (total > 4096) return 0;
+            }
+            return static_cast<uint32_t>(total);
+        }
+        if (t->kind == Type::Array) {
+            const uint32_t elem = pointer_leaf_count(t->elem, depth + 1);
+            if (elem == 0 && type_contains_pointer_value(t->elem, depth + 1))
+                return 0;
+            const uint64_t total = static_cast<uint64_t>(elem) * t->count;
+            if (total > 4096) return 0;
+            return static_cast<uint32_t>(total);
+        }
+        if (t->kind == Type::RuntimeArray) return 0;
+        return 0;
+    }
+
+    void collect_pointer_types(uint32_t type_id,
+                               std::vector<uint32_t>* out,
+                               int depth = 0) const {
+        if (depth > 16 || !out) return;
+        const Type* t = type_of(type_id);
+        if (!t) return;
+        if (t->kind == Type::Pointer) {
+            out->push_back(type_id);
+            return;
+        }
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                collect_pointer_types(m, out, depth + 1);
+            return;
+        }
+        if (t->kind == Type::Array || t->kind == Type::RuntimeArray ||
+            t->kind == Type::Vector || t->kind == Type::Matrix)
+            collect_pointer_types(t->elem, out, depth + 1);
+    }
+
     bool validate_pointer_value_type(uint32_t type_id, const char* what,
                                      std::string* error) {
         const Type* t = type_of(type_id);
@@ -2206,12 +2364,24 @@ private:
         if (pointee->kind == Type::Matrix)
             return fail(error, std::string(what) +
                                    " pointer to a matrix is not supported");
-        if (sc == StorageStorageBuffer) {
+        if (sc == StorageStorageBuffer || sc == StorageWorkgroup) {
             if (exec_model_ != ExecutionModelGLCompute)
                 return fail(error,
                             std::string(what) +
                                 " (variable pointers) is supported only in "
                                 "GLCompute shaders");
+            if (type_contains_matrix(t->elem))
+                return fail(error,
+                            std::string(what) +
+                                " must not point to an object containing an "
+                                "OpTypeMatrix");
+            if (type_is_array_of_block_structure(t->elem))
+                return fail(error,
+                            std::string(what) +
+                                " must not point to an array of Block/"
+                                "BufferBlock structures");
+        }
+        if (sc == StorageStorageBuffer) {
             if (!has_vp_sb_cap_)
                 return fail(error,
                             std::string(what) +
@@ -2221,11 +2391,6 @@ private:
             uses_vp_sb_ = true;
             uses_logical_pointer_values_ = true;
         } else if (sc == StorageWorkgroup) {
-            if (exec_model_ != ExecutionModelGLCompute)
-                return fail(error,
-                            std::string(what) +
-                                " (variable pointers) is supported only in "
-                                "GLCompute shaders");
             if (!has_vp_cap_)
                 return fail(error,
                             std::string(what) +
@@ -2293,17 +2458,96 @@ private:
                                           std::string* error) {
         if (!v.initializer) return true;
         if (pointer_constant_null(v.initializer)) return true;
-        const Type* it = nullptr;
+        const Type* vt = type_of(v.type);
+        if (!vt || vt->kind != Type::Pointer)
+            return fail(error, "pointer variable '" + label +
+                                   "' has a non-pointer variable type");
+        const Type* init_type = nullptr;
         auto cit = constants_.find(v.initializer);
-        if (cit != constants_.end()) it = type_of(cit->second.type);
-        if (it && it->kind == Type::Pointer && cit->second.null_constant)
+        if (cit != constants_.end()) init_type = type_of(cit->second.type);
+        if (cit != constants_.end() && init_type &&
+            init_type->kind == Type::Pointer && cit->second.null_constant)
             return true;
-        // A null pointer constant of any pointer id is accepted; non-null
-        // pointer initializers are outside the bounded pointer subset.
+        // SPIR-V also permits a global (module-scope) OpVariable as an
+        // initializer.  The value of that global must have the pointer type
+        // stored into this pointer variable.
+        auto vit = variables_.find(v.initializer);
+        if (vit != variables_.end()) {
+            if (vit->second.type != vt->elem)
+                return fail(error,
+                            "pointer variable '" + label +
+                                "' initializer global variable has a "
+                                "mismatched pointer type");
+            if (vit->second.storage != StorageStorageBuffer &&
+                vit->second.storage != StorageWorkgroup)
+                return fail(error,
+                            "pointer variable '" + label +
+                                "' initializer global must be a StorageBuffer "
+                                "or Workgroup variable");
+            return validate_pointer_value_type(vt->elem,
+                                               "pointer variable initializer",
+                                               error);
+        }
         return fail(error,
                     "pointer variable '" + label +
-                        "' has a non-null initializer; only OpConstantNull "
-                        "pointer initializers are supported");
+                        "' has a non-null initializer; only OpConstantNull or "
+                        "a global OpVariable pointer initializer is supported");
+    }
+
+    // Validate and describe a helper function's pointer-valued return type.
+    // StorageBuffer returns carry the canonical address plus (when robust
+    // buffer access is enabled) the [base,end) descriptor window; Workgroup
+    // returns carry the shared-memory byte offset; PhysicalStorageBuffer
+    // returns carry the 64-bit device address.
+    bool pointer_return_abi_for(uint32_t return_type_id,
+                                PointerReturnAbi* abi, std::string* error) {
+        const Type* rt = type_of(return_type_id);
+        if (!rt || rt->kind != Type::Pointer)
+            return fail(error,
+                        "pointer return type is not a pointer type");
+        if (rt->width == StorageFunction)
+            return fail(error,
+                        "helper function returning a Function-storage "
+                        "pointer value is not supported (the pointee would "
+                        "not outlive the call)");
+        if (!validate_pointer_value_type(return_type_id,
+                                         "helper function pointer return",
+                                         error))
+            return false;
+        if (!pointer_return_abi(rt->width, opts_.robust_buffer_access, abi,
+                                error))
+            return false;
+        return true;
+    }
+
+    std::string pack_pointer_return_value(const PointerReturnAbi& abi,
+                                          const std::string& addr,
+                                          const std::string& base,
+                                          const std::string& end,
+                                          const std::string& wg,
+                                          std::string* error) {
+        std::vector<std::string> vals;
+        for (const std::string& name : abi.field_names) {
+            if (name == "addr")
+                vals.push_back(addr);
+            else if (name == "base")
+                vals.push_back(base);
+            else if (name == "end")
+                vals.push_back(end);
+            else if (name == "wg")
+                vals.push_back(wg);
+            else {
+                fail(error, "pointer return ABI has an unknown component");
+                return std::string();
+            }
+        }
+        if (vals.size() == 1) return vals[0];
+        std::string cur = "undef";
+        for (size_t i = 0; i < vals.size(); ++i)
+            cur = tmp_expr("insertvalue " + abi.llvm_type + " " + cur + ", " +
+                           abi.field_types[i] + " " + vals[i] + ", " +
+                           std::to_string(i));
+        return cur;
     }
 
     // Infer which StorageBuffer descriptor variable each logical pointer
@@ -2322,6 +2566,11 @@ private:
             if (!vt || vt->kind != Type::Pointer) continue;
             const Type* pt = type_of(vt->elem);
             if (!pt || pt->kind == Type::Pointer) continue;
+            // A descriptor array selects different backing buffers per
+            // element; its pointer values carry the selected element's
+            // robust window instead of a single descriptor-variable origin.
+            if (pt->kind == Type::Array || pt->kind == Type::RuntimeArray)
+                continue;
             if (v.storage == StorageStorageBuffer)
                 ptr_origin_[kv.first] = kv.first;
         }
@@ -2395,20 +2644,116 @@ private:
 
     }
 
+    // With only VariablePointersStorageBuffer declared (not full
+    // VariablePointers), a variable pointer must select pointers pointing
+    // into the same structure/buffer (or OpConstantNull).  Mixed-buffer
+    // OpSelect/OpPhi values are rejected loudly rather than silently
+    // carrying one arbitrary robust window.
+    bool validate_pointer_storage_buffer_scoping(std::string* error) {
+        if (has_vp_cap_) return true;
+        auto origin_of = [&](uint32_t id) -> uint32_t {
+            if (pointer_constant_null(id)) return 0;
+            auto it = ptr_origin_.find(id);
+            return it == ptr_origin_.end() ? 0u : it->second;
+        };
+        for (const Function& f : functions_) {
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (ins.args.size() < 3) continue;
+                    const Type* rt = nullptr;
+                    if (ins.op == OpSelect || ins.op == OpPhi) {
+                        rt = type_of(ins.args[0]);
+                    } else {
+                        continue;
+                    }
+                    if (!rt || rt->kind != Type::Pointer ||
+                        rt->width != StorageStorageBuffer)
+                        continue;
+                    if (ins.op == OpSelect && ins.args.size() >= 5) {
+                        const uint32_t oa = origin_of(ins.args[3]);
+                        const uint32_t ob = origin_of(ins.args[4]);
+                        if (oa != 0 && ob != 0 && oa != ob)
+                            return fail(error,
+                                        "OpSelect of StorageBuffer pointer "
+                                        "values from different buffers "
+                                        "requires OpCapability "
+                                        "VariablePointers");
+                    } else if (ins.op == OpPhi) {
+                        uint32_t seen = 0;
+                        for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                            const uint32_t oi = origin_of(ins.args[k]);
+                            if (oi == 0) continue;
+                            if (seen == 0) seen = oi;
+                            else if (seen != oi)
+                                return fail(error,
+                                            "OpPhi of StorageBuffer pointer "
+                                            "values from different buffers "
+                                            "requires OpCapability "
+                                            "VariablePointers");
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
+    bool validate_pointer_aggregate_var(const Variable& v,
+                                        uint32_t required_storage,
+                                        const std::string& label,
+                                        std::string* error) {
+        if (v.storage != required_storage)
+            return fail(error,
+                        "pointer aggregate OpVariable '" + label +
+                            "' must use Function or Private storage class "
+                            "(found storage class " +
+                            std::to_string(v.storage) + ")");
+        const Type* vt = type_of(v.type);
+        if (!vt || vt->kind != Type::Pointer)
+            return fail(error, "pointer aggregate variable has a bad type");
+        const uint32_t leaves = pointer_leaf_count(vt->elem);
+        if (leaves == 0 || leaves > 256)
+            return fail(error,
+                        "pointer aggregate OpVariable '" + label +
+                            "' has an unsupported layout (runtime arrays, "
+                            "unsupported pointer storage classes or more "
+                            "than 256 pointer leaves)");
+        std::vector<uint32_t> ptypes;
+        collect_pointer_types(vt->elem, &ptypes);
+        for (uint32_t ptid : ptypes)
+            if (!validate_pointer_value_type(
+                    ptid, "OpVariable pointer aggregate member", error))
+                return false;
+        if (v.initializer && !constant_is_null(v.initializer))
+            return fail(error,
+                        "pointer aggregate variable '" + label +
+                            "' has a non-null initializer; only "
+                            "OpConstantNull is supported");
+        return true;
+    }
+
     bool validate_variable_pointers(std::string* error) {
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
             if (!vt || vt->kind != Type::Pointer) continue;
             const Type* pt = type_of(vt->elem);
+            const std::string module_label =
+                v.name.empty() ? std::to_string(kv.first) : v.name;
+            if (pt && pt->kind != Type::Pointer &&
+                type_contains_logical_pointer_value(vt->elem)) {
+                if (!validate_pointer_aggregate_var(
+                        v, StoragePrivate, module_label, error))
+                    return false;
+                continue;
+            }
             if (!pt || pt->kind != Type::Pointer) continue;
             if (v.storage != StoragePrivate)
                 return fail(error,
                             "pointer-valued OpVariable must use Function or "
                             "Private storage class (found storage class " +
                                 std::to_string(v.storage) + ")");
-            const std::string label =
-                v.name.empty() ? std::to_string(kv.first) : v.name;
+            const std::string label = module_label;
             if (!validate_pointer_value_type(vt->elem,
                                              "OpVariable pointer storage",
                                              error))
@@ -2422,14 +2767,22 @@ private:
                 const Type* vt = type_of(v.type);
                 if (!vt || vt->kind != Type::Pointer) continue;
                 const Type* pt = type_of(vt->elem);
+                const std::string local_label =
+                    v.name.empty() ? std::to_string(kv.first) : v.name;
+                if (pt && pt->kind != Type::Pointer &&
+                    type_contains_logical_pointer_value(vt->elem)) {
+                    if (!validate_pointer_aggregate_var(
+                            v, StorageFunction, local_label, error))
+                        return false;
+                    continue;
+                }
                 if (!pt || pt->kind != Type::Pointer) continue;
                 if (v.storage != StorageFunction)
                     return fail(error,
                                 "pointer-valued OpVariable inside a function "
                                 "must use Function storage class (found " +
                                     std::to_string(v.storage) + ")");
-                const std::string label =
-                    v.name.empty() ? std::to_string(kv.first) : v.name;
+                const std::string label = local_label;
                 if (!validate_pointer_value_type(vt->elem,
                                                  "OpVariable pointer storage",
                                                  error))
@@ -2438,19 +2791,20 @@ private:
                     return false;
             }
             const Type* rt = type_of(f.return_type);
-            if (rt && rt->kind == Type::Pointer && rt->width != StorageFunction)
-                return fail(error,
-                            "helper function returning a pointer value is not "
-                            "supported (variable pointers are supported as "
-                            "variables, phi/select/copy and function "
-                            "parameters)");
+            if (rt && rt->kind == Type::Pointer) {
+                PointerReturnAbi abi;
+                if (!pointer_return_abi_for(f.return_type, &abi, error))
+                    return false;
+            }
             for (uint32_t ptid : f.param_types) {
                 const Type* pt = type_of(ptid);
                 if (!pt || pt->kind != Type::Pointer) continue;
                 // StorageFunction parameters are the existing pointer-to-local
                 // convention; direct StorageBuffer/Workgroup pointer value
                 // parameters are bounded variable pointers.
-                if (pt->width == StorageFunction) continue;
+                if (pt->width == StorageFunction ||
+                    pt->width == StoragePrivate)
+                    continue;
                 if (!validate_pointer_value_type(ptid,
                                                  "OpFunctionParameter "
                                                  "pointer value",
@@ -2461,7 +2815,8 @@ private:
                 for (const Insn& ins : b.insns) {
                     if (ins.args.empty()) continue;
                     if (ins.op == OpPhi || ins.op == OpSelect ||
-                        ins.op == OpCopyObject || ins.op == OpLoad) {
+                        ins.op == OpCopyObject || ins.op == OpLoad ||
+                        ins.op == OpFunctionCall) {
                         // For OpStore the result-type slot does not exist; its
                         // pointer value is validated when lowered.
                         const Type* rt = type_of(ins.args[0]);
@@ -2474,8 +2829,12 @@ private:
                                                                      OpCopyObject
                                                                  ? "OpCopyObject "
                                                                    "pointer"
-                                                                 : "OpLoad "
-                                                                   "pointer"));
+                                                                 : (ins.op ==
+                                                                            OpLoad
+                                                                     ? "OpLoad "
+                                                                       "pointer"
+                                                                     : "OpFunctionCall "
+                                                                       "pointer")));
                             if (!validate_pointer_value_type(ins.args[0], what,
                                                              error))
                                 return false;
@@ -3326,10 +3685,17 @@ private:
             }
         }
         static_used_ids_.clear();
-        for (const Function& f : functions_)
+        for (const Function& f : functions_) {
             for (const Block& b : f.blocks)
                 for (const Insn& ins : b.insns)
                     for (uint32_t id : ins.args) static_used_ids_.insert(id);
+            for (const auto& kv : f.vars)
+                if (kv.second.initializer)
+                    static_used_ids_.insert(kv.second.initializer);
+        }
+        for (const auto& kv : variables_)
+            if (kv.second.initializer)
+                static_used_ids_.insert(kv.second.initializer);
         // SPIR-V 1.0 glslang emits GLSL `buffer` blocks with the Uniform
         // storage class and a BufferBlock decoration; normalize them to
         // StorageBuffer so writes/atomics are allowed and descriptors are
@@ -3344,7 +3710,23 @@ private:
             }
         }
         if (!validate_variable_pointers(error)) return false;
+        shared_priv_ids_.clear();
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            if (v.storage != StoragePrivate) continue;
+            const Type* vt = type_of(v.type);
+            const Type* pt =
+                vt && vt->kind == Type::Pointer ? type_of(vt->elem) : nullptr;
+            if (!pt) continue;
+            if (pt->kind == Type::Pointer || pt->kind == Type::Array ||
+                pt->kind == Type::Vector || pt->kind == Type::Matrix ||
+                pt->kind == Type::Struct || pt->kind == Type::Coop ||
+                pt->kind == Type::RuntimeArray)
+                continue;
+            shared_priv_ids_.push_back(kv.first);
+        }
         analyze_pointer_origins();
+        if (!validate_pointer_storage_buffer_scoping(error)) return false;
         if (!validate_block_layouts(error)) return false;
         if (!assign_bindings(error)) return false;
 
@@ -5279,13 +5661,21 @@ private:
 
         const Type* ret = type_of(f.return_type);
         std::string ret_ty;
-        if (!signature_type(ret, &ret_ty, error)) return false;
+        if (ret && ret->kind == Type::Pointer) {
+            PointerReturnAbi abi;
+            if (!pointer_return_abi_for(f.return_type, &abi, error))
+                return false;
+            ret_ty = abi.llvm_type;
+        } else if (!signature_type(ret, &ret_ty, error)) {
+            return false;
+        }
 
         std::vector<std::string> param_tys;
         for (uint32_t ptid : f.param_types) {
             const Type* pt = type_of(ptid);
             if (pt && pt->kind == Type::Pointer &&
-                pt->width != StorageFunction) {
+                pt->width != StorageFunction &&
+                pt->width != StoragePrivate) {
                 param_tys.push_back("");  // expanded pointer-value components
                 continue;
             }
@@ -5306,7 +5696,8 @@ private:
             const uint32_t id = f.param_ids[i];
             const Type* pt = type_of(f.param_types[i]);
             if (pt && pt->kind == Type::Pointer &&
-                pt->width != StorageFunction) {
+                pt->width != StorageFunction &&
+                pt->width != StoragePrivate) {
                 const uint32_t sc = pt->width;
                 if (sc == StorageStorageBuffer) {
                     param_sep();
@@ -5336,6 +5727,12 @@ private:
         if (!entry && uses_helper_state_) {
             param_sep();
             os_ << "ptr %helper_state_arg";
+        }
+        if (!entry) {
+            for (uint32_t id : shared_priv_ids_) {
+                param_sep();
+                os_ << "ptr %privarg" << id;
+            }
         }
         os_ << ")" << (entry ? "" : " alwaysinline") << " {\n";
 
@@ -5428,7 +5825,8 @@ private:
                     return fail(error,
                                 "helper pointer parameter has an unknown "
                                 "pointee type");
-                if (t->width != StorageFunction) {
+                if (t->width != StorageFunction &&
+                    t->width != StoragePrivate) {
                     if (!validate_pointer_value_type(
                             f.param_types[i],
                             "OpFunctionParameter pointer value", error))
@@ -5436,6 +5834,7 @@ private:
                     Ptr p;
                     p.cur_type = t->elem;
                     p.pointer_value_ready = true;
+                    p.variable_pointer = true;
                     if (t->width == StorageStorageBuffer) {
                         p.space = Ptr::Space::Storage;
                         p.storage = StorageStorageBuffer;
@@ -5916,6 +6315,17 @@ private:
                 ptrs_[kv.first] = p;
                 continue;
             }
+            if (type_contains_logical_pointer_value(vt->elem)) {
+                Ptr p;
+                p.var_id = kv.first;
+                p.storage = v.storage;
+                if (!setup_pointer_aggregate_var(
+                        vt->elem, "%var" + std::to_string(kv.first), &p,
+                        error))
+                    return false;
+                ptrs_[kv.first] = p;
+                continue;
+            }
             if (pt->kind == Type::Coop) {
                 const uint32_t tile = alloc_coop_tile();
                 coop_var_tiles_[kv.first] = tile;
@@ -6128,10 +6538,25 @@ private:
                     break;
                 case StoragePrivate: {
                     p.space = Ptr::Space::Function;
+                    if (!entry &&
+                        std::find(shared_priv_ids_.begin(),
+                                  shared_priv_ids_.end(),
+                                  kv.first) != shared_priv_ids_.end()) {
+                        p.llvm = "%privarg" + std::to_string(kv.first);
+                        p.storage = StoragePrivate;
+                        break;
+                    }
                     if (pt->kind == Type::Pointer) {
                         if (!setup_pointer_var(
                                 pt, "%priv" + std::to_string(kv.first), &p,
                                 error))
+                            return false;
+                        break;
+                    }
+                    if (type_contains_logical_pointer_value(vt->elem)) {
+                        if (!setup_pointer_aggregate_var(
+                                vt->elem, "%priv" + std::to_string(kv.first),
+                                &p, error))
                             return false;
                         break;
                     }
@@ -6268,6 +6693,7 @@ private:
                                  : nullptr;
             if (!pt) return fail(error, "function variable has a bad type");
             if (pt->kind == Type::Pointer) continue;  // set up above
+            if (ptrs_.count(kv.first)) continue;  // pointer aggregate set up above
             Ptr p;
             p.var_id = kv.first;
             p.cur_type = vt->elem;
@@ -6298,6 +6724,27 @@ private:
             if (!materialize_pointer_value(id, &pit->second, error))
                 return false;
         }
+        // Pointer-valued variables with a non-null initializer (a module
+        // scope OpVariable) are stored after every global descriptor pointer
+        // slot has been materialised.
+        auto init_pointer_var = [&](uint32_t id, const Variable& v) -> bool {
+            if (!v.initializer || pointer_constant_null(v.initializer))
+                return true;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer) return true;
+            auto pit = ptrs_.find(id);
+            if (pit == ptrs_.end() || !pit->second.pointer_var) return true;
+            std::string addr, base, end, wg;
+            if (!pointer_value_components(v.initializer, vt->elem, &addr,
+                                          &base, &end, &wg, error))
+                return false;
+            return store_pointer_var_slots(pit->second, addr, base, end, wg,
+                                           error);
+        };
+        for (const auto& kv : f.vars)
+            if (!init_pointer_var(kv.first, kv.second)) return false;
+        for (const auto& kv : variables_)
+            if (!init_pointer_var(kv.first, kv.second)) return false;
         return true;
     }
 
@@ -6835,6 +7282,112 @@ private:
         return true;
     }
 
+    bool append_pointer_leaf_types(uint32_t type_id,
+                                   std::vector<uint32_t>* types, int depth,
+                                   std::string* error) const {
+        if (depth > 16 || !types)
+            return fail(error,
+                        "pointer aggregate nesting is too deep or invalid");
+        const Type* t = type_of(type_id);
+        if (!t)
+            return fail(error, "pointer aggregate has an unknown member type");
+        if (t->kind == Type::Pointer) {
+            if (!supported_pointer_value_storage(t->width))
+                return fail(error,
+                            "pointer aggregate member uses unsupported "
+                            "storage class " +
+                                std::to_string(t->width));
+            types->push_back(type_id);
+            return true;
+        }
+        if (t->kind == Type::Struct) {
+            for (uint32_t m : t->members)
+                if (!append_pointer_leaf_types(m, types, depth + 1, error))
+                    return false;
+            return true;
+        }
+        if (t->kind == Type::Array) {
+            if (t->count == 0 || t->count > 256)
+                return fail(error,
+                            "pointer aggregate array length is unsupported");
+            for (uint32_t i = 0; i < t->count; ++i)
+                if (!append_pointer_leaf_types(t->elem, types, depth + 1,
+                                               error))
+                    return false;
+            return true;
+        }
+        if (type_contains_pointer_value(type_id, depth))
+            return fail(error,
+                        "pointer aggregate contains an unsupported runtime "
+                        "array or member shape");
+        return true;
+    }
+
+    // Allocate one scalar alloca per canonical pointer component for every
+    // pointer leaf of a Function/Private aggregate variable.  Loads of a
+    // dynamically indexed leaf select among these scalar slots (so `opt`
+    // promotes every alloca to SSA and no raw alloca reaches the AISA
+    // backend); stores update the selected leaf with predicated selects.
+    bool setup_pointer_aggregate_var(uint32_t aggregate_type_id,
+                                     const std::string& base, Ptr* p,
+                                     std::string* error) {
+        std::vector<uint32_t> leaf_types;
+        if (!append_pointer_leaf_types(aggregate_type_id, &leaf_types, 0,
+                                       error))
+            return false;
+        if (leaf_types.empty())
+            return fail(error,
+                        "pointer aggregate has no pointer-valued members");
+        if (leaf_types.size() > 256)
+            return fail(error,
+                        "pointer aggregate has " +
+                            std::to_string(leaf_types.size()) +
+                            " pointer leaves; the maximum is 256");
+        auto storage = std::make_shared<PointerAggregateStorage>();
+        for (size_t k = 0; k < leaf_types.size(); ++k) {
+            const Type* lt = type_of(leaf_types[k]);
+            if (!lt || lt->kind != Type::Pointer)
+                return fail(error,
+                            "pointer aggregate leaf has a non-pointer type");
+            const uint32_t sc = lt->width;
+            std::vector<std::string> slots;
+            auto alloc_slot = [&](const char* suffix, const char* ty,
+                                  uint32_t align) {
+                const std::string name =
+                    base + "_pa" + std::to_string(k) + "_" + suffix;
+                os_ << "  " << name << " = alloca " << ty << ", align "
+                    << align << "\n";
+                os_ << "  store " << ty << " " << zero_literal(ty)
+                    << ", ptr " << name << ", align " << align << "\n";
+                slots.push_back(name);
+            };
+            if (sc == StorageStorageBuffer) {
+                alloc_slot("addr", "i64", 8);
+                if (opts_.robust_buffer_access) {
+                    alloc_slot("base", "i64", 8);
+                    alloc_slot("end", "i64", 8);
+                }
+            } else if (sc == StorageWorkgroup) {
+                alloc_slot("wg", "i32", 4);
+            } else if (sc == StoragePhysicalStorageBuffer) {
+                alloc_slot("addr", "i64", 8);
+            } else {
+                return fail(error,
+                            "pointer aggregate member uses unsupported "
+                            "storage class " +
+                                std::to_string(sc));
+            }
+            storage->leaves.push_back(std::move(slots));
+            storage->storages.push_back(sc);
+            storage->types.push_back(leaf_types[k]);
+        }
+        p->pointer_aggregate = true;
+        p->pa_storage = storage;
+        p->cur_type = aggregate_type_id;
+        p->space = Ptr::Space::Function;
+        return true;
+    }
+
     // Allocate the scalar LLVM slots backing a Function/Private pointer
     // storage variable whose pointee is a bounded variable-pointer type.
     bool setup_pointer_var(const Type* pv, const std::string& base,
@@ -6880,6 +7433,194 @@ private:
                         "PhysicalStorageBuffer pointer values are supported)");
     }
 
+    // Store canonical pointer-value components into the scalar slots backing
+    // a Function/Private pointer variable.
+    bool store_pointer_var_slots(const Ptr& p, const std::string& addr,
+                                 const std::string& base,
+                                 const std::string& end,
+                                 const std::string& wg, std::string* error) {
+        if (p.ptr_storage_class == StorageStorageBuffer) {
+            if (p.pv_addr_slot.empty())
+                return fail(error,
+                            "StorageBuffer pointer variable has no address "
+                            "slot");
+            emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
+                      ", align 8");
+            if (opts_.robust_buffer_access) {
+                if (p.pv_base_slot.empty() || p.pv_end_slot.empty())
+                    return fail(error,
+                                "StorageBuffer pointer variable is missing "
+                                "its robust range slots");
+                emit_line("store i64 " + base + ", ptr " + p.pv_base_slot +
+                          ", align 8");
+                emit_line("store i64 " + end + ", ptr " + p.pv_end_slot +
+                          ", align 8");
+            }
+            return true;
+        }
+        if (p.ptr_storage_class == StorageWorkgroup) {
+            if (p.pv_wg_slot.empty())
+                return fail(error,
+                            "Workgroup pointer variable has no offset slot");
+            emit_line("store i32 " + wg + ", ptr " + p.pv_wg_slot +
+                      ", align 4");
+            return true;
+        }
+        if (p.ptr_storage_class == StoragePhysicalStorageBuffer) {
+            if (p.pv_addr_slot.empty())
+                return fail(error,
+                            "PhysicalStorageBuffer pointer variable has no "
+                            "address slot");
+            emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
+                      ", align 8");
+            return true;
+        }
+        return fail(error, "pointer variable storage class " +
+                               std::to_string(p.ptr_storage_class) +
+                               " is not supported");
+    }
+
+    bool pointer_leaf_needs(const Ptr& p, size_t* need,
+                            std::string* error) const {
+        if (p.ptr_storage_class == StorageStorageBuffer)
+            *need = opts_.robust_buffer_access ? 3u : 1u;
+        else if (p.ptr_storage_class == StorageWorkgroup ||
+                 p.ptr_storage_class == StoragePhysicalStorageBuffer)
+            *need = 1u;
+        else
+            return fail(error, "pointer leaf uses unsupported storage class " +
+                                   std::to_string(p.ptr_storage_class));
+        if (!p.pa_storage)
+            return fail(error, "pointer leaf has no aggregate slot storage");
+        return true;
+    }
+
+    bool load_pointer_leaf_components(const Ptr& p, std::string* addr,
+                                      std::string* base, std::string* end,
+                                      std::string* wg, std::string* error) {
+        addr->clear(); base->clear(); end->clear(); wg->clear();
+        size_t need = 0;
+        if (!pointer_leaf_needs(p, &need, error)) return false;
+        const auto& st = *p.pa_storage;
+        const bool wg_leaf = p.ptr_storage_class == StorageWorkgroup;
+        const char* ty = wg_leaf ? "i32" : "i64";
+        const uint32_t align = wg_leaf ? 4u : 8u;
+        std::vector<std::string> comps(need);
+        if (p.pa_index_expr.empty()) {
+            if (p.pa_leaf_index >= st.leaves.size())
+                return fail(error, "pointer leaf index is out of range");
+            if (st.storages[p.pa_leaf_index] != p.ptr_storage_class)
+                return fail(error,
+                            "pointer leaf storage class does not match the "
+                            "aggregate storage slot");
+            if (st.leaves[p.pa_leaf_index].size() < need)
+                return fail(error,
+                            "pointer leaf is missing canonical component "
+                            "slots");
+            for (size_t ci = 0; ci < need; ++ci)
+                comps[ci] = tmp_expr(
+                    std::string("load ") + ty + ", ptr " +
+                    st.leaves[p.pa_leaf_index][ci] + ", align " +
+                    std::to_string(align));
+        } else {
+            for (size_t ci = 0; ci < need; ++ci) {
+                std::string acc = "0";
+                bool any = false;
+                for (size_t k = 0; k < st.leaves.size(); ++k) {
+                    if (st.storages[k] != p.ptr_storage_class) continue;
+                    if (st.leaves[k].size() < need) continue;
+                    any = true;
+                    const std::string val = tmp_expr(
+                        std::string("load ") + ty + ", ptr " +
+                        st.leaves[k][ci] + ", align " +
+                        std::to_string(align));
+                    const std::string cond = tmp_expr(
+                        "icmp eq i64 " + p.pa_index_expr + ", " +
+                        std::to_string(k));
+                    acc = tmp_expr(std::string("select i1 ") + cond + ", " +
+                                   ty + " " + val + ", " + ty + " " + acc);
+                }
+                if (!any)
+                    return fail(error,
+                                "pointer aggregate has no leaf of the "
+                                "required storage class");
+                comps[ci] = acc;
+            }
+        }
+        if (p.ptr_storage_class == StorageStorageBuffer) {
+            *addr = comps[0];
+            if (opts_.robust_buffer_access) {
+                *base = comps[1];
+                *end = comps[2];
+            }
+        } else if (p.ptr_storage_class == StorageWorkgroup) {
+            *wg = comps[0];
+        } else {
+            *addr = comps[0];
+        }
+        return true;
+    }
+
+    bool store_pointer_leaf_components(const Ptr& p, const std::string& addr,
+                                       const std::string& base,
+                                       const std::string& end,
+                                       const std::string& wg,
+                                       std::string* error) {
+        size_t need = 0;
+        if (!pointer_leaf_needs(p, &need, error)) return false;
+        const auto& st = *p.pa_storage;
+        const bool wg_leaf = p.ptr_storage_class == StorageWorkgroup;
+        const char* ty = wg_leaf ? "i32" : "i64";
+        const uint32_t align = wg_leaf ? 4u : 8u;
+        std::vector<std::string> vals;
+        if (p.ptr_storage_class == StorageStorageBuffer) {
+            vals.push_back(addr);
+            if (opts_.robust_buffer_access) {
+                vals.push_back(base);
+                vals.push_back(end);
+            }
+        } else if (p.ptr_storage_class == StorageWorkgroup) {
+            vals.push_back(wg);
+        } else {
+            vals.push_back(addr);
+        }
+        if (vals.size() != need)
+            return fail(error, "pointer leaf store is missing components");
+        auto store_one = [&](size_t k) -> bool {
+            if (k >= st.leaves.size() ||
+                st.storages[k] != p.ptr_storage_class ||
+                st.leaves[k].size() < need)
+                return fail(error,
+                            "pointer leaf aggregate slot is malformed");
+            for (size_t ci = 0; ci < need; ++ci)
+                emit_line(std::string("store ") + ty + " " + vals[ci] +
+                          ", ptr " + st.leaves[k][ci] + ", align " +
+                          std::to_string(align));
+            return true;
+        };
+        if (p.pa_index_expr.empty())
+            return store_one(p.pa_leaf_index);
+        for (size_t k = 0; k < st.leaves.size(); ++k) {
+            if (st.storages[k] != p.ptr_storage_class) continue;
+            if (st.leaves[k].size() < need) continue;
+            const std::string cond = tmp_expr(
+                "icmp eq i64 " + p.pa_index_expr + ", " + std::to_string(k));
+            for (size_t ci = 0; ci < need; ++ci) {
+                const std::string oldv = tmp_expr(
+                    std::string("load ") + ty + ", ptr " +
+                    st.leaves[k][ci] + ", align " +
+                    std::to_string(align));
+                const std::string nv = tmp_expr(
+                    std::string("select i1 ") + cond + ", " + ty + " " +
+                    vals[ci] + ", " + ty + " " + oldv);
+                emit_line(std::string("store ") + ty + " " + nv +
+                          ", ptr " + st.leaves[k][ci] + ", align " +
+                          std::to_string(align));
+            }
+        }
+        return true;
+    }
+
     // Materialise the canonical scalar value representation of an SSA pointer
     // value.  StorageBuffer pointers carry a 64-bit address and (under robust
     // buffer access) the [base,end) descriptor window; Workgroup pointers carry
@@ -6923,8 +7664,16 @@ private:
                 ensure_base(p);
                 if (p->llvm.empty())
                     return fail(error, "Workgroup pointer value has no base");
+                flush_ptr(p);
                 p->val_wg = tmp_expr(
                     "call i32 @aurora.shared_offset(ptr " + p->llvm + ")");
+            } else if (p->const_offset != 0) {
+                p->val_wg =
+                    p->const_offset == 0
+                        ? p->val_wg
+                        : tmp_expr("add i32 " + p->val_wg + ", " +
+                                   std::to_string(p->const_offset));
+                p->const_offset = 0;
             }
             p->pointer_value_ready = true;
             return true;
@@ -7106,6 +7855,8 @@ private:
         Ptr p;
         p.cur_type = pt->elem;
         p.pointer_value_ready = true;
+        p.variable_pointer =
+            sc == StorageStorageBuffer || sc == StorageWorkgroup;
         if (sc == StorageStorageBuffer) {
             if (addr.empty())
                 return fail(error,
@@ -7254,13 +8005,18 @@ private:
         const uint32_t ptr_id = ins.args[2];
         const uint32_t member = ins.args[3];
         const Type* rt = type_of(result_type);
-        if (!rt || rt->kind != Type::Int || rt->width != 32)
+        if (!rt || rt->kind != Type::Int || rt->is_signed ||
+            (rt->width != 32 && rt->width != 64))
             return fail(error,
-                        "OpArrayLength result must be a 32-bit integer");
+                        "OpArrayLength result must be a 32- or 64-bit "
+                        "unsigned integer");
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end())
             return fail(error, "OpArrayLength structure is not a pointer");
         Ptr p = pit->second;
+        if (p.variable_pointer)
+            return fail(error,
+                        "OpArrayLength must not take a variable pointer");
         if (p.space != Ptr::Space::Storage ||
             p.storage != StorageStorageBuffer)
             return fail(error,
@@ -7324,13 +8080,144 @@ private:
             stride == 1 ? clamped
                         : tmp_expr("udiv i64 " + clamped + ", " +
                                    std::to_string(stride));
-        const std::string len32 =
-            tmp_expr("trunc i64 " + len64 + " to i32");
         Emitted e;
-        e.ty = "i32";
+        e.ty = rt->width == 64 ? "i64" : "i32";
         e.uniform = false;
-        e.text = len32;
+        e.text = rt->width == 64
+                     ? len64
+                     : tmp_expr("trunc i64 " + len64 + " to i32");
         values_[result_id] = e;
+        return true;
+    }
+
+    // Access-chain indexing into a Function/Private variable of aggregate
+    // type containing pointer values.  Constant indexes resolve to one leaf
+    // slot; dynamic array indexes produce a leaf index SSA consumed by the
+    // pointer-leaf load/store select chains.
+    bool pointer_aggregate_access_chain(const Insn& ins, const Ptr& root,
+                                        std::string* error) {
+        const uint32_t ptr_id = ins.args[1];
+        if (ins.args.size() < 4)
+            return fail(error,
+                        "OpAccessChain on a pointer-aggregate variable "
+                        "requires an aggregate index");
+        uint32_t cur_type_id = root.cur_type;
+        uint64_t const_leaf = 0;
+        std::string dyn_expr;
+        for (size_t k = 3; k < ins.args.size(); ++k) {
+            const Type* cur = type_of(cur_type_id);
+            if (!cur)
+                return fail(error,
+                            "pointer aggregate access chain has an unknown "
+                            "type");
+            if (cur->kind == Type::Struct) {
+                uint32_t member = 0;
+                if (!constant_u32(ins.args[k], &member) ||
+                    member >= cur->members.size())
+                    return fail(error,
+                                "pointer aggregate struct index must be a "
+                                "constant in range");
+                for (uint32_t m = 0; m < member; ++m) {
+                    const uint32_t n = pointer_leaf_count(cur->members[m]);
+                    if (n == 0 &&
+                        type_contains_pointer_value(cur->members[m]))
+                        return fail(error,
+                                    "pointer aggregate contains an "
+                                    "unsupported member shape");
+                    const_leaf += n;
+                }
+                cur_type_id = cur->members[member];
+                continue;
+            }
+            if (cur->kind == Type::Array) {
+                const uint32_t elems = pointer_leaf_count(cur->elem);
+                if (elems == 0)
+                    return fail(error,
+                                "pointer aggregate access chain descends "
+                                "into an array element with no pointer "
+                                "leaves");
+                Emitted idx;
+                if (!operand(ins.args[k], &idx, error)) return false;
+                if (idx.is_vector() ||
+                    (idx.ty != "i32" && idx.ty != "i64"))
+                    return fail(error,
+                                "pointer aggregate array index must be a "
+                                "32/64-bit integer");
+                if (idx.integer_constant) {
+                    if (idx.integer < 0 ||
+                        static_cast<uint64_t>(idx.integer) >= cur->count)
+                        return fail(error,
+                                    "pointer aggregate array index out of "
+                                    "range");
+                    const_leaf += static_cast<uint64_t>(idx.integer) * elems;
+                } else {
+                    const std::string idx64 =
+                        idx.ty == "i64"
+                            ? idx.text
+                            : tmp_expr("sext i32 " + idx.text + " to i64");
+                    const std::string term =
+                        elems == 1
+                            ? idx64
+                            : tmp_expr("mul i64 " + idx64 + ", " +
+                                       std::to_string(elems));
+                    dyn_expr = dyn_expr.empty()
+                                   ? term
+                                   : tmp_expr("add i64 " + dyn_expr + ", " +
+                                              term);
+                }
+                cur_type_id = cur->elem;
+                continue;
+            }
+            if (cur->kind == Type::RuntimeArray)
+                return fail(error,
+                            "pointer aggregate runtime-array indexing is not "
+                            "supported");
+            return fail(error,
+                        "pointer aggregate access chain descends into a "
+                        "non-pointer member type");
+        }
+        const Type* leaf = type_of(cur_type_id);
+        const uint32_t result_type = ins.args[0];
+        const Type* rt = type_of(result_type);
+        if (!leaf || leaf->kind != Type::Pointer || !rt ||
+            rt->kind != Type::Pointer)
+            return fail(error,
+                        "pointer aggregate access chain does not address a "
+                        "pointer-valued leaf");
+        if (rt->width != root.storage)
+            return fail(error,
+                        "pointer aggregate OpAccessChain result storage "
+                        "class does not match the variable storage class");
+        // The result of OpAccessChain is a pointer (in the variable's
+        // Function/Private storage class) to the stored pointer type.
+        if (type_of(rt->elem) != leaf)
+            return fail(error,
+                        "pointer aggregate OpAccessChain result pointee "
+                        "type does not match the aggregate leaf");
+        if (!validate_pointer_value_type(cur_type_id,
+                                         "OpAccessChain pointer leaf", error))
+            return false;
+        Ptr np;
+        np.cur_type = cur_type_id;
+        np.ptr_storage_class = leaf->width;
+        np.ptr_pointee_type = leaf->elem;
+        np.space = Ptr::Space::Function;
+        np.pointer_leaf = true;
+        np.pa_storage = root.pa_storage;
+        if (dyn_expr.empty()) {
+            if (const_leaf >= root.pa_storage->leaves.size())
+                return fail(error,
+                            "pointer aggregate constant leaf index is out of "
+                            "range");
+            np.pa_leaf_index = static_cast<uint32_t>(const_leaf);
+        } else {
+            np.pa_index_expr =
+                const_leaf == 0
+                    ? dyn_expr
+                    : tmp_expr("add i64 " + dyn_expr + ", " +
+                               std::to_string(const_leaf));
+        }
+        ptrs_[ptr_id] = np;
         return true;
     }
 
@@ -7345,20 +8232,43 @@ private:
         if (pit == ptrs_.end())
             return fail(error, "access chain base is not a pointer");
         Ptr p = pit->second;
-        if (p.pointer_var)
+        if (p.pointer_aggregate) {
+            if (ptr_chain)
+                return fail(error,
+                            "OpPtrAccessChain on a pointer-aggregate "
+                            "variable is not supported");
+            return pointer_aggregate_access_chain(ins, p, error);
+        }
+        if (p.pointer_leaf) {
+            if (ins.args.size() == 3) {
+                ptrs_[ptr_id] = p;
+                return true;
+            }
+            return fail(error,
+                        "OpAccessChain cannot address a pointer-valued leaf "
+                        "directly; load the pointer value first");
+        }
+        if (p.pointer_var) {
+            if (ins.args.size() == 3) {
+                ptrs_[ptr_id] = p;
+                return true;
+            }
             return fail(error,
                         "OpAccessChain cannot address a pointer-valued "
                         "variable directly; load the pointer value first");
+        }
         if (ptr_chain) {
             if (p.space == Ptr::Space::Storage &&
                 p.storage == StorageStorageBuffer) {
                 if (!require_pointer_storage(StorageStorageBuffer,
                                              "OpPtrAccessChain", error))
                     return false;
+                p.variable_pointer = true;
             } else if (p.space == Ptr::Space::Shared) {
                 if (!require_pointer_storage(StorageWorkgroup,
                                              "OpPtrAccessChain", error))
                     return false;
+                p.variable_pointer = true;
             }
         }
         p.dyn.clear();
@@ -7739,6 +8649,16 @@ private:
         if (uses_logical_pointer_values_) {
             auto oit = ptr_origin_.find(ptr_id);
             p.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
+        }
+        if (p.variable_pointer) {
+            if (!validate_pointer_value_type(
+                    ins.args[0],
+                    ptr_chain ? "OpPtrAccessChain pointer"
+                              : "OpAccessChain pointer",
+                    error))
+                return false;
+            const Type* rt = type_of(ins.args[0]);
+            if (rt) p.storage = rt->width;
         }
         ptrs_[ptr_id] = p;
         return true;
@@ -9017,10 +9937,40 @@ private:
         Ptr p = pit->second;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "OpLoad has an unknown type");
+        if (p.pointer_aggregate)
+            return fail(error,
+                        "loading a whole pointer-containing aggregate "
+                        "variable is not supported; index its pointer leaves");
         if (rt->kind == Type::Pointer) {
             if (!validate_pointer_value_type(result_type,
                                              "OpLoad pointer value", error))
                 return false;
+            if (p.pointer_leaf) {
+                const Type* lpt = type_of(result_type);
+                if (!lpt || lpt->kind != Type::Pointer ||
+                    p.ptr_storage_class != lpt->width ||
+                    p.ptr_pointee_type != lpt->elem)
+                    return fail(error,
+                                "OpLoad pointer type does not match the "
+                                "pointer aggregate leaf type");
+                std::string addr, base, end, wg;
+                if (!load_pointer_leaf_components(
+                        p, &addr, &base, &end, &wg, error))
+                    return false;
+                Ptr np;
+                if (!pointer_from_components(result_type, addr, base, end, wg,
+                                              &np, error))
+                    return false;
+                ptrs_[result_id] = np;
+                if (lpt->width == StoragePhysicalStorageBuffer) {
+                    Emitted e;
+                    e.ty = "i64";
+                    e.uniform = false;
+                    e.text = addr;
+                    values_[result_id] = e;
+                }
+                return true;
+            }
             if (p.pointer_var) {
                 const Type* pv = type_of(p.cur_type);
                 if (!pv || pv->kind != Type::Pointer)
@@ -10005,6 +10955,25 @@ private:
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end()) return fail(error, "OpStore to non-pointer");
         Ptr p = pit->second;
+        if (p.pointer_aggregate)
+            return fail(error,
+                        "storing a whole pointer-containing aggregate "
+                        "variable is not supported; index its pointer leaves");
+        if (p.pointer_leaf) {
+            const Type* lpt = type_of(p.cur_type);
+            if (!lpt || lpt->kind != Type::Pointer)
+                return fail(error,
+                            "pointer aggregate leaf has a non-pointer type");
+            if (!validate_pointer_value_type(
+                    p.cur_type, "OpStore pointer aggregate leaf", error))
+                return false;
+            std::string addr, base, end, wg;
+            if (!pointer_value_components(value_id, p.cur_type, &addr, &base,
+                                          &end, &wg, error))
+                return false;
+            return store_pointer_leaf_components(p, addr, base, end, wg,
+                                                 error);
+        }
         if (p.pointer_var) {
             const Type* st = type_of(p.cur_type);
             if (!st || st->kind != Type::Pointer)
@@ -10017,47 +10986,7 @@ private:
             if (!pointer_value_components(value_id, p.cur_type, &addr, &base,
                                           &end, &wg, error))
                 return false;
-            if (p.ptr_storage_class == StorageStorageBuffer) {
-                if (p.pv_addr_slot.empty())
-                    return fail(error,
-                                "StorageBuffer pointer variable has no "
-                                "address slot");
-                emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
-                          ", align 8");
-                if (opts_.robust_buffer_access) {
-                    if (p.pv_base_slot.empty() || p.pv_end_slot.empty())
-                        return fail(error,
-                                    "StorageBuffer pointer variable is "
-                                    "missing its robust range slots");
-                    emit_line("store i64 " + base + ", ptr " + p.pv_base_slot +
-                              ", align 8");
-                    emit_line("store i64 " + end + ", ptr " + p.pv_end_slot +
-                              ", align 8");
-                }
-                return true;
-            }
-            if (p.ptr_storage_class == StorageWorkgroup) {
-                if (p.pv_wg_slot.empty())
-                    return fail(error,
-                                "Workgroup pointer variable has no offset "
-                                "slot");
-                emit_line("store i32 " + wg + ", ptr " + p.pv_wg_slot +
-                          ", align 4");
-                return true;
-            }
-            if (p.ptr_storage_class == StoragePhysicalStorageBuffer) {
-                if (p.pv_addr_slot.empty())
-                    return fail(error,
-                                "PhysicalStorageBuffer pointer variable has "
-                                "no address slot");
-                emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
-                          ", align 8");
-                return true;
-            }
-            return fail(error,
-                        "pointer variable storage class " +
-                            std::to_string(p.ptr_storage_class) +
-                            " is not supported");
+            return store_pointer_var_slots(p, addr, base, end, wg, error);
         }
         const Type* whole_st = type_of(p.cur_type);
         if (whole_st && whole_st->kind == Type::Array &&
@@ -12044,6 +12973,7 @@ private:
                     np.storage = StorageStorageBuffer;
                     np.cur_type = rt->elem;
                     np.pointer_value_ready = true;
+                    np.variable_pointer = true;
                     np.origin_var = rorigin;
                     np.val_addr = addr;
                     ptrs_[result_id] = np;
@@ -15424,6 +16354,59 @@ private:
         return true;
     }
 
+    // Materialise the pointer components returned by an inlined helper.
+    // The call's LLVM return value is unpacked according to the canonical
+    // pointer-return ABI in pointer_values.hpp.
+    bool bind_pointer_return_value(uint32_t result_type_id, uint32_t result_id,
+                                   const std::string& value_name,
+                                   std::string* error) {
+        PointerReturnAbi abi;
+        if (!pointer_return_abi_for(result_type_id, &abi, error))
+            return false;
+        const Type* pt = type_of(result_type_id);
+        if (!pt || pt->kind != Type::Pointer)
+            return fail(error, "pointer return has a non-pointer type");
+        Ptr p;
+        p.cur_type = pt->elem;
+        p.storage = pt->width;
+        p.pointer_value_ready = true;
+        p.variable_pointer = true;
+        if (pt->width == StorageStorageBuffer) {
+            p.space = Ptr::Space::Storage;
+            if (opts_.robust_buffer_access) {
+                p.val_addr = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                      value_name + ", 0");
+                p.val_base = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                      value_name + ", 1");
+                p.val_end = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                     value_name + ", 2");
+            } else {
+                p.val_addr = value_name;
+            }
+        } else if (pt->width == StorageWorkgroup) {
+            p.space = Ptr::Space::Shared;
+            p.val_wg = value_name;
+        } else if (pt->width == StoragePhysicalStorageBuffer) {
+            p.space = Ptr::Space::Physical;
+            p.val_addr = value_name;
+            p.llvm = tmp_expr("inttoptr i64 " + value_name + " to ptr");
+            uses_bda_ = true;
+            Emitted iv;
+            iv.ty = "i64";
+            iv.uniform = false;
+            iv.text = value_name;
+            values_[result_id] = iv;
+        } else {
+            return fail(error, "pointer return storage class " +
+                                   std::to_string(pt->width) +
+                                   " is not supported");
+        }
+        auto oit = ptr_origin_.find(result_id);
+        p.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
+        ptrs_[result_id] = p;
+        return true;
+    }
+
     // OpFunctionCall.  The callee stays a real LLVM function here; `opt`'s
     // AlwaysInliner expands every helper into @main before the AISA backend,
     // which has no call/return instruction.  Vectors and matrices cross the
@@ -15451,7 +16434,15 @@ private:
 
         const Type* ret = type_of(callee->return_type);
         std::string ret_sig;
-        if (!signature_type(ret, &ret_sig, error)) return false;
+        PointerReturnAbi ret_abi;
+        const bool ret_is_pointer = ret && ret->kind == Type::Pointer;
+        if (ret_is_pointer) {
+            if (!pointer_return_abi_for(callee->return_type, &ret_abi, error))
+                return false;
+            ret_sig = ret_abi.llvm_type;
+        } else if (!signature_type(ret, &ret_sig, error)) {
+            return false;
+        }
 
         std::string call = "call " + ret_sig + " @fn" +
                            std::to_string(callee->id) + "(";
@@ -15461,13 +16452,12 @@ private:
             call += typed_text;
             need_arg_comma = true;
         };
-        if (uses_helper_state_)
-            append_arg("ptr " + helper_state_ptr_);
         for (size_t i = 0; i < callee->param_ids.size(); ++i) {
             const uint32_t ptid = callee->param_types[i];
             const Type* pt = type_of(ptid);
             if (pt && pt->kind == Type::Pointer &&
-                pt->width != StorageFunction) {
+                pt->width != StorageFunction &&
+                pt->width != StoragePrivate) {
                 if (!validate_pointer_value_type(
                         ptid, "OpFunctionCall pointer argument", error))
                     return false;
@@ -15507,12 +16497,26 @@ private:
             }
             append_arg(sig + " " + text);
         }
+        if (uses_helper_state_)
+            append_arg("ptr " + helper_state_ptr_);
+        for (uint32_t id : shared_priv_ids_) {
+            auto pit = ptrs_.find(id);
+            if (pit == ptrs_.end() || pit->second.llvm.empty())
+                return fail(error,
+                            "shared Private variable '" +
+                                std::to_string(id) +
+                                "' has no storage pointer");
+            append_arg("ptr " + pit->second.llvm);
+        }
         call += ")";
         if (ret->kind == Type::Void) {
             emit_line(call);
             return true;
         }
         const std::string res = tmp_expr(call);
+        if (ret_is_pointer)
+            return bind_pointer_return_value(result_type, result_id, res,
+                                             error);
         Emitted out;
         if (ret->kind == Type::Vector || ret->kind == Type::Matrix) {
             const Type* st = scalar_of(ret);
@@ -16893,7 +17897,9 @@ private:
             values_[result_id] = e;
             return true;
         }
-        // OpPtrDiff: element-granularity signed/unsigned difference.
+        // OpPtrDiff: element-granularity signed difference, independent of
+        // the signedness of the result type (SPIR-V 1.4 OpPtrDiff: the result
+        // is the low N bits of the signed element count).
         if (rt->kind != Type::Int || (rt->width != 32 && rt->width != 64))
             return fail(error,
                         "OpPtrDiff result must be a 32/64-bit integer");
@@ -16902,11 +17908,9 @@ private:
             return fail(error,
                         "OpPtrDiff pointee type has unknown size");
         std::string val = tmp_expr("sub i64 " + a + ", " + b);
-        if (size > 1) {
-            const char* divop = rt->is_signed ? "sdiv" : "udiv";
-            val = tmp_expr(std::string(divop) + " i64 " + val + ", " +
+        if (size > 1)
+            val = tmp_expr("sdiv i64 " + val + ", " +
                            std::to_string(size));
-        }
         Emitted e;
         e.ty = rt->width == 64 ? "i64" : "i32";
         if (rt->width == 32)
@@ -17098,6 +18102,9 @@ private:
                             ptrs_[src] = sp;
                             np = sp;
                         }
+                        if (crt->width == StorageStorageBuffer ||
+                            crt->width == StorageWorkgroup)
+                            np.variable_pointer = true;
                         np.cur_type = crt->elem;
                     }
                     auto oit = ptr_origin_.find(ins.args[1]);
@@ -17575,6 +18582,7 @@ private:
                     Ptr np;
                     np.cur_type = t->elem;
                     np.pointer_value_ready = true;
+                    np.variable_pointer = true;
                     np.origin_var = phi_origin;
                     if (sc == StorageStorageBuffer) {
                         np.space = Ptr::Space::Storage;
@@ -17726,6 +18734,28 @@ private:
                 const Type* rt = type_of(cur->return_type);
                 if (!rt || rt->kind == Type::Void)
                     return fail(error, "OpReturnValue in a void function");
+                if (rt->kind == Type::Pointer) {
+                    PointerReturnAbi abi;
+                    if (!pointer_return_abi_for(cur->return_type, &abi,
+                                                error))
+                        return false;
+                    std::string addr, base, end, wg;
+                    if (!pointer_value_components(ins.args[0],
+                                                  cur->return_type, &addr,
+                                                  &base, &end, &wg, error))
+                        return false;
+                    if (rt->width == StorageStorageBuffer &&
+                        opts_.robust_buffer_access &&
+                        (base.empty() || end.empty()))
+                        return fail(error,
+                                    "StorageBuffer pointer return is missing "
+                                    "its robust range window");
+                    const std::string packed = pack_pointer_return_value(
+                        abi, addr, base, end, wg, error);
+                    if (packed.empty()) return false;
+                    emit_line("ret " + abi.llvm_type + " " + packed);
+                    return true;
+                }
                 Emitted v;
                 if (!operand(ins.args[0], &v, error)) return false;
                 std::string text;
@@ -17888,6 +18918,9 @@ private:
     bool has_discard_ = false;
     bool uses_helper_state_ = false;
     bool may_demote_ = false;
+    // Module-scope Private scalar variables shared with helper functions via
+    // hidden pointer parameters (LLVM helpers are inlined after verification).
+    std::vector<uint32_t> shared_priv_ids_;
     bool workgroup_zero_init_ = false;
     std::string helper_state_ptr_;
     uint32_t guard_counter_ = 0;

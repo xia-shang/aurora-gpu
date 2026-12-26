@@ -1,0 +1,26 @@
+; Negative: Workgroup pointer comparison requires OpCapability
+; VariablePointers, not VariablePointersStorageBuffer alone.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Arr ArrayStride 4
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+     %uint_2 = OpConstant %uint 2
+        %Arr = OpTypeArray %uint %uint_2
+  %ptrWG_Arr = OpTypePointer Workgroup %Arr
+  %ptrWG_uint = OpTypePointer Workgroup %uint
+     %fnvoid = OpTypeFunction %void
+         %wg = OpVariable %ptrWG_Arr Workgroup
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+         %p0 = OpAccessChain %ptrWG_uint %wg %int_0
+         %p1 = OpAccessChain %ptrWG_uint %wg %int_0
+          %c = OpPtrEqual %bool %p0 %p1
+               OpReturn
+               OpFunctionEnd

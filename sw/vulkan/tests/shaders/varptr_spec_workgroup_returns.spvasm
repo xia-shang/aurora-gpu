@@ -1,0 +1,106 @@
+; Positive: Workgroup pointer-valued helper return, Function pointer variable
+; initialized from a module Workgroup variable, OpPtrAccessChain and local
+; pointer variable store/load/select/phi.
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr32 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_3 = OpConstant %uint 3
+      %uint_4 = OpConstant %uint 4
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %uint_32 = OpConstant %uint 32
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr32 = OpTypeArray %uint %uint_32
+        %Out = OpTypeStruct %Arr32
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+    %ptrWG_Arr16 = OpTypePointer Workgroup %Arr16
+   %ptrWG_uint = OpTypePointer Workgroup %uint
+ %ptrFN_arrptr = OpTypePointer Function %ptrWG_Arr16
+   %ptrFN_ptrWG = OpTypePointer Function %ptrWG_uint
+    %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr32 = OpTypePointer StorageBuffer %Arr32
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+ %fn_ptrWG = OpTypeFunction %ptrWG_uint %bool %ptrWG_uint %ptrWG_uint
+     %fnvoid = OpTypeFunction %void
+       %gid = OpVariable %ptrIN_v3uint Input
+        %wg = OpVariable %ptrWG_Arr16 Workgroup
+       %out = OpVariable %ptrSB_Out StorageBuffer
+    %fn_choose = OpFunction %ptrWG_uint None %fn_ptrWG
+      %c_param = OpFunctionParameter %bool
+      %a_param = OpFunctionParameter %ptrWG_uint
+      %b_param = OpFunctionParameter %ptrWG_uint
+     %ce_label = OpLabel
+      %selected = OpSelect %ptrWG_uint %c_param %a_param %b_param
+               OpReturnValue %selected
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+ %wg_ptr_var = OpVariable %ptrFN_arrptr Function %wg
+        %xid = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %xid 0
+      %lane8 = OpIAdd %uint %lane %uint_8
+   %wg_arr = OpLoad %ptrWG_Arr16 %wg_ptr_var
+         %p0 = OpAccessChain %ptrWG_uint %wg_arr %lane
+         %p1 = OpAccessChain %ptrWG_uint %wg_arr %lane8
+       %init0 = OpIAdd %uint %lane %uint_1
+       %init1 = OpIAdd %uint %lane8 %uint_1
+               OpStore %p0 %init0
+               OpStore %p1 %init1
+               OpControlBarrier %uint_2 %uint_2 %uint_0
+       %pv = OpVariable %ptrFN_ptrWG Function
+               OpStore %pv %p0
+        %q0 = OpLoad %ptrWG_uint %pv
+       %vq0 = OpLoad %uint %q0
+        %band = OpBitwiseAnd %uint %lane %uint_1
+         %odd = OpINotEqual %bool %band %uint_0
+        %sel = OpFunctionCall %ptrWG_uint %fn_choose %odd %p1 %p0
+       %vsel = OpLoad %uint %sel
+       %pnext = OpPtrAccessChain %ptrWG_uint %p0 %int_1
+      %vnext = OpLoad %uint %pnext
+     %lane4 = OpIMul %uint %lane %uint_4
+     %oarr = OpAccessChain %ptrOut_Arr32 %out %int_0
+        %o0 = OpAccessChain %ptrSB_uint %oarr %lane4
+               OpStore %o0 %vsel
+      %ind1 = OpIAdd %uint %lane4 %uint_1
+        %o1 = OpAccessChain %ptrSB_uint %oarr %ind1
+               OpStore %o1 %vnext
+      %ind2 = OpIAdd %uint %lane4 %uint_2
+        %o2 = OpAccessChain %ptrSB_uint %oarr %ind2
+               OpStore %o2 %vq0
+               OpBranch %header
+     %header = OpLabel
+        %cur = OpPhi %ptrWG_uint %p0 %entry %next %cont
+          %i = OpPhi %int %int_0 %entry %i2 %cont
+        %val = OpLoad %uint %cur
+      %cmp = OpSLessThan %bool %i %int_1
+               OpLoopMerge %exit %cont None
+               OpBranchConditional %cmp %cont %exit
+       %cont = OpLabel
+      %first = OpIEqual %bool %i %int_0
+       %next = OpSelect %ptrWG_uint %first %p1 %p0
+         %i2 = OpIAdd %int %i %int_1
+               OpBranch %header
+       %exit = OpLabel
+      %ind3 = OpIAdd %uint %lane4 %uint_3
+        %o3 = OpAccessChain %ptrSB_uint %oarr %ind3
+               OpStore %o3 %val
+               OpReturn
+               OpFunctionEnd

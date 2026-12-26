@@ -1,0 +1,97 @@
+; Positive: Function array-of-pointers variable (constant and dynamic leaf
+; access) and Private struct-of-pointers variable; pointer values stored,
+; loaded and dereferenced through scalarised aggregate slots.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %Arr16 ArrayStride 4
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr32 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_4 = OpConstant %uint 4
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %uint_32 = OpConstant %uint 32
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr32 = OpTypeArray %uint %uint_32
+       %Data = OpTypeStruct %Arr16
+        %Out = OpTypeStruct %Arr32
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+     %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrSB_Arr16 = OpTypePointer StorageBuffer %Arr16
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+    %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr32 = OpTypePointer StorageBuffer %Arr32
+     %Arr2Ptr = OpTypeArray %ptrSB_uint %uint_2
+   %StructPtr = OpTypeStruct %ptrSB_uint %ptrSB_uint
+  %ptrFN_Arr2 = OpTypePointer Function %Arr2Ptr
+ %ptrPR_Struct = OpTypePointer Private %StructPtr
+ %ptrFN_ptrSB = OpTypePointer Function %ptrSB_uint
+ %ptrPR_ptrSB = OpTypePointer Private %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+       %gid = OpVariable %ptrIN_v3uint Input
+      %data = OpVariable %ptrSB_Data StorageBuffer
+       %out = OpVariable %ptrSB_Out StorageBuffer
+ %priv_struct = OpVariable %ptrPR_Struct Private
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+        %xid = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %xid 0
+      %lane8 = OpIAdd %uint %lane %uint_8
+     %darr_a = OpAccessChain %ptrSB_Arr16 %data %int_0
+         %pa = OpAccessChain %ptrSB_uint %darr_a %lane
+         %pb = OpAccessChain %ptrSB_uint %darr_a %lane8
+     %arrvar = OpVariable %ptrFN_Arr2 Function
+        %idx = OpBitwiseAnd %uint %lane %uint_1
+      %dyn_p = OpAccessChain %ptrFN_ptrSB %arrvar %idx
+               OpStore %dyn_p %pa
+       %vload = OpLoad %ptrSB_uint %dyn_p
+     %vload_val = OpLoad %uint %vload
+       %slot1 = OpAccessChain %ptrFN_ptrSB %arrvar %int_1
+               OpStore %slot1 %pb
+        %lp1 = OpLoad %ptrSB_uint %slot1
+       %v1_val = OpLoad %uint %lp1
+        %rm0p = OpAccessChain %ptrPR_ptrSB %priv_struct %int_0
+               OpStore %rm0p %pa
+        %rm1p = OpAccessChain %ptrPR_ptrSB %priv_struct %int_1
+               OpStore %rm1p %pb
+         %rm0 = OpLoad %ptrSB_uint %rm0p
+         %rm1 = OpLoad %ptrSB_uint %rm1p
+      %vrm0_val = OpLoad %uint %rm0
+      %vrm1_val = OpLoad %uint %rm1
+        %oarr = OpAccessChain %ptrOut_Arr32 %out %int_0
+      %lane4 = OpIMul %uint %lane %uint_4
+         %o0 = OpAccessChain %ptrSB_uint %oarr %lane4
+               OpStore %o0 %vload_val
+       %i1 = OpIAdd %uint %lane4 %uint_1
+         %o1 = OpAccessChain %ptrSB_uint %oarr %i1
+               OpStore %o1 %v1_val
+       %i2 = OpIAdd %uint %lane4 %uint_2
+         %o2 = OpAccessChain %ptrSB_uint %oarr %i2
+               OpStore %o2 %vrm0_val
+       %i3 = OpIAdd %uint %lane4 %uint_4
+       %i4 = OpIAdd %uint %lane4 %uint_1
+       %i4b = OpIAdd %uint %i4 %uint_2
+         %o3 = OpAccessChain %ptrSB_uint %oarr %i4b
+               OpStore %o3 %vrm1_val
+               OpReturn
+               OpFunctionEnd

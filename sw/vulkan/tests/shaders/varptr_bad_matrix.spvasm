@@ -1,0 +1,22 @@
+; Negative: a variable pointer must not point to an object that contains an
+; OpTypeMatrix (SPV_KHR_variable_pointers restriction); reject loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+      %float = OpTypeFloat 32
+       %vec4 = OpTypeVector %float 4
+      %mat2 = OpTypeMatrix %vec4 2
+    %mat2x2 = OpTypeMatrix %vec4 2
+      %wrapS = OpTypeStruct %mat2x2
+      %ptrSB = OpTypePointer StorageBuffer %wrapS
+  %ptrPR_ptr = OpTypePointer Private %ptrSB
+     %fnvoid = OpTypeFunction %void
+          %pv = OpVariable %ptrPR_ptr Private
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

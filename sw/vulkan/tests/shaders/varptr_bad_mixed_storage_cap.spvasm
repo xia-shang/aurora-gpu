@@ -1,0 +1,32 @@
+; Negative: with only VariablePointersStorageBuffer, selecting StorageBuffer
+; pointer values from two different buffers requires full VariablePointers.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Blk Block
+               OpMemberDecorate %Blk 0 Offset 0
+               OpDecorate %data0 DescriptorSet 0
+               OpDecorate %data0 Binding 0
+               OpDecorate %data1 DescriptorSet 0
+               OpDecorate %data1 Binding 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+       %bool = OpTypeBool
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+    %true_b = OpConstantTrue %bool
+        %Blk = OpTypeStruct %uint
+   %ptrSB_Blk = OpTypePointer StorageBuffer %Blk
+  %ptrSB_uint = OpTypePointer StorageBuffer %uint
+     %fnvoid = OpTypeFunction %void
+      %data0 = OpVariable %ptrSB_Blk StorageBuffer
+      %data1 = OpVariable %ptrSB_Blk StorageBuffer
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+         %p0 = OpAccessChain %ptrSB_uint %data0 %int_0
+         %p1 = OpAccessChain %ptrSB_uint %data1 %int_0
+        %sel = OpSelect %ptrSB_uint %true_b %p0 %p1
+               OpReturn
+               OpFunctionEnd

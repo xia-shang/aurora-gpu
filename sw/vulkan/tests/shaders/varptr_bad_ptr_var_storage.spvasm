@@ -1,0 +1,17 @@
+; Negative: pointer-valued variables must use Function or Private storage;
+; a Workgroup variable holding a pointer value is rejected loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+  %ptrSB_uint = OpTypePointer StorageBuffer %uint
+ %ptrWG_ptrSB = OpTypePointer Workgroup %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+         %pv = OpVariable %ptrWG_ptrSB Workgroup
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

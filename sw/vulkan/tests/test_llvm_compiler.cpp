@@ -7966,9 +7966,11 @@ void test_texel_buffers() {
                 "RGBA8/RGBA16F lowering ok\n");
 }
 
-// Bounded VK_KHR_variable_pointers compiler coverage: positive lowerings
-// (StorageBuffer/Workgroup pointer variables, select/copy/phi/function params,
-// guarded LDG/STG/LDS/STS/ATOMS) and the loud negative matrix.
+// VK_KHR_variable_pointers compiler coverage: positive lowerings (StorageBuffer/
+// Workgroup pointer variables, select/copy/phi/function params/returns, null
+// select, pointer comparisons, descriptor-array pointer windows, aggregate
+// pointer variables, Private pointer params, guarded LDG/STG/LDS/STS/ATOMS)
+// and the loud negative matrix.
 void test_variable_pointers_llvm() {
     aurora::CompileOptions robust;
     robust.robust_buffer_access = true;
@@ -8075,6 +8077,65 @@ void test_variable_pointers_llvm() {
                   "Workgroup pointer values carry shared-memory offsets");
         }
     }
+    // Spec-completeness pointers: pointer-valued helper returns, pointer
+    // variable initializers from module globals, null select, pointer
+    // comparison/difference, descriptor-array pointer values and
+    // Function/Private aggregate variables containing pointer leaves.
+    struct Positive {
+        const char* file;
+        bool storage_vp;
+        bool full_vp;
+        bool workgroup_mem;
+        bool loads;
+    };
+    const Positive vp_pos[] = {
+        {"varptr_spec_returns.spv", true, false, false, true},
+        {"varptr_spec_returns_array.spv", true, false, false, true},
+        {"varptr_spec_private_param.spv", false, false, false, false},
+        {"varptr_spec_workgroup_returns.spv", true, true, true, false},
+        {"varptr_spec_desc_array.spv", true, true, false, true},
+        {"varptr_spec_compare.spv", true, true, false, false},
+        {"varptr_spec_agg_ptr.spv", true, false, false, true},
+    };
+    for (const Positive& pos : vp_pos) {
+        const std::vector<uint8_t> blob = read_file(shader(pos.file));
+        CHECK(!blob.empty(), (std::string(pos.file) + " present").c_str());
+        if (blob.empty()) continue;
+        aurora::LlvmCompileResult wide =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), robust);
+        aurora::CompileOptions narrow = robust;
+        narrow.narrow_addresses = true;
+        aurora::LlvmCompileResult rtl =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), narrow);
+        CHECK(wide.result.ok,
+              (std::string(pos.file) + ": " + wide.result.error).c_str());
+        CHECK(rtl.result.ok,
+              (std::string(pos.file) + " narrow: " + rtl.result.error)
+                  .c_str());
+        if (!wide.result.ok) continue;
+        CHECK(wide.result.uses_variable_pointers_storage_buffer ==
+                  pos.storage_vp,
+              (std::string(pos.file) +
+               " records StorageBuffer variable pointers requirement")
+                  .c_str());
+        CHECK(wide.result.uses_variable_pointers == pos.full_vp,
+              (std::string(pos.file) + " full variablePointers requirement")
+                  .c_str());
+        if (pos.workgroup_mem)
+            CHECK(wide.result.listing.find("LDS") != std::string::npos &&
+                      wide.result.listing.find("STS") != std::string::npos &&
+                      wide.result.listing.find("BAR.SYNC") !=
+                          std::string::npos,
+                  "workgroup pointer returns/compare lower to LDS/STS/BAR");
+        if (pos.loads)
+            CHECK(wide.result.listing.find("LDG.U32") != std::string::npos,
+                  (std::string(pos.file) + " lowers to LDG")
+                      .c_str());
+        CHECK(wide.result.listing.find("STG.U32") != std::string::npos,
+              (std::string(pos.file) + " lowers to STG").c_str());
+        CHECK(wide.spirv_ir.find("inttoptr") == std::string::npos,
+              "logical pointer spec kernels do not use BDA inttoptr");
+    }
     const std::vector<uint8_t> bda_ops =
         read_file(shader("bda_ptr_ops.spv"));
     if (!bda_ops.empty()) {
@@ -8099,10 +8160,21 @@ void test_variable_pointers_llvm() {
          "Workgroup pointer value but OpCapability VariablePointers"},
         {"varptr_bad_storage_class.spv", "unsupported pointer storage class"},
         {"varptr_bad_return.spv",
-         "returning a pointer value is not supported"},
+         "Function-storage pointer value is not supported"},
         {"varptr_bad_graphics.spv", "supported only in GLCompute shaders"},
         {"varptr_bad_ptr_convert.spv",
          "logical pointer value is not supported"},
+        {"varptr_bad_matrix.spv", "containing an OpTypeMatrix"},
+        {"varptr_bad_block_array.spv", "array of Block/BufferBlock"},
+        {"varptr_bad_mixed_storage_cap.spv",
+         "different buffers requires OpCapability VariablePointers"},
+        {"varptr_bad_arraylength_varptr.spv",
+         "OpArrayLength must not take a variable pointer"},
+        {"varptr_bad_workgroup_compare_cap.spv",
+         "requires OpCapability VariablePointers"},
+        {"varptr_bad_ptr_var_storage.spv",
+         "must use Function or Private storage class"},
+        {"varptr_bad_matrix_ptrchain.spv", "pointer to a matrix"},
     };
     for (const Neg& n : negs) {
         const std::vector<uint8_t> blob = read_file(shader(n.file));

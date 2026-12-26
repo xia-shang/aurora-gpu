@@ -44,6 +44,7 @@ cc_library(
     srcs = [
         "llvm/compile_llvm.cpp",
         "llvm/llvm_ir_to_aisa.cpp",
+        "llvm/pointer_values.cpp",
         "llvm/spirv_to_llvm.cpp",
         "llvm/llvm_toolchain.cpp",
     ],
@@ -51,6 +52,7 @@ cc_library(
         "include/aurora/compiler.hpp",
         "include/aurora/compiler_llvm.hpp",
         "llvm/llvm_backend.hpp",
+        "llvm/pointer_values.hpp",
     ],
     copts = _WARN_COPTS,
     includes = ["include"],

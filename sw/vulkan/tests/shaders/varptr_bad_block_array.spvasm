@@ -1,0 +1,23 @@
+; Negative: a variable pointer must not point to an array of Block-decorated
+; structures (SPV_KHR_variable_pointers restriction); reject loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Blk Block
+               OpMemberDecorate %Blk 0 Offset 0
+               OpDecorate %ArrBlk ArrayStride 4
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+     %uint_2 = OpConstant %uint 2
+        %Blk = OpTypeStruct %uint
+     %ArrBlk = OpTypeArray %Blk %uint_2
+      %ptrSB = OpTypePointer StorageBuffer %ArrBlk
+  %ptrPR_ptr = OpTypePointer Private %ptrSB
+     %fnvoid = OpTypeFunction %void
+          %pv = OpVariable %ptrPR_ptr Private
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd

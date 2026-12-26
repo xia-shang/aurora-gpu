@@ -21,7 +21,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-DUMP_BYTES = 96 + 96 + 96 + 32
+DUMP_BYTES = 96 + 96 + 96 + 32 + 192 + 192 + 4 + 128 + 64 + 320 + 192
 
 
 def skip(message: str) -> "None":
@@ -96,6 +96,19 @@ def main() -> int:
             "VariablePointers guarded: robust LDG/STG window exact",
             "VariablePointers workgroup: pointer variables/select/copy/phi/"
             "barrier/atomics exact",
+            "VariablePointers spec returns: pointer return/null/select exact",
+            "VariablePointers spec array returns: pointer-to-array return/"
+            "private init exact",
+            "VariablePointers spec private param: Private pointer "
+            "parameter/shared global exact",
+            "VariablePointers spec workgroup returns: workgroup pointer "
+            "return/init/phi/ptrchain exact",
+            "VariablePointers spec descriptor array: per-element pointer "
+            "robust window exact",
+            "VariablePointers spec compare: OpPtrEqual/NotEqual/Diff "
+            "storage+workgroup exact",
+            "VariablePointers spec aggregate pointers: array/struct pointer "
+            "variables exact",
             "VariablePointers negatives: compiler/class/capability gating "
             "rejected",
         ):
@@ -104,9 +117,9 @@ def main() -> int:
     cycles = re.findall(
         r"aurora-sim: kernel '[^']*': (\d+) workgroup\(s\) x (\d+) thread\(s\), "
         r"cycles=(\d+)", rtl_log)
-    if len(cycles) < 4:
+    if len(cycles) < 11:
         failures.append(
-            f"RTL run dispatched only {len(cycles)} of 4 positive "
+            f"RTL run dispatched only {len(cycles)} of 11 positive "
             "variable-pointer kernels")
     else:
         print("info: RTL variable-pointer dispatches: " + ", ".join(

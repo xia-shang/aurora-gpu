@@ -1,0 +1,35 @@
+; Negative: OpPtrAccessChain producing a pointer to a matrix violates the
+; variable-pointer matrix restriction and is rejected loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpMemberDecorate %Data 0 ColMajor
+               OpMemberDecorate %Data 0 MatrixStride 16
+               OpDecorate %ArrMat ArrayStride 32
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+      %uint_2 = OpConstant %uint 2
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+      %float = OpTypeFloat 32
+       %vec4 = OpTypeVector %float 4
+       %mat2 = OpTypeMatrix %vec4 2
+     %ArrMat = OpTypeArray %mat2 %uint_2
+       %Data = OpTypeStruct %ArrMat
+   %ptrSB_Data = OpTypePointer StorageBuffer %Data
+  %ptrSB_ArrMat = OpTypePointer StorageBuffer %ArrMat
+   %ptrSB_mat = OpTypePointer StorageBuffer %mat2
+     %fnvoid = OpTypeFunction %void
+       %data = OpVariable %ptrSB_Data StorageBuffer
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+       %arrp = OpAccessChain %ptrSB_ArrMat %data %int_0
+         %mp = OpPtrAccessChain %ptrSB_mat %arrp %int_0
+               OpReturn
+               OpFunctionEnd

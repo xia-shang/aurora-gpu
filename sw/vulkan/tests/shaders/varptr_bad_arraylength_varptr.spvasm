@@ -1,0 +1,24 @@
+; Negative: a variable pointer must not be an operand to OpArrayLength.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %rt ArrayStride 4
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+     %uint_0 = OpConstant %uint 0
+         %rt = OpTypeRuntimeArray %uint
+       %Data = OpTypeStruct %rt
+   %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrFN_ptr = OpTypePointer Function %ptrSB_Data
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+         %pv = OpVariable %ptrFN_ptr Function
+          %p = OpLoad %ptrSB_Data %pv
+        %len = OpArrayLength %uint %p 0
+               OpReturn
+               OpFunctionEnd

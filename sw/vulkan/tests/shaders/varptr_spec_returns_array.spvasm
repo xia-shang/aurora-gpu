@@ -1,0 +1,78 @@
+; Positive: pointer-to-array helper return and Private pointer variable
+; initialized from a module StorageBuffer variable.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpMemberDecorate %Data 1 Offset 64
+               OpDecorate %Arr16 ArrayStride 4
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+       %Data = OpTypeStruct %Arr16 %Arr16
+        %Out = OpTypeStruct %Arr16
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+     %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrSB_Arr16 = OpTypePointer StorageBuffer %Arr16
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+    %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr16 = OpTypePointer StorageBuffer %Arr16
+%ptrPR_ptrSB_Data = OpTypePointer Private %ptrSB_Data
+       %gid = OpVariable %ptrIN_v3uint Input
+      %data = OpVariable %ptrSB_Data StorageBuffer
+       %out = OpVariable %ptrSB_Out StorageBuffer
+  %init_data = OpVariable %ptrPR_ptrSB_Data Private %data
+%fn_choose_arr = OpTypeFunction %ptrSB_Arr16 %bool %ptrSB_Arr16 %ptrSB_Arr16
+     %fnvoid = OpTypeFunction %void
+%choose_arr = OpFunction %ptrSB_Arr16 None %fn_choose_arr
+   %c_sel_a = OpFunctionParameter %bool
+   %x_ptr_a = OpFunctionParameter %ptrSB_Arr16
+   %y_ptr_a = OpFunctionParameter %ptrSB_Arr16
+  %a_entry = OpLabel
+   %r_ptr_a = OpSelect %ptrSB_Arr16 %c_sel_a %x_ptr_a %y_ptr_a
+               OpReturnValue %r_ptr_a
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+        %xid = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %xid 0
+      %lane2 = OpIMul %uint %lane %uint_2
+      %oarr = OpAccessChain %ptrOut_Arr16 %out %int_0
+       %band = OpBitwiseAnd %uint %lane %uint_1
+        %odd = OpINotEqual %bool %band %uint_0
+      %arr_a = OpAccessChain %ptrSB_Arr16 %data %int_0
+      %arr_b = OpAccessChain %ptrSB_Arr16 %data %int_1
+   %sel_arr = OpFunctionCall %ptrSB_Arr16 %choose_arr %odd %arr_b %arr_a
+ %chosen_el = OpAccessChain %ptrSB_uint %sel_arr %lane
+  %vchosen = OpLoad %uint %chosen_el
+         %o0 = OpAccessChain %ptrSB_uint %oarr %lane2
+               OpStore %o0 %vchosen
+  %init_dp = OpLoad %ptrSB_Data %init_data
+   %init_ab = OpAccessChain %ptrSB_Arr16 %init_dp %int_1
+    %init_p = OpAccessChain %ptrSB_uint %init_ab %lane
+       %vnul = OpLoad %uint %init_p
+      %off1 = OpIAdd %uint %lane2 %uint_1
+        %o1 = OpAccessChain %ptrSB_uint %oarr %off1
+               OpStore %o1 %vnul
+               OpReturn
+               OpFunctionEnd

@@ -12,10 +12,19 @@
 //     pointer values, OpSelect, OpCopyObject, direct pointer function
 //     parameters, atomics and guarded LDG/STG including an out-of-range
 //     descriptor window;
-//   * Workgroup pointer variables, select/copy/pointer loop phi, direct
-//     pointer function parameters, LDS/STS/ATOMS and Workgroup barriers;
+//   * pointer-valued helper returns (scalar/array), Private pointer variable
+//     initializers from module globals, null select, OpPtrAccessChain,
+//     OpPtrEqual/OpPtrNotEqual/OpPtrDiff, descriptor-array pointer windows,
+//     Function/Private array/struct-of-pointer variables and Private pointer
+//     parameters;
+//   * Workgroup pointer variables, select/copy/pointer loop phi, pointer
+//     helper returns, direct pointer function parameters, LDS/STS/ATOMS,
+//     Workgroup barriers and comparisons;
 //   * compiler/SPIR-V negative shaders (missing capability, wrong capability,
-//     unsupported pointer storage class, pointer return);
+//     unsupported pointer storage class, Function pointer return, matrix /
+//     block-array targets, mixed-buffer select with storage-only capability,
+//     OpArrayLength on a variable pointer, unsupported pointer variable
+//     storage and Workgroup comparison capability);
 //   * an address-free byte dump (AURORA_VP_DUMP) for RefBackend-vs-RTL
 //     differential comparison.
 #include <vulkan/vulkan.h>
@@ -236,13 +245,17 @@ void destroy_state(Ctx& ctx, PipelineState* s) {
 VkResult create_compute_pipeline_raw(
     Ctx& ctx, const std::vector<uint8_t>& spv, uint32_t binding_count,
     VkDescriptorSetLayout* out_sl, VkPipelineLayout* out_pl,
-    VkPipeline* out_pipe) {
+    VkPipeline* out_pipe,
+    const std::vector<uint32_t>* binding_counts = nullptr) {
     if (spv.empty()) return VK_ERROR_INITIALIZATION_FAILED;
     VkDescriptorSetLayoutBinding binds[4]{};
     for (uint32_t i = 0; i < binding_count; ++i) {
         binds[i].binding = i;
         binds[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        binds[i].descriptorCount = 1;
+        binds[i].descriptorCount =
+            binding_counts && i < binding_counts->size()
+                ? (*binding_counts)[i]
+                : 1;
         binds[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     }
     VkDescriptorSetLayoutCreateInfo sli{};
@@ -279,18 +292,25 @@ VkResult create_compute_pipeline_raw(
 }
 
 bool setup_pipeline(Ctx& ctx, const std::vector<uint8_t>& spv,
-                    uint32_t binding_count, PipelineState* s) {
+                    uint32_t binding_count, PipelineState* s,
+                    const std::vector<uint32_t>* binding_counts = nullptr) {
     VkResult r = create_compute_pipeline_raw(
-        ctx, spv, binding_count, &s->set_layout, &s->layout, &s->pipeline);
+        ctx, spv, binding_count, &s->set_layout, &s->layout, &s->pipeline,
+        binding_counts);
     if (r != VK_SUCCESS) {
         std::fprintf(stderr, "FAIL: variable pointer pipeline rejected (%d)\n",
                      static_cast<int>(r));
         ++g_failures;
         return false;
     }
+    uint32_t pool_count = 0;
+    for (uint32_t i = 0; i < binding_count; ++i)
+        pool_count += binding_counts && i < binding_counts->size()
+                          ? (*binding_counts)[i]
+                          : 1u;
     VkDescriptorPoolSize ps{};
     ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    ps.descriptorCount = binding_count;
+    ps.descriptorCount = pool_count;
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     pi.maxSets = 1;
@@ -508,7 +528,14 @@ bool test_features(Ctx& ctx) {
                              "varptr_bad_workgroup_cap.spv",
                              "varptr_bad_storage_class.spv",
                              "varptr_bad_return.spv",
-                             "varptr_bad_ptr_convert.spv"}) {
+                             "varptr_bad_ptr_convert.spv",
+                             "varptr_bad_matrix.spv",
+                             "varptr_bad_block_array.spv",
+                             "varptr_bad_mixed_storage_cap.spv",
+                             "varptr_bad_arraylength_varptr.spv",
+                             "varptr_bad_workgroup_compare_cap.spv",
+                             "varptr_bad_ptr_var_storage.spv",
+                             "varptr_bad_matrix_ptrchain.spv"}) {
         const std::vector<uint8_t> spv =
             read_file(std::string(AURORA_SPV_DIR) + "/" + name);
         EXPECT(!spv.empty(), (std::string("present: ") + name).c_str());
@@ -725,6 +752,339 @@ bool test_workgroup(Ctx& ctx) {
     return ok;
 }
 
+bool test_spec_returns(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/varptr_spec_returns.spv");
+    EXPECT(!spv.empty(), "varptr_spec_returns.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 128, &data) && make_buffer(ctx, 192, &out);
+    if (ok) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            put_u32(data.mapped, 4 * i, 100u + i);
+            put_u32(data.mapped, 64 + 4 * i, 200u + i);
+        }
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const bool odd = (lane & 1u) != 0;
+            const uint32_t want[2] = {odd ? 108u + lane : 100u + lane,
+                                      100u + lane};
+            for (uint32_t k = 0; k < 2; ++k)
+                if (get_u32(out.mapped, 4 * (lane * 2 + k)) != want[k])
+                    match = false;
+        }
+        EXPECT(match, "VariablePointers pointer return/null select exact");
+        if (match) {
+            const uint8_t* dp = static_cast<const uint8_t*>(data.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), dp, dp + 128);
+            g_dump.insert(g_dump.end(), op, op + 64);
+            std::printf("VariablePointers spec returns: pointer return/null/"
+                        "select exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_returns_array(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_returns_array.spv");
+    EXPECT(!spv.empty(), "varptr_spec_returns_array.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 128, &data) && make_buffer(ctx, 96, &out);
+    if (ok) {
+        for (uint32_t i = 0; i < 16; ++i) {
+            put_u32(data.mapped, 4 * i, 100u + i);
+            put_u32(data.mapped, 64 + 4 * i, 200u + i);
+        }
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const bool odd = (lane & 1u) != 0;
+            const uint32_t want[2] = {odd ? 200u + lane : 100u + lane,
+                                      200u + lane};
+            for (uint32_t k = 0; k < 2; ++k)
+                if (get_u32(out.mapped, 4 * (lane * 2 + k)) != want[k])
+                    match = false;
+        }
+        EXPECT(match,
+               "VariablePointers array pointer return/private init exact");
+        if (match) {
+            const uint8_t* dp = static_cast<const uint8_t*>(data.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), dp, dp + 128);
+            g_dump.insert(g_dump.end(), op, op + 64);
+            std::printf("VariablePointers spec array returns: pointer-to-"
+                        "array return/private init exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_private_param(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_private_param.spv");
+    EXPECT(!spv.empty(), "varptr_spec_private_param.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer out{};
+    bool ok = setup_pipeline(ctx, spv, 1, &s) &&
+              make_buffer(ctx, 16, &out);
+    if (ok) {
+        VkDescriptorBufferInfo info{out.buffer, 0, VK_WHOLE_SIZE};
+        bind_storage_buffers(ctx, s.set, {info});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, out.mapped, 4);
+        uint32_t want_bits = 0;
+        const float want = 2.0f;
+        std::memcpy(&want_bits, &want, 4);
+        const bool match = bits == want_bits;
+        EXPECT(match, "VariablePointers Private pointer parameter exact");
+        if (match) {
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), op, op + 4);
+            std::printf("VariablePointers spec private param: Private pointer "
+                        "parameter/shared global exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_workgroup_returns(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_workgroup_returns.spv");
+    EXPECT(!spv.empty(), "varptr_spec_workgroup_returns.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer out{};
+    bool ok = setup_pipeline(ctx, spv, 1, &s) &&
+              make_buffer(ctx, 128, &out);
+    if (ok) {
+        VkDescriptorBufferInfo info{out.buffer, 0, VK_WHOLE_SIZE};
+        bind_storage_buffers(ctx, s.set, {info});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const bool odd = (lane & 1u) != 0;
+            const uint32_t want[4] = {
+                odd ? lane + 9u : lane + 1u,
+                lane < 7 ? lane + 2u : 9u,
+                lane + 1u,
+                lane + 9u};
+            for (uint32_t k = 0; k < 4; ++k)
+                if (get_u32(out.mapped, 4 * (lane * 4 + k)) != want[k])
+                    match = false;
+        }
+        EXPECT(match, "VariablePointers workgroup pointer return/init exact");
+        if (match) {
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), op, op + 128);
+            std::printf("VariablePointers spec workgroup returns: workgroup "
+                        "pointer return/init/phi/ptrchain exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_desc_array(Ctx& ctx) {
+    const std::vector<uint8_t> spv = read_file(
+        std::string(AURORA_SPV_DIR) + "/varptr_spec_desc_array.spv");
+    EXPECT(!spv.empty(), "varptr_spec_desc_array.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data0{}, data1{}, out{};
+    const std::vector<uint32_t> counts = {2, 1};
+    bool ok = setup_pipeline(ctx, spv, 2, &s, &counts) &&
+              make_buffer(ctx, 16, &data0) &&
+              make_buffer(ctx, 16, &data1) && make_buffer(ctx, 32, &out);
+    if (ok) {
+        put_u32(data0.mapped, 0, 111u);
+        put_u32(data1.mapped, 0, 222u);
+        VkDescriptorBufferInfo infos[3] = {
+            {data0.buffer, 0, VK_WHOLE_SIZE},
+            {data1.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = s.set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 2;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = &infos[0];
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = s.set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &infos[2];
+        vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const uint32_t want = (lane & 1u) ? 222u : 111u;
+            if (get_u32(out.mapped, 4 * lane) != want) match = false;
+        }
+        EXPECT(match, "VariablePointers descriptor-array pointer window exact");
+        if (match) {
+            const uint8_t* d0 = static_cast<const uint8_t*>(data0.mapped);
+            const uint8_t* d1 = static_cast<const uint8_t*>(data1.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), d0, d0 + 16);
+            g_dump.insert(g_dump.end(), d1, d1 + 16);
+            g_dump.insert(g_dump.end(), op, op + 32);
+            std::printf("VariablePointers spec descriptor array: per-element "
+                        "pointer robust window exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data0);
+    destroy_buffer(ctx, &data1);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_compare(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/varptr_spec_compare.spv");
+    EXPECT(!spv.empty(), "varptr_spec_compare.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 64, &data) && make_buffer(ctx, 320, &out);
+    if (ok) {
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        const uint32_t want[10] = {1u, 0u, 1u, 8u, 0xFFFFFFF8u,
+                                   0u, 1u, 1u, 8u, 0xFFFFFFF8u};
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane)
+            for (uint32_t k = 0; k < 10; ++k)
+                if (get_u32(out.mapped, 4 * (lane * 10 + k)) != want[k])
+                    match = false;
+        EXPECT(match, "VariablePointers pointer compare/diff exact");
+        if (match) {
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), op, op + 320);
+            std::printf("VariablePointers spec compare: OpPtrEqual/NotEqual/"
+                        "Diff storage+workgroup exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
+bool test_spec_agg_ptr(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/varptr_spec_agg_ptr.spv");
+    EXPECT(!spv.empty(), "varptr_spec_agg_ptr.spv present");
+    if (spv.empty()) return false;
+    PipelineState s;
+    Buffer data{}, out{};
+    bool ok = setup_pipeline(ctx, spv, 2, &s) &&
+              make_buffer(ctx, 64, &data) && make_buffer(ctx, 128, &out);
+    if (ok) {
+        for (uint32_t i = 0; i < 16; ++i)
+            put_u32(data.mapped, 4 * i, 100u + i);
+        VkDescriptorBufferInfo info[2] = {
+            {data.buffer, 0, VK_WHOLE_SIZE},
+            {out.buffer, 0, VK_WHOLE_SIZE},
+        };
+        bind_storage_buffers(ctx, s.set, {info[0], info[1]});
+        ok = dispatch(ctx, s);
+    }
+    if (ok) {
+        bool match = true;
+        for (uint32_t lane = 0; lane < 8; ++lane) {
+            const uint32_t want[4] = {100u + lane, 108u + lane, 100u + lane,
+                                      108u + lane};
+            for (uint32_t k = 0; k < 4; ++k)
+                if (get_u32(out.mapped, 4 * (lane * 4 + k)) != want[k])
+                    match = false;
+        }
+        EXPECT(match, "VariablePointers aggregate pointer variables exact");
+        if (match) {
+            const uint8_t* dp = static_cast<const uint8_t*>(data.mapped);
+            const uint8_t* op = static_cast<const uint8_t*>(out.mapped);
+            g_dump.insert(g_dump.end(), dp, dp + 64);
+            g_dump.insert(g_dump.end(), op, op + 128);
+            std::printf("VariablePointers spec aggregate pointers: array/"
+                        "struct pointer variables exact%s\n",
+                        ctx.sim ? " (RTL backend)" : "");
+        } else {
+            ok = false;
+        }
+    }
+    destroy_buffer(ctx, &data);
+    destroy_buffer(ctx, &out);
+    destroy_state(ctx, &s);
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -739,6 +1099,13 @@ int main() {
     ok = test_storage_phi(ctx) && ok;
     ok = test_guarded(ctx) && ok;
     ok = test_workgroup(ctx) && ok;
+    ok = test_spec_returns(ctx) && ok;
+    ok = test_spec_returns_array(ctx) && ok;
+    ok = test_spec_private_param(ctx) && ok;
+    ok = test_spec_workgroup_returns(ctx) && ok;
+    ok = test_spec_desc_array(ctx) && ok;
+    ok = test_spec_compare(ctx) && ok;
+    ok = test_spec_agg_ptr(ctx) && ok;
 
     if (ok && g_failures == 0) {
         std::printf("VariablePointers negatives: compiler/class/capability "
