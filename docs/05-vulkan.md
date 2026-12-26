@@ -1856,6 +1856,10 @@ RefBackend and the RTL SimBackend; `dispatch3d_host` and `dispatch3d_rtl`
 compare the 1-D/2-D/3-D direct and indirect outputs word-exactly against the
 CPU model.
 
+## 8.99 Staged Vulkan version profiles
+
+The ICD defaults to Vulkan 1.3 for the existing bounded test suite, while `AURORA_VK_FORCE_API_VERSION=1.0|1.1|1.2|1.3` provides a test/CTS profile that caps instance/device API version reporting and rejects feature structures above the selected version. The tracked CTS default now targets Vulkan 1.1 (`tests/cts/cases.txt` / `cases-vk11.txt`: 729 host + 21 fast sim) with the previous Vulkan 1.3 tracked selection archived as `tests/cts/cases-vk13.txt` (796 host + 21 sim); `tests/cts/run_cts.py --api-version 1.3` selects the archived profile. See `docs/06` §62.
+
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.
 1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
