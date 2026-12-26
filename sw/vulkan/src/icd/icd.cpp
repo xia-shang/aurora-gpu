@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -25,13 +27,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <poll.h>
+#include <sys/eventfd.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
 #include <thread>
 #include <set>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -266,11 +275,15 @@ struct VkPhysicalDevice_T {
     // the physical-device handle, so this records the instance API level for
     // spec-required core-vs-extension gating.
     uint32_t instance_api_version = kApiVersion;
+    // Instance extensions enabled by the most recently created instance, used
+    // for the Vulkan 1.0 extension-dependency gates.
+    std::set<std::string> instance_extensions;
 };
 
 struct VkInstance_T {
     ObjHeader h;
     uint32_t api_version = kApiVersion;
+    std::set<std::string> enabled_extensions;
 };
 
 struct AuroraBufferDesc {
@@ -1403,6 +1416,21 @@ struct VkFence_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     bool signaled = false;
+    // External synchronization payload (bounded OPAQUE_FD support).  A fence
+    // only allocates an eventfd when it is exported or imported; plain fences
+    // keep using the boolean above.
+    std::mutex mutex;
+    int fd = -1;
+    bool exportable_opaque = false;
+    bool imported = false;
+    bool temporary = false;
+    // Permanent payload saved across a temporary import and restored by
+    // vkResetFences (reference transference OPAQUE_FD).
+    bool saved_valid = false;
+    bool saved_signaled = false;
+    int saved_fd = -1;
+    bool saved_exportable_opaque = false;
+    bool saved_imported = false;
 };
 
 struct VkSemaphore_T {
@@ -1413,6 +1441,22 @@ struct VkSemaphore_T {
     bool binary_signaled = false;
     std::mutex mutex;
     std::condition_variable cv;
+    // External synchronization payload (bounded OPAQUE_FD support).  Binary
+    // semaphores use eventfd readability as the signaled bit; timeline
+    // semaphores encode their 64-bit value in the eventfd counter.
+    int fd = -1;
+    bool exportable_opaque = false;
+    bool imported = false;
+    bool temporary = false;
+    // Temporary semaphore imports restore the permanent payload after the
+    // next queue wait.
+    bool saved_valid = false;
+    int saved_fd = -1;
+    VkSemaphoreType saved_type = VK_SEMAPHORE_TYPE_BINARY;
+    uint64_t saved_value = 0;
+    bool saved_binary_signaled = false;
+    bool saved_exportable_opaque = false;
+    bool saved_imported = false;
 };
 
 struct VkEvent_T {
@@ -1565,6 +1609,7 @@ struct VkDevice_T {
     VkQueue_T queue{};
     VkPhysicalDeviceProperties props{};
     std::set<std::string> enabled_extensions;
+    std::set<std::string> instance_extensions;
     // API version negotiated for the instance that created this device.
     uint32_t instance_api_version = kApiVersion;
     // VK_KHR_descriptor_update_template is core Vulkan 1.1 (it has no
@@ -1696,6 +1741,496 @@ struct VkDevice_T {
 };
 
 namespace {
+
+// ---------------------------------------------------------------------------
+// External fence/semaphore OPAQUE_FD helpers
+//
+// OPAQUE_FD payloads are real Linux eventfds (or, for imported foreign
+// descriptors, any pollable descriptor).  Fence and binary-semaphore state is
+// encoded by readability (the eventfd counter is nonzero when signaled);
+// timeline-semaphore state is encoded by the eventfd counter value itself.
+// Every descriptor Vulkan owns is tracked so duplicate imports are rejected
+// and teardown never leaks descriptors.  A small process-wide inode -> payload
+// kind table catches importing a fence fd as a semaphore (or a binary
+// semaphore fd as a timeline semaphore) within the process.
+// ---------------------------------------------------------------------------
+
+enum class ExtPayloadKind { Fence, SemaphoreBinary, SemaphoreTimeline };
+
+constexpr uint64_t kEventfdMaxValue = 0xfffffffffffffffeull;
+
+struct ExtFdKindInfo {
+    ExtPayloadKind kind = ExtPayloadKind::Fence;
+    // A private duplicate keeps the underlying eventfd file description alive
+    // while any live Vulkan object references the payload.  kcmp(KCMP_FILE)
+    // identifies duplicates of that same file description (anon_inode eventfds
+    // all share one inode, so st_ino cannot be used).  The canary is released
+    // when the last Vulkan reference goes away; an application-owned exported
+    // fd that outlives all objects then simply has no kind metadata.
+    int canary_fd = -1;
+    int refs = 0;
+};
+
+std::mutex g_ext_fd_mutex;
+// Serializes timeline eventfd read-modify-write probes within this process so
+// two Vulkan objects sharing one opaque timeline fd never observe the brief
+// restore window or lose an update.
+std::mutex g_ext_timeline_mutex;
+std::set<int> g_ext_owned_fds;
+std::vector<ExtFdKindInfo> g_ext_payloads;
+
+int ext_dup_cloexec(int fd);
+
+bool ext_same_file(int a, int b) {
+    if (a < 0 || b < 0) return false;
+    long r;
+    do {
+        r = syscall(__NR_kcmp, getpid(), getpid(), 0 /* KCMP_FILE */, a, b);
+    } while (r < 0 && errno == EINTR);
+    return r == 0;
+}
+
+bool ext_owned_try_add(int fd) {
+    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    return g_ext_owned_fds.insert(fd).second;
+}
+
+void ext_owned_forget(int fd) {
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    g_ext_owned_fds.erase(fd);
+}
+
+void ext_close_owned(int fd) {
+    if (fd < 0) return;
+    int close_canary = -1;
+    {
+        std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+        g_ext_owned_fds.erase(fd);
+        for (size_t i = 0; i < g_ext_payloads.size(); ++i) {
+            if (!ext_same_file(fd, g_ext_payloads[i].canary_fd)) continue;
+            if (--g_ext_payloads[i].refs <= 0) {
+                close_canary = g_ext_payloads[i].canary_fd;
+                g_ext_payloads.erase(g_ext_payloads.begin() + i);
+            }
+            break;
+        }
+    }
+    if (close_canary >= 0) ::close(close_canary);
+    ::close(fd);
+}
+
+void ext_register_kind(int fd, ExtPayloadKind kind) {
+    if (fd < 0) return;
+    std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    for (ExtFdKindInfo& e : g_ext_payloads) {
+        if (!ext_same_file(fd, e.canary_fd)) continue;
+        if (e.kind == kind) ++e.refs;
+        return;
+    }
+    ExtFdKindInfo info;
+    info.kind = kind;
+    info.refs = 1;
+    info.canary_fd = ext_dup_cloexec(fd);
+    if (info.canary_fd >= 0) g_ext_payloads.push_back(info);
+}
+
+void ext_note_exported_kind(int fd, ExtPayloadKind kind) {
+    // The owning object already registered the payload kind before dup; an
+    // exported app-owned fd inherits that metadata through kcmp while the
+    // object (or another imported reference) is alive.
+    (void)fd;
+    (void)kind;
+}
+
+// Returns false when this fd is known to belong to a different payload kind.
+bool ext_check_kind(int fd, ExtPayloadKind expected, bool* known) {
+    *known = false;
+    if (fd < 0) return false;
+    std::lock_guard<std::mutex> lock(g_ext_fd_mutex);
+    for (const ExtFdKindInfo& e : g_ext_payloads) {
+        if (!ext_same_file(fd, e.canary_fd)) continue;
+        *known = true;
+        return e.kind == expected;
+    }
+    return true;
+}
+
+int ext_make_eventfd(uint64_t initial) {
+    if (initial > kEventfdMaxValue) return -1;
+    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (fd < 0) return -1;
+    if (!ext_owned_try_add(fd)) {
+        ::close(fd);
+        return -1;
+    }
+    if (initial > 0) {
+        uint64_t v = initial;
+        ssize_t n;
+        do {
+            n = ::write(fd, &v, sizeof v);
+        } while (n < 0 && errno == EINTR);
+        if (n != static_cast<ssize_t>(sizeof v)) {
+            ext_close_owned(fd);
+            return -1;
+        }
+    }
+    return fd;
+}
+
+int ext_dup_cloexec(int fd) {
+    if (fd < 0) return -1;
+    int out;
+    do {
+        out = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    } while (out < 0 && errno == EINTR);
+    return out;
+}
+
+bool ext_fd_valid(int fd) {
+    if (fd < 0) return false;
+    int flags;
+    do {
+        flags = fcntl(fd, F_GETFD);
+    } while (flags < 0 && errno == EINTR);
+    return flags >= 0;
+}
+
+bool ext_fd_readable(int fd) {
+    if (fd < 0) return false;
+    struct pollfd p {};
+    p.fd = fd;
+    p.events = POLLIN;
+    for (;;) {
+        int r = ::poll(&p, 1, 0);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        return (p.revents & POLLIN) != 0;
+    }
+}
+
+bool ext_fd_write_u64(int fd, uint64_t value) {
+    if (fd < 0 || value == 0) return value == 0;
+    ssize_t n;
+    do {
+        n = ::write(fd, &value, sizeof value);
+    } while (n < 0 && errno == EINTR);
+    return n == static_cast<ssize_t>(sizeof value);
+}
+
+bool ext_fd_signal(int fd, uint64_t value, const char* what) {
+    if (ext_fd_write_u64(fd, value)) return true;
+    int err = errno;
+    ICD_ERROR("%s: signaling the external file descriptor %d failed: %s",
+              what, fd, std::strerror(err));
+    return false;
+}
+
+bool ext_fd_drain(int fd, const char* what) {
+    if (fd < 0) return true;
+    for (int spin = 0; spin < 4096; ++spin) {
+        struct pollfd p {};
+        p.fd = fd;
+        p.events = POLLIN;
+        int r;
+        do {
+            r = ::poll(&p, 1, 0);
+        } while (r < 0 && errno == EINTR);
+        if (r < 0) {
+            ICD_ERROR("%s: poll(%d) failed: %s", what, fd,
+                      std::strerror(errno));
+            return false;
+        }
+        if (r == 0 || (p.revents & POLLIN) == 0) return true;
+        uint64_t buf[32];
+        ssize_t n;
+        do {
+            n = ::read(fd, buf, sizeof buf);
+        } while (n < 0 && errno == EINTR);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            ICD_ERROR("%s: read(%d) failed: %s", what, fd,
+                      std::strerror(errno));
+            return false;
+        }
+        if (n == 0) return true;
+    }
+    return true;
+}
+
+// Reads the timeline value stored in an eventfd without permanently consuming
+// it.  A descriptor with no pending counter (not readable) represents 0.
+// Caller must hold g_ext_timeline_mutex.
+bool ext_fd_read_timeline_locked(int fd, uint64_t* out, const char* what) {
+    *out = 0;
+    if (fd < 0) return false;
+    if (!ext_fd_readable(fd)) return true;
+    uint64_t v = 0;
+    ssize_t n;
+    do {
+        n = ::read(fd, &v, sizeof v);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return true;
+        ICD_ERROR("%s: reading timeline fd %d failed: %s", what, fd,
+                  std::strerror(errno));
+        return false;
+    }
+    if (n == 0) {
+        *out = 0;
+        return true;
+    }
+    if (n != static_cast<ssize_t>(sizeof v)) {
+        ICD_ERROR("%s: timeline fd %d returned %zd bytes (expected 8)", what,
+                  fd, n);
+        return false;
+    }
+    // Restore the shared counter immediately.  This is an internal probe of
+    // our own eventfd; the write cannot block because the counter is empty.
+    if (v > 0) {
+        ssize_t w;
+        do {
+            w = ::write(fd, &v, sizeof v);
+        } while (w < 0 && errno == EINTR);
+        if (w != static_cast<ssize_t>(sizeof v)) {
+            ICD_ERROR("%s: restoring timeline fd %d failed: %s", what, fd,
+                      std::strerror(errno));
+            return false;
+        }
+    }
+    *out = v;
+    return true;
+}
+
+bool ext_fd_read_timeline(int fd, uint64_t* out, const char* what) {
+    std::lock_guard<std::mutex> lock(g_ext_timeline_mutex);
+    return ext_fd_read_timeline_locked(fd, out, what);
+}
+
+// Atomically advances a shared timeline eventfd to `next`.  `advanced` is
+// false (with *current set) when next does not increase the payload.  Returns
+// false only for a real IO/range failure.
+bool ext_fd_timeline_signal(int fd, uint64_t next, uint64_t* current_out,
+                            bool* advanced, const char* what) {
+    std::lock_guard<std::mutex> lock(g_ext_timeline_mutex);
+    *current_out = 0;
+    *advanced = false;
+    if (!ext_fd_read_timeline_locked(fd, current_out, what)) return false;
+    if (next <= *current_out) return true;
+    if (next > kEventfdMaxValue) {
+        ICD_ERROR("%s: timeline value %llu exceeds the bounded external "
+                  "semaphore range", what,
+                  static_cast<unsigned long long>(next));
+        return false;
+    }
+    if (!ext_fd_signal(fd, next - *current_out, what)) return false;
+    *advanced = true;
+    return true;
+}
+
+// Fence payload helpers (caller holds fence->mutex).
+bool fence_signaled_locked(VkFence_T* f) {
+    if (f->fd >= 0) return ext_fd_readable(f->fd);
+    return f->signaled;
+}
+
+bool fence_ensure_fd_locked(VkFence_T* f, std::string* error) {
+    if (f->fd >= 0) return true;
+    int fd = ext_make_eventfd(f->signaled ? 1ull : 0ull);
+    if (fd < 0) {
+        if (error) *error = "eventfd creation failed";
+        return false;
+    }
+    f->fd = fd;
+    f->signaled = false;
+    ext_register_kind(fd, ExtPayloadKind::Fence);
+    return true;
+}
+
+bool fence_signal_locked(VkFence_T* f, const char* what, std::string* error) {
+    if (f->fd >= 0) {
+        if (!ext_fd_signal(f->fd, 1, what)) {
+            if (error) *error = "external fence signal failed";
+            return false;
+        }
+        return true;
+    }
+    f->signaled = true;
+    return true;
+}
+
+bool fence_unsignal_locked(VkFence_T* f, const char* what, std::string* error) {
+    if (f->fd >= 0) {
+        if (!ext_fd_drain(f->fd, what)) {
+            if (error) *error = "external fence reset failed";
+            return false;
+        }
+    }
+    f->signaled = false;
+    return true;
+}
+
+void fence_close_current_locked(VkFence_T* f) {
+    if (f->fd >= 0) {
+        ext_close_owned(f->fd);
+        f->fd = -1;
+    }
+}
+
+void fence_clear_saved_locked(VkFence_T* f) {
+    if (f->saved_fd >= 0) {
+        ext_close_owned(f->saved_fd);
+        f->saved_fd = -1;
+    }
+    f->saved_valid = false;
+    f->saved_signaled = false;
+    f->saved_exportable_opaque = false;
+    f->saved_imported = false;
+}
+
+void fence_restore_saved_locked(VkFence_T* f) {
+    f->fd = f->saved_fd;
+    f->signaled = f->saved_signaled;
+    f->exportable_opaque = f->saved_exportable_opaque;
+    f->imported = f->saved_imported;
+    f->saved_fd = -1;
+    f->saved_valid = false;
+    f->saved_signaled = false;
+    f->saved_exportable_opaque = false;
+    f->saved_imported = false;
+    f->temporary = false;
+}
+
+// Semaphore payload helpers (caller holds semaphore->mutex).
+bool sem_current_timeline_locked(VkSemaphore_T* s, uint64_t* out,
+                                 const char* what) {
+    if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) return false;
+    if (s->fd >= 0) {
+        uint64_t v = 0;
+        if (!ext_fd_read_timeline(s->fd, &v, what)) return false;
+        s->value = v;
+        *out = v;
+        return true;
+    }
+    *out = s->value;
+    return true;
+}
+
+bool sem_ensure_fd_locked(VkSemaphore_T* s, const char* what,
+                          std::string* error) {
+    if (s->fd >= 0) return true;
+    int fd = -1;
+    if (s->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+        if (s->value > kEventfdMaxValue) {
+            ICD_ERROR("%s: timeline value %llu cannot be represented in an "
+                      "external eventfd", what,
+                      static_cast<unsigned long long>(s->value));
+            if (error) *error = "timeline value out of external fd range";
+            return false;
+        }
+        fd = ext_make_eventfd(s->value);
+        if (fd < 0) {
+            if (error) *error = "eventfd creation failed";
+            return false;
+        }
+        ext_register_kind(fd, ExtPayloadKind::SemaphoreTimeline);
+    } else {
+        fd = ext_make_eventfd(s->binary_signaled ? 1ull : 0ull);
+        if (fd < 0) {
+            if (error) *error = "eventfd creation failed";
+            return false;
+        }
+        ext_register_kind(fd, ExtPayloadKind::SemaphoreBinary);
+    }
+    s->fd = fd;
+    return true;
+}
+
+bool sem_signal_binary_locked(VkSemaphore_T* s, const char* what,
+                              std::string* error) {
+    if (s->type != VK_SEMAPHORE_TYPE_BINARY) return false;
+    if (s->fd >= 0) {
+        if (!ext_fd_signal(s->fd, 1, what)) {
+            if (error) *error = "external binary semaphore signal failed";
+            return false;
+        }
+        return true;
+    }
+    s->binary_signaled = true;
+    return true;
+}
+
+bool sem_timeline_signal_locked(VkSemaphore_T* s, uint64_t value,
+                                const char* what, std::string* error) {
+    if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) return false;
+    if (s->fd >= 0) {
+        uint64_t current = 0;
+        bool advanced = false;
+        if (!ext_fd_timeline_signal(s->fd, value, &current, &advanced,
+                                    what)) {
+            if (error) *error = "external timeline semaphore signal failed";
+            return false;
+        }
+        if (!advanced) {
+            ICD_ERROR("%s: timeline signal value %llu is not greater than the "
+                      "current value %llu", what,
+                      static_cast<unsigned long long>(value),
+                      static_cast<unsigned long long>(current));
+            if (error) *error = "timeline signal value does not advance";
+            return false;
+        }
+        s->value = value;
+        return true;
+    }
+    uint64_t current = s->value;
+    if (value <= current) {
+        ICD_ERROR("%s: timeline signal value %llu is not greater than the "
+                  "current value %llu", what,
+                  static_cast<unsigned long long>(value),
+                  static_cast<unsigned long long>(current));
+        if (error) *error = "timeline signal value does not advance";
+        return false;
+    }
+    s->value = value;
+    return true;
+}
+
+void sem_close_current_locked(VkSemaphore_T* s) {
+    if (s->fd >= 0) {
+        ext_close_owned(s->fd);
+        s->fd = -1;
+    }
+}
+
+void sem_clear_saved_locked(VkSemaphore_T* s) {
+    if (s->saved_fd >= 0) {
+        ext_close_owned(s->saved_fd);
+        s->saved_fd = -1;
+    }
+    s->saved_valid = false;
+    s->saved_type = VK_SEMAPHORE_TYPE_BINARY;
+    s->saved_value = 0;
+    s->saved_binary_signaled = false;
+    s->saved_exportable_opaque = false;
+    s->saved_imported = false;
+}
+
+void sem_restore_saved_locked(VkSemaphore_T* s) {
+    s->fd = s->saved_fd;
+    s->saved_fd = -1;
+    s->value = s->saved_value;
+    s->binary_signaled = s->saved_binary_signaled;
+    s->exportable_opaque = s->saved_exportable_opaque;
+    s->imported = s->saved_imported;
+    s->temporary = false;
+    s->saved_valid = false;
+    s->saved_type = VK_SEMAPHORE_TYPE_BINARY;
+    s->saved_value = 0;
+    s->saved_binary_signaled = false;
+    s->saved_exportable_opaque = false;
+    s->saved_imported = false;
+}
 
 VkPhysicalDevice_T g_physical;
 bool g_physical_initialized = false;
@@ -3356,6 +3891,14 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
+    // Bounded Linux OPAQUE_FD external fence/semaphore synchronization.
+    // Capability queries are Vulkan 1.1 core (KHR aliases below); the
+    // external_fence/external_semaphore extensions are promoted core 1.1
+    // while *_fd remains a device extension.
+    {"VK_KHR_external_fence", 1},
+    {"VK_KHR_external_fence_fd", 1},
+    {"VK_KHR_external_semaphore", 1},
+    {"VK_KHR_external_semaphore_fd", 1},
     {"VK_KHR_copy_commands2", 1},
     // Imageless framebuffers (promoted to core Vulkan 1.2: imagelessFramebuffer).
     {"VK_KHR_imageless_framebuffer", 1},
@@ -3527,6 +4070,12 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(
     VkPhysicalDevice, const VkPhysicalDeviceExternalFenceInfo*,
     VkExternalFenceProperties*);
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphoreProperties(
+    VkPhysicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo*,
+    VkExternalSemaphoreProperties*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFencePropertiesKHR(
+    VkPhysicalDevice, const VkPhysicalDeviceExternalFenceInfo*,
+    VkExternalFenceProperties*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(
     VkPhysicalDevice, const VkPhysicalDeviceExternalSemaphoreInfo*,
     VkExternalSemaphoreProperties*);
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
@@ -3774,6 +4323,14 @@ VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
     VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
     VkDevice, const VkSemaphoreSignalInfo*);
+VKAPI_ATTR VkResult VKAPI_CALL vkImportFenceFdKHR(
+    VkDevice, const VkImportFenceFdInfoKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceFdKHR(
+    VkDevice, const VkFenceGetFdInfoKHR*, int*);
+VKAPI_ATTR VkResult VKAPI_CALL vkImportSemaphoreFdKHR(
+    VkDevice, const VkImportSemaphoreFdInfoKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreFdKHR(
+    VkDevice, const VkSemaphoreGetFdInfoKHR*, int*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateEvent(VkDevice,
                                              const VkEventCreateInfo*,
                                              const VkAllocationCallbacks*,
@@ -4106,6 +4663,8 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceExternalBufferProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalFenceProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalSemaphoreProperties),
+    AURORA_FN(vkGetPhysicalDeviceExternalFencePropertiesKHR),
+    AURORA_FN(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceToolProperties),
     AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR),
     AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR),
@@ -4295,6 +4854,10 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetSemaphoreCounterValue),
     AURORA_FN(vkWaitSemaphores),
     AURORA_FN(vkSignalSemaphore),
+    AURORA_FN(vkImportFenceFdKHR),
+    AURORA_FN(vkGetFenceFdKHR),
+    AURORA_FN(vkImportSemaphoreFdKHR),
+    AURORA_FN(vkGetSemaphoreFdKHR),
     AURORA_FN(vkCreateEvent),
     AURORA_FN(vkDestroyEvent),
     AURORA_FN(vkGetEventStatus),
@@ -4413,6 +4976,8 @@ PFN_vkVoidFunction lookup_physical(const char* name) {
         "vkGetPhysicalDeviceExternalBufferProperties",
         "vkGetPhysicalDeviceExternalFenceProperties",
         "vkGetPhysicalDeviceExternalSemaphoreProperties",
+        "vkGetPhysicalDeviceExternalFencePropertiesKHR",
+        "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
         "vkGetPhysicalDeviceToolProperties",
         "vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR",
         "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
@@ -16682,6 +17247,10 @@ const ExtEntry kInstanceExtensions[] = {
     // Core Vulkan 1.1 functionality exposed under its promoted extension
     // name for applications/CTS builds that still query it.
     {"VK_KHR_get_physical_device_properties2", 2},
+    // Bounded OPAQUE_FD external synchronization capability queries (core
+    // Vulkan 1.1 vkGetPhysicalDeviceExternal{Fence,Semaphore}Properties).
+    {"VK_KHR_external_fence_capabilities", 1},
+    {"VK_KHR_external_semaphore_capabilities", 1},
 };
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -16780,7 +17349,11 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     VkInstance_T* inst = new_obj<VkInstance_T>();
     inst->h.type = ObjType::Instance;
     inst->api_version = negotiated;
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
+        inst->enabled_extensions.insert(
+            pCreateInfo->ppEnabledExtensionNames[i]);
     physical_device()->instance_api_version = negotiated;
+    physical_device()->instance_extensions = inst->enabled_extensions;
     *pInstance = reinterpret_cast<VkInstance>(inst);
     trace_span.arg(aurora::trace::Args()
                        .u64("instance", reinterpret_cast<uintptr_t>(inst))
@@ -18204,15 +18777,126 @@ vkGetPhysicalDeviceExternalBufferProperties(
                     sizeof pExternalBufferProperties->externalMemoryProperties);
 }
 
+namespace {
+
+bool ext_instance_supports_fence_capabilities(const VkPhysicalDevice_T* pd) {
+    return pd && (pd->instance_api_version >= VK_API_VERSION_1_1 ||
+                  pd->instance_extensions.count(
+                      "VK_KHR_external_fence_capabilities") != 0);
+}
+
+bool ext_instance_supports_sem_capabilities(const VkPhysicalDevice_T* pd) {
+    return pd && (pd->instance_api_version >= VK_API_VERSION_1_1 ||
+                  pd->instance_extensions.count(
+                      "VK_KHR_external_semaphore_capabilities") != 0);
+}
+
+// Device-side availability of the Vulkan 1.1 core external fence/semaphore
+// object model (VkExport*CreateInfo, VkImport*Flags).  On a Vulkan 1.1+
+// instance this is core functionality; on a 1.0 instance it requires both the
+// device extension and its capability instance extension.
+bool ext_fence_core_available(const VkDevice_T* d) {
+    if (!d) return false;
+    if (d->instance_api_version >= VK_API_VERSION_1_1) return true;
+    return d->enabled_extensions.count("VK_KHR_external_fence") != 0 &&
+           d->instance_extensions.count(
+               "VK_KHR_external_fence_capabilities") != 0;
+}
+
+bool ext_sem_core_available(const VkDevice_T* d) {
+    if (!d) return false;
+    if (d->instance_api_version >= VK_API_VERSION_1_1) return true;
+    return d->enabled_extensions.count("VK_KHR_external_semaphore") != 0 &&
+           d->instance_extensions.count(
+               "VK_KHR_external_semaphore_capabilities") != 0;
+}
+
+bool ext_fence_fd_available(const VkDevice_T* d) {
+    return ext_fence_core_available(d) &&
+           d->enabled_extensions.count("VK_KHR_external_fence_fd") != 0;
+}
+
+bool ext_sem_fd_available(const VkDevice_T* d) {
+    return ext_sem_core_available(d) &&
+           d->enabled_extensions.count("VK_KHR_external_semaphore_fd") != 0;
+}
+
+bool valid_single_handle_bit(VkFlags handle) {
+    return handle != 0 && (handle & (handle - 1)) == 0;
+}
+
+void zero_fence_props(VkExternalFenceProperties* p) {
+    if (!p) return;
+    p->sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES;
+    p->exportFromImportedHandleTypes = 0;
+    p->compatibleHandleTypes = 0;
+    p->externalFenceFeatures = 0;
+}
+
+void zero_semaphore_props(VkExternalSemaphoreProperties* p) {
+    if (!p) return;
+    p->sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+    p->exportFromImportedHandleTypes = 0;
+    p->compatibleHandleTypes = 0;
+    p->externalSemaphoreFeatures = 0;
+}
+
+}  // namespace
+
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkGetPhysicalDeviceExternalFenceProperties(
     VkPhysicalDevice physicalDevice,
     const VkPhysicalDeviceExternalFenceInfo* pExternalFenceInfo,
     VkExternalFenceProperties* pExternalFenceProperties) {
-    (void)physicalDevice;
-    (void)pExternalFenceInfo;
-    if (pExternalFenceProperties)
-        std::memset(pExternalFenceProperties, 0, sizeof *pExternalFenceProperties);
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice) ||
+        !pExternalFenceInfo || !pExternalFenceProperties) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: invalid "
+                  "physical device or null argument");
+        zero_fence_props(pExternalFenceProperties);
+        return;
+    }
+    zero_fence_props(pExternalFenceProperties);
+    if (!ext_instance_supports_fence_capabilities(physical_device())) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: requires "
+                  "Vulkan 1.1 or VK_KHR_external_fence_capabilities");
+        return;
+    }
+    if (pExternalFenceInfo->sType !=
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO ||
+        pExternalFenceInfo->pNext != nullptr) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: bad sType or "
+                  "unsupported pNext");
+        return;
+    }
+    if (!valid_single_handle_bit(pExternalFenceInfo->handleType)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: invalid "
+                  "handleType 0x%x",
+                  static_cast<unsigned>(pExternalFenceInfo->handleType));
+        return;
+    }
+    if (pExternalFenceInfo->handleType !=
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        // Valid but unsupported external fence handle types report zero
+        // features (e.g. SYNC_FD, Win32).
+        return;
+    }
+    pExternalFenceProperties->exportFromImportedHandleTypes =
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalFenceProperties->compatibleHandleTypes =
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalFenceProperties->externalFenceFeatures =
+        VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT |
+        VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalFencePropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalFenceInfo* pExternalFenceInfo,
+    VkExternalFenceProperties* pExternalFenceProperties) {
+    vkGetPhysicalDeviceExternalFenceProperties(
+        physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -18220,11 +18904,74 @@ vkGetPhysicalDeviceExternalSemaphoreProperties(
     VkPhysicalDevice physicalDevice,
     const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo,
     VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
-    (void)physicalDevice;
-    (void)pExternalSemaphoreInfo;
-    if (pExternalSemaphoreProperties)
-        std::memset(pExternalSemaphoreProperties, 0,
-                    sizeof *pExternalSemaphoreProperties);
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice) ||
+        !pExternalSemaphoreInfo || !pExternalSemaphoreProperties) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "physical device or null argument");
+        zero_semaphore_props(pExternalSemaphoreProperties);
+        return;
+    }
+    zero_semaphore_props(pExternalSemaphoreProperties);
+    if (!ext_instance_supports_sem_capabilities(physical_device())) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: requires "
+                  "Vulkan 1.1 or VK_KHR_external_semaphore_capabilities");
+        return;
+    }
+    if (pExternalSemaphoreInfo->sType !=
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: bad sType");
+        return;
+    }
+    const VkSemaphoreTypeCreateInfo* type_info = nullptr;
+    for (const VkBaseInStructure* b = reinterpret_cast<
+             const VkBaseInStructure*>(pExternalSemaphoreInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO ||
+            type_info) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: "
+                      "unsupported or duplicate pNext structure sType %u",
+                      static_cast<unsigned>(b->sType));
+            return;
+        }
+        type_info = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
+    }
+    if (type_info &&
+        type_info->semaphoreType != VK_SEMAPHORE_TYPE_BINARY &&
+        type_info->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "semaphoreType %d",
+                  static_cast<int>(type_info->semaphoreType));
+        return;
+    }
+    if (!valid_single_handle_bit(pExternalSemaphoreInfo->handleType)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "handleType 0x%x",
+                  static_cast<unsigned>(pExternalSemaphoreInfo->handleType));
+        return;
+    }
+    if (pExternalSemaphoreInfo->handleType !=
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        // Valid but unsupported external semaphore handle types (SYNC_FD,
+        // Win32, dma-buf/syncobj, ...) report zero features.
+        return;
+    }
+    pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalSemaphoreProperties->compatibleHandleTypes =
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalSemaphoreProperties->externalSemaphoreFeatures =
+        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+        VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo,
+    VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
+    vkGetPhysicalDeviceExternalSemaphoreProperties(
+        physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
@@ -19420,6 +20167,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         dev->enabled_extensions.insert(
             pCreateInfo->ppEnabledExtensionNames[i]);
     dev->instance_api_version = instance_api_version;
+    dev->instance_extensions =
+        reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
+            ->instance_extensions;
     dev->descriptor_update_template_available =
         dev->instance_api_version >= VK_API_VERSION_1_1 ||
         dev->enabled_extensions.count("VK_KHR_descriptor_update_template") !=
@@ -19515,24 +20265,112 @@ constexpr auto kTimelineWaitLimit = std::chrono::seconds(10);
 bool timeline_wait(VkSemaphore_T* s, uint64_t value) {
     if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) return true;
     std::unique_lock<std::mutex> lock(s->mutex);
-    if (s->value >= value) return true;
+    auto read_value = [&](uint64_t* out) {
+        return sem_current_timeline_locked(s, out, "timeline wait");
+    };
+    uint64_t current = 0;
+    if (!read_value(&current)) return false;
+    if (current >= value) return true;
     const auto deadline = std::chrono::steady_clock::now() + kTimelineWaitLimit;
-    while (s->value < value) {
-        if (s->cv.wait_until(lock, deadline) == std::cv_status::timeout)
-            return s->value >= value;
+    for (;;) {
+        if (s->fd >= 0) {
+            // External eventfd writers do not notify this condition variable;
+            // re-probe the shared counter at a short bounded cadence.
+            if (s->cv.wait_for(lock, std::chrono::milliseconds(1)) ==
+                std::cv_status::no_timeout) {
+                if (!read_value(&current)) return false;
+                if (current >= value) return true;
+            }
+        } else {
+            if (s->cv.wait_until(lock, deadline) == std::cv_status::timeout)
+                break;
+        }
+        if (!read_value(&current)) return false;
+        if (current >= value) return true;
+        if (std::chrono::steady_clock::now() >= deadline) break;
     }
-    return true;
+    return current >= value;
 }
 
 // Applies an already-validated signal.  A concurrent host signal can raise the
 // counter between validation and application; the counter never decreases and
-// the submission is still considered retired.
-void timeline_signal(VkSemaphore_T* s, uint64_t value) {
+// the submission is still considered retired.  With an external eventfd the
+// shared counter is advanced under the same lock so another process importing
+// the fd observes the same value.  Returns false only on a real fd failure.
+bool timeline_signal(VkSemaphore_T* s, uint64_t value, const char* what) {
+    std::string error;
+    bool ok = false;
     {
         std::lock_guard<std::mutex> lock(s->mutex);
-        if (value > s->value) s->value = value;
+        uint64_t current = 0;
+        if (!sem_current_timeline_locked(s, &current, what)) return false;
+        if (value <= current) {
+            // A concurrent host signal already reached at least this value.
+            s->cv.notify_all();
+            return true;
+        }
+        ok = sem_timeline_signal_locked(s, value, what, &error);
     }
     s->cv.notify_all();
+    if (!ok && !error.empty()) ICD_ERROR("%s: %s", what, error.c_str());
+    return ok;
+}
+
+// Legacy plain binary semaphores are synchronous/internal and keep the
+// historical no-op wait behavior.  Externally backed binary semaphores honor
+// the fd payload, block until it becomes readable (bounded like timeline
+// waits), consume the signal and restore a temporary import.
+bool wait_binary_semaphore(VkSemaphore_T* s, const char* what) {
+    if (s->type != VK_SEMAPHORE_TYPE_BINARY) return true;
+    const auto deadline = std::chrono::steady_clock::now() + kTimelineWaitLimit;
+    for (;;) {
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            if (s->fd < 0) return true;
+            if (ext_fd_readable(s->fd)) {
+                std::string error;
+                if (!ext_fd_drain(s->fd, what)) return false;
+                s->binary_signaled = false;
+                if (s->temporary) {
+                    sem_close_current_locked(s);
+                    sem_restore_saved_locked(s);
+                }
+                return true;
+            }
+            fd = s->fd;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            ICD_ERROR("%s: binary semaphore wait timed out; the external fd "
+                      "was never signaled", what);
+            return false;
+        }
+        auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now);
+        int wait_ms = static_cast<int>(std::min<int64_t>(
+            remain.count(), 2));
+        if (wait_ms < 0) wait_ms = 0;
+        struct pollfd p {};
+        p.fd = fd;
+        p.events = POLLIN;
+        int r = ::poll(&p, 1, wait_ms);
+        if (r < 0 && errno != EINTR) {
+            ICD_ERROR("%s: poll(%d) on external semaphore failed: %s", what,
+                      fd, std::strerror(errno));
+            return false;
+        }
+    }
+}
+
+void signal_fence_best_effort(VkFence_T* f, const char* what) {
+    if (!f) return;
+    std::string error;
+    std::lock_guard<std::mutex> lock(f->mutex);
+    if (!fence_signal_locked(f, what, &error)) {
+        ICD_ERROR("%s: %s", what, error.c_str());
+        f->signaled = true;
+    }
 }
 
 const VkTimelineSemaphoreSubmitInfo* timeline_submit_info(const void* pnext) {
@@ -19575,10 +20413,18 @@ bool queue_signal(VkDevice_T* d, VkSemaphore_T* s, uint64_t value,
             d->lost = true;
             return false;
         }
-        timeline_signal(s, value);
+        if (!timeline_signal(s, value, what)) {
+            d->lost = true;
+            return false;
+        }
     } else {
+        std::string error;
         std::lock_guard<std::mutex> lock(s->mutex);
-        s->binary_signaled = true;
+        if (!sem_signal_binary_locked(s, what, &error)) {
+            ICD_ERROR("%s: %s", what, error.c_str());
+            d->lost = true;
+            return false;
+        }
     }
     return true;
 }
@@ -19634,7 +20480,12 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             uint64_t current = 0;
             {
                 std::lock_guard<std::mutex> lock(semp->mutex);
-                current = semp->value;
+                if (!sem_current_timeline_locked(semp, &current,
+                                                 "vkQueueSubmit")) {
+                    ICD_ERROR("vkQueueSubmit: could not read the timeline "
+                              "semaphore value for %p", (void*)semp);
+                    return false;
+                }
             }
             it = staged.emplace(semp, current).first;
         }
@@ -19770,7 +20621,14 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                     ICD_ERROR("vkQueueSubmit: timeline wait for value %llu "
                               "timed out; the value cannot be reached",
                               static_cast<unsigned long long>(wait_value));
-                    if (fence_obj) fence_obj->signaled = true;
+                    if (fence_obj)
+                        signal_fence_best_effort(fence_obj, "vkQueueSubmit");
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            } else if (semp->type == VK_SEMAPHORE_TYPE_BINARY) {
+                if (!wait_binary_semaphore(semp, "vkQueueSubmit")) {
+                    if (fence_obj)
+                        signal_fence_best_effort(fence_obj, "vkQueueSubmit");
                     return VK_ERROR_DEVICE_LOST;
                 }
             }
@@ -19783,7 +20641,8 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             if (r != VK_SUCCESS) {
                 ICD_ERROR("%s", error.c_str());
                 d->lost = true;
-                if (fence_obj) fence_obj->signaled = true;
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit");
                 return r;
             }
         }
@@ -19798,12 +20657,21 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                     ? tsi->pSignalSemaphoreValues[sn]
                     : 0;
             if (!queue_signal(d, semp, value, "vkQueueSubmit")) {
-                if (fence_obj) fence_obj->signaled = true;
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit");
                 return VK_ERROR_DEVICE_LOST;
             }
         }
     }
-    if (fence_obj) fence_obj->signaled = true;
+    if (fence_obj) {
+        std::string error;
+        std::lock_guard<std::mutex> lock(fence_obj->mutex);
+        if (!fence_signal_locked(fence_obj, "vkQueueSubmit", &error)) {
+            ICD_ERROR("vkQueueSubmit: %s", error.c_str());
+            d->lost = true;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -19851,7 +20719,12 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
             uint64_t current = 0;
             {
                 std::lock_guard<std::mutex> lock(semp->mutex);
-                current = semp->value;
+                if (!sem_current_timeline_locked(semp, &current,
+                                                 "vkQueueSubmit2")) {
+                    ICD_ERROR("vkQueueSubmit2: could not read the timeline "
+                              "semaphore value for %p", (void*)semp);
+                    return false;
+                }
             }
             it = staged.emplace(semp, current).first;
         }
@@ -20011,7 +20884,14 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                 ICD_ERROR("vkQueueSubmit2: timeline wait for value %llu timed "
                           "out",
                           static_cast<unsigned long long>(info.value));
-                if (fence_obj) fence_obj->signaled = true;
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (semp->type == VK_SEMAPHORE_TYPE_BINARY &&
+                !wait_binary_semaphore(semp, "vkQueueSubmit2")) {
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
                 return VK_ERROR_DEVICE_LOST;
             }
         }
@@ -20023,7 +20903,8 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
             if (r != VK_SUCCESS) {
                 ICD_ERROR("%s", error.c_str());
                 d->lost = true;
-                if (fence_obj) fence_obj->signaled = true;
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
                 return r;
             }
         }
@@ -20034,12 +20915,21 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
             const uint64_t value =
                 semp->type == VK_SEMAPHORE_TYPE_TIMELINE ? info.value : 0;
             if (!queue_signal(d, semp, value, "vkQueueSubmit2")) {
-                if (fence_obj) fence_obj->signaled = true;
+                if (fence_obj)
+                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
                 return VK_ERROR_DEVICE_LOST;
             }
         }
     }
-    if (fence_obj) fence_obj->signaled = true;
+    if (fence_obj) {
+        std::string error;
+        std::lock_guard<std::mutex> lock(fence_obj->mutex);
+        if (!fence_signal_locked(fence_obj, "vkQueueSubmit2", &error)) {
+            ICD_ERROR("vkQueueSubmit2: %s", error.c_str());
+            d->lost = true;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -35704,16 +36594,63 @@ vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo,
     (void)pAllocator;
     if (!valid_device(device) || !pFence || !pCreateInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_FENCE_CREATE_INFO ||
-        pCreateInfo->pNext ||
         (pCreateInfo->flags & ~VK_FENCE_CREATE_SIGNALED_BIT) != 0) {
-        ICD_ERROR("vkCreateFence: bad sType/flags/pNext");
+        ICD_ERROR("vkCreateFence: bad sType/flags");
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkExportFenceCreateInfo* export_info = nullptr;
+    for (const VkBaseInStructure* b = reinterpret_cast<
+             const VkBaseInStructure*>(pCreateInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType != VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO ||
+            export_info) {
+            ICD_ERROR("vkCreateFence: unsupported or duplicate pNext "
+                      "structure sType %u",
+                      static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        export_info =
+            reinterpret_cast<const VkExportFenceCreateInfo*>(b);
+    }
+    bool exportable_opaque = false;
+    if (export_info) {
+        if (!ext_fence_core_available(d)) {
+            ICD_ERROR("vkCreateFence: VkExportFenceCreateInfo requires "
+                      "Vulkan 1.1 or the VK_KHR_external_fence extension "
+                      "(and its capability instance extension on Vulkan 1.0)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (export_info->sType !=
+            VK_STRUCTURE_TYPE_EXPORT_FENCE_CREATE_INFO) {
+            ICD_ERROR("vkCreateFence: bad VkExportFenceCreateInfo sType");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (export_info->pNext != nullptr) {
+            ICD_ERROR("vkCreateFence: VkExportFenceCreateInfo pNext must be "
+                      "NULL");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((export_info->handleTypes &
+             ~static_cast<VkExternalFenceHandleTypeFlags>(
+                 VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT)) != 0) {
+            ICD_ERROR("vkCreateFence: unsupported external fence handle "
+                      "types 0x%x (only OPAQUE_FD is implemented; SYNC_FD, "
+                      "Win32 and dma-buf handles are rejected)",
+                      static_cast<unsigned>(export_info->handleTypes));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        exportable_opaque =
+            (export_info->handleTypes &
+             VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
     }
     VkFence_T* f = new_obj<VkFence_T>();
     f->h.type = ObjType::Fence;
-    f->device = reinterpret_cast<VkDevice_T*>(device);
+    f->device = d;
     f->signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
+    f->exportable_opaque = exportable_opaque;
     *pFence = reinterpret_cast<VkFence>(f);
     return VK_SUCCESS;
 }
@@ -35724,25 +36661,54 @@ vkDestroyFence(VkDevice device, VkFence fence,
     (void)pAllocator;
     if (!valid_device(device) || !fence) return;
     VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-    if (is_obj(&f->h, ObjType::Fence)) free_obj(f);
+    if (is_obj(&f->h, ObjType::Fence)) {
+        {
+            std::lock_guard<std::mutex> lock(f->mutex);
+            fence_close_current_locked(f);
+            fence_clear_saved_locked(f);
+        }
+        free_obj(f);
+    }
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device,
                                                             VkFence fence) {
     if (!valid_device(device) || !fence) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-    if (!is_obj(&f->h, ObjType::Fence)) return VK_ERROR_INITIALIZATION_FAILED;
-    return f->signaled ? VK_SUCCESS : VK_NOT_READY;
+    if (!is_obj(&f->h, ObjType::Fence) || f->device != d)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    std::lock_guard<std::mutex> lock(f->mutex);
+    return fence_signaled_locked(f) ? VK_SUCCESS : VK_NOT_READY;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(
     VkDevice device, uint32_t fenceCount, const VkFence* pFences) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (fenceCount > 0 && !pFences) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     for (uint32_t i = 0; i < fenceCount; ++i) {
         VkFence_T* f = reinterpret_cast<VkFence_T*>(pFences[i]);
-        if (!is_obj(&f->h, ObjType::Fence))
+        if (!is_obj(&f->h, ObjType::Fence) || f->device != d) {
+            ICD_ERROR("vkResetFences: invalid fence");
             return VK_ERROR_INITIALIZATION_FAILED;
-        f->signaled = false;
+        }
+    }
+    for (uint32_t i = 0; i < fenceCount; ++i) {
+        VkFence_T* f = reinterpret_cast<VkFence_T*>(pFences[i]);
+        std::string error;
+        std::lock_guard<std::mutex> lock(f->mutex);
+        if (f->temporary) {
+            // Restoring the prior permanent payload is distinct from the
+            // following unsignal operation; both happen in this reset.
+            fence_close_current_locked(f);
+            fence_restore_saved_locked(f);
+        }
+        if (!fence_unsignal_locked(f, "vkResetFences", &error)) {
+            ICD_ERROR("vkResetFences: %s", error.c_str());
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     return VK_SUCCESS;
 }
@@ -35757,27 +36723,100 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
             .boolean("waitAll", waitAll != VK_FALSE)
             .u64("timeout", timeout));
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    // Submission is synchronous, so a fence that is not signaled can never
-    // become signaled by this device.  Report VK_TIMEOUT instead of blocking.
     if (fenceCount == 0) return VK_SUCCESS;
-    bool all = true;
-    bool any = false;
+    if (!pFences) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    std::vector<VkFence_T*> fences(fenceCount);
+    bool any_external = false;
     for (uint32_t i = 0; i < fenceCount; ++i) {
         VkFence_T* f = reinterpret_cast<VkFence_T*>(pFences[i]);
-        if (!is_obj(&f->h, ObjType::Fence))
+        if (!is_obj(&f->h, ObjType::Fence) || f->device != d) {
+            ICD_ERROR("vkWaitForFences: invalid fence");
             return VK_ERROR_INITIALIZATION_FAILED;
-        if (f->signaled)
-            any = true;
-        else
-            all = false;
+        }
+        fences[i] = f;
+        std::lock_guard<std::mutex> lock(f->mutex);
+        if (f->fd >= 0 || f->temporary) any_external = true;
     }
-    if (waitAll ? all : any) {
+    auto satisfied = [&](bool* any, bool* all) -> bool {
+        *any = false;
+        *all = true;
+        for (VkFence_T* f : fences) {
+            std::lock_guard<std::mutex> lock(f->mutex);
+            if (fence_signaled_locked(f))
+                *any = true;
+            else
+                *all = false;
+        }
+        return waitAll == VK_TRUE ? *all : *any;
+    };
+    bool any = false, all = true;
+    if (satisfied(&any, &all)) {
         trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
         return VK_SUCCESS;
     }
-    (void)timeout;
-    ICD_WARN("vkWaitForFences: fences cannot become signaled (synchronous "
-             "backend); returning VK_TIMEOUT");
+    if (!any_external) {
+        // Plain fences on this synchronous backend have no external producer;
+        // preserve the historical immediate VK_TIMEOUT instead of blocking.
+        ICD_WARN("vkWaitForFences: fences cannot become signaled (synchronous "
+                 "backend); returning VK_TIMEOUT");
+        trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
+        return VK_TIMEOUT;
+    }
+    if (timeout == 0) {
+        trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
+        return VK_TIMEOUT;
+    }
+    auto now = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point deadline;
+    if (timeout == UINT64_MAX) {
+        // Bound an indefinitely blocking wait like the queue-side timeline
+        // wait so a malformed caller cannot wedge the test process.
+        deadline = now + std::chrono::seconds(10);
+    } else {
+        constexpr uint64_t kMaxWaitNs =
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 4);
+        deadline = now + std::chrono::nanoseconds(
+                                static_cast<int64_t>(
+                                    std::min(timeout, kMaxWaitNs)));
+    }
+    for (;;) {
+        now = std::chrono::steady_clock::now();
+        if (satisfied(&any, &all)) {
+            trace_span.arg(
+                aurora::trace::Args().str("result", "VK_SUCCESS"));
+            return VK_SUCCESS;
+        }
+        now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - now);
+        int wait_ms = static_cast<int>(std::min<int64_t>(remain.count(), 5));
+        if (wait_ms < 0) wait_ms = 0;
+        std::vector<struct pollfd> pfds;
+        for (VkFence_T* f : fences) {
+            std::lock_guard<std::mutex> lock(f->mutex);
+            if (f->fd >= 0) {
+                struct pollfd p {};
+                p.fd = f->fd;
+                p.events = POLLIN;
+                pfds.push_back(p);
+            }
+        }
+        if (pfds.empty()) {
+            std::this_thread::sleep_for(
+                std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 1));
+        } else {
+            int r = ::poll(pfds.data(),
+                           static_cast<nfds_t>(pfds.size()), wait_ms);
+            (void)r;
+        }
+    }
+    if (satisfied(&any, &all)) {
+        trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
+        return VK_SUCCESS;
+    }
+    ICD_WARN("vkWaitForFences: timed out waiting for an external fence");
     trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
     return VK_TIMEOUT;
 }
@@ -35790,20 +36829,39 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO ||
+        pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateSemaphore: bad sType or non-zero flags");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkSemaphoreType type = VK_SEMAPHORE_TYPE_BINARY;
     uint64_t initial_value = 0;
     const VkSemaphoreTypeCreateInfo* type_info = nullptr;
+    const VkExportSemaphoreCreateInfo* export_info = nullptr;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          b; b = b->pNext) {
-        if (b->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
-            continue;
-        if (type_info) {
-            ICD_ERROR("vkCreateSemaphore: duplicate "
-                      "VkSemaphoreTypeCreateInfo in the pNext chain");
-            return VK_ERROR_INITIALIZATION_FAILED;
+        if (b->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
+            if (type_info) {
+                ICD_ERROR("vkCreateSemaphore: duplicate "
+                          "VkSemaphoreTypeCreateInfo in the pNext chain");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            type_info =
+                reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
+        } else if (b->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
+            if (export_info) {
+                ICD_ERROR("vkCreateSemaphore: duplicate "
+                          "VkExportSemaphoreCreateInfo in the pNext chain");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            export_info =
+                reinterpret_cast<const VkExportSemaphoreCreateInfo*>(b);
+        } else {
+            ICD_ERROR("vkCreateSemaphore: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        type_info = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
     }
     if (type_info) {
         type = type_info->semaphoreType;
@@ -35827,11 +36885,44 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    bool exportable_opaque = false;
+    if (export_info) {
+        if (!ext_sem_core_available(d)) {
+            ICD_ERROR("vkCreateSemaphore: VkExportSemaphoreCreateInfo requires "
+                      "Vulkan 1.1 or the VK_KHR_external_semaphore extension "
+                      "(and its capability instance extension on Vulkan 1.0)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (export_info->sType !=
+            VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
+            ICD_ERROR("vkCreateSemaphore: bad "
+                      "VkExportSemaphoreCreateInfo sType");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (export_info->pNext != nullptr) {
+            ICD_ERROR("vkCreateSemaphore: VkExportSemaphoreCreateInfo pNext "
+                      "must be NULL");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((export_info->handleTypes &
+             ~static_cast<VkExternalSemaphoreHandleTypeFlags>(
+                 VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT)) != 0) {
+            ICD_ERROR("vkCreateSemaphore: unsupported external semaphore "
+                      "handle types 0x%x (only OPAQUE_FD is implemented; "
+                      "SYNC_FD, Win32, dma-buf/syncobj handles are rejected)",
+                      static_cast<unsigned>(export_info->handleTypes));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        exportable_opaque =
+            (export_info->handleTypes &
+             VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
+    }
     VkSemaphore_T* s = new_obj<VkSemaphore_T>();
     s->h.type = ObjType::Semaphore;
     s->device = d;
     s->type = type;
     s->value = initial_value;
+    s->exportable_opaque = exportable_opaque;
     *pSemaphore = reinterpret_cast<VkSemaphore>(s);
     return VK_SUCCESS;
 }
@@ -35842,7 +36933,14 @@ vkDestroySemaphore(VkDevice device, VkSemaphore semaphore,
     (void)pAllocator;
     if (!valid_device(device) || !semaphore) return;
     VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(semaphore);
-    if (is_obj(&s->h, ObjType::Semaphore)) free_obj(s);
+    if (is_obj(&s->h, ObjType::Semaphore)) {
+        {
+            std::lock_guard<std::mutex> lock(s->mutex);
+            sem_close_current_locked(s);
+            sem_clear_saved_locked(s);
+        }
+        free_obj(s);
+    }
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
@@ -35859,7 +36957,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     std::lock_guard<std::mutex> lock(s->mutex);
-    *pValue = s->value;
+    uint64_t v = 0;
+    if (!sem_current_timeline_locked(s, &v,
+                                     "vkGetSemaphoreCounterValue"))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *pValue = v;
     return VK_SUCCESS;
 }
 
@@ -35901,11 +37003,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
         }
         sems[i] = s;
     }
+    bool read_failed = false;
     auto satisfied = [&]() {
         bool all_ok = true, any_ok = false;
         for (uint32_t i = 0; i < sems.size(); ++i) {
             std::lock_guard<std::mutex> lock(sems[i]->mutex);
-            if (sems[i]->value >= pWaitInfo->pValues[i])
+            uint64_t v = 0;
+            if (!sem_current_timeline_locked(sems[i], &v,
+                                             "vkWaitSemaphores")) {
+                read_failed = true;
+                return false;
+            }
+            if (v >= pWaitInfo->pValues[i])
                 any_ok = true;
             else
                 all_ok = false;
@@ -35914,6 +37023,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
                                                               : all_ok;
     };
     if (satisfied()) return VK_SUCCESS;
+    if (read_failed) return VK_ERROR_INITIALIZATION_FAILED;
     if (timeout == 0) return VK_TIMEOUT;
     auto deadline = std::chrono::steady_clock::time_point::max();
     if (timeout != UINT64_MAX) {
@@ -35928,6 +37038,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
         if (satisfied()) return VK_SUCCESS;
+        if (read_failed) return VK_ERROR_INITIALIZATION_FAILED;
     }
     return satisfied() ? VK_SUCCESS : VK_TIMEOUT;
 }
@@ -35955,18 +37066,327 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
                   "signaled from the host");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (pSignalInfo->sType != VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO ||
+        pSignalInfo->pNext != nullptr) {
+        ICD_ERROR("vkSignalSemaphore: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string error;
     {
         std::lock_guard<std::mutex> lock(s->mutex);
-        if (pSignalInfo->value <= s->value) {
-            ICD_ERROR("vkSignalSemaphore: value %llu is not greater than the "
-                      "current value %llu",
-                      static_cast<unsigned long long>(pSignalInfo->value),
-                      static_cast<unsigned long long>(s->value));
+        if (!sem_timeline_signal_locked(s, pSignalInfo->value,
+                                        "vkSignalSemaphore", &error)) {
+            ICD_ERROR("vkSignalSemaphore: %s", error.c_str());
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        s->value = pSignalInfo->value;
     }
     s->cv.notify_all();
+    return VK_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// External fence/semaphore FD entry points (VK_KHR_external_*_fd)
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkImportFenceFdKHR(
+    VkDevice device, const VkImportFenceFdInfoKHR* pImportFenceFdInfo) {
+    if (!valid_device(device) || !pImportFenceFdInfo)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    const VkImportFenceFdInfoKHR& info = *pImportFenceFdInfo;
+    if (!ext_fence_fd_available(d)) {
+        ICD_ERROR("vkImportFenceFdKHR: requires the "
+                  "VK_KHR_external_fence_fd device extension (and its "
+                  "external_fence/capabilities dependencies)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info.sType != VK_STRUCTURE_TYPE_IMPORT_FENCE_FD_INFO_KHR ||
+        info.pNext != nullptr) {
+        ICD_ERROR("vkImportFenceFdKHR: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((info.flags & ~VK_FENCE_IMPORT_TEMPORARY_BIT) != 0) {
+        ICD_ERROR("vkImportFenceFdKHR: unsupported import flags 0x%x",
+                  static_cast<unsigned>(info.flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info.handleType != VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        ICD_ERROR("vkImportFenceFdKHR: unsupported external fence handle type "
+                  "0x%x (only OPAQUE_FD is implemented; SYNC_FD and Win32 are "
+                  "rejected)",
+                  static_cast<unsigned>(info.handleType));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkFence_T* f = reinterpret_cast<VkFence_T*>(info.fence);
+    if (!is_obj(&f->h, ObjType::Fence) || f->device != d) {
+        ICD_ERROR("vkImportFenceFdKHR: invalid or foreign fence");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info.fd < 0 || !ext_fd_valid(info.fd)) {
+        ICD_ERROR("vkImportFenceFdKHR: invalid file descriptor %d", info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!ext_owned_try_add(info.fd)) {
+        ICD_ERROR("vkImportFenceFdKHR: file descriptor %d is already owned by "
+                  "Vulkan", info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    bool known = false;
+    if (!ext_check_kind(info.fd, ExtPayloadKind::Fence, &known)) {
+        ext_owned_forget(info.fd);
+        ICD_ERROR("vkImportFenceFdKHR: file descriptor %d refers to a "
+                  "non-fence external synchronization payload", info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    {
+        std::lock_guard<std::mutex> lock(f->mutex);
+        if ((info.flags & VK_FENCE_IMPORT_TEMPORARY_BIT) != 0) {
+            if (!f->temporary) {
+                f->saved_valid = true;
+                f->saved_fd = f->fd;
+                f->saved_signaled = f->signaled;
+                f->saved_exportable_opaque = f->exportable_opaque;
+                f->saved_imported = f->imported;
+                f->temporary = true;
+            } else {
+                fence_close_current_locked(f);
+            }
+            f->fd = info.fd;
+            f->signaled = false;
+            f->exportable_opaque = true;
+            f->imported = true;
+        } else {
+            fence_close_current_locked(f);
+            fence_clear_saved_locked(f);
+            f->fd = info.fd;
+            f->signaled = false;
+            f->exportable_opaque = true;
+            f->imported = true;
+            f->temporary = false;
+        }
+    }
+    ext_register_kind(info.fd, ExtPayloadKind::Fence);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceFdKHR(
+    VkDevice device, const VkFenceGetFdInfoKHR* pGetFdInfo, int* pFd) {
+    if (!valid_device(device) || !pGetFdInfo || !pFd)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (!ext_fence_fd_available(d)) {
+        ICD_ERROR("vkGetFenceFdKHR: requires the "
+                  "VK_KHR_external_fence_fd device extension (and its "
+                  "external_fence/capabilities dependencies)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkFenceGetFdInfoKHR& info = *pGetFdInfo;
+    if (info.sType != VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR ||
+        info.pNext != nullptr) {
+        ICD_ERROR("vkGetFenceFdKHR: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info.handleType != VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        ICD_ERROR("vkGetFenceFdKHR: unsupported external fence handle type "
+                  "0x%x (only OPAQUE_FD is implemented; SYNC_FD and Win32 are "
+                  "rejected)",
+                  static_cast<unsigned>(info.handleType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkFence_T* f = reinterpret_cast<VkFence_T*>(info.fence);
+    if (!is_obj(&f->h, ObjType::Fence) || f->device != d) {
+        ICD_ERROR("vkGetFenceFdKHR: invalid or foreign fence");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::lock_guard<std::mutex> lock(f->mutex);
+    if (!f->exportable_opaque) {
+        ICD_ERROR("vkGetFenceFdKHR: fence was not created with OPAQUE_FD in "
+                  "VkExportFenceCreateInfo::handleTypes (and its current "
+                  "payload is not an imported OPAQUE_FD)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::string error;
+    if (!fence_ensure_fd_locked(f, &error)) {
+        ICD_ERROR("vkGetFenceFdKHR: %s", error.c_str());
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    int new_fd = ext_dup_cloexec(f->fd);
+    if (new_fd < 0) {
+        ICD_ERROR("vkGetFenceFdKHR: dup of fence fd failed: %s",
+                  std::strerror(errno));
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    ext_note_exported_kind(new_fd, ExtPayloadKind::Fence);
+    *pFd = new_fd;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkImportSemaphoreFdKHR(
+    VkDevice device,
+    const VkImportSemaphoreFdInfoKHR* pImportSemaphoreFdInfo) {
+    if (!valid_device(device) || !pImportSemaphoreFdInfo)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    const VkImportSemaphoreFdInfoKHR& info = *pImportSemaphoreFdInfo;
+    if (!ext_sem_fd_available(d)) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: requires the "
+                  "VK_KHR_external_semaphore_fd device extension (and its "
+                  "external_semaphore/capabilities dependencies)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info.sType != VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR ||
+        info.pNext != nullptr) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((info.flags & ~VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) != 0) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: unsupported import flags 0x%x",
+                  static_cast<unsigned>(info.flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (info.handleType != VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: unsupported external semaphore "
+                  "handle type 0x%x (only OPAQUE_FD is implemented; SYNC_FD, "
+                  "Win32, dma-buf/syncobj are rejected)",
+                  static_cast<unsigned>(info.handleType));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(info.semaphore);
+    if (!is_obj(&s->h, ObjType::Semaphore) || s->device != d) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: invalid or foreign semaphore");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const bool temporary =
+        (info.flags & VK_SEMAPHORE_IMPORT_TEMPORARY_BIT) != 0;
+    if (temporary && s->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: "
+                  "VK_SEMAPHORE_IMPORT_TEMPORARY_BIT is invalid for a timeline "
+                  "semaphore payload");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info.fd < 0 || !ext_fd_valid(info.fd)) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: invalid file descriptor %d",
+                  info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!ext_owned_try_add(info.fd)) {
+        ICD_ERROR("vkImportSemaphoreFdKHR: file descriptor %d is already "
+                  "owned by Vulkan", info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    const ExtPayloadKind expected =
+        s->type == VK_SEMAPHORE_TYPE_TIMELINE
+            ? ExtPayloadKind::SemaphoreTimeline
+            : ExtPayloadKind::SemaphoreBinary;
+    bool known = false;
+    if (!ext_check_kind(info.fd, expected, &known)) {
+        ext_owned_forget(info.fd);
+        ICD_ERROR("vkImportSemaphoreFdKHR: file descriptor %d does not match "
+                  "the destination semaphore type", info.fd);
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    uint64_t timeline_value = 0;
+    if (s->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+        if (!ext_fd_read_timeline(info.fd, &timeline_value,
+                                  "vkImportSemaphoreFdKHR")) {
+            ext_owned_forget(info.fd);
+            ICD_ERROR("vkImportSemaphoreFdKHR: file descriptor %d does not "
+                      "carry a readable timeline value", info.fd);
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (temporary) {
+            if (!s->temporary) {
+                s->saved_valid = true;
+                s->saved_fd = s->fd;
+                s->saved_type = s->type;
+                s->saved_value = s->value;
+                s->saved_binary_signaled = s->binary_signaled;
+                s->saved_exportable_opaque = s->exportable_opaque;
+                s->saved_imported = s->imported;
+                s->temporary = true;
+            } else {
+                sem_close_current_locked(s);
+            }
+            s->fd = info.fd;
+            s->binary_signaled = false;
+            s->exportable_opaque = true;
+            s->imported = true;
+        } else {
+            sem_close_current_locked(s);
+            sem_clear_saved_locked(s);
+            s->fd = info.fd;
+            s->exportable_opaque = true;
+            s->imported = true;
+            s->temporary = false;
+            if (s->type == VK_SEMAPHORE_TYPE_TIMELINE)
+                s->value = timeline_value;
+            else
+                s->binary_signaled = false;
+        }
+    }
+    ext_register_kind(info.fd, expected);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreFdKHR(
+    VkDevice device, const VkSemaphoreGetFdInfoKHR* pGetFdInfo, int* pFd) {
+    if (!valid_device(device) || !pGetFdInfo || !pFd)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (!ext_sem_fd_available(d)) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: requires the "
+                  "VK_KHR_external_semaphore_fd device extension (and its "
+                  "external_semaphore/capabilities dependencies)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkSemaphoreGetFdInfoKHR& info = *pGetFdInfo;
+    if (info.sType != VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR ||
+        info.pNext != nullptr) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (info.handleType !=
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: unsupported external semaphore handle "
+                  "type 0x%x (only OPAQUE_FD is implemented; SYNC_FD, Win32, "
+                  "dma-buf/syncobj are rejected)",
+                  static_cast<unsigned>(info.handleType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(info.semaphore);
+    if (!is_obj(&s->h, ObjType::Semaphore) || s->device != d) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: invalid or foreign semaphore");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (!s->exportable_opaque) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: semaphore was not created with "
+                  "OPAQUE_FD in VkExportSemaphoreCreateInfo::handleTypes "
+                  "(and its current payload is not an imported OPAQUE_FD)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::string error;
+    if (!sem_ensure_fd_locked(s, "vkGetSemaphoreFdKHR", &error)) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: %s", error.c_str());
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    int new_fd = ext_dup_cloexec(s->fd);
+    if (new_fd < 0) {
+        ICD_ERROR("vkGetSemaphoreFdKHR: dup of semaphore fd failed: %s",
+                  std::strerror(errno));
+        return VK_ERROR_TOO_MANY_OBJECTS;
+    }
+    ext_note_exported_kind(new_fd, s->type == VK_SEMAPHORE_TYPE_TIMELINE
+                                     ? ExtPayloadKind::SemaphoreTimeline
+                                     : ExtPayloadKind::SemaphoreBinary);
+    *pFd = new_fd;
     return VK_SUCCESS;
 }
 

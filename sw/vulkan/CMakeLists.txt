@@ -2619,6 +2619,32 @@ set_tests_properties(demo_vecadd_sim demo_saxpy_sim demo_matmul_sim PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
+# Bounded Vulkan 1.1 external fence/semaphore OPAQUE_FD synchronization:
+# extension/API gating, capability queries (core + KHR aliases), real Linux
+# eventfd export/import, fork/thread interop, temporary imports, binary and
+# timeline semaphore restrictions, fence signal/export/import/wait/reset and
+# a RefBackend-vs-RTL differential with real RTL kernel/CP FENCE evidence.
+add_executable(test_external_sync tests/test_external_sync.cpp)
+target_include_directories(test_external_sync PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_external_sync PRIVATE vulkan_aurora)
+target_compile_definitions(test_external_sync PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_external_sync shader_vecadd)
+add_test(NAME external_sync_host_positive
+  COMMAND test_external_sync positive)
+add_test(NAME external_sync_host_negative
+  COMMAND test_external_sync negative)
+add_test(NAME external_sync_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_external_sync_rtl.py"
+          "$<TARGET_FILE:test_external_sync>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/external_sync_rtl")
+set_tests_properties(external_sync_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
 add_executable(test_sim_backend tests/test_sim_backend.cpp)
 target_link_libraries(test_sim_backend PRIVATE aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_sim_backend PRIVATE
