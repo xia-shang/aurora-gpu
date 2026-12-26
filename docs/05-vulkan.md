@@ -1393,6 +1393,8 @@ or RTL ABI is added.
 
 **External fence/semaphore.** Bounded Vulkan 1.1 `VK_KHR_external_fence*` / `external_semaphore*` OPAQUE_FD support is implemented on host RefBackend and RTL SimBackend (`docs/06` §63): capability queries, export/import info, eventfd-backed FD get/import, duplicate/ownership/temporary-vs-permanent payload semantics, binary/timeline semaphore handling, real CP FENCE signaling on RTL and workspace fork/process interop; SYNC_FD/Win32/dma-buf and malformed/cross-kind handles reject loudly.
 
+**External memory.** Bounded Vulkan 1.1 `VK_KHR_external_memory*` `OPAQUE_FD` sharing is implemented on host RefBackend and RTL SimBackend (`docs/06` §64): capability/image/buffer properties, export/import FD allocations with memfd/`MAP_SHARED` backing, dedicated allocation checks, stable UUIDs, cross-process/fork+SCM_RIGHTS sharing and RTL simulator placement of aliased shared buffers; DMA_BUF/Win32/other handle types reject loudly.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
