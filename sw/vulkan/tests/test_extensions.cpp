@@ -55,6 +55,7 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_synchronization2",
     "VK_KHR_copy_commands2",
     "VK_KHR_shader_subgroup_extended_types",
+    "VK_KHR_descriptor_update_template",
     "VK_EXT_descriptor_indexing",
     "VK_EXT_robustness2",
     "VK_KHR_buffer_device_address",

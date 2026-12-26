@@ -902,6 +902,7 @@ bool test_limits_and_features(Ctx& ctx) {
         "VK_EXT_conditional_rendering", "VK_EXT_robustness2",
         "VK_KHR_buffer_device_address", "VK_KHR_cooperative_matrix",
         "VK_EXT_texture_compression_astc_hdr",
+        "VK_KHR_descriptor_update_template",
     };
     for (const char* want : must_have) {
         bool found = false;
@@ -2116,8 +2117,8 @@ bool test_entry_points_and_opaque_addresses(Ctx& ctx) {
     VkDescriptorUpdateTemplate tmpl = VK_NULL_HANDLE;
     EXPECT(vkCreateDescriptorUpdateTemplate(ctx.device, &dutci, nullptr,
                                             &tmpl) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "descriptor update template create rejected loudly");
+               VK_ERROR_INITIALIZATION_FAILED,
+           "empty descriptor update template rejected loudly");
     EXPECT(tmpl == VK_NULL_HANDLE, "descriptor update template stays null");
 
     // Bounded command-buffer state entry points record without crashing.

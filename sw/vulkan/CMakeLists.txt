@@ -1977,6 +1977,19 @@ add_dependencies(test_primitive_id shader_primitive_id_vert
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
   shader_primitive_id_bad_geom)
 add_test(NAME primitive_id_host COMMAND test_primitive_id)
+# Core Vulkan 1.1 descriptor update templates (VK_KHR_descriptor_update_template)
+# host contract/validation/lifetime and RefBackend-vs-RTL execution.
+add_executable(test_descriptor_update_template
+  tests/test_descriptor_update_template.cpp)
+target_include_directories(test_descriptor_update_template PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_descriptor_update_template PRIVATE vulkan_aurora)
+target_compile_definitions(test_descriptor_update_template PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_descriptor_update_template shader_conformance_update
+  shader_storage_image shader_integer_sample_u shader_texel_buffer_uniform)
+add_test(NAME descriptor_update_template_host
+  COMMAND test_descriptor_update_template)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
@@ -2622,6 +2635,21 @@ add_test(NAME primitive_id_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/primitive_id_rtl")
 set_tests_properties(primitive_id_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Core Vulkan 1.1 descriptor update template RefBackend-vs-RTL differential
+# (extension/API gating, validation matrices, all supported descriptor types,
+# update-after-bind, descriptor copy, pool reset, lifetime and real RTL
+# dispatches consuming template-updated descriptors).
+add_test(NAME descriptor_update_template_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_descriptor_update_template_rtl.py"
+          "$<TARGET_FILE:test_descriptor_update_template>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/descriptor_update_template_rtl")
+set_tests_properties(descriptor_update_template_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
