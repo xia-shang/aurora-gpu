@@ -219,8 +219,7 @@ struct Ctx {
 };
 
 VkResult create_device_probe(bool multi_viewport, bool vp_index,
-                             bool layer, bool enable_ext,
-                             VkDevice* out) {
+                             bool layer, VkDevice* out) {
     *out = VK_NULL_HANDLE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -237,14 +236,11 @@ VkResult create_device_probe(bool multi_viewport, bool vp_index,
     f2.features.multiViewport = multi_viewport ? VK_TRUE : VK_FALSE;
     f2.features.largePoints = VK_TRUE;
     f2.pNext = &f12;
-    const char* ext = "VK_EXT_shader_viewport_index_layer";
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &f2;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = enable_ext ? 1u : 0u;
-    dci.ppEnabledExtensionNames = enable_ext ? &ext : nullptr;
     return vkCreateDevice(g_phys, &dci, nullptr, out);
 }
 
@@ -604,7 +600,9 @@ bool test_contract() {
         if (std::strcmp(e.extensionName,
                         "VK_EXT_shader_viewport_index_layer") == 0)
             has_ext = true;
-    EXPECT(has_ext, "VK_EXT_shader_viewport_index_layer advertised");
+    EXPECT(!has_ext,
+           "VK_EXT_shader_viewport_index_layer not advertised (Layer "
+           "unsupported; extension requires both features)");
 
     VkPhysicalDeviceVulkan12Features f12{};
     f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
@@ -620,24 +618,19 @@ bool test_contract() {
            "multiViewport remains advertised");
 
     VkDevice d = VK_NULL_HANDLE;
-    EXPECT(create_device_probe(true, true, false, true, &d) == VK_SUCCESS &&
+    EXPECT(create_device_probe(true, true, false, &d) == VK_SUCCESS &&
                d != VK_NULL_HANDLE,
-           "device enables shaderOutputViewportIndex + EXT extension");
+           "device enables core Vulkan 1.2 shaderOutputViewportIndex");
     if (d) vkDestroyDevice(d, nullptr);
     d = VK_NULL_HANDLE;
-    EXPECT(create_device_probe(true, true, false, false, &d) == VK_SUCCESS &&
-               d != VK_NULL_HANDLE,
-           "core Vulkan 1.2 shaderOutputViewportIndex needs no extension name");
-    if (d) vkDestroyDevice(d, nullptr);
-    d = VK_NULL_HANDLE;
-    EXPECT(create_device_probe(true, true, true, false, &d) != VK_SUCCESS &&
+    EXPECT(create_device_probe(true, true, true, &d) != VK_SUCCESS &&
                d == VK_NULL_HANDLE,
            "shaderOutputLayer request rejected loudly");
-    // Enabling the extension without the feature is legal at device create.
     d = VK_NULL_HANDLE;
-    EXPECT(create_device_probe(true, false, false, true, &d) == VK_SUCCESS &&
+    EXPECT(create_device_probe(true, false, false, &d) == VK_SUCCESS &&
                d != VK_NULL_HANDLE,
-           "extension-only device created for negative pipeline tests");
+           "device without shaderOutputViewportIndex created for negative "
+           "pipeline tests");
     if (d) vkDestroyDevice(d, nullptr);
     return true;
 }
@@ -647,7 +640,7 @@ bool test_negative_pipelines() {
     // vertex shader writes gl_ViewportIndex.
     {
         VkDevice dev = VK_NULL_HANDLE;
-        VK_CHECK(create_device_probe(true, false, false, true, &dev));
+        VK_CHECK(create_device_probe(true, false, false, &dev));
         Ctx c;
         c.attach(dev);
         Target t;
@@ -673,7 +666,7 @@ bool test_negative_pipelines() {
     }
 
     VkDevice dev = VK_NULL_HANDLE;
-    VK_CHECK(create_device_probe(true, true, false, true, &dev));
+    VK_CHECK(create_device_probe(true, true, false, &dev));
     Ctx c;
     c.attach(dev);
     Target t;
@@ -709,7 +702,7 @@ bool test_negative_pipelines() {
 
 bool test_rendering(const std::string& outdir) {
     VkDevice dev = VK_NULL_HANDLE;
-    VK_CHECK(create_device_probe(true, true, false, true, &dev));
+    VK_CHECK(create_device_probe(true, true, false, &dev));
     Ctx c;
     c.attach(dev);
     Target t;

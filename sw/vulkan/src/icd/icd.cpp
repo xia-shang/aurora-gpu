@@ -1354,7 +1354,9 @@ struct VkDevice_T {
     // Core Vulkan 1.1 multiview feature enabled at device creation.
     bool multiview = false;
     // Core Vulkan 1.2 shaderOutputViewportIndex feature enabled at device
-    // creation (also exposed through VK_EXT_shader_viewport_index_layer).
+    // creation.  VK_EXT_shader_viewport_index_layer is not advertised because
+    // the extension exposes both ViewportIndex and Layer outputs and Layer is
+    // not implemented (CTS feature/extension consistency requires both bits).
     bool shader_output_viewport_index = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
@@ -3040,9 +3042,9 @@ const ExtEntry kDeviceExtensions[] = {
     // Vulkan 1.3 inline uniform blocks (also core in 1.3).
     {"VK_EXT_inline_uniform_block", 1},
     // Vulkan 1.2/1.3 shader layout and invocation-control features.
-    // VK_EXT_shader_viewport_index_layer promotes to core 1.2
-    // shaderOutputViewportIndex; shaderOutputLayer remains unadvertised.
-    {"VK_EXT_shader_viewport_index_layer", 1},
+    // Core shaderOutputViewportIndex is supported directly; the
+    // VK_EXT_shader_viewport_index_layer extension is intentionally not
+    // advertised because it also requires shaderOutputLayer (unimplemented).
     {"VK_EXT_scalar_block_layout", 1},
     {"VK_KHR_uniform_buffer_standard_layout", 1},
     {"VK_EXT_shader_demote_to_helper_invocation", 1},
@@ -25185,8 +25187,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             !d->shader_output_viewport_index) {
             ICD_ERROR("vkCreateGraphicsPipelines: vertex shader "
                       "gl_ViewportIndex output requires the "
-                      "shaderOutputViewportIndex feature (or "
-                      "VK_EXT_shader_viewport_index_layer) to be enabled");
+                      "shaderOutputViewportIndex feature to be enabled");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }

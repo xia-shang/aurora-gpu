@@ -1382,14 +1382,17 @@ or RTL ABI is added.
 **Texel buffers.** Bounded core `VkBufferView` + `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`/`STORAGE_TEXEL_BUFFER` support is implemented on host RefBackend and RTL SimBackend (`docs/06` §47). Uniform fetch (`samplerBuffer`/`usamplerBuffer`/`isamplerBuffer` + `OpImageFetch`) covers R32_SFLOAT/UINT/SINT; storage read/write (`imageBuffer` + `OpImageRead`/`OpImageWrite`) covers R32_SFLOAT/UINT/SINT, RGBA8_UNORM and RGBA16F, with `OpImageTexelPointer` R32_UINT/SINT atomics. Format queries advertise `bufferFeatures` uniformly; SPIR-V `OpTypeImage Dim=Buffer` lowers to the existing storage-image descriptor table and guarded `LDG`/`STG`/`ATOM` path with no RTL/MMIO/ISA/backend change. Unsupported formats/usages/operations reject loudly; out-of-range/null R32 fetches return the shared zero-word expansion and writes/atomics are discarded safely.
 
 **Multi-viewport and ViewportIndex.** Core Vulkan 1.2 `shaderOutputViewportIndex`
-and `VK_EXT_shader_viewport_index_layer` plumbing are implemented on host
-RefBackend and default RTL SimBackend (`docs/06` §48): vertex `BuiltIn
-ViewportIndex` selects viewport/scissor slots `0..15` per primitive using the
-provoking vertex across static and dynamic viewport/scissor state (including
-`*_WITH_COUNT`); out-of-range indices deterministically discard the primitive.
-Fragment builtins, declaration-only outputs and layer output are rejected
-loudly; the path propagates through guarded RTL/backend/script changes without
-altering the default block ABI or contracts.
+is implemented on host RefBackend and default RTL SimBackend (`docs/06` §48):
+vertex `BuiltIn ViewportIndex` selects viewport/scissor slots `0..15` per
+primitive using the provoking vertex across static and dynamic
+viewport/scissor state (including `*_WITH_COUNT`); out-of-range indices
+deterministically discard the primitive. `VK_EXT_shader_viewport_index_layer`
+is not advertised because the extension exposes both ViewportIndex and Layer
+outputs and `shaderOutputLayer` remains unimplemented (truthful feature query
+reports only `shaderOutputViewportIndex`). Fragment builtins, declaration-only
+outputs and layer output are rejected loudly; the path propagates through
+guarded RTL/backend/script changes without altering the default block ABI or
+contracts.
 
 **Multi-draw.** `VK_EXT_multi_draw` is advertised and accepted at device
 creation, with `VkPhysicalDeviceMultiDrawFeaturesEXT::multiDraw = VK_TRUE`
