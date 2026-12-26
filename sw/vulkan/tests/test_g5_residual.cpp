@@ -1427,9 +1427,9 @@ bool test_subgroup(Ctx& ctx, std::vector<uint8_t>* dump) {
     destroy_pipeline(ctx, &p);
 
     Pipe bad;
-    if (!create_pipeline(ctx, dir + "/subgroup_bad_i64.spv",
+    if (!create_pipeline(ctx, dir + "/subgroup_bad_f64.spv",
                          {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER}, 0, false, &bad,
-                         "subgroup negative: 64-bit forms rejected"))
+                         "subgroup negative: Float64 forms rejected"))
         return false;
     destroy_pipeline(ctx, &bad);
     if (!create_pipeline(ctx, dir + "/subgroup_clustered.spv",

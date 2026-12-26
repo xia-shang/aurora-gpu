@@ -779,6 +779,7 @@ void run_shader_feature_rtl(aurora::AuroraBackend* backend,
         put(&k.constants, aurora::abi::GRAPHICS_IN_STRIDE, is);
         put(&k.constants, aurora::abi::GRAPHICS_OUT_BASE, ob);
         put(&k.constants, aurora::abi::GRAPHICS_OUT_STRIDE, os);
+        put(&k.constants, aurora::abi::GRAPHICS_INVOCATION_COUNT, threads);
         if (cr.bindings.size() != 1) return false;
         put(&k.constants, cr.bindings[0].const_bank_offset, sb);
         put(&k.constants, cr.bindings[0].const_bank_offset + 8,
@@ -3428,6 +3429,8 @@ int main(int argc, char** argv) {
             {"subgroup_shuffle.spv", 32, 4096, 3},
             {"subgroup_divergent.spv", 32, 4096, 0},
             {"subgroup_workgroup48.spv", 48, 2048, 0},
+            {"subgroup_ext64.spv", 32, 2176, 4},
+            {"subgroup_f16.spv", 32, 416, 5},
         };
         auto run_one = [&](aurora::AuroraBackend* be,
                            const aurora::CompileResult& cr,
@@ -3510,6 +3513,61 @@ int main(int argc, char** argv) {
                 }
             } else if (c.input_kind == 3) {
                 for (uint32_t i = 0; i < 32; ++i) input[i] = 1000u + 7u * i;
+            } else if (c.input_kind == 4) {
+                for (int l = 0; l < 32; ++l) {
+                    const int64_t sv =
+                        static_cast<int64_t>(l - 16) * 0x100000001ll +
+                        static_cast<int64_t>(l * 3 - 40);
+                    const uint64_t uv =
+                        0x8000000000000000ull +
+                        static_cast<uint64_t>(l) * 0x100000003ull +
+                        static_cast<uint64_t>(l * 7);
+                    std::memcpy(reinterpret_cast<uint8_t*>(input.data()) +
+                                    8192 + 8 * l,
+                                &sv, 8);
+                    std::memcpy(reinterpret_cast<uint8_t*>(input.data()) +
+                                    8448 + 8 * l,
+                                &uv, 8);
+                }
+            } else if (c.input_kind == 5) {
+                auto half_bits = [](float v) -> uint16_t {
+                    uint32_t bits = 0;
+                    std::memcpy(&bits, &v, 4);
+                    const uint32_t sign = (bits >> 16) & 0x8000u;
+                    const int32_t exp =
+                        static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+                    uint32_t mant = bits & 0x7FFFFFu;
+                    if (exp > 15)
+                        return static_cast<uint16_t>(sign | 0x7C00u);
+                    if (exp < -14) {
+                        if (exp < -24) return static_cast<uint16_t>(sign);
+                        mant |= 0x800000u;
+                        const int shift = -14 - exp + 13;
+                        uint32_t hm = mant >> shift;
+                        const uint32_t rem = mant & ((1u << shift) - 1);
+                        const uint32_t half = 1u << (shift - 1);
+                        if (rem > half || (rem == half && (hm & 1))) ++hm;
+                        return static_cast<uint16_t>(sign | hm);
+                    }
+                    uint32_t hm = mant >> 13;
+                    const uint32_t rem = mant & 0x1FFFu;
+                    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) {
+                        ++hm;
+                        if (hm == 0x400u)
+                            return static_cast<uint16_t>(sign | 0x7C00u);
+                    }
+                    return static_cast<uint16_t>(
+                        sign | ((exp + 15) << 10) | hm);
+                };
+                for (int l = 0; l < 32; ++l) {
+                    const float fv =
+                        0.5f + 0.0625f * static_cast<float>(l % 4) -
+                        0.25f * static_cast<float>((l >> 2) % 2);
+                    const uint16_t h = half_bits(fv);
+                    std::memcpy(reinterpret_cast<uint8_t*>(input.data()) +
+                                    1600 + 2 * l,
+                                &h, 2);
+                }
             }
             std::vector<uint32_t> rtl, cpu;
             uint64_t cycles = 0, ref_cycles = 0;

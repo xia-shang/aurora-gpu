@@ -37,6 +37,7 @@
 #include "pointer_values.hpp"
 #include "storage16.hpp"
 #include "uniform_texel_decode.hpp"
+#include "subgroup_ops.hpp"
 
 namespace aurora {
 namespace llvm_backend {
@@ -149,8 +150,8 @@ enum SpvOp : uint16_t {
     OpLogicalNotEqual = 165,
     OpLogicalOr = 166,
     OpLogicalAnd = 167,
-    OpAll = 154,
-    OpAny = 155,
+    OpAny = 154,
+    OpAll = 155,
     OpIsNan = 156,
     OpIsInf = 157,
     OpIsFinite = 158,
@@ -678,6 +679,7 @@ struct Emitted {
     bool is_vector() const {
         return !comps.empty() && !matrix && !tuple && !array_value;
     }
+    bool is_array() const { return array_value; }
     bool is_matrix() const { return matrix; }
     uint32_t count() const {
         if (is_matrix() || array_value)
@@ -1871,6 +1873,34 @@ private:
                 put_result(a0 & mask_for(rbits));
                 return true;
             }
+            case OpCompositeExtract: {
+                if (a.size() < 5)
+                    return fail(error,
+                                "malformed OpSpecConstantOp CompositeExtract");
+                uint32_t cur = a[3];
+                for (size_t k = 4; k < a.size(); ++k) {
+                    auto cit = constants_.find(cur);
+                    if (cit == constants_.end() || !cit->second.composite)
+                        return fail(error,
+                                    "OpSpecConstantOp CompositeExtract "
+                                    "operand is not a composite constant");
+                    const uint32_t idx = a[k];
+                    if (idx >= cit->second.words.size())
+                        return fail(error,
+                                    "OpSpecConstantOp CompositeExtract index "
+                                    "out of range");
+                    cur = cit->second.words[idx];
+                }
+                uint64_t value = 0;
+                const Type* cty = nullptr;
+                if (!const_scalar(cur, &value, &cty))
+                    return fail(error,
+                                "OpSpecConstantOp CompositeExtract result is "
+                                "not a scalar 32/64-bit integer/boolean "
+                                "constant");
+                put_result(value & mask_for(rbits));
+                return true;
+            }
             default:
                 return fail(error,
                             "OpSpecConstantOp opcode " +
@@ -2085,6 +2115,16 @@ private:
     const Type* type_of(uint32_t id) const {
         auto it = types_.find(id);
         return it == types_.end() ? nullptr : &it->second;
+    }
+    // Type id of an SSA value or constant, recorded while lowering and
+    // parsing.  Used where an instruction's result type does not describe its
+    // operand (OpGroupNonUniformAllEqual, whose result is bool).
+    uint32_t value_type_id(uint32_t id) const {
+        auto vit = value_type_ids_.find(id);
+        if (vit != value_type_ids_.end()) return vit->second;
+        auto cit = constants_.find(id);
+        if (cit != constants_.end()) return cit->second.type;
+        return 0;
     }
     // Batch-15 R1: a Uniform storage-class block must point (possibly via
     // descriptor arrays) at a struct carrying the Block decoration.
@@ -5722,6 +5762,7 @@ private:
                          std::string* error) {
         for (size_t i = 0; i < f.param_ids.size(); ++i) {
             const uint32_t id = f.param_ids[i];
+            value_type_ids_[id] = f.param_types[i];
             const Type* t = type_of(f.param_types[i]);
             if (!t) return fail(error, "helper parameter has a bad type");
             Emitted e;
@@ -5807,36 +5848,36 @@ private:
         os_ << "; Aurora SPIR-V -> LLVM IR front-end\n";
         os_ << "; entry point: " << entry_name_ << "\n";
         for (const char* decl : {
-                 "declare i32 @aurora.global_id_x()",
-                 "declare i32 @aurora.global_id_y()",
-                 "declare i32 @aurora.global_id_z()",
-                 "declare i32 @aurora.local_id_x()",
-                 "declare i32 @aurora.local_id_y()",
-                 "declare i32 @aurora.local_id_z()",
-                 "declare i32 @aurora.workgroup_id_x()",
-                 "declare i32 @aurora.workgroup_id_y()",
-                 "declare i32 @aurora.workgroup_id_z()",
-                 "declare i32 @aurora.num_workgroups_x()",
-                 "declare i32 @aurora.num_workgroups_y()",
-                 "declare i32 @aurora.num_workgroups_z()",
-                 "declare i32 @aurora.local_index()",
-                 "declare i32 @aurora.graphics_invocation_index()",
-                 "declare i32 @aurora.graphics_invocation_count()",
-                 "declare i32 @aurora.vertex_index()",
-                 "declare i32 @aurora.instance_index()",
-                 "declare i32 @aurora.base_vertex()",
-                 "declare i32 @aurora.base_instance()",
-                 "declare i32 @aurora.draw_index()",
-                 "declare i32 @aurora.view_index()",
+                 "declare i32 @aurora.global_id_x() readnone nounwind willreturn",
+                 "declare i32 @aurora.global_id_y() readnone nounwind willreturn",
+                 "declare i32 @aurora.global_id_z() readnone nounwind willreturn",
+                 "declare i32 @aurora.local_id_x() readnone nounwind willreturn",
+                 "declare i32 @aurora.local_id_y() readnone nounwind willreturn",
+                 "declare i32 @aurora.local_id_z() readnone nounwind willreturn",
+                 "declare i32 @aurora.workgroup_id_x() readnone nounwind willreturn",
+                 "declare i32 @aurora.workgroup_id_y() readnone nounwind willreturn",
+                 "declare i32 @aurora.workgroup_id_z() readnone nounwind willreturn",
+                 "declare i32 @aurora.num_workgroups_x() readnone nounwind willreturn",
+                 "declare i32 @aurora.num_workgroups_y() readnone nounwind willreturn",
+                 "declare i32 @aurora.num_workgroups_z() readnone nounwind willreturn",
+                 "declare i32 @aurora.local_index() readnone nounwind willreturn",
+                 "declare i32 @aurora.graphics_invocation_index() readnone nounwind willreturn",
+                 "declare i32 @aurora.graphics_invocation_count() readnone nounwind willreturn",
+                 "declare i32 @aurora.vertex_index() readnone nounwind willreturn",
+                 "declare i32 @aurora.instance_index() readnone nounwind willreturn",
+                 "declare i32 @aurora.base_vertex() readnone nounwind willreturn",
+                 "declare i32 @aurora.base_instance() readnone nounwind willreturn",
+                 "declare i32 @aurora.draw_index() readnone nounwind willreturn",
+                 "declare i32 @aurora.view_index() readnone nounwind willreturn",
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
                  "declare i32 @aurora.inline_i32(i32)",
                  "declare float @aurora.inline_f32(i32)",
-                 "declare ptr @aurora.buffer(i32)",
-                 "declare ptr @aurora.uniform_buffer(i32)",
+                 "declare ptr @aurora.buffer(i32) readnone nounwind willreturn",
+                 "declare ptr @aurora.uniform_buffer(i32) readnone nounwind willreturn",
                  "declare ptr @aurora.buffer_array(i32, i32, i32)",
                  "declare ptr @aurora.uniform_buffer_array(i32, i32, i32)",
-                 "declare ptr @aurora.shared(i32)",
+                 "declare ptr @aurora.shared(i32) readnone nounwind willreturn",
                  "declare ptr @aurora.shared_ptr(i32)",
                  "declare i32 @aurora.shared_offset(ptr)",
                  "declare ptr @aurora.buffer_ptr(i64)",
@@ -5847,9 +5888,9 @@ private:
                  "declare void @aurora.memory_barrier(i32, i32)",
                  "declare void @aurora.discard()",
                  "declare void @aurora.cache_policy(i32)",
-                 "declare float @aurora.f16_to_f32(i16)",
-                 "declare i16 @aurora.f32_to_f16(float)",
-                 "declare i16 @aurora.f32_to_f16_rtz(float)",
+                 "declare float @aurora.f16_to_f32(i16) readnone nounwind willreturn",
+                 "declare i16 @aurora.f32_to_f16(float) readnone nounwind willreturn",
+                 "declare i16 @aurora.f32_to_f16_rtz(float) readnone nounwind willreturn",
                  "declare i32 @aurora.dot_i8(i32, i32)",
                  "declare i32 @aurora.dot_u8(i32, i32)",
                  "declare i32 @aurora.dot_i8_sat(i32, i32, i32)",
@@ -5986,20 +6027,20 @@ private:
                  "declare i64 @aurora.buffer_array_range(i32, i32, i32)",
                  "declare ptr @aurora.null_load_ptr()",
                  "declare ptr @aurora.null_store_ptr()",
-                 "declare float @aurora.fabs(float)",
-                 "declare float @aurora.fsqrt(float)",
-                 "declare float @aurora.ffma(float, float, float)",
-                 "declare float @aurora.fmin(float, float)",
-                 "declare float @aurora.fmax(float, float)",
-                 "declare float @aurora.ftrunc(float)",
-                 "declare float @aurora.ffloor(float)",
-                 "declare float @aurora.fceil(float)",
-                 "declare float @aurora.ffract(float)",
-                 "declare i32 @aurora.iabs(i32)",
-                 "declare i32 @aurora.imin(i32, i32)",
-                 "declare i32 @aurora.imax(i32, i32)",
-                 "declare i32 @aurora.umin(i32, i32)",
-                 "declare i32 @aurora.umax(i32, i32)",
+                 "declare float @aurora.fabs(float) readnone nounwind willreturn",
+                 "declare float @aurora.fsqrt(float) readnone nounwind willreturn",
+                 "declare float @aurora.ffma(float, float, float) readnone nounwind willreturn",
+                 "declare float @aurora.fmin(float, float) readnone nounwind willreturn",
+                 "declare float @aurora.fmax(float, float) readnone nounwind willreturn",
+                 "declare float @aurora.ftrunc(float) readnone nounwind willreturn",
+                 "declare float @aurora.ffloor(float) readnone nounwind willreturn",
+                 "declare float @aurora.fceil(float) readnone nounwind willreturn",
+                 "declare float @aurora.ffract(float) readnone nounwind willreturn",
+                 "declare i32 @aurora.iabs(i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.imin(i32, i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.imax(i32, i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.umin(i32, i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.umax(i32, i32) readnone nounwind willreturn",
                  "declare i32 @aurora.atomic_i32(ptr, i32, i32, i32, i32, i32, i32)",
                  "declare i64 @aurora.atomic_i64(ptr, i64, i64, i32, i32, i32, i32, i32)",
                  "declare i1 @aurora.subgroup_elect()",
@@ -6010,13 +6051,15 @@ private:
                  "declare i32 @aurora.subgroup_shfl(i32, i32, i32)",
                  "declare i32 @aurora.subgroup_broadcast_first(i32)",
                  "declare i32 @aurora.subgroup_reduce(i32, i32, i32)",
-                 "declare i32 @aurora.subgroup_local_id()",
-                 "declare i32 @aurora.subgroup_id()",
-                 "declare i32 @aurora.num_subgroups()",
-                 "declare i32 @aurora.popc(i32)",
-                 "declare i32 @aurora.clz(i32)",
-                 "declare i32 @aurora.brev(i32)",
-                 "declare i32 @aurora.ctz(i32)",
+                 "declare i64 @aurora.subgroup_reduce64(i64, i32, i32)",
+                 "declare i1 @aurora.subgroup_all_equal64(i64)",
+                 "declare i32 @aurora.subgroup_local_id() readnone nounwind willreturn",
+                 "declare i32 @aurora.subgroup_id() readnone nounwind willreturn",
+                 "declare i32 @aurora.num_subgroups() readnone nounwind willreturn",
+                 "declare i32 @aurora.popc(i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.clz(i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.brev(i32) readnone nounwind willreturn",
+                 "declare i32 @aurora.ctz(i32) readnone nounwind willreturn",
              }) {
             os_ << decl << "\n";
         }
@@ -9119,6 +9162,15 @@ private:
                b == BuiltInSubgroupLtMask;
     }
 
+    // Wave32 subgroup local invocation id (0..31).  Explicitly masking the
+    // raw lane-id intrinsic lets LLVM prove the range for shifts and switches
+    // (e.g. gl_SubgroupInvocationID / 32 is always 0).
+    std::string subgroup_local_id_expr() {
+        const std::string raw =
+            tmp_expr("call i32 @aurora.subgroup_local_id()");
+        return tmp_expr("and i32 " + raw + ", 31");
+    }
+
     bool subgroup_mask_component(uint32_t builtin, uint32_t comp,
                                  Emitted* out, std::string* error) {
         Emitted e;
@@ -9132,7 +9184,7 @@ private:
             return true;
         }
         const std::string lane =
-            tmp_expr("call i32 @aurora.subgroup_local_id()");
+            subgroup_local_id_expr();
         auto mask_lt = [&]() -> std::string {
             const std::string shifted =
                 tmp_expr("shl i32 1, " + lane);
@@ -9250,10 +9302,8 @@ private:
             return true;
         }
         if (v.ty == "i64" || v.ty == "double")
-            return fail(error, "64-bit subgroup operations are not supported "
-                               "(VK_KHR_shader_subgroup_extended_types here "
-                               "covers bounded 8/16-bit result types only; "
-                               "subgroup values are 8/16/32-bit)");
+            return fail(error, "64-bit floating-point subgroup operations are "
+                               "not supported (Float64 is not advertised)");
         return fail(error, "unsupported subgroup scalar type '" + v.ty + "'");
     }
 
@@ -9291,18 +9341,98 @@ private:
                     " " + tr + " to i32");
                 return true;
             }
-            return fail(error, "subgroup integer results must be 8/16/32-bit "
-                               "(bounded VK_KHR_shader_subgroup_extended_types "
-                               "coverage does not include 64-bit result types)");
+            if (rt->width == 64 && bits.ty == "i64") {
+                out->ty = "i64";
+                out->text = bits.text;
+                return true;
+            }
+            return fail(error, "subgroup integer results must be 8/16/32/64-bit");
         }
         if (rt->kind == Type::Float) {
+            if (rt->width == 16) {
+                // Half values are carried as raw i16 bit patterns.
+                out->ty = "i16";
+                out->text = tmp_expr("trunc i32 " + bits.text + " to i16");
+                return true;
+            }
             if (rt->width != 32)
-                return fail(error, "subgroup float results must be 32-bit");
+                return fail(error,
+                            "subgroup float results must be 16 or 32-bit "
+                            "(Float64 is not advertised)");
             out->ty = "float";
             out->text = tmp_expr("bitcast i32 " + bits.text + " to float");
             return true;
         }
         return fail(error, "unsupported subgroup result type");
+    }
+
+    static bool subgroup_is_i64(const Type* t) {
+        return t && t->kind == Type::Int && t->width == 64;
+    }
+    static bool subgroup_is_f16(const Type* t) {
+        return t && t->kind == Type::Float && t->width == 16;
+    }
+
+    // Subgroup half conversion uses the exact integer-ALU binary16<->binary32
+    // expansion shared with graphics stage I/O instead of the legacy
+    // @aurora.f16_to_f32/@aurora.f32_to_f16 intrinsics (F2F.F32/F2F.F16),
+    // which the RTL FPU does not implement.  This keeps compute subgroup
+    // float16 operations executable on both RefBackend and RTL.
+    std::string subgroup_f16_to_f32(const std::string& i16_text) {
+        const std::string h32 =
+            tmp_expr("zext i16 " + i16_text + " to i32");
+        const std::string bits = storage_f16_to_f32_bits(h32);
+        return tmp_expr("bitcast i32 " + bits + " to float");
+    }
+    std::string subgroup_f32_to_f16(const std::string& f32_text) {
+        const std::string bits =
+            tmp_expr("bitcast float " + f32_text + " to i32");
+        const std::string h32 = storage_f32_to_f16_bits(bits);
+        return tmp_expr("trunc i32 " + h32 + " to i16");
+    }
+
+    // Split an i64 SSA value into its two 32-bit halves, run the existing
+    // 32-bit subgroup shuffle primitive on each half, and reassemble.
+    bool subgroup_shuffle_i64(const Emitted& value, const std::string& amount,
+                              int mode, Emitted* out, std::string* error) {
+        if (value.ty != "i64" || value.is_vector() || value.is_matrix())
+            return fail(error, "64-bit subgroup shuffle operand must be i64");
+        const std::string lo = tmp_expr("trunc i64 " + value.text + " to i32");
+        const std::string hi_sh = tmp_expr("lshr i64 " + value.text + ", 32");
+        const std::string hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+        const std::string slo = tmp_expr(
+            "call i32 @aurora.subgroup_shfl(i32 " + lo + ", i32 " + amount +
+            ", i32 " + std::to_string(mode) + ")");
+        const std::string shi = tmp_expr(
+            "call i32 @aurora.subgroup_shfl(i32 " + hi + ", i32 " + amount +
+            ", i32 " + std::to_string(mode) + ")");
+        const std::string lo64 = tmp_expr("zext i32 " + slo + " to i64");
+        const std::string hi64 = tmp_expr("zext i32 " + shi + " to i64");
+        const std::string hi_shl = tmp_expr("shl i64 " + hi64 + ", 32");
+        out->ty = "i64";
+        out->uniform = false;
+        out->text = tmp_expr("or i64 " + lo64 + ", " + hi_shl);
+        return true;
+    }
+
+    bool subgroup_broadcast_first_i64(const Emitted& value, Emitted* out,
+                                      std::string* error) {
+        if (value.ty != "i64" || value.is_vector() || value.is_matrix())
+            return fail(error, "64-bit subgroup broadcast operand must be i64");
+        const std::string lo = tmp_expr("trunc i64 " + value.text + " to i32");
+        const std::string hi_sh = tmp_expr("lshr i64 " + value.text + ", 32");
+        const std::string hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+        const std::string slo = tmp_expr(
+            "call i32 @aurora.subgroup_broadcast_first(i32 " + lo + ")");
+        const std::string shi = tmp_expr(
+            "call i32 @aurora.subgroup_broadcast_first(i32 " + hi + ")");
+        const std::string lo64 = tmp_expr("zext i32 " + slo + " to i64");
+        const std::string hi64 = tmp_expr("zext i32 " + shi + " to i64");
+        const std::string hi_shl = tmp_expr("shl i64 " + hi64 + ", 32");
+        out->ty = "i64";
+        out->uniform = false;
+        out->text = tmp_expr("or i64 " + lo64 + ", " + hi_shl);
+        return true;
     }
 
     bool subgroup_scalar_i32(const Emitted& v, const char* what,
@@ -9326,6 +9456,8 @@ private:
     bool subgroup_shuffle_scalar(const Type* rt, const Emitted& value,
                                  const std::string& amount, int mode,
                                  Emitted* out, std::string* error) {
+        if (subgroup_is_i64(rt))
+            return subgroup_shuffle_i64(value, amount, mode, out, error);
         Emitted vb;
         if (!subgroup_value_bits_typed(value, rt, &vb, error)) return false;
         Emitted bits;
@@ -9339,6 +9471,8 @@ private:
 
     bool subgroup_broadcast_first_scalar(const Type* rt, const Emitted& value,
                                          Emitted* out, std::string* error) {
+        if (subgroup_is_i64(rt))
+            return subgroup_broadcast_first_i64(value, out, error);
         Emitted vb;
         if (!subgroup_value_bits_typed(value, rt, &vb, error)) return false;
         Emitted bits;
@@ -9352,32 +9486,45 @@ private:
     bool subgroup_reduce_scalar(uint16_t op, const Type* elem_rt,
                                 const Emitted& value, int group,
                                 Emitted* out, std::string* error) {
+        namespace sgo = subgroup_ops;
         int opcode = -1;
         bool logical = false, is_float = false;
         switch (op) {
-            case OpGroupNonUniformIAdd: opcode = 0; break;
-            case OpGroupNonUniformIMul: opcode = 8; break;
-            case OpGroupNonUniformSMin: opcode = 1; break;
-            case OpGroupNonUniformSMax: opcode = 2; break;
-            case OpGroupNonUniformUMin: opcode = 6; break;
-            case OpGroupNonUniformUMax: opcode = 7; break;
-            case OpGroupNonUniformBitwiseAnd: opcode = 3; break;
-            case OpGroupNonUniformBitwiseOr: opcode = 4; break;
-            case OpGroupNonUniformBitwiseXor: opcode = 5; break;
-            case OpGroupNonUniformFAdd: opcode = 9; is_float = true; break;
-            case OpGroupNonUniformFMul: opcode = 12; is_float = true; break;
-            case OpGroupNonUniformFMin: opcode = 10; is_float = true; break;
-            case OpGroupNonUniformFMax: opcode = 11; is_float = true; break;
+            case OpGroupNonUniformIAdd: opcode = sgo::kAdd; break;
+            case OpGroupNonUniformIMul: opcode = sgo::kMul; break;
+            case OpGroupNonUniformSMin: opcode = sgo::kSMin; break;
+            case OpGroupNonUniformSMax: opcode = sgo::kSMax; break;
+            case OpGroupNonUniformUMin: opcode = sgo::kUMin; break;
+            case OpGroupNonUniformUMax: opcode = sgo::kUMax; break;
+            case OpGroupNonUniformBitwiseAnd: opcode = sgo::kBitwiseAnd; break;
+            case OpGroupNonUniformBitwiseOr: opcode = sgo::kBitwiseOr; break;
+            case OpGroupNonUniformBitwiseXor: opcode = sgo::kBitwiseXor; break;
+            case OpGroupNonUniformFAdd:
+                opcode = sgo::kFAdd;
+                is_float = true;
+                break;
+            case OpGroupNonUniformFMul:
+                opcode = sgo::kFMul;
+                is_float = true;
+                break;
+            case OpGroupNonUniformFMin:
+                opcode = sgo::kFMin;
+                is_float = true;
+                break;
+            case OpGroupNonUniformFMax:
+                opcode = sgo::kFMax;
+                is_float = true;
+                break;
             case OpGroupNonUniformLogicalAnd:
-                opcode = 3;
+                opcode = sgo::kBitwiseAnd;
                 logical = true;
                 break;
             case OpGroupNonUniformLogicalOr:
-                opcode = 4;
+                opcode = sgo::kBitwiseOr;
                 logical = true;
                 break;
             case OpGroupNonUniformLogicalXor:
-                opcode = 5;
+                opcode = sgo::kBitwiseXor;
                 logical = true;
                 break;
             default:
@@ -9392,20 +9539,70 @@ private:
                 return fail(error, "logical subgroup reduction operand must "
                                    "be scalar bool");
         } else if (is_float) {
-            if (elem_rt->kind != Type::Float || elem_rt->width != 32)
+            if (elem_rt->kind != Type::Float ||
+                (elem_rt->width != 16 && elem_rt->width != 32))
                 return fail(error, "floating-point subgroup reductions "
-                                   "require 32-bit float");
-            if (value.ty != "float" || value.is_vector())
+                                   "require 16 or 32-bit float (Float64 is "
+                                   "not advertised)");
+            if (elem_rt->width == 32 &&
+                (value.ty != "float" || value.is_vector()))
                 return fail(error, "floating-point subgroup reduction "
                                    "operand must be scalar float");
+            if (elem_rt->width == 16 &&
+                (value.ty != "i16" || value.is_vector()))
+                return fail(error, "16-bit floating-point subgroup reduction "
+                                   "operand must be scalar float16");
+        } else if (elem_rt->kind == Type::Int && elem_rt->width == 64) {
+            if (value.ty != "i64" || value.is_vector())
+                return fail(error, "64-bit subgroup reduction operand must "
+                                   "be scalar i64");
+            Emitted bits;
+            bits.ty = "i64";
+            bits.uniform = false;
+            bits.text = tmp_expr(
+                "call i64 @aurora.subgroup_reduce64(i64 " + value.text +
+                ", i32 " + std::to_string(opcode) + ", i32 " +
+                std::to_string(group) + ")");
+            out->ty = "i64";
+            out->uniform = bits.uniform;
+            out->text = bits.text;
+            return true;
         } else {
             if (elem_rt->kind != Type::Int ||
                 (elem_rt->width != 8 && elem_rt->width != 16 &&
                  elem_rt->width != 32))
                 return fail(error, "integer subgroup reductions are "
-                                   "supported for 8/16/32-bit integers only "
-                                   "(64-bit extended types are not "
-                                   "advertised)");
+                                   "supported for 8/16/32/64-bit integers");
+        }
+        if (!logical && !is_float && group != 0 &&
+            elem_rt->kind == Type::Int &&
+            (elem_rt->width == 8 || elem_rt->width == 16) &&
+            (opcode == sgo::kSMin || opcode == sgo::kSMax)) {
+            const bool is_min = opcode == sgo::kSMin;
+            if (elem_rt->width == 8)
+                opcode = is_min ? sgo::kSMin8 : sgo::kSMax8;
+            else
+                opcode = is_min ? sgo::kSMin16 : sgo::kSMax16;
+        }
+        if (is_float && elem_rt->width == 16) {
+            // Half values are raw i16 bits: widen to f32 for the shared
+            // 32-bit float reduction path, then round back to half.  Use the
+            // integer-ALU conversion (no F2F.F16/F2F.F32) so compute
+            // subgroups execute identically on RTL, which has no FP16
+            // conversion unit.
+            const std::string f32 = subgroup_f16_to_f32(value.text);
+            const std::string bits32 =
+                tmp_expr("bitcast float " + f32 + " to i32");
+            const std::string resbits = tmp_expr(
+                "call i32 @aurora.subgroup_reduce(i32 " + bits32 +
+                ", i32 " + std::to_string(opcode) + ", i32 " +
+                std::to_string(group) + ")");
+            const std::string rf =
+                tmp_expr("bitcast i32 " + resbits + " to float");
+            out->ty = "i16";
+            out->uniform = false;
+            out->text = subgroup_f32_to_f16(rf);
+            return true;
         }
         Emitted vb;
         if (!subgroup_value_bits_typed(value, elem_rt, &vb, error))
@@ -9497,8 +9694,47 @@ private:
                                        "be bool");
                 Emitted v;
                 if (!operand(ins.args[3], &v, error)) return false;
+                // The result is bool; recover the operand's declared type to
+                // distinguish float16 from int16 and to select the 64-bit
+                // integer equality path.
+                const Type* vt = type_of(value_type_id(ins.args[3]));
+                const Type* et = vt;
+                if (vt && vt->kind == Type::Vector)
+                    et = type_of(vt->elem);
                 auto scalar_equal = [&](const Emitted& c, Emitted* out) -> bool {
+                    if (subgroup_is_i64(et) ||
+                        (et == nullptr && c.ty == "i64")) {
+                        if (c.ty != "i64" || c.is_vector())
+                            return fail(error, "64-bit subgroup allEqual "
+                                               "operand must be i64");
+                        Emitted e;
+                        e.ty = "i1";
+                        e.uniform = false;
+                        e.text = tmp_expr(
+                            "call i1 @aurora.subgroup_all_equal64(i64 " +
+                            c.text + ")");
+                        *out = e;
+                        return true;
+                    }
                     Emitted bits;
+                    if (subgroup_is_f16(et)) {
+                        if (c.ty != "i16" || c.is_vector())
+                            return fail(error, "float16 subgroup allEqual "
+                                               "operand must be float16");
+                        const std::string f = subgroup_f16_to_f32(c.text);
+                        bits.ty = "i32";
+                        bits.uniform = false;
+                        bits.text =
+                            tmp_expr("bitcast float " + f + " to i32");
+                        Emitted e;
+                        e.ty = "i1";
+                        e.uniform = false;
+                        e.text = tmp_expr(
+                            "call i1 @aurora.subgroup_all_equal(i32 " +
+                            bits.text + ", i32 1)");
+                        *out = e;
+                        return true;
+                    }
                     if (!subgroup_value_bits(c, &bits, error)) return false;
                     const int is_float = c.ty == "float" ? 1 : 0;
                     Emitted e;
@@ -9514,9 +9750,22 @@ private:
                     if (v.comps.empty())
                         return fail(error, "empty vector in subgroup allEqual");
                     Emitted acc;
+                    // Reuse identical component evaluations (splat vectors and
+                    // constants) so a 4-component AllEqual does not duplicate
+                    // four identical lane-vote sequences and inflate GPR
+                    // pressure.
+                    std::map<std::string, Emitted> equal_cache;
                     for (size_t k = 0; k < v.comps.size(); ++k) {
+                        const std::string key =
+                            v.comps[k].ty + ":" + v.comps[k].text;
+                        auto kit = equal_cache.find(key);
                         Emitted part;
-                        if (!scalar_equal(v.comps[k], &part)) return false;
+                        if (kit != equal_cache.end()) {
+                            part = kit->second;
+                        } else {
+                            if (!scalar_equal(v.comps[k], &part)) return false;
+                            equal_cache.emplace(key, part);
+                        }
                         if (k == 0) {
                             acc = part;
                         } else {
@@ -9524,8 +9773,7 @@ private:
                             comb.ty = "i1";
                             comb.uniform = false;
                             comb.text = tmp_expr(
-                                "select i1 " + acc.text + ", i1 " +
-                                part.text + ", i1 false");
+                                "and i1 " + acc.text + ", " + part.text);
                             acc = comb;
                         }
                     }
@@ -9583,7 +9831,7 @@ private:
                                        "operand must be a four-component "
                                        "uint vector");
                 const std::string lane =
-                    tmp_expr("call i32 @aurora.subgroup_local_id()");
+                    subgroup_local_id_expr();
                 const std::string shifted =
                     tmp_expr("lshr i32 " + b.comp(0).text + ", " + lane);
                 const std::string bit = tmp_expr("and i32 " + shifted + ", 1");
@@ -9610,23 +9858,18 @@ private:
                 if (!subgroup_scalar_i32(idx, "BallotBitExtract index", &itext,
                                          error))
                     return false;
+                // Wave32: one subgroup is covered by component 0; the upper
+                // three words of a valid ballot are zero.  Masking the index
+                // to 5 bits leaves out-of-range indices undefined per SPIR-V.
                 const std::string sh = tmp_expr("and i32 " + itext + ", 31");
-                const std::string word = tmp_expr("lshr i32 " + itext + ", 5");
-                std::string res = "0";
-                for (int c = 0; c < 4; ++c) {
-                    const std::string shifted = tmp_expr(
-                        "lshr i32 " + b.comp(c).text + ", " + sh);
-                    const std::string bit =
-                        tmp_expr("and i32 " + shifted + ", 1");
-                    const std::string cond = tmp_expr(
-                        "icmp eq i32 " + word + ", " + std::to_string(c));
-                    res = tmp_expr("select i1 " + cond + ", i32 " + bit +
-                                   ", i32 " + res);
-                }
+                const std::string shifted = tmp_expr(
+                    "lshr i32 " + b.comp(0).text + ", " + sh);
+                const std::string bit =
+                    tmp_expr("and i32 " + shifted + ", 1");
                 Emitted e;
                 e.ty = "i1";
                 e.uniform = false;
-                e.text = tmp_expr("icmp ne i32 " + res + ", 0");
+                e.text = tmp_expr("icmp ne i32 " + bit + ", 0");
                 values_[result_id] = e;
                 return true;
             }
@@ -9653,14 +9896,12 @@ private:
                 };
                 std::string result;
                 if (group == 0) {
+                    // Wave32 subgroup: only the 32 bits of component 0 are
+                    // inside the subgroup; upper ballot words are zero.
                     result = popc(b.comp(0).text);
-                    for (int c = 1; c < 4; ++c) {
-                        const std::string pc = popc(b.comp(c).text);
-                        result = tmp_expr("add i32 " + result + ", " + pc);
-                    }
                 } else {
                     const std::string lane =
-                        tmp_expr("call i32 @aurora.subgroup_local_id()");
+                        subgroup_local_id_expr();
                     std::string mask;
                     if (group == 2) {
                         const std::string shifted =
@@ -9703,32 +9944,23 @@ private:
                 if (!b.is_vector() || b.count() != 4)
                     return fail(error, "OpGroupNonUniformBallotFindLSB/MSB "
                                        "ballot operand must be a uvec4");
-                std::string res = tmp_expr("sub i32 0, 1");
+                std::string res;
+                const std::string b0 = b.comp(0).text;
                 if (op == OpGroupNonUniformBallotFindLSB) {
-                    for (int c = 3; c >= 0; --c) {
-                        const std::string nz = tmp_expr(
-                            "icmp ne i32 " + b.comp(c).text + ", 0");
-                        std::string cand = tmp_expr(
-                            "call i32 @aurora.ctz(i32 " + b.comp(c).text + ")");
-                        if (c > 0)
-                            cand = tmp_expr("add i32 " + cand + ", " +
-                                            std::to_string(32 * c));
-                        res = tmp_expr("select i1 " + nz + ", i32 " + cand +
-                                       ", i32 " + res);
-                    }
+                    // ctz(0) is 32 in AISA; map only that out-of-range value
+                    // to the SPIR-V-required -1 without a lane-varying select.
+                    const std::string c = tmp_expr(
+                        "call i32 @aurora.ctz(i32 " + b0 + ")");
+                    const std::string low =
+                        tmp_expr("and i32 " + c + ", 31");
+                    const std::string hi =
+                        tmp_expr("lshr i32 " + c + ", 5");
+                    res = tmp_expr("sub i32 " + low + ", " + hi);
                 } else {
-                    for (int c = 0; c < 4; ++c) {
-                        const std::string nz = tmp_expr(
-                            "icmp ne i32 " + b.comp(c).text + ", 0");
-                        const std::string clz = tmp_expr(
-                            "call i32 @aurora.clz(i32 " + b.comp(c).text + ")");
-                        std::string cand = tmp_expr("sub i32 31, " + clz);
-                        if (c > 0)
-                            cand = tmp_expr("add i32 " + cand + ", " +
-                                            std::to_string(32 * c));
-                        res = tmp_expr("select i1 " + nz + ", i32 " + cand +
-                                       ", i32 " + res);
-                    }
+                    // clz(0) is 32, so 31 - clz(0) is the required -1.
+                    const std::string clz = tmp_expr(
+                        "call i32 @aurora.clz(i32 " + b0 + ")");
+                    res = tmp_expr("sub i32 31, " + clz);
                 }
                 Emitted e;
                 e.ty = "i32";
@@ -9778,7 +10010,7 @@ private:
                                              error))
                         return false;
                     const std::string lane =
-                        tmp_expr("call i32 @aurora.subgroup_local_id()");
+                        subgroup_local_id_expr();
                     const std::string hi = tmp_expr("lshr i32 " + lane + ", 2");
                     const std::string base =
                         tmp_expr("shl i32 " + hi + ", 2");
@@ -10330,12 +10562,17 @@ private:
                 p.builtin == BuiltInSubgroupLocalInvocationId) {
                 if (rt->kind != Type::Int || rt->width != 32)
                     return fail(error, "subgroup builtin must load as i32");
-                const char* fn = p.builtin == BuiltInSubgroupId
-                                     ? "aurora.subgroup_id"
-                                     : "aurora.subgroup_local_id";
+                if (p.builtin == BuiltInSubgroupLocalInvocationId) {
+                    Emitted e;
+                    e.ty = "i32";
+                    e.uniform = false;
+                    e.text = subgroup_local_id_expr();
+                    values_[result_id] = e;
+                    return true;
+                }
                 Emitted e;
                 if (!emit_temp("i32",
-                               std::string("call i32 @") + fn + "()", false,
+                               "call i32 @aurora.subgroup_id()", false,
                                &e))
                     return false;
                 values_[result_id] = e;
@@ -11106,7 +11343,7 @@ private:
             } else {
                 Emitted av;
                 if (!operand(value_id, &av, error)) return false;
-                if (!av.array_value)
+                if (!av.is_array())
                     return fail(error,
                                 "non-constant whole-array store is not "
                                 "supported");
@@ -13203,10 +13440,13 @@ private:
                        Emitted* out, std::string* error) {
         if (c.ty != "i1") return fail(error, "select condition must be i1");
         if (a.ty == "i16" && b.ty == "i16") {
-            // Raw binary16 bits: select preserves the exact encoding.
+            // Raw i16 includes both int16 and binary16 values; OpSelect
+            // returns one operand unchanged (no FP conversion, no NaN
+            // canonicalisation).  Keeping it integer avoids the RTL-
+            // unsupported F2F.F32/F2F.F16 path in compute subgroup shaders.
             out->ty = "i16";
-            out->text = tmp_expr("select i1 " + c.text +
-                                 ", i16 " + a.text + ", i16 " + b.text);
+            out->text = tmp_expr("select i1 " + c.text + ", i16 " + a.text +
+                                 ", i16 " + b.text);
             return true;
         }
         Emitted e;
@@ -13697,9 +13937,12 @@ private:
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
-        if (!rt || (rt->kind != Type::Vector && rt->kind != Type::Matrix))
+        if (!rt ||
+            (rt->kind != Type::Vector && rt->kind != Type::Matrix &&
+             rt->kind != Type::Array))
             return fail(error,
-                        "OpCompositeConstruct supports vectors and matrices");
+                        "OpCompositeConstruct supports vectors, matrices and "
+                        "arrays");
         Emitted out;
         if (rt->kind == Type::Matrix) {
             const Type* col = type_of(rt->elem);
@@ -13708,20 +13951,29 @@ private:
             out.matrix = true;
             out.rows = col->count;
             out.ty = llvm_scalar(*type_of(col->elem));
+        } else if (rt->kind == Type::Array) {
+            if (rt->count == 0)
+                return fail(error, "array constructor has unknown length");
+            const Type* st = scalar_of(rt);
+            if (!st) return fail(error, "array constructor has no scalar type");
+            out.array_value = true;
+            out.array_count = rt->count;
+            out.ty = promoted_ty(*st);
         } else {
             out.ty = llvm_scalar(*type_of(rt->elem));
         }
         for (size_t k = 2; k < ins.args.size(); ++k) {
             Emitted c;
             if (!operand(ins.args[k], &c, error)) return false;
-            if (c.is_vector() || c.is_matrix())
+            if (c.is_vector() || c.is_matrix() || c.is_array())
                 for (const Emitted& part : c.comps) out.comps.push_back(part);
             else
                 out.comps.push_back(c);
         }
-        const uint32_t expect = rt->kind == Type::Matrix
-                                    ? rt->count * out.rows
-                                    : rt->count;
+        const uint32_t expect =
+            rt->kind == Type::Matrix
+                ? rt->count * out.rows
+                : (rt->kind == Type::Array ? value_scalars(rt) : rt->count);
         if (out.comps.size() != expect)
             return fail(error, "OpCompositeConstruct component count "
                                "mismatch");
@@ -13760,7 +14012,7 @@ private:
                 cur = col;
                 continue;
             }
-            if (cur.array_value) {
+            if (cur.is_array()) {
                 if (idx >= cur.array_count)
                     return fail(error, "array extract index out of range");
                 const Type* rt = type_of(ins.args[0]);
@@ -17615,11 +17867,24 @@ private:
             std::memcpy(&b, &v, 4);
             return float_literal_bits(b);
         };
+        const bool half_result =
+            t->kind == Type::Float && t->width == 16;
         auto float_unary = [&](const char* fn) -> bool {
             if (!need(1)) return false;
-            if (a[0].ty != "float")
+            if (a[0].ty != "float") {
+                if (a[0].ty == "i16" && half_result) {
+                    const std::string f = f16_to_f32_value(a[0].text);
+                    const std::string r = tmp_expr(
+                        std::string("call float @aurora.") + fn +
+                        "(float " + f + ")");
+                    out->ty = "i16";
+                    out->uniform = a[0].uniform;
+                    out->text = f32_to_f16_value(r);
+                    return true;
+                }
                 return fail(error, std::string("GLSL.std.450 ") + fn +
                                        " needs a 32-bit float operand");
+            }
             out->ty = "float";
             out->uniform = a[0].uniform;
             out->text = tmp_expr(std::string("call float @aurora.") + fn +
@@ -17628,14 +17893,24 @@ private:
         };
         auto float_binary = [&](const char* fn) -> bool {
             if (!need(2)) return false;
-            if (a[0].ty != "float" || a[1].ty != "float")
+            const bool x16 = a[0].ty == "i16" && a[1].ty == "i16" &&
+                             half_result;
+            if (a[0].ty != "float" && !x16)
                 return fail(error, std::string("GLSL.std.450 ") + fn +
                                        " needs 32-bit float operands");
-            out->ty = "float";
+            if (a[1].ty != "float" && !x16)
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit float operands");
+            const std::string x =
+                x16 ? f16_to_f32_value(a[0].text) : a[0].text;
+            const std::string y =
+                x16 ? f16_to_f32_value(a[1].text) : a[1].text;
+            const std::string r = tmp_expr(
+                std::string("call float @aurora.") + fn + "(float " + x +
+                ", float " + y + ")");
+            out->ty = x16 ? "i16" : "float";
             out->uniform = a[0].uniform && a[1].uniform;
-            out->text = tmp_expr(std::string("call float @aurora.") + fn +
-                                 "(float " + a[0].text + ", float " +
-                                 a[1].text + ")");
+            out->text = x16 ? f32_to_f16_value(r) : r;
             return true;
         };
         auto int_binary = [&](const char* fn) -> bool {
@@ -18014,18 +18289,24 @@ private:
                 return int_binary("umax");
             case GlslFClamp: {
                 if (!need(3)) return false;
+                const bool half_clamp = half_result && a[0].ty == "i16" &&
+                                        a[1].ty == "i16" && a[2].ty == "i16";
                 for (const Emitted& e : a)
-                    if (e.ty != "float")
+                    if (e.ty != "float" && !half_clamp)
                         return fail(error, "GLSL.std.450 FClamp needs "
                                            "32-bit float operands");
+                auto to_f32 = [&](const Emitted& e) {
+                    return half_clamp ? f16_to_f32_value(e.text) : e.text;
+                };
                 const std::string lo = tmp_expr(
-                    "call float @aurora.fmax(float " + a[0].text + ", float " +
-                    a[1].text + ")");
-                out->ty = "float";
-                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
-                out->text = tmp_expr(
+                    "call float @aurora.fmax(float " + to_f32(a[0]) +
+                    ", float " + to_f32(a[1]) + ")");
+                const std::string r = tmp_expr(
                     "call float @aurora.fmin(float " + lo + ", float " +
-                    a[2].text + ")");
+                    to_f32(a[2]) + ")");
+                out->ty = half_clamp ? "i16" : "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = half_clamp ? f32_to_f16_value(r) : r;
                 return true;
             }
             case GlslSClamp:
@@ -18418,6 +18699,8 @@ private:
 
     bool lower_insn(const Insn& ins, std::string* error) {
         current_op_ = ins.op;
+        if (produces_result(ins.op) && ins.args.size() >= 2)
+            value_type_ids_[ins.args[1]] = ins.args[0];
         switch (ins.op) {
             case OpDPdx:
             case OpDPdy:
@@ -19320,6 +19603,10 @@ private:
     std::set<uint32_t> spec_composite_ids_;
     std::set<uint32_t> spec_op_results_;
     std::vector<std::pair<uint32_t, std::vector<uint32_t>>> spec_op_records_;
+    // Result-type id of every SSA value produced by a lowered instruction,
+    // used where the SPIR-V operation's result type does not identify its
+    // operand type (for example OpGroupNonUniformAllEqual).
+    std::map<uint32_t, uint32_t> value_type_ids_;
     uint32_t push_var_ = 0;
     uint32_t push_bytes_ = 0;
     uint32_t push_access_min_ = UINT32_MAX;

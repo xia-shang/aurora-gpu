@@ -25,7 +25,7 @@ MARKERS = (
     "push residual: 8/16-bit/f16-bits push constants exact",
     "feature: storageInputOutput16 accepted",
     "subgroup residual: 8/16-bit extended types exact",
-    "subgroup negative: 64-bit forms rejected",
+    "subgroup negative: Float64 forms rejected",
     "subgroup negative: clustered forms rejected",
     "spec residual: OpSpecConstantOp defaults exact",
     "spec negative: unsupported float OpSpecConstantOp rejected",

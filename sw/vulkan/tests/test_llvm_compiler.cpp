@@ -4597,6 +4597,299 @@ void test_subgroup_extended16() {
                 static_cast<unsigned long long>(insns));
 }
 
+// S6.5 64-bit integer subgroup extended-type breadth: scalar and vector
+// signed/unsigned reductions/scans, broadcasts, shuffles, quad operations and
+// vote allEqual.  Two words per 64-bit lane output, checked bit-exact.
+void test_subgroup_extended64() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("subgroup_ext64.spv"));
+    CHECK(!blob.empty(), "subgroup_ext64.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("subgroup_ext64.before.ll", lr.spirv_ir);
+    maybe_dump("subgroup_ext64.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("subgroup_ext64: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.listing.find("SHFL") != std::string::npos &&
+              lr.result.listing.find("IADD64") != std::string::npos,
+          "subgroup_ext64 lowers to SHFL + 64-bit ALU");
+    const size_t kBytes = 8704;
+    std::vector<uint32_t> in(kBytes / 4, 0), out;
+    int64_t sv[32];
+    uint64_t uv[32];
+    for (int l = 0; l < 32; ++l) {
+        sv[l] = static_cast<int64_t>(l - 16) * 0x100000001ll +
+                static_cast<int64_t>(l * 3 - 40);
+        uv[l] = 0x8000000000000000ull + static_cast<uint64_t>(l) *
+                                            0x100000003ull +
+                static_cast<uint64_t>(l * 7);
+        std::memcpy(reinterpret_cast<uint8_t*>(in.data()) + 8192 + 8 * l,
+                    &sv[l], 8);
+        std::memcpy(reinterpret_cast<uint8_t*>(in.data()) + 8448 + 8 * l,
+                    &uv[l], 8);
+    }
+    uint64_t insns = 0;
+    CHECK(run_words_kernel(lr.result, in, kBytes / 4, 1, &out, &insns,
+                           "subgroup_ext64"),
+          "subgroup_ext64 dispatch");
+    auto get64 = [&](uint32_t block, uint32_t lane) -> uint64_t {
+        const size_t idx = 2 * (block * 32u + lane);
+        return static_cast<uint64_t>(out[idx]) |
+               (static_cast<uint64_t>(out[idx + 1]) << 32);
+    };
+    uint64_t add_s = 0, add_u = 0, mul_s = 1, mul_u = 1;
+    uint64_t and_s = ~0ull, or_u = 0, xor_s = 0, ucmin = ~0ull, ucmax = 0;
+    int64_t smin = 0x7fffffffffffffffLL, smax = (-0x7fffffffffffffffLL - 1);
+    uint64_t add_x = 0;
+    for (int l = 0; l < 32; ++l) {
+        add_s += static_cast<uint64_t>(sv[l]);
+        add_u += uv[l];
+        mul_s *= static_cast<uint64_t>(sv[l]);
+        mul_u *= uv[l];
+        and_s &= static_cast<uint64_t>(sv[l]);
+        or_u |= uv[l];
+        xor_s ^= static_cast<uint64_t>(sv[l]);
+        smin = std::min(smin, sv[l]);
+        smax = std::max(smax, sv[l]);
+        ucmin = std::min(ucmin, uv[l]);
+        ucmax = std::max(ucmax, uv[l]);
+        add_x += static_cast<uint64_t>(sv[l] ^ int64_t(0x12345678));
+    }
+    uint32_t bad = 0;
+    auto expect = [&](uint32_t block, uint32_t lane, uint64_t want,
+                      const char* name) {
+        const uint64_t got = get64(block, lane);
+        if (got != want) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_ext64 %s lane %u: got %#llx want "
+                             "%#llx\n",
+                             name, lane, static_cast<unsigned long long>(got),
+                             static_cast<unsigned long long>(want));
+            ++bad;
+        }
+    };
+    uint64_t incl_add = 0, excl_add = 0, incl_xor = 0;
+    int64_t incl_min = 0x7fffffffffffffffLL;
+    int64_t excl_max = (-0x7fffffffffffffffLL - 1);
+    for (uint32_t l = 0; l < 32; ++l) {
+        const uint64_t s = static_cast<uint64_t>(sv[l]);
+        const uint64_t u = uv[l];
+        incl_add += s;
+        incl_xor ^= u;
+        incl_min = std::min(incl_min, sv[l]);
+        expect(0, l, add_s, "add_s");
+        expect(1, l, add_u, "add_u");
+        expect(2, l, static_cast<uint64_t>(smin), "smin");
+        expect(3, l, static_cast<uint64_t>(smax), "smax");
+        expect(4, l, ucmin, "umin");
+        expect(5, l, ucmax, "umax");
+        expect(6, l, mul_s, "mul_s");
+        expect(7, l, mul_u, "mul_u");
+        expect(8, l, and_s, "and_s");
+        expect(9, l, or_u, "or_u");
+        expect(10, l, xor_s, "xor_s");
+        expect(11, l, incl_add, "incl_add_s");
+        expect(12, l, excl_add, "excl_add_u");
+        expect(13, l, static_cast<uint64_t>(incl_min), "incl_min_s");
+        expect(14, l, static_cast<uint64_t>(excl_max), "excl_max_s");
+        expect(15, l, incl_xor, "incl_xor_u");
+        expect(16, l, static_cast<uint64_t>(sv[0]), "bcast_first");
+        expect(17, l, static_cast<uint64_t>(sv[5]), "bcast5");
+        expect(18, l, static_cast<uint64_t>(sv[l ^ 3u]), "shuffle");
+        expect(19, l, static_cast<uint64_t>(sv[l ^ 7u]), "shuffle_xor");
+        expect(20, l,
+               static_cast<uint64_t>(sv[l < 2u ? l : l - 2u]), "shuffle_up");
+        expect(21, l,
+               static_cast<uint64_t>(sv[l + 4u > 31u ? l : l + 4u]),
+               "shuffle_down");
+        expect(22, l,
+               static_cast<uint64_t>(sv[(l & ~3u) | 1u]), "quad_bcast");
+        expect(23, l, static_cast<uint64_t>(sv[l ^ 1u]), "quad_h");
+        expect(24, l, static_cast<uint64_t>(sv[l ^ 2u]), "quad_v");
+        expect(25, l, static_cast<uint64_t>(sv[l ^ 3u]), "quad_d");
+        expect(26, l, 1, "alleq_const");
+        expect(27, l, 0, "alleq_lane");
+        expect(28, l, 1, "alleq_shared");
+        expect(29, l, add_s, "vec_add_x");
+        expect(30, l, add_x, "vec_add_y");
+        const uint64_t vu4 = uv[4];
+        const uint64_t vu4y = vu4 + 0x100000000ull;
+        expect(31, l, vu4 ^ vu4y, "vec_shuffle_xor");
+        excl_add += u;
+        excl_max = std::max(excl_max, sv[l]);
+    }
+    CHECK(bad == 0, ("subgroup_ext64 mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  subgroup_ext64/LLVM: %zu AISA words, %llu instr, "
+                "64-bit scalar/vector subgroup ops exact\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
+static float test_half_to_float(uint16_t h) {
+    const uint32_t sign = (h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x3FFu;
+            bits = sign | static_cast<uint32_t>(e + 127) << 23 | mant << 13;
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | mant << 13;
+    } else {
+        bits = sign | (exp + 112u) << 23 | mant << 13;
+    }
+    float f = 0;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+static uint16_t test_float_to_half(float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp < -14) {
+        if (exp < -24) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const int shift = -14 - exp + 13;
+        uint32_t hm = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1);
+        const uint32_t half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (hm & 1))) ++hm;
+        return static_cast<uint16_t>(sign | hm);
+    }
+    uint32_t hm = mant >> 13;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (hm & 1))) {
+        ++hm;
+        if (hm == 0x400u) {
+            hm = 0;
+            if (exp + 1 > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+            return static_cast<uint16_t>(sign | ((exp + 1 + 15) << 10));
+        }
+    }
+    return static_cast<uint16_t>(sign | ((exp + 15) << 10) | hm);
+}
+
+void test_subgroup_f16() {
+    const std::vector<uint8_t> blob = read_file(shader("subgroup_f16.spv"));
+    CHECK(!blob.empty(), "subgroup_f16.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("subgroup_f16.before.ll", lr.spirv_ir);
+    maybe_dump("subgroup_f16.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("subgroup_f16: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.listing.find("SHFL") != std::string::npos,
+          "subgroup_f16 lowers to SHFL");
+    CHECK(lr.result.listing.find("F2F") == std::string::npos,
+          "subgroup_f16 avoids RTL-unsupported F2F conversions");
+    const size_t kBytes = 1664;
+    std::vector<uint32_t> in(kBytes / 4, 0), out;
+    float fv[32];
+    uint16_t hb[32];
+    for (int l = 0; l < 32; ++l) {
+        fv[l] = 0.5f + 0.0625f * static_cast<float>(l % 4) -
+                0.25f * static_cast<float>((l >> 2) % 2);
+        hb[l] = test_float_to_half(fv[l]);
+        std::memcpy(reinterpret_cast<uint8_t*>(in.data()) + 1600 + 2 * l,
+                    &hb[l], 2);
+    }
+    uint64_t insns = 0;
+    CHECK(run_words_kernel(lr.result, in, kBytes / 4, 1, &out, &insns,
+                           "subgroup_f16"),
+          "subgroup_f16 dispatch");
+    auto get_half = [&](uint32_t block, uint32_t lane) -> uint16_t {
+        const uint32_t byte = (block * 32u + lane) * 2u;
+        return static_cast<uint16_t>(
+            (out[byte / 4] >> ((byte % 4) * 8)) & 0xFFFFu);
+    };
+    uint32_t bad = 0;
+    auto exact = [&](uint32_t block, uint32_t lane, uint16_t want,
+                     const char* name) {
+        const uint16_t got = get_half(block, lane);
+        if (got != want) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_f16 %s lane %u: got %#x want %#x\n",
+                             name, lane, got, want);
+            ++bad;
+        }
+    };
+    auto close = [&](uint32_t block, uint32_t lane, float want,
+                     const char* name) {
+        const float got = test_half_to_float(get_half(block, lane));
+        const float diff = std::fabs(got - want);
+        if (diff > 0.05f + 0.02f * std::fabs(want)) {
+            if (bad < 8)
+                std::fprintf(stderr,
+                             "subgroup_f16 %s lane %u: got %g want %g\n",
+                             name, lane, got, want);
+            ++bad;
+        }
+    };
+    float sum = 0.0f, prod = 1.0f, fmin = fv[0], fmax = fv[0];
+    for (int l = 0; l < 32; ++l) {
+        sum += fv[l];
+        prod *= fv[l];
+        fmin = std::min(fmin, fv[l]);
+        fmax = std::max(fmax, fv[l]);
+    }
+    float acc = 0.0f, pacc = 1.0f;
+    for (uint32_t l = 0; l < 32; ++l) {
+        close(0, l, sum, "add");
+        close(1, l, prod, "mul");
+        exact(2, l, test_float_to_half(fmin), "min");
+        exact(3, l, test_float_to_half(fmax), "max");
+        const float inc = acc + fv[l];
+        close(4, l, inc, "incl_add");
+        close(5, l, acc, "excl_add");
+        const float pinc = pacc * fv[l];
+        close(6, l, pinc, "incl_mul");
+        close(7, l, pacc, "excl_mul");
+        acc = inc;
+        pacc = pinc;
+        exact(8, l, hb[0], "bcast_first");
+        exact(9, l, hb[5], "bcast5");
+        exact(10, l, hb[7], "shuffle7");
+        exact(11, l, hb[l ^ 3u], "shuffle_xor");
+        exact(12, l, hb[l < 2u ? l : l - 2u], "shuffle_up");
+        exact(13, l, hb[l + 4u > 31u ? l : l + 4u], "shuffle_down");
+        exact(14, l, hb[(l & ~3u) | 1u], "quad_bcast");
+        exact(15, l, hb[l ^ 1u], "quad_h");
+        exact(16, l, hb[l ^ 2u], "quad_v");
+        exact(17, l, hb[l ^ 3u], "quad_d");
+        exact(18, l, 0x0000u, "alleq_var");
+        exact(19, l, 0x3C00u, "alleq_const");
+        exact(20, l, 0x3C00u, "alleq_load");
+        exact(21, l, hb[2], "vec_bcast_x");
+        exact(22, l, hb[2], "vec_bcast_y");
+        exact(23, l, hb[4], "vec_shfl_x");
+        exact(24, l, hb[4], "vec_shfl_y");
+    }
+    CHECK(bad == 0, ("subgroup_f16 mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  subgroup_f16/LLVM: %zu AISA words, %llu instr, "
+                "float16 scalar/vector subgroup ops exact\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
 void test_subgroups() {
     // ---- vote / ballot / ballot-bit ops / subgroup builtins --------------
     {
@@ -5068,7 +5361,7 @@ void test_subgroups() {
     {
         for (const auto& c : std::vector<std::pair<const char*, const char*>>{
                  {"subgroup_clustered.spv", "clustered"},
-                 {"subgroup_bad_i64.spv", "32-bit"},
+                 {"subgroup_bad_f64.spv", "Float64"},
                  {"subgroup_graphics.spv", "compute"}}) {
             const std::vector<uint8_t> blob = read_file(shader(c.first));
             CHECK(!blob.empty(), (std::string(c.first) + " present").c_str());
@@ -8328,6 +8621,8 @@ int main() {
     test_i64_graphics();
     test_subgroups();
     test_subgroup_extended16();
+    test_subgroup_extended64();
+    test_subgroup_f16();
     test_subgroup_primitive_words();
     test_sparse_layout();
     test_storage_images();

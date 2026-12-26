@@ -346,7 +346,8 @@ endforeach()
 # SPIR-V subgroup (GroupNonUniform) / wave32 compiler kernels.
 foreach(shader subgroup_vote subgroup_arith subgroup_float subgroup_shuffle
         subgroup_divergent subgroup_workgroup48 subgroup_workgroup128
-        subgroup_clustered subgroup_bad_i64 subgroup_ext16)
+        subgroup_clustered subgroup_ext64 subgroup_f16 subgroup_bad_f64
+        subgroup_ext16)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1744,11 +1745,12 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_varptr_bad_matrix_ptrchain shader_varptr_bad_workgroup_compare_cap
   shader_int16_ops shader_subgroup_bad_i16 shader_memory_barrier
   shader_descriptor_indexing shader_subgroup_vote
-  shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float
+  shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_ext64
+  shader_subgroup_f16 shader_subgroup_float
   shader_subgroup_shuffle
   shader_subgroup_divergent shader_subgroup_workgroup48
-  shader_subgroup_workgroup128 shader_subgroup_clustered shader_subgroup_bad_i64
-  shader_subgroup_graphics
+  shader_subgroup_workgroup128 shader_subgroup_clustered
+  shader_subgroup_bad_f64 shader_subgroup_graphics
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup
   shader_demote_helper shader_terminate_invocation
   shader_gfx_storage_vert shader_gfx_storage_frag
@@ -2833,7 +2835,7 @@ add_dependencies(test_g5_residual
   shader_uniform_block shader_uniform_robust shader_storage_residual
   shader_push_constants shader_spec_const_op shader_spec_bad
   shader_uniform_write shader_uniform_no_block shader_subgroup_ext16
-  shader_subgroup_bad_i64 shader_subgroup_clustered)
+  shader_subgroup_bad_f64 shader_subgroup_clustered)
 add_test(NAME g5_residual_host COMMAND test_g5_residual)
 add_test(NAME g5_residual_rtl
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_g5_residual_rtl.py"
@@ -3212,6 +3214,7 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
   shader_bda_graphs shader_bda_select shader_bda_atomics shader_bda_ptr_ops
   shader_subgroup_vote shader_subgroup_arith shader_subgroup_ext16
+  shader_subgroup_ext64 shader_subgroup_f16
   shader_subgroup_float shader_subgroup_shuffle shader_subgroup_divergent
   shader_subgroup_workgroup48 shader_subgroup_workgroup128
   shader_scalar_layout shader_ubsl_std430 shader_zero_workgroup

@@ -39,6 +39,7 @@
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
 #include "llvm_backend.hpp"
+#include "subgroup_ops.hpp"
 
 namespace aurora {
 namespace llvm_backend {
@@ -159,8 +160,10 @@ private:
     bool analyze_uses(const std::string& ir);
     bool collect_phis(const std::string& ir);
     bool analyze_cfg(const std::string& ir);
+    struct Phi;
     bool prepare_phi(const std::string& lhs, const std::string& rest,
                      const std::string& block);
+    int ensure_phi_reg(Phi& phi);
     bool parse_and_lower(const std::string& ir);
     bool lower_line(const std::string& line);
     bool lower_instr(const std::string& lhs, const std::string& text);
@@ -248,6 +251,8 @@ private:
     void release_operands(const std::vector<std::string>& names);
     void maybe_release(const std::string& name);
     void release_if_unused(const std::string& name);
+    bool can_release_pinned(const std::string& name) const;
+    void free_val(const std::string& name);
 
     struct Phi {
         std::string name;
@@ -332,6 +337,18 @@ private:
     bool used_preds_[8] = {};
     std::map<std::string, int> uses_left_;
     std::set<std::string> pinned_;
+    // Latest-emitted predecessor block index for each phi result.  Once the
+    // linear emitter has moved past that block, no incoming edge will copy
+    // into the phi destination again, so the register can be released after
+    // its last use (including loop-header phis after their latch).
+    std::map<std::string, int> phi_last_pred_;
+    std::set<std::string> deferred_release_;
+    // Join phi results coalesced onto the loop-header phi register they feed
+    // (if-converted loop-carried update: J = phi [H, pred], [new, body] used
+    // only as H's backedge value).  J shares H's register instead of holding
+    // a separate copy live across the whole loop body.
+    std::map<std::string, std::string> phi_alias_;
+    std::map<std::string, std::string> phi_block_;
     bool any_error_ = false;
 };
 
@@ -378,10 +395,14 @@ int Backend::alloc_regs(int n) {
             }
         }
     }
+    int live_gprs = 0;
+    for (int r = 1; r < value_limit_; ++r)
+        if (reg_refs_[r] > 0) ++live_gprs;
     fail("LLVM backend: register pressure exceeds the " +
          std::to_string(value_limit_ - 1) +
-         " GPR SSA budget (liveness allocation failed; see "
-         "docs/12-llvm-compiler.md)");
+         " GPR SSA budget (liveness allocation failed at block '" +
+         current_block_ + "' with " + std::to_string(live_gprs) +
+         " GPRs live; see docs/12-llvm-compiler.md)");
     return -1;
 }
 
@@ -781,11 +802,15 @@ void Backend::release_operands(const std::vector<std::string>& names) {
     for (const std::string& n : names) maybe_release(n);
 }
 
-void Backend::maybe_release(const std::string& name) {
-    auto it = uses_left_.find(name);
-    if (it == uses_left_.end() || it->second <= 0) return;
-    if (--it->second > 0) return;
-    if (pinned_.count(name)) return;
+bool Backend::can_release_pinned(const std::string& name) const {
+    auto pit = phi_last_pred_.find(name);
+    if (pit == phi_last_pred_.end()) return false;
+    auto cit = block_ix_.find(current_block_);
+    if (cit == block_ix_.end()) return false;
+    return cit->second > pit->second;
+}
+
+void Backend::free_val(const std::string& name) {
     auto vit = vals_.find(name);
     if (vit == vals_.end()) return;
     Val& v = vit->second;
@@ -796,18 +821,31 @@ void Backend::maybe_release(const std::string& name) {
     vit->second.kind = Val::None;
 }
 
+void Backend::maybe_release(const std::string& name) {
+    auto it = uses_left_.find(name);
+    if (it == uses_left_.end() || it->second <= 0) return;
+    if (--it->second > 0) return;
+    if (pinned_.count(name)) {
+        if (!can_release_pinned(name)) {
+            deferred_release_.insert(name);
+            return;
+        }
+    }
+    deferred_release_.erase(name);
+    free_val(name);
+}
+
 void Backend::release_if_unused(const std::string& name) {
     auto it = uses_left_.find(name);
     if (it == uses_left_.end() || it->second > 0) return;
-    if (pinned_.count(name)) return;
-    auto vit = vals_.find(name);
-    if (vit == vals_.end()) return;
-    Val& v = vit->second;
-    if (v.kind == Val::Pred)
-        free_pred(v.reg);
-    else if (v.kind == Val::Reg || v.kind == Val::Ptr)
-        free_regs(v.reg, v.nregs);
-    vit->second.kind = Val::None;
+    if (pinned_.count(name)) {
+        if (!can_release_pinned(name)) {
+            deferred_release_.insert(name);
+            return;
+        }
+    }
+    deferred_release_.erase(name);
+    free_val(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,9 +2034,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (opts_.wave64 &&
         (name == "@aurora.subgroup_elect" ||
          name == "@aurora.subgroup_all_equal" ||
+         name == "@aurora.subgroup_all_equal64" ||
          name == "@aurora.subgroup_ballot" ||
          name == "@aurora.subgroup_broadcast_first" ||
-         name == "@aurora.subgroup_reduce")) {
+         name == "@aurora.subgroup_reduce" ||
+         name == "@aurora.subgroup_reduce64")) {
         return fail("LLVM backend: " + name +
                     " is unsupported in the bounded wave64 target (requires "
                     "a 64-bit lane mask; use wave32 or vote/shuffle/local_id)");
@@ -2079,6 +2119,28 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = bout;
         return true;
     }
+    if (name == "@aurora.subgroup_all_equal64") {
+        if (args.size() != 1)
+            return fail("LLVM backend: subgroup_all_equal64 expects 1 "
+                        "argument");
+        int ra = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra)) return false;
+        // Both 32-bit halves of every active lane must match the low/high
+        // words of every other active lane.
+        b_.emit(aisa::make_s2r(kScratchC, aisa::SR_LANEMASK));
+        b_.emit(aisa::make_match_any(kScratchD, ra));
+        b_.emit(aisa::make_match_any(kScratchE, ra + 1));
+        b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD, kScratchD,
+                               kScratchE, aisa::TYP_U32));
+        int dp = alloc_pred();
+        if (dp < 0) return false;
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, dp, kScratchD,
+                               kScratchC, aisa::TYP_U32));
+        Val bout;
+        if (!pred_to_bool(dp, &bout)) return false;
+        vals_[lhs] = bout;
+        return true;
+    }
     if (name == "@aurora.subgroup_ballot") {
         if (args.size() != 1)
             return fail("LLVM backend: subgroup_ballot expects 1 argument");
@@ -2137,7 +2199,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             return fail("LLVM backend: subgroup_reduce expects 3 arguments");
         int64_t op = 0, group = 0;
         if (!int_arg(1, &op) || !int_arg(2, &group)) return false;
-        if (op < 0 || op > 12)
+        if (op < 0 || op > 16)
             return fail("LLVM backend: subgroup_reduce op out of range");
         if (group < 0 || group > 2)
             return fail("LLVM backend: subgroup_reduce group operation is "
@@ -2192,6 +2254,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             case 10: identity = 0x7F800000u; break;   // +inf
             case 11: identity = 0xFF800000u; break;   // -inf
             case 12: identity = 0x3F800000u; break;   // 1.0f
+            case subgroup_ops::kSMin8: identity = 0x0000007Fu; break;
+            case subgroup_ops::kSMax8: identity = 0xFFFFFF80u; break;
+            case subgroup_ops::kSMin16: identity = 0x00007FFFu; break;
+            case subgroup_ops::kSMax16: identity = 0xFFFF8000u; break;
         }
         b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_LANEMASK));
         int condp = alloc_pred();
@@ -2234,14 +2300,23 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             materialize_u32(kScratchB, static_cast<uint32_t>(s));
             b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, kScratchC, ra,
                                     kScratchB));
-            if (op <= 8) {
+            if (op <= 8 ||
+                (op >= subgroup_ops::kSMin8 &&
+                 op <= subgroup_ops::kSMax16)) {
                 uint8_t aop = aisa::alu::IADD;
                 uint8_t typ = aisa::TYP_U32;
                 // AISA's ALU signedness selector is typ[0]: 0 = signed
                 // (TYP_U32 = 4 in the width table) and 1 = unsigned
                 // (TYP_S32 = 5); this matches the existing clamp lowering.
-                if (op == 1) { aop = aisa::alu::MIN; typ = aisa::TYP_U32; }
-                else if (op == 2) { aop = aisa::alu::MAX; typ = aisa::TYP_U32; }
+                if (op == 1 || op == subgroup_ops::kSMin8 ||
+                    op == subgroup_ops::kSMin16) {
+                    aop = aisa::alu::MIN;
+                    typ = aisa::TYP_U32;
+                } else if (op == 2 || op == subgroup_ops::kSMax8 ||
+                           op == subgroup_ops::kSMax16) {
+                    aop = aisa::alu::MAX;
+                    typ = aisa::TYP_U32;
+                }
                 else if (op == 3) aop = aisa::alu::AND;
                 else if (op == 4) aop = aisa::alu::OR;
                 else if (op == 5) aop = aisa::alu::XOR;
@@ -2265,6 +2340,117 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         free_pred(condp);
         vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.subgroup_reduce64") {
+        if (args.size() != 3)
+            return fail("LLVM backend: subgroup_reduce64 expects 3 "
+                        "arguments");
+        int64_t op = 0, group = 0;
+        if (!int_arg(1, &op) || !int_arg(2, &group)) return false;
+        if (!subgroup_ops::is_integer_op(static_cast<int>(op)))
+            return fail("LLVM backend: subgroup_reduce64 op out of range");
+        if (group < 0 || group > 2)
+            return fail("LLVM backend: subgroup_reduce64 group operation is "
+                        "not supported (Reduce/InclusiveScan/ExclusiveScan "
+                        "only)");
+        int ra = -1;
+        if (!reg_pair_of(args[0], kScratchA, &ra)) return false;
+        b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_LANEMASK));
+        int condp = alloc_pred();
+        if (condp < 0) return false;
+        if (group != 0) {
+            b_.emit(aisa::make_s2r(kScratchF, aisa::SR_LANEID));
+            if (group == 1) {
+                b_.emit(aisa::make_alu_imm(aisa::alu::IADD, kScratchE,
+                                           kScratchF, 1, aisa::TYP_U32));
+                b_.emit(aisa::make_alu(aisa::alu::BMSK, kScratchC,
+                                       kScratchE, 0, aisa::TYP_U32));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SETP_EQ, condp,
+                                           kScratchF, 31, aisa::TYP_U32));
+                materialize_u32(kScratchD, 0xFFFFFFFFu);
+                aisa::Instr ones = aisa::make_mov(kScratchC, kScratchD);
+                ones.pe = true;
+                ones.pred = static_cast<uint8_t>(condp);
+                b_.emit(ones);
+            } else {
+                b_.emit(aisa::make_alu(aisa::alu::BMSK, kScratchC,
+                                       kScratchF, 0, aisa::TYP_U32));
+            }
+            b_.emit(aisa::make_alu(aisa::alu::AND, kImplScratch0,
+                                   kImplScratch0, kScratchC,
+                                   aisa::TYP_U32));
+        }
+        int acc = alloc_regs(2);
+        if (acc < 0) {
+            free_pred(condp);
+            return false;
+        }
+        materialize_i64(
+            acc, subgroup_ops::identity_bits64(static_cast<int>(op)));
+        // Source pair uses the reserved scratch pair R28/R29; C/D and
+        // impl-scratch are 32-bit loop temporaries so only the accumulator
+        // (and multiply's select candidate) consumes SSA GPR pairs.
+        for (int s = 0; s < 32; ++s) {
+            materialize_u32(kImplScratch1, 1u << s);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchC,
+                                   kImplScratch0, kImplScratch1,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, condp,
+                                       kScratchC, 0, aisa::TYP_U32));
+            materialize_u32(kImplScratch1, static_cast<uint32_t>(s));
+            b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, kScratchE, ra,
+                                    kImplScratch1));
+            b_.emit(aisa::make_shfl(aisa::misc::SHFL_IDX, kScratchF, ra + 1,
+                                    kImplScratch1));
+            aisa::Instr ci;
+            switch (op) {
+                case subgroup_ops::kAdd:
+                    ci = aisa::make_alu(aisa::alu::IADD64, acc, acc,
+                                        kScratchE, aisa::TYP_U32);
+                    break;
+                case subgroup_ops::kSMin:
+                    ci = aisa::make_sys_wide64(aisa::sys::WIDE_MIN, acc, acc,
+                                               kScratchE, 0);
+                    break;
+                case subgroup_ops::kSMax:
+                    ci = aisa::make_sys_wide64(aisa::sys::WIDE_MAX, acc, acc,
+                                               kScratchE, 0);
+                    break;
+                case subgroup_ops::kBitwiseAnd:
+                    ci = aisa::make_sys(aisa::sys::AND64, acc, acc,
+                                        kScratchE);
+                    break;
+                case subgroup_ops::kBitwiseOr:
+                    ci = aisa::make_sys(aisa::sys::OR64, acc, acc,
+                                        kScratchE);
+                    break;
+                case subgroup_ops::kBitwiseXor:
+                    ci = aisa::make_sys(aisa::sys::XOR64, acc, acc,
+                                        kScratchE);
+                    break;
+                case subgroup_ops::kUMin:
+                    ci = aisa::make_sys_wide64(aisa::sys::WIDE_MIN, acc, acc,
+                                               kScratchE, 1);
+                    break;
+                case subgroup_ops::kUMax:
+                    ci = aisa::make_sys_wide64(aisa::sys::WIDE_MAX, acc, acc,
+                                               kScratchE, 1);
+                    break;
+                case subgroup_ops::kMul:
+                    ci = aisa::make_sys_wide64(aisa::sys::WIDE_MUL, acc, acc,
+                                               kScratchE, 0);
+                    break;
+                default:
+                    return fail("LLVM backend: subgroup_reduce64 op out of "
+                                "range");
+            }
+            ci.pe = true;
+            ci.pred = static_cast<uint8_t>(condp);
+            b_.emit(ci);
+        }
+        free_pred(condp);
+        vals_[lhs] = Val{Val::Reg, "i64", acc, 2, 0, 0, 0};
         return true;
     }
     if (name == "@aurora.subgroup_local_id") {
@@ -4766,20 +4952,31 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     // Every SSA pointer owns its address registers.  Constant-only GEPs would
     // otherwise alias the base pointer's pair; the liveness allocator would
     // then free that pair at the base's last use while the alias is still
-    // live.  Copy the base (R0-based shared pointers need no copy).
-    if (space == Val::Space::Shared) {
-        const int dst = alloc_regs(1);
-        if (dst < 0) return false;
-        b_.emit(aisa::make_mov(dst, reg > 0 ? reg : 0));
-        reg = dst;
-        nregs = 1;
-    } else {
-        const int dst = alloc_regs(2);
-        if (dst < 0) return false;
-        b_.emit(aisa::make_mov(dst, reg));
-        b_.emit(aisa::make_mov(dst + 1, reg + 1));
-        reg = dst;
-        nregs = 2;
+    // live.  Copy the base (R0-based shared pointers need no copy), unless the
+    // base's only remaining use is this GEP and it is not loop-pinned: then
+    // this instruction can overwrite the base pair in place, avoiding an
+    // extra live address pair under register pressure.
+    bool steal_base = false;
+    if (!bv.empty() && bv[0] == '%' && base.reg > 0 &&
+        !pinned_.count(bv)) {
+        auto uit = uses_left_.find(bv);
+        if (uit != uses_left_.end() && uit->second == 1) steal_base = true;
+    }
+    if (!steal_base) {
+        if (space == Val::Space::Shared) {
+            const int dst = alloc_regs(1);
+            if (dst < 0) return false;
+            b_.emit(aisa::make_mov(dst, reg > 0 ? reg : 0));
+            reg = dst;
+            nregs = 1;
+        } else {
+            const int dst = alloc_regs(2);
+            if (dst < 0) return false;
+            b_.emit(aisa::make_mov(dst, reg));
+            b_.emit(aisa::make_mov(dst + 1, reg + 1));
+            reg = dst;
+            nregs = 2;
+        }
     }
     for (size_t i = 2; i < parts.size(); ++i) {
         std::string ty, v;
@@ -4836,6 +5033,13 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     out.const_offset = static_cast<int>(const_off);
     out.space = space;
     vals_[lhs] = out;
+    if (steal_base) {
+        auto vit = vals_.find(bv);
+        if (vit != vals_.end()) vit->second.kind = Val::None;
+        auto uit = uses_left_.find(bv);
+        if (uit != uses_left_.end()) uit->second = 0;
+        deferred_release_.erase(bv);
+    }
     return true;
 }
 
@@ -5313,8 +5517,14 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     phi.ty = ty;
     const int nregs = (ty == "i64" || ty == "ptr") ? 2 : 1;
     phi.nregs = nregs;
-    phi.reg = alloc_regs(nregs);
-    if (phi.reg < 0) return false;
+    // Register allocation for a phi is lazy: eager allocation of every phi in
+    // a long chained-merge shader (for example generated subgroup sweeps with
+    // 32 sequential selection joins) exhausts the 23-GPR SSA pool even though
+    // only a couple of phi values are live at once.  The destination register
+    // is allocated on the first incoming edge copy or at block entry; phis
+    // that can be re-entered from a later-emitted predecessor (loop headers
+    // and other back edges) stay pinned for their whole lifetime.
+    phi.reg = -1;
     size_t pos = first_bracket;
     while (pos < rest.size()) {
         const size_t open = rest.find('[', pos);
@@ -5330,22 +5540,68 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
         phi.incoming.push_back({trim(f[0]), pred});
         pos = close + 1;
     }
+    {
+        int last_pred = -1;
+        for (const auto& e : phi.incoming) {
+            auto pit = block_ix_.find(e.second);
+            if (pit != block_ix_.end() && pit->second > last_pred)
+                last_pred = pit->second;
+        }
+        if (last_pred >= 0) phi_last_pred_[lhs] = last_pred;
+    }
     phis_by_result_[lhs] = phi;
+    phi_block_[lhs] = block;
     block_phis_[block].push_back(lhs);
-    if (ty == "ptr") {
-        vals_[lhs] = Val{Val::Ptr, "ptr", phi.reg, nregs, 0, 0, 0,
-                         Val::Space::Physical};
-    } else if (ty == "i1") {
-        vals_[lhs] = Val{Val::Reg, "i1", phi.reg, nregs, 0, 0, 0};
-    } else {
-        vals_[lhs] = Val{Val::Reg, ty, phi.reg, nregs, 0, 0, 0};
+    // If any incoming edge comes from a block emitted after this phi block
+    // (a loop back edge or an out-of-order predecessor), the phi destination
+    // must stay live for the whole function.
+    auto bit = block_ix_.find(block);
+    for (const auto& e : phi.incoming) {
+        auto pit = block_ix_.find(e.second);
+        if (bit == block_ix_.end() || pit == block_ix_.end() ||
+            pit->second >= bit->second)
+            pinned_.insert(lhs);
     }
     return true;
 }
 
+int Backend::ensure_phi_reg(Phi& phi) {
+    if (phi.reg >= 0) return phi.reg;
+    auto ait = phi_alias_.find(phi.name);
+    if (ait != phi_alias_.end()) {
+        auto hit = phis_by_result_.find(ait->second);
+        if (hit == phis_by_result_.end()) return -1;
+        const int hreg = ensure_phi_reg(hit->second);
+        if (hreg < 0) return -1;
+        phi.reg = hreg;
+        for (int i = 0; i < phi.nregs; ++i) {
+            if (hreg + i < 32) reg_refs_[hreg + i]++;
+        }
+        if (phi.ty == "ptr") {
+            vals_[phi.name] = Val{Val::Ptr, "ptr", hreg, phi.nregs, 0, 0, 0,
+                                  Val::Space::Physical};
+        } else {
+            vals_[phi.name] = Val{Val::Reg, phi.ty, hreg, phi.nregs, 0, 0, 0};
+        }
+        return hreg;
+    }
+    const int reg = alloc_regs(phi.nregs);
+    if (reg < 0) return -1;
+    phi.reg = reg;
+    if (phi.ty == "ptr") {
+        vals_[phi.name] = Val{Val::Ptr, "ptr", reg, phi.nregs, 0, 0, 0,
+                              Val::Space::Physical};
+    } else {
+        vals_[phi.name] = Val{Val::Reg, phi.ty, reg, phi.nregs, 0, 0, 0};
+    }
+    return reg;
+}
+
 bool Backend::lower_phi(const std::string& lhs, const std::string& rest) {
     (void)rest;
-    (void)lhs;
+    auto pit = phis_by_result_.find(lhs);
+    if (pit != phis_by_result_.end() && pit->second.reg < 0)
+        return ensure_phi_reg(pit->second) >= 0;
     return true;
 }
 
@@ -6259,6 +6515,48 @@ bool Backend::collect_phis(const std::string& ir) {
             if (!prepare_phi(lhs, instr.substr(4), block)) return false;
         }
     }
+    // Coalesce loop-carried join phis onto their pinned loop-header phi when
+    // the join phi only feeds that header on the backedge and carries the
+    // header value on another edge.  This is the canonical if-updated loop
+    // variable shape and avoids holding a second vector of live registers
+    // across the entire loop body.
+    std::set<std::string> alias_targets;
+    for (const auto& jkv : phis_by_result_) {
+        const std::string& jname = jkv.first;
+        const Phi& jphi = jkv.second;
+        auto uit = uses_left_.find(jname);
+        if (uit == uses_left_.end() || uit->second != 1) continue;
+        auto jbit = phi_block_.find(jname);
+        if (jbit == phi_block_.end()) continue;
+        const std::string& jblock = jbit->second;
+        auto jix = block_ix_.find(jblock);
+        if (jix == block_ix_.end()) continue;
+        for (const auto& hkv : phis_by_result_) {
+            const std::string& hname = hkv.first;
+            const Phi& hphi = hkv.second;
+            if (hname == jname || hphi.ty != jphi.ty) continue;
+            if (alias_targets.count(hname)) continue;
+            if (!pinned_.count(hname)) continue;
+            auto hbit = phi_block_.find(hname);
+            if (hbit == phi_block_.end()) continue;
+            const std::string& hblock = hbit->second;
+            auto hix = block_ix_.find(hblock);
+            if (hix == block_ix_.end() || hix->second >= jix->second)
+                continue;
+            bool h_from_j = false;
+            for (const auto& e : hphi.incoming)
+                if (e.first == jname && e.second == jblock)
+                    h_from_j = true;
+            bool j_from_h = false;
+            for (const auto& e : jphi.incoming)
+                if (e.first == hname) j_from_h = true;
+            if (h_from_j && j_from_h) {
+                phi_alias_[jname] = hname;
+                alias_targets.insert(hname);
+                break;
+            }
+        }
+    }
     return true;
 }
 
@@ -6271,12 +6569,7 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
         if (pit == phis_by_result_.end())
             return fail("LLVM backend: missing phi record");
         Phi& phi = pit->second;
-        if (phi.ty == "i1" && phi.reg < 0) {
-            phi.reg = alloc_pred();
-            if (phi.reg < 0) return false;
-            auto vit = vals_.find(phi.name);
-            if (vit != vals_.end()) vit->second.reg = phi.reg;
-        }
+        if (ensure_phi_reg(phi) < 0) return false;
         const std::pair<std::string, std::string>* edge = nullptr;
         for (const auto& e : phi.incoming)
             if (e.second == pred) {
@@ -6577,8 +6870,9 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
                                   : Val::Space::Global};
         return true;
     }
-    if (ty != "float" && ty != "i32")
-        return fail("LLVM backend: select supports float/i32/i64/i1/ptr only");
+    if (ty != "float" && ty != "i32" && ty != "i8" && ty != "i16")
+        return fail("LLVM backend: select supports float/i8/i16/i32/i64/i1/ptr "
+                    "only");
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     int ra = -1, rb = -1;
@@ -6692,6 +6986,26 @@ bool Backend::lower_line(const std::string& raw) {
         if (oit != bssy_opens_.end()) {
             for (const std::string& join : oit->second)
                 b_.bssy(label_for(join));
+        }
+        auto phit = block_phis_.find(name);
+        if (phit != block_phis_.end()) {
+            for (const std::string& pname : phit->second) {
+                auto pit = phis_by_result_.find(pname);
+                if (pit == phis_by_result_.end())
+                    return fail("LLVM backend: missing phi record");
+                if (ensure_phi_reg(pit->second) < 0) return false;
+            }
+        }
+        for (auto dit = deferred_release_.begin();
+             dit != deferred_release_.end();) {
+            auto uit = uses_left_.find(*dit);
+            if (uit != uses_left_.end() && uit->second == 0 &&
+                can_release_pinned(*dit)) {
+                free_val(*dit);
+                dit = deferred_release_.erase(dit);
+            } else {
+                ++dit;
+            }
         }
         return true;
     }
