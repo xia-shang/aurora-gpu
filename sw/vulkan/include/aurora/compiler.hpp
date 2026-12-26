@@ -237,6 +237,11 @@ struct CompileOptions {
     // with an OpConstantNull initializer is zeroed at the start of every
     // workgroup execution (before user code).
     bool shader_zero_initialize_workgroup_memory = false;
+    // Entry point name selected by VkPipelineShaderStageCreateInfo::pName.
+    // Empty selects the module's sole OpEntryPoint (standalone compiler use);
+    // when non-empty it must match the module entry point name or compilation
+    // fails loudly.
+    std::string entry_point_name;
 };
 
 // Scalar type of a location-decorated graphics varying.  Vulkan 1.1

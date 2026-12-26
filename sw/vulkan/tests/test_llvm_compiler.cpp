@@ -3337,8 +3337,9 @@ std::vector<uint8_t> bda_ptr_ops_spirv() {
     };
     w = {0x07230203u, 0x00010000u, 0u, 64u, 0u};
     ins(17, {1});
+    ins(17, {11});       // Int64
     ins(17, {5347});     // PhysicalStorageBufferAddresses
-    ins(14, {5348, 0});  // PhysicalStorageBuffer64, GLSL450
+    ins(14, {5348, 1});  // PhysicalStorageBuffer64, GLSL450
     ins(15, {5, 16, 0x6e69616du});
     ins(16, {16, 17, 1, 1, 1});
     ins(72, {7, 0, 35, 0});
@@ -3474,6 +3475,7 @@ std::vector<uint8_t> i64_bin_spirv(uint16_t opcode) {
     };
     w = {0x07230203u, 0x00010000u, 0u, 17u, 0u};
     ins(17, {1});                       // OpCapability Shader
+    ins(17, {11});                      // OpCapability Int64
     ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
     ins(15, {5, 12, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
     ins(16, {12, 17, 1, 1, 1});         // OpExecutionMode LocalSize 1 1 1

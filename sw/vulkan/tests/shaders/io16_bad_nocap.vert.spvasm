@@ -24,7 +24,6 @@
         %int = OpTypeInt 32 1
        %int_0 = OpConstant %int 0
    %ptr_out_v4 = OpTypePointer Output %v4float
-        %pos = OpAccessChain %ptr_out_v4 %_ %int_0
     %ptr_out_h = OpTypePointer Output %v4h
        %outv = OpVariable %ptr_out_h Output
        %zero = OpConstant %float 0
@@ -33,6 +32,7 @@
      %hvzero = OpConstantComposite %v4h %hzero %hzero %hzero %hzero
        %main = OpFunction %void None %fn
       %label = OpLabel
+        %pos = OpAccessChain %ptr_out_v4 %_ %int_0
                OpStore %pos %vzero
                OpStore %outv %hvzero
                OpReturn

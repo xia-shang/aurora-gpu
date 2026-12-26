@@ -5,6 +5,7 @@
 
 #include "aurora/compiler_llvm.hpp"
 #include "llvm_backend.hpp"
+#include "spirv_module.hpp"
 
 namespace aurora {
 namespace {
@@ -93,6 +94,11 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
 CompileResult compile_spirv(const uint8_t* data, size_t size,
                             const CompileOptions& options) {
     return compile_spirv_llvm(data, size, options).result;
+}
+
+bool validate_spirv_header(const uint8_t* data, size_t size,
+                           std::string* error) {
+    return llvm_backend::parse_spirv_header(data, size, nullptr, error);
 }
 
 bool llvm_opt_available(std::string* opt_path, std::string* error) {

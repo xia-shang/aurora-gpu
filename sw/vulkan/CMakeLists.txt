@@ -120,6 +120,7 @@ endif()
 message(STATUS "LLVM opt: ${AURORA_LLVM_OPT}")
 add_library(aurora_compiler_llvm STATIC
   llvm/compile_llvm.cpp
+  llvm/spirv_module.cpp
   llvm/spirv_to_llvm.cpp
   llvm/llvm_ir_to_aisa.cpp
   llvm/llvm_toolchain.cpp)
@@ -1520,6 +1521,17 @@ add_test(NAME spirv2aisa_rejects_unsupported
           "${CMAKE_CURRENT_BINARY_DIR}/unsupported")
 set_tests_properties(spirv2aisa_rejects_unsupported PROPERTIES
   ENVIRONMENT "AURORA_GLSLANG=${AURORA_GLSLANG}")
+
+# Vulkan 1.1 SPIR-V 1.3 front-end environment/opcode tests, ICD module
+# header validation and host-vs-RTL execution of the new constructs.
+add_executable(test_spirv13 tests/test_spirv13.cpp)
+target_link_libraries(test_spirv13 PRIVATE aurora_compiler_llvm aurora_backend)
+add_test(NAME spirv13_frontend COMMAND test_spirv13)
+
+add_executable(test_spirv13_icd tests/test_spirv13_icd.cpp)
+target_include_directories(test_spirv13_icd PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_spirv13_icd PRIVATE vulkan_aurora)
+add_test(NAME spirv13_icd COMMAND test_spirv13_icd)
 
 # ----- LLVM compiler coverage + parity test --------------------------------
 add_executable(test_llvm_compiler tests/test_llvm_compiler.cpp)
@@ -2987,6 +2999,15 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+add_executable(test_spirv13_rtl tests/test_spirv13_rtl.cpp)
+target_link_libraries(test_spirv13_rtl PRIVATE aurora_compiler_llvm
+  aurora_backend)
+add_test(NAME spirv13_rtl COMMAND test_spirv13_rtl)
+set_tests_properties(spirv13_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 # G5 storage images on the RTL path: the ICD test drives the same pipeline

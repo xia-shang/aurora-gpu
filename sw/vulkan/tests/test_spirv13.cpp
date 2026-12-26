@@ -1,0 +1,974 @@
+// Vulkan 1.1 SPIR-V 1.3 front-end/environment tests.
+//
+// Covers header/version validation, Vulkan 1.1 capabilities/extensions,
+// capability/type gating, memory model rules, entry point interface and
+// execution mode rules, OpCopyLogical, GroupNonUniform base forms, and the
+// OpCopyLogical/DeviceIndex execution path on RefBackend.
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <initializer_list>
+#include <string>
+#include <vector>
+
+#include "aurora/backend.hpp"
+#include "aurora/compiler.hpp"
+#include "aurora/compiler_llvm.hpp"
+#include "spirv13_modules.hpp"
+
+namespace {
+
+using aurora_spirv13_test::Module;
+using aurora_spirv13_test::kVersion10;
+using aurora_spirv13_test::kVersion12;
+using aurora_spirv13_test::kVersion13;
+using aurora_spirv13_test::kVersion14;
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,        \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+aurora::CompileResult compile_words(const std::vector<uint32_t>& words,
+                                    const aurora::CompileOptions& opts = {}) {
+    return aurora::compile_spirv(
+        reinterpret_cast<const uint8_t*>(words.data()),
+        words.size() * sizeof(uint32_t), opts);
+}
+
+aurora::CompileResult compile_bytes(const std::vector<uint8_t>& bytes,
+                                    const aurora::CompileOptions& opts = {}) {
+    return aurora::compile_spirv(bytes.data(), bytes.size(), opts);
+}
+
+bool error_has(const aurora::CompileResult& r, const char* needle) {
+    return !r.ok && r.error.find(needle) != std::string::npos;
+}
+
+struct MinimalSpec {
+    uint32_t version = kVersion13;
+    std::vector<uint32_t> caps = {1};
+    std::vector<std::string> exts;
+    bool memory_model = true;
+    uint32_t addressing = 0;
+    uint32_t memory = 1;
+    bool entry = true;
+    bool execution = true;
+    uint32_t exec_model = 5;  // GLCompute
+    std::string name = "main";
+    std::vector<uint32_t> iface;
+};
+
+std::vector<uint32_t> minimal_module(const MinimalSpec& s) {
+    Module m(s.version);
+    for (uint32_t cap : s.caps) m.ins(17, {cap});
+    for (const std::string& ext : s.exts) m.ins(10, Module::str_words(ext));
+    if (s.memory_model) m.ins(14, {s.addressing, s.memory});
+    if (s.entry) m.entry_point_vec(s.exec_model, 5, s.name, s.iface);
+    if (s.execution) {
+        if (s.exec_model == 5)
+            m.ins(16, {5, 17, 1, 1, 1});  // LocalSize 1 1 1
+        else if (s.exec_model == 4)
+            m.ins(16, {5, 7});  // OriginUpperLeft
+    }
+    m.ins(19, {1});          // OpTypeVoid %1
+    m.ins(33, {2, 1});       // OpTypeFunction %2 %1
+    m.ins(54, {1, 5, 0, 2});  // OpFunction %1 %5 None %2
+    m.ins(248, {6});         // OpLabel %6
+    m.ins(253, {});          // OpReturn
+    m.ins(56, {});           // OpFunctionEnd
+    m.set_bound(7);
+    return m.w;
+}
+
+uint32_t read_word(const std::vector<uint8_t>& buf, size_t off) {
+    uint32_t v = 0;
+    std::memcpy(&v, buf.data() + off, 4);
+    return v;
+}
+
+// Runs a one-binding, one-invocation compute shader on RefBackend and returns
+// the first output word.
+bool run_compute_word(const aurora::CompileResult& cr, uint32_t* out) {
+    if (!cr.ok || cr.bindings.size() != 1) return false;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(64, 16, &err);
+    if (!buf) return false;
+    std::vector<uint8_t> zero(64, 0);
+    if (!mem.write(buf, zero.data(), zero.size(), &err)) return false;
+    aurora::Kernel k;
+    k.name = "spirv13";
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = cr.local_size[0];
+    k.launch.block[1] = cr.local_size[1];
+    k.launch.block[2] = cr.local_size[2];
+    const aurora::BindingSlot& slot = cr.bindings[0];
+    std::memcpy(k.constants.data() + slot.const_bank_offset, &buf, 8);
+    const uint64_t range = 64;
+    std::memcpy(k.constants.data() + slot.const_bank_offset + 8, &range, 8);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "dispatch failed: %s\n", r.fault.message.c_str());
+        return false;
+    }
+    std::vector<uint8_t> result(64, 0);
+    if (!mem.read(buf, result.data(), result.size(), &err)) return false;
+    *out = read_word(result, 0);
+    return true;
+}
+
+void test_header() {
+    const uint32_t versions[] = {0x00010000u, 0x00010100u, 0x00010200u,
+                                 0x00010300u, 0x00010400u, 0x00010500u,
+                                 0x00010600u};
+    for (uint32_t v : versions) {
+        MinimalSpec s;
+        s.version = v;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("SPIR-V header version " + std::to_string(v) +
+                     " accepted: " + r.error)
+                        .c_str());
+    }
+    const uint32_t bad_versions[] = {0x00000000u, 0x00000300u, 0x00020000u,
+                                     0x00010700u, 0x00010301u, 0x01010300u};
+    for (uint32_t v : bad_versions) {
+        MinimalSpec s;
+        s.version = v;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(!r.ok, "bad SPIR-V version rejected");
+        CHECK(!r.error.empty(), "bad SPIR-V version has diagnostic");
+    }
+    // Byte-size/alignment and header fields.
+    {
+        std::vector<uint32_t> w = minimal_module({});
+        std::vector<uint8_t> b(w.size() * 4);
+        std::memcpy(b.data(), w.data(), b.size());
+        b.resize(b.size() + 2);
+        aurora::CompileResult r = compile_bytes(b);
+        CHECK(!r.ok && r.error.find("multiple of 4") != std::string::npos,
+              "non-word-sized SPIR-V rejected");
+    }
+    {
+        std::vector<uint32_t> w = minimal_module({});
+        w[0] = 0x03022307u;
+        CHECK(!compile_words(w).ok, "big-endian SPIR-V rejected");
+    }
+    {
+        std::vector<uint32_t> w = minimal_module({});
+        w[4] = 1;
+        aurora::CompileResult r = compile_words(w);
+        CHECK(error_has(r, "schema"), "non-zero schema word rejected");
+    }
+    {
+        std::vector<uint32_t> w = minimal_module({});
+        w[3] = 0;
+        aurora::CompileResult r = compile_words(w);
+        CHECK(error_has(r, "bound"), "zero bound header rejected");
+    }
+    {
+        aurora::CompileResult r = aurora::compile_spirv(nullptr, 20);
+        CHECK(!r.ok && r.error.find("null") != std::string::npos,
+              "null SPIR-V data rejected");
+    }
+    {
+        std::string err;
+        std::vector<uint32_t> w = minimal_module({});
+        CHECK(aurora::validate_spirv_header(
+                  reinterpret_cast<const uint8_t*>(w.data()),
+                  w.size() * 4, &err),
+              "validate_spirv_header accepts valid header");
+        w[1] = 0x00010700u;
+        CHECK(!aurora::validate_spirv_header(
+                  reinterpret_cast<const uint8_t*>(w.data()),
+                  w.size() * 4, &err),
+              "validate_spirv_header rejects SPIR-V 1.7");
+        CHECK(err.find("1.7") != std::string::npos,
+              "validate_spirv_header diagnostic names version");
+    }
+}
+
+void test_environment() {
+    // All Vulkan 1.1 promoted SPIR-V environments are accepted together.
+    {
+        MinimalSpec s;
+        s.caps = {1,    4427, 4433, 4434, 4435, 4436, 4437, 4439,
+                  4441, 4442, 4448, 4449, 4450, 61,   62,   63,
+                  64,   65,   66,   68};
+        s.exts = {"SPV_KHR_storage_buffer_storage_class",
+                  "SPV_KHR_variable_pointers",
+                  "SPV_KHR_16bit_storage",
+                  "SPV_KHR_8bit_storage",
+                  "SPV_KHR_shader_draw_parameters",
+                  "SPV_KHR_multiview",
+                  "SPV_KHR_device_group"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("Vulkan 1.1 SPIR-V environment accepted: " + r.error)
+                        .c_str());
+    }
+    {
+        MinimalSpec s;
+        s.exts = {"SPV_KHR_ray_tracing"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "extension") && error_has(r, "ray_tracing"),
+              "unsupported SPIR-V extension rejected");
+    }
+    {
+        MinimalSpec s;
+        s.exts = {"SPV_KHR_multiview", "SPV_KHR_multiview"};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "duplicate"), "duplicate OpExtension rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 6};  // Kernel
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "capability") && error_has(r, "Kernel"),
+              "Kernel capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 10};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "Float64"), "Float64 capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 67};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "clustered"),
+              "GroupNonUniformClustered capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1, 9999};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "unknown") && error_has(r, "9999"),
+              "unknown capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {62};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "Shader"), "missing Shader capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.memory_model = false;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "OpMemoryModel"),
+              "missing OpMemoryModel rejected");
+    }
+    {
+        MinimalSpec s;
+        s.memory = 2;  // OpenCL
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "memory model"),
+              "OpenCL memory model rejected");
+    }
+    {
+        MinimalSpec s;
+        s.addressing = 2;  // Physical64
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "addressing model"),
+              "Physical64 addressing model rejected");
+    }
+    {
+        MinimalSpec s;
+        s.addressing = 5348;  // PhysicalStorageBuffer64
+        s.memory = 1;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "PhysicalStorageBufferAddresses"),
+              "PhysicalStorageBuffer64 without capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.memory = 3;  // Vulkan memory model
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "VulkanMemoryModel"),
+              "Vulkan memory model without capability rejected");
+    }
+    {
+        MinimalSpec s;
+        s.version = 0x00010500u;
+        s.memory = 3;
+        s.caps = {1, 5345};
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok, ("Vulkan memory model accepted: " + r.error).c_str());
+    }
+}
+
+void test_type_capabilities() {
+    auto with_type = [](uint16_t type_op, std::initializer_list<uint32_t> args,
+                        std::vector<uint32_t> caps) {
+        MinimalSpec s;
+        s.caps = std::move(caps);
+        Module m(s.version);
+        for (uint32_t c : s.caps) m.ins(17, {c});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(type_op, args);
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(8);
+        return m.w;
+    };
+    {
+        aurora::CompileResult r =
+            compile_words(with_type(21, {3, 64, 0}, {1}));
+        CHECK(error_has(r, "Int64"), "64-bit int without Int64 rejected");
+        r = compile_words(with_type(21, {3, 64, 0}, {1, 11}));
+        CHECK(r.ok, ("64-bit int with Int64 accepted: " + r.error).c_str());
+    }
+    {
+        aurora::CompileResult r =
+            compile_words(with_type(21, {3, 16, 0}, {1}));
+        CHECK(error_has(r, "Int16"), "16-bit int without Int16 rejected");
+        aurora::CompileResult r8 =
+            compile_words(with_type(21, {3, 8, 0}, {1}));
+        CHECK(error_has(r8, "Int8"), "8-bit int without Int8 rejected");
+    }
+    {
+        aurora::CompileResult r =
+            compile_words(with_type(22, {3, 16}, {1}));
+        CHECK(error_has(r, "Float16"),
+              "16-bit float without Float16 rejected");
+        r = compile_words(with_type(22, {3, 16}, {1, 9}));
+        CHECK(r.ok, ("16-bit float with Float16 accepted: " + r.error)
+                        .c_str());
+    }
+    {
+        aurora::CompileResult r =
+            compile_words(with_type(22, {3, 64}, {1}));
+        CHECK(error_has(r, "Float64"), "Float64 type rejected");
+    }
+    {
+        MinimalSpec s;
+        s.caps = {1};
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(32, {3, 5349, 1});  // ptr PhysicalStorageBuffer void
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(8);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "PhysicalStorageBufferAddresses"),
+              "PhysicalStorageBuffer pointer without capability rejected");
+    }
+}
+
+void test_entry_and_execution_modes() {
+    {
+        MinimalSpec s;
+        s.entry = false;
+        s.execution = false;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "entry point"), "missing OpEntryPoint rejected");
+    }
+    {
+        MinimalSpec s;
+        s.name = "";
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "name"), "empty entry point name rejected");
+    }
+    {
+        MinimalSpec s;
+        s.exec_model = 4;  // Fragment
+        s.execution = false;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(error_has(r, "OriginUpperLeft"),
+              "fragment shader without OriginUpperLeft rejected");
+    }
+    {
+        MinimalSpec s;
+        s.version = kVersion13;
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(4, 5, "main");
+        m.ins(16, {5, 8});  // OriginLowerLeft
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "OriginLowerLeft"),
+              "OriginLowerLeft execution mode rejected");
+    }
+    {
+        MinimalSpec s;
+        s.exec_model = 0;  // Vertex
+        s.execution = false;
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(0, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});  // LocalSize on vertex
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "LocalSize"),
+              "LocalSize on vertex shader rejected");
+    }
+    {
+        MinimalSpec s;
+        s.execution = false;
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "LocalSize"),
+              "compute shader without LocalSize rejected");
+        // A WorkgroupSize builtin constant satisfies the requirement.
+        Module w = m;
+        // Rebuild with the BuiltIn WorkgroupSize constant composite.
+        Module wm(s.version);
+        wm.ins(17, {1});
+        wm.ins(14, {0, 1});
+        wm.entry_point(5, 5, "main");
+        wm.ins(71, {9, 11, 25});  // %9 BuiltIn WorkgroupSize
+        wm.ins(19, {7});
+        wm.ins(33, {8, 7});
+        wm.ins(21, {6, 32, 0});
+        wm.ins(23, {10, 6, 3});
+        wm.ins(43, {6, 11, 1});
+        wm.ins(44, {10, 9, 11, 11, 11});  // OpConstantComposite
+        wm.ins(54, {7, 5, 0, 8});
+        wm.ins(248, {12});
+        wm.ins(253, {});
+        wm.ins(56, {});
+        wm.set_bound(13);
+        aurora::CompileResult wr = compile_words(wm.w);
+        CHECK(wr.ok, ("WorkgroupSize builtin satisfies compute mode: " +
+                      wr.error)
+                         .c_str());
+        (void)w;
+    }
+    {
+        // Execution mode before OpEntryPoint.
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "OpEntryPoint"),
+              "execution mode before entry point rejected");
+    }
+    {
+        MinimalSpec s;
+        s.execution = false;
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {9, 17, 1, 1, 1});  // wrong target
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "not the entry point"),
+              "execution mode targeting non-entry id rejected");
+    }
+    {
+        Module m(kVersion10);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 4, "main");
+        m.ins(331, {4, 38, 5, 6, 7});  // OpExecutionModeId LocalSizeId
+        m.ins(71, {5, 1, 0});
+        m.ins(71, {6, 1, 1});
+        m.ins(71, {7, 1, 2});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(50, {3, 5, 1});
+        m.ins(50, {3, 6, 1});
+        m.ins(50, {3, 7, 1});
+        m.ins(54, {1, 4, 0, 2});
+        m.ins(248, {8});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(9);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "SPIR-V 1.2"),
+              "OpExecutionModeId requires SPIR-V 1.2");
+    }
+    {
+        MinimalSpec s;
+        Module m(s.version);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(16, {5, 99});  // unsupported mode
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "unsupported execution mode"),
+              "unsupported execution mode rejected");
+    }
+}
+
+void test_entry_interface() {
+    // A compute shader with a GlobalInvocationId input.
+    auto make = [](bool list_interface, bool duplicate, bool unknown_id) {
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        if (unknown_id)
+            m.entry_point(5, 11, "main", {42});
+        else if (duplicate)
+            m.entry_point(5, 11, "main", {10, 10});
+        else if (list_interface)
+            m.entry_point(5, 11, "main", {10});
+        else
+            m.entry_point(5, 11, "main");
+        m.ins(16, {11, 17, 1, 1, 1});
+        m.ins(71, {10, 11, 28});  // BuiltIn GlobalInvocationId
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(23, {4, 3, 3});
+        m.ins(32, {5, 1, 4});
+        m.ins(59, {5, 10, 1});
+        m.ins(54, {1, 11, 0, 2});
+        m.ins(248, {12});
+        m.ins(61, {4, 13, 10});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(14);
+        return m.w;
+    };
+    {
+        aurora::CompileResult r = compile_words(make(true, false, false));
+        CHECK(r.ok, ("listed input interface accepted: " + r.error).c_str());
+        r = compile_words(make(false, false, false));
+        CHECK(error_has(r, "interface"),
+              "used Input variable missing from interface rejected");
+        r = compile_words(make(true, true, false));
+        CHECK(error_has(r, "duplicate"),
+              "duplicate OpEntryPoint interface id rejected");
+        r = compile_words(make(false, false, true));
+        CHECK(error_has(r, "OpEntryPoint interface") ||
+                  error_has(r, "global OpVariable"),
+              "unknown interface id rejected");
+    }
+    {
+        // Function-scoped variable listed in the entry interface.
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main", {7});
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(32, {4, 7, 3});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(59, {4, 7, 7});  // OpVariable inside function
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(8);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "function-scoped"),
+              "function-scoped interface variable rejected");
+    }
+}
+
+void test_subgroup_and_copy_logical() {
+    // Positive GroupNonUniformElect.
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(17, {61});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 7, "main");
+        m.ins(16, {7, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(20, {4});
+        m.ins(43, {3, 5, 3});  // scope Subgroup
+        m.ins(54, {1, 7, 0, 2});
+        m.ins(248, {8});
+        m.ins(333, {4, 9, 5});  // OpGroupNonUniformElect
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(10);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("GroupNonUniformElect accepted: " + r.error).c_str());
+        // Missing GroupNonUniform base capability.
+        Module n;
+        n.ins(17, {1});
+        n.ins(14, {0, 1});
+        n.entry_point(5, 7, "main");
+        n.ins(16, {7, 17, 1, 1, 1});
+        n.ins(19, {1});
+        n.ins(33, {2, 1});
+        n.ins(21, {3, 32, 0});
+        n.ins(20, {4});
+        n.ins(43, {3, 5, 3});
+        n.ins(54, {1, 7, 0, 2});
+        n.ins(248, {8});
+        n.ins(333, {4, 9, 5});
+        n.ins(253, {});
+        n.ins(56, {});
+        n.set_bound(10);
+        aurora::CompileResult nr = compile_words(n.w);
+        CHECK(error_has(nr, "GroupNonUniform"),
+              "missing GroupNonUniform capability rejected");
+        // SPIR-V 1.0 cannot contain SPIR-V 1.3 subgroup opcodes.
+        m.set_version(kVersion10);
+        aurora::CompileResult old = compile_words(m.w);
+        CHECK(error_has(old, "SPIR-V 1.3"),
+              "GroupNonUniform opcode in SPIR-V 1.0 rejected");
+    }
+    // OpCopyLogical positive and execution.
+    {
+        const auto blob = aurora_spirv13_test::copy_logical_module();
+        aurora::CompileResult r = compile_bytes(blob);
+        CHECK(r.ok, ("OpCopyLogical scalar accepted: " + r.error).c_str());
+        uint32_t word = 0;
+        CHECK(run_compute_word(r, &word), "OpCopyLogical dispatch");
+        CHECK(word == 42u, "OpCopyLogical result copied");
+    }
+    // OpCopyLogical requires SPIR-V 1.4.
+    {
+        auto blob = aurora_spirv13_test::copy_logical_module();
+        uint32_t version = kVersion13;
+        std::memcpy(blob.data() + 4, &version, 4);
+        aurora::CompileResult r = compile_bytes(blob);
+        CHECK(error_has(r, "SPIR-V 1.4"),
+              "OpCopyLogical in SPIR-V 1.3 rejected");
+    }
+    // OpCopyLogical result type must logically match operand.
+    {
+        Module m(kVersion14);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(22, {4, 32});
+        m.ins(43, {3, 6, 7});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {8});
+        m.ins(400, {4, 7, 6});  // float = OpCopyLogical(float, uint)
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(9);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "logically match"),
+              "OpCopyLogical mismatched types rejected");
+    }
+    // OpCopyLogical of a vector (SPIR-V 1.4 logical type match).
+    {
+        Module m(kVersion14);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 7, "main");
+        m.ins(16, {7, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(23, {4, 3, 2});  // uvec2
+        m.ins(43, {3, 5, 11});
+        m.ins(43, {3, 6, 22});
+        m.ins(44, {4, 8, 5, 6});  // OpConstantComposite uvec2
+        m.ins(54, {1, 7, 0, 2});
+        m.ins(248, {9});
+        m.ins(400, {4, 10, 8});  // OpCopyLogical uvec2
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(11);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("OpCopyLogical vector accepted: " + r.error).c_str());
+    }
+    // Spec-valid OpCopyLogical between two logically matching array types
+    // (result type must differ from the operand type).
+    {
+        Module m(kVersion14);
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 8, "main");
+        m.ins(16, {8, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(21, {3, 32, 0});
+        m.ins(43, {3, 4, 1});
+        m.ins(28, {5, 3, 4});
+        m.ins(28, {6, 3, 4});
+        m.ins(44, {5, 7, 4});
+        m.ins(54, {1, 8, 0, 2});
+        m.ins(248, {9});
+        m.ins(400, {6, 10, 7});  // OpCopyLogical %a2 %ca
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(11);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("OpCopyLogical logically matching array accepted: " +
+                     r.error)
+                        .c_str());
+    }
+    // OpPtrEqual/OpPtrNotEqual on logical StorageBuffer pointer values
+    // (SPV_KHR_variable_pointers).
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(17, {4441});  // VariablePointersStorageBuffer
+        m.ins(14, {0, 1});
+        m.entry_point(5, 13, "main");
+        m.ins(16, {13, 17, 1, 1, 1});
+        m.ins(71, {9, 2});  // struct Block
+        m.ins(72, {9, 0, 35, 0});
+        m.ins(72, {9, 1, 35, 4});
+        m.ins(71, {11, 34, 0});
+        m.ins(71, {11, 33, 0});
+        m.ins(19, {1});
+        m.ins(20, {2});  // bool
+        m.ins(33, {3, 1});
+        m.ins(21, {4, 32, 0});
+        m.ins(43, {4, 5, 0});
+        m.ins(43, {4, 6, 1});
+        m.ins(30, {9, 4, 4});
+        m.ins(32, {8, 12, 9});
+        m.ins(32, {10, 12, 4});
+        m.ins(59, {8, 11, 12});
+        m.ins(54, {1, 13, 0, 3});
+        m.ins(248, {14});
+        m.ins(65, {10, 15, 11, 5});
+        m.ins(65, {10, 16, 11, 6});
+        m.ins(401, {2, 17, 15, 16});  // OpPtrEqual
+        m.ins(402, {2, 18, 15, 15});  // OpPtrNotEqual
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(19);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(r.ok, ("logical OpPtrEqual/OpPtrNotEqual accepted: " +
+                     r.error)
+                        .c_str());
+    }
+    // DeviceIndex module compiles and executes as constant zero.
+    {
+        const auto blob = aurora_spirv13_test::device_index_module();
+        aurora::CompileResult r = compile_bytes(blob);
+        CHECK(r.ok, ("DeviceIndex module accepted: " + r.error).c_str());
+        uint32_t word = 1234;
+        CHECK(run_compute_word(r, &word), "DeviceIndex dispatch");
+        CHECK(word == 0, "DeviceIndex is zero on the single-device group");
+    }
+    // DeviceIndex without DeviceGroup capability rejected.
+    {
+        auto blob = aurora_spirv13_test::device_index_module();
+        std::vector<uint32_t> w(blob.size() / 4);
+        std::memcpy(w.data(), blob.data(), blob.size());
+        // Remove the OpCapability DeviceGroup instruction (opcode 17 cap 4437).
+        std::vector<uint32_t> out(w.begin(), w.begin() + 5);
+        for (size_t i = 5; i < w.size();) {
+            const uint32_t wc = w[i] >> 16;
+            const uint16_t op = static_cast<uint16_t>(w[i] & 0xFFFF);
+            if (!(op == 17 && wc == 2 && w[i + 1] == 4437)) {
+                out.insert(out.end(), w.begin() + i, w.begin() + i + wc);
+            }
+            i += wc;
+        }
+        aurora::CompileResult r = compile_words(out);
+        CHECK(error_has(r, "DeviceGroup"),
+              "DeviceIndex without DeviceGroup capability rejected");
+    }
+    // Entry point selection API option.
+    {
+        MinimalSpec s;
+        aurora::CompileOptions opts;
+        opts.entry_point_name = "main";
+        aurora::CompileResult ok = compile_words(minimal_module(s), opts);
+        CHECK(ok.ok, ("matching entry_point_name accepted: " + ok.error)
+                         .c_str());
+        opts.entry_point_name = "other";
+        aurora::CompileResult bad = compile_words(minimal_module(s), opts);
+        CHECK(error_has(bad, "requested entry point") &&
+                  error_has(bad, "other"),
+              "mismatched entry_point_name rejected");
+    }
+}
+
+void test_decorations_and_module_scope() {
+    auto base = minimal_module({});
+    {
+        // Unknown OpDecorate decoration 99 on %5.
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(71, {5, 99, 0});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "decoration"),
+              "unknown SPIR-V decoration rejected");
+    }
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(71, {5, 30});  // Location missing operand
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "Location"),
+              "malformed Location decoration rejected");
+    }
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(332, {5, 6, 4});  // OpDecorateId
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "OpDecorateId"),
+              "OpDecorateId rejected loudly");
+    }
+    {
+        Module m;
+        m.ins(17, {1});
+        m.ins(14, {0, 1});
+        m.entry_point(5, 5, "main");
+        m.ins(16, {5, 17, 1, 1, 1});
+        m.ins(19, {1});
+        m.ins(33, {2, 1});
+        m.ins(999, {5});
+        m.ins(54, {1, 5, 0, 2});
+        m.ins(248, {6});
+        m.ins(253, {});
+        m.ins(56, {});
+        m.set_bound(7);
+        aurora::CompileResult r = compile_words(m.w);
+        CHECK(error_has(r, "module scope") || error_has(r, "not supported"),
+              "unknown module-scope opcode rejected");
+    }
+    (void)base;
+}
+
+void test_terminate_extension() {
+    Module m;
+    m.ins(17, {1});
+    m.ins(14, {0, 1});
+    m.entry_point(4, 5, "main");
+    m.ins(16, {5, 7});  // OriginUpperLeft
+    m.ins(19, {1});
+    m.ins(33, {2, 1});
+    m.ins(54, {1, 5, 0, 2});
+    m.ins(248, {6});
+    m.ins(4416, {});  // OpTerminateInvocation without extension
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(7);
+    aurora::CompileOptions opts;
+    opts.shader_terminate_invocation = true;
+    aurora::CompileResult r = compile_words(m.w, opts);
+    CHECK(error_has(r, "SPV_KHR_terminate_invocation"),
+          "OpTerminateInvocation without extension rejected");
+}
+
+}  // namespace
+
+int main() {
+    test_header();
+    test_environment();
+    test_type_capabilities();
+    test_entry_and_execution_modes();
+    test_entry_interface();
+    test_subgroup_and_copy_logical();
+    test_decorations_and_module_scope();
+    test_terminate_extension();
+    if (g_failures) {
+        std::fprintf(stderr, "test_spirv13: FAIL (%d failures)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_spirv13: PASS\n");
+    return 0;
+}

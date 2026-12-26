@@ -40,6 +40,14 @@ struct LlvmCompileResult {
 LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
                                      const CompileOptions& options = {});
 
+// Validates the SPIR-V binary header used by Vulkan's shader-module creation
+// path: word alignment, magic, supported SPIR-V version (1.0..1.6 with the
+// Vulkan 1.1 SPIR-V 1.3 environment covered), bound and schema.  Does not
+// compile or validate instruction-level constructs.  Returns false and sets
+// *error on malformed input.
+bool validate_spirv_header(const uint8_t* data, size_t size,
+                           std::string* error = nullptr);
+
 // Resolves the LLVM `opt` binary without running it.  Returns true and sets
 // *opt_path when found; otherwise returns false and sets *error to an
 // actionable message.  `opt_path`/`error` may be null.

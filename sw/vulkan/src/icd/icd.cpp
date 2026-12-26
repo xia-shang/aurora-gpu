@@ -29383,8 +29383,16 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInf
                   "of 4");
         return VK_ERROR_INVALID_SHADER_NV;
     }
-    if (!pCreateInfo->pCode || pCreateInfo->pCode[0] != 0x07230203u) {
-        ICD_ERROR("vkCreateShaderModule: code is not a SPIR-V module");
+    if (!pCreateInfo->pCode) {
+        ICD_ERROR("vkCreateShaderModule: pCode is null");
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
+    std::string header_error;
+    if (!aurora::validate_spirv_header(
+            reinterpret_cast<const uint8_t*>(pCreateInfo->pCode),
+            pCreateInfo->codeSize, &header_error)) {
+        ICD_ERROR("vkCreateShaderModule: invalid SPIR-V module: %s",
+                  header_error.c_str());
         return VK_ERROR_INVALID_SHADER_NV;
     }
     VkShaderModule_T* m = new_obj<VkShaderModule_T>();
@@ -31404,6 +31412,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         opts.shader_terminate_invocation = d->shader_terminate_invocation;
         opts.shader_zero_initialize_workgroup_memory =
             d->shader_zero_initialize_workgroup_memory;
+        opts.entry_point_name = stage.pName;
         // Keep the simulator's narrow-address compile mode; compile
         // storage-buffer addressing with 32-bit adds when that backend is
         // active.
@@ -33378,6 +33387,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =
                 reinterpret_cast<VkShaderModule_T*>(st->module);
+            opts.entry_point_name = st->pName;
             *out = compile_shader(
                 reinterpret_cast<const uint8_t*>(m->code.data()),
                 m->code.size() * 4, opts);

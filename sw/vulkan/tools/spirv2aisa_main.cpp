@@ -32,6 +32,7 @@ void usage() {
         "  --listing FILE          write human-readable AISA disassembly\n"
         "  --meta FILE             write JSON metadata (bindings, local size)\n"
         "  --const FILE            write a zero-filled 64 KiB constant bank\n"
+        "  --entry NAME            require the SPIR-V entry point NAME\n"
         "  --binding S:B:OFFSET    descriptor (set,binding) -> constant-bank\n"
         "                          slot offset (repeatable)\n"
         "  --binding-count S:B:N   pipeline-layout descriptorCount for a\n"
@@ -114,6 +115,8 @@ int main(int argc, char** argv) {
         };
         if (a == "-o" || a == "--output") {
             output = need("-o");
+        } else if (a == "--entry") {
+            opts.entry_point_name = need("--entry");
         } else if (a == "--listing") {
             listing_path = need("--listing");
         } else if (a == "--meta") {

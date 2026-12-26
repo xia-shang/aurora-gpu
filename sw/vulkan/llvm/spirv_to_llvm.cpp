@@ -32,12 +32,11 @@
 
 #include "aurora/backend.hpp"
 #include "llvm_backend.hpp"
+#include "spirv_module.hpp"
 
 namespace aurora {
 namespace llvm_backend {
 namespace {
-
-constexpr uint32_t kSpvMagic = 0x07230203u;
 
 enum SpvOp : uint16_t {
     OpNop = 0,
@@ -70,6 +69,7 @@ enum SpvOp : uint16_t {
     OpTypeOpaque = 31,
     OpTypePointer = 32,
     OpTypeFunction = 33,
+    OpTypeForwardPointer = 39,
     OpConstantTrue = 41,
     OpConstantFalse = 42,
     OpConstant = 43,
@@ -247,6 +247,13 @@ enum SpvOp : uint16_t {
     OpNoLine = 317,
     OpModuleProcessed = 330,
     OpExecutionModeId = 331,
+    OpDecorateId = 332,
+    OpCopyLogical = 400,
+    OpPtrEqual = 401,
+    OpPtrNotEqual = 402,
+    OpPtrDiff = 403,
+    OpDecorateString = 5632,
+    OpMemberDecorateString = 5633,
     // SPIR-V subgroup (GroupNonUniform) operations (Vulkan 1.1 core).
     OpGroupNonUniformElect = 333,
     OpGroupNonUniformAll = 334,
@@ -298,6 +305,7 @@ enum SpvOp : uint16_t {
 };
 
 enum SpvDecoration : uint32_t {
+    DecRelaxedPrecision = 0,
     DecSpecId = 1,
     DecBlock = 2,
     DecBufferBlock = 3,
@@ -310,12 +318,26 @@ enum SpvDecoration : uint32_t {
     DecFlat = 14,
     DecCentroid = 16,
     DecSample = 17,
+    DecInvariant = 18,
+    DecRestrict = 19,
+    DecAliased = 20,
+    DecVolatile = 21,
+    DecCoherent = 23,
+    DecNonWritable = 24,
+    DecNonReadable = 25,
     DecLocation = 30,
+    DecComponent = 31,
     DecIndex = 32,
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
+    DecNoContraction = 42,
     DecInputAttachmentIndex = 43,
+    DecNoSignedWrap = 4469,
+    DecNoUnsignedWrap = 4470,
+    DecNonUniform = 5300,
+    DecRestrictPointer = 5355,
+    DecAliasedPointer = 5356,
 };
 
 enum SpvBuiltIn : uint32_t {
@@ -336,8 +358,8 @@ enum SpvBuiltIn : uint32_t {
     BuiltInBaseVertex = 4424,
     BuiltInBaseInstance = 4425,
     BuiltInDrawIndex = 4426,
-    BuiltInViewIndex = 4440,
     BuiltInDeviceIndex = 4438,
+    BuiltInViewIndex = 4440,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupSize = 25,
     BuiltInWorkgroupId = 26,
@@ -616,6 +638,10 @@ struct Emitted {
     // AISA data path is scalar either way, but matrix operations need shape.
     bool matrix = false;
     uint32_t rows = 0;
+    // Flattened array value (OpConstantComposite/OpCopyLogical of an
+    // OpTypeArray): `comps` holds the scalar components in element order.
+    bool array_value = false;
+    uint32_t array_count = 0;
     // Two-field aggregate result of OpIAddCarry/OpISubBorrow/OpUMulExtended/
     // OpSMulExtended.  `comps` holds the two field values (each may be a
     // scalar or a scalarised vector); OpCompositeExtract selects a field.
@@ -635,14 +661,17 @@ struct Emitted {
     std::string gy;
     static constexpr const char* kZeroGrad = "0.000000e+00";
 
-    bool is_vector() const { return !comps.empty() && !matrix && !tuple; }
+    bool is_vector() const {
+        return !comps.empty() && !matrix && !tuple && !array_value;
+    }
     bool is_matrix() const { return matrix; }
     uint32_t count() const {
-        if (is_matrix()) return static_cast<uint32_t>(comps.size());
+        if (is_matrix() || array_value)
+            return static_cast<uint32_t>(comps.size());
         return is_vector() ? static_cast<uint32_t>(comps.size()) : 1;
     }
     const Emitted& comp(uint32_t i) const {
-        return (is_vector() || is_matrix()) ? comps[i] : *this;
+        return (is_vector() || is_matrix() || array_value) ? comps[i] : *this;
     }
 };
 
@@ -794,7 +823,9 @@ std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
 class Frontend {
 public:
     Frontend(const uint8_t* data, size_t size, const CompileOptions& options)
-        : words_(reinterpret_cast<const uint32_t*>(data)),
+        : bytes_(data),
+          size_(size),
+          words_(reinterpret_cast<const uint32_t*>(data)),
           nwords_(size / 4),
           opts_(options) {}
 
@@ -888,10 +919,7 @@ private:
 
     // ----- parsing ---------------------------------------------------------
     bool parse(std::string* error) {
-        if (!words_ || nwords_ < 5) {
-            return fail(error, "SPIR-V blob is too small");
-        }
-        if (words_[0] != kSpvMagic) return fail(error, "bad SPIR-V magic");
+        if (!env_.init(bytes_, size_, error)) return false;
         size_t i = 5;
         while (i < nwords_) {
             const uint32_t w = words_[i];
@@ -915,6 +943,45 @@ private:
         }
         if (in_function_) return fail(error, "SPIR-V function is not terminated");
         if (!saw_entry_) return fail(error, "shader has no entry point");
+        if (!env_.finalize(error)) return false;
+        if (!validate_entry_point_interface(error)) return false;
+        return true;
+    }
+
+    bool validate_entry_point_interface(std::string* error) {
+        for (uint32_t id : entry_interface_) {
+            auto vit = variables_.find(id);
+            if (vit != variables_.end()) continue;
+            for (const Function& f : functions_)
+                if (f.vars.count(id))
+                    return fail(error,
+                                "OpEntryPoint interface id %" +
+                                    std::to_string(id) +
+                                    " names a function-scoped variable, not "
+                                    "a global OpVariable");
+            return fail(error,
+                        "OpEntryPoint interface id %" + std::to_string(id) +
+                            " is not a declared global OpVariable");
+        }
+        // Input/Output variables statically referenced by the module's
+        // functions must appear in the entry point interface list.
+        std::set<uint32_t> used_io;
+        std::set<uint32_t> io_vars;
+        for (const auto& kv : variables_)
+            if (kv.second.storage == StorageInput ||
+                kv.second.storage == StorageOutput)
+                io_vars.insert(kv.first);
+        for (const Function& f : functions_)
+            for (const Block& b : f.blocks)
+                for (const Insn& ins : b.insns)
+                    for (uint32_t arg : ins.args)
+                        if (io_vars.count(arg)) used_io.insert(arg);
+        for (uint32_t id : used_io)
+            if (!entry_interface_seen_.count(id))
+                return fail(error,
+                            "Input/Output variable %" + std::to_string(id) +
+                                " is used by the entry point but not listed "
+                                "in the OpEntryPoint interface");
         return true;
     }
 
@@ -922,24 +989,10 @@ private:
                             std::string* error) {
         switch (op) {
             case OpCapability: {
-                if (a.empty()) return fail(error, "malformed OpCapability");
+                if (a.size() != 1) return fail(error, "malformed OpCapability");
+                if (!env_.add_capability(a[0], error)) return false;
                 if (a[0] == 4427)  // DrawParameters (SPV_KHR_shader_draw_parameters)
                     has_draw_parameters_cap_ = true;
-                if (a[0] == 4437)  // DeviceGroup (SPV_EXT_device_group)
-                    has_device_group_cap_ = true;
-                if (a[0] == 6)
-                    return fail(error,
-                                "SPIR-V capability Kernel is not supported by "
-                                "the Aurora shader front-end");
-                // GroupNonUniformClustered (67) carries clustered subgroup
-                // reductions/scans, which this bounded wave32 lowering does
-                // not implement.  Reject it loudly at the capability rather
-                // than silently mis-lowering one of its operations.
-                if (a[0] == 67)
-                    return fail(error,
-                                "SPIR-V capability GroupNonUniformClustered "
-                                "(clustered subgroup operations) is not "
-                                "supported");
                 if (a[0] == kCapVariablePointersStorageBuffer) {
                     has_vp_sb_cap_ = true;
                     return true;
@@ -958,7 +1011,9 @@ private:
                 return true;
             }
             case OpMemoryModel:
-                return true;
+                if (a.size() != 2)
+                    return fail(error, "malformed OpMemoryModel");
+                return env_.add_memory_model(a[0], a[1], error);
             case OpEntryPoint: {
                 if (a.size() < 3) return fail(error, "malformed OpEntryPoint");
                 const uint32_t model = a[0];
@@ -972,32 +1027,69 @@ private:
                 }
                 if (saw_entry_)
                     return fail(error, "multiple OpEntryPoint declarations");
+                if (!env_.has_memory_model())
+                    return fail(error,
+                                "OpEntryPoint appears before OpMemoryModel");
                 saw_entry_ = true;
                 exec_model_ = model;
                 entry_id_ = a[1];
                 size_t pos = 2;
                 entry_name_ = decode_string(a, &pos);
-                for (size_t k = pos; k < a.size(); ++k)
+                if (entry_name_.empty())
+                    return fail(error, "OpEntryPoint name must not be empty");
+                for (size_t k = pos; k < a.size(); ++k) {
+                    if (!entry_interface_seen_.insert(a[k]).second)
+                        return fail(error,
+                                    "duplicate OpEntryPoint interface id %" +
+                                        std::to_string(a[k]));
+                    entry_interface_.push_back(a[k]);
                     interface_.insert(a[k]);
+                }
                 return true;
             }
             case OpExecutionMode: {
                 if (a.size() < 2) return fail(error, "malformed OpExecutionMode");
-                if (a[0] != entry_id_ && entry_id_ != 0) return true;
-                if (a[1] == 17 || a[1] == 38) {
-                    if (a.size() < 5)
-                        return fail(error, "malformed LocalSize execution mode");
-                    if (has_local_size_id_)
+                if (!saw_entry_)
+                    return fail(error,
+                                "OpExecutionMode appears before OpEntryPoint");
+                if (a[0] != entry_id_)
+                    return fail(error,
+                                "OpExecutionMode targets id %" +
+                                    std::to_string(a[0]) +
+                                    " which is not the entry point");
+                if (a[1] == 38)
+                    return fail(error,
+                                "LocalSizeId execution mode must be encoded "
+                                "with OpExecutionModeId");
+                if (a[1] == 17) {
+                    if (exec_model_ != ExecutionModelGLCompute)
                         return fail(error,
-                                    "both LocalSize and LocalSizeId execution "
-                                    "modes are declared");
+                                    "LocalSize execution mode is only valid in "
+                                    "GLCompute shaders");
+                    if (a.size() != 5)
+                        return fail(error, "malformed LocalSize execution mode");
+                    if (has_local_size_literal_ || has_local_size_id_)
+                        return fail(error,
+                                    "LocalSize/LocalSizeId execution mode is "
+                                    "declared more than once");
                     local_size_[0] = a[2];
                     local_size_[1] = a[3];
                     local_size_[2] = a[4];
                     has_local_size_literal_ = true;
                     return true;
                 }
-                if (a[1] == 7 || a[1] == 8) return true;  // OriginUpperLeft
+                if (a[1] == 7) {  // OriginUpperLeft
+                    if (exec_model_ != ExecutionModelFragment)
+                        return fail(error,
+                                    "OriginUpperLeft execution mode is only "
+                                    "valid in fragment shaders");
+                    origin_upper_left_ = true;
+                    return true;
+                }
+                if (a[1] == 8)  // OriginLowerLeft
+                    return fail(error,
+                                "OriginLowerLeft execution mode is not "
+                                "allowed in the Vulkan SPIR-V environment");
                 if (a[1] == 9) {  // EarlyFragmentTests
                     // Perform depth bounds/stencil/depth tests and occlusion
                     // sample counting before fragment shading.  The ICD
@@ -1039,9 +1131,25 @@ private:
             case OpExecutionModeId: {
                 if (a.size() < 2)
                     return fail(error, "malformed OpExecutionModeId");
-                if (a[0] != entry_id_ && entry_id_ != 0) return true;
+                if (env_.version() < kSpirvVersion12)
+                    return fail(error,
+                                "OpExecutionModeId requires SPIR-V 1.2 or "
+                                "later");
+                if (!saw_entry_)
+                    return fail(error,
+                                "OpExecutionModeId appears before "
+                                "OpEntryPoint");
+                if (a[0] != entry_id_)
+                    return fail(error,
+                                "OpExecutionModeId targets id %" +
+                                    std::to_string(a[0]) +
+                                    " which is not the entry point");
                 if (a[1] == 38) {  // LocalSizeId
-                    if (a.size() < 5)
+                    if (exec_model_ != ExecutionModelGLCompute)
+                        return fail(error,
+                                    "LocalSizeId execution mode is only valid "
+                                    "in GLCompute shaders");
+                    if (a.size() != 5)
                         return fail(error, "malformed LocalSizeId execution "
                                            "mode");
                     if (has_local_size_literal_ || has_local_size_id_)
@@ -1066,12 +1174,16 @@ private:
                 }
                 return true;
             }
+            case OpExtension: {
+                size_t pos = 0;
+                const std::string ext = decode_string(a, &pos);
+                return env_.add_extension(ext, error);
+            }
             case OpMemberName:
             case OpSource:
             case OpString:
             case OpLine:
             case OpNoLine:
-            case OpExtension:
             case OpModuleProcessed:
                 return true;
             case OpSourceExtension: {
@@ -1148,6 +1260,10 @@ private:
             case OpTypeOpaque:
                 return fail(error,
                             "opaque SPIR-V types are not supported");
+            case OpTypeForwardPointer:
+                if (a.size() != 2)
+                    return fail(error, "malformed OpTypeForwardPointer");
+                return true;
             case OpConstant:
             case OpConstantTrue:
             case OpConstantFalse:
@@ -1162,6 +1278,19 @@ private:
             case OpDecorate:
             case OpMemberDecorate:
                 return handle_decoration(op, a, error);
+            case OpDecorateId:
+                if (a.size() < 3)
+                    return fail(error, "malformed OpDecorateId");
+                return fail(error,
+                            "OpDecorateId decoration " +
+                                std::to_string(a[1]) +
+                                " is not supported by the Aurora shader "
+                                "front-end");
+            case OpDecorateString:
+            case OpMemberDecorateString:
+                return fail(error,
+                            "SPIR-V string decorations are not supported by "
+                            "the Aurora shader front-end");
             case OpVariable: {
                 if (a.size() < 3) return fail(error, "malformed OpVariable");
                 Variable v;
@@ -1224,8 +1353,17 @@ private:
                 cur_fn_->blocks.push_back(b);
                 return true;
             }
+            case OpNop:
+                return true;
             default:
-                if (!in_function_) return true;
+                if (!in_function_)
+                    return fail(error,
+                                "SPIR-V opcode " + std::to_string(op) +
+                                    " is not supported at module scope");
+                if (!cur_fn_ || cur_fn_->blocks.empty())
+                    return fail(error,
+                                "SPIR-V opcode " + std::to_string(op) +
+                                    " appears outside a basic block");
                 return append(op, a);
         }
     }
@@ -1253,23 +1391,79 @@ private:
                     return fail(error, "unsupported SPIR-V integer width " +
                                            std::to_string(a[1]) +
                                            " (8/16/32/64 bits only)");
+                if (a[1] == 8 && !env_.has_capability(CapInt8) &&
+                    !env_.has_capability(CapStorageBuffer8BitAccess) &&
+                    !env_.has_capability(
+                        CapUniformAndStorageBuffer8BitAccess) &&
+                    !env_.has_capability(CapStoragePushConstant8))
+                    return fail(error,
+                                "8-bit integer type requires SPIR-V "
+                                "Int8 or an 8-bit storage capability");
+                if (a[1] == 16 && !env_.has_capability(CapInt16) &&
+                    !env_.has_capability(CapStorageBuffer16BitAccess) &&
+                    !env_.has_capability(
+                        CapUniformAndStorageBuffer16BitAccess) &&
+                    !env_.has_capability(CapStoragePushConstant16) &&
+                    !env_.has_capability(CapStorageInputOutput16))
+                    return fail(error,
+                                "16-bit integer type requires SPIR-V "
+                                "Int16 or a 16-bit storage capability");
+                if (a[1] == 64 && !env_.has_capability(CapInt64) &&
+                    !env_.has_capability(CapInt64Atomics))
+                    return fail(error,
+                                "64-bit integer type requires SPIR-V "
+                                "Int64 capability");
+                if (a[2] != 0 && a[2] != 1)
+                    return fail(error,
+                                "malformed OpTypeInt signedness " +
+                                    std::to_string(a[2]));
                 t.kind = Type::Int;
                 t.width = a[1];
                 t.is_signed = a[2] != 0;
                 break;
             case OpTypeFloat:
                 if (a.size() < 2) return fail(error, "malformed OpTypeFloat");
+                if (a[1] == 64)
+                    return fail(error,
+                                "Float64 (64-bit floating-point) types are "
+                                "not supported by the Aurora shader front-end");
+                if (a[1] == 16 &&
+                    !env_.has_capability(CapFloat16) &&
+                    !env_.has_capability(CapFloat16Buffer) &&
+                    !env_.has_capability(CapStorageBuffer16BitAccess) &&
+                    !env_.has_capability(
+                        CapUniformAndStorageBuffer16BitAccess) &&
+                    !env_.has_capability(CapStoragePushConstant16) &&
+                    !env_.has_capability(CapStorageInputOutput16))
+                    return fail(error,
+                                "16-bit float type requires SPIR-V Float16 "
+                                "or a 16-bit storage capability");
+                if (a[1] != 16 && a[1] != 32)
+                    return fail(error, "unsupported SPIR-V float width " +
+                                           std::to_string(a[1]) +
+                                           " (16/32 bits only; Float64 is "
+                                           "not supported)");
                 t.kind = Type::Float;
                 t.width = a[1];
                 break;
             case OpTypeVector:
                 if (a.size() < 3) return fail(error, "malformed OpTypeVector");
+                if (a[2] < 2 || a[2] > 4)
+                    return fail(error,
+                                "unsupported SPIR-V vector component count " +
+                                    std::to_string(a[2]) +
+                                    " (2..4 components only)");
                 t.kind = Type::Vector;
                 t.elem = a[1];
                 t.count = a[2];
                 break;
             case OpTypeMatrix:
                 if (a.size() < 3) return fail(error, "malformed OpTypeMatrix");
+                if (a[2] < 2 || a[2] > 4)
+                    return fail(error,
+                                "unsupported SPIR-V matrix column count " +
+                                    std::to_string(a[2]) +
+                                    " (2..4 columns only)");
                 t.kind = Type::Matrix;
                 t.elem = a[1];
                 t.count = a[2];
@@ -1293,6 +1487,12 @@ private:
                 break;
             case OpTypePointer:
                 if (a.size() < 3) return fail(error, "malformed OpTypePointer");
+                if (a[1] == StoragePhysicalStorageBuffer &&
+                    !env_.has_capability(CapPhysicalStorageBufferAddresses))
+                    return fail(error,
+                                "PhysicalStorageBuffer pointer requires "
+                                "SPIR-V PhysicalStorageBufferAddresses "
+                                "capability");
                 t.kind = Type::Pointer;
                 t.width = a[1];
                 t.elem = a[2];
@@ -1325,6 +1525,14 @@ private:
                 if (a.size() < 6)
                     return fail(error,
                                 "malformed OpTypeCooperativeMatrixKHR");
+                if (!env_.has_capability(CapCooperativeMatrixKHR))
+                    return fail(error,
+                                "OpTypeCooperativeMatrixKHR requires SPIR-V "
+                                "CooperativeMatrixKHR capability");
+                if (!env_.has_extension("SPV_KHR_cooperative_matrix"))
+                    return fail(error,
+                                "OpTypeCooperativeMatrixKHR requires the "
+                                "SPV_KHR_cooperative_matrix extension");
                 t.kind = Type::Coop;
                 t.coop_component = a[1];
                 t.coop_scope_id = a[2];
@@ -1640,6 +1848,31 @@ private:
         return true;
     }
 
+    static bool known_benign_decoration(uint32_t dec) {
+        switch (dec) {
+            case DecRelaxedPrecision:
+            case DecRowMajor:
+            case DecColMajor:
+            case DecInvariant:
+            case DecRestrict:
+            case DecAliased:
+            case DecVolatile:
+            case DecCoherent:
+            case DecNonWritable:
+            case DecNonReadable:
+            case DecNoContraction:
+            case DecComponent:
+            case DecNonUniform:
+            case DecRestrictPointer:
+            case DecAliasedPointer:
+            case DecNoSignedWrap:
+            case DecNoUnsignedWrap:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     bool handle_decoration(uint16_t op, const std::vector<uint32_t>& a,
                            std::string* error) {
         if (a.size() < 2) return fail(error, "malformed decoration");
@@ -1658,9 +1891,11 @@ private:
             if (a.size() < 3) return fail(error, "malformed OpMemberDecorate");
             const uint32_t member = a[1];
             const uint32_t dec = a[2];
-            if (dec == DecOffset && a.size() >= 4)
+            if (dec == DecOffset) {
+                if (a.size() < 4)
+                    return fail(error, "malformed Offset member decoration");
                 decorations_[target].member_offsets[member] = a[3];
-            else if (dec == DecBuiltIn) {
+            } else if (dec == DecBuiltIn) {
                 if (a.size() < 4)
                     return fail(error, "malformed BuiltIn member decoration");
                 if (decorations_[target].member_builtins.count(member))
@@ -1669,24 +1904,40 @@ private:
                                     std::to_string(member) + " of SPIR-V id " +
                                     std::to_string(target));
                 decorations_[target].member_builtins[member] = a[3];
-            } else if (dec == DecMatrixStride && a.size() >= 4)
+            } else if (dec == DecMatrixStride) {
+                if (a.size() < 4)
+                    return fail(error,
+                                "malformed MatrixStride member decoration");
                 decorations_[target].member_matrix_strides[member] = a[3];
-            else if (dec == DecRowMajor)
+            } else if (dec == DecRowMajor) {
                 decorations_[target].member_row_major.insert(member);
+            } else if (!known_benign_decoration(dec)) {
+                return fail(error,
+                            "unsupported SPIR-V member decoration " +
+                                std::to_string(dec));
+            }
             return true;
         }
         const uint32_t dec = a[1];
         Decoration& d = decorations_[target];
+        auto need_operand = [&](const char* name) -> bool {
+            if (a.size() < 3)
+                return fail(error,
+                            std::string("malformed ") + name + " decoration");
+            return true;
+        };
         switch (dec) {
             case DecBlock: d.block = true; break;
             case DecBufferBlock: d.buffer_block = true; break;
             case DecArrayStride:
+                if (!need_operand("ArrayStride")) return false;
                 d.has_stride = true;
-                d.array_stride = a.size() >= 3 ? a[2] : 0;
+                d.array_stride = a[2];
                 break;
             case DecMatrixStride:
+                if (!need_operand("MatrixStride")) return false;
                 d.has_matrix_stride = true;
-                d.matrix_stride = a.size() >= 3 ? a[2] : 0;
+                d.matrix_stride = a[2];
                 break;
             case DecBuiltIn:
                 if (a.size() < 3)
@@ -1699,12 +1950,14 @@ private:
                 d.builtin = a[2];
                 break;
             case DecLocation:
+                if (!need_operand("Location")) return false;
                 d.has_location = true;
-                d.location = a.size() >= 3 ? a[2] : 0;
+                d.location = a[2];
                 break;
             case DecIndex:
+                if (!need_operand("Index")) return false;
                 d.has_index = true;
-                d.index = a.size() >= 3 ? a[2] : 0;
+                d.index = a[2];
                 break;
             case DecFlat:
                 d.has_flat = true;
@@ -1719,18 +1972,26 @@ private:
                 d.has_sample = true;
                 break;
             case DecBinding:
+                if (!need_operand("Binding")) return false;
                 d.has_binding = true;
-                d.binding = a.size() >= 3 ? a[2] : 0;
+                d.binding = a[2];
                 break;
             case DecDescriptorSet:
+                if (!need_operand("DescriptorSet")) return false;
                 d.has_set = true;
-                d.set = a.size() >= 3 ? a[2] : 0;
+                d.set = a[2];
                 break;
             case DecInputAttachmentIndex:
+                if (!need_operand("InputAttachmentIndex")) return false;
                 d.has_input_attachment_index = true;
-                d.input_attachment_index = a.size() >= 3 ? a[2] : 0;
+                d.input_attachment_index = a[2];
                 break;
-            default: break;
+            default:
+                if (!known_benign_decoration(dec))
+                    return fail(error,
+                                "unsupported SPIR-V decoration " +
+                                    std::to_string(dec));
+                break;
         }
         return true;
     }
@@ -2637,6 +2898,99 @@ private:
         return "";
     }
 
+    bool types_logically_match(const Type* a, const Type* b,
+                               int depth = 0) const {
+        if (depth > 16 || !a || !b) return false;
+        if (a == b) return true;
+        if (a->kind != b->kind) return false;
+        switch (a->kind) {
+            case Type::Bool:
+            case Type::Void:
+            case Type::Sampler:
+                return true;
+            case Type::Int:
+                return a->width == b->width && a->is_signed == b->is_signed;
+            case Type::Float:
+                return a->width == b->width;
+            case Type::Vector:
+            case Type::Matrix:
+                if (a->count != b->count) return false;
+                return types_logically_match(type_of(a->elem), type_of(b->elem),
+                                             depth + 1);
+            case Type::Array:
+                if (a->count != b->count) return false;
+                return types_logically_match(type_of(a->elem), type_of(b->elem),
+                                             depth + 1);
+            case Type::Struct:
+                if (a->members.size() != b->members.size()) return false;
+                for (size_t i = 0; i < a->members.size(); ++i)
+                    if (!types_logically_match(type_of(a->members[i]),
+                                               type_of(b->members[i]),
+                                               depth + 1))
+                        return false;
+                return true;
+            case Type::Pointer:
+                if (a->width != b->width) return false;
+                return types_logically_match(type_of(a->elem), type_of(b->elem),
+                                             depth + 1);
+            default:
+                return false;
+        }
+    }
+
+    bool emitted_matches_type(const Emitted& v, const Type* t) const {
+        if (!t) return false;
+        if (t->kind == Type::Vector) {
+            if (!v.is_vector() || v.count() != t->count) return false;
+            const Type* et = type_of(t->elem);
+            if (!et || et->kind == Type::Vector || et->kind == Type::Matrix ||
+                et->kind == Type::Pointer)
+                return false;
+            const std::string sty = promoted_ty(*et);
+            if (sty.empty()) return false;
+            for (const Emitted& c : v.comps)
+                if (c.is_vector() || c.is_matrix() || c.ty != sty)
+                    return false;
+            return true;
+        }
+        if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            if (!col || col->kind != Type::Vector) return false;
+            const Type* et = type_of(col->elem);
+            if (!et) return false;
+            const std::string sty = promoted_ty(*et);
+            if (sty.empty() || !v.is_matrix() || v.rows != col->count)
+                return false;
+            if (v.comps.size() !=
+                static_cast<size_t>(t->count) * col->count)
+                return false;
+            for (const Emitted& c : v.comps)
+                if (c.is_vector() || c.is_matrix() || c.ty != sty)
+                    return false;
+            return true;
+        }
+        if (t->kind == Type::Array) {
+            if (!v.array_value || v.array_count != t->count) return false;
+            const uint32_t expected = value_scalars(t);
+            if (expected == 0 || v.comps.size() != expected) return false;
+            const Type* st = scalar_of(t);
+            if (!st) return false;
+            const std::string sty = promoted_ty(*st);
+            if (sty.empty()) return false;
+            for (const Emitted& c : v.comps)
+                if (c.is_vector() || c.is_matrix() || c.ty != sty)
+                    return false;
+            return true;
+        }
+        if (t->kind == Type::Bool || t->kind == Type::Int ||
+            t->kind == Type::Float) {
+            if (v.is_vector() || v.is_matrix()) return false;
+            const std::string sty = promoted_ty(*t);
+            return !sty.empty() && v.ty == sty;
+        }
+        return false;
+    }
+
     // IR type used to carry a SPIR-V scalar.  Sub-word integers are promoted
     // to i32 (AISA has no 8/16-bit ALU); half is carried as raw i16 bits.
     std::string promoted_ty(const Type& t) const {
@@ -2724,6 +3078,12 @@ private:
         if (!entry_fn_)
             return fail(error, "OpEntryPoint does not name the module's "
                                "function");
+        if (!opts_.entry_point_name.empty() &&
+            opts_.entry_point_name != entry_name_)
+            return fail(error,
+                        "requested entry point '" + opts_.entry_point_name +
+                            "' not found in SPIR-V module (module declares '" +
+                            entry_name_ + "')");
         const Type* rt = type_of(entry_fn_->return_type);
         if (!rt || rt->kind != Type::Void)
             return fail(error, "the entry point must return void");
@@ -2820,6 +3180,7 @@ private:
                 if (!kv.second.has_builtin ||
                     kv.second.builtin != BuiltInWorkgroupSize)
                     continue;
+                has_workgroup_size_builtin_ = true;
                 auto cit = constants_.find(kv.first);
                 if (cit == constants_.end() || !cit->second.composite ||
                     cit->second.words.size() != 3)
@@ -2845,6 +3206,11 @@ private:
             }
         }
         graphics_ = exec_model_ != ExecutionModelGLCompute;
+        if (exec_model_ == ExecutionModelFragment && !origin_upper_left_)
+            return fail(error,
+                        "fragment shader entry point requires the "
+                        "OriginUpperLeft execution mode in the Vulkan "
+                        "environment");
         // BuiltIn PrimitiveId is a standalone fragment-stage Input variable.
         // Reject malformed declarations (non-variable targets, output/other
         // storage classes, struct members) before per-variable preparation.
@@ -3243,6 +3609,8 @@ private:
         bool uses_demote_op = false;
         bool uses_demote_query = false;
         bool uses_terminate_op = false;
+        bool uses_dot_product = false;
+        bool uses_image_query = false;
         for (const Function& f : functions_) {
             for (const Block& b : f.blocks) {
                 for (const Insn& ins : b.insns) {
@@ -3255,9 +3623,26 @@ private:
                         uses_demote_query = true;
                     if (ins.op == OpTerminateInvocation)
                         uses_terminate_op = true;
+                    if (ins.op == OpSDot || ins.op == OpUDot ||
+                        ins.op == OpSUDot || ins.op == OpSDotAccSat ||
+                        ins.op == OpUDotAccSat || ins.op == OpSUDotAccSat)
+                        uses_dot_product = true;
+                    if (ins.op == OpImageQuerySize ||
+                        ins.op == OpImageQuerySizeLod ||
+                        ins.op == OpImageQueryLevels ||
+                        ins.op == OpImageQuerySamples)
+                        uses_image_query = true;
                 }
             }
         }
+        if (uses_dot_product && !env_.has_capability(CapDotProduct))
+            return fail(error,
+                        "integer dot product instructions require SPIR-V "
+                        "capability DotProduct");
+        if (uses_image_query && !env_.has_capability(CapImageQuery))
+            return fail(error,
+                        "image query instructions require SPIR-V capability "
+                        "ImageQuery");
         if (uses_demote_op || uses_demote_query) {
             if (exec_model_ != ExecutionModelFragment)
                 return fail(error,
@@ -3266,6 +3651,12 @@ private:
                                   "in a fragment shader"
                                 : "OpIsHelperInvocationEXT is only valid in "
                                   "a fragment shader");
+            if (env_.version() < kSpirvVersion16 &&
+                !env_.has_extension("SPV_EXT_demote_to_helper_invocation") &&
+                !env_.has_extension("SPV_KHR_demote_to_helper_invocation"))
+                return fail(error,
+                            "demote-to-helper-invocation requires the "
+                            "SPV_EXT_demote_to_helper_invocation extension");
             if (!opts_.shader_demote_to_helper_invocation)
                 return fail(error,
                             "shader uses demote-to-helper-invocation but the "
@@ -3277,6 +3668,11 @@ private:
                 return fail(error,
                             "OpTerminateInvocation is only valid in a "
                             "fragment shader");
+            if (env_.version() < kSpirvVersion16 &&
+                !env_.has_extension("SPV_KHR_terminate_invocation"))
+                return fail(error,
+                            "OpTerminateInvocation requires the "
+                            "SPV_KHR_terminate_invocation extension");
             if (!opts_.shader_terminate_invocation)
                 return fail(error,
                             "shader uses OpTerminateInvocation but the "
@@ -3339,6 +3735,11 @@ private:
                 vertex_viewport_index_output_ = true;
             }
             if (!finalize_graphics(error)) return false;
+        } else if (!has_local_size_literal_ && !has_local_size_id_ &&
+                   !has_workgroup_size_builtin_) {
+            return fail(error,
+                        "GLCompute entry point requires LocalSize, "
+                        "LocalSizeId or a WorkgroupSize builtin");
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
         } else if (!graphics_ &&
@@ -4319,6 +4720,10 @@ private:
                 // ViewIndex is a 32-bit scalar input in pre-rasterization and
                 // fragment stages.  Geometry/tessellation stages are rejected
                 // earlier as unsupported execution models.
+                if (!env_.has_capability(CapMultiView))
+                    return fail(error,
+                                "ViewIndex requires the SPIR-V MultiView "
+                                "capability (SPV_KHR_multiview)");
                 if (!pt || pt->kind != Type::Int || pt->width != 32)
                     return fail(error,
                                 "ViewIndex must be a scalar 32-bit integer");
@@ -4327,23 +4732,22 @@ private:
                 return true;
             }
             if (builtin == BuiltInDeviceIndex) {
-                // Core Vulkan 1.1 device groups (GL_EXT_device_group):
-                // DeviceIndex is the physical device index in the device group.
-                // The ICD exposes exactly one physical-device group, so it is
-                // always 0; reject malformed declarations and missing
-                // capability loudly.
-                if (!has_device_group_cap_)
+                // Core Vulkan 1.1 device-group builtin (SPV_KHR_device_group):
+                // the Aurora device is always a single-device group, so the
+                // device index is the constant 0.
+                if (!env_.has_capability(CapDeviceGroup))
                     return fail(error,
                                 "DeviceIndex requires the SPIR-V DeviceGroup "
-                                "capability (GL_EXT_device_group)");
-                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                                "capability (SPV_KHR_device_group)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
+                    !pt->is_signed)
                     return fail(error,
-                                "DeviceIndex must be a scalar 32-bit integer");
+                                "DeviceIndex must be a signed 32-bit scalar "
+                                "integer");
                 if (dec->has_location || dec->has_index)
                     return fail(error,
                                 "DeviceIndex must not carry a Location/Index "
-                                "decoration (a builtin cannot alias a "
-                                "location)");
+                                "decoration");
                 input_builtins_[id] = builtin;
                 return true;
             }
@@ -5911,6 +6315,7 @@ private:
             case OpAccessChain:
             case OpInBoundsAccessChain:
             case OpCopyObject:
+            case OpCopyLogical:
             case OpCompositeConstruct:
             case OpCompositeExtract:
             case OpVectorShuffle:
@@ -6183,7 +6588,54 @@ private:
                 *out = e;
                 return true;
             }
-            return fail(error, "composite constant is not a vector or matrix");
+            if (t->kind == Type::Array) {
+                if (c.words.size() != t->count)
+                    return fail(error, "array constant element count "
+                                       "mismatch");
+                const Type* st = scalar_of(t);
+                if (!st) return fail(error, "array constant has no scalar "
+                                             "element type");
+                const std::string sty = promoted_ty(*st);
+                if (sty.empty())
+                    return fail(error, "array constant has an unsupported "
+                                       "element type");
+                e.array_value = true;
+                e.array_count = t->count;
+                e.ty = sty;
+                e.uniform = true;
+                std::function<bool(const Emitted&)> flatten =
+                    [&](const Emitted& part) -> bool {
+                    if (part.array_value) {
+                        for (const Emitted& c2 : part.comps)
+                            if (!flatten(c2)) return false;
+                        return true;
+                    }
+                    if (part.is_vector() || part.is_matrix()) {
+                        for (const Emitted& c2 : part.comps)
+                            if (!flatten(c2)) return false;
+                        return true;
+                    }
+                    if (part.ty != sty || part.is_vector() ||
+                        part.is_matrix())
+                        return fail(error, "array constant element type "
+                                           "mismatch");
+                    e.comps.push_back(part);
+                    e.uniform = e.uniform && part.uniform;
+                    return true;
+                };
+                for (uint32_t word : c.words) {
+                    Emitted ce;
+                    if (!operand(word, &ce, error)) return false;
+                    if (!flatten(ce)) return false;
+                }
+                if (e.comps.size() != value_scalars(t))
+                    return fail(error, "array constant flattened size "
+                                       "mismatch");
+                *out = e;
+                return true;
+            }
+            return fail(error, "composite constant is not a vector, matrix "
+                               "or array");
         }
         if (t->kind == Type::Matrix) {
             // OpConstantNull on a matrix.
@@ -8098,6 +8550,14 @@ private:
             return fail(error,
                         "subgroup operation scope " + std::to_string(scope) +
                             " is not supported (Scope must be Subgroup(3))");
+        if (env_.version() < kSpirvVersion13)
+            return fail(error,
+                        "GroupNonUniform operations require SPIR-V 1.3 or "
+                        "later (Vulkan 1.1 subgroup environment)");
+        if (!env_.has_capability(CapGroupNonUniform))
+            return fail(error,
+                        "subgroup operation requires SPIR-V capability "
+                        "GroupNonUniform");
 
         auto need_args = [&](size_t n) -> bool {
             if (ins.args.size() != n)
@@ -8960,6 +9420,23 @@ private:
                 }
                 return fail(error, "subgroup mask builtin must load as uvec4");
             }
+            if (p.builtin == BuiltInDeviceIndex) {
+                if (rt->kind != Type::Int || rt->width != 32 ||
+                    !rt->is_signed)
+                    return fail(error,
+                                "DeviceIndex must load as a signed 32-bit "
+                                "integer");
+                if (p.component != 0)
+                    return fail(error, "DeviceIndex is a scalar builtin");
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = true;
+                e.integer_constant = true;
+                e.integer = 0;
+                e.text = "0";
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInBaseVertex ||
                 p.builtin == BuiltInBaseInstance ||
                 p.builtin == BuiltInDrawIndex) {
@@ -9586,12 +10063,19 @@ private:
         if (whole_st && whole_st->kind == Type::Array &&
             !p.scalars.empty() && p.dyn_index.empty() &&
             p.scalar_element == 0) {
-            if (constants_.count(value_id) == 0)
-                return fail(error,
-                            "non-constant whole-array store is not supported");
             std::vector<Emitted> vals;
-            if (!flatten_constant_scalars(value_id, &vals, error))
-                return false;
+            if (constants_.count(value_id) != 0) {
+                if (!flatten_constant_scalars(value_id, &vals, error))
+                    return false;
+            } else {
+                Emitted av;
+                if (!operand(value_id, &av, error)) return false;
+                if (!av.array_value)
+                    return fail(error,
+                                "non-constant whole-array store is not "
+                                "supported");
+                vals = av.comps;
+            }
             if (vals.size() != p.scalars.size())
                 return fail(error,
                             "whole-array store initializer size mismatch");
@@ -12148,6 +12632,31 @@ private:
                     col.uniform = col.uniform && col.comps.back().uniform;
                 }
                 cur = col;
+                continue;
+            }
+            if (cur.array_value) {
+                if (idx >= cur.array_count)
+                    return fail(error, "array extract index out of range");
+                const Type* rt = type_of(ins.args[0]);
+                const uint32_t part = rt ? value_scalars(rt) : 0;
+                if (part == 0 ||
+                    (static_cast<size_t>(idx) + 1) * part > cur.comps.size())
+                    return fail(error, "array extract result type mismatch");
+                if (part == 1 && rt->kind != Type::Array) {
+                    cur = cur.comps[idx];
+                } else {
+                    Emitted sub;
+                    sub.ty = cur.ty;
+                    sub.uniform = cur.uniform;
+                    sub.array_value = rt->kind == Type::Array;
+                    sub.array_count = rt->kind == Type::Array ? rt->count : 0;
+                    for (uint32_t j = 0; j < part; ++j) {
+                        const Emitted& c = cur.comps[idx * part + j];
+                        sub.comps.push_back(c);
+                        sub.uniform = sub.uniform && c.uniform;
+                    }
+                    cur = sub;
+                }
                 continue;
             }
             if (!cur.is_vector())
@@ -16513,12 +17022,42 @@ private:
             case OpPtrAccessChain:
             case OpInBoundsPtrAccessChain:
                 return access_chain(ins, error, true);
-            case 401:  // OpPtrEqual
-                return ptr_compare(ins, true, error);
-            case 402:  // OpPtrNotEqual
-                return ptr_compare(ins, false, error);
-            case 403:  // OpPtrDiff
+            case OpPtrEqual:
+            case OpPtrNotEqual:
+            case OpPtrDiff:
                 return pointer_compare(ins, error);
+            case OpCopyLogical: {
+                if (ins.args.size() != 3)
+                    return fail(error, "malformed OpCopyLogical");
+                if (env_.version() < kSpirvVersion14)
+                    return fail(error,
+                                "OpCopyLogical requires SPIR-V 1.4 or later");
+                const Type* crt = type_of(ins.args[0]);
+                if (!crt)
+                    return fail(error,
+                                "OpCopyLogical result type is unknown (id " +
+                                    std::to_string(ins.args[0]) + ")");
+                if (crt->kind == Type::Pointer)
+                    return fail(error,
+                                "OpCopyLogical does not support pointer "
+                                "results");
+                auto ocit = constants_.find(ins.args[2]);
+                if (ocit != constants_.end()) {
+                    const Type* ot = type_of(ocit->second.type);
+                    if (!types_logically_match(crt, ot))
+                        return fail(error,
+                                    "OpCopyLogical result type does not "
+                                    "logically match its operand type");
+                }
+                Emitted v;
+                if (!operand(ins.args[2], &v, error)) return false;
+                if (!emitted_matches_type(v, crt))
+                    return fail(error,
+                                "OpCopyLogical result type does not logically "
+                                "match its operand type");
+                values_[ins.args[1]] = v;
+                return true;
+            }
             case OpCopyObject: {
                 if (ins.args.size() < 3) return fail(error, "malformed copy");
                 const Type* crt = type_of(ins.args[0]);
@@ -17271,9 +17810,12 @@ private:
     }
 
     // Parsed module.
+    const uint8_t* bytes_ = nullptr;
+    size_t size_ = 0;
     const uint32_t* words_ = nullptr;
     size_t nwords_ = 0;
     CompileOptions opts_;
+    SpirvEnvironment env_;
     std::map<uint32_t, Type> types_;
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
@@ -17297,6 +17839,8 @@ private:
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;
     std::set<uint32_t> interface_;
+    std::vector<uint32_t> entry_interface_;
+    std::set<uint32_t> entry_interface_seen_;
     // Descriptor variables statically referenced by any function body.  Only
     // statically used resources require a pipeline-layout binding (SPIR-V
     // modules may declare unused uniform/sampler variables).
@@ -17311,6 +17855,8 @@ private:
     uint32_t local_size_id_[3] = {0, 0, 0};
     bool has_local_size_id_ = false;
     bool has_local_size_literal_ = false;
+    bool has_workgroup_size_builtin_ = false;
+    bool origin_upper_left_ = false;
     std::set<uint32_t> spec_constant_ids_;
     std::set<uint32_t> spec_composite_ids_;
     std::set<uint32_t> spec_op_results_;
