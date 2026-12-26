@@ -1669,6 +1669,18 @@ add_dependencies(test_dynamic_state shader_depth_tri_vert
   shader_depth_tri_frag shader_vec4_default_vert)
 add_test(NAME dynamic_state_host COMMAND test_dynamic_state)
 
+# VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 contract,
+# dynamic-state snapshot equivalence and loud negative matrix.
+add_executable(test_dynamic_state_ext tests/test_dynamic_state_ext.cpp)
+target_include_directories(test_dynamic_state_ext PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_state_ext PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_state_ext PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_state_ext shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME dynamic_state_ext_host COMMAND test_dynamic_state_ext)
+
 add_executable(test_core13_api tests/test_core13_api.cpp)
 target_include_directories(test_core13_api PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_core13_api PRIVATE vulkan_aurora)
@@ -3812,6 +3824,18 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
             "${AURORA_SIM_BIN}" "$<TARGET_FILE:test_dynamic_state>")
   set_tests_properties(dynamic_state_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # VK_EXT_extended_dynamic_state(2) RefBackend-vs-RTL differential over the
+  # compact all-state snapshot/deep-state/logic-op/restart subset.
+  add_test(NAME dynamic_state_ext_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dynamic_state_ext_rtl.py"
+            "$<TARGET_FILE:test_dynamic_state_ext>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/dynamic_state_ext_rtl")
+  set_tests_properties(dynamic_state_ext_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

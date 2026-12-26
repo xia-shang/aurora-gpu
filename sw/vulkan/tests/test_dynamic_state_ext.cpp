@@ -1,0 +1,2189 @@
+// VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 host and
+// RefBackend-vs-RTL contract.
+//
+// Covers extension/feature advertisement and device-create gating, the EXT
+// entry-point aliases, pipeline creation acceptance/duplicate/unsupported
+// state rejection, RenderPass + dynamic-rendering + static-fallback output
+// equivalence, invalid/missing setters, and output-changing checks for cull /
+// front face, depth test/write/compare/bounds/bias, stencil test/op/masks/ref,
+// rasterizer discard, logic op, topology/restart, vertex stride and
+// viewport/scissor-with-count.  Stable full-screen images are dumped when
+// AURORA_VK_DYNSTATE_EXT_OUT is set for the RefBackend-vs-RTL differential.
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__);    \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (line %d)\n", #expr,       \
+                         static_cast<int>(_r), __LINE__);                   \
+            ++g_failures;                                                   \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+
+constexpr uint32_t kW = 8;
+constexpr uint32_t kH = 4;
+constexpr size_t kImageBytes = static_cast<size_t>(kW) * kH * 4;
+constexpr const char* kExtEd = "VK_EXT_extended_dynamic_state";
+constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+std::vector<uint8_t> clear_bytes() {
+    std::vector<uint8_t> clear(kImageBytes);
+    for (size_t i = 0; i < clear.size(); i += 4) {
+        clear[i] = 32;
+        clear[i + 1] = 64;
+        clear[i + 2] = 96;
+        clear[i + 3] = 128;
+    }
+    return clear;
+}
+
+bool all_pixels_are(const std::vector<uint8_t>& img, uint8_t r, uint8_t g,
+                    uint8_t b, uint8_t a) {
+    if (img.size() != kImageBytes) return false;
+    for (size_t i = 0; i < img.size(); i += 4)
+        if (img[i] != r || img[i + 1] != g || img[i + 2] != b ||
+            img[i + 3] != a)
+            return false;
+    return true;
+}
+
+const char* out_dir() {
+    const char* d = std::getenv("AURORA_VK_DYNSTATE_EXT_OUT");
+    return d && d[0] ? d : nullptr;
+}
+
+bool rtl_subset() {
+    const char* e = std::getenv("AURORA_VK_DYNSTATE_EXT_RTL");
+    return e && *e;
+}
+
+void dump_image(const char* name, const std::vector<uint8_t>& bytes) {
+    const char* dir = out_dir();
+    if (!dir) return;
+    std::ofstream f(std::string(dir) + "/" + name, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(bytes.data()),
+            static_cast<std::streamsize>(bytes.size()));
+}
+
+struct Vertex3 {
+    float pos[3];
+    float color[3];
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    size_t bytes = 0;
+};
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+};
+
+struct Target {
+    Image color;
+    Image depth;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    bool has_depth = false;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+};
+
+enum class Mode { RenderPass, DynamicRendering };
+
+struct Ctx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+
+    bool create_instance() {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        EXPECT(count == 1, "exactly one physical device");
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        return true;
+    }
+
+    bool create_device(bool eds_ext, bool eds2_ext,
+                       bool eds1_feature, bool eds2_feature,
+                       bool eds2_logic_feature, bool eds2_patch_feature,
+                       bool direct_chain = false) {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures feat{};
+        feat.depthClamp = VK_TRUE;
+        feat.depthBiasClamp = VK_TRUE;
+        feat.fillModeNonSolid = VK_TRUE;
+        feat.largePoints = VK_TRUE;
+        feat.independentBlend = VK_TRUE;
+        feat.dualSrcBlend = VK_TRUE;
+        feat.logicOp = VK_TRUE;
+        feat.multiViewport = VK_TRUE;
+        feat.wideLines = VK_TRUE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.features = feat;
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT ed{};
+        ed.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+        ed.extendedDynamicState = eds1_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceExtendedDynamicState2FeaturesEXT ed2{};
+        ed2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+        ed2.extendedDynamicState2 = eds2_feature ? VK_TRUE : VK_FALSE;
+        ed2.extendedDynamicState2LogicOp =
+            eds2_logic_feature ? VK_TRUE : VK_FALSE;
+        ed2.extendedDynamicState2PatchControlPoints =
+            eds2_patch_feature ? VK_TRUE : VK_FALSE;
+        std::vector<const char*> exts;
+        if (eds_ext) exts.push_back(kExtEd);
+        if (eds2_ext) exts.push_back(kExtEd2);
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+        dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        if (direct_chain) {
+            if (eds1_feature) {
+                ed.pNext = (eds2_feature || eds2_logic_feature ||
+                            eds2_patch_feature)
+                               ? &ed2
+                               : nullptr;
+                dci.pNext = &ed;
+            } else if (eds2_feature || eds2_logic_feature ||
+                       eds2_patch_feature) {
+                dci.pNext = &ed2;
+            }
+            if (eds1_feature)
+                dci.pNext = &ed;
+        } else {
+            ed.pNext = &ed2;
+            f2.pNext = &ed;
+            dci.pNext = &f2;
+        }
+        VkDevice dev = VK_NULL_HANDLE;
+        VkResult r = vkCreateDevice(phys, &dci, nullptr, &dev);
+        if (r != VK_SUCCESS) return false;
+        if (!device) {
+            device = dev;
+            vkGetDeviceQueue(device, 0, 0, &queue);
+            VkCommandPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            pci.queueFamilyIndex = 0;
+            VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+            VkCommandBufferAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        } else {
+            vkDestroyDevice(dev, nullptr);
+        }
+        return true;
+    }
+
+    void destroy() {
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+        pool = VK_NULL_HANDLE;
+        device = VK_NULL_HANDLE;
+        instance = VK_NULL_HANDLE;
+    }
+};
+
+struct ProbeResult {
+    VkResult result = VK_SUCCESS;
+};
+
+VkResult probe_device(VkPhysicalDevice phys, const std::vector<const char*>& exts,
+                      bool eds1_feature, bool eds2_feature,
+                      bool eds2_logic, bool eds2_patch,
+                      bool direct_chain = false,
+                      bool features2_wrapper = true) {
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT ed{};
+    ed.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+    ed.extendedDynamicState = eds1_feature ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT ed2{};
+    ed2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+    ed2.extendedDynamicState2 = eds2_feature ? VK_TRUE : VK_FALSE;
+    ed2.extendedDynamicState2LogicOp = eds2_logic ? VK_TRUE : VK_FALSE;
+    ed2.extendedDynamicState2PatchControlPoints =
+        eds2_patch ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    const bool want_ed = eds1_feature;
+    const bool want_ed2 = eds2_feature || eds2_logic || eds2_patch;
+    if (features2_wrapper) {
+        ed.pNext = &ed2;
+        f2.pNext = &ed;
+        dci.pNext = (want_ed || want_ed2) ? static_cast<void*>(&f2) : nullptr;
+    } else if (direct_chain) {
+        if (want_ed) {
+            ed.pNext = want_ed2 ? &ed2 : nullptr;
+            dci.pNext = &ed;
+        } else if (want_ed2) {
+            dci.pNext = &ed2;
+        }
+    } else if (want_ed || want_ed2) {
+        // Feature struct with all false bits is still a valid chain entry.
+        dci.pNext = want_ed ? static_cast<void*>(&ed)
+                            : static_cast<void*>(&ed2);
+    }
+    VkDevice dev = VK_NULL_HANDLE;
+    VkResult r = vkCreateDevice(phys, &dci, nullptr, &dev);
+    if (r == VK_SUCCESS) {
+        // Confirm the returned object is destroyable cleanly.
+        vkDestroyDevice(dev, nullptr);
+    }
+    return r;
+}
+
+bool create_image(Ctx& ctx, VkFormat format, VkImageAspectFlags aspect,
+                  Image* out) {
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = format;
+    ii.extent = {kW, kH, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = format == VK_FORMAT_R8G8B8A8_UNORM
+                   ? (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
+                   : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &out->image));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &ai, nullptr, &out->memory));
+    VK_CHECK(vkBindImageMemory(ctx.device, out->image, out->memory, 0));
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = format;
+    vi.subresourceRange = {aspect, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
+    out->format = format;
+    out->bytes = req.size;
+    return true;
+}
+
+void destroy_image(Ctx& ctx, Image* out) {
+    if (out->view) vkDestroyImageView(ctx.device, out->view, nullptr);
+    if (out->image) vkDestroyImage(ctx.device, out->image, nullptr);
+    if (out->memory) vkFreeMemory(ctx.device, out->memory, nullptr);
+    *out = Image{};
+}
+
+std::vector<uint8_t> read_image(Ctx& ctx, const Image& img) {
+    void* mapped = nullptr;
+    std::vector<uint8_t> out(kImageBytes, 0);
+    if (vkMapMemory(ctx.device, img.memory, 0, kImageBytes, 0, &mapped) ==
+        VK_SUCCESS) {
+        std::memcpy(out.data(), mapped, kImageBytes);
+        vkUnmapMemory(ctx.device, img.memory);
+    } else {
+        EXPECT(false, "map image memory");
+    }
+    return out;
+}
+
+Buffer make_buffer(Ctx& ctx, const void* data, size_t bytes,
+                   VkBufferUsageFlags usage, VkDeviceSize allocation_bytes = 0) {
+    Buffer b;
+    b.size = allocation_bytes ? allocation_bytes : bytes;
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = b.size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkResult r = vkCreateBuffer(ctx.device, &bi, nullptr, &b.buffer);
+    if (r != VK_SUCCESS) {
+        ++g_failures;
+        return b;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, b.buffer, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &ai, nullptr, &b.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(ctx.device, b.buffer, b.memory, 0) != VK_SUCCESS) {
+        ++g_failures;
+        return b;
+    }
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, b.memory, 0, b.size, 0, &mapped) !=
+        VK_SUCCESS) {
+        ++g_failures;
+        return b;
+    }
+    std::memset(mapped, 0, static_cast<size_t>(b.size));
+    if (bytes) std::memcpy(mapped, data, bytes);
+    vkUnmapMemory(ctx.device, b.memory);
+    return b;
+}
+
+void destroy_buffer(Ctx& ctx, Buffer* b) {
+    if (b->buffer) vkDestroyBuffer(ctx.device, b->buffer, nullptr);
+    if (b->memory) vkFreeMemory(ctx.device, b->memory, nullptr);
+    *b = Buffer{};
+}
+
+bool make_quad(Ctx& ctx, float z, float r, float g, float b, Buffer* out) {
+    Vertex3 v[6]{};
+    const float q[6][2] = {{-1, -1}, {1, -1}, {1, 1},
+                           {-1, -1}, {1, 1},  {-1, 1}};
+    for (int i = 0; i < 6; ++i) {
+        v[i].pos[0] = q[i][0];
+        v[i].pos[1] = q[i][1];
+        v[i].pos[2] = z;
+        v[i].color[0] = r;
+        v[i].color[1] = g;
+        v[i].color[2] = b;
+    }
+    *out = make_buffer(ctx, v, sizeof v, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    return out->buffer != VK_NULL_HANDLE;
+}
+
+bool make_halves(Ctx& ctx, float left_z, float right_z, float r, float g,
+                 float b, Buffer* out) {
+    Vertex3 v[12]{};
+    auto add_quad = [&](int base, float x0, float x1, float z) {
+        const float p[6][2] = {{x0, -1}, {x1, -1}, {x1, 1},
+                               {x0, -1}, {x1, 1},  {x0, 1}};
+        for (int i = 0; i < 6; ++i) {
+            v[base + i].pos[0] = p[i][0];
+            v[base + i].pos[1] = p[i][1];
+            v[base + i].pos[2] = z;
+            v[base + i].color[0] = r;
+            v[base + i].color[1] = g;
+            v[base + i].color[2] = b;
+        }
+    };
+    add_quad(0, -1.0f, 0.0f, left_z);
+    add_quad(6, 0.0f, 1.0f, right_z);
+    *out = make_buffer(ctx, v, sizeof v, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    return out->buffer != VK_NULL_HANDLE;
+}
+
+bool make_left_half(Ctx& ctx, float z, float r, float g, float b, Buffer* out) {
+    Vertex3 v[6]{};
+    const float p[6][2] = {{-1, -1}, {0, -1}, {0, 1},
+                           {-1, -1}, {0, 1},  {-1, 1}};
+    for (int i = 0; i < 6; ++i) {
+        v[i].pos[0] = p[i][0];
+        v[i].pos[1] = p[i][1];
+        v[i].pos[2] = z;
+        v[i].color[0] = r;
+        v[i].color[1] = g;
+        v[i].color[2] = b;
+    }
+    *out = make_buffer(ctx, v, sizeof v, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    return out->buffer != VK_NULL_HANDLE;
+}
+
+VkShaderModule module(Ctx& ctx, const char* name) {
+    auto blob = read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (blob.empty()) {
+        ++g_failures;
+        return m;
+    }
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS) {
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    return m;
+}
+
+bool create_target(Ctx& ctx, Mode mode, VkFormat depth_format,
+                   bool has_stencil, Target* t) {
+    *t = Target{};
+    if (!create_image(ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_IMAGE_ASPECT_COLOR_BIT, &t->color))
+        return false;
+    if (depth_format != VK_FORMAT_UNDEFINED) {
+        if (!create_image(ctx, depth_format, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          &t->depth))
+            return false;
+        t->has_depth = true;
+        t->depth_format = depth_format;
+    }
+    if (mode == Mode::RenderPass) {
+        std::vector<VkAttachmentDescription> atts;
+        VkAttachmentDescription ca{};
+        ca.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ca.samples = VK_SAMPLE_COUNT_1_BIT;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        ca.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        ca.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        ca.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        atts.push_back(ca);
+        VkAttachmentReference cref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference dref{1,
+                                   VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        if (t->has_depth) {
+            VkAttachmentDescription da{};
+            da.format = depth_format;
+            da.samples = VK_SAMPLE_COUNT_1_BIT;
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            da.stencilLoadOp = has_stencil
+                                   ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                                   : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            da.stencilStoreOp = has_stencil
+                                    ? VK_ATTACHMENT_STORE_OP_STORE
+                                    : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            da.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            da.finalLayout =
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            atts.push_back(da);
+        }
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+        if (t->has_depth) sub.pDepthStencilAttachment = &dref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = static_cast<uint32_t>(atts.size());
+        rpi.pAttachments = atts.data();
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &t->rp));
+        std::vector<VkImageView> views;
+        views.push_back(t->color.view);
+        if (t->has_depth) views.push_back(t->depth.view);
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = t->rp;
+        fbi.attachmentCount = static_cast<uint32_t>(views.size());
+        fbi.pAttachments = views.data();
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &t->fb));
+    }
+    return true;
+}
+
+void destroy_target(Ctx& ctx, Target* t) {
+    if (t->fb) vkDestroyFramebuffer(ctx.device, t->fb, nullptr);
+    if (t->rp) vkDestroyRenderPass(ctx.device, t->rp, nullptr);
+    destroy_image(ctx, &t->color);
+    destroy_image(ctx, &t->depth);
+    *t = Target{};
+}
+
+void begin_rendering_mode(Ctx& ctx, Target& t, Mode mode,
+                          bool clear_stencil, float depth_clear,
+                          uint32_t stencil_clear,
+                          VkRenderingAttachmentInfo* ca,
+                          VkRenderingAttachmentInfo* da,
+                          VkRenderingAttachmentInfo* sa,
+                          VkRenderingInfo* ri,
+                          const float* color_clear = nullptr) {
+    const float default_clear[4] = {0.125f, 0.25f, 0.375f, 0.5f};
+    const float* cc = color_clear ? color_clear : default_clear;
+    if (mode == Mode::RenderPass) {
+        VkClearValue clears[2]{};
+        for (int k = 0; k < 4; ++k) clears[0].color.float32[k] = cc[k];
+        clears[1].depthStencil.depth = depth_clear;
+        clears[1].depthStencil.stencil = stencil_clear;
+        VkRenderPassBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        bi.renderPass = t.rp;
+        bi.framebuffer = t.fb;
+        bi.renderArea = {{0, 0}, {kW, kH}};
+        bi.clearValueCount = t.has_depth ? 2u : 1u;
+        bi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        return;
+    }
+    *ca = VkRenderingAttachmentInfo{};
+    ca->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    ca->imageView = t.color.view;
+    ca->imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    ca->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    for (int k = 0; k < 4; ++k) ca->clearValue.color.float32[k] = cc[k];
+    *ri = VkRenderingInfo{};
+    ri->sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri->renderArea = {{0, 0}, {kW, kH}};
+    ri->layerCount = 1;
+    ri->colorAttachmentCount = 1;
+    ri->pColorAttachments = ca;
+    if (t.has_depth) {
+        *da = VkRenderingAttachmentInfo{};
+        da->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da->imageView = t.depth.view;
+        da->imageLayout =
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da->storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da->clearValue.depthStencil.depth = depth_clear;
+        da->clearValue.depthStencil.stencil = stencil_clear;
+        ri->pDepthAttachment = da;
+        if (clear_stencil) {
+            *sa = *da;
+            ri->pStencilAttachment = sa;
+        }
+    }
+    vkCmdBeginRendering(ctx.cb, ri);
+}
+
+void end_rendering_mode(Ctx& ctx, Mode mode) {
+    if (mode == Mode::RenderPass)
+        vkCmdEndRenderPass(ctx.cb);
+    else
+        vkCmdEndRendering(ctx.cb);
+}
+
+struct PipeSpec {
+    std::vector<VkDynamicState> dyn;
+    VkViewport vp{0, 0, float(kW), float(kH), 0, 1};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    uint32_t viewport_count = 1;
+    uint32_t scissor_count = 1;
+    bool null_state_arrays = false;
+    float line_width = 1.0f;
+    VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
+    VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    bool primitive_restart = false;
+    uint32_t binding_stride = sizeof(Vertex3);
+    bool use_ds = false;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    VkFormat stencil_format = VK_FORMAT_UNDEFINED;
+    bool depth_clamp_enable = false;
+    bool depth_bias_enable = false;
+    float depth_bias_constant = 0.0f;
+    float depth_bias_clamp = 0.0f;
+    bool logic_op_enable = false;
+    VkLogicOp logic_op = VK_LOGIC_OP_COPY;
+    bool blend_enable = false;
+    VkBlendOp blend_op = VK_BLEND_OP_ADD;
+    VkBlendFactor src_color = VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dst_color = VK_BLEND_FACTOR_ZERO;
+    VkBlendFactor src_alpha = VK_BLEND_FACTOR_ONE;
+    VkBlendFactor dst_alpha = VK_BLEND_FACTOR_ZERO;
+    float blend_constants[4] = {0, 0, 0, 0};
+};
+
+VkResult create_pipe(Ctx& ctx, const PipeSpec& spec, VkRenderPass rp,
+                     VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    VkShaderModule vs = module(ctx, "depth_tri.vert.spv");
+    VkShaderModule fs = module(ctx, "depth_tri.frag.spv");
+    if (!vs || !fs) return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkResult r = vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout);
+    if (r != VK_SUCCESS) return r;
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    st[0].module = vs;
+    st[0].pName = "main";
+    st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    st[1].module = fs;
+    st[1].pName = "main";
+    VkVertexInputBindingDescription binding{
+        0, spec.binding_stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = spec.topology;
+    ias.primitiveRestartEnable =
+        spec.primitive_restart ? VK_TRUE : VK_FALSE;
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = spec.viewport_count;
+    vps.scissorCount = spec.scissor_count;
+    if (!spec.null_state_arrays) {
+        vps.pViewports = &spec.vp;
+        vps.pScissors = &spec.sc;
+    }
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = spec.cull_mode;
+    rs.frontFace = spec.front_face;
+    rs.lineWidth = spec.line_width;
+    rs.depthClampEnable = spec.depth_clamp_enable ? VK_TRUE : VK_FALSE;
+    rs.depthBiasEnable = spec.depth_bias_enable ? VK_TRUE : VK_FALSE;
+    rs.depthBiasConstantFactor = spec.depth_bias_constant;
+    rs.depthBiasClamp = spec.depth_bias_clamp;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = spec.blend_enable ? VK_TRUE : VK_FALSE;
+    cba.colorBlendOp = spec.blend_op;
+    cba.alphaBlendOp = spec.blend_op;
+    cba.srcColorBlendFactor = spec.src_color;
+    cba.dstColorBlendFactor = spec.dst_color;
+    cba.srcAlphaBlendFactor = spec.src_alpha;
+    cba.dstAlphaBlendFactor = spec.dst_alpha;
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.logicOpEnable = spec.logic_op_enable ? VK_TRUE : VK_FALSE;
+    cbs.logicOp = spec.logic_op;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    for (int k = 0; k < 4; ++k) cbs.blendConstants[k] = spec.blend_constants[k];
+    VkPipelineDepthStencilStateCreateInfo dsi = spec.ds;
+    dsi.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    VkPipelineDynamicStateCreateInfo dyn{};
+    dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+    dyn.dynamicStateCount = static_cast<uint32_t>(spec.dyn.size());
+    dyn.pDynamicStates = spec.dyn.empty() ? nullptr : spec.dyn.data();
+    VkPipelineRenderingCreateInfo pri{};
+    pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    pri.colorAttachmentCount = 1;
+    VkFormat cfmt = VK_FORMAT_R8G8B8A8_UNORM;
+    pri.pColorAttachmentFormats = &cfmt;
+    pri.depthAttachmentFormat = spec.depth_format;
+    pri.stencilAttachmentFormat = spec.stencil_format;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = st;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = spec.use_ds ? &dsi : nullptr;
+    ci.pColorBlendState = &cbs;
+    ci.pDynamicState = spec.dyn.empty() ? nullptr : &dyn;
+    ci.layout = layout;
+    if (rp != VK_NULL_HANDLE) {
+        ci.renderPass = rp;
+    } else {
+        ci.renderPass = VK_NULL_HANDLE;
+        ci.pNext = &pri;
+    }
+    r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                  out);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    return r;
+}
+
+bool submit(Ctx& ctx) {
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+    return true;
+}
+
+bool begin_cb(Ctx& ctx) {
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Contract / gating
+// -----------------------------------------------------------------------------
+bool test_contract(Ctx& ctx) {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                  exts.data()));
+    auto find_ext = [&](const char* name) -> const VkExtensionProperties* {
+        for (const auto& e : exts)
+            if (std::strcmp(e.extensionName, name) == 0) return &e;
+        return nullptr;
+    };
+    const auto* e1 = find_ext(kExtEd);
+    const auto* e2 = find_ext(kExtEd2);
+    EXPECT(e1 && e1->specVersion == 1, "VK_EXT_extended_dynamic_state spec 1");
+    EXPECT(e2 && e2->specVersion == 1, "VK_EXT_extended_dynamic_state2 spec 1");
+    EXPECT(!find_ext("VK_EXT_extended_dynamic_state3"),
+           "VK_EXT_extended_dynamic_state3 is not advertised");
+    EXPECT(!find_ext("VK_EXT_color_write_enable"),
+           "VK_EXT_color_write_enable is not advertised");
+
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{};
+    f1.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+    f1.extendedDynamicState = VK_FALSE;
+    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT f2{};
+    f2.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+    f2.extendedDynamicState2 = VK_FALSE;
+    f2.extendedDynamicState2LogicOp = VK_TRUE;
+    f2.extendedDynamicState2PatchControlPoints = VK_TRUE;
+    VkPhysicalDeviceFeatures2 q{};
+    q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f1.pNext = &f2;
+    q.pNext = &f1;
+    vkGetPhysicalDeviceFeatures2(ctx.phys, &q);
+    EXPECT(f1.extendedDynamicState == VK_TRUE,
+           "extendedDynamicState feature advertised truthfully");
+    EXPECT(f2.extendedDynamicState2 == VK_TRUE &&
+               f2.extendedDynamicState2LogicOp == VK_TRUE &&
+               f2.extendedDynamicState2PatchControlPoints == VK_FALSE,
+           "EDS2 feature bits truthful (dynamicState2 + logicOp, no patch)");
+
+    // All core and EXT entry points are resolvable, including the loud-reject
+    // patch-control-points setter; unsupported EDS3/color-write commands are
+    // not provided.
+    const char* present[] = {
+        "vkCmdSetCullMode",          "vkCmdSetCullModeEXT",
+        "vkCmdSetFrontFace",         "vkCmdSetFrontFaceEXT",
+        "vkCmdSetPrimitiveTopology", "vkCmdSetPrimitiveTopologyEXT",
+        "vkCmdSetViewportWithCount", "vkCmdSetViewportWithCountEXT",
+        "vkCmdSetScissorWithCount",  "vkCmdSetScissorWithCountEXT",
+        "vkCmdBindVertexBuffers2",   "vkCmdBindVertexBuffers2EXT",
+        "vkCmdSetDepthTestEnable",   "vkCmdSetDepthTestEnableEXT",
+        "vkCmdSetDepthWriteEnable",  "vkCmdSetDepthWriteEnableEXT",
+        "vkCmdSetDepthCompareOp",    "vkCmdSetDepthCompareOpEXT",
+        "vkCmdSetDepthBoundsTestEnable",
+        "vkCmdSetDepthBoundsTestEnableEXT",
+        "vkCmdSetStencilTestEnable", "vkCmdSetStencilTestEnableEXT",
+        "vkCmdSetStencilOp",         "vkCmdSetStencilOpEXT",
+        "vkCmdSetRasterizerDiscardEnable",
+        "vkCmdSetRasterizerDiscardEnableEXT",
+        "vkCmdSetDepthBiasEnable",   "vkCmdSetDepthBiasEnableEXT",
+        "vkCmdSetLogicOpEXT",
+        "vkCmdSetPrimitiveRestartEnable",
+        "vkCmdSetPrimitiveRestartEnableEXT",
+        "vkCmdSetPatchControlPointsEXT",
+    };
+    for (const char* name : present) {
+        EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
+               (std::string("present entry point: ") + name).c_str());
+    }
+    const char* absent_fns[] = {
+        "vkCmdSetSampleMaskEXT",
+        "vkCmdSetAlphaToCoverageEnableEXT",
+        "vkCmdSetAlphaToOneEnableEXT",
+        "vkCmdSetColorWriteEnableEXT",
+        "vkCmdSetColorBlendEnableEXT",
+        "vkCmdSetColorWriteMaskEXT",
+    };
+    for (const char* name : absent_fns) {
+        EXPECT(vkGetDeviceProcAddr(ctx.device, name) == nullptr,
+               (std::string("EDS3/color-write command unavailable: ") + name)
+                   .c_str());
+    }
+
+    // Device-create feature/extension gating.
+    EXPECT(probe_device(ctx.phys, {}, true, false, false, false) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "extendedDynamicState without extension refused");
+    EXPECT(probe_device(ctx.phys, {}, false, true, false, false) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "extendedDynamicState2 without extension refused");
+    EXPECT(probe_device(ctx.phys, {kExtEd}, false, true, false, false) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "EDS2 feature with only EDS1 extension refused");
+    EXPECT(probe_device(ctx.phys, {kExtEd}, false, false, false, false) ==
+               VK_SUCCESS,
+           "EDS1 extension with feature absent accepted");
+    EXPECT(probe_device(ctx.phys, {kExtEd}, true, false, false, false) ==
+               VK_SUCCESS,
+           "EDS1 feature with extension accepted");
+    EXPECT(probe_device(ctx.phys, {kExtEd}, false, false, false, false, false,
+                        false) == VK_SUCCESS,
+           "false feature bits do not require an extension");
+    {
+        std::vector<const char*> both{kExtEd, kExtEd2};
+        EXPECT(probe_device(ctx.phys, both, true, false, false, false) ==
+                   VK_SUCCESS,
+               "EDS1 feature with both extensions accepted");
+    }
+    EXPECT(probe_device(ctx.phys, {kExtEd2}, false, true, true, false) ==
+               VK_SUCCESS,
+           "EDS2 dynamicState2+logicOp accepted with extension");
+    EXPECT(probe_device(ctx.phys, {kExtEd2}, false, true, false, false) ==
+               VK_SUCCESS,
+           "EDS2 dynamicState2 alone accepted");
+    EXPECT(probe_device(ctx.phys, {kExtEd2}, false, false, true, false) ==
+               VK_SUCCESS,
+           "EDS2 logicOp feature alone accepted with extension");
+    EXPECT(probe_device(ctx.phys, {kExtEd2}, false, true, true, true) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "EDS2 patchControlPoints feature refused");
+    EXPECT(probe_device(ctx.phys, {kExtEd, kExtEd2}, true, true, true, false,
+                        true) == VK_SUCCESS,
+           "direct pNext feature chain accepted");
+    EXPECT(probe_device(ctx.phys, {kExtEd, kExtEd2}, true, true, true, false,
+                        false, true) == VK_SUCCESS,
+           "both EDS feature structs through Vulkan12-free chain accepted");
+    {
+        // Unsupported extensions must be refused loudly.
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* bad[] = {"VK_EXT_extended_dynamic_state3",
+                             "VK_EXT_color_write_enable"};
+        for (const char* ext : bad) {
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = &ext;
+            VkDevice d = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(ctx.phys, &dci, nullptr, &d) ==
+                       VK_ERROR_EXTENSION_NOT_PRESENT,
+                   (std::string("unsupported extension refused: ") + ext)
+                       .c_str());
+        }
+    }
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Pipeline creation matrix, duplicates, unsupported states
+// -----------------------------------------------------------------------------
+const std::vector<VkDynamicState> kAllDynamicStates = {
+    VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+    VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT,
+    VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
+    VK_DYNAMIC_STATE_LINE_WIDTH,
+    VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+    VK_DYNAMIC_STATE_CULL_MODE,
+    VK_DYNAMIC_STATE_FRONT_FACE,
+    VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+    VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+    VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+    VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+    VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+    VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+    VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+    VK_DYNAMIC_STATE_DEPTH_BIAS,
+    VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+    VK_DYNAMIC_STATE_STENCIL_OP,
+    VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+    VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+    VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+    VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+    VK_DYNAMIC_STATE_LOGIC_OP_EXT,
+};
+
+bool test_pipeline_matrix(Ctx& ctx) {
+    for (VkDynamicState state : kAllDynamicStates) {
+        PipeSpec spec;
+        spec.dyn = {state};
+        if (state == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT) {
+            spec.viewport_count = 0;
+            spec.vp = {0, 0, float(kW), float(kH), 0, 1};
+        } else if (state == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT) {
+            spec.scissor_count = 0;
+            spec.sc = {{0, 0}, {kW, kH}};
+        }
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, spec, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               ("dynamic state accepted: " +
+                std::to_string(static_cast<int>(state)))
+                   .c_str());
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec dup = spec;
+        dup.dyn.push_back(state);
+        VkPipeline pd = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, dup, VK_NULL_HANDLE, &pd) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   pd == VK_NULL_HANDLE,
+               ("duplicate dynamic state rejected: " +
+                std::to_string(static_cast<int>(state)))
+                   .c_str());
+    }
+    // Legacy core state spellings still accepted, including explicit
+    // viewport/scissor and count 0 on dynamic-count pipelines.
+    {
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, spec, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "legacy VIEWPORT/SCISSOR dynamic states accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec zero;
+        zero.dyn = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+                    VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT};
+        zero.viewport_count = 0;
+        zero.scissor_count = 0;
+        zero.null_state_arrays = true;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, zero, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "spec-required zero viewport/scissor counts accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec mixed = zero;
+        mixed.dyn = {VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT,
+                     VK_DYNAMIC_STATE_SCISSOR};
+        mixed.viewport_count = 0;
+        mixed.scissor_count = 1;
+        mixed.null_state_arrays = false;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, mixed, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                   p != VK_NULL_HANDLE,
+               "mixed dynamic viewport-count and static scissor accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+        PipeSpec bad_count = zero;
+        bad_count.viewport_count = 17;
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, bad_count, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "viewport count 17 rejected");
+    }
+    const std::vector<VkDynamicState> unsupported = {
+        VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT,
+        VK_DYNAMIC_STATE_SAMPLE_MASK_EXT,
+        VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
+        VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+        VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT,
+        VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
+    };
+    for (VkDynamicState state : unsupported) {
+        PipeSpec spec;
+        spec.dyn = {state};
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, spec, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               ("unsupported dynamic state rejected: " +
+                std::to_string(static_cast<int>(state)))
+                   .c_str());
+    }
+    // Null/malformed dynamic-state create info.
+    {
+        PipeSpec spec;
+        spec.dyn = {VK_DYNAMIC_STATE_CULL_MODE};
+        VkShaderModule vs = module(ctx, "depth_tri.vert.spv");
+        VkShaderModule fs = module(ctx, "depth_tri.frag.spv");
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkPipelineShaderStageCreateInfo st[2]{};
+        st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[0].pName = "main";
+        st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        st[1].pName = "main";
+        VkVertexInputBindingDescription binding{0, sizeof(Vertex3),
+                                                VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription attrs[2]{};
+        attrs[0] = {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0};
+        attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT, 12};
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &binding;
+        vis.vertexAttributeDescriptionCount = 2;
+        vis.pVertexAttributeDescriptions = attrs;
+        VkPipelineInputAssemblyStateCreateInfo ias{};
+        ias.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.scissorCount = 1;
+        vps.pViewports = &spec.vp;
+        vps.pScissors = &spec.sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.lineWidth = 1.0f;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkPipelineRenderingCreateInfo pri{};
+        pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        pri.colorAttachmentCount = 1;
+        VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM;
+        pri.pColorAttachmentFormats = &fmt;
+        VkPipelineDynamicStateCreateInfo dyn{};
+        dyn.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        dyn.dynamicStateCount = 1;
+        VkPipelineDynamicStateCreateInfo bad_dyn = dyn;
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.stageCount = 2;
+        ci.pStages = st;
+        ci.pVertexInputState = &vis;
+        ci.pInputAssemblyState = &ias;
+        ci.pViewportState = &vps;
+        ci.pRasterizationState = &rs;
+        ci.pMultisampleState = &ms;
+        ci.pColorBlendState = &cbs;
+        ci.layout = layout;
+        ci.pNext = &pri;
+        ci.pDynamicState = &dyn;
+        VkPipeline p = VK_NULL_HANDLE;
+        // Null array with count 1.
+        dyn.pDynamicStates = nullptr;
+        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                         nullptr, &p) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   p == VK_NULL_HANDLE,
+               "null dynamic-state array rejected");
+        // Bad sType.
+        bad_dyn.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        VkDynamicState stt = VK_DYNAMIC_STATE_CULL_MODE;
+        bad_dyn.pDynamicStates = &stt;
+        ci.pDynamicState = &bad_dyn;
+        p = VK_NULL_HANDLE;
+        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                         nullptr, &p) ==
+                       VK_ERROR_INITIALIZATION_FAILED &&
+                   p == VK_NULL_HANDLE,
+               "bad dynamic-state sType rejected");
+        // Bad flags.
+        bad_dyn.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO;
+        bad_dyn.flags = 1;
+        p = VK_NULL_HANDLE;
+        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                         nullptr, &p) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               "unsupported dynamic-state flags rejected");
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyShaderModule(ctx.device, vs, nullptr);
+        vkDestroyShaderModule(ctx.device, fs, nullptr);
+    }
+    // LOGIC_OP_EXT requires extendedDynamicState2LogicOp; create a core-only
+    // device to verify both the feature gate and that core 1.3 dynamic states
+    // still work without any extension/feature.
+    {
+        Ctx core;
+        core.instance = ctx.instance;
+        core.phys = ctx.phys;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceFeatures feat{};
+        feat.logicOp = VK_TRUE;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.pEnabledFeatures = &feat;
+        VkDevice dev = VK_NULL_HANDLE;
+        if (vkCreateDevice(ctx.phys, &dci, nullptr, &dev) == VK_SUCCESS) {
+            core.device = dev;
+            vkGetDeviceQueue(dev, 0, 0, &core.queue);
+            VkCommandPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+            pci.queueFamilyIndex = 0;
+            VK_CHECK(vkCreateCommandPool(dev, &pci, nullptr, &core.pool));
+            VkCommandBufferAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            ai.commandPool = core.pool;
+            ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ai.commandBufferCount = 1;
+            VK_CHECK(vkAllocateCommandBuffers(dev, &ai, &core.cb));
+            PipeSpec spec;
+            spec.dyn = {VK_DYNAMIC_STATE_CULL_MODE,
+                        VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
+                        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+                        VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(create_pipe(core, spec, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+                       p != VK_NULL_HANDLE,
+                   "core 1.3 EDS1/EDS2 states work without extensions");
+            if (p) vkDestroyPipeline(core.device, p, nullptr);
+
+            PipeSpec logic;
+            logic.dyn = {VK_DYNAMIC_STATE_LOGIC_OP_EXT};
+            p = VK_NULL_HANDLE;
+            EXPECT(create_pipe(core, logic, VK_NULL_HANDLE, &p) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p == VK_NULL_HANDLE,
+                   "LOGIC_OP_EXT rejected without EDS2 logicOp feature");
+            core.destroy();
+        } else {
+            EXPECT(false, "core-only probe device created");
+        }
+        core.device = VK_NULL_HANDLE;
+        core.instance = VK_NULL_HANDLE;
+        core.phys = VK_NULL_HANDLE;
+    }
+    return true;
+}
+
+bool test_missing_per_state(Ctx& ctx) {
+    Target target;
+    if (!create_target(ctx, Mode::DynamicRendering, VK_FORMAT_UNDEFINED, false,
+                       &target))
+        return false;
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) {
+        destroy_target(ctx, &target);
+        return false;
+    }
+    for (VkDynamicState state : kAllDynamicStates) {
+        PipeSpec spec;
+        spec.dyn = {state};
+        if (state == VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)
+            spec.viewport_count = 0;
+        else if (state == VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT)
+            spec.scissor_count = 0;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        if (create_pipe(ctx, spec, VK_NULL_HANDLE, &pipe) != VK_SUCCESS ||
+            pipe == VK_NULL_HANDLE) {
+            EXPECT(false, ("missing-state pipeline created: " +
+                           std::to_string(static_cast<int>(state)))
+                              .c_str());
+            if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+            continue;
+        }
+        if (!begin_cb(ctx)) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            destroy_buffer(ctx, &vb);
+            destroy_target(ctx, &target);
+            return false;
+        }
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, target, Mode::DynamicRendering, false, 1.0f,
+                             0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, Mode::DynamicRendering);
+        if (!submit(ctx)) {
+            vkDestroyPipeline(ctx.device, pipe, nullptr);
+            destroy_buffer(ctx, &vb);
+            destroy_target(ctx, &target);
+            return false;
+        }
+        EXPECT(read_image(ctx, target.color) == clear_bytes(),
+               ("missing dynamic state rejects draw: " +
+                std::to_string(static_cast<int>(state)))
+                   .c_str());
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+    }
+    destroy_buffer(ctx, &vb);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Helpers to call all dynamic-state setters
+// -----------------------------------------------------------------------------
+void set_equivalence_dynamic_state(Ctx& ctx, Buffer& vb) {
+    VkCommandBuffer cb = ctx.cb;
+    VkViewport vp{0, 0, float(kW), float(kH), 0, 1};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    vkCmdSetViewportWithCountEXT(cb, 1, &vp);
+    vkCmdSetScissorWithCountEXT(cb, 1, &sc);
+    VkDeviceSize off = 0;
+    VkDeviceSize stride = sizeof(Vertex3);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, &vb.buffer, &off, nullptr, &stride);
+    vkCmdSetLineWidth(cb, 1.0f);
+    const float bc[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    vkCmdSetBlendConstants(cb, bc);
+    vkCmdSetCullModeEXT(cb, VK_CULL_MODE_FRONT_BIT);
+    vkCmdSetFrontFaceEXT(cb, VK_FRONT_FACE_COUNTER_CLOCKWISE);
+    vkCmdSetPrimitiveTopologyEXT(cb, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+    vkCmdSetDepthTestEnableEXT(cb, VK_FALSE);
+    vkCmdSetDepthWriteEnableEXT(cb, VK_FALSE);
+    vkCmdSetDepthCompareOpEXT(cb, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetDepthBoundsTestEnableEXT(cb, VK_FALSE);
+    vkCmdSetDepthBounds(cb, 0.0f, 1.0f);
+    vkCmdSetDepthBiasEnableEXT(cb, VK_FALSE);
+    vkCmdSetDepthBias(cb, 0.0f, 0.0f, 0.0f);
+    vkCmdSetStencilTestEnableEXT(cb, VK_FALSE);
+    vkCmdSetStencilOpEXT(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                         VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                         VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    vkCmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    vkCmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0);
+    vkCmdSetPrimitiveRestartEnableEXT(cb, VK_FALSE);
+    vkCmdSetRasterizerDiscardEnableEXT(cb, VK_FALSE);
+    vkCmdSetLogicOpEXT(cb, VK_LOGIC_OP_COPY);
+}
+
+void inject_invalid_setters(Ctx& ctx, Buffer& vb) {
+    VkCommandBuffer cb = ctx.cb;
+    VkViewport vp{0, 0, float(kW), float(kH), 0, 1};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkViewport vps[2] = {vp, vp};
+    VkRect2D scs[2] = {sc, sc};
+    vkCmdSetViewportWithCountEXT(cb, 0, vps);
+    vkCmdSetViewportWithCountEXT(cb, 17, vps);
+    vkCmdSetViewportWithCountEXT(cb, 1, nullptr);
+    VkViewport bad_vp = vp;
+    bad_vp.width = -1.0f;
+    vkCmdSetViewportWithCountEXT(cb, 1, &bad_vp);
+    vkCmdSetScissorWithCountEXT(cb, 0, scs);
+    vkCmdSetScissorWithCountEXT(cb, 17, scs);
+    vkCmdSetScissorWithCountEXT(cb, 1, nullptr);
+    VkRect2D bad_sc = sc;
+    bad_sc.extent = {0, 0};
+    vkCmdSetScissorWithCountEXT(cb, 1, &bad_sc);
+    vkCmdSetCullModeEXT(cb, static_cast<VkCullModeFlags>(0x10));
+    vkCmdSetFrontFaceEXT(cb, static_cast<VkFrontFace>(7));
+    vkCmdSetPrimitiveTopologyEXT(cb,
+                                 VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
+    vkCmdSetDepthCompareOpEXT(cb, static_cast<VkCompareOp>(99));
+    vkCmdSetDepthBounds(cb, 0.9f, 0.2f);
+    vkCmdSetDepthBounds(cb, -1.0f, 2.0f);
+    vkCmdSetDepthBounds(cb, std::nanf(""), 1.0f);
+    vkCmdSetDepthBias(cb, 1.0f, 0.0f, 1.0f);
+    vkCmdSetDepthBias(cb, 1.0f, -1.0f, 0.0f);
+    vkCmdSetDepthBias(cb, std::nanf(""), 0.0f, 0.0f);
+    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                      static_cast<VkStencilOp>(99), VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, static_cast<VkCompareOp>(99));
+    vkCmdSetStencilOp(cb, static_cast<VkStencilFaceFlags>(0),
+                      VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                      VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilCompareMask(cb, static_cast<VkStencilFaceFlags>(0), 0);
+    vkCmdSetStencilWriteMask(cb, static_cast<VkStencilFaceFlags>(0x4), 0);
+    vkCmdSetStencilReference(cb, static_cast<VkStencilFaceFlags>(0), 0);
+    vkCmdSetLineWidth(cb, 0.5f);
+    vkCmdSetLineWidth(cb, 9.0f);
+    vkCmdSetLineWidth(cb, std::nanf(""));
+    vkCmdSetBlendConstants(cb, nullptr);
+    vkCmdSetLogicOpEXT(cb, static_cast<VkLogicOp>(99));
+    VkRect2D bad_plain_sc = sc;
+    bad_plain_sc.offset.x = -1;
+    vkCmdSetViewport(cb, 0, 1, &bad_vp);
+    vkCmdSetScissor(cb, 0, 1, &bad_plain_sc);
+
+    VkDeviceSize off = 0;
+    VkDeviceSize bad_strides[2] = {0, 2049};
+    VkDeviceSize good_stride = sizeof(Vertex3);
+    VkDeviceSize stride0 = 0;
+    VkDeviceSize stride2049 = 2049;
+    VkDeviceSize size = VK_WHOLE_SIZE;
+    // Invalid pStrides/pSizes/binding arrays must not corrupt the valid
+    // binding and stride set earlier.
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, &vb.buffer, &off, nullptr, &stride0);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, &vb.buffer, &off, nullptr,
+                               &stride2049);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, &vb.buffer, &off, &size,
+                               &good_stride);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, nullptr, &off, nullptr,
+                               &good_stride);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 1, &vb.buffer, nullptr, nullptr,
+                               &good_stride);
+    vkCmdBindVertexBuffers2EXT(cb, 4, 1, &vb.buffer, &off, nullptr,
+                               &good_stride);
+    vkCmdBindVertexBuffers2EXT(cb, 0, 5, &vb.buffer, &off, nullptr,
+                               bad_strides);
+}
+
+// -----------------------------------------------------------------------------
+// Equivalence across RenderPass/dynamic rendering + static fallback
+// -----------------------------------------------------------------------------
+bool test_equivalence(Ctx& ctx, Mode mode, const char* prefix) {
+    Target target;
+    if (!create_target(ctx, mode, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                       &target))
+        return false;
+    Buffer vb;
+    if (!make_quad(ctx, 0.4f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+
+    PipeSpec ref_spec;
+    ref_spec.use_ds = true;
+    ref_spec.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    ref_spec.stencil_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    VkPipeline ref_pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, ref_spec, target.rp, &ref_pipe) != VK_SUCCESS) {
+        EXPECT(false, "static reference pipeline created");
+        return false;
+    }
+
+    PipeSpec dyn_spec;
+    dyn_spec.dyn = kAllDynamicStates;
+    dyn_spec.viewport_count = 0;
+    dyn_spec.scissor_count = 0;
+    dyn_spec.null_state_arrays = true;
+    dyn_spec.binding_stride = 32;
+    dyn_spec.line_width = 2.0f;
+    dyn_spec.cull_mode =
+        static_cast<VkCullModeFlags>(VK_CULL_MODE_FRONT_BIT |
+                                     VK_CULL_MODE_BACK_BIT);
+    dyn_spec.front_face = VK_FRONT_FACE_CLOCKWISE;
+    dyn_spec.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+    dyn_spec.primitive_restart = true;
+    dyn_spec.depth_bias_enable = true;
+    dyn_spec.depth_bias_constant = -1000000.0f;
+    dyn_spec.use_ds = true;
+    dyn_spec.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    dyn_spec.stencil_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    dyn_spec.ds.depthTestEnable = VK_TRUE;
+    dyn_spec.ds.depthWriteEnable = VK_TRUE;
+    dyn_spec.ds.depthCompareOp = VK_COMPARE_OP_NEVER;
+    dyn_spec.ds.depthBoundsTestEnable = VK_TRUE;
+    dyn_spec.ds.minDepthBounds = 0.8f;
+    dyn_spec.ds.maxDepthBounds = 0.9f;
+    dyn_spec.ds.stencilTestEnable = VK_TRUE;
+    dyn_spec.ds.front.compareOp = VK_COMPARE_OP_NEVER;
+    dyn_spec.ds.front.compareMask = 0xFF;
+    dyn_spec.ds.front.writeMask = 0xFF;
+    dyn_spec.ds.back = dyn_spec.ds.front;
+    VkPipeline dyn_pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, dyn_spec, target.rp, &dyn_pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic equivalence pipeline created");
+        return false;
+    }
+
+    auto record_draw = [&](VkPipeline pipe, Buffer& buf, bool is_dynamic) {
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, target, mode, true, 0.5f, 0x00, &ca, &da,
+                             &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        if (is_dynamic) {
+            set_equivalence_dynamic_state(ctx, buf);
+            inject_invalid_setters(ctx, buf);
+        } else {
+            VkDeviceSize off = 0;
+            vkCmdBindVertexBuffers(ctx.cb, 0, 1, &buf.buffer, &off);
+        }
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+    };
+
+    if (!begin_cb(ctx)) return false;
+    record_draw(ref_pipe, vb, false);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> ref_img = read_image(ctx, target.color);
+    EXPECT(all_pixels_are(ref_img, 0, 255, 0, 255),
+           "static reference renders full green quad");
+    dump_image((std::string(prefix) + "_static.bin").c_str(), ref_img);
+
+    if (!begin_cb(ctx)) return false;
+    record_draw(dyn_pipe, vb, true);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> dyn_img = read_image(ctx, target.color);
+    EXPECT(all_pixels_are(dyn_img, 0, 255, 0, 255),
+           "dynamic pipeline renders full green quad with conflicting static "
+           "values");
+    EXPECT(dyn_img == ref_img,
+           "dynamic state snapshot matches the static reference byte-exact");
+    dump_image((std::string(prefix) + "_dynamic.bin").c_str(), dyn_img);
+
+    if (!rtl_subset()) {
+        // Missing required dynamic state rejects the draw and leaves clear.
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, target, mode, true, 0.5f, 0x00, &ca, &da,
+                             &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(read_image(ctx, target.color) == clear_bytes(),
+               "missing dynamic state rejects the draw leaving clear");
+    }
+
+    vkDestroyPipeline(ctx.device, ref_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, dyn_pipe, nullptr);
+    destroy_buffer(ctx, &vb);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Cull mode + front face
+// -----------------------------------------------------------------------------
+bool test_cull_front(Ctx& ctx, Mode mode, bool dump) {
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+    Target target;
+    if (!create_target(ctx, mode, VK_FORMAT_UNDEFINED, false, &target))
+        return false;
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, target.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic cull/front pipeline created");
+        destroy_target(ctx, &target);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    auto draw_case = [&](VkCullModeFlags cull, VkFrontFace face,
+                         std::vector<uint8_t>* img, const char* dump_name) {
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, target, mode, false, 1.0f, 0, &ca, &da, &sa,
+                             &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdSetCullModeEXT(ctx.cb, cull);
+        vkCmdSetFrontFaceEXT(ctx.cb, face);
+        if (dump) {
+            // Invalid setter values must be ignored and preserve valid state.
+            vkCmdSetCullModeEXT(ctx.cb, static_cast<VkCullModeFlags>(0x10));
+            vkCmdSetFrontFaceEXT(ctx.cb, static_cast<VkFrontFace>(7));
+        }
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        *img = read_image(ctx, target.color);
+        if (dump) dump_image(dump_name, *img);
+        return true;
+    };
+    std::vector<uint8_t> front_ccw, front_cw;
+    if (!draw_case(VK_CULL_MODE_FRONT_BIT,
+                   VK_FRONT_FACE_COUNTER_CLOCKWISE, &front_ccw,
+                   "cull_front_ccw.bin")) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_target(ctx, &target);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    // The quad triangles are back-facing under the CCW convention used by
+    // the bounded rasterizer; cull FRONT keeps them initially.
+    EXPECT(all_pixels_are(front_ccw, 0, 255, 0, 255),
+           "dynamic cull FRONT + CCW front face keeps the quad");
+    // Swap front face to CW so the same triangles become front-facing and
+    // cull FRONT removes them.
+    if (!draw_case(VK_CULL_MODE_FRONT_BIT, VK_FRONT_FACE_CLOCKWISE, &front_cw,
+                   "cull_front_cw.bin")) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_target(ctx, &target);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    EXPECT(front_cw == clear_bytes(),
+           "dynamic front face CLOCKWISE makes the quad cullable by FRONT");
+    EXPECT(front_ccw != front_cw,
+           "dynamic cull/front-face changes the rendered output");
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_target(ctx, &target);
+    destroy_buffer(ctx, &vb);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Depth test/write/compare/bounds (+ bias enable/values)
+// -----------------------------------------------------------------------------
+bool test_depth_dynamic(Ctx& ctx, Mode mode, bool dump) {
+    Target target;
+    if (!create_target(ctx, mode, VK_FORMAT_D32_SFLOAT, false, &target))
+        return false;
+    Buffer halves, blue_half;
+    if (!make_halves(ctx, 0.4f, 0.6f, 0.0f, 1.0f, 0.0f, &halves) ||
+        !make_left_half(ctx, 0.45f, 0.0f, 0.0f, 1.0f, &blue_half))
+        return false;
+    PipeSpec spec;
+    spec.dyn = {
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+        VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_BIAS,
+    };
+    spec.use_ds = true;
+    spec.depth_format = VK_FORMAT_D32_SFLOAT;
+    // Conflicting static depth state: if any dynamic setter is not applied
+    // the draw writes nothing.
+    spec.ds.depthTestEnable = VK_FALSE;
+    spec.ds.depthWriteEnable = VK_FALSE;
+    spec.ds.depthCompareOp = VK_COMPARE_OP_NEVER;
+    spec.ds.depthBoundsTestEnable = VK_TRUE;
+    spec.ds.minDepthBounds = 0.8f;
+    spec.ds.maxDepthBounds = 0.9f;
+    spec.depth_bias_enable = true;
+    spec.depth_bias_constant = -1000000.0f;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, target.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic depth pipeline created");
+        return false;
+    }
+    if (!begin_cb(ctx)) return false;
+    VkRenderingAttachmentInfo ca{}, da{}, sa{};
+    VkRenderingInfo ri{};
+    begin_rendering_mode(ctx, target, mode, false, 0.9f, 0, &ca, &da, &sa,
+                         &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    auto set_common = [&](VkBool32 write_enable) {
+        vkCmdSetDepthTestEnableEXT(ctx.cb, VK_TRUE);
+        vkCmdSetDepthWriteEnableEXT(ctx.cb, write_enable);
+        vkCmdSetDepthCompareOpEXT(ctx.cb, VK_COMPARE_OP_LESS);
+        vkCmdSetDepthBoundsTestEnableEXT(ctx.cb, VK_TRUE);
+        vkCmdSetDepthBounds(ctx.cb, 0.3f, 0.5f);
+        vkCmdSetDepthBiasEnableEXT(ctx.cb, VK_FALSE);
+        vkCmdSetDepthBias(ctx.cb, 0.0f, 0.0f, 0.0f);
+        if (dump) {
+            vkCmdSetDepthCompareOpEXT(ctx.cb,
+                                      static_cast<VkCompareOp>(99));
+            vkCmdSetDepthBounds(ctx.cb, 0.9f, 0.2f);
+            vkCmdSetDepthBias(ctx.cb, 1.0f, 0.0f, 1.0f);
+            vkCmdSetDepthBias(ctx.cb, 1.0f, -1.0f, 0.0f);
+        }
+    };
+    set_common(VK_TRUE);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &halves.buffer, &off);
+    // Left z=0.4 passes compare+bounds and writes depth; right z=0.6 fails
+    // bounds (but would pass compare against clear 0.9).
+    vkCmdDraw(ctx.cb, 12, 1, 0, 0);
+    // Blue left z=0.45 is rejected by the stored 0.4 depth when write worked.
+    set_common(VK_FALSE);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &blue_half.buffer, &off);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    end_rendering_mode(ctx, mode);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> img = read_image(ctx, target.color);
+    bool ok = true;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const uint8_t* p = &img[(static_cast<size_t>(y) * kW + x) * 4];
+            if (x < kW / 2) {
+                if (p[0] != 0 || p[1] != 255 || p[2] != 0 || p[3] != 255)
+                    ok = false;
+            } else {
+                const auto clear = clear_bytes();
+                if (std::memcmp(p, &clear[0], 4) != 0) ok = false;
+            }
+        }
+    }
+    EXPECT(ok, "dynamic depth test/write/compare/bounds produce left green / "
+               "right clear");
+    if (dump) dump_image("depth_dynamic.bin", img);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_buffer(ctx, &halves);
+    destroy_buffer(ctx, &blue_half);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+bool test_depth_bias_dynamic(Ctx& ctx, Mode mode) {
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+    Target t;
+    if (!create_target(ctx, mode, VK_FORMAT_D32_SFLOAT, false, &t)) return false;
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+                VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE,
+                VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+                VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+                VK_DYNAMIC_STATE_DEPTH_BIAS};
+    spec.use_ds = true;
+    spec.depth_format = VK_FORMAT_D32_SFLOAT;
+    spec.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, t.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic depth bias pipeline created");
+        destroy_target(ctx, &t);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    auto run = [&](bool bias_enable, std::vector<uint8_t>* out) -> bool {
+        if (!begin_cb(ctx)) return false;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 0.49f, 0, &ca, &da, &sa,
+                             &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdSetDepthTestEnableEXT(ctx.cb, VK_TRUE);
+        vkCmdSetDepthWriteEnableEXT(ctx.cb, VK_FALSE);
+        vkCmdSetDepthCompareOpEXT(ctx.cb, VK_COMPARE_OP_LESS);
+        vkCmdSetDepthBiasEnableEXT(ctx.cb, bias_enable ? VK_TRUE : VK_FALSE);
+        vkCmdSetDepthBias(ctx.cb, -1000000.0f, 0.0f, 0.0f);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        *out = read_image(ctx, t.color);
+        return true;
+    };
+    std::vector<uint8_t> biased, unbiased;
+    bool ok = run(true, &biased) && run(false, &unbiased);
+    if (ok) {
+        EXPECT(all_pixels_are(biased, 0, 255, 0, 255),
+               "dynamic depth bias enable+constant makes z=0.5 pass LESS");
+        EXPECT(unbiased == clear_bytes(),
+               "dynamic depth bias disable restores unbiased compare failure");
+    }
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_target(ctx, &t);
+    destroy_buffer(ctx, &vb);
+    return ok;
+}
+
+// -----------------------------------------------------------------------------
+// Stencil test enable/op/masks/reference
+// -----------------------------------------------------------------------------
+bool test_stencil_dynamic(Ctx& ctx, Mode mode) {
+    Target target;
+    if (!create_target(ctx, mode, VK_FORMAT_D24_UNORM_S8_UINT, true,
+                       &target))
+        return false;
+    Buffer green, blue;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &green) ||
+        !make_quad(ctx, 0.5f, 0.0f, 0.0f, 1.0f, &blue))
+        return false;
+    PipeSpec spec;
+    spec.dyn = {
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+    };
+    spec.use_ds = true;
+    spec.depth_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    spec.stencil_format = VK_FORMAT_D24_UNORM_S8_UINT;
+    spec.ds.stencilTestEnable = VK_FALSE;
+    spec.ds.front.compareOp = VK_COMPARE_OP_NEVER;
+    spec.ds.back = spec.ds.front;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, target.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic stencil pipeline created");
+        return false;
+    }
+    if (!begin_cb(ctx)) return false;
+    VkRenderingAttachmentInfo ca{}, da{}, sa{};
+    VkRenderingInfo ri{};
+    begin_rendering_mode(ctx, target, mode, true, 1.0f, 0x00, &ca, &da, &sa,
+                         &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize off = 0;
+    // Draw green, replacing stencil with 0xA0 through write mask 0xF0.
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &green.buffer, &off);
+    vkCmdSetStencilTestEnableEXT(ctx.cb, VK_TRUE);
+    vkCmdSetStencilOpEXT(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                         VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE,
+                         VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS);
+    vkCmdSetStencilCompareMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xF0);
+    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xA0);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    // Draw blue only when stencil equals 0xA0; write mask 0 leaves it alone.
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &blue.buffer, &off);
+    vkCmdSetStencilOpEXT(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK,
+                         VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                         VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL);
+    vkCmdSetStencilCompareMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xFF);
+    vkCmdSetStencilWriteMask(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0x00);
+    vkCmdSetStencilReference(ctx.cb, VK_STENCIL_FACE_FRONT_AND_BACK, 0xA0);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    end_rendering_mode(ctx, mode);
+    if (!submit(ctx)) return false;
+    EXPECT(all_pixels_are(read_image(ctx, target.color), 0, 0, 255, 255),
+           "dynamic stencil op/write-mask/reference/masks gate second blue "
+           "draw");
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_buffer(ctx, &green);
+    destroy_buffer(ctx, &blue);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Rasterizer discard
+// -----------------------------------------------------------------------------
+bool test_rasterizer_discard_dynamic(Ctx& ctx, Mode mode) {
+    Buffer vb;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &vb)) return false;
+    Target t;
+    if (!create_target(ctx, mode, VK_FORMAT_UNDEFINED, false, &t)) return false;
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, t.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic rasterizer discard pipeline created");
+        destroy_target(ctx, &t);
+        destroy_buffer(ctx, &vb);
+        return false;
+    }
+    auto run = [&](bool discard) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out;
+        if (!begin_cb(ctx)) return out;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+        vkCmdSetRasterizerDiscardEnableEXT(ctx.cb,
+                                          discard ? VK_TRUE : VK_FALSE);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (submit(ctx)) out = read_image(ctx, t.color);
+        return out;
+    };
+    const std::vector<uint8_t> discarded = run(true);
+    const std::vector<uint8_t> drawn = run(false);
+    EXPECT(discarded == clear_bytes(),
+           "dynamic rasterizer discard TRUE suppresses the draw");
+    EXPECT(all_pixels_are(drawn, 0, 255, 0, 255),
+           "dynamic rasterizer discard FALSE rasterizes the draw");
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_target(ctx, &t);
+    destroy_buffer(ctx, &vb);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Logic op dynamic state (EDS2 logicOp feature)
+// -----------------------------------------------------------------------------
+bool test_logic_op_dynamic(Ctx& ctx, Mode mode, bool dump) {
+    Target target;
+    if (!create_target(ctx, mode, VK_FORMAT_UNDEFINED, false, &target))
+        return false;
+    Buffer blue;
+    if (!make_quad(ctx, 0.5f, 0.0f, 0.0f, 1.0f, &blue)) return false;
+    PipeSpec spec;
+    spec.dyn = {VK_DYNAMIC_STATE_LOGIC_OP_EXT};
+    spec.logic_op_enable = true;
+    // With LOGIC_OP_EXT dynamic the static logicOp is ignored (and may be
+    // invalid); creation must still succeed.
+    spec.logic_op = static_cast<VkLogicOp>(99);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, spec, target.rp, &pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic logic op pipeline created");
+        destroy_target(ctx, &target);
+        destroy_buffer(ctx, &blue);
+        return false;
+    }
+    if (!begin_cb(ctx)) return false;
+    VkRenderingAttachmentInfo ca{}, da{}, sa{};
+    VkRenderingInfo ri{};
+    // Red clear: stored 0xFF0000FF; blue source 0xFFFF0000; XOR -> magenta.
+    const float red_clear[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    begin_rendering_mode(ctx, target, mode, false, 1.0f, 0, &ca, &da, &sa,
+                         &ri, red_clear);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &blue.buffer, &off);
+    vkCmdSetLogicOpEXT(ctx.cb, VK_LOGIC_OP_XOR);
+    if (dump)
+        vkCmdSetLogicOpEXT(ctx.cb, static_cast<VkLogicOp>(99));
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    end_rendering_mode(ctx, mode);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> img = read_image(ctx, target.color);
+    bool ok = true;
+    for (size_t i = 0; i < img.size(); i += 4) {
+        if (img[i] != 255 || img[i + 1] != 0 || img[i + 2] != 255 ||
+            img[i + 3] != 0)
+            ok = false;
+    }
+    EXPECT(ok, "dynamic logicOp XOR combines stored red with blue source");
+    if (dump) dump_image("logic_op_xor.bin", img);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_buffer(ctx, &blue);
+    destroy_target(ctx, &target);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// Topology / primitive restart / vertex stride output differences
+// -----------------------------------------------------------------------------
+bool test_topology_restart_stride(Ctx& ctx, Mode mode) {
+    Buffer quad;
+    if (!make_quad(ctx, 0.5f, 0.0f, 1.0f, 0.0f, &quad)) return false;
+    Target t;
+    if (!create_target(ctx, mode, VK_FORMAT_UNDEFINED, false, &t)) return false;
+
+    // Packed 32-byte records with a color offset of 12: dynamic stride 32
+    // renders the green quad, while the conflicting stride 24 reinterprets the
+    // record padding as vertex data and changes the output.
+    std::vector<uint8_t> padded(6 * 32, 0);
+    const float q[6][2] = {{-1, -1}, {1, -1}, {1, 1},
+                           {-1, -1}, {1, 1},  {-1, 1}};
+    for (int i = 0; i < 6; ++i) {
+        float pos[3] = {q[i][0], q[i][1], 0.5f};
+        float col[3] = {0.0f, 1.0f, 0.0f};
+        float pad[2] = {0.75f, -0.25f};
+        std::memcpy(&padded[i * 32 + 0], pos, 12);
+        std::memcpy(&padded[i * 32 + 12], col, 12);
+        std::memcpy(&padded[i * 32 + 24], pad, 8);
+    }
+    Buffer padded_vb = make_buffer(ctx, padded.data(), padded.size(),
+                                   VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    PipeSpec stride_spec;
+    stride_spec.dyn = {VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+    stride_spec.binding_stride = sizeof(Vertex3);
+    VkPipeline stride_pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, stride_spec, t.rp, &stride_pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic stride pipeline created");
+        destroy_buffer(ctx, &padded_vb);
+        destroy_buffer(ctx, &quad);
+        destroy_target(ctx, &t);
+        return false;
+    }
+    auto draw_stride = [&](VkDeviceSize stride) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out;
+        if (!begin_cb(ctx)) return out;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, stride_pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers2EXT(ctx.cb, 0, 1, &padded_vb.buffer, &off,
+                                   nullptr, &stride);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (submit(ctx)) out = read_image(ctx, t.color);
+        return out;
+    };
+    if (!rtl_subset()) {
+        const std::vector<uint8_t> stride32 = draw_stride(32);
+        EXPECT(all_pixels_are(stride32, 0, 255, 0, 255),
+               "dynamic padded stride 32 renders the green quad");
+        const std::vector<uint8_t> stride24 = draw_stride(24);
+        EXPECT(stride24 != stride32,
+               "dynamic vertex stride changes the fetched vertex "
+               "stream/output");
+    }
+
+    // Topology output difference: a 3-vertex triangle vs point list.
+    PipeSpec topo_spec;
+    topo_spec.dyn = {VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+                     VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE};
+    VkPipeline topo_pipe = VK_NULL_HANDLE;
+    if (create_pipe(ctx, topo_spec, t.rp, &topo_pipe) != VK_SUCCESS) {
+        EXPECT(false, "dynamic topology pipeline created");
+        vkDestroyPipeline(ctx.device, stride_pipe, nullptr);
+        destroy_buffer(ctx, &padded_vb);
+        destroy_buffer(ctx, &quad);
+        destroy_target(ctx, &t);
+        return false;
+    }
+    auto draw_topology = [&](VkPrimitiveTopology topology,
+                             uint32_t count) -> std::vector<uint8_t> {
+        std::vector<uint8_t> out;
+        if (!begin_cb(ctx)) return out;
+        VkRenderingAttachmentInfo ca{}, da{}, sa{};
+        VkRenderingInfo ri{};
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, topo_pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &quad.buffer, &off);
+        vkCmdSetPrimitiveTopologyEXT(ctx.cb, topology);
+        vkCmdSetPrimitiveRestartEnableEXT(ctx.cb, VK_FALSE);
+        vkCmdDraw(ctx.cb, count, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (submit(ctx)) out = read_image(ctx, t.color);
+        return out;
+    };
+    if (!rtl_subset()) {
+        const std::vector<uint8_t> tri_img =
+            draw_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 3);
+        const std::vector<uint8_t> point_img =
+            draw_topology(VK_PRIMITIVE_TOPOLOGY_POINT_LIST, 3);
+        EXPECT(tri_img != point_img,
+               "dynamic primitive topology changes the rasterized output");
+        EXPECT(tri_img != clear_bytes() && point_img != clear_bytes(),
+               "dynamic triangle/point topologies both produce visible "
+               "fragments");
+        const std::vector<uint8_t> tri_list_b =
+            draw_topology(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, 6);
+        EXPECT(all_pixels_are(tri_list_b, 0, 255, 0, 255),
+               "dynamic TRIANGLE_LIST renders the full quad");
+    }
+
+    // Primitive restart on a dynamic TRIANGLE_STRIP indexed draw.  Strip
+    // vertices use zig-zag order so the two triangles cover the full quad.
+    Vertex3 strip_v[4]{};
+    const float sq[4][2] = {{-1, -1}, {-1, 1}, {1, -1}, {1, 1}};
+    for (int i = 0; i < 4; ++i) {
+        strip_v[i].pos[0] = sq[i][0];
+        strip_v[i].pos[1] = sq[i][1];
+        strip_v[i].pos[2] = 0.5f;
+        strip_v[i].color[0] = 0.0f;
+        strip_v[i].color[1] = 1.0f;
+        strip_v[i].color[2] = 0.0f;
+    }
+    Buffer strip_vb = make_buffer(ctx, strip_v, sizeof strip_v,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    const uint16_t indices[9] = {0, 1, 2, 3, 0xFFFF, 0, 1, 2, 3};
+    Buffer idx = make_buffer(ctx, indices, sizeof indices,
+                             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    if (!begin_cb(ctx)) return false;
+    VkRenderingAttachmentInfo ca{}, da{}, sa{};
+    VkRenderingInfo ri{};
+    begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa, &ri);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, topo_pipe);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &strip_vb.buffer, &off);
+    vkCmdBindIndexBuffer(ctx.cb, idx.buffer, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdSetPrimitiveTopologyEXT(ctx.cb,
+                                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+    vkCmdSetPrimitiveRestartEnableEXT(ctx.cb, VK_TRUE);
+    vkCmdDrawIndexed(ctx.cb, 9, 1, 0, 0, 0);
+    end_rendering_mode(ctx, mode);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> restart_img = read_image(ctx, t.color);
+    dump_image("restart.bin", restart_img);
+    EXPECT(all_pixels_are(restart_img, 0, 255, 0, 255),
+           "dynamic triangle-strip + restart renders the full indexed quad");
+    destroy_buffer(ctx, &strip_vb);
+
+    if (!rtl_subset()) {
+        // Non-strip restart and missing restart state reject loudly.
+        if (!begin_cb(ctx)) return false;
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa,
+                             &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, topo_pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &quad.buffer, &off);
+        vkCmdSetPrimitiveTopologyEXT(ctx.cb,
+                                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        vkCmdSetPrimitiveRestartEnableEXT(ctx.cb, VK_TRUE);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(read_image(ctx, t.color) == clear_bytes(),
+               "dynamic restart on non-strip topology rejected");
+
+        if (!begin_cb(ctx)) return false;
+        begin_rendering_mode(ctx, t, mode, false, 1.0f, 0, &ca, &da, &sa,
+                             &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, topo_pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &quad.buffer, &off);
+        vkCmdSetPrimitiveTopologyEXT(ctx.cb,
+                                     VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        end_rendering_mode(ctx, mode);
+        if (!submit(ctx)) return false;
+        EXPECT(read_image(ctx, t.color) == clear_bytes(),
+               "missing dynamic restart state rejected");
+    }
+    vkDestroyPipeline(ctx.device, stride_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, topo_pipe, nullptr);
+    destroy_buffer(ctx, &idx);
+    destroy_buffer(ctx, &padded_vb);
+    destroy_buffer(ctx, &quad);
+    destroy_target(ctx, &t);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
+// EDS3 / color-write boundary remains loud
+// -----------------------------------------------------------------------------
+bool test_eds3_boundary(Ctx& ctx) {
+    // Existing supported EDS3 dynamic states accepted by this bounded ICD are
+    // depth clamp and polygon mode (not advertised as an extension); EDS3
+    // sample-mask/alpha/color-write states remain rejected.
+    PipeSpec clamp;
+    clamp.dyn = {VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT};
+    clamp.depth_clamp_enable = true;
+    VkPipeline p = VK_NULL_HANDLE;
+    EXPECT(create_pipe(ctx, clamp, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+               p != VK_NULL_HANDLE,
+           "existing bounded dynamic depth-clamp state still accepted");
+    if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+    PipeSpec poly;
+    poly.dyn = {VK_DYNAMIC_STATE_POLYGON_MODE_EXT};
+    p = VK_NULL_HANDLE;
+    EXPECT(create_pipe(ctx, poly, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
+               p != VK_NULL_HANDLE,
+           "existing bounded dynamic polygon-mode state still accepted");
+    if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+
+    PipeSpec sample;
+    sample.dyn = {VK_DYNAMIC_STATE_SAMPLE_MASK_EXT};
+    p = VK_NULL_HANDLE;
+    EXPECT(create_pipe(ctx, sample, VK_NULL_HANDLE, &p) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT &&
+               p == VK_NULL_HANDLE,
+           "dynamic sample mask stays loudly rejected");
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+    Ctx ctx;
+    if (!ctx.create_instance()) return 1;
+    if (!ctx.create_device(true, true, true, true, true, false)) {
+        std::fprintf(stderr, "FAIL: main device creation\n");
+        return 1;
+    }
+
+    bool ok = test_contract(ctx);
+    ok = test_pipeline_matrix(ctx) && ok;
+    if (!rtl_subset()) {
+        ok = test_missing_per_state(ctx) && ok;
+        ok = test_equivalence(ctx, Mode::RenderPass, "equiv_rp") && ok;
+        ok = test_equivalence(ctx, Mode::DynamicRendering, "equiv_dr") && ok;
+        ok = test_cull_front(ctx, Mode::RenderPass, true) && ok;
+        ok = test_cull_front(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_depth_dynamic(ctx, Mode::RenderPass, true) && ok;
+        ok = test_depth_dynamic(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_depth_bias_dynamic(ctx, Mode::RenderPass) && ok;
+        ok = test_stencil_dynamic(ctx, Mode::RenderPass) && ok;
+        ok = test_stencil_dynamic(ctx, Mode::DynamicRendering) && ok;
+        ok = test_rasterizer_discard_dynamic(ctx, Mode::RenderPass) && ok;
+        ok = test_logic_op_dynamic(ctx, Mode::RenderPass, true) && ok;
+        ok = test_logic_op_dynamic(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_topology_restart_stride(ctx, Mode::RenderPass) && ok;
+        ok = test_eds3_boundary(ctx) && ok;
+    } else {
+        // Compact RefBackend-vs-RTL differential subset: meaningful state
+        // changes on both paths with deterministic full-screen images.
+        ok = test_equivalence(ctx, Mode::RenderPass, "equiv_rp") && ok;
+        ok = test_cull_front(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_depth_dynamic(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_logic_op_dynamic(ctx, Mode::DynamicRendering, true) && ok;
+        ok = test_topology_restart_stride(ctx, Mode::DynamicRendering) && ok;
+        ok = test_eds3_boundary(ctx) && ok;
+    }
+
+    ctx.destroy();
+    EXPECT(aurora_icd_live_objects() == 0, "no leaked ICD objects");
+    if (g_failures || !ok) {
+        std::fprintf(stderr, "test_dynamic_state_ext: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_dynamic_state_ext: PASS\n");
+    return 0;
+}

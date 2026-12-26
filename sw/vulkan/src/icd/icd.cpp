@@ -1310,6 +1310,12 @@ struct VkDevice_T {
     // draw indices are accepted only when the extension and this feature were
     // both enabled at device creation.
     bool index_type_uint8 = false;
+    // VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 feature
+    // state.  The core Vulkan 1.3 EDS1/EDS2 states are always available; the
+    // EDS2 logic-op dynamic state requires its extension feature bit.
+    bool extended_dynamic_state = false;
+    bool extended_dynamic_state2 = false;
+    bool extended_dynamic_state2_logic_op = false;
     // Core inheritedQueries feature (secondary command buffers executed while
     // the primary has an active query).  occlusionQueryPrecise is tracked for
     // VkCommandBufferInheritanceInfo::queryFlags validation.
@@ -2944,6 +2950,11 @@ const ExtEntry kDeviceExtensions[] = {
     // alias names for the same extension/feature structure.
     {"VK_EXT_index_type_uint8", 1},
     {"VK_KHR_index_type_uint8", 1},
+    // Bounded extended dynamic state: all EDS1 states and the EDS2
+    // rasterizer-discard/depth-bias-enable/primitive-restart/logic-op states.
+    // EDS2 patch-control-points stays unadvertised (no tessellation stages).
+    {"VK_EXT_extended_dynamic_state", 1},
+    {"VK_EXT_extended_dynamic_state2", 1},
     // Promoted core 1.2/1.3 features implemented by this ICD.  Advertising
     // the extension names lets applications enable either the extension or
     // the promoted core feature structure.
@@ -3698,6 +3709,22 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBindVertexBuffers2),
     AURORA_FN(vkCmdSetViewportWithCount),
     AURORA_FN(vkCmdSetScissorWithCount),
+    AURORA_FN(vkCmdSetCullModeEXT),
+    AURORA_FN(vkCmdSetFrontFaceEXT),
+    AURORA_FN(vkCmdSetPrimitiveTopologyEXT),
+    AURORA_FN(vkCmdSetViewportWithCountEXT),
+    AURORA_FN(vkCmdSetScissorWithCountEXT),
+    AURORA_FN(vkCmdBindVertexBuffers2EXT),
+    AURORA_FN(vkCmdSetDepthTestEnableEXT),
+    AURORA_FN(vkCmdSetDepthWriteEnableEXT),
+    AURORA_FN(vkCmdSetDepthCompareOpEXT),
+    AURORA_FN(vkCmdSetDepthBoundsTestEnableEXT),
+    AURORA_FN(vkCmdSetStencilTestEnableEXT),
+    AURORA_FN(vkCmdSetStencilOpEXT),
+    AURORA_FN(vkCmdSetRasterizerDiscardEnableEXT),
+    AURORA_FN(vkCmdSetDepthBiasEnableEXT),
+    AURORA_FN(vkCmdSetPrimitiveRestartEnableEXT),
+    AURORA_FN(vkCmdSetPatchControlPointsEXT),
     AURORA_FN(vkCmdDrawMultiEXT),
     AURORA_FN(vkCmdDrawMultiIndexedEXT),
     AURORA_FN(vkCmdBeginRenderPass),
@@ -15809,6 +15836,28 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->indexTypeUint8 = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+                f->extendedDynamicState = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+                f->extendedDynamicState2 = VK_TRUE;
+                f->extendedDynamicState2LogicOp = VK_TRUE;
+                // Tessellation/geometry stages are not implemented, so patch
+                // control points cannot be dynamic state.
+                f->extendedDynamicState2PatchControlPoints = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
@@ -16710,6 +16759,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
+    bool extended_dynamic_state_requested = false;
+    bool extended_dynamic_state2_requested = false;
+    bool extended_dynamic_state2_logic_op_requested = false;
     bool fragment_stores_enabled = false;
     bool scalar_block_layout_enabled = false;
     bool uniform_buffer_standard_layout_enabled = false;
@@ -17320,6 +17372,58 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*>(s);
+                if (f->extendedDynamicState) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_extended_dynamic_state") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: extendedDynamicState "
+                                  "requires the VK_EXT_extended_dynamic_state "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    extended_dynamic_state_requested = true;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*>(s);
+                if (f->extendedDynamicState2PatchControlPoints) {
+                    ICD_ERROR("vkCreateDevice: "
+                              "extendedDynamicState2PatchControlPoints "
+                              "requires tessellation stages, which are not "
+                              "supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->extendedDynamicState2 ||
+                    f->extendedDynamicState2LogicOp) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_extended_dynamic_state2") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: extendedDynamicState2/"
+                                  "extendedDynamicState2LogicOp require the "
+                                  "VK_EXT_extended_dynamic_state2 extension "
+                                  "to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    if (f->extendedDynamicState2)
+                        extended_dynamic_state2_requested = true;
+                    if (f->extendedDynamicState2LogicOp)
+                        extended_dynamic_state2_logic_op_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
@@ -17408,6 +17512,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;
+    dev->extended_dynamic_state = extended_dynamic_state_requested;
+    dev->extended_dynamic_state2 = extended_dynamic_state2_requested;
+    dev->extended_dynamic_state2_logic_op =
+        extended_dynamic_state2_logic_op_requested;
     (void)fragment_stores_enabled;
     dev->scalar_block_layout = scalar_block_layout_enabled;
     dev->uniform_buffer_standard_layout =
@@ -23088,6 +23196,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         flag = &dyn_polygon_mode; break;
                     case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
                         if (dyn_logic_op) { dyn_ok = false; break; }
+                        if (!d || !d->extended_dynamic_state2_logic_op) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_LOGIC_OP_EXT "
+                                      "requires the extendedDynamicState2LogicOp "
+                                      "feature and VK_EXT_extended_dynamic_"
+                                      "state2 extension to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
                         dyn_logic_op = true;
                         flag = &dyn_logic_op; break;
                     case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
@@ -23429,11 +23546,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const uint32_t pipeline_viewport_count = vps.viewportCount;
         const uint32_t pipeline_scissor_count = vps.scissorCount;
-        if (pipeline_viewport_count < 1 ||
-            pipeline_viewport_count > 16 ||
-            pipeline_scissor_count < 1 ||
-            pipeline_scissor_count > 16 ||
-            pipeline_viewport_count != pipeline_scissor_count ||
+        // Per VUID-VkPipelineViewportStateCreateInfo-viewport/scissorCount-
+        // 04135/04136, a dynamic count form requires the static count to be 0.
+        // Keep accepting matching nonzero counts for compatibility with the
+        // existing bounded pipelines, while also supporting the spec-required
+        // zero count.  The two counts only need to match when neither count is
+        // dynamic (VUID 04134).
+        const bool viewport_count_ok =
+            dyn_viewport_count ? pipeline_viewport_count <= 16
+                               : (pipeline_viewport_count >= 1 &&
+                                  pipeline_viewport_count <= 16);
+        const bool scissor_count_ok =
+            dyn_scissor_count ? pipeline_scissor_count <= 16
+                              : (pipeline_scissor_count >= 1 &&
+                                 pipeline_scissor_count <= 16);
+        const bool counts_match_ok =
+            (dyn_viewport_count || dyn_scissor_count) ||
+            pipeline_viewport_count == pipeline_scissor_count;
+        if (!viewport_count_ok || !scissor_count_ok || !counts_match_ok ||
             (!dyn_viewport && !dyn_viewport_count && !vps.pViewports) ||
             (!dyn_scissor && !dyn_scissor_count && !vps.pScissors)) {
             ICD_ERROR("vkCreateGraphicsPipelines: matching 1..16 viewports "
@@ -23450,11 +23580,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        std::vector<VkViewport> static_viewports(pipeline_viewport_count,
+        const uint32_t viewport_slots =
+            std::max<uint32_t>(pipeline_viewport_count, 1u);
+        const uint32_t scissor_slots =
+            std::max<uint32_t>(pipeline_scissor_count, 1u);
+        std::vector<VkViewport> static_viewports(viewport_slots,
                                                  VkViewport{0.0f, 0.0f,
                                                             1.0f, 1.0f,
                                                             0.0f, 1.0f});
-        std::vector<VkRect2D> static_scissors(pipeline_scissor_count,
+        std::vector<VkRect2D> static_scissors(scissor_slots,
                                               VkRect2D{{0, 0}, {1, 1}});
         bool viewport_ok = true;
         if (!dyn_viewport && !dyn_viewport_count) {
@@ -23505,7 +23639,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
              std::isfinite(rs.depthBiasClamp) && rs.depthBiasClamp >= 0.0f &&
              rs.depthBiasSlopeFactor == 0.0f);
         if (!bias_valid ||
-            (rs.depthBiasClamp != 0.0f && !d->depth_bias_clamp) ||
+            (!dyn_depth_bias && rs.depthBiasClamp != 0.0f &&
+             !d->depth_bias_clamp) ||
             (!dyn_depth_clamp && rs.depthClampEnable != VK_FALSE &&
              !d->depth_clamp) ||
             (!dyn_polygon_mode && rs.polygonMode != VK_POLYGON_MODE_FILL &&
@@ -23731,11 +23866,64 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     }
                 }
             }
+            // Static stencil fields that are not overridden dynamically are
+            // still effective whenever stencil testing can be enabled (either
+            // statically or through VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE).
+            if (ds.stencilTestEnable != VK_FALSE || dyn_stencil_test) {
+                const VkStencilOpState& f = ds.front;
+                const VkStencilOpState& b = ds.back;
+                if (!dyn_stencil_ops) {
+                    if (f.failOp != b.failOp || f.passOp != b.passOp ||
+                        f.depthFailOp != b.depthFailOp ||
+                        f.compareOp != b.compareOp) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has "
+                                  "one stencil state; static front and back "
+                                  "ops/compareOp must match");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        continue;
+                    }
+                    if (f.compareOp < VK_COMPARE_OP_NEVER ||
+                        f.compareOp > VK_COMPARE_OP_ALWAYS ||
+                        f.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid static "
+                                  "stencil compare/op state");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        continue;
+                    }
+                }
+                if (!dyn_stencil_compare_mask &&
+                    f.compareMask != b.compareMask) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back "
+                              "compareMask must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (!dyn_stencil_write_mask &&
+                    f.writeMask != b.writeMask) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back "
+                              "writeMask must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (!dyn_stencil_reference &&
+                    f.reference != b.reference) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back reference "
+                              "must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+            }
             const bool depth_used =
                 !dyn_depth_test && !dyn_depth_write &&
                 (ds.depthTestEnable != VK_FALSE ||
                  ds.depthWriteEnable != VK_FALSE);
-            if (!dyn_depth_compare && ds.depthTestEnable != VK_FALSE &&
+            if (!dyn_depth_compare &&
+                (ds.depthTestEnable != VK_FALSE || dyn_depth_test) &&
                 (ds.depthCompareOp < VK_COMPARE_OP_NEVER ||
                  ds.depthCompareOp > VK_COMPARE_OP_ALWAYS)) {
                 ICD_ERROR("vkCreateGraphicsPipelines: invalid depthCompareOp "
@@ -23783,7 +23971,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
-            if (cbs.logicOpEnable != VK_FALSE &&
+            if (!dyn_logic_op && cbs.logicOpEnable != VK_FALSE &&
                 (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
                  cbs.logicOp > VK_LOGIC_OP_SET)) {
                 ICD_ERROR("vkCreateGraphicsPipelines: logicOp %d is invalid",
@@ -25734,6 +25922,9 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         }
         if (need < 1 || need > 16)
             return reject("dynamic viewport count must be 1..16");
+        if (need > 1 && (!cb->device || !cb->device->multi_viewport))
+            return reject("dynamic viewport count > 1 requires the "
+                          "multiViewport feature");
         if (cb->dyn_viewports.size() < need)
             return reject("dynamic viewport slot was not set before draw");
         gs->viewports.resize(need);
@@ -25765,6 +25956,9 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         }
         if (need < 1 || need > 16)
             return reject("dynamic scissor count must be 1..16");
+        if (need > 1 && (!cb->device || !cb->device->multi_viewport))
+            return reject("dynamic scissor count > 1 requires the "
+                          "multiViewport feature");
         if (cb->dyn_scissors.size() < need)
             return reject("dynamic scissor slot was not set before draw");
         gs->scissors.resize(need);
@@ -26022,6 +26216,10 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
          gs->depth_bounds_min > gs->depth_bounds_max))
         return reject("effective depth bounds must satisfy 0 <= min <= max "
                       "<= 1");
+    if (gs->depth_test_enable &&
+        (gs->depth_compare_op < VK_COMPARE_OP_NEVER ||
+         gs->depth_compare_op > VK_COMPARE_OP_ALWAYS))
+        return reject("effective depth compare op is invalid");
     if (gs->stencil_test_enable) {
         const VkStencilOpState& st = gs->stencil;
         if (st.compareOp < VK_COMPARE_OP_NEVER ||
@@ -29768,6 +29966,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
                   firstViewport, viewportCount);
         return;
     }
+    if ((!cb->device || !cb->device->multi_viewport) &&
+        (firstViewport != 0 || viewportCount != 1)) {
+        ICD_ERROR("vkCmdSetViewport: firstViewport %u/count %u require the "
+                  "multiViewport feature", firstViewport, viewportCount);
+        return;
+    }
     for (uint32_t i = 0; i < viewportCount; ++i) {
         const VkViewport& vp = pViewports[i];
         if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
@@ -29810,6 +30014,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissor(
                   "maxViewports range (first=%u count=%u)",
                   firstScissor, firstScissor + scissorCount,
                   firstScissor, scissorCount);
+        return;
+    }
+    if ((!cb->device || !cb->device->multi_viewport) &&
+        (firstScissor != 0 || scissorCount != 1)) {
+        ICD_ERROR("vkCmdSetScissor: firstScissor %u/count %u require the "
+                  "multiViewport feature", firstScissor, scissorCount);
         return;
     }
     for (uint32_t i = 0; i < scissorCount; ++i) {
@@ -30124,6 +30334,13 @@ vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer,
                   "(count=%u)", viewportCount);
         return;
     }
+    if (viewportCount != 1 &&
+        (!commandBuffer->device ||
+         !commandBuffer->device->multi_viewport)) {
+        ICD_ERROR("vkCmdSetViewportWithCount: viewportCount %u requires the "
+                  "multiViewport feature", viewportCount);
+        return;
+    }
     for (uint32_t i = 0; i < viewportCount; ++i) {
         const VkViewport& vp = pViewports[i];
         if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
@@ -30153,6 +30370,13 @@ vkCmdSetScissorWithCount(VkCommandBuffer commandBuffer, uint32_t scissorCount,
     if (scissorCount == 0 || scissorCount > 16 || !pScissors) {
         ICD_ERROR("vkCmdSetScissorWithCount: 1..16 scissors are required "
                   "(count=%u)", scissorCount);
+        return;
+    }
+    if (scissorCount != 1 &&
+        (!commandBuffer->device ||
+         !commandBuffer->device->multi_viewport)) {
+        ICD_ERROR("vkCmdSetScissorWithCount: scissorCount %u requires the "
+                  "multiViewport feature", scissorCount);
         return;
     }
     for (uint32_t i = 0; i < scissorCount; ++i) {
@@ -30192,6 +30416,20 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                   "(robust vertex fetch is outside the subset)");
         return;
     }
+    if (bindingCount > 0 && firstBinding >= 4) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: firstBinding %u is outside the "
+                  "0..3 maxVertexInputBindings range", firstBinding);
+        return;
+    }
+    if (bindingCount > 4 - firstBinding) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: bindings %u..%u exceed the 4 "
+                  "maxVertexInputBindings slots", firstBinding,
+                  firstBinding + bindingCount);
+        return;
+    }
+    if (bindingCount == 0) return;
+    // Validate the whole binding array before mutating command-buffer state so
+    // an invalid stride/buffer cannot leave a partially applied bind.
     for (uint32_t i = 0; i < bindingCount; ++i) {
         VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pBuffers[i]);
         if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
@@ -30204,16 +30442,18 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                       "different device", firstBinding + i);
             return;
         }
-        if (pStrides) {
-            if (pStrides[i] == 0 || pStrides[i] > 2048) {
-                ICD_ERROR("vkCmdBindVertexBuffers2: binding %u stride %llu "
-                          "is outside 1..2048", firstBinding + i,
-                          static_cast<unsigned long long>(pStrides[i]));
-                return;
-            }
+        if (pStrides && (pStrides[i] == 0 || pStrides[i] > 2048)) {
+            ICD_ERROR("vkCmdBindVertexBuffers2: binding %u stride %llu is "
+                      "outside 1..2048", firstBinding + i,
+                      static_cast<unsigned long long>(pStrides[i]));
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pBuffers[i]);
+        if (pStrides)
             commandBuffer->dyn_vertex_strides[firstBinding + i] =
                 static_cast<uint32_t>(pStrides[i]);
-        }
         commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
     }
     if (pStrides) commandBuffer->dyn_has_vertex_strides = true;
@@ -33278,6 +33518,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(
     VkCommandBuffer commandBuffer, VkLogicOp logicOp) {
     if (!check_recording(commandBuffer, "vkCmdSetLogicOpEXT")) return;
+    if (!commandBuffer->device ||
+        !commandBuffer->device->extended_dynamic_state2_logic_op) {
+        ICD_ERROR("vkCmdSetLogicOpEXT: requires the "
+                  "extendedDynamicState2LogicOp feature and "
+                  "VK_EXT_extended_dynamic_state2 extension to be enabled");
+        return;
+    }
     if (logicOp < VK_LOGIC_OP_CLEAR || logicOp > VK_LOGIC_OP_SET) {
         ICD_ERROR("vkCmdSetLogicOpEXT: invalid logic op %d",
                   static_cast<int>(logicOp));
@@ -33292,6 +33539,102 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(
     if (!check_recording(commandBuffer, "vkCmdSetLogicOpEnableEXT")) return;
     commandBuffer->dyn_logic_op_enable = logicOpEnable != VK_FALSE;
     commandBuffer->dyn_has_logic_op_enable = true;
+}
+
+// VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 entry point
+// aliases.  Vulkan 1.3 keeps the core spellings; the extension spellings are
+// the same bounded setters.
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetCullModeEXT(VkCommandBuffer commandBuffer, VkCullModeFlags cullMode) {
+    vkCmdSetCullMode(commandBuffer, cullMode);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdSetFrontFaceEXT(VkCommandBuffer commandBuffer, VkFrontFace frontFace) {
+    vkCmdSetFrontFace(commandBuffer, frontFace);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveTopologyEXT(
+    VkCommandBuffer commandBuffer, VkPrimitiveTopology primitiveTopology) {
+    vkCmdSetPrimitiveTopology(commandBuffer, primitiveTopology);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewportWithCountEXT(
+    VkCommandBuffer commandBuffer, uint32_t viewportCount,
+    const VkViewport* pViewports) {
+    vkCmdSetViewportWithCount(commandBuffer, viewportCount, pViewports);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetScissorWithCountEXT(
+    VkCommandBuffer commandBuffer, uint32_t scissorCount,
+    const VkRect2D* pScissors) {
+    vkCmdSetScissorWithCount(commandBuffer, scissorCount, pScissors);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers2EXT(
+    VkCommandBuffer commandBuffer, uint32_t firstBinding,
+    uint32_t bindingCount, const VkBuffer* pBuffers,
+    const VkDeviceSize* pOffsets, const VkDeviceSize* pSizes,
+    const VkDeviceSize* pStrides) {
+    vkCmdBindVertexBuffers2(commandBuffer, firstBinding, bindingCount,
+                            pBuffers, pOffsets, pSizes, pStrides);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthTestEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthTestEnable) {
+    vkCmdSetDepthTestEnable(commandBuffer, depthTestEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthWriteEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthWriteEnable) {
+    vkCmdSetDepthWriteEnable(commandBuffer, depthWriteEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthCompareOpEXT(
+    VkCommandBuffer commandBuffer, VkCompareOp depthCompareOp) {
+    vkCmdSetDepthCompareOp(commandBuffer, depthCompareOp);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBoundsTestEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthBoundsTestEnable) {
+    vkCmdSetDepthBoundsTestEnable(commandBuffer, depthBoundsTestEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilTestEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 stencilTestEnable) {
+    vkCmdSetStencilTestEnable(commandBuffer, stencilTestEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetStencilOpEXT(
+    VkCommandBuffer commandBuffer, VkStencilFaceFlags faceMask,
+    VkStencilOp failOp, VkStencilOp passOp, VkStencilOp depthFailOp,
+    VkCompareOp compareOp) {
+    vkCmdSetStencilOp(commandBuffer, faceMask, failOp, passOp, depthFailOp,
+                      compareOp);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 rasterizerDiscardEnable) {
+    vkCmdSetRasterizerDiscardEnable(commandBuffer, rasterizerDiscardEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthBiasEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 depthBiasEnable) {
+    vkCmdSetDepthBiasEnable(commandBuffer, depthBiasEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPrimitiveRestartEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 primitiveRestartEnable) {
+    vkCmdSetPrimitiveRestartEnable(commandBuffer, primitiveRestartEnable);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPatchControlPointsEXT(
+    VkCommandBuffer commandBuffer, uint32_t patchControlPoints) {
+    if (!check_recording(commandBuffer, "vkCmdSetPatchControlPointsEXT"))
+        return;
+    ICD_ERROR("vkCmdSetPatchControlPointsEXT: patchControlPoints=%u requires "
+              "tessellation stages, which are not supported",
+              patchControlPoints);
 }
 
 // ---------------------------------------------------------------------------
