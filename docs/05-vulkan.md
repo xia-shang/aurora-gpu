@@ -1397,6 +1397,8 @@ or RTL ABI is added.
 
 **Protected memory.** Bounded Vulkan 1.1 `protectedMemory` model is implemented (`docs/06` §65): protected memory type, protected queue selection, binding/usage/mapping rules, protected submit bits and command-buffer/resource access validation on host RefBackend and RTL SimBackend, with explicit model-level (not physical MMU/cryptographic) isolation limits and no protected swapchain.
 
+**Mutable format lists / relaxed layout.** Bounded Vulkan 1.1 `VK_KHR_image_format_list`, `VK_KHR_relaxed_block_layout`, `VK_KHR_maintenance1` (version 2) and `VK_KHR_maintenance2` support is implemented (`docs/06` §66): mutable-format view compatibility and view-format routing through sampling/storage/attachments/ROP, format-list validation and extended-usage views, plus compiler relaxed block layout rules; unsupported maintenance1/2 portions reject loudly.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
