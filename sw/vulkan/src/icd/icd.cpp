@@ -40,6 +40,7 @@
 #include <thread>
 #include <set>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -136,6 +137,21 @@ uint32_t effective_api_version() {
     return version;
 }
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
+// Bounded external-memory slice: only Linux OPAQUE_FD handles are implemented.
+// All external allocations use a single memfd MAP_SHARED backing, so imported
+// and exported memory is genuinely shared across devices and processes on the
+// UMA flat address space.  OPAQUE_WIN32 / DMA_BUF / other handle types are
+// deliberately unsupported and advertised as zero-capability.
+constexpr VkExternalMemoryHandleTypeFlags kSupportedExternalMemoryHandleTypes =
+    VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+// Stable nonzero identifiers so OPAQUE_FD sharing correlation matches across
+// instances/processes of this driver/device (spec requires both UUIDs match).
+constexpr uint8_t kAuroraDeviceUUID[VK_UUID_SIZE] = {
+    0x41, 0x55, 0x52, 0x4f, 0x52, 0x41, 0x2d, 0x47,
+    0x50, 0x55, 0x2d, 0x55, 0x4d, 0x41, 0x01, 0x00};
+constexpr uint8_t kAuroraDriverUUID[VK_UUID_SIZE] = {
+    0x41, 0x55, 0x52, 0x4f, 0x52, 0x41, 0x2d, 0x56,
+    0x4b, 0x2d, 0x31, 0x2d, 0x33, 0x00, 0x01, 0x00};
 // Vulkan's VkPhysicalDeviceMaintenance4Properties::maxBufferSize has a 1 GiB
 // minimum.  Buffer creation is metadata-only until memory is bound, so the
 // driver can honestly accept buffers up to that size while device-memory
@@ -278,6 +294,10 @@ struct VkPhysicalDevice_T {
     // Instance extensions enabled by the most recently created instance, used
     // for the Vulkan 1.0 extension-dependency gates.
     std::set<std::string> instance_extensions;
+    // Vulkan 1.1 core or VK_KHR_external_memory_capabilities available on the
+    // creating instance.  Used by physical-device external-memory queries and
+    // device-extension dependency validation.
+    bool external_memory_capabilities = true;
 };
 
 struct VkInstance_T {
@@ -322,12 +342,25 @@ struct VkQueue_T {
     VkDevice_T* device = nullptr;
 };
 
+struct VkBuffer_T;
+struct VkImage_T;
+
 struct VkDeviceMemory_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     uint64_t base = 0;
     VkDeviceSize size = 0;
     bool mapped = false;
+    // External-memory state. Only OPAQUE_FD is implemented; every external
+    // allocation is backed by one Linux memfd mapping (MAP_SHARED).
+    bool imported = false;
+    bool shared = false;
+    VkExternalMemoryHandleTypeFlags export_handle_types = 0;
+    VkExternalMemoryHandleTypeFlags import_handle_type = 0;
+    // Optional VkMemoryDedicatedAllocateInfo association (at most one of
+    // these is non-null). Only the associated resource may bind this memory.
+    VkBuffer_T* dedicated_buffer = nullptr;
+    VkImage_T* dedicated_image = nullptr;
 };
 
 struct VkBuffer_T {
@@ -335,6 +368,7 @@ struct VkBuffer_T {
     VkDevice_T* device = nullptr;
     VkDeviceSize size = 0;
     VkBufferUsageFlags usage = 0;
+    VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool bound = false;
     VkDeviceMemory_T* memory = nullptr;
     VkDeviceSize memory_offset = 0;
@@ -347,6 +381,7 @@ struct VkImage_T {
     VkImageCreateInfo info{};
     VkDeviceSize size = 0;
     VkDeviceSize row_pitch = 0;
+    VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool bound = false;
     VkDeviceMemory_T* memory = nullptr;
     VkDeviceSize memory_offset = 0;
@@ -1612,6 +1647,11 @@ struct VkDevice_T {
     std::set<std::string> instance_extensions;
     // API version negotiated for the instance that created this device.
     uint32_t instance_api_version = kApiVersion;
+    // Vulkan 1.1 core external-memory support or enabled
+    // VK_KHR_external_memory; VK_KHR_external_memory_fd must be enabled for
+    // fd import/export entry points.
+    bool external_memory = false;
+    bool external_memory_fd = false;
     // VK_KHR_descriptor_update_template is core Vulkan 1.1 (it has no
     // feature bit in the promoted VkPhysicalDeviceVulkan11Features).  It is
     // usable with a 1.1+ instance or when the extension was enabled on a
@@ -3884,6 +3924,11 @@ struct ExtEntry {
 };
 const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_float16_int8", 1},
+    // Bounded Vulkan 1.1 external memory: OPAQUE_FD export/import over a real
+    // shared memfd backing usable by RefBackend and the RTL SimBackend.
+    // DMA_BUF and Win32 handle types are not advertised.
+    {"VK_KHR_external_memory", 1},
+    {"VK_KHR_external_memory_fd", 1},
     {"VK_KHR_16bit_storage", 1},
     {"VK_KHR_8bit_storage", 1},
     {"VK_KHR_storage_buffer_storage_class", 1},
@@ -3993,6 +4038,81 @@ const ExtEntry* find_device_extension(const char* name) {
     return nullptr;
 }
 
+bool external_handle_type_supported(
+    VkExternalMemoryHandleTypeFlagBits handle_type) {
+    return handle_type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+}
+
+bool external_handle_flags_supported(
+    VkExternalMemoryHandleTypeFlags handle_types) {
+    return handle_types != 0 &&
+           (handle_types & ~kSupportedExternalMemoryHandleTypes) == 0;
+}
+
+bool buffer_usage_supported(VkBufferUsageFlags usage) {
+    const VkBufferUsageFlags allowed =
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+        VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+        VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
+        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+        VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+        VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
+    return usage != 0 && (usage & ~allowed) == 0;
+}
+
+void fill_external_memory_properties(VkExternalMemoryProperties* props,
+                                     VkExternalMemoryHandleTypeFlagBits type) {
+    std::memset(props, 0, sizeof *props);
+    if (!external_handle_type_supported(type)) return;
+    props->externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                                    VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT;
+    props->exportFromImportedHandleTypes =
+        static_cast<VkExternalMemoryHandleTypeFlags>(type);
+    props->compatibleHandleTypes =
+        static_cast<VkExternalMemoryHandleTypeFlags>(type);
+}
+
+// Validates a POSIX file descriptor that a caller intends to import or query.
+// Does not take ownership and never closes the descriptor.
+bool validate_external_fd_basic(int fd, std::string* error) {
+    if (fd < 0) {
+        if (error) *error = "negative file descriptor";
+        return false;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        if (error)
+            *error = std::string("fstat failed: ") + std::strerror(errno);
+        return false;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        if (error)
+            *error = "fd is not a regular file or memfd";
+        return false;
+    }
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0) {
+        if (error)
+            *error = std::string("fcntl(F_GETFL) failed: ") +
+                     std::strerror(errno);
+        return false;
+    }
+    if ((flags & O_ACCMODE) != O_RDWR) {
+        if (error) *error = "fd is not opened read/write";
+        return false;
+    }
+    if (st.st_size <= 0) {
+        if (error) *error = "fd payload is empty";
+        return false;
+    }
+    return true;
+}
+
 // Cooperative matrix configurations the RefBackend lowering actually
 // executes.  The compiler supports M=N=K=16 with Subgroup scope and either
 // 8-bit signed integer inputs (SINT32 accumulate) or FP16 inputs (FP32
@@ -4066,6 +4186,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties(
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferProperties(
     VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo*,
     VkExternalBufferProperties*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalBufferPropertiesKHR(
+    VkPhysicalDevice, const VkPhysicalDeviceExternalBufferInfo*,
+    VkExternalBufferProperties*);
 VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceExternalFenceProperties(
     VkPhysicalDevice, const VkPhysicalDeviceExternalFenceInfo*,
     VkExternalFenceProperties*);
@@ -4119,6 +4242,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceMemoryCommitment(VkDevice,
                                                        VkDeviceMemory,
                                                        VkDeviceSize*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdKHR(
+    VkDevice, const VkMemoryGetFdInfoKHR*, int*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdPropertiesKHR(
+    VkDevice, VkExternalMemoryHandleTypeFlagBits, int,
+    VkMemoryFdPropertiesKHR*);
 VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
     VkDevice, VkBuffer, VkMemoryRequirements*);
 VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(VkDevice, VkBuffer,
@@ -4654,13 +4782,20 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceFormatProperties),
     AURORA_FN(vkGetPhysicalDeviceImageFormatProperties),
     AURORA_FN(vkGetPhysicalDeviceFeatures2),
+    AURORA_FN(vkGetPhysicalDeviceFeatures2KHR),
     AURORA_FN(vkGetPhysicalDeviceProperties2),
+    AURORA_FN(vkGetPhysicalDeviceProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceQueueFamilyProperties2),
+    AURORA_FN(vkGetPhysicalDeviceQueueFamilyProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceMemoryProperties2),
+    AURORA_FN(vkGetPhysicalDeviceMemoryProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceFormatProperties2),
+    AURORA_FN(vkGetPhysicalDeviceFormatProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceImageFormatProperties2),
+    AURORA_FN(vkGetPhysicalDeviceImageFormatProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceSparseImageFormatProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalBufferProperties),
+    AURORA_FN(vkGetPhysicalDeviceExternalBufferPropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceExternalFenceProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalSemaphoreProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalFencePropertiesKHR),
@@ -4691,6 +4826,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkFlushMappedMemoryRanges),
     AURORA_FN(vkInvalidateMappedMemoryRanges),
     AURORA_FN(vkGetDeviceMemoryCommitment),
+    AURORA_FN(vkGetMemoryFdKHR),
+    AURORA_FN(vkGetMemoryFdPropertiesKHR),
     AURORA_FN(vkGetBufferMemoryRequirements),
     AURORA_FN(vkBindBufferMemory),
     AURORA_FN(vkGetBufferDeviceAddress),
@@ -4967,13 +5104,20 @@ PFN_vkVoidFunction lookup_physical(const char* name) {
         "vkGetPhysicalDeviceFormatProperties",
         "vkGetPhysicalDeviceImageFormatProperties",
         "vkGetPhysicalDeviceFeatures2",
+        "vkGetPhysicalDeviceFeatures2KHR",
         "vkGetPhysicalDeviceProperties2",
+        "vkGetPhysicalDeviceProperties2KHR",
         "vkGetPhysicalDeviceQueueFamilyProperties2",
+        "vkGetPhysicalDeviceQueueFamilyProperties2KHR",
         "vkGetPhysicalDeviceMemoryProperties2",
+        "vkGetPhysicalDeviceMemoryProperties2KHR",
         "vkGetPhysicalDeviceFormatProperties2",
+        "vkGetPhysicalDeviceFormatProperties2KHR",
         "vkGetPhysicalDeviceImageFormatProperties2",
+        "vkGetPhysicalDeviceImageFormatProperties2KHR",
         "vkGetPhysicalDeviceSparseImageFormatProperties",
         "vkGetPhysicalDeviceExternalBufferProperties",
+        "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
         "vkGetPhysicalDeviceExternalFenceProperties",
         "vkGetPhysicalDeviceExternalSemaphoreProperties",
         "vkGetPhysicalDeviceExternalFencePropertiesKHR",
@@ -17251,6 +17395,9 @@ const ExtEntry kInstanceExtensions[] = {
     // Vulkan 1.1 vkGetPhysicalDeviceExternal{Fence,Semaphore}Properties).
     {"VK_KHR_external_fence_capabilities", 1},
     {"VK_KHR_external_semaphore_capabilities", 1},
+    // Promoted to Vulkan 1.1; provides external buffer/image capability
+    // queries and VkPhysicalDeviceIDProperties (device/driver UUIDs).
+    {"VK_KHR_external_memory_capabilities", 1},
 };
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -17309,6 +17456,7 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateInstance: instance layers are not supported");
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
+    std::set<std::string> instance_extensions;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         bool known = false;
@@ -17319,6 +17467,7 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
                       "supported", name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        instance_extensions.insert(name);
     }
     uint32_t requested = VK_API_VERSION_1_0;
     if (pCreateInfo->pApplicationInfo &&
@@ -17346,14 +17495,26 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
           requested_minor > effective_minor))
             ? effective_api
             : requested;
+    const bool core_1_1 = negotiated >= VK_API_VERSION_1_1;
+    if (instance_extensions.count("VK_KHR_external_memory_capabilities") &&
+        !core_1_1 &&
+        !instance_extensions.count("VK_KHR_get_physical_device_properties2")) {
+        ICD_ERROR("vkCreateInstance: "
+                  "VK_KHR_external_memory_capabilities requires "
+                  "VK_KHR_get_physical_device_properties2 on a Vulkan 1.0 "
+                  "instance");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
     VkInstance_T* inst = new_obj<VkInstance_T>();
     inst->h.type = ObjType::Instance;
     inst->api_version = negotiated;
-    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
-        inst->enabled_extensions.insert(
-            pCreateInfo->ppEnabledExtensionNames[i]);
+    inst->enabled_extensions = std::move(instance_extensions);
     physical_device()->instance_api_version = negotiated;
     physical_device()->instance_extensions = inst->enabled_extensions;
+    physical_device()->external_memory_capabilities =
+        core_1_1 ||
+        inst->enabled_extensions.count(
+            "VK_KHR_external_memory_capabilities") != 0;
     *pInstance = reinterpret_cast<VkInstance>(inst);
     trace_span.arg(aurora::trace::Args()
                        .u64("instance", reinterpret_cast<uintptr_t>(inst))
@@ -18270,8 +18431,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
         switch (s->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
                 auto* p = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(s);
-                std::memset(p->deviceUUID, 0, VK_UUID_SIZE);
-                std::memset(p->driverUUID, 0, VK_UUID_SIZE);
+                std::memcpy(p->deviceUUID, kAuroraDeviceUUID, VK_UUID_SIZE);
+                std::memcpy(p->driverUUID, kAuroraDriverUUID, VK_UUID_SIZE);
                 std::memset(p->deviceLUID, 0, VK_LUID_SIZE);
                 p->deviceNodeMask = 0;
                 p->deviceLUIDValid = VK_FALSE;
@@ -18502,6 +18663,24 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 auto* p = reinterpret_cast<VkPhysicalDeviceIDProperties*>(s);
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                std::memcpy(p->deviceUUID, kAuroraDeviceUUID, VK_UUID_SIZE);
+                std::memcpy(p->driverUUID, kAuroraDriverUUID, VK_UUID_SIZE);
+                p->deviceLUIDValid = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePCIBusInfoPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+                // The UMA SoC model has no discrete PCI function; report the
+                // zero (root) address when the struct is queried. The
+                // VK_EXT_pci_bus_info extension itself is not advertised.
+                p->pciDomain = 0;
+                p->pciBus = 0;
+                p->pciDevice = 0;
+                p->pciFunction = 0;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES: {
@@ -18727,26 +18906,90 @@ vkGetPhysicalDeviceImageFormatProperties2(
                   "pImageFormatInfo sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pImageFormatInfo->pNext) {
+    bool has_external_info = false;
+    VkExternalMemoryHandleTypeFlagBits external_handle_type =
+        static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pImageFormatInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
+            if (has_external_info) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkPhysicalDeviceExternalImageFormatInfo");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ext =
+                reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo*>(
+                    s);
+            has_external_info = true;
+            external_handle_type = ext->handleType;
+            continue;
+        }
         ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
                   "pImageFormatInfo pNext structure sType %u",
-                  static_cast<unsigned>(
-                      reinterpret_cast<const VkBaseInStructure*>(
-                          pImageFormatInfo->pNext)
-                          ->sType));
+                  static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pImageFormatProperties->sType !=
-            VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 ||
-        pImageFormatProperties->pNext) {
+        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2) {
         ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: bad output "
                   "sType or unsupported pNext");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return vkGetPhysicalDeviceImageFormatProperties(
+    VkExternalImageFormatProperties* external_out = nullptr;
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pImageFormatProperties->pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+            if (external_out) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkExternalImageFormatProperties output");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            external_out = reinterpret_cast<VkExternalImageFormatProperties*>(s);
+            continue;
+        }
+        ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
+                  "output pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const bool external_query =
+        has_external_info &&
+        external_handle_type != static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    if (external_query) {
+        if (!g_physical.external_memory_capabilities) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: external "
+                      "memory capabilities are not enabled for this instance");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!external_handle_type_supported(external_handle_type)) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: external "
+                      "handle type 0x%x is not supported (only "
+                      "OPAQUE_FD)",
+                      static_cast<unsigned>(external_handle_type));
+            std::memset(&pImageFormatProperties->imageFormatProperties, 0,
+                        sizeof pImageFormatProperties->imageFormatProperties);
+            if (external_out)
+                std::memset(&external_out->externalMemoryProperties, 0,
+                            sizeof external_out->externalMemoryProperties);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    const VkResult base_result = vkGetPhysicalDeviceImageFormatProperties(
         physicalDevice, pImageFormatInfo->format, pImageFormatInfo->type,
         pImageFormatInfo->tiling, pImageFormatInfo->usage,
         pImageFormatInfo->flags, &pImageFormatProperties->imageFormatProperties);
+    if (external_out) {
+        std::memset(&external_out->externalMemoryProperties, 0,
+                    sizeof external_out->externalMemoryProperties);
+        if (base_result == VK_SUCCESS && external_query)
+            fill_external_memory_properties(
+                &external_out->externalMemoryProperties, external_handle_type);
+    }
+    return base_result;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -18770,11 +19013,56 @@ vkGetPhysicalDeviceExternalBufferProperties(
     VkPhysicalDevice physicalDevice,
     const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
     VkExternalBufferProperties* pExternalBufferProperties) {
-    (void)physicalDevice;
-    (void)pExternalBufferInfo;
-    if (pExternalBufferProperties)
-        std::memset(&pExternalBufferProperties->externalMemoryProperties, 0,
-                    sizeof pExternalBufferProperties->externalMemoryProperties);
+    if (!pExternalBufferProperties) return;
+    std::memset(&pExternalBufferProperties->externalMemoryProperties, 0,
+                sizeof pExternalBufferProperties->externalMemoryProperties);
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: invalid "
+                  "physical device");
+        return;
+    }
+    if (!g_physical.external_memory_capabilities) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: external "
+                  "memory capabilities are not enabled for this instance");
+        return;
+    }
+    if (!pExternalBufferInfo) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: null info");
+        return;
+    }
+    if (pExternalBufferInfo->sType !=
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: bad info "
+                  "sType");
+        return;
+    }
+    if (pExternalBufferInfo->pNext) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: unsupported "
+                  "pNext structure sType %u",
+                  static_cast<unsigned>(
+                      reinterpret_cast<const VkBaseInStructure*>(
+                          pExternalBufferInfo->pNext)
+                          ->sType));
+        return;
+    }
+    if (!external_handle_type_supported(pExternalBufferInfo->handleType))
+        return;
+    if (pExternalBufferInfo->flags != 0 ||
+        !buffer_usage_supported(pExternalBufferInfo->usage))
+        return;
+    fill_external_memory_properties(
+        &pExternalBufferProperties->externalMemoryProperties,
+        pExternalBufferInfo->handleType);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalBufferPropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
+    VkExternalBufferProperties* pExternalBufferProperties) {
+    vkGetPhysicalDeviceExternalBufferProperties(
+        physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
 }
 
 namespace {
@@ -19089,6 +19377,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice);
     const uint32_t instance_api_version = phys_dev->instance_api_version;
     bool mirror_clamp_ext_enabled = false;
+    bool external_memory_ext_enabled = false;
+    bool external_memory_fd_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -19098,6 +19388,32 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
         if (std::strcmp(name, "VK_KHR_sampler_mirror_clamp_to_edge") == 0)
             mirror_clamp_ext_enabled = true;
+        if (std::strcmp(name, "VK_KHR_external_memory") == 0)
+            external_memory_ext_enabled = true;
+        if (std::strcmp(name, "VK_KHR_external_memory_fd") == 0)
+            external_memory_fd_ext_enabled = true;
+    }
+    const bool core_1_1_instance =
+        phys_dev->instance_api_version >= VK_API_VERSION_1_1;
+    if (external_memory_ext_enabled &&
+        !phys_dev->external_memory_capabilities) {
+        ICD_ERROR("vkCreateDevice: VK_KHR_external_memory requires a Vulkan "
+                  "1.1 instance or the enabled "
+                  "VK_KHR_external_memory_capabilities instance extension");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (external_memory_fd_ext_enabled) {
+        if (!phys_dev->external_memory_capabilities) {
+            ICD_ERROR("vkCreateDevice: VK_KHR_external_memory_fd requires "
+                      "external memory capabilities (Vulkan 1.1 instance or "
+                      "VK_KHR_external_memory_capabilities)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!core_1_1_instance && !external_memory_ext_enabled) {
+            ICD_ERROR("vkCreateDevice: VK_KHR_external_memory_fd requires "
+                      "VK_KHR_external_memory on a Vulkan 1.0 instance");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (pCreateInfo->enabledLayerCount > 0) {
         ICD_ERROR("vkCreateDevice: device layers are not supported");
@@ -20135,6 +20451,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->multiview = multiview_requested;
     dev->shader_output_viewport_index =
         shader_output_viewport_index_requested;
+    dev->external_memory =
+        core_1_1_instance || external_memory_ext_enabled;
+    dev->external_memory_fd = external_memory_fd_ext_enabled;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -20985,6 +21304,10 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     if (!valid_device(device) || !pAllocateInfo || !pMemory)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (pAllocateInfo->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO) {
+        ICD_ERROR("vkAllocateMemory: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (pAllocateInfo->memoryTypeIndex >= g_physical.memory.memoryTypeCount) {
         ICD_ERROR("vkAllocateMemory: memory type %u does not exist",
                   pAllocateInfo->memoryTypeIndex);
@@ -20994,7 +21317,188 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
         ICD_ERROR("vkAllocateMemory: zero-sized allocation");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
-    if (d->memory.live_bytes() + pAllocateInfo->allocationSize > kHeapSize) {
+
+    bool has_export = false;
+    VkExternalMemoryHandleTypeFlags export_handle_types = 0;
+    bool import_struct_seen = false;
+    bool has_import = false;
+    VkExternalMemoryHandleTypeFlagBits import_handle_type =
+        static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    int import_fd = -1;
+    bool has_dedicated = false;
+    VkBuffer_T* dedicated_buffer = nullptr;
+    VkImage_T* dedicated_image = nullptr;
+    bool has_allocate_flags = false;
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pAllocateInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkAllocateMemory: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        switch (s->sType) {
+            case VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO: {
+                if (has_export) {
+                    ICD_ERROR("vkAllocateMemory: duplicate "
+                              "VkExportMemoryAllocateInfo");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (!d->external_memory) {
+                    ICD_ERROR("vkAllocateMemory: VkExportMemoryAllocateInfo "
+                              "requires Vulkan 1.1 or VK_KHR_external_memory");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* e =
+                    reinterpret_cast<const VkExportMemoryAllocateInfo*>(s);
+                if (e->handleTypes != 0 &&
+                    !external_handle_flags_supported(e->handleTypes)) {
+                    ICD_ERROR("vkAllocateMemory: unsupported export handle "
+                              "types 0x%x (only OPAQUE_FD is implemented)",
+                              static_cast<unsigned>(e->handleTypes));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                has_export = true;
+                export_handle_types = e->handleTypes;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR: {
+                if (import_struct_seen) {
+                    ICD_ERROR("vkAllocateMemory: more than one "
+                              "VkImportMemoryFdInfoKHR in the pNext chain");
+                    return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+                }
+                if (!d->external_memory_fd) {
+                    ICD_ERROR("vkAllocateMemory: VkImportMemoryFdInfoKHR "
+                              "requires VK_KHR_external_memory_fd to be "
+                              "enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* im =
+                    reinterpret_cast<const VkImportMemoryFdInfoKHR*>(s);
+                import_struct_seen = true;
+                if (im->handleType != 0) {
+                    if (!external_handle_type_supported(im->handleType)) {
+                        ICD_ERROR("vkAllocateMemory: unsupported import "
+                                  "handle type 0x%x (only OPAQUE_FD is "
+                                  "implemented)",
+                                  static_cast<unsigned>(im->handleType));
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    has_import = true;
+                    import_handle_type = im->handleType;
+                    import_fd = im->fd;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
+                if (has_dedicated) {
+                    ICD_ERROR("vkAllocateMemory: duplicate "
+                              "VkMemoryDedicatedAllocateInfo");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* ded =
+                    reinterpret_cast<const VkMemoryDedicatedAllocateInfo*>(s);
+                if (ded->image != VK_NULL_HANDLE &&
+                    ded->buffer != VK_NULL_HANDLE) {
+                    ICD_ERROR("vkAllocateMemory: VkMemoryDedicatedAllocateInfo "
+                              "names both an image and a buffer");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (ded->image != VK_NULL_HANDLE) {
+                    auto* img = reinterpret_cast<VkImage_T*>(ded->image);
+                    if (!is_obj(&img->h, ObjType::Image) ||
+                        img->device != d) {
+                        ICD_ERROR("vkAllocateMemory: dedicated image handle is "
+                                  "invalid or belongs to another device");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    dedicated_image = img;
+                }
+                if (ded->buffer != VK_NULL_HANDLE) {
+                    auto* buf = reinterpret_cast<VkBuffer_T*>(ded->buffer);
+                    if (!is_obj(&buf->h, ObjType::Buffer) ||
+                        buf->device != d) {
+                        ICD_ERROR("vkAllocateMemory: dedicated buffer handle "
+                                  "is invalid or belongs to another device");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    dedicated_buffer = buf;
+                }
+                has_dedicated = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
+                if (has_allocate_flags) {
+                    ICD_ERROR("vkAllocateMemory: duplicate "
+                              "VkMemoryAllocateFlagsInfo");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const auto* fl =
+                    reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(s);
+                const VkMemoryAllocateFlags allowed =
+                    VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT |
+                    VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+                if ((fl->flags & ~allowed) != 0) {
+                    ICD_ERROR("vkAllocateMemory: unsupported "
+                              "VkMemoryAllocateFlagsInfo flags 0x%x",
+                              static_cast<unsigned>(fl->flags));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if ((fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0 &&
+                    fl->deviceMask == 0) {
+                    ICD_ERROR("vkAllocateMemory: VK_MEMORY_ALLOCATE_DEVICE_"
+                              "MASK_BIT requires a non-zero deviceMask");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (fl->deviceMask != 0 && fl->deviceMask != 1) {
+                    ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is outside "
+                              "the single-device group",
+                              fl->deviceMask);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                has_allocate_flags = true;
+                break;
+            }
+            default:
+                ICD_ERROR("vkAllocateMemory: unsupported pNext structure "
+                          "sType %u",
+                          static_cast<unsigned>(s->sType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (has_dedicated && !has_import) {
+        if (dedicated_buffer &&
+            pAllocateInfo->allocationSize != dedicated_buffer->size) {
+            ICD_ERROR("vkAllocateMemory: dedicated allocation size %llu does "
+                      "not match buffer size %llu",
+                      static_cast<unsigned long long>(
+                          pAllocateInfo->allocationSize),
+                      static_cast<unsigned long long>(
+                          dedicated_buffer->size));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (dedicated_image &&
+            pAllocateInfo->allocationSize != dedicated_image->size) {
+            ICD_ERROR("vkAllocateMemory: dedicated allocation size %llu does "
+                      "not match image size %llu",
+                      static_cast<unsigned long long>(
+                          pAllocateInfo->allocationSize),
+                      static_cast<unsigned long long>(dedicated_image->size));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if (pAllocateInfo->allocationSize > kHeapSize) {
+        ICD_ERROR("vkAllocateMemory: allocationSize %llu exceeds memory heap "
+                  "size %llu",
+                  static_cast<unsigned long long>(
+                      pAllocateInfo->allocationSize),
+                  static_cast<unsigned long long>(kHeapSize));
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!has_import &&
+        d->memory.live_bytes() + pAllocateInfo->allocationSize > kHeapSize) {
         ICD_ERROR("vkAllocateMemory: out of device memory (%llu + %llu > %llu)",
                   static_cast<unsigned long long>(d->memory.live_bytes()),
                   static_cast<unsigned long long>(pAllocateInfo->allocationSize),
@@ -21002,17 +21506,45 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     std::string err;
-    const uint64_t base = d->memory.allocate(
-        static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err);
-    if (!base) {
-        ICD_ERROR("vkAllocateMemory: %s", err.c_str());
-        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    uint64_t base = 0;
+    if (has_import) {
+        base = d->memory.allocate_imported(
+            import_fd, static_cast<size_t>(pAllocateInfo->allocationSize),
+            4096, &err);
+        if (!base) {
+            ICD_ERROR("vkAllocateMemory: external memory import failed: %s",
+                      err.c_str());
+            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+        }
+    } else if (has_export && export_handle_types != 0) {
+        base = d->memory.allocate_shared(
+            static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err);
+        if (!base) {
+            ICD_ERROR("vkAllocateMemory: %s", err.c_str());
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    } else {
+        base = d->memory.allocate(
+            static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err);
+        if (!base) {
+            ICD_ERROR("vkAllocateMemory: %s", err.c_str());
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
     }
     VkDeviceMemory_T* m = new_obj<VkDeviceMemory_T>();
     m->h.type = ObjType::DeviceMemory;
     m->device = d;
     m->base = base;
     m->size = pAllocateInfo->allocationSize;
+    m->imported = has_import;
+    m->shared = has_import || (has_export && export_handle_types != 0);
+    m->export_handle_types = has_export ? export_handle_types : 0;
+    m->import_handle_type =
+        has_import ? static_cast<VkExternalMemoryHandleTypeFlags>(
+                         import_handle_type)
+                   : 0;
+    m->dedicated_buffer = dedicated_buffer;
+    m->dedicated_image = dedicated_image;
     *pMemory = reinterpret_cast<VkDeviceMemory>(m);
     return VK_SUCCESS;
 }
@@ -21091,6 +21623,98 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceMemoryCommitment(
         *pCommittedMemoryInBytes = m->size;
 }
 
+// VK_KHR_external_memory_fd: export an OPAQUE_FD handle to an exportable
+// device memory object. Each call returns a fresh CLOEXEC fd owning a
+// reference to the shared memfd payload.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdKHR(
+    VkDevice device, const VkMemoryGetFdInfoKHR* pGetFdInfo, int* pFd) {
+    if (!valid_device(device) || !pGetFdInfo || !pFd) {
+        ICD_ERROR("vkGetMemoryFdKHR: invalid arguments");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->external_memory_fd) {
+        ICD_ERROR("vkGetMemoryFdKHR: VK_KHR_external_memory_fd was not "
+                  "enabled on this device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pGetFdInfo->sType != VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR) {
+        ICD_ERROR("vkGetMemoryFdKHR: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pGetFdInfo->pNext) {
+        ICD_ERROR("vkGetMemoryFdKHR: unsupported pNext structure");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDeviceMemory_T* m =
+        reinterpret_cast<VkDeviceMemory_T*>(pGetFdInfo->memory);
+    if (!m || !is_obj(&m->h, ObjType::DeviceMemory) || m->device != d) {
+        ICD_ERROR("vkGetMemoryFdKHR: invalid device memory handle");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!external_handle_type_supported(pGetFdInfo->handleType)) {
+        ICD_ERROR("vkGetMemoryFdKHR: unsupported handle type 0x%x (only "
+                  "OPAQUE_FD is implemented)",
+                  static_cast<unsigned>(pGetFdInfo->handleType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if ((m->export_handle_types &
+         static_cast<VkExternalMemoryHandleTypeFlags>(
+             pGetFdInfo->handleType)) == 0) {
+        ICD_ERROR("vkGetMemoryFdKHR: handle type 0x%x was not included in "
+                  "VkExportMemoryAllocateInfo::handleTypes for this memory",
+                  static_cast<unsigned>(pGetFdInfo->handleType));
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    std::string err;
+    const int fd = d->memory.export_fd(m->base, &err);
+    if (fd < 0) {
+        ICD_ERROR("vkGetMemoryFdKHR: %s", err.c_str());
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    *pFd = fd;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdPropertiesKHR(
+    VkDevice device, VkExternalMemoryHandleTypeFlagBits handleType, int fd,
+    VkMemoryFdPropertiesKHR* pMemoryFdProperties) {
+    if (!valid_device(device) || !pMemoryFdProperties) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: invalid arguments");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->external_memory_fd) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: VK_KHR_external_memory_fd was "
+                  "not enabled on this device");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pMemoryFdProperties->sType !=
+            VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR ||
+        pMemoryFdProperties->pNext) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: bad sType or unsupported pNext");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: OPAQUE_FD must not be passed "
+                  "to this query (VUID-vkGetMemoryFdPropertiesKHR-"
+                  "handleType-00674)");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (!external_handle_type_supported(handleType)) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: unsupported handle type 0x%x",
+                  static_cast<unsigned>(handleType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::string err;
+    if (!validate_external_fd_basic(fd, &err)) {
+        ICD_ERROR("vkGetMemoryFdPropertiesKHR: invalid fd: %s", err.c_str());
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    pMemoryFdProperties->memoryTypeBits = 1;
+    return VK_SUCCESS;
+}
+
 // ---------------------------------------------------------------------------
 // Buffers / images
 // ---------------------------------------------------------------------------
@@ -21110,10 +21734,50 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateBuffer: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->pNext != nullptr || pCreateInfo->flags != 0) {
-        ICD_ERROR("vkCreateBuffer: buffer flags/pNext are not supported "
+    if (pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateBuffer: buffer flags are not supported "
                   "(sparseBinding is not advertised; flags 0x%x)",
                   static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    VkExternalMemoryHandleTypeFlags external_handle_types = 0;
+    bool external_info_seen = false;
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkCreateBuffer: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO) {
+            if (external_info_seen) {
+                ICD_ERROR("vkCreateBuffer: duplicate "
+                          "VkExternalMemoryBufferCreateInfo");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ext =
+                reinterpret_cast<const VkExternalMemoryBufferCreateInfo*>(s);
+            if (!dev->external_memory) {
+                ICD_ERROR("vkCreateBuffer: VkExternalMemoryBufferCreateInfo "
+                          "requires Vulkan 1.1 or VK_KHR_external_memory");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (ext->handleTypes != 0 &&
+                !external_handle_flags_supported(ext->handleTypes)) {
+                ICD_ERROR("vkCreateBuffer: unsupported external handle types "
+                          "0x%x (only OPAQUE_FD is implemented)",
+                          static_cast<unsigned>(ext->handleTypes));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            external_handle_types = ext->handleTypes;
+            external_info_seen = true;
+            continue;
+        }
+        ICD_ERROR("vkCreateBuffer: unsupported pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->sharingMode != VK_SHARING_MODE_EXCLUSIVE) {
@@ -21121,26 +21785,11 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                   "supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    {
-        const VkBufferUsageFlags allowed =
-            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
-            VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
-        if (pCreateInfo->usage == 0 ||
-            (pCreateInfo->usage & ~allowed) != 0) {
-            ICD_ERROR("vkCreateBuffer: usage 0x%x is outside the supported "
-                      "buffer usage subset",
-                      static_cast<unsigned>(pCreateInfo->usage));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+    if (!buffer_usage_supported(pCreateInfo->usage)) {
+        ICD_ERROR("vkCreateBuffer: usage 0x%x is outside the supported "
+                  "buffer usage subset",
+                  static_cast<unsigned>(pCreateInfo->usage));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->size == 0) {
         ICD_ERROR("vkCreateBuffer: zero-sized buffer");
@@ -21158,6 +21807,7 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     b->device = reinterpret_cast<VkDevice_T*>(device);
     b->size = pCreateInfo->size;
     b->usage = pCreateInfo->usage;
+    b->external_handle_types = external_handle_types;
     *pBuffer = reinterpret_cast<VkBuffer>(b);
     trace_span.arg(aurora::trace::Args()
                        .u64("buffer", reinterpret_cast<uintptr_t>(b))
@@ -21199,6 +21849,12 @@ vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
     if (memoryOffset % 16 != 0) {
         ICD_ERROR("vkBindBufferMemory: offset must be 16-byte aligned");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((m->dedicated_buffer && m->dedicated_buffer != b) ||
+        m->dedicated_image) {
+        ICD_ERROR("vkBindBufferMemory: memory is a dedicated allocation for "
+                  "a different resource");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     if (memoryOffset > m->size || b->size > m->size - memoryOffset) {
         ICD_ERROR("vkBindBufferMemory: buffer does not fit in the memory");
@@ -21272,6 +21928,46 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO) {
         ICD_ERROR("vkCreateImage: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* create_dev = reinterpret_cast<VkDevice_T*>(device);
+    VkExternalMemoryHandleTypeFlags external_handle_types = 0;
+    bool external_info_seen = false;
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkCreateImage: malformed or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO) {
+            if (external_info_seen) {
+                ICD_ERROR("vkCreateImage: duplicate "
+                          "VkExternalMemoryImageCreateInfo");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ext =
+                reinterpret_cast<const VkExternalMemoryImageCreateInfo*>(s);
+            if (!create_dev->external_memory) {
+                ICD_ERROR("vkCreateImage: VkExternalMemoryImageCreateInfo "
+                          "requires Vulkan 1.1 or VK_KHR_external_memory");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (ext->handleTypes != 0 &&
+                !external_handle_flags_supported(ext->handleTypes)) {
+                ICD_ERROR("vkCreateImage: unsupported external handle types "
+                          "0x%x (only OPAQUE_FD is implemented)",
+                          static_cast<unsigned>(ext->handleTypes));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            external_handle_types = ext->handleTypes;
+            external_info_seen = true;
+            continue;
+        }
+        ICD_ERROR("vkCreateImage: unsupported pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->format == VK_FORMAT_R16_UNORM &&
         (pCreateInfo->usage &
@@ -21754,6 +22450,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->info = *pCreateInfo;
     img->info.pNext = nullptr;  // do not retain caller-owned chain storage
     img->info.pQueueFamilyIndices = nullptr;
+    img->external_handle_types = external_handle_types;
     const uint32_t samples = multisampled
         ? static_cast<uint32_t>(pCreateInfo->samples)
         : 1u;
@@ -21825,6 +22522,12 @@ vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
                   "this image format/sample count",
                   static_cast<unsigned long long>(required_alignment));
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((m->dedicated_image && m->dedicated_image != img) ||
+        m->dedicated_buffer) {
+        ICD_ERROR("vkBindImageMemory: memory is a dedicated allocation for "
+                  "a different resource");
+        return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     }
     if (memoryOffset > m->size || img->size > m->size - memoryOffset) {
         ICD_ERROR("vkBindImageMemory: image does not fit in the memory");
@@ -38216,6 +38919,76 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(
     }
 }
 
+namespace {
+void fill_dedicated_requirements_output(void* pNext) {
+    for (VkBaseOutStructure* s =
+             reinterpret_cast<VkBaseOutStructure*>(pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            auto* d =
+                reinterpret_cast<VkMemoryDedicatedRequirements*>(s);
+            // The OPAQUE_FD slice advertises EXPORTABLE|IMPORTABLE without
+            // DEDICATED_ONLY, and supports suballocated bindings as well as
+            // explicit VkMemoryDedicatedAllocateInfo allocations.
+            d->prefersDedicatedAllocation = VK_FALSE;
+            d->requiresDedicatedAllocation = VK_FALSE;
+        }
+    }
+}
+
+bool validate_bind_device_group_pnext(const void* pNext, bool image,
+                                      std::string* err) {
+    int count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pNext);
+         s; s = s->pNext) {
+        if (++count > 16) {
+            if (err) *err = "malformed or cyclic device-group pNext chain";
+            return false;
+        }
+        if (image &&
+            s->sType == VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO) {
+            const auto* dg =
+                reinterpret_cast<const VkBindImageMemoryDeviceGroupInfo*>(s);
+            if (dg->deviceIndexCount > 1 ||
+                (dg->deviceIndexCount == 1 &&
+                 (!dg->pDeviceIndices || dg->pDeviceIndices[0] != 0))) {
+                if (err)
+                    *err = "device index list is outside the single-device "
+                           "group";
+                return false;
+            }
+            if (dg->splitInstanceBindRegionCount != 0) {
+                if (err)
+                    *err = "split-instance bind regions are not supported "
+                           "for the single-device group";
+                return false;
+            }
+            continue;
+        }
+        if (!image &&
+            s->sType == VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO) {
+            const auto* dg =
+                reinterpret_cast<const VkBindBufferMemoryDeviceGroupInfo*>(s);
+            if (dg->deviceIndexCount > 1 ||
+                (dg->deviceIndexCount == 1 &&
+                 (!dg->pDeviceIndices || dg->pDeviceIndices[0] != 0))) {
+                if (err)
+                    *err = "device index list is outside the single-device "
+                           "group";
+                return false;
+            }
+            continue;
+        }
+        if (err)
+            *err = "unsupported bind-memory pNext structure sType " +
+                   std::to_string(static_cast<unsigned>(s->sType));
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
     VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo,
     VkMemoryRequirements2* pMemoryRequirements) {
@@ -38230,6 +39003,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
     }
     vkGetImageMemoryRequirements(device, pInfo->image,
                                  &pMemoryRequirements->memoryRequirements);
+    fill_dedicated_requirements_output(pMemoryRequirements->pNext);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
@@ -38246,6 +39020,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
     }
     vkGetBufferMemoryRequirements(device, pInfo->buffer,
                                   &pMemoryRequirements->memoryRequirements);
+    fill_dedicated_requirements_output(pMemoryRequirements->pNext);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
@@ -38261,9 +39036,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (bi.pNext) {
-            ICD_ERROR("vkBindBufferMemory2: bind info %u pNext chains are not "
-                      "supported", i);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            std::string err;
+            if (!validate_bind_device_group_pnext(bi.pNext, false, &err)) {
+                ICD_ERROR("vkBindBufferMemory2: bind info %u pNext: %s", i,
+                          err.c_str());
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
         VkDeviceMemory_T* m =
@@ -38298,9 +39076,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (bi.pNext) {
-            ICD_ERROR("vkBindImageMemory2: bind info %u pNext chains are not "
-                      "supported", i);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+            std::string err;
+            if (!validate_bind_device_group_pnext(bi.pNext, true, &err)) {
+                ICD_ERROR("vkBindImageMemory2: bind info %u pNext: %s", i,
+                          err.c_str());
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         VkImage_T* img = reinterpret_cast<VkImage_T*>(bi.image);
         VkDeviceMemory_T* m =
@@ -38364,6 +39145,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
         return;
     vkGetBufferMemoryRequirements(device, tmp,
                                   &pMemoryRequirements->memoryRequirements);
+    fill_dedicated_requirements_output(pMemoryRequirements->pNext);
     vkDestroyBuffer(device, tmp, nullptr);
 }
 
@@ -38398,6 +39180,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
         return;
     vkGetImageMemoryRequirements(device, tmp,
                                  &pMemoryRequirements->memoryRequirements);
+    fill_dedicated_requirements_output(pMemoryRequirements->pNext);
     vkDestroyImage(device, tmp, nullptr);
 }
 
@@ -40137,6 +40920,50 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
     }
     commandBuffer->dyn_provoking_vertex_mode = provokingVertexMode;
     commandBuffer->dyn_has_provoking_vertex_mode = true;
+}
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.1 promoted KHR aliases for capability/external-memory queries.
+// ---------------------------------------------------------------------------
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2KHR(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
+    vkGetPhysicalDeviceFeatures2(physicalDevice, pFeatures);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2KHR(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceProperties2* pProperties) {
+    vkGetPhysicalDeviceProperties2(physicalDevice, pProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceQueueFamilyProperties2KHR(
+    VkPhysicalDevice physicalDevice, uint32_t* pCount,
+    VkQueueFamilyProperties2* pProps) {
+    vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pCount, pProps);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceMemoryProperties2KHR(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceMemoryProperties2* pProps) {
+    vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pProps);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDevice,
+                                        VkFormat format,
+                                        VkFormatProperties2* pProps) {
+    vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, pProps);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceImageFormatProperties2KHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
+    VkImageFormatProperties2* pImageFormatProperties) {
+    return vkGetPhysicalDeviceImageFormatProperties2(
+        physicalDevice, pImageFormatInfo, pImageFormatProperties);
 }
 
 // ---------------------------------------------------------------------------

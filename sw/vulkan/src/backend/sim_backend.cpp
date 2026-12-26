@@ -630,7 +630,14 @@ bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
     const bool direct_image = memory.uses_image_address_space();
     uint64_t cursor = kBufferBase;
     uint64_t max_end = kConstBase + abi::CONST_BANK_BYTES;
+    // Multiple VkDeviceMemory objects in one device may alias the same shared
+    // memfd payload (for example, two imports of one exported handle). Place
+    // every alias at one image offset so RTL reads/writes observe one payload
+    // and writeback never clobbers a newer alias copy with an older one.
+    std::map<uint64_t, uint64_t> alias_offsets;
     for (const Memory::RegionInfo& r : live) {
+        const bool aliased =
+            r.alias_key != 0 && alias_offsets.count(r.alias_key) != 0;
         Placement p;
         if (direct_image) {
             // G5.xb: allocations already carry deterministic image addresses,
@@ -644,13 +651,20 @@ bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
                              " is outside the simulator image address space";
                 return false;
             }
-            p.image_offset = r.base;
+            p.image_offset =
+                aliased ? alias_offsets[r.alias_key] : r.base;
             p.size = r.size;
+            if (!aliased && r.alias_key != 0)
+                alias_offsets[r.alias_key] = p.image_offset;
             if (r.base + r.size > max_end) max_end = r.base + r.size;
+        } else if (aliased) {
+            p.image_offset = alias_offsets[r.alias_key];
+            p.size = r.size;
         } else {
             cursor = (cursor + (kAllocAlign - 1)) & ~(kAllocAlign - 1);
             p.image_offset = cursor;
             p.size = r.size;
+            if (r.alias_key != 0) alias_offsets[r.alias_key] = p.image_offset;
             cursor += r.size;
             if (cursor > kImageBytes) {
                 if (error)

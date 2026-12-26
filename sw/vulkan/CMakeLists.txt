@@ -2239,6 +2239,16 @@ add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_rgba8_sint)
 add_test(NAME storage_images COMMAND test_storage_images)
 
+# Bounded Vulkan 1.1 OPAQUE_FD external memory: host positive/negative matrix
+# plus RefBackend-vs-RTL differential (skips 77 without aurora_sim).
+add_executable(test_external_memory tests/test_external_memory.cpp)
+target_include_directories(test_external_memory PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_external_memory PRIVATE vulkan_aurora)
+target_compile_definitions(test_external_memory PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_external_memory shader_vecadd)
+add_test(NAME external_memory_host COMMAND test_external_memory)
+
 # Bounded core Vulkan texel buffers: VkBufferView validation, uniform/storage
 # texel descriptor layouts/pools/writes/copies/updates, R32/RGBA8/RGBA16F
 # fetch/read/write/atomics, null/bounds guards and loud negatives.
@@ -2694,6 +2704,18 @@ add_test(NAME storage_images_r32_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/storage_images_r32")
 set_tests_properties(storage_images_r32_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+add_test(NAME external_memory_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_external_memory_rtl.py"
+          "$<TARGET_FILE:test_external_memory>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/external_memory_rtl"
+          "${AURORA_ROOT}")
+set_tests_properties(external_memory_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

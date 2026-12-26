@@ -33,6 +33,22 @@ public:
     // Allocates zeroed memory with the requested alignment (>= 16) and returns
     // its device virtual address, or 0 with *error set.
     uint64_t allocate(size_t bytes, size_t alignment, std::string* error);
+    // Allocates a zeroed shared backing object (Linux memfd, mmap MAP_SHARED).
+    // The returned allocation can be exported with export_fd() and imported
+    // by another Aurora device/process through the same file descriptor.
+    uint64_t allocate_shared(size_t bytes, size_t alignment,
+                             std::string* error);
+    // Imports an existing POSIX file descriptor (regular file / memfd) as
+    // shared device memory. On success ownership of `fd` transfers to this
+    // Memory object and the caller must not use or close it; on failure the
+    // descriptor remains owned by the caller. The imported object must be a
+    // read/write regular file/memfd whose size equals `bytes`.
+    uint64_t allocate_imported(int fd, size_t bytes, size_t alignment,
+                               std::string* error);
+    // Returns a new CLOEXEC file descriptor referencing the shared payload of
+    // an external allocation, or -1 with *error set.
+    int export_fd(uint64_t base, std::string* error);
+    bool is_shared(uint64_t base) const;
     bool release(uint64_t base, std::string* error);
 
     // Opt-in flat image-address allocation mode.  When configured, allocation
@@ -60,6 +76,10 @@ public:
     struct RegionInfo {
         uint64_t base = 0;
         size_t size = 0;
+        // Non-zero when the allocation is backed by a shared file object
+        // (memfd/regular file). Regions with the same key alias the same
+        // payload and are placed at one common address by the simulator.
+        uint64_t alias_key = 0;
     };
     std::vector<RegionInfo> regions() const;
 
@@ -69,11 +89,17 @@ private:
         size_t offset;  // offset into its backing block
     };
     struct Block {
-        void* ptr;
-        size_t size;
+        void* ptr = nullptr;
+        size_t size = 0;
+        int fd = -1;
+        bool mapped = false;
+        uint64_t alias_key = 0;
     };
     bool locate(uint64_t addr, size_t bytes, uint8_t** out,
                 std::string* error) const;
+    uint64_t choose_base_for_allocation(void* ptr, size_t bytes,
+                                        size_t align,
+                                        std::string* error) const;
 
     std::map<uint64_t, Region> regions_;
     std::map<uint64_t, Block> blocks_;
