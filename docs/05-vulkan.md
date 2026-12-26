@@ -1412,6 +1412,8 @@ default weighted-average behavior.
 
 **Descriptor update templates.** Core Vulkan 1.1 `VkDescriptorUpdateTemplate` (and `VK_KHR_descriptor_update_template` aliases) is implemented for bounded existing descriptor types (`docs/06` §55): storage/uniform buffers including dynamic offsets, combined/sampled/storage images, input attachments, separate samplers, texel buffers and inline uniform blocks. Creation/update validation covers layout/type compatibility, binding/array bounds, offsets/stride/element size/overflow, overlap/duplicate entries, inline alignment, variable counts and destroyed/stale handles; unsupported push/mutable/cross-binding templates reject loudly. Execution reuses the existing descriptor snapshot path on host RefBackend and RTL SimBackend.
 
+**Push descriptors.** `VK_KHR_push_descriptor` (spec version 1) is implemented on host RefBackend and RTL SimBackend (`docs/06` §56): maxPushDescriptors=16, push-descriptor layout flag/gating, `vkCmdPushDescriptorSetKHR` copy-on-write record-time snapshots per bind point/bind point banks, layout compatibility and write validation for buffers, images, texel buffers and input attachments. Push-template interaction (`vkCmdPushDescriptorSetWithTemplateKHR`) rejects loudly; execution reuses the existing descriptor snapshot path.
+
 **Multi-viewport and ViewportIndex.** Core Vulkan 1.2 `shaderOutputViewportIndex`
 is implemented on host RefBackend and default RTL SimBackend (`docs/06` §48):
 vertex `BuiltIn ViewportIndex` selects viewport/scissor slots `0..15` per

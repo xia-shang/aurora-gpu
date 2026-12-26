@@ -42,8 +42,8 @@ duplicate live roadmap/status snapshots across other documents.
   (batch 14 seven tasks, batch 15 eleven tasks and the CTS closure task
   archived Done; no open backlog items remain).
 - **Verification snapshot:** Python **1,338 tests / 5 skipped** (non-legacy
-  release-gate denominator **1,309** PASS); configured Vulkan CTest **319 rows /
-  187 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **121
+  release-gate denominator **1,309** PASS); configured Vulkan CTest **321 rows /
+  188 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **121
   rows: 117 PASS + 4 SKIP**; fresh unified default RTL build rc=0 with ABI
   **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and Verilator 911.781 s (final merged build);
   exact smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence
