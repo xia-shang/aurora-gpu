@@ -5432,8 +5432,10 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     EXPECT(fp.linearTilingFeatures == want &&
-               fp.optimalTilingFeatures == want && fp.bufferFeatures == 0,
-           "RGBA32F format properties advertise colour attachment + transfer only");
+               fp.optimalTilingFeatures == want &&
+               fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
+           "RGBA32F format properties advertise colour attachment + transfer "
+           "plus vertex buffer support");
     const VkImageUsageFlags all_attachment_usage =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -5719,8 +5721,10 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         EXPECT(fp.linearTilingFeatures == want &&
-                   fp.optimalTilingFeatures == want && fp.bufferFeatures == 0,
-               "RGBA32F properties advertise replace attachment + transfer only");
+                   fp.optimalTilingFeatures == want &&
+                   fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
+               "RGBA32F properties advertise replace attachment + transfer "
+               "plus vertex buffer support");
         VkImageFormatProperties ifp{};
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
@@ -8918,8 +8922,10 @@ bool test_state_breadth(GfxContext& ctx) {
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         EXPECT(rgba32f.linearTilingFeatures == rgba32f_want &&
                    rgba32f.optimalTilingFeatures == rgba32f_want &&
-                   rgba32f.bufferFeatures == 0,
-               "RGBA32F format query reports colour-attachment/transfer only");
+                   rgba32f.bufferFeatures ==
+                       VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
+               "RGBA32F format query reports colour-attachment/transfer and "
+               "vertex-buffer support");
         VkImageFormatProperties ifp{};
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    ctx.phys, VK_FORMAT_R8G8B8A8_SINT, VK_IMAGE_TYPE_2D,

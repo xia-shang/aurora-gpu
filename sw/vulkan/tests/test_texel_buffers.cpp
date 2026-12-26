@@ -510,15 +510,16 @@ bool test_format_queries_and_views(Ctx& ctx) {
     const VkFormatFeatureFlags kS = VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
     const VkFormatFeatureFlags kA =
         VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+    const VkFormatFeatureFlags kV = VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     VkFormatProperties p = fmt(VK_FORMAT_R32_SFLOAT);
-    EXPECT(p.bufferFeatures == (kU | kS),
-           "R32_SFLOAT bufferFeatures = uniform+storage texel");
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "R32_SFLOAT bufferFeatures = uniform+storage texel+vertex");
     p = fmt(VK_FORMAT_R32_UINT);
-    EXPECT(p.bufferFeatures == (kU | kS | kA),
-           "R32_UINT bufferFeatures = uniform+storage+atomic texel");
+    EXPECT(p.bufferFeatures == (kU | kS | kA | kV),
+           "R32_UINT bufferFeatures = uniform+storage+atomic texel+vertex");
     p = fmt(VK_FORMAT_R32_SINT);
-    EXPECT(p.bufferFeatures == (kU | kS | kA),
-           "R32_SINT bufferFeatures = uniform+storage+atomic texel");
+    EXPECT(p.bufferFeatures == (kU | kS | kA | kV),
+           "R32_SINT bufferFeatures = uniform+storage+atomic texel+vertex");
     p = fmt(VK_FORMAT_R8G8B8A8_UNORM);
     EXPECT(p.bufferFeatures == kS,
            "RGBA8_UNORM bufferFeatures = storage texel only");
@@ -526,13 +527,16 @@ bool test_format_queries_and_views(Ctx& ctx) {
     EXPECT(p.bufferFeatures == kS,
            "RGBA16F bufferFeatures = storage texel only");
     for (VkFormat f : {VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
-                       VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_R8_UINT,
-                       VK_FORMAT_R16G16_UINT, VK_FORMAT_D32_SFLOAT}) {
+                       VK_FORMAT_R8_UINT, VK_FORMAT_R16G16_UINT,
+                       VK_FORMAT_D32_SFLOAT}) {
         p = fmt(f);
         EXPECT(p.bufferFeatures == 0,
                "format outside the bounded texel slice advertises no buffer "
                "features");
     }
+    p = fmt(VK_FORMAT_R32G32B32A32_SFLOAT);
+    EXPECT(p.bufferFeatures == kV,
+           "RGBA32F advertises vertex-buffer support only");
     // FormatProperties2/3 mirror the same buffer feature bits.
     {
         VkFormatProperties2 p2{};
@@ -542,8 +546,8 @@ bool test_format_queries_and_views(Ctx& ctx) {
         p2.pNext = &p3;
         vkGetPhysicalDeviceFormatProperties2(ctx.phys, VK_FORMAT_R32_UINT,
                                              &p2);
-        EXPECT(p2.formatProperties.bufferFeatures == (kU | kS | kA) &&
-                   p3.bufferFeatures == (kU | kS | kA),
+        EXPECT(p2.formatProperties.bufferFeatures == (kU | kS | kA | kV) &&
+                   p3.bufferFeatures == (kU | kS | kA | kV),
                "FormatProperties2/3 mirror texel buffer bufferFeatures");
     }
 
