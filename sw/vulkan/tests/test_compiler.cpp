@@ -1566,6 +1566,96 @@ void test_viewport_index() {
     std::printf("  viewport_index: metadata/layout + negative builtin matrix ok\n");
 }
 
+// Bounded fragment BuiltIn PrimitiveId (gl_PrimitiveID) layout + negative
+// declaration/stage matrix.
+void test_primitive_id() {
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/primitive_id.frag.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("primitive_id.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "primitive_id.frag stage");
+            CHECK(cr.graphics.has_primitive_id,
+                  "primitive_id.frag has_primitive_id");
+            CHECK(cr.graphics.primitive_id_offset == 32,
+                  "primitive_id.frag offset after header");
+            CHECK(cr.graphics.input_stride == 48,
+                  "primitive_id.frag appends a 16-byte block");
+            CHECK(!cr.graphics.has_sample_builtins &&
+                      cr.graphics.sample_builtins_offset == 0,
+                  "primitive_id.frag leaves sample metadata absent");
+            CHECK(!cr.graphics.has_derivatives,
+                  "primitive_id.frag has no derivative area");
+            CHECK(cr.graphics.output_stride == 16,
+                  "primitive_id.frag output stride");
+            CHECK(!cr.code.empty(),
+                  "primitive_id.frag emits AISA");
+        }
+    }
+    {
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/primitive_id_layout.frag.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("primitive_id_layout.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "primitive_id_layout stage");
+            CHECK(cr.graphics.input_locations.size() == 1 &&
+                      cr.graphics.input_locations[0] == 0 &&
+                      cr.graphics.flat_input_locations.size() == 1 &&
+                      cr.graphics.flat_input_locations[0] == 0,
+                  "primitive_id_layout keeps flat varying metadata");
+            CHECK(cr.graphics.has_sample_builtins &&
+                      cr.graphics.sample_builtins_offset == 48,
+                  "primitive_id_layout keeps sample block at 48");
+            CHECK(cr.graphics.uses_sample_id &&
+                      cr.graphics.uses_sample_position,
+                  "primitive_id_layout sample builtin flags");
+            CHECK(cr.graphics.has_primitive_id &&
+                      cr.graphics.primitive_id_offset == 64,
+                  "primitive_id_layout appends PrimitiveId after sample block");
+            CHECK(cr.graphics.input_stride == 80,
+                  "primitive_id_layout record stride 80");
+        }
+    }
+    struct Negative {
+        const char* file;
+        const char* needle;
+        const char* label;
+    };
+    const Negative kNeg[] = {
+        {"primitive_id_bad_vert.spv", "fragment-stage",
+         "vertex PrimitiveId rejected"},
+        {"primitive_id_bad_compute.spv", "fragment-stage",
+         "compute PrimitiveId rejected"},
+        {"primitive_id_bad_frag_out.spv", "Input",
+         "fragment PrimitiveId output rejected"},
+        {"primitive_id_bad_dup_var.spv", "multiple fragment PrimitiveId",
+         "duplicate PrimitiveId declarations rejected"},
+        {"primitive_id_bad_dup_deco.spv", "duplicate BuiltIn decoration",
+         "duplicate BuiltIn decoration rejected"},
+        {"primitive_id_bad_alias.spv", "Location/Index",
+         "PrimitiveId/Location alias rejected"},
+        {"primitive_id_bad_uint.spv", "signed 32-bit",
+         "unsigned PrimitiveId type rejected"},
+        {"primitive_id_bad_store.spv", "read-only",
+         "store to PrimitiveId input rejected"},
+        {"primitive_id_bad_geom.spv", "execution model 3",
+         "geometry stage PrimitiveId rejected"},
+    };
+    for (const Negative& n : kNeg) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + n.file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(!cr.ok, n.label);
+        CHECK(cr.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + cr.error).c_str());
+    }
+    std::printf("  primitive_id: layout/metadata + negative stage/declaration "
+                "matrix ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -1580,6 +1670,7 @@ int main() {
     test_storage_image_g5xc();
     test_texel_buffers();
     test_viewport_index();
+    test_primitive_id();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

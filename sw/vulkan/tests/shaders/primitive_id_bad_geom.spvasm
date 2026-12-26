@@ -1,0 +1,31 @@
+; Negative SPIR-V: Geometry execution model is unsupported even with
+; BuiltIn PrimitiveId; the compiler must reject the entry point loudly.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Geometry %main "main" %pid %pos
+               OpExecutionMode %main Invocations 1
+               OpExecutionMode %main InputPoints
+               OpExecutionMode %main OutputPoints
+               OpExecutionMode %main OutputTriangleStrip
+               OpDecorate %pid BuiltIn PrimitiveId
+               OpDecorate %pid Flat
+               OpDecorate %pos BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+       %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+        %pid = OpVariable %_ptr_Input_int Input
+        %pos = OpVariable %_ptr_Output_v4float Output
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %val = OpLoad %int %pid
+               OpStore %pos %color
+               OpReturn
+               OpFunctionEnd

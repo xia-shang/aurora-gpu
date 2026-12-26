@@ -9797,6 +9797,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = p->has_fragment ? fi.input_stride : 16u;
+    if (fi.has_primitive_id &&
+        (fi.primitive_id_offset < 32 || (fi.primitive_id_offset % 4) != 0 ||
+         fi.primitive_id_offset + 16u > fs_stride)) {
+        *error = "vkCmdDraw: primitive id staging does not fit the fragment "
+                 "input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
     const bool depth_test_used = depth_aspect &&
         (p->graphics.depth_test_enable || p->graphics.depth_write_enable);
@@ -10753,6 +10760,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(fin_rec + off + 4, &bsx, 4);
             std::memcpy(fin_rec + off + 8, &bsy, 4);
             std::memcpy(fin_rec + off + 12, &mask_in, 4);
+        }
+        if (fi.has_primitive_id) {
+            if (fi.primitive_id_offset + 16u > fs_stride) {
+                *error = "vkCmdDraw: primitive id staging does not fit the "
+                         "fragment input record";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            // Vulkan BuiltIn PrimitiveId is the 0-based input primitive
+            // ordinal within the current instance: it resets for every
+            // instance and primitive restart does not affect it. The RTL
+            // assembler stamps the global primitive id across instances
+            // (instance * input_tris + local_prim), so reduce it per instance.
+            const int32_t prim_id = static_cast<int32_t>(local_prim);
+            std::memcpy(fin_rec + fi.primitive_id_offset, &prim_id, 4);
         }
         // Blocks 0/1 are inline at bytes 32/48 of line 0; blocks 2/3 live
         // in the final 64-byte extension line after the MSAA/derivative side
@@ -12207,6 +12228,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             : 0u;
     cfg.sample_mask = p->graphics.sample_mask;
     cfg.sample_builtins_offset = fi.sample_builtins_offset;
+    cfg.primitive_id_offset =
+        fi.has_primitive_id ? fi.primitive_id_offset : 0;
+    cfg.primitives_per_instance = din.prim_count;
     cfg.prim_kind =
         p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u
         : (p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
@@ -12257,6 +12281,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             (!flat && host_is_centroid(loc)) ? 1u : 0u);
     }
     const uint32_t frag_stride = fi.input_stride;
+    if (fi.has_primitive_id &&
+        (fi.primitive_id_offset < 32 || (fi.primitive_id_offset % 4) != 0 ||
+         fi.primitive_id_offset + 16u > frag_stride)) {
+        *error = "vkCmdDraw: primitive id staging does not fit the fragment "
+                 "input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     // G6.2d: the host rasterizer consumes the same derivative offsets the RTL
     // rasterizer emits. The supported set is the first two non-flat inputs,
     // matching the RTL staging ABI; anything else fails loudly.

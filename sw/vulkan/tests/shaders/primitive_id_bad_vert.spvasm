@@ -1,0 +1,32 @@
+; Negative SPIR-V: BuiltIn PrimitiveId declared as a Vertex shader input.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %pervertex_var %pid
+               OpDecorate %pid BuiltIn PrimitiveId
+               OpDecorate %pid Flat
+               OpDecorate %pervertex Block
+               OpMemberDecorate %pervertex 0 BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+         %int = OpTypeInt 32 1
+  %pervertex = OpTypeStruct %v4float
+%_ptr_Output_pervertex = OpTypePointer Output %pervertex
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+%_ptr_Input_int = OpTypePointer Input %int
+%pervertex_var = OpVariable %_ptr_Output_pervertex Output
+        %pid = OpVariable %_ptr_Input_int Input
+        %uint = OpTypeInt 32 0
+      %uint_0 = OpConstant %uint 0
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %val = OpLoad %int %pid
+       %pptr = OpAccessChain %_ptr_Output_v4float %pervertex_var %uint_0
+               OpStore %pptr %color
+               OpReturn
+               OpFunctionEnd

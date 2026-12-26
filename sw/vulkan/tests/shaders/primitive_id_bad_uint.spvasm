@@ -1,0 +1,27 @@
+; Negative SPIR-V: PrimitiveId declared as unsigned 32-bit instead of int.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %pid %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %pid BuiltIn PrimitiveId
+               OpDecorate %pid Flat
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+        %uint = OpTypeInt 32 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+        %pid = OpVariable %_ptr_Input_uint Input
+        %out = OpVariable %_ptr_Output_v4float Output
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %val = OpLoad %uint %pid
+               OpStore %out %color
+               OpReturn
+               OpFunctionEnd

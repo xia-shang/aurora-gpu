@@ -1,0 +1,18 @@
+; Negative SPIR-V: BuiltIn PrimitiveId declared in a Compute shader.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %pid
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %pid BuiltIn PrimitiveId
+               OpDecorate %pid Flat
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+        %pid = OpVariable %_ptr_Input_int Input
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+        %val = OpLoad %int %pid
+               OpReturn
+               OpFunctionEnd

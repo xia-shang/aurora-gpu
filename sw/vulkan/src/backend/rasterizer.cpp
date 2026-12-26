@@ -386,6 +386,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                  " is outside the fragment record";
         return false;
     }
+    if (config.primitive_id_offset != 0) {
+        if (config.primitive_id_offset < 32 ||
+            (config.primitive_id_offset % 4) != 0 ||
+            config.primitive_id_offset + 16u > fragment_stride) {
+            *error = "primitive id offset " +
+                     std::to_string(config.primitive_id_offset) +
+                     " is outside the fragment record";
+            return false;
+        }
+        if (config.primitives_per_instance == 0) {
+            *error = "primitive id staging requires primitives_per_instance > 0";
+            return false;
+        }
+    }
     if (vertex_count > vertices.size()) {
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
@@ -407,6 +421,15 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         *error = "near-plane epsilon must be positive";
         return false;
     }
+    auto write_primitive_id = [&](uint8_t* rec, uint32_t prim) {
+        if (config.primitive_id_offset == 0) return;
+        // Vulkan BuiltIn PrimitiveId is zero-based per instance: the input
+        // primitive counter resets for every instance drawn and primitive
+        // restart does not reset it. `prim` is the flat triangle index across
+        // all instances in the supplied vertex stream.
+        const uint32_t id = prim % config.primitives_per_instance;
+        std::memcpy(rec + config.primitive_id_offset, &id, 4);
+    };
 
     const int64_t fbw = static_cast<int64_t>(config.target_width);
     const int64_t fbh = static_cast<int64_t>(config.target_height);
@@ -527,6 +550,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                     &value, 4);
                     }
                 }
+                write_primitive_id(rec, t);
                 if (sample_info) {
                     RasterSampleInfo info;
                     info.coverage_mask = 1;
@@ -906,6 +930,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         std::memcpy(rec + off + 8, &sy, 4);
                         std::memcpy(rec + off + 12, &mask_in, 4);
                     }
+                    write_primitive_id(rec, t);
                     if (sample_info) {
                         RasterSampleInfo info;
                         info.coverage_mask = 1;
@@ -1247,6 +1272,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                 std::memcpy(rec + off + 8, &sy, 4);
                                 std::memcpy(rec + off + 12, &mask_in, 4);
                             }
+                            write_primitive_id(rec, t);
                             if (sample_info) {
                                 RasterSampleInfo info;
                                 const uint32_t write_mask = (1u << s) |
@@ -1362,6 +1388,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         std::memcpy(rec + off + 8, &sy, 4);
                         std::memcpy(rec + off + 12, &mask_in, 4);
                     }
+                    write_primitive_id(rec, t);
                     if (sample_info) {
                         RasterSampleInfo info;
                         info.coverage_mask = coverage;

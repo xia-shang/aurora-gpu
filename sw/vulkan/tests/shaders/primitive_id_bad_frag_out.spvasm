@@ -1,0 +1,18 @@
+; Negative SPIR-V: BuiltIn PrimitiveId declared as a Fragment output.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %pidout
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %pidout BuiltIn PrimitiveId
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_Output_int = OpTypePointer Output %int
+     %pidout = OpVariable %_ptr_Output_int Output
+        %c0i = OpConstant %int 0
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+               OpStore %pidout %c0i
+               OpReturn
+               OpFunctionEnd

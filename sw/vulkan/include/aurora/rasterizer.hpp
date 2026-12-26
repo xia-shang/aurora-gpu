@@ -94,6 +94,14 @@ struct RasterConfig {
     // Byte offset of the optional sample-builtins block in the fragment
     // record (0 = absent); must satisfy offset+16 <= fragment_stride.
     uint32_t sample_builtins_offset = 0;
+    // Byte offset of the optional fragment gl_PrimitiveID block (0 = absent)
+    // and the number of input primitives per instance for its reset semantics.
+    // The 16-byte block at `primitive_id_offset` carries the signed 32-bit
+    // primitive id at +0. The id is the input primitive ordinal within the
+    // current instance (reset to zero for every instance of a draw, unaffected
+    // by primitive restart), computed as triangle_index % primitives_per_instance.
+    uint32_t primitive_id_offset = 0;
+    uint32_t primitives_per_instance = 0;
     // G6.11 primitive kind: 0 triangle (default), 1 point, 2 line. The caller
     // packs one/two/three vertices per primitive into a three-vertex record, so
     // points use vertex 0 and lines use vertices 0/1. Point/line jobs are 1x

@@ -1475,6 +1475,89 @@ void test_graphics() {
                 "sample builtins, centroid metadata\n");
 }
 
+// Bounded fragment gl_PrimitiveID (BuiltIn PrimitiveId): staging metadata,
+// @aurora.stage_in offset lowering, preserved sample-builtin layout and the
+// stage/declaration negative matrix through the LLVM compiler pipeline.
+void test_primitive_id() {
+    aurora::LlvmCompileResult pid =
+        llvm_compile(shader("primitive_id.frag.spv"));
+    CHECK(pid.result.ok,
+          ("primitive_id.frag: " + pid.result.error).c_str());
+    if (pid.result.ok) {
+        CHECK(pid.result.graphics.stage == aurora::GraphicsInfo::Fragment,
+              "primitive_id.frag stage");
+        CHECK(pid.result.graphics.has_primitive_id &&
+                  pid.result.graphics.primitive_id_offset == 32 &&
+                  pid.result.graphics.input_stride == 48,
+              "primitive_id.frag appends a 16-byte PrimitiveId slot at 32");
+        CHECK(pid.spirv_ir.find("@aurora.stage_in(i32 32)") !=
+                  std::string::npos,
+              "primitive_id reads the fragment record block via stage_in(32)");
+        CHECK(!pid.result.code.empty(), "primitive_id emits AISA");
+    }
+    aurora::LlvmCompileResult layout =
+        llvm_compile(shader("primitive_id_layout.frag.spv"));
+    CHECK(layout.result.ok,
+          ("primitive_id_layout.frag: " + layout.result.error).c_str());
+    if (layout.result.ok) {
+        CHECK(layout.result.graphics.has_sample_builtins &&
+                  layout.result.graphics.sample_builtins_offset == 48,
+              "layout keeps sample block at 48");
+        CHECK(layout.result.graphics.has_primitive_id &&
+                  layout.result.graphics.primitive_id_offset == 64 &&
+                  layout.result.graphics.input_stride == 80,
+              "layout appends PrimitiveId block after sample builtins");
+        CHECK(layout.spirv_ir.find("@aurora.stage_in(i32 64)") !=
+                  std::string::npos,
+              "layout reads PrimitiveId from stage_in(64)");
+    }
+    aurora::LlvmCompileResult sample =
+        llvm_compile(shader("sample_shade.frag.spv"));
+    CHECK(sample.result.ok,
+          ("sample_shade.frag: " + sample.result.error).c_str());
+    if (sample.result.ok) {
+        CHECK(!sample.result.graphics.has_primitive_id &&
+                  sample.result.graphics.primitive_id_offset == 0 &&
+                  sample.result.graphics.sample_builtins_offset == 48 &&
+                  sample.result.graphics.input_stride == 64,
+              "shaders without PrimitiveId keep the existing sample layout");
+    }
+    struct Negative {
+        const char* file;
+        const char* needle;
+        const char* label;
+    };
+    const Negative kNeg[] = {
+        {"primitive_id_bad_vert.spv", "fragment-stage",
+         "vertex PrimitiveId rejected"},
+        {"primitive_id_bad_compute.spv", "fragment-stage",
+         "compute PrimitiveId rejected"},
+        {"primitive_id_bad_frag_out.spv", "Input",
+         "fragment PrimitiveId output rejected"},
+        {"primitive_id_bad_dup_var.spv", "multiple fragment PrimitiveId",
+         "duplicate PrimitiveId declarations rejected"},
+        {"primitive_id_bad_dup_deco.spv", "duplicate BuiltIn decoration",
+         "duplicate BuiltIn decoration rejected"},
+        {"primitive_id_bad_alias.spv", "Location/Index",
+         "PrimitiveId/Location alias rejected"},
+        {"primitive_id_bad_uint.spv", "signed 32-bit",
+         "unsigned PrimitiveId type rejected"},
+        {"primitive_id_bad_store.spv", "read-only",
+         "store to PrimitiveId input rejected"},
+        {"primitive_id_bad_geom.spv", "execution model 3",
+         "geometry stage PrimitiveId rejected"},
+    };
+    for (const Negative& n : kNeg) {
+        aurora::LlvmCompileResult bad =
+            llvm_compile(shader(n.file));
+        CHECK(!bad.result.ok, n.label);
+        CHECK(bad.result.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + bad.result.error).c_str());
+    }
+    std::printf("  primitive_id/LLVM: stage_in offset lowering, preserved "
+                "sample layout, 9 negatives rejected\n");
+}
+
 void test_textures() {
     struct Case {
         const char* name;
@@ -7717,6 +7800,7 @@ int main() {
     test_glsl_ops();
     test_glsl_vector_ops();
     test_glsl_vec_index();
+    test_primitive_id();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

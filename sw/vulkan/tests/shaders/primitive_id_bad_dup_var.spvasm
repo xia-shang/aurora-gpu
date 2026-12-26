@@ -1,0 +1,31 @@
+; Negative SPIR-V: two separate Fragment PrimitiveId input variables.
+               OpCapability Shader
+               OpCapability Geometry
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %pid_a %pid_b %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %pid_a BuiltIn PrimitiveId
+               OpDecorate %pid_a Flat
+               OpDecorate %pid_b BuiltIn PrimitiveId
+               OpDecorate %pid_b Flat
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+         %int = OpTypeInt 32 1
+%_ptr_Input_int = OpTypePointer Input %int
+%_ptr_Output_v4float = OpTypePointer Output %v4float
+      %pid_a = OpVariable %_ptr_Input_int Input
+      %pid_b = OpVariable %_ptr_Input_int Input
+        %out = OpVariable %_ptr_Output_v4float Output
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+     %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+         %va = OpLoad %int %pid_a
+         %vb = OpLoad %int %pid_b
+               OpStore %out %color
+               OpReturn
+               OpFunctionEnd

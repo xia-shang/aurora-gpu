@@ -276,6 +276,16 @@ struct GraphicsInfo {
     bool uses_sample_id = false;
     bool uses_sample_position = false;
     bool uses_sample_mask_in = false;
+    // Bounded fragment BuiltIn PrimitiveId (gl_PrimitiveID, signed 32-bit
+    // scalar input).  When present, the fragment input record ends with a
+    // 16-byte block at `primitive_id_offset`, after any sample-builtins block:
+    //   +0 i32 primitive id (0-based input primitive ordinal; reset to zero
+    //      for every instance of a draw and unaffected by primitive restart),
+    //   +4..+15 zero padding.
+    // `primitive_id_offset` is zero when the block is absent, so shaders that
+    // do not read gl_PrimitiveID keep their existing input stride.
+    bool has_primitive_id = false;
+    uint32_t primitive_id_offset = 0;
     // Fragment shader writes gl_SampleMask. The fragment output record then
     // carries a 32-bit sample mask word at `sample_mask_offset` in its own
     // 16-byte output slot (like the discard status word).

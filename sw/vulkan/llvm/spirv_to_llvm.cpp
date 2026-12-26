@@ -321,6 +321,7 @@ enum SpvDecoration : uint32_t {
 enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
     BuiltInPointSize = 1,
+    BuiltInPrimitiveId = 7,
     BuiltInLayer = 9,
     BuiltInViewportIndex = 10,
     BuiltInFragCoord = 15,
@@ -798,6 +799,9 @@ public:
             r.graphics.uses_sample_id = uses_sample_id_;
             r.graphics.uses_sample_position = uses_sample_position_;
             r.graphics.uses_sample_mask_in = uses_sample_mask_in_;
+            r.graphics.has_primitive_id = uses_primitive_id_;
+            r.graphics.primitive_id_offset =
+                uses_primitive_id_ ? primitive_id_offset_ : 0u;
             r.graphics.has_sample_mask = has_sample_mask_;
             r.graphics.sample_mask_offset = sample_mask_offset_;
             r.graphics.has_position = has_position_;
@@ -1102,8 +1106,17 @@ private:
                     if (!cur_fn_)
                         return fail(error, "function variable outside a "
                                            "function");
+                    if (cur_fn_->vars.count(a[1]) ||
+                        variables_.count(a[1]))
+                        return fail(error,
+                                    "duplicate OpVariable result id " +
+                                        std::to_string(a[1]));
                     cur_fn_->vars[a[1]] = v;
                 } else {
+                    if (variables_.count(a[1]))
+                        return fail(error,
+                                    "duplicate OpVariable result id " +
+                                        std::to_string(a[1]));
                     variables_[a[1]] = v;
                 }
                 return true;
@@ -1576,9 +1589,16 @@ private:
             const uint32_t dec = a[2];
             if (dec == DecOffset && a.size() >= 4)
                 decorations_[target].member_offsets[member] = a[3];
-            else if (dec == DecBuiltIn && a.size() >= 4)
+            else if (dec == DecBuiltIn) {
+                if (a.size() < 4)
+                    return fail(error, "malformed BuiltIn member decoration");
+                if (decorations_[target].member_builtins.count(member))
+                    return fail(error,
+                                "duplicate BuiltIn decoration on member " +
+                                    std::to_string(member) + " of SPIR-V id " +
+                                    std::to_string(target));
                 decorations_[target].member_builtins[member] = a[3];
-            else if (dec == DecMatrixStride && a.size() >= 4)
+            } else if (dec == DecMatrixStride && a.size() >= 4)
                 decorations_[target].member_matrix_strides[member] = a[3];
             else if (dec == DecRowMajor)
                 decorations_[target].member_row_major.insert(member);
@@ -1598,8 +1618,14 @@ private:
                 d.matrix_stride = a.size() >= 3 ? a[2] : 0;
                 break;
             case DecBuiltIn:
+                if (a.size() < 3)
+                    return fail(error, "malformed BuiltIn decoration");
+                if (d.has_builtin)
+                    return fail(error,
+                                "duplicate BuiltIn decoration on SPIR-V id " +
+                                    std::to_string(target));
                 d.has_builtin = true;
-                d.builtin = a.size() >= 3 ? a[2] : 0;
+                d.builtin = a[2];
                 break;
             case DecLocation:
                 d.has_location = true;
@@ -2286,6 +2312,30 @@ private:
             }
         }
         graphics_ = exec_model_ != ExecutionModelGLCompute;
+        // BuiltIn PrimitiveId is a standalone fragment-stage Input variable.
+        // Reject malformed declarations (non-variable targets, output/other
+        // storage classes, struct members) before per-variable preparation.
+        for (const auto& kv : decorations_) {
+            const Decoration& d = kv.second;
+            if (d.has_builtin && d.builtin == BuiltInPrimitiveId) {
+                auto vit = variables_.find(kv.first);
+                if (vit == variables_.end())
+                    return fail(error,
+                                "PrimitiveId BuiltIn decoration must target an "
+                                "Input variable");
+                if (vit->second.storage != StorageInput)
+                    return fail(error,
+                                "PrimitiveId must be an Input variable "
+                                "(only the fragment shader input is "
+                                "supported)");
+            }
+            for (const auto& mb : d.member_builtins) {
+                if (mb.second == BuiltInPrimitiveId)
+                    return fail(error,
+                                "PrimitiveId must be a standalone Input "
+                                "variable, not a struct member");
+            }
+        }
         // Resolve OpTypeArray lengths first (needed by size_bytes).
         for (const auto& kv : types_) {
             if (kv.second.kind != Type::Array) continue;
@@ -3514,6 +3564,35 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInPrimitiveId) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "PrimitiveId is a fragment-stage builtin "
+                                "(vertex, compute and pre-rasterization "
+                                "stages are unsupported)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
+                    !pt->is_signed)
+                    return fail(error,
+                                "PrimitiveId must be a signed 32-bit scalar "
+                                "integer");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                "PrimitiveId must not carry a Location/Index "
+                                "decoration (a builtin cannot alias a "
+                                "location)");
+                if (dec->has_noperspective || dec->has_centroid ||
+                    dec->has_sample)
+                    return fail(error,
+                                "PrimitiveId must not carry an unsupported "
+                                "interpolation qualifier");
+                if (uses_primitive_id_)
+                    return fail(error,
+                                "multiple fragment PrimitiveId declarations "
+                                "are not supported");
+                input_builtins_[id] = builtin;
+                uses_primitive_id_ = true;
+                return true;
+            }
             if (builtin == BuiltInViewIndex) {
                 // Core Vulkan 1.1 multiview (SPV_KHR_multiview promoted):
                 // ViewIndex is a 32-bit scalar input in pre-rasterization and
@@ -3872,13 +3951,20 @@ private:
             deriv_base_ = 32 + 16 * locs;
             const uint32_t after_inputs =
                 deriv_base_ + (has_derivatives_ ? 32 * locs : 0);
+            uint32_t builtin_cursor = after_inputs;
             if (has_sample_builtins_) {
-                sample_builtins_offset_ = after_inputs;
-                graphics_in_stride_ = after_inputs + 16;
+                sample_builtins_offset_ = builtin_cursor;
+                builtin_cursor += 16;
             } else {
                 sample_builtins_offset_ = 0;
-                graphics_in_stride_ = after_inputs;
             }
+            if (uses_primitive_id_) {
+                primitive_id_offset_ = builtin_cursor;
+                builtin_cursor += 16;
+            } else {
+                primitive_id_offset_ = 0;
+            }
+            graphics_in_stride_ = builtin_cursor;
             // Colour outputs occupy 16*location; a shader with outputs at
             // locations 0..N-1 uses 16*N bytes.  The discard status word is
             // placed after the last colour slot so it can never alias a
@@ -7326,6 +7412,24 @@ private:
                     return true;
                 }
                 return fail(error, "subgroup mask builtin must load as uvec4");
+            }
+            if (p.builtin == BuiltInPrimitiveId) {
+                if (rt->kind != Type::Int || rt->width != 32 ||
+                    !rt->is_signed)
+                    return fail(error,
+                                "PrimitiveId must load as a signed 32-bit "
+                                "integer");
+                if (p.component != 0)
+                    return fail(error, "PrimitiveId is a scalar builtin");
+                const std::string sp = tmp_expr(
+                    "call ptr @aurora.stage_in(i32 " +
+                    std::to_string(primitive_id_offset_) + ")");
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = tmp_expr("load i32, ptr " + sp + ", align 4");
+                values_[result_id] = e;
+                return true;
             }
             if (p.builtin == BuiltInSampleId) {
                 if (rt->kind != Type::Int || rt->width != 32)
@@ -15251,6 +15355,7 @@ private:
     bool uses_sample_id_ = false;
     bool uses_sample_position_ = false;
     bool uses_sample_mask_in_ = false;
+    bool uses_primitive_id_ = false;
     bool has_sample_mask_ = false;
     bool has_frag_depth_ = false;
     bool early_fragment_tests_ = false;
@@ -15260,6 +15365,7 @@ private:
     bool has_cache_policy_ = false;
     uint32_t cache_policy_ = 0;
     uint32_t sample_builtins_offset_ = 0;
+    uint32_t primitive_id_offset_ = 0;
     uint32_t sample_mask_offset_ = 0;
     uint32_t frag_depth_offset_ = 0;
     uint32_t deriv_base_ = 0;

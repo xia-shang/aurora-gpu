@@ -503,6 +503,25 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/provoking.${ext}.spv")
 endforeach()
 
+# Core fragment BuiltIn PrimitiveId shaders: layout/metadata, instanced vertex
+# shift and the RGBA8 byte-encoded primitive id fragment probe.
+foreach(spec "primitive_id.vert:primitive_id_vert:vertex" "primitive_id_instanced.vert:primitive_id_instanced_vert:vertex" "primitive_id.frag:primitive_id_frag:fragment" "primitive_id_layout.frag:primitive_id_layout_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+
 # Core rasterization/ROP feature slice shaders.
 foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_frag:fragment" "core_pointsize.vert:core_pointsize_vert:vertex" "core_dual.frag:core_dual_frag:fragment")
   string(REPLACE ":" ";" parts "${spec}")
@@ -1151,6 +1170,29 @@ foreach(shader spec_bad uniform_write uniform_no_block rowmajor_bad_member rowma
   endif()
 endforeach()
 
+# Core BuiltIn PrimitiveId negative SPIR-V matrix (vertex/compute/geometry
+# stages, fragment output, duplicate/alias/type/store declarations).
+foreach(shader primitive_id_bad_vert primitive_id_bad_compute
+               primitive_id_bad_frag_out primitive_id_bad_dup_var
+               primitive_id_bad_dup_deco primitive_id_bad_alias
+               primitive_id_bad_uint primitive_id_bad_store
+               primitive_id_bad_geom)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (negative PrimitiveId)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+endforeach()
+
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
   COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
@@ -1279,7 +1321,14 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_texel_buffer_storage_bad_format
   shader_viewport_index_vert shader_viewport_index_ext_vert
   shader_viewport_index_pointsize_vert shader_viewport_index_frag_in
-  shader_vp_index_frag_out shader_vp_index_unwritten_vert)
+  shader_vp_index_frag_out shader_vp_index_unwritten_vert
+  shader_primitive_id_vert shader_primitive_id_instanced_vert
+  shader_primitive_id_frag shader_primitive_id_layout_frag
+  shader_primitive_id_bad_vert shader_primitive_id_bad_compute
+  shader_primitive_id_bad_frag_out shader_primitive_id_bad_dup_var
+  shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
+  shader_primitive_id_bad_uint shader_primitive_id_bad_store
+  shader_primitive_id_bad_geom)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1368,7 +1417,13 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_gfx_storage_vert shader_gfx_storage_frag
   shader_gfx_early_vert shader_gfx_early_frag
   shader_gfx_early_discard_frag shader_gfx_late_frag
-  shader_gfx_bad_early_vert shader_gfx_bad_depth_modes)
+  shader_gfx_bad_early_vert shader_gfx_bad_depth_modes
+  shader_primitive_id_frag shader_primitive_id_layout_frag
+  shader_primitive_id_bad_vert shader_primitive_id_bad_compute
+  shader_primitive_id_bad_frag_out shader_primitive_id_bad_dup_var
+  shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
+  shader_primitive_id_bad_uint shader_primitive_id_bad_store
+  shader_primitive_id_bad_geom)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -1890,6 +1945,24 @@ target_compile_definitions(test_provoking_vertex PRIVATE
 add_dependencies(test_provoking_vertex shader_provoking_vert
   shader_provoking_frag)
 add_test(NAME provoking_vertex_host COMMAND test_provoking_vertex)
+
+# Core fragment BuiltIn PrimitiveId (gl_PrimitiveID) host contract, positive
+# draws across topologies/instancing/primitive restart/polygon modes/draw reset
+# and loud negative compiler/pipeline matrix.
+add_executable(test_primitive_id tests/test_primitive_id.cpp)
+target_include_directories(test_primitive_id PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_primitive_id PRIVATE vulkan_aurora)
+target_compile_definitions(test_primitive_id PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_primitive_id shader_primitive_id_vert
+  shader_primitive_id_instanced_vert shader_primitive_id_frag
+  shader_primitive_id_bad_vert shader_primitive_id_bad_compute
+  shader_primitive_id_bad_frag_out shader_primitive_id_bad_dup_var
+  shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
+  shader_primitive_id_bad_uint shader_primitive_id_bad_store
+  shader_primitive_id_bad_geom)
+add_test(NAME primitive_id_host COMMAND test_primitive_id)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
@@ -2521,6 +2594,20 @@ add_test(NAME provoking_vertex_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/provoking_vertex_rtl")
 set_tests_properties(provoking_vertex_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# Core fragment BuiltIn PrimitiveId RefBackend-vs-RTL differential (gl_PrimitiveID
+# encoded as exact RGBA8 bytes across topologies, points/lines, polygon modes,
+# instancing reset, primitive restart and draw reset; byte-exact dumps and real
+# draw/raster/shade/ROP evidence).
+add_test(NAME primitive_id_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_primitive_id_rtl.py"
+          "$<TARGET_FILE:test_primitive_id>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/primitive_id_rtl")
+set_tests_properties(primitive_id_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
