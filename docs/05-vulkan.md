@@ -1405,6 +1405,8 @@ or RTL ABI is added.
 
 **Vulkan 1.1 core API / maintenance breadth.** Bounded Vulkan 1.1 core API surface is implemented (`docs/06` §69): single-device-group enumeration and validation, device-group submit/bind/memory queries and KHR aliases, bind-memory2/get-memory-requirements2 families, `vkTrimCommandPool`, descriptor-set-layout support and sparse-image-format-properties2; maintenance1 negative/zero viewport height and ALL_CLIP_PLANES point clipping on host+RTL, maintenance2 view-usage/input-attachment checks, and maintenance3 limits. Multi-device groups, split image bindings and non-zero `vkCmdDispatchBase` base groups remain loud bounded gaps.
 
+**StorageInputOutput16 and YCbCr.** Bounded Vulkan 1.1 `storageInputOutput16` graphics stage I/O (`docs/06` §70; packed f16/i16/u16 vertex-output/fragment-input varyings on host+RTL with integer-expanded f16 conversion) and bounded `VK_KHR_sampler_ycbcr_conversion` (`docs/06` §71; 2-plane 420/422 formats, conversion objects, RGB/BT.601/709/2020 fixed-point sampling on host+RTL TMU) are implemented; unsupported combinations reject loudly.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
