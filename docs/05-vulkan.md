@@ -1358,8 +1358,10 @@ The commands `vkCmdSetViewport`, `vkCmdSetScissor`, `vkCmdSetLineWidth`,
 arguments and store the latest value in the command buffer.  Bounded rules:
 viewport/scissor/count forms accept exactly one entry at index 0; line width
 is `[1,8]` on the advertised 1/16-pixel grid; depth bounds require finite
-`0 <= min <= max <= 1`; depth bias is constant-only (finite constant factor
-in int32 raw units, slopeFactor 0, clamp 0); stencil face masks must be
+`0 <= min <= max <= 1`; depth bias supports finite constant and slope
+factors with non-negative clamp (non-zero clamp requires the `depthBiasClamp`
+feature; non-zero slope is bounded to triangle topologies and rejects on
+point/line or S8 stencil-only); stencil face masks must be
 `FRONT_AND_BACK` (one shared front/back ROP state), ops/compare op are validated
 and masks/reference are 8-bit-effective; dynamic topology accepts only the ten
 list/strip/fan/point/line/adjacency topologies (patch list stays loudly
@@ -1378,6 +1380,19 @@ op/compare outside the enums are rejected loudly.  Both host `execute_draw`
 and RTL `execute_rtl_draw` consume the recorded snapshot so command-buffer
 state changes after a draw do not retroactively alter it.  No new MMIO, ISA,
 or RTL ABI is added.
+
+**Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
+and `depthBiasClamp`) is implemented on host RefBackend and default RTL
+SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
+framebuffer space is applied per fragment as `m*slopeFactor + constantFactor`
+with clamp before depth bounds/test/write and `gl_FragCoord.z`/`gl_FragDepth`.
+The RTL Rasterizer computes a Q8.24 raw24 slope per triangle from original
+vertices and emits it only when the new `biasSlope` (`RASTER_INTERP[12]`) bit
+is set (no new MMIO registers); ICD staging applies combined constant+slope
+clamp, keeping early-Z/Hi-Z and late ROP consistent without ROP port/ABI or
+cycle change. Static and dynamic state, D24/D24S8/D32/D32S8/D16/X8 and
+early-Z/Hi-Z paths are covered; non-zero slope on point/line topologies and S8
+stencil-only depth bias reject loudly.
 
 **Texel buffers.** Bounded core `VkBufferView` + `VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER`/`STORAGE_TEXEL_BUFFER` support is implemented on host RefBackend and RTL SimBackend (`docs/06` §47). Uniform fetch (`samplerBuffer`/`usamplerBuffer`/`isamplerBuffer` + `OpImageFetch`) covers R32_SFLOAT/UINT/SINT; storage read/write (`imageBuffer` + `OpImageRead`/`OpImageWrite`) covers R32_SFLOAT/UINT/SINT, RGBA8_UNORM and RGBA16F, with `OpImageTexelPointer` R32_UINT/SINT atomics. Format queries advertise `bufferFeatures` uniformly; SPIR-V `OpTypeImage Dim=Buffer` lowers to the existing storage-image descriptor table and guarded `LDG`/`STG`/`ATOM` path with no RTL/MMIO/ISA/backend change. Unsupported formats/usages/operations reject loudly; out-of-range/null R32 fetches return the shared zero-word expansion and writes/atomics are discarded safely.
 
