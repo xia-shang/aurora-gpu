@@ -73,7 +73,7 @@ constexpr uint32_t kMaxInlineUniformTotalSize =
 // at most this many total descriptors across all bindings; pushed descriptors
 // are snapshotted into the command buffer at record time and use the same
 // constant-bank descriptor table as ordinary descriptor sets.
-constexpr uint32_t kMaxPushDescriptors = 16;
+constexpr uint32_t kMaxPushDescriptors = 32;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 // Vulkan's VkPhysicalDeviceMaintenance4Properties::maxBufferSize has a 1 GiB
@@ -18304,6 +18304,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    const bool core_vk12 =
+        reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
+            ->instance_api_version >= VK_API_VERSION_1_2;
     bool robust_requested = false;
     bool robust_buffer_access2_requested = false;
     bool robust_image_access_requested = false;
@@ -18549,10 +18552,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
                                         "VK_KHR_imageless_framebuffer") == 0)
                             ext_enabled = true;
-                    if (!ext_enabled) {
+                    if (!ext_enabled && !core_vk12) {
                         ICD_ERROR("vkCreateDevice: imagelessFramebuffer "
-                                  "requires the VK_KHR_imageless_framebuffer "
-                                  "extension to be enabled");
+                                  "requires Vulkan 1.2 or the "
+                                  "VK_KHR_imageless_framebuffer extension to "
+                                  "be enabled");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                     imageless_framebuffer_requested = true;
@@ -18851,10 +18855,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
                                         "VK_KHR_imageless_framebuffer") == 0)
                             ext_enabled = true;
-                    if (!ext_enabled) {
+                    if (!ext_enabled && !core_vk12) {
                         ICD_ERROR("vkCreateDevice: imagelessFramebuffer "
-                                  "requires the VK_KHR_imageless_framebuffer "
-                                  "extension to be enabled");
+                                  "requires Vulkan 1.2 or the "
+                                  "VK_KHR_imageless_framebuffer extension to "
+                                  "be enabled");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                     imageless_framebuffer_requested = true;
@@ -19377,6 +19382,13 @@ extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     const bool valid = valid_device(device);
     PFN_vkVoidFunction fn = valid ? lookup_device(pName) : nullptr;
+    if (fn && valid && pName &&
+        (std::strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0 ||
+         std::strcmp(pName, "vkCmdPushDescriptorSetWithTemplateKHR") == 0)) {
+        const VkDevice_T* d = reinterpret_cast<const VkDevice_T*>(device);
+        if (!d->enabled_extensions.count("VK_KHR_push_descriptor"))
+            fn = nullptr;
+    }
     if (std::getenv("AURORA_ICD_TRACE") &&
         pName && std::strcmp(pName, "vkCreateBuffer") == 0)
         std::fprintf(stderr,
@@ -22647,11 +22659,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
     if (imageless &&
         (!dev->imageless_framebuffer ||
-         !dev->enabled_extensions.count("VK_KHR_imageless_framebuffer"))) {
+         (!dev->enabled_extensions.count("VK_KHR_imageless_framebuffer") &&
+          dev->instance_api_version < VK_API_VERSION_1_2))) {
         ICD_ERROR("vkCreateFramebuffer: VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT "
-                  "requires the imagelessFramebuffer feature and the "
-                  "VK_KHR_imageless_framebuffer extension to be enabled at "
-                  "device creation");
+                  "requires the imagelessFramebuffer feature and Vulkan 1.2 "
+                  "or the VK_KHR_imageless_framebuffer extension at device "
+                  "creation");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkFramebufferAttachmentsCreateInfo* attachments_ci = nullptr;
@@ -31877,9 +31890,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         ICD_ERROR("vkCmdBeginRenderPass: invalid render pass or framebuffer");
         return;
     }
-    if (fb->render_pass != rp) {
-        ICD_ERROR("vkCmdBeginRenderPass: the framebuffer was not created for "
-                  "this render pass");
+    if (!render_passes_compatible(fb->render_pass, rp)) {
+        ICD_ERROR("vkCmdBeginRenderPass: the framebuffer render pass is not "
+                  "compatible with this render pass");
         return;
     }
     if (commandBuffer->active_render_pass ||

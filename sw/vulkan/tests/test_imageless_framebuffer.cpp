@@ -749,21 +749,21 @@ bool test_contract() {
 
 bool test_device_gating() {
     VkDevice d = VK_NULL_HANDLE;
-    // Feature request without the extension is refused loudly.
-    EXPECT(probe_device(false, true, true, false, false, &d) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT &&
-               d == VK_NULL_HANDLE,
-           "standalone imagelessFramebuffer without extension rejected");
+    // Promoted core Vulkan 1.2 feature works without the extension name on a
+    // 1.2+ instance.
+    EXPECT(probe_device(false, true, true, false, false, &d) == VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "standalone imagelessFramebuffer without extension accepted on 1.2+");
+    if (d) vkDestroyDevice(d, nullptr);
     d = VK_NULL_HANDLE;
-    EXPECT(probe_device(false, true, true, true, false, &d) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT &&
-               d == VK_NULL_HANDLE,
-           "Features2 imagelessFramebuffer without extension rejected");
+    EXPECT(probe_device(false, true, true, true, false, &d) == VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "Features2 imagelessFramebuffer without extension accepted on 1.2+");
+    if (d) vkDestroyDevice(d, nullptr);
     d = VK_NULL_HANDLE;
-    EXPECT(probe_device(false, false, true, false, true, &d) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT &&
-               d == VK_NULL_HANDLE,
-           "Vulkan 1.2 imagelessFramebuffer without extension rejected");
+    EXPECT(probe_device(false, false, true, false, true, &d) == VK_SUCCESS &&
+               d != VK_NULL_HANDLE,
+           "Vulkan 1.2 imagelessFramebuffer without extension accepted");
 
     // Extension-only and feature-false devices are valid but feature-off.
     for (int mode = 0; mode < 4; ++mode) {

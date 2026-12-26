@@ -467,8 +467,8 @@ void test_extension_and_layout_contract() {
     props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     props2.pNext = &push_props;
     vkGetPhysicalDeviceProperties2(ctx.phys, &props2);
-    EXPECT(push_props.maxPushDescriptors == 16,
-           "maxPushDescriptors reports the truthful bounded value 16");
+    EXPECT(push_props.maxPushDescriptors == 32,
+           "maxPushDescriptors reports the truthful bounded value 32");
     std::printf("  push descriptors: extension specVersion %u, "
                 "maxPushDescriptors=%u\n",
                 spec_version, push_props.maxPushDescriptors);
@@ -479,7 +479,7 @@ void test_extension_and_layout_contract() {
 
     // Layout support query and exact maxPushDescriptors / overflow.
     {
-        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16,
+        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32,
                          VK_SHADER_STAGE_COMPUTE_BIT);
         VkDescriptorSetLayoutSupport support{};
         support.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT;
@@ -493,7 +493,7 @@ void test_extension_and_layout_contract() {
                "push layout at maxPushDescriptors is supported");
     }
     {
-        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16,
+        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32,
                          VK_SHADER_STAGE_COMPUTE_BIT);
         VK_CHECK(create_descriptor_layout(ctx.device, {b}, push_flag, &sl));
         EXPECT(sl != VK_NULL_HANDLE, "maxPushDescriptors layout accepted");
@@ -501,7 +501,7 @@ void test_extension_and_layout_contract() {
         sl = VK_NULL_HANDLE;
     }
     {
-        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17,
+        auto b = binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 33,
                          VK_SHADER_STAGE_COMPUTE_BIT);
         EXPECT(create_descriptor_layout(ctx.device, {b}, push_flag, &sl) !=
                    VK_SUCCESS,
@@ -511,9 +511,9 @@ void test_extension_and_layout_contract() {
     }
     {
         std::vector<VkDescriptorSetLayoutBinding> bs = {
-            binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8,
+            binding(0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 16,
                     VK_SHADER_STAGE_COMPUTE_BIT),
-            binding(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 9,
+            binding(1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 17,
                     VK_SHADER_STAGE_COMPUTE_BIT)};
         EXPECT(create_descriptor_layout(ctx.device, bs, push_flag, &sl) !=
                    VK_SUCCESS,
