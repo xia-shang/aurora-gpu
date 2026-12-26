@@ -1650,16 +1650,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
     const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
     const bool volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
-    const uint32_t wrap_w =
+    const uint32_t wrap_w_raw =
         (flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
         abi::TEXTURE_ADDRESS_W_MASK;
+    // Volume descriptor W MIRROR_CLAMP_TO_EDGE uses FLAGS bits 31:29 = 110;
+    // bit 31 is otherwise the ASTC HDR-profile selector (invalid on volumes).
+    const bool w_mirror_clamp =
+        volume && (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 &&
+        wrap_w_raw == abi::TEXTURE_ADDRESS_MIRROR;
+    const uint32_t wrap_w =
+        w_mirror_clamp ? abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE
+                       : wrap_w_raw;
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
     const bool astc_fmt = tex::is_astc_format(format);
     const bool astc_hdr_f16 = tex::is_astc_hdr_f16_format(format);
     const bool astc_any = astc_fmt || astc_hdr_f16;
     const bool astc_hdr_profile =
-        (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0;
+        (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 && !w_mirror_clamp;
     const bool compressed = tex::is_bc_format(format) || astc_any;
     const bool depth_fmt =
         format >= abi::TEXTURE_FORMAT_R8_UNORM &&
@@ -1700,10 +1708,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             ? ((width + block_w - 1) / block_w) * block_bytes
             : width * bpp;
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
-        row_pitch < row_bytes || filter > 1 || wrap_u > 3 || wrap_v > 3) {
+        row_pitch < row_bytes || filter > 1 || wrap_u > 4 || wrap_v > 4) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX descriptor is invalid (1..4096, filter 0/1, "
-                     "wrap 0..3, rowPitch >= the row size)");
+                     "wrap 0..4, rowPitch >= the row size)");
+    }
+    if (volume && (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 &&
+        !w_mirror_clamp) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX volume W bit31 combination is reserved unless the "
+                     "W field is 2 (MIRROR_CLAMP_TO_EDGE)");
     }
     if (format > abi::TEXTURE_FORMAT_MAX ||
         (format >= 60u && format <= 63u)) {
@@ -1883,8 +1897,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint32_t bad_flags =
             abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR |
             abi::TEXTURE_FLAG_COMPARE | abi::TEXTURE_FLAG_ARRAYED |
-            abi::TEXTURE_FLAG_CUBE | abi::TEXTURE_FLAG_ASTC_HDR;
-        if (filter != 0 || (flags & bad_flags) != 0 ||
+            abi::TEXTURE_FLAG_CUBE;
+        if (filter != 0 || (flags & bad_flags) != 0 || astc_hdr_profile ||
             (mip_count_raw > 1) || op == aisa::tex::TXL ||
             aniso_code != 0 || (!volume && layer_count_raw != 0)) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -2001,6 +2015,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float f = x - std::floor(x);
             const int64_t period = static_cast<int64_t>(std::floor(x));
             return (period & 1) ? 1.0f - f : f;
+        }
+        if (mode == abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE) {
+            const float a = std::fabs(x);
+            if (a > 1.0f) return 1.0f;
+            return a;
         }
         if (x < 0.0f) return 0.0f;
         if (x > 1.0f) return 1.0f;
@@ -2121,7 +2140,14 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return f;
     };
     auto q16_coord = [](float x, uint32_t mode) -> uint32_t {
-        if (std::isnan(x) || std::isinf(x)) return 0;
+        if (std::isnan(x)) return 0;
+        if (mode == abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE) {
+            const double a = std::fabs(static_cast<double>(x));
+            if (a <= 0.0) return 0;
+            if (!(a < 1.0)) return 1u << 16;  // includes +inf
+            return static_cast<uint32_t>(std::floor(a * 65536.0));
+        }
+        if (std::isinf(x)) return 0;
         if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
             const double f = static_cast<double>(x) -
                              std::floor(static_cast<double>(x));
@@ -2699,7 +2725,13 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float v = wrap_coord(raw_v, wrap_v);
             const bool exact = compare || aniso > 1 || arrayed || cube ||
                                volume || grad_op || integer_fmt ||
-                               reduction != 0;
+                               reduction != 0 ||
+                               wrap_u ==
+                                   abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE ||
+                               wrap_v ==
+                                   abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE ||
+                               wrap_w ==
+                                   abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE;
             const uint32_t qu = cube ? cube_coord.s_q16
                                      : q16_coord(raw_u, wrap_u);
             const uint32_t qv = cube ? cube_coord.t_q16

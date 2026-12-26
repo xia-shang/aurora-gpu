@@ -398,6 +398,10 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
     arrayed = bool((flags >> 7) & 1)
     cube = bool((flags >> 27) & 1)
     volume = bool((flags >> 28) & 1)
+    raw_wrap_w = (flags >> 29) & 3
+    mirror_clamp_w = (volume and bool((flags >> 31) & 1) and
+                      raw_wrap_w == 2)
+    wrap_w = 4 if mirror_clamp_w else raw_wrap_w
     compressed = (4 <= fmt <= 11) or (16 <= fmt <= 59)
     if width == 0 or height == 0 or width > 4096 or height > 4096:
         return False, "dimensions", {}
@@ -406,7 +410,7 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
         # Conservative; exact rowBytes checked below for RGBA8.
         if fmt in (0, 1, 2, 3) and pitch < width * 4:
             return False, "rowBytes", {}
-    if filt > 1 or wu > 3 or wv > 3 or fmt > FORMAT_MAX:
+    if filt > 1 or wu > 4 or wv > 4 or fmt > FORMAT_MAX:
         return False, "field-range", {}
     if (mip_word & 0xFFFF) > 13 or mips < 1:
         return False, "mips", {}
@@ -414,6 +418,8 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
         return False, "mipStride", {}
     if (not volume) and (((flags >> 28) & 0x7) != 0):
         return False, "reserved-flags", {}
+    if volume and ((flags >> 31) & 1) and not mirror_clamp_w:
+        return False, "reserved-w-mode", {}
     compare_flag = bool((flags >> 6) & 1)
     reduction = 0 if compare_flag else ((flags >> 16) & 0x3)
     if (not compare_flag) and (((flags >> 18) & 1) != 0 or reduction == 3):
@@ -446,7 +452,8 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
         "mips": mips, "mip_stride": mip_stride, "flags": flags,
         "reduction": reduction,
         "layer_count": layer_count, "arrayed": arrayed, "cube": cube,
-        "volume": volume, "compressed": compressed, "translate": translate,
+        "volume": volume, "wrap_w": wrap_w, "compressed": compressed,
+        "translate": translate,
         "root_ppn": root_ppn, "asid": asid, "vmid": vmid,
         "satp": make_satp(root_ppn << 12, asid) if translate else 0,
     }
@@ -490,6 +497,9 @@ def coord_q16(bits: int, wrap: int) -> int:
         return _q16_frac(bits)
     if wrap == 2:
         return _q16_mirror(bits)
+    if wrap == 4:
+        # MIRROR_CLAMP_TO_EDGE: mirror once about zero (|x|), then clamp.
+        return _q16_clamped(bits & 0x7FFFFFFF)
     return _q16_clamped(bits)
 
 

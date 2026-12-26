@@ -75,7 +75,10 @@ struct Ctx {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
 
-    bool init(bool expect_empty = true, bool sampler_filter_minmax = false) {
+    bool init(bool expect_empty = true, bool sampler_filter_minmax = false,
+              bool sampler_mirror_clamp = false,
+              bool mirror_clamp_ext = false,
+              bool v12_struct_always = false) {
         EXPECT(!expect_empty || aurora_icd_live_objects() == 0,
                "ICD starts with live objects");
         VkApplicationInfo app{};
@@ -98,11 +101,20 @@ struct Ctx {
         v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         v12.samplerFilterMinmax =
             sampler_filter_minmax ? VK_TRUE : VK_FALSE;
+        v12.samplerMirrorClampToEdge =
+            sampler_mirror_clamp ? VK_TRUE : VK_FALSE;
+        const bool use_v12 = sampler_filter_minmax || sampler_mirror_clamp ||
+                             v12_struct_always;
+        const char* ext_name = "VK_KHR_sampler_mirror_clamp_to_edge";
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        if (sampler_filter_minmax) dci.pNext = &v12;
+        if (mirror_clamp_ext) {
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = &ext_name;
+        }
+        if (use_v12) dci.pNext = &v12;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -4546,6 +4558,905 @@ bool test_filter_minmax(Ctx& ctx, const char* out_path) {
     destroy_int_pipeline(ctx, &pmip);
     destroy_int_pipeline(ctx, &p2d);
     destroy_buffer(ctx, out_buf, out_mem);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// VK_KHR_sampler_mirror_clamp_to_edge / core samplerMirrorClampToEdge.
+//
+// MIRROR_CLAMP_TO_EDGE folds a normalized coordinate as clamp01(|x|): mirror
+// negative coordinates once about zero, then clamp both directions to the
+// edge.  The CPU reference below implements that fixed-point contract plus
+// the shared TEX/TLD/TXL/TEX.GRAD bilinear/mip/cube/volume/compare rules.
+// Its 64-lane compute probes are byte-for-byte dumped to
+// AURORA_VK_MIRROR_CLAMP_OUT for a RefBackend-vs-RTL differential.
+// ---------------------------------------------------------------------------
+uint32_t mc_q16_clamped_mag(uint32_t bits) {
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t frac = bits & 0x7fffffu;
+    if (exp == 0xffu && frac != 0) return 0;  // NaN
+    if (exp == 0xffu || bits > 0x3f800000u) return 1u << 16;
+    float x = 0.0f;
+    std::memcpy(&x, &bits, 4);
+    return static_cast<uint32_t>(
+        std::floor(static_cast<double>(x) * 65536.0));
+}
+
+uint32_t mc_warp_q16(uint32_t bits, uint32_t mode) {
+    if (mode == 4)
+        return mc_q16_clamped_mag(bits & 0x7fffffffu);
+    if (mode == 1 || mode == 2) {
+        float x = 0.0f;
+        std::memcpy(&x, &bits, 4);
+        if (std::isnan(x) || std::isinf(x)) return 0;
+        const double f = static_cast<double>(x) -
+                         std::floor(static_cast<double>(x));
+        const uint32_t frac =
+            static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+        if (mode == 1) return frac;
+        const int64_t period = static_cast<int64_t>(
+            std::floor(static_cast<double>(x)));
+        return (period & 1) ? 65536u - frac : frac;
+    }
+    if (bits >> 31) return 0;
+    return mc_q16_clamped_mag(bits & 0x7fffffffu);
+}
+
+bool mc_cmp_int(uint32_t op, uint64_t a, uint64_t b) {
+    switch (op) {
+        case 0: return false;
+        case 1: return a < b;
+        case 2: return a == b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a != b;
+        case 6: return a >= b;
+        case 7: return true;
+        default: return false;
+    }
+}
+
+std::array<uint8_t, 4> mc_tap(
+    const MmRefTex& t, uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
+    uint32_t z, bool compare, uint32_t cmp_op, uint32_t ref_bits) {
+    const uint32_t lw = t.lw(mip), lh = t.lh(mip), ld = t.ld(mip);
+    x = std::min(x, lw - 1);
+    y = std::min(y, lh - 1);
+    if (t.volume) z = std::min(z, ld - 1);
+    if (compare) {
+        const uint32_t raw = t.pixel(layer, mip, x, y, z, 0);
+        const uint32_t rq = mc_warp_q16(ref_bits, 0);
+        const uint32_t refi = (rq * 255u + 32768u) >> 16;
+        const uint8_t b = mc_cmp_int(cmp_op, refi, raw) ? 255u : 0u;
+        return {b, b, b, b};
+    }
+    return {t.pixel(layer, mip, x, y, z, 0), t.pixel(layer, mip, x, y, z, 1),
+            t.pixel(layer, mip, x, y, z, 2), t.pixel(layer, mip, x, y, z, 3)};
+}
+
+std::array<uint8_t, 4> mc_blend4(const std::array<uint8_t, 4>& c00,
+                                 const std::array<uint8_t, 4>& c10,
+                                 const std::array<uint8_t, 4>& c01,
+                                 const std::array<uint8_t, 4>& c11,
+                                 uint32_t tx, uint32_t ty) {
+    std::array<uint8_t, 4> out{};
+    const uint64_t invx = 65536u - tx, invy = 65536u - ty;
+    for (int c = 0; c < 4; ++c) {
+        const int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
+                           static_cast<int64_t>(c10[c]) * tx;
+        const int64_t h1 = static_cast<int64_t>(c01[c]) * invx +
+                           static_cast<int64_t>(c11[c]) * tx;
+        const uint64_t v = static_cast<uint64_t>(h0) * invy +
+                           static_cast<uint64_t>(h1) * ty;
+        out[c] = static_cast<uint8_t>((v + (1ull << 31)) >> 32);
+    }
+    return out;
+}
+
+std::array<uint8_t, 4> mc_sample_level(
+    const MmRefTex& t, uint32_t level, uint32_t layer, uint32_t face,
+    uint32_t qu, uint32_t qv, uint32_t qw, int32_t du, int32_t dv, int32_t dw,
+    bool linear, bool compare, uint32_t cmp_op, uint32_t ref_bits,
+    bool cube) {
+    const uint32_t lw = t.lw(level), lh = t.lh(level), ld = t.ld(level);
+    auto clamp_i = [](int64_t i, uint32_t n) -> uint32_t {
+        if (i < 0) i = 0;
+        if (static_cast<uint64_t>(i) >= n) i = static_cast<int64_t>(n) - 1;
+        return static_cast<uint32_t>(i);
+    };
+    if (t.volume) {
+        const int64_t sx = static_cast<int64_t>(qu) * lw + du;
+        const int64_t sy = static_cast<int64_t>(qv) * lh + dv;
+        const int64_t sz = static_cast<int64_t>(qw) * ld + dw;
+        if (!linear) {
+            const uint32_t x = clamp_i(sx >> 16, lw);
+            const uint32_t y = clamp_i(sy >> 16, lh);
+            const uint32_t z = clamp_i(sz >> 16, ld);
+            return mc_tap(t, layer, level, x, y, z, compare, cmp_op,
+                          ref_bits);
+        }
+        const int64_t fxs = sx - 32768, fys = sy - 32768,
+                      fzs = sz - 32768;
+        const int64_t x0 = fxs >> 16, y0 = fys >> 16, z0 = fzs >> 16;
+        const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+        const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+        const uint32_t tz = static_cast<uint32_t>(fzs) & 0xffffu;
+        const uint32_t ix0 = clamp_i(x0, lw), ix1 = clamp_i(x0 + 1, lw);
+        const uint32_t iy0 = clamp_i(y0, lh), iy1 = clamp_i(y0 + 1, lh);
+        const uint32_t iz0 = clamp_i(z0, ld), iz1 = clamp_i(z0 + 1, ld);
+        auto slice = [&](uint32_t z) {
+            return mc_blend4(
+                mc_tap(t, layer, level, ix0, iy0, z, compare, cmp_op,
+                       ref_bits),
+                mc_tap(t, layer, level, ix1, iy0, z, compare, cmp_op,
+                       ref_bits),
+                mc_tap(t, layer, level, ix0, iy1, z, compare, cmp_op,
+                       ref_bits),
+                mc_tap(t, layer, level, ix1, iy1, z, compare, cmp_op,
+                       ref_bits), tx, ty);
+        };
+        const auto b0 = slice(iz0), b1 = slice(iz1);
+        std::array<uint8_t, 4> out{};
+        for (int c = 0; c < 4; ++c)
+            out[c] = static_cast<uint8_t>(
+                (b0[c] * (65536u - tz) + b1[c] * tz + 32768u) >> 16);
+        return out;
+    }
+    const int64_t sx = static_cast<int64_t>(qu) * lw + du;
+    const int64_t sy = static_cast<int64_t>(qv) * lh + dv;
+    if (!linear) {
+        uint32_t x = clamp_i(sx >> 16, lw);
+        uint32_t y = clamp_i(sy >> 16, lh);
+        uint32_t l = layer;
+        if (cube) {
+            const auto ct = aurora::abi::texture_cube_seamless_tap(
+                face, sx >> 16, sy >> 16, lw);
+            x = ct.x; y = ct.y; l = (layer - (layer % 6u)) + ct.face;
+        }
+        return mc_tap(t, cube ? l : layer, level, x, y, 0, compare, cmp_op,
+                      ref_bits);
+    }
+    const int64_t fxs = sx - 32768, fys = sy - 32768;
+    const int64_t x0 = fxs >> 16, y0 = fys >> 16;
+    const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+    const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+    auto tap = [&](int64_t qx, int64_t qy) {
+        if (cube) {
+            const auto ct = aurora::abi::texture_cube_seamless_tap(
+                face, qx, qy, lw);
+            return mc_tap(t, (layer - (layer % 6u)) + ct.face, level,
+                          ct.x, ct.y, 0, compare, cmp_op, ref_bits);
+        }
+        return mc_tap(t, layer, level, clamp_i(qx, lw), clamp_i(qy, lh), 0,
+                      compare, cmp_op, ref_bits);
+    };
+    return mc_blend4(tap(x0, y0), tap(x0 + 1, y0), tap(x0, y0 + 1),
+                     tap(x0 + 1, y0 + 1), tx, ty);
+}
+
+std::array<uint8_t, 4> mc_sample_mip(
+    const MmRefTex& t, uint32_t layer, uint32_t face, uint32_t qu,
+    uint32_t qv, uint32_t qw, int32_t du, int32_t dv, int32_t dw, float lod,
+    bool linear, bool compare, uint32_t cmp_op, uint32_t ref_bits,
+    bool trilinear, bool cube) {
+    int64_t lq = static_cast<int64_t>(std::floor(static_cast<double>(lod) *
+                                                65536.0));
+    lq = std::min<int64_t>(std::max<int64_t>(lq, 0),
+                           static_cast<int64_t>(t.mips - 1) << 16);
+    if (trilinear && t.mips > 1) {
+        const uint32_t a = static_cast<uint32_t>(lq >> 16);
+        uint32_t w = static_cast<uint32_t>(lq & 0xffff);
+        const uint32_t b = std::min(a + 1, t.mips - 1);
+        if (a == b) w = 0;
+        const auto ca = mc_sample_level(t, a, layer, face, qu, qv, qw, du,
+                                        dv, dw, linear, compare, cmp_op,
+                                        ref_bits, cube);
+        if (w == 0) return ca;
+        const auto cb = mc_sample_level(t, b, layer, face, qu, qv, qw, du,
+                                        dv, dw, linear, compare, cmp_op,
+                                        ref_bits, cube);
+        std::array<uint8_t, 4> out{};
+        for (int c = 0; c < 4; ++c)
+            out[c] = static_cast<uint8_t>(
+                (ca[c] * (65536u - w) + cb[c] * w + 32768u) >> 16);
+        return out;
+    }
+    const uint32_t mip = std::min<uint32_t>(
+        static_cast<uint32_t>((lq + 0x8000) >> 16), t.mips - 1);
+    return mc_sample_level(t, mip, layer, face, qu, qv, qw, du, dv, dw,
+                           linear, compare, cmp_op, ref_bits, cube);
+}
+
+std::array<uint8_t, 4> mc_sample_aniso(const MmRefTex& t, uint32_t qu,
+                                      uint32_t qv, bool linear) {
+    const int32_t da = aurora::abi::texture_scaled_deriv_signed(
+        mm_f32_bits(0.25f), t.w);
+    const int32_t db = aurora::abi::texture_scaled_deriv_signed(
+        mm_f32_bits(0.0f), t.h);
+    const int32_t dc = aurora::abi::texture_scaled_deriv_signed(
+        mm_f32_bits(0.0f), t.w);
+    const int32_t dd = aurora::abi::texture_scaled_deriv_signed(
+        mm_f32_bits(0.03125f), t.h);
+    const auto ep = aurora::abi::texture_aniso_ellipse(da, db, dc, dd, 8);
+    uint32_t sum[4] = {0, 0, 0, 0};
+    for (uint32_t s = 0; s < ep.taps; ++s) {
+        int32_t du = 0, dv = 0;
+        const int32_t off = aurora::abi::texture_aniso_ellipse_offset(
+            ep.taps, s);
+        aurora::abi::texture_aniso_rotate(ep.cos_q16, ep.sin_q16, off, &du,
+                                          &dv);
+        const auto c = mc_sample_level(t, 0, 0, 0, qu, qv, 0, du, dv, 0,
+                                       linear, false, 0, 0, false);
+        for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
+    }
+    std::array<uint8_t, 4> out{};
+    for (int ch = 0; ch < 4; ++ch)
+        out[ch] = static_cast<uint8_t>(
+            (sum[ch] + ep.taps / 2) / ep.taps);
+    return out;
+}
+
+bool test_mirror_clamp(Ctx& ctx, const char* out_path) {
+    bool ok = true;
+    // ---- extension, feature and sampler create validation ---------------
+    {
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      exts.data()));
+        bool found = false;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_sampler_mirror_clamp_to_edge") == 0) {
+                found = true;
+                EXPECT(e.specVersion == 3,
+                       "VK_KHR_sampler_mirror_clamp_to_edge spec version 3");
+            }
+        }
+        EXPECT(found, "VK_KHR_sampler_mirror_clamp_to_edge enumerated");
+        VkPhysicalDeviceVulkan12Features f12{};
+        f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f12;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(f12.samplerMirrorClampToEdge == VK_TRUE,
+               "core samplerMirrorClampToEdge feature advertised");
+        if (found && f12.samplerMirrorClampToEdge == VK_TRUE)
+            std::printf("ok   mirror_clamp extension/feature\n");
+        ok = ok && g_failures == 0;
+    }
+    {
+        auto base_sampler = [](VkSamplerCreateInfo* si) {
+            *si = VkSamplerCreateInfo{};
+            si->sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si->magFilter = si->minFilter = VK_FILTER_NEAREST;
+            si->mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si->addressModeU = si->addressModeV = si->addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        };
+        VkSamplerCreateInfo si{};
+        base_sampler(&si);
+        VkSampler s = VK_NULL_HANDLE;
+        si.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) == VK_SUCCESS,
+               "feature-enabled mirror clamp U/V/W accepted");
+        if (s) vkDestroySampler(ctx.device, s, nullptr);
+        s = VK_NULL_HANDLE;
+        base_sampler(&si);
+        si.addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) == VK_SUCCESS,
+               "feature-enabled mirror clamp V accepted");
+        if (s) vkDestroySampler(ctx.device, s, nullptr);
+        s = VK_NULL_HANDLE;
+        base_sampler(&si);
+        si.addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) == VK_SUCCESS,
+               "feature-enabled mirror clamp W accepted");
+        if (s) vkDestroySampler(ctx.device, s, nullptr);
+
+        // Feature/extension-disabled device rejects all three fields and an
+        // out-of-range address enum loudly.
+        Ctx dis;
+        if (dis.init(false)) {
+            base_sampler(&si);
+            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(dis.device, &si, nullptr, &s) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       s == VK_NULL_HANDLE,
+                   "mirror clamp U without feature/extension rejected");
+            base_sampler(&si);
+            si.addressModeV = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(dis.device, &si, nullptr, &s) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       s == VK_NULL_HANDLE,
+                   "mirror clamp V without feature/extension rejected");
+            base_sampler(&si);
+            si.addressModeW = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(dis.device, &si, nullptr, &s) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       s == VK_NULL_HANDLE,
+                   "mirror clamp W without feature/extension rejected");
+            base_sampler(&si);
+            si.addressModeU = static_cast<VkSamplerAddressMode>(7);
+            s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(dis.device, &si, nullptr, &s) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       s == VK_NULL_HANDLE,
+                   "invalid sampler address enum rejected");
+            dis.destroy();
+        } else {
+            EXPECT(false, "feature-disabled probe device created");
+        }
+
+        // Extension-only device accepts the address mode without the core
+        // feature struct, and the promoted VUID rejects a chained V12
+        // struct that leaves the feature false.
+        Ctx ext;
+        if (ext.init(false, false, false, true)) {
+            base_sampler(&si);
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+            s = VK_NULL_HANDLE;
+            EXPECT(vkCreateSampler(ext.device, &si, nullptr, &s) ==
+                       VK_SUCCESS,
+                   "extension-only mirror clamp sampler accepted");
+            if (s) vkDestroySampler(ext.device, s, nullptr);
+            float prio = 1.0f;
+            VkDeviceQueueCreateInfo qci{};
+            qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qci.queueFamilyIndex = 0;
+            qci.queueCount = 1;
+            qci.pQueuePriorities = &prio;
+            VkPhysicalDeviceVulkan12Features false_v12{};
+            false_v12.sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            const char* ext_name =
+                "VK_KHR_sampler_mirror_clamp_to_edge";
+            VkDeviceCreateInfo dci{};
+            dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+            dci.queueCreateInfoCount = 1;
+            dci.pQueueCreateInfos = &qci;
+            dci.enabledExtensionCount = 1;
+            dci.ppEnabledExtensionNames = &ext_name;
+            dci.pNext = &false_v12;
+            VkDevice bad_dev = VK_NULL_HANDLE;
+            EXPECT(vkCreateDevice(ext.phys, &dci, nullptr, &bad_dev) ==
+                           VK_ERROR_FEATURE_NOT_PRESENT &&
+                       bad_dev == VK_NULL_HANDLE,
+                   "extension + V12 feature false rejected");
+            ext.destroy();
+        } else {
+            EXPECT(false, "extension-only probe device created");
+        }
+        std::printf("ok   mirror_clamp sampler create validation\n");
+    }
+
+    // ---- pipelines and shared helpers -----------------------------------
+    IntPipeline p2d{}, pmip{}, paniso{}, parr{}, pcube{}, pvol{}, pshadow{},
+        puint{}, pint{};
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_2d.spv", &p2d);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_mip.spv", &pmip);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_aniso.spv", &paniso);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_array.spv", &parr);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_cube.spv", &pcube);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_volume.spv", &pvol);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_shadow2d.spv",
+                                   &pshadow);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_integer_u.spv",
+                                   &puint);
+    ok = ok && create_int_pipeline(ctx, "mirror_clamp_integer_i.spv",
+                                   &pint);
+
+    VkDeviceMemory out_mem = VK_NULL_HANDLE;
+    VkBuffer out_buf = make_buffer(ctx, 64 * 16,
+                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                   &out_mem);
+    ok = ok && out_buf != VK_NULL_HANDLE;
+    constexpr uint32_t kOutWords = 64 * 4;
+    FILE* out_file =
+        out_path && *out_path ? std::fopen(out_path, "wb") : nullptr;
+    if (out_path && *out_path) EXPECT(out_file != nullptr, "open mc dump");
+    std::vector<uint8_t> all_dump;
+
+    auto encode_u8 = [](uint8_t v) -> uint32_t {
+        const float f = static_cast<float>(v) / 255.0f;
+        return mm_f32_bits(f);
+    };
+    auto want_from_px = [&](const std::vector<std::array<uint8_t, 4>>& px) {
+        std::vector<uint8_t> w(px.size() * 16);
+        for (size_t i = 0; i < px.size(); ++i)
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t bits = encode_u8(px[i][c]);
+                std::memcpy(w.data() + i * 16 + c * 4, &bits, 4);
+            }
+        return w;
+    };
+    auto create_mc_image = [&](uint32_t w, uint32_t h, uint32_t depth,
+                               uint32_t layers, uint32_t mips,
+                               VkImageViewType vt, VkFormat fmt,
+                               Image* out) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = depth > 1 ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        ii.format = fmt;
+        ii.extent = {w, h, depth};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vt == VK_IMAGE_VIEW_TYPE_CUBE ||
+            vt == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+            ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &out->image));
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory));
+        VK_CHECK(vkBindImageMemory(ctx.device, out->image, out->memory, 0));
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = vt;
+        vi.format = fmt;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0,
+                               layers};
+        VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
+        return true;
+    };
+    auto upload_mc_ref = [&](Image& img, const MmRefTex& t,
+                             uint32_t bpp) -> bool {
+        struct Region {
+            VkBufferImageCopy copy{};
+            uint64_t off = 0;
+        };
+        std::vector<uint8_t> staging;
+        std::vector<Region> regions;
+        for (uint32_t m = 0; m < t.mips; ++m) {
+            const uint32_t lw = t.lw(m), lh = t.lh(m), ld = t.ld(m);
+            for (uint32_t l = 0; l < t.layers; ++l) {
+                Region r;
+                r.off = staging.size();
+                r.copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l,
+                                           1};
+                r.copy.imageExtent = {lw, lh, ld};
+                for (uint32_t z = 0; z < ld; ++z)
+                    for (uint32_t y = 0; y < lh; ++y)
+                        for (uint32_t x = 0; x < lw; ++x)
+                            for (uint32_t c = 0; c < bpp; ++c)
+                                staging.push_back(
+                                    t.pixel(l, m, x, y, z, c));
+                regions.push_back(r);
+            }
+        }
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = make_buffer(ctx, staging.size(),
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+        if (!sb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, staging.data(), staging.size());
+        vkUnmapMemory(ctx.device, sm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        for (Region& r : regions) {
+            r.copy.bufferOffset = r.off;
+            r.copy.bufferRowLength = 0;
+            r.copy.bufferImageHeight = 0;
+            vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &r.copy);
+        }
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bar.image = img.image;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, t.mips, 0,
+                                t.layers};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &bar);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        destroy_buffer(ctx, sb, sm);
+        return true;
+    };
+    auto create_mc_sampler = [&](VkFilter filter, VkSamplerMipmapMode mip,
+                                 bool compare, bool aniso, float max_aniso,
+                                 VkBorderColor border,
+                                 VkSampler* out) -> bool {
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = si.minFilter = filter;
+        si.mipmapMode = mip;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+        si.borderColor = border;
+        si.minLod = 0.0f;
+        si.maxLod = 4.0f;
+        si.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
+        si.maxAnisotropy = aniso ? max_aniso : 1.0f;
+        si.compareEnable = compare ? VK_TRUE : VK_FALSE;
+        si.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+        *out = VK_NULL_HANDLE;
+        return vkCreateSampler(ctx.device, &si, nullptr, out) == VK_SUCCESS;
+    };
+    auto match_words = [&](const uint8_t* got,
+                           const std::vector<uint8_t>& want,
+                           const char* name) -> uint32_t {
+        uint32_t mm = 0;
+        for (uint32_t i = 0; i < kOutWords; ++i) {
+            uint32_t g = 0, w = 0;
+            std::memcpy(&g, got + i * 4, 4);
+            std::memcpy(&w, want.data() + i * 4, 4);
+            if (g != w) {
+                if (mm < 4)
+                    std::fprintf(stderr,
+                                 "  %s mismatch word %u: got %08x want %08x\n",
+                                 name, i, g, w);
+                ++mm;
+            }
+        }
+        return mm;
+    };
+    auto dispatch_case = [&](const char* name, IntPipeline& pipe,
+                             const Image& img, VkSampler sampler,
+                             const std::vector<uint8_t>& want, bool dump)
+        -> bool {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+            VK_SUCCESS) {
+            std::memset(mapped, 0, want.size());
+            vkUnmapMemory(ctx.device, out_mem);
+        }
+        update_int_desc(ctx, pipe, img.view, sampler, out_buf, want.size());
+        VkResult submit = VK_SUCCESS;
+        bool good = dispatch_int(ctx, pipe, &submit) &&
+                    submit == VK_SUCCESS;
+        uint32_t mm = kOutWords;
+        if (good &&
+            vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+                VK_SUCCESS) {
+            const uint8_t* got = static_cast<const uint8_t*>(mapped);
+            mm = match_words(got, want, name);
+            if (dump) all_dump.insert(all_dump.end(), got, got + want.size());
+            vkUnmapMemory(ctx.device, out_mem);
+        }
+        EXPECT(good && mm == 0, name);
+        if (good && mm == 0)
+            std::printf("ok   %s: 256/256 words exact\n", name);
+        return good && mm == 0;
+    };
+
+    const float mc_u[8] = {-1.5f, -1.125f, -0.75f, -0.375f,
+                           0.0f, 0.375f, 0.75f, 1.125f};
+    const float mc_v[8] = {-1.09375f, -0.78125f, -0.46875f, -0.15625f,
+                           0.15625f, 0.46875f, 0.78125f, 1.09375f};
+
+    // 2D nearest / linear.
+    {
+        MmRefTex t{};
+        Image tex{};
+        ok = ok && create_mc_image(8, 8, 1, 1, 1, VK_IMAGE_VIEW_TYPE_2D,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        for (int linear = 0; linear < 2; ++linear) {
+            VkSampler smp = VK_NULL_HANDLE;
+            ok = ok && create_mc_sampler(
+                           linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST, false, false,
+                           1.0f, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                           &smp);
+            std::vector<std::array<uint8_t, 4>> want_px(64);
+            for (uint32_t i = 0; i < 64; ++i) {
+                const int x = static_cast<int>(i & 7u);
+                const int y = static_cast<int>((i >> 3) & 7u);
+                const uint32_t qu = mc_warp_q16(mm_f32_bits(mc_u[x]), 4);
+                const uint32_t qv = mc_warp_q16(mm_f32_bits(mc_v[y]), 4);
+                want_px[i] = mc_sample_level(
+                    t, 0, 0, 0, qu, qv, 0, 0, 0, 0, linear != 0, false, 0,
+                    0, false);
+            }
+            const char* name = linear ? "mirror_clamp 2d linear"
+                                      : "mirror_clamp 2d nearest";
+            ok = dispatch_case(name, p2d, tex, smp, want_from_px(want_px),
+                               true) &&
+                 ok;
+            if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        }
+        destroy_image(ctx, &tex);
+    }
+
+    // Mip / trilinear TXL.
+    {
+        MmRefTex t{};
+        t.mips = 4;
+        Image tex{};
+        ok = ok && create_mc_image(8, 8, 1, 1, 4, VK_IMAGE_VIEW_TYPE_2D,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        VkSampler smp = VK_NULL_HANDLE;
+        ok = ok && create_mc_sampler(
+                       VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                       false, false, 1.0f,
+                       VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        std::vector<std::array<uint8_t, 4>> want_px(64);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const int x = static_cast<int>(i & 7u);
+            const int y = static_cast<int>((i >> 3) & 7u);
+            const uint32_t qu = mc_warp_q16(mm_f32_bits(mc_u[x]), 4);
+            const uint32_t qv = mc_warp_q16(mm_f32_bits(mc_v[y]), 4);
+            const float lod = 0.5f + static_cast<float>(i & 1u);
+            want_px[i] = mc_sample_mip(t, 0, 0, qu, qv, 0, 0, 0, 0, lod,
+                                       true, false, 0, 0, true, false);
+        }
+        ok = dispatch_case("mirror_clamp mip trilinear", pmip, tex, smp,
+                           want_from_px(want_px), true) &&
+             ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &tex);
+    }
+
+    // Anisotropic TEX.GRAD (8x ellipse).
+    {
+        MmRefTex t{};
+        Image tex{};
+        ok = ok && create_mc_image(8, 8, 1, 1, 1, VK_IMAGE_VIEW_TYPE_2D,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        VkSampler smp = VK_NULL_HANDLE;
+        ok = ok && create_mc_sampler(
+                       VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                       false, true, 8.0f,
+                       VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        std::vector<std::array<uint8_t, 4>> want_px(64);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const int x = static_cast<int>(i & 7u);
+            const int y = static_cast<int>((i >> 3) & 7u);
+            const uint32_t qu = mc_warp_q16(mm_f32_bits(mc_u[x]), 4);
+            const uint32_t qv = mc_warp_q16(mm_f32_bits(mc_v[y]), 4);
+            want_px[i] = mc_sample_aniso(t, qu, qv, true);
+        }
+        ok = dispatch_case("mirror_clamp aniso 8x", paniso, tex, smp,
+                           want_from_px(want_px), true) &&
+             ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &tex);
+    }
+
+    // 2D array linear.
+    {
+        MmRefTex t{};
+        t.layers = 2;
+        Image tex{};
+        ok = ok && create_mc_image(8, 8, 1, 2, 1,
+                                   VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        VkSampler smp = VK_NULL_HANDLE;
+        ok = ok && create_mc_sampler(
+                       VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                       false, false, 1.0f,
+                       VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        std::vector<std::array<uint8_t, 4>> want_px(64);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t x = i & 7u, y = (i >> 3) & 7u;
+            const uint32_t qu = mc_warp_q16(mm_f32_bits(mc_u[x]), 4);
+            const uint32_t qv = mc_warp_q16(mm_f32_bits(mc_v[y]), 4);
+            const uint32_t layer = (x + y) & 1u;
+            want_px[i] = mc_sample_level(t, 0, layer, 0, qu, qv, 0, 0, 0, 0,
+                                         true, false, 0, 0, false);
+        }
+        ok = dispatch_case("mirror_clamp array linear", parr,
+                           tex, smp, want_from_px(want_px), true) &&
+             ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &tex);
+    }
+
+    // Cube linear (wrap modes ignored by cube sampling).
+    {
+        MmRefTex t{};
+        t.layers = 6;
+        Image tex{};
+        ok = ok && create_mc_image(8, 8, 1, 6, 1, VK_IMAGE_VIEW_TYPE_CUBE,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        VkSampler smp = VK_NULL_HANDLE;
+        ok = ok && create_mc_sampler(
+                       VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                       false, false, 1.0f,
+                       VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        std::vector<std::array<uint8_t, 4>> want_px(64);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t x = i & 7u, y = (i >> 3) & 7u;
+            const uint32_t xb = mm_f32_bits(static_cast<float>(x) - 3.5f);
+            const uint32_t yb = mm_f32_bits(static_cast<float>(y) - 3.5f);
+            const uint32_t zb = mm_f32_bits(2.0f);
+            aurora::abi::TextureCubeCoord cc{};
+            if (!aurora::abi::texture_cube_map(xb, yb, zb, &cc)) {
+                EXPECT(false, "cube direction valid");
+                continue;
+            }
+            want_px[i] = mc_sample_level(t, 0, cc.face, cc.face, cc.s_q16,
+                                         cc.t_q16, 0, 0, 0, 0, true, false,
+                                         0, 0, true);
+        }
+        ok = dispatch_case("mirror_clamp cube linear", pcube, tex, smp,
+                           want_from_px(want_px), true) &&
+             ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &tex);
+    }
+
+    // 3D volume linear including W mirror-clamp.
+    {
+        MmRefTex t{};
+        t.w = 4; t.h = 4; t.depth = 4; t.volume = true;
+        Image tex{};
+        ok = ok && create_mc_image(4, 4, 4, 1, 1, VK_IMAGE_VIEW_TYPE_3D,
+                                   VK_FORMAT_R8G8B8A8_UNORM, &tex);
+        ok = ok && upload_mc_ref(tex, t, 4);
+        VkSampler smp = VK_NULL_HANDLE;
+        ok = ok && create_mc_sampler(
+                       VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                       false, false, 1.0f,
+                       VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, &smp);
+        std::vector<std::array<uint8_t, 4>> want_px(64);
+        for (uint32_t i = 0; i < 64; ++i) {
+            const uint32_t x = i & 3u, y = (i >> 2) & 3u,
+                           z = (i >> 4) & 3u;
+            const float u = (static_cast<float>(x) - 1.5f);
+            const float v = (static_cast<float>(y) - 1.5f);
+            const float w = (static_cast<float>(z) - 1.5f);
+            const uint32_t qu = mc_warp_q16(mm_f32_bits(u), 4);
+            const uint32_t qv = mc_warp_q16(mm_f32_bits(v), 4);
+            const uint32_t qw = mc_warp_q16(mm_f32_bits(w), 4);
+            want_px[i] = mc_sample_level(t, 0, 0, 0, qu, qv, qw, 0, 0, 0,
+                                         true, false, 0, 0, false);
+        }
+        ok = dispatch_case("mirror_clamp volume linear", pvol, tex, smp,
+                           want_from_px(want_px), true) &&
+             ok;
+        if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        destroy_image(ctx, &tex);
+    }
+
+    // 2D shadow compare nearest and linear PCF (R8 depth).
+    {
+        MmRefTex t{};
+        std::vector<uint8_t> depth(8 * 8);
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 8; ++x)
+                depth[y * 8 + x] = t.pixel(0, 0, x, y, 0, 0);
+        Image tex{};
+        ok = ok && create_image_format(
+                       ctx, &tex, 8, 8,
+                       VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                       VK_FORMAT_R8_UNORM, 1) &&
+                   upload_scalar(ctx, tex, VK_FORMAT_R8_UNORM, depth, 8, 8);
+        for (int linear = 0; linear < 2; ++linear) {
+            VkSampler smp = VK_NULL_HANDLE;
+            ok = ok && create_mc_sampler(
+                           linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST, true, false,
+                           1.0f, VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                           &smp);
+            std::vector<std::array<uint8_t, 4>> want_px(64);
+            for (uint32_t i = 0; i < 64; ++i) {
+                const uint32_t x = i & 7u, y = (i >> 3) & 7u;
+                const uint32_t qu = mc_warp_q16(mm_f32_bits(mc_u[x]), 4);
+                const uint32_t qv = mc_warp_q16(mm_f32_bits(mc_v[y]), 4);
+                const float ref =
+                    0.25f + 0.5f * static_cast<float>((x + y) & 1u);
+                want_px[i] = mc_sample_level(
+                    t, 0, 0, 0, qu, qv, 0, 0, 0, 0, linear != 0, true,
+                    static_cast<uint32_t>(VK_COMPARE_OP_LESS_OR_EQUAL),
+                    mm_f32_bits(ref), false);
+            }
+            const char* name = linear ? "mirror_clamp shadow linear"
+                                      : "mirror_clamp shadow nearest";
+            ok = dispatch_case(name, pshadow, tex, smp,
+                               want_from_px(want_px), true) &&
+                 ok;
+            if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+        }
+        destroy_image(ctx, &tex);
+    }
+
+    // Integer RGBA8_UINT / RGBA8_SINT nearest sampling.
+    {
+        constexpr uint32_t kI = 8;
+        std::vector<uint8_t> texels(kI * kI * 4);
+        for (uint32_t y = 0; y < kI; ++y)
+            for (uint32_t x = 0; x < kI; ++x)
+                for (uint32_t c = 0; c < 4; ++c)
+                    texels[(y * kI + x) * 4 + c] =
+                        static_cast<uint8_t>((x * 37u + y * 53u + c * 97u +
+                                              11u) & 0xFFu);
+        for (int is_signed = 0; is_signed < 2; ++is_signed) {
+            Image tex{};
+            const VkFormat fmt = is_signed ? VK_FORMAT_R8G8B8A8_SINT
+                                           : VK_FORMAT_R8G8B8A8_UINT;
+            ok = ok && create_image_format(
+                           ctx, &tex, kI, kI,
+                           VK_IMAGE_USAGE_SAMPLED_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           fmt, 1) &&
+                       upload_scalar(ctx, tex, fmt, texels, kI, kI);
+            VkSampler smp = VK_NULL_HANDLE;
+            ok = ok && create_mc_sampler(
+                           VK_FILTER_NEAREST,
+                           VK_SAMPLER_MIPMAP_MODE_NEAREST, false, false,
+                           1.0f, VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                           &smp);
+            std::vector<uint8_t> want(kI * kI * 16);
+            for (uint32_t i = 0; i < kI * kI; ++i) {
+                const uint32_t x = i & 7u, y = i >> 3;
+                const float u = (static_cast<float>(x) - 3.0f) * 0.5f;
+                const float v = (static_cast<float>(y) - 3.0f) * 0.5f;
+                const uint32_t qu = mc_warp_q16(mm_f32_bits(u), 4);
+                const uint32_t qv = mc_warp_q16(mm_f32_bits(v), 4);
+                const uint32_t lx = std::min(7u, (qu * kI) >> 16);
+                const uint32_t ly = std::min(7u, (qv * kI) >> 16);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint8_t raw = texels[(ly * kI + lx) * 4 + c];
+                    uint32_t w = raw;
+                    if (is_signed)
+                        w = static_cast<uint32_t>(
+                            static_cast<int32_t>(static_cast<int8_t>(raw)));
+                    std::memcpy(want.data() + i * 16 + c * 4, &w, 4);
+                }
+            }
+            const char* name = is_signed ? "mirror_clamp sint nearest"
+                                         : "mirror_clamp uint nearest";
+            ok = dispatch_case(name, is_signed ? pint : puint, tex, smp,
+                               want, true) &&
+                 ok;
+            if (smp) vkDestroySampler(ctx.device, smp, nullptr);
+            destroy_image(ctx, &tex);
+        }
+    }
+
+    if (out_file) {
+        if (!all_dump.empty())
+            std::fwrite(all_dump.data(), 1, all_dump.size(), out_file);
+        std::fclose(out_file);
+    }
+    destroy_int_pipeline(ctx, &pint);
+    destroy_int_pipeline(ctx, &puint);
+    destroy_int_pipeline(ctx, &pshadow);
+    destroy_int_pipeline(ctx, &pvol);
+    destroy_int_pipeline(ctx, &pcube);
+    destroy_int_pipeline(ctx, &parr);
+    destroy_int_pipeline(ctx, &paniso);
+    destroy_int_pipeline(ctx, &pmip);
+    destroy_int_pipeline(ctx, &p2d);
+    if (out_buf) destroy_buffer(ctx, out_buf, out_mem);
     return ok;
 }
 
@@ -10800,10 +11711,43 @@ int main() {
     const bool minmax_mode =
         std::getenv("AURORA_VK_FILTER_MINMAX_ONLY") ||
         std::getenv("AURORA_VK_FILTER_MINMAX_OUT");
+    const bool mirror_clamp_mode =
+        std::getenv("AURORA_VK_MIRROR_CLAMP_ONLY") ||
+        std::getenv("AURORA_VK_MIRROR_CLAMP_OUT");
     Ctx ctx;
-    if (!ctx.init(true, minmax_mode)) {
+    if (!ctx.init(true, minmax_mode, mirror_clamp_mode)) {
         std::fprintf(stderr, "test_textures: setup failed\n");
         return 1;
+    }
+
+    if (const char* mirror_out =
+            std::getenv("AURORA_VK_MIRROR_CLAMP_OUT")) {
+        const bool mirror_ok = test_mirror_clamp(ctx, mirror_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "mirror_clamp test leaves no live ICD objects");
+        if (!mirror_ok || g_failures) {
+            std::fprintf(stderr,
+                         "test_textures mirror_clamp: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures mirror_clamp: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_MIRROR_CLAMP_ONLY")) {
+        const bool mirror_ok = test_mirror_clamp(ctx, nullptr);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "mirror_clamp test leaves no live ICD objects");
+        if (!mirror_ok || g_failures) {
+            std::fprintf(stderr,
+                         "test_textures mirror_clamp: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures mirror_clamp: PASS\n");
+        return 0;
     }
 
     if (const char* minmax_out = std::getenv("AURORA_VK_FILTER_MINMAX_OUT")) {

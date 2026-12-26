@@ -1,0 +1,22 @@
+#version 450
+// Mirror-clamp depth-compare probe: sampler2DShadow with explicit Lod 0 and
+// out-of-range U/V coordinates, varying the compare reference per lane.
+// Scalar store components avoid compute LLVM shufflevector unsupported paths.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2DShadow uTex;
+layout(std430, set = 0, binding = 1) buffer Out { float data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float u = (float(x) - 4.0) * 0.375;
+    float v = (float(y) - 3.5) * 0.3125;
+    float ref = 0.25 + 0.5 * float((x + y) & 1);
+    float r = textureLod(uTex, vec3(u, v, ref), 0.0);
+    data[i * 4u + 0u] = r;
+    data[i * 4u + 1u] = r;
+    data[i * 4u + 2u] = r;
+    data[i * 4u + 3u] = r;
+}

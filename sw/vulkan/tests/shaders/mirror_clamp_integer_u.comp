@@ -1,0 +1,15 @@
+#version 450
+// Mirror-clamp unsigned integer nearest probe (usampler2D, explicit Lod 0).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform usampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float u = (float(x) - 3.0) * 0.5;
+    float v = (float(y) - 3.0) * 0.5;
+    data[i] = textureLod(uTex, vec2(u, v), 0.0);
+}

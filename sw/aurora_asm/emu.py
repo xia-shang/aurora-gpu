@@ -2006,8 +2006,13 @@ class _Sim:
         arrayed = bool(flags & (1 << 7))
         cube = bool(flags & (1 << 27))
         volume = bool(flags & (1 << 28))
-        wrap_w = (flags >> 29) & 3
-        hdr_profile = bool(flags & (1 << 31))
+        raw_wrap_w = (flags >> 29) & 3
+        # Volume W MIRROR_CLAMP_TO_EDGE uses FLAGS bits 31:29 = 110 (bit 31
+        # plus W field 2); bit 31 is otherwise the ASTC HDR-profile selector.
+        mirror_clamp_w = (volume and bool(flags & (1 << 31)) and
+                          raw_wrap_w == 2)
+        wrap_w = 4 if mirror_clamp_w else raw_wrap_w
+        hdr_profile = bool(flags & (1 << 31)) and not mirror_clamp_w
         integer = bc.is_integer(fmt)
         astc_fmt = astc.is_astc(fmt)
         astc_hdr_f16 = astc.is_astc_hdr_f16(fmt)
@@ -2032,10 +2037,10 @@ class _Sim:
         aniso_code = (flags >> 4) & 3
         aniso = (1, 2, 4, 8)[aniso_code]
         if (width == 0 or height == 0 or width > 4096 or height > 4096 or
-                filt > 1 or wrap_u > 3 or wrap_v > 3):
+                filt > 1 or wrap_u > 4 or wrap_v > 4):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
-                         "wrap 0..3)")
+                         "wrap 0..4)")
         if fmt > 91 or 60 <= fmt <= 63:
             extra = (" (BC6/BC7 IDs 92..95 are outside the bounded subset)"
                      if 92 <= fmt <= 95 else "")
@@ -2049,6 +2054,10 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR-profile flag requires an even (UNORM) "
                          "ASTC footprint format 16..59")
+        if volume and bool(flags & (1 << 31)) and not mirror_clamp_w:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX volume W bit31 combination is reserved unless "
+                         "the W field is 2 (MIRROR_CLAMP_TO_EDGE)")
         if volume and hdr_profile:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX ASTC HDR profile is not supported for volumes")
@@ -2115,7 +2124,7 @@ class _Sim:
         if astc_hdr_f16:
             if (filt != 0 or mips > 1 or txl or
                     (flags & ((1 << 0) | (1 << 1) | (1 << 6) | (1 << 7) |
-                              (1 << 27) | (1 << 31))) != 0 or
+                              (1 << 27))) != 0 or hdr_profile or
                     aniso_code != 0 or (not volume and layer_count_raw != 0)):
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX ASTC HDR RGBA16F needs nearest filtering, "
@@ -2241,6 +2250,16 @@ class _Sim:
                 return q16(x, True)
             if mode == 2:
                 return q16_mirror(x)
+            if mode == 4:
+                # MIRROR_CLAMP_TO_EDGE: |x| then clamp to [0,1].
+                if math.isnan(x):
+                    return 0
+                ax = abs(x)
+                if ax <= 0.0:
+                    return 0
+                if ax >= 1.0:
+                    return 1 << 16
+                return int(math.floor(ax * 65536.0))
             return q16(x, False)
 
         def clamp_index(i: int, n: int) -> int:

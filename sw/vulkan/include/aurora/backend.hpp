@@ -424,11 +424,23 @@ constexpr uint32_t TEXTURE_FLAG_VALID = 0xffffffffu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 
-// Address modes in the descriptor (TEXTURE_ADDRESS_U/V).
+// Address modes in the descriptor (TEXTURE_ADDRESS_U/V).  MIRROR_CLAMP_TO_EDGE
+// wraps the coordinate as |x| followed by a clamp to [0,1], matching Vulkan
+// VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE (mirror once about 0, then edge
+// clamp).  U and V are 32-bit fields and directly carry mode 0..4.
 constexpr uint32_t TEXTURE_ADDRESS_CLAMP = 0;
 constexpr uint32_t TEXTURE_ADDRESS_REPEAT = 1;
 constexpr uint32_t TEXTURE_ADDRESS_MIRROR = 2;
 constexpr uint32_t TEXTURE_ADDRESS_BORDER = 3;
+constexpr uint32_t TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE = 4;
+// W uses a 2-bit field at FLAGS bits 29..30 for modes 0..3.  Mode 4 is encoded
+// on volume descriptors as FLAGS bits 31:29 = 110 (bit 31 plus W field 2):
+// bit 31 is otherwise the ASTC HDR-profile selector (rejected on volumes), so
+// this reserved combination is unambiguous.  Volume descriptors with bit 31
+// set and any other W field value remain reserved and must fault loudly.
+constexpr uint32_t TEXTURE_ADDRESS_W_MIRROR_CLAMP_FLAGS =
+    TEXTURE_FLAG_ASTC_HDR | (TEXTURE_ADDRESS_MIRROR
+                             << TEXTURE_ADDRESS_W_SHIFT);
 
 // Exact array-layer coordinate conversion shared by the RefBackend, the
 // Python emulator, the RTL TMU and the TMU testbench: round-to-nearest with

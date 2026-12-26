@@ -1,0 +1,17 @@
+#version 450
+// Mirror-clamp 2D array probe: 64 lanes over an 8x8x2 array with out-of-range
+// U/V coordinates selecting per-lane layers.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float u = (float(x) - 4.0) * 0.375;
+    float v = (float(y) - 3.5) * 0.3125;
+    float layer = float((x + y) & 1);
+    data[i] = textureLod(uTex, vec3(u, v, layer), 0.0);
+}

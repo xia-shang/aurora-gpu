@@ -1145,6 +1145,13 @@ def main() -> int:
         # G6.6d: address modes and integer formats on the RGBA8 image.
         ("mirrored repeat nearest", dict(filt=0, wu=2, wv=2), False, 0),
         ("mirrored repeat bilinear", dict(filt=1, wu=2, wv=2), False, 0),
+        # MIRROR_CLAMP_TO_EDGE: |x| mirror once then clamp to the edge.
+        ("mirror clamp nearest", dict(filt=0, wu=4, wv=4), False, 0),
+        ("mirror clamp bilinear", dict(filt=1, wu=4, wv=4), False, 0),
+        ("mirror clamp RGBA8_UINT nearest",
+         dict(filt=0, wu=4, wv=4, fmt=2), False, 0),
+        ("mirror clamp RGBA8_SINT nearest",
+         dict(filt=0, wu=4, wv=4, fmt=3), False, 0),
         ("clamp to transparent border", dict(filt=0, wu=3, wv=3), False, 0),
         ("clamp to opaque black border",
          dict(filt=0, wu=3, wv=3, flags=1 << 2), False, 0),
@@ -1356,6 +1363,8 @@ def main() -> int:
                                  flags=2 << 4)),
         ("aniso 4x border white", dict(filt=0, mip_count=1, wu=3, wv=3,
                                        flags=(2 << 4) | (2 << 2))),
+        ("mip mirror clamp trilinear",
+         dict(filt=1, mip_count=4, wu=4, wv=4, flags=2)),
         ("aniso 2x trilinear", dict(filt=1, mip_count=4,
                                     flags=2 | (1 << 4))),
         ("aniso 4x trilinear", dict(filt=1, mip_count=4,
@@ -1499,6 +1508,10 @@ def main() -> int:
               flags=(2 << 4) | (2 << 2) | (15 << 23)),
          ANISO_DERIVS,
          [(-0.2, 0.5), (1.2, 0.5), (0.5, -0.2), (0.5, 1.2)], 1.0),
+        ("aniso 8x rotated mirror clamp",
+         dict(filt=0, wu=4, wv=4, flags=(3 << 4) | (15 << 23)),
+         ANISO_DERIVS,
+         [(-0.25, 0.5), (1.25, 0.5), (0.5, -0.25), (0.5, 1.25)], 1.0),
         ("aniso 1x ratio ignored",
          dict(filt=0, wu=0, wv=0, flags=(15 << 23)),
          ANISO_DERIVS, None, 1.0),
@@ -1704,6 +1717,14 @@ def main() -> int:
                                 width=4, height=4,
                                 base=DEPTH_BASES[14], pitch=8,
                                 flags=(1 << 6) | (border << 2) | (3 << 16))))
+    dref_cases.append(("R8 compare LEQUAL mirror clamp nearest",
+                       dict(filt=0, wu=4, wv=4, fmt=12, width=4, height=4,
+                            base=DEPTH_BASES[12], pitch=4,
+                            flags=(1 << 6) | (3 << 16))))
+    dref_cases.append(("R8 compare LEQUAL mirror clamp linear",
+                       dict(filt=1, wu=4, wv=4, fmt=12, width=4, height=4,
+                            base=DEPTH_BASES[12], pitch=4,
+                            flags=(1 << 6) | (3 << 16))))
     for name, desc in dref_cases:
         image = bytearray(dbase_image)
         bank = bytearray(dbase_bank)
@@ -1782,6 +1803,8 @@ def main() -> int:
         ("reserved reduction mode 3 faults", dict(filt=0, flags=3 << 16)),
         ("reserved flag bit 18 without compare faults",
          dict(filt=0, flags=1 << 18)),
+        ("invalid wrap_u 5", dict(filt=0, wu=5, wv=0)),
+        ("invalid wrap_v 5", dict(filt=0, wu=0, wv=5)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
     ]
     for name, desc in bad_mip:
@@ -1865,6 +1888,10 @@ def main() -> int:
                                           layer_count=4, base=ARRAY_TEX,
                                           flags=(1 << 7) | (2 << 2) |
                                                 (15 << 23))),
+        ("array rgba8 linear mirror clamp",
+         dict(filt=1, wu=4, wv=4, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=ARRAY_TEX,
+              flags=(1 << 7) | (15 << 23))),
         ("array rgba8 linear MIN reduction",
          dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
               mip_count=3, layer_count=4, base=ARRAY_TEX,
@@ -2081,6 +2108,10 @@ def main() -> int:
          dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
               mip_count=3, layer_count=4, base=VOLUME_TEX,
               flags=(1 << 28) | (2 << 29) | (15 << 23))),
+        ("volume rgba8 W mirror clamp",
+         dict(filt=1, wu=4, wv=4, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (1 << 31) | (2 << 29) | (15 << 23))),
         ("volume rgba8 W border white",
          dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
               mip_count=3, layer_count=4, base=VOLUME_TEX,
@@ -2166,6 +2197,12 @@ def main() -> int:
         ("volume cube flag faults code 1", dict(flags=(1 << 28) | (1 << 27))),
         ("volume reserved W bits on 2D faults code 1",
          dict(flags=(1 << 29))),
+        ("volume reserved W bit31 with W clamp faults code 1",
+         dict(flags=(1 << 28) | (1 << 31))),
+        ("volume reserved W bit31 with W repeat faults code 1",
+         dict(flags=(1 << 28) | (1 << 31) | (1 << 29))),
+        ("volume reserved W bit31 with W border faults code 1",
+         dict(flags=(1 << 28) | (1 << 31) | (3 << 29))),
     ]:
         image = bytearray(vimage)
         bank = bytearray(abank)
@@ -2394,6 +2431,8 @@ def main() -> int:
         ("cube rgba8 linear", single_linear, "cube"),
         ("cube rgba8 linear repeat", cube_desc(
             filt=1, wu=1, wv=1, flags=CUBE_FLAG | (15 << 23)), "cube"),
+        ("cube rgba8 linear mirror clamp", cube_desc(
+            filt=1, wu=4, wv=4, flags=CUBE_FLAG | (15 << 23)), "cube"),
         ("cube rgba8 trilinear txl/grad", single_trilinear, "cube"),
         ("cube array rgba8 nearest", array_nearest, "cube"),
         ("cube array rgba8 linear", array_linear, "cube"),

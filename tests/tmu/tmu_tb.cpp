@@ -74,6 +74,11 @@ static uint32_t q16_mirror(float x) {
 static uint32_t coord_q16(float x, uint32_t mode) {
   if (mode == 1) return q16_frac(x);
   if (mode == 2) return q16_mirror(x);
+  if (mode == 4) {
+    // MIRROR_CLAMP_TO_EDGE: |x| mirror once, then clamp to [0,1].
+    if (std::isnan(x)) return 0;
+    return q16_clamped(std::fabs(x));
+  }
   return q16_clamped(x);
 }
 static bool outside01(float x) {
@@ -125,7 +130,15 @@ struct Level {
   uint64_t slice = 4;
 };
 static bool is_volume(const Desc &d) { return (d.flags & (1u << 28)) != 0; }
-static uint32_t wrap_w(const Desc &d) { return (d.flags >> 29) & 3u; }
+// FLAGS bits 31:29 = 110 on a volume descriptor encodes W
+// MIRROR_CLAMP_TO_EDGE; bit 31 is otherwise the ASTC HDR-profile selector.
+static bool volume_w_mirror_clamp(const Desc &d) {
+  return is_volume(d) && ((d.flags >> 31) & 1u) != 0 &&
+         (((d.flags >> 29) & 3u) == 2u);
+}
+static uint32_t wrap_w(const Desc &d) {
+  return volume_w_mirror_clamp(d) ? 4u : ((d.flags >> 29) & 3u);
+}
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
 static bool is_astc_ldr(uint32_t fmt) { return fmt >= 16 && fmt <= 59; }
 static bool is_astc_f16(uint32_t fmt) { return fmt >= 64 && fmt <= 77; }
@@ -437,7 +450,8 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const bool depth = is_depth(d.format);
   const bool cmp = compare_enabled(d);
   const uint32_t bpp = fmt_bpp(d.format);
-  const bool hdr_profile = (d.flags & (1u << 31)) != 0;
+  const bool hdr_profile =
+      (d.flags & (1u << 31)) != 0 && !volume_w_mirror_clamp(d);
   const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
                     d.format == 9 ||
                     (astc_ldr && (d.format & 1u) != 0 && !hdr_profile) ||
@@ -1449,6 +1463,19 @@ int main(int argc, char **argv) {
   writeDesc(0x900, dmirb);
   pulseInvalidate();
   runModelCase("mirrored repeat bilinear", dmirb, false, true, 0xff, u, v);
+
+  // MIRROR_CLAMP_TO_EDGE: clamp01(|x|) on both axes, nearest and bilinear.
+  Desc dmc = d;
+  dmc.wrapU = 4;
+  dmc.wrapV = 4;
+  writeDesc(0x900, dmc);
+  pulseInvalidate();
+  runModelCase("mirror clamp nearest", dmc, false, false, 0xff, u, v);
+  Desc dmcb = dmc;
+  dmcb.filter = 1;
+  writeDesc(0x900, dmcb);
+  pulseInvalidate();
+  runModelCase("mirror clamp bilinear", dmcb, false, true, 0xff, u, v);
 
   // CLAMP_TO_BORDER: outside [0,1] returns the descriptor border colour.
   float bou[6] = {-0.1f, 1.1f, 0.5f, 2.0f, -2.0f, 0.999f};
@@ -3537,6 +3564,14 @@ int main(int argc, char **argv) {
                  false, nullptr, nullptr, false, nullptr, nullptr, nullptr,
                  nullptr, wF);
 
+    Desc dvmc = dvl;
+    dvmc.flags = (1u << 28) | (1u << 31) | (2u << 29) | (15u << 23);
+    writeDesc(0x900, dvmc);
+    pulseInvalidate();
+    runModelCase("volume linear W mirror clamp", dvmc, false, true, kMask, u,
+                 v, false, nullptr, nullptr, false, nullptr, nullptr,
+                 nullptr, nullptr, wF);
+
     Desc dvb = dv;
     dvb.flags = (1u << 28) | (3u << 29) | (2u << 2) | (15u << 23);
     writeDesc(0x900, dvb);
@@ -4350,6 +4385,10 @@ int main(int argc, char **argv) {
       bads.push_back({"array layer count 65", d, false, false});
       d = badBase(); d.flags = 1u << 29;
       bads.push_back({"reserved flag bit 29 on non-volume", d, false, false});
+      d = badBase(); d.wrapU = 5;
+      bads.push_back({"wrap U above 4", d, false, false});
+      d = badBase(); d.wrapV = 5;
+      bads.push_back({"wrap V above 4", d, false, false});
       d = badBase(); d.format = 4; d.pitch = 16; d.flags = 1u << 6;
       bads.push_back({"compare on BC1 colour format", d, false, false});
     }

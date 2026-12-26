@@ -1630,6 +1630,10 @@ struct VkDevice_T {
     // is the promoted extension alias).  Non-weighted sampler reduction modes
     // are rejected unless this feature was enabled at device creation.
     bool sampler_filter_minmax = false;
+    // Core Vulkan 1.2 samplerMirrorClampToEdge feature, also enabled by the
+    // promoted VK_KHR_sampler_mirror_clamp_to_edge extension.  The address
+    // mode is rejected unless one of the two was enabled at device creation.
+    bool sampler_mirror_clamp_to_edge = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.
@@ -3324,6 +3328,9 @@ const ExtEntry kDeviceExtensions[] = {
     // Bounded sampler min/max reduction (promoted to core Vulkan 1.2
     // VkPhysicalDeviceVulkan12Features::samplerFilterMinmax).
     {"VK_EXT_sampler_filter_minmax", 2},
+    // Bounded mirror-clamp-to-edge addressing (promoted to core Vulkan 1.2
+    // VkPhysicalDeviceVulkan12Features::samplerMirrorClampToEdge).
+    {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
     // Bounded UINT8 index buffers (0xFF primitive restart); EXT and KHR are
     // alias names for the same extension/feature structure.
     {"VK_EXT_index_type_uint8", 1},
@@ -5246,6 +5253,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         return aurora::abi::TEXTURE_ADDRESS_MIRROR;
                     case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
                         return aurora::abi::TEXTURE_ADDRESS_BORDER;
+                    case VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE:
+                        return aurora::abi::
+                            TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE;
                     default:
                         return aurora::abi::TEXTURE_ADDRESS_CLAMP;
                 }
@@ -5466,7 +5476,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (view_arrayed) flags |= aurora::abi::TEXTURE_FLAG_ARRAYED;
             if (view_volume) {
                 flags |= aurora::abi::TEXTURE_FLAG_VOLUME;
-                flags |= wrap_w << aurora::abi::TEXTURE_ADDRESS_W_SHIFT;
+                if (wrap_w == aurora::abi::
+                                  TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE)
+                    flags |= aurora::abi::
+                        TEXTURE_ADDRESS_W_MIRROR_CLAMP_FLAGS;
+                else
+                    flags |= wrap_w
+                             << aurora::abi::TEXTURE_ADDRESS_W_SHIFT;
             }
             if (srgb) flags |= aurora::abi::TEXTURE_FLAG_SRGB;
             if (img.sampler &&
@@ -5492,7 +5508,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 flags |= code << aurora::abi::TEXTURE_REDUCTION_SHIFT;
             }
             if (wrap_u == aurora::abi::TEXTURE_ADDRESS_BORDER ||
-                wrap_v == aurora::abi::TEXTURE_ADDRESS_BORDER) {
+                wrap_v == aurora::abi::TEXTURE_ADDRESS_BORDER ||
+                wrap_w == aurora::abi::TEXTURE_ADDRESS_BORDER) {
                 uint32_t border = 0;
                 if (img.sampler) {
                     switch (img.sampler->border_color) {
@@ -17117,6 +17134,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // WEIGHTED_AVERAGE/MIN/MAX sampler reduction on the formats
                 // advertising VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT.
                 f->samplerFilterMinmax = VK_TRUE;
+                // Core 1.2 VK_KHR_sampler_mirror_clamp_to_edge promotion:
+                // exact |x| -> [0,1] coordinate folding on host and RTL TMU.
+                f->samplerMirrorClampToEdge = VK_TRUE;
                 // Vulkan 1.2 promoted features implemented by the ICD:
                 // separate depth/stencil layouts and host-side query reset.
                 f->separateDepthStencilLayouts = VK_TRUE;
@@ -18246,6 +18266,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 ObjType::PhysicalDevice))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfo || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
+    bool mirror_clamp_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -18253,6 +18274,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                       name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        if (std::strcmp(name, "VK_KHR_sampler_mirror_clamp_to_edge") == 0)
+            mirror_clamp_ext_enabled = true;
     }
     if (pCreateInfo->enabledLayerCount > 0) {
         ICD_ERROR("vkCreateDevice: device layers are not supported");
@@ -18288,6 +18311,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool bda_requested = false;
     bool pipeline_stats_requested = false;
     bool sampler_filter_minmax_requested = false;
+    bool sampler_mirror_clamp_requested = false;
+    bool v12_feature_struct_present = false;
+    bool v12_sampler_mirror_clamp = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -18468,6 +18494,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan12Features*>(s);
+                v12_feature_struct_present = true;
+                v12_sampler_mirror_clamp =
+                    f->samplerMirrorClampToEdge == VK_TRUE;
                 VkPhysicalDeviceVulkan12Features allowed{};
                 allowed.drawIndirectCount = VK_TRUE;
                 allowed.timelineSemaphore = VK_TRUE;
@@ -18494,6 +18523,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.samplerFilterMinmax = VK_TRUE;
                 if (f->samplerFilterMinmax)
                     sampler_filter_minmax_requested = true;
+                allowed.samplerMirrorClampToEdge = VK_TRUE;
+                if (f->samplerMirrorClampToEdge)
+                    sampler_mirror_clamp_requested = true;
                 allowed.separateDepthStencilLayouts = VK_TRUE;
                 if (f->separateDepthStencilLayouts)
                     separate_ds_layouts_requested = true;
@@ -19181,6 +19213,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
     }
 
+    // VUID-VkDeviceCreateInfo-pNext-04723: if the promoted extension is
+    // enabled and a Vulkan 1.2 features struct is chained, its promoted
+    // feature bit must be VK_TRUE.
+    if (mirror_clamp_ext_enabled && v12_feature_struct_present &&
+        !v12_sampler_mirror_clamp) {
+        ICD_ERROR("vkCreateDevice: VK_KHR_sampler_mirror_clamp_to_edge with "
+                  "VkPhysicalDeviceVulkan12Features requires "
+                  "samplerMirrorClampToEdge = VK_TRUE");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkDevice_T* dev = new_obj<VkDevice_T>();
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
@@ -19217,6 +19259,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         inline_block_uab_requested;
     dev->pipeline_statistics = pipeline_stats_requested;
     dev->sampler_filter_minmax = sampler_filter_minmax_requested;
+    dev->sampler_mirror_clamp_to_edge =
+        sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;
@@ -23142,6 +23186,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateSampler: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    const VkDevice_T* dev = reinterpret_cast<const VkDevice_T*>(device);
     if (pCreateInfo->flags != 0) {
         ICD_ERROR("vkCreateSampler: sampler flags are not supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -23198,21 +23243,36 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                   "TEX unit has one filter mode per descriptor)");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    auto address_ok = [](VkSamplerAddressMode m) {
+    auto is_mirror_clamp = [](VkSamplerAddressMode m) {
+        return m == VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
+    };
+    auto address_ok = [&](VkSamplerAddressMode m) {
         return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
                m == VK_SAMPLER_ADDRESS_MODE_REPEAT ||
                m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ||
-               m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+               m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+               (is_mirror_clamp(m) && dev->sampler_mirror_clamp_to_edge);
     };
     if (!address_ok(pCreateInfo->addressModeU) ||
         !address_ok(pCreateInfo->addressModeV) ||
         !address_ok(pCreateInfo->addressModeW)) {
-        ICD_ERROR("vkCreateSampler: only CLAMP_TO_EDGE, REPEAT, "
-                  "MIRRORED_REPEAT and CLAMP_TO_BORDER address modes are "
-                  "supported (got U=%d V=%d W=%d)",
-                  static_cast<int>(pCreateInfo->addressModeU),
-                  static_cast<int>(pCreateInfo->addressModeV),
-                  static_cast<int>(pCreateInfo->addressModeW));
+        if ((is_mirror_clamp(pCreateInfo->addressModeU) ||
+             is_mirror_clamp(pCreateInfo->addressModeV) ||
+             is_mirror_clamp(pCreateInfo->addressModeW)) &&
+            !dev->sampler_mirror_clamp_to_edge) {
+            ICD_ERROR("vkCreateSampler: MIRROR_CLAMP_TO_EDGE requires "
+                      "VkPhysicalDeviceVulkan12Features::"
+                      "samplerMirrorClampToEdge or the enabled "
+                      "VK_KHR_sampler_mirror_clamp_to_edge extension");
+        } else {
+            ICD_ERROR("vkCreateSampler: only CLAMP_TO_EDGE, REPEAT, "
+                      "MIRRORED_REPEAT, CLAMP_TO_BORDER and enabled "
+                      "MIRROR_CLAMP_TO_EDGE address modes are supported "
+                      "(got U=%d V=%d W=%d)",
+                      static_cast<int>(pCreateInfo->addressModeU),
+                      static_cast<int>(pCreateInfo->addressModeV),
+                      static_cast<int>(pCreateInfo->addressModeW));
+        }
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     auto border_ok = [](VkBorderColor c) {
@@ -23266,7 +23326,6 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
-        const VkDevice_T* dev = reinterpret_cast<const VkDevice_T*>(device);
         if (!dev->sampler_filter_minmax) {
             ICD_ERROR("vkCreateSampler: reductionMode MIN/MAX requires the "
                       "samplerFilterMinmax feature (VkPhysicalDeviceVulkan"

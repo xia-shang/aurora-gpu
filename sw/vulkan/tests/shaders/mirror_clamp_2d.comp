@@ -1,0 +1,17 @@
+#version 450
+// VK_KHR_sampler_mirror_clamp_to_edge / core samplerMirrorClampToEdge 2D
+// probe: 64 lanes span negative and >1 coordinates so MIRROR_CLAMP_TO_EDGE
+// exercises the |x| mirror folding and the [0,1] edge clamp on both axes.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float u = (float(x) - 4.0) * 0.375;
+    float v = (float(y) - 3.5) * 0.3125;
+    data[i] = textureLod(uTex, vec2(u, v), 0.0);
+}

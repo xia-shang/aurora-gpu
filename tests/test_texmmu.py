@@ -279,6 +279,16 @@ class TextureModelTests(unittest.TestCase):
         inf = 0x7F800000
         self.assertEqual(tm.coord_q16(nan, 1), 0)
         self.assertEqual(tm.coord_q16(inf, 0), 65536)
+        # MIRROR_CLAMP_TO_EDGE: |x| then clamp to [0,1].
+        self.assertEqual(tm.coord_q16(f32(-0.25), 4), 16384)
+        self.assertEqual(tm.coord_q16(f32(0.25), 4), 16384)
+        self.assertEqual(tm.coord_q16(f32(-1.25), 4), 65536)
+        self.assertEqual(tm.coord_q16(f32(1.25), 4), 65536)
+        self.assertEqual(tm.coord_q16(f32(-2.0), 4), 65536)
+        self.assertEqual(tm.coord_q16(f32(0.0) | (1 << 31), 4), 0)
+        self.assertEqual(tm.coord_q16(nan, 4), 0)
+        self.assertEqual(tm.coord_q16(inf, 4), 65536)
+        self.assertEqual(tm.coord_q16(inf | (1 << 31), 4), 65536)
         self.assertEqual(tm._lod_q16(f32(1.5)), 98304)
 
     def test_tex_tld_txl_nearest_exact_and_translation(self):
@@ -332,6 +342,45 @@ class TextureModelTests(unittest.TestCase):
         addr2 = tm.texel_byte_addr(self.desc, f32(0.0), f32(0.0),
                                    op="txl", lod_bits=f32(1.0))
         self.assertEqual(addr2, VA_BASE + 256)
+
+    def test_mirror_clamp_parse_and_sample(self):
+        raw = tm.make_descriptor(TEX_A + 0x40, 8, 8, 32, wu=4, wv=4)
+        ok, reason, desc = tm.parse_descriptor(raw, tex_mmu=False)
+        self.assertTrue(ok, reason)
+        self.assertEqual(desc["wrap_u"], 4)
+        self.assertEqual(desc["wrap_v"], 4)
+        for u, v, x, y in ((-0.25, 0.25, 2, 2), (-1.25, 2.0, 7, 7),
+                           (0.5, -0.5, 4, 4), (-0.001, 1.001, 0, 7)):
+            got = tm.sample_tex(self.mem, None, desc, f32(u), f32(v))
+            off = TEX_A + 0x40 + y * 32 + x * 4
+            self.assertEqual(got, tuple(self.mem[off:off + 4]))
+        for wu, wv in ((5, 0), (0, 5), (0xFFFFFFFF, 0)):
+            bad = tm.make_descriptor(TEX_A + 0x40, 8, 8, 32, wu=wu, wv=wv)
+            ok, reason, _ = tm.parse_descriptor(bad, tex_mmu=False)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "field-range")
+
+    def test_volume_mirror_clamp_descriptor_encoding(self):
+        good = tm.make_descriptor(
+            TEX_A + 0x40, 4, 4, 16, wu=4, wv=4, flags=(1 << 28) | (1 << 31) |
+            (2 << 29), layer_count=4)
+        ok, reason, desc = tm.parse_descriptor(good, tex_mmu=False)
+        self.assertTrue(ok, reason)
+        self.assertTrue(desc["volume"])
+        self.assertEqual(desc["wrap_w"], 4)
+        for code in (0, 1, 3):
+            bad = tm.make_descriptor(
+                TEX_A + 0x40, 4, 4, 16, flags=(1 << 28) | (1 << 31) |
+                (code << 29), layer_count=4)
+            ok, reason, _ = tm.parse_descriptor(bad, tex_mmu=False)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "reserved-w-mode")
+        # Non-volume bit31 remains the ASTC HDR-profile selector, not a
+        # reserved W encoding; parse keeps accepting ASTC even footprints.
+        astc = tm.make_descriptor(TEX_A + 0x40, 4, 4, 16, fmt=16,
+                                  flags=1 << 31)
+        ok, reason, _ = tm.parse_descriptor(astc, tex_mmu=False)
+        self.assertTrue(ok, reason)
 
     def test_strided_mip_ladder_offset(self):
         raw = tm.make_descriptor(VA_BASE, 8, 8, 32, filt=0, wu=1, wv=1,

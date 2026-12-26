@@ -812,7 +812,11 @@ foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_array_sha
 endforeach()
 foreach(shader array_fetch array_fetch_i array_bad_storage
                filter_minmax_2d filter_minmax_mip filter_minmax_aniso
-               filter_minmax_array filter_minmax_cube filter_minmax_volume)
+               filter_minmax_array filter_minmax_cube filter_minmax_volume
+               mirror_clamp_2d mirror_clamp_mip mirror_clamp_aniso
+               mirror_clamp_array mirror_clamp_cube mirror_clamp_volume
+               mirror_clamp_shadow2d mirror_clamp_integer_u
+               mirror_clamp_integer_i)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -2136,6 +2140,10 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_filter_minmax_2d shader_filter_minmax_mip
   shader_filter_minmax_aniso shader_filter_minmax_array
   shader_filter_minmax_cube shader_filter_minmax_volume
+  shader_mirror_clamp_2d shader_mirror_clamp_mip shader_mirror_clamp_aniso
+  shader_mirror_clamp_array shader_mirror_clamp_cube
+  shader_mirror_clamp_volume shader_mirror_clamp_shadow2d
+  shader_mirror_clamp_integer_u shader_mirror_clamp_integer_i
   shader_cube_sample_frag shader_cube_array_sample_frag
   shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_shadow_implicit_frag shader_cube_array_shadow_implicit_frag
@@ -2211,6 +2219,12 @@ add_test(NAME texture_1d_breadth_host COMMAND test_1d_breadth)
 add_test(NAME texture_filter_minmax_host COMMAND test_textures)
 set_tests_properties(texture_filter_minmax_host PROPERTIES
   ENVIRONMENT "AURORA_VK_FILTER_MINMAX_ONLY=1")
+# VK_KHR_sampler_mirror_clamp_to_edge / core samplerMirrorClampToEdge host
+# contract, extension/feature gating, sampler validation and CPU-reference
+# mirror-clamp sampling across 2D/mip/aniso/array/cube/volume/compare/integer.
+add_test(NAME texture_mirror_clamp_host COMMAND test_textures)
+set_tests_properties(texture_mirror_clamp_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_MIRROR_CLAMP_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -4694,6 +4708,21 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/filter_minmax_rtl")
   set_tests_properties(texture_filter_minmax_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # VK_KHR_sampler_mirror_clamp_to_edge / core samplerMirrorClampToEdge
+  # RefBackend-vs-RTL differential: 11 64-lane compute probes covering 2D
+  # nearest/linear, mip/trilinear, 8x anisotropy, array, cube, 3D volume,
+  # shadow compare nearest/linear and RGBA8 UINT/SINT integer sampling.
+  add_test(NAME texture_mirror_clamp_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mirror_clamp_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/mirror_clamp_rtl")
+  set_tests_properties(texture_mirror_clamp_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

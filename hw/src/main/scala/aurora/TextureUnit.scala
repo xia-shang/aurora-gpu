@@ -738,8 +738,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texHeight = Reg(UInt(32.W))
   val texRowPitch = Reg(UInt(32.W))
   val texFilter = Reg(Bool())
-  val texWrapU = Reg(UInt(2.W))
-  val texWrapV = Reg(UInt(2.W))
+  val texWrapU = Reg(UInt(3.W))
+  val texWrapV = Reg(UInt(3.W))
   val texFormat = Reg(UInt(8.W))
   val texCompressed = RegInit(false.B)
   val texAstc = RegInit(false.B)
@@ -783,7 +783,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * mode in flags bits 29..30, base depth in MIP_COUNT high 16 bits. */
   val texVolume = RegInit(false.B)
   val texDepth = RegInit(1.U(16.W))
-  val texWrapW = RegInit(0.U(2.W))
+  val texWrapW = RegInit(0.U(3.W))
   val descBad = RegInit(false.B)
 
   // Current mip level geometry (set per pass).
@@ -1085,13 +1085,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
 
   /** Q16 coordinate transform for wrap mode 0 clamp, 1 repeat, 2 mirrored
     * repeat, 3 clamp-to-border (the border test happens before sampling, so
-    * the coordinate itself is clamped here). */
+    * the coordinate itself is clamped here) and 4 mirror-clamp-to-edge
+    * (mirror once about zero with |x|, then clamp to [0,1]). */
   def coordQ16(bits: UInt, mode: UInt): UInt = {
     val frac = FloatToQ16.fractional(bits).pad(17)
+    val absBits = Cat(0.U(1.W), bits(30, 0))
+    val absClamped = FloatToQ16.clamped(absBits)
     MuxLookup(mode, FloatToQ16.clamped(bits))(Seq(
       1.U -> frac,
       2.U -> FloatToQ16.mirrored(bits),
-      3.U -> FloatToQ16.clamped(bits)))
+      3.U -> FloatToQ16.clamped(bits),
+      4.U -> absClamped))
   }
 
   // ---------------------------------------------------------------------
@@ -2141,7 +2145,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val arrayed = flags(7)
       val cube = flags(27)
       val volume = flags(28)
-      val wrapW = flags(30, 29)
+      val wrapWLow = flags(30, 29)
+      // Reserved bit 31 on volume descriptors is the W MIRROR_CLAMP_TO_EDGE
+      // selector when W field bits 30:29 == 2 (bits 31:29 = 110).  Other
+      // bit-31 combinations on volumes remain the rejected ASTC HDR-profile
+      // selector / reserved W encoding.
+      val wrapWMirrorClamp = volume && flags(31) && wrapWLow === 2.U
+      val wrapW = Mux(wrapWMirrorClamp, 4.U(3.W), wrapWLow.pad(3))
       val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
       val cubeArrayOk = layerCountRaw >= 6.U && layerCountRaw <= 60.U &&
         (layerCountRaw % 6.U) === 0.U
@@ -2255,10 +2265,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val blockAlign = (rowPitch(7, 0) & (blockBytes - 1.U)) =/= 0.U ||
         (base & (blockBytes - 1.U).pad(64)) =/= 0.U ||
         (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
-      val astcHdr = flags(31)
+      val astcHdr = flags(31) && !wrapWMirrorClamp
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < rowBytes || filter > 1.U ||
-        wrapU > 3.U || wrapV > 3.U || format > 91.U ||
+        wrapU > 4.U || wrapV > 4.U || format > 91.U ||
         (format >= 60.U && format <= 63.U) ||
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
         // 12..15 depth/R formats, 16..43 standard ASTC LDR footprints,
@@ -2320,8 +2330,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texHeight := height
       texRowPitch := rowPitch
       texFilter := filter(0)
-      texWrapU := wrapU(1, 0)
-      texWrapV := wrapV(1, 0)
+      texWrapU := wrapU(2, 0)
+      texWrapV := wrapV(2, 0)
       texFormat := format(7, 0)
       texCompressed := compressed
       texAstc := astcAny
@@ -2355,7 +2365,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texCube := cube
       texVolume := volume
       texDepth := Mux(volume, layerCountRaw, 1.U)
-      texWrapW := Mux(volume, wrapW, 0.U)
+      texWrapW := Mux(volume, wrapW, 0.U(3.W))
       descBad := bad
       if (c.textureMmu) {
         texBase64.get := base
