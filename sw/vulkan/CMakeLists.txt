@@ -1182,6 +1182,31 @@ if(SPIRV_AS)
 else()
   add_custom_target(shader_bda_ptr_ops)
 endif()
+
+# Bounded VK_KHR_variable_pointers (StorageBuffer/Workgroup pointer values)
+# positive and negative SPIR-V assembly shaders.
+set(AURORA_VARPTR_SHADERS
+  varptr_storage varptr_storage_phi varptr_guarded varptr_workgroup
+  varptr_bad_missing_cap varptr_bad_workgroup_cap varptr_bad_storage_class
+  varptr_bad_return varptr_bad_graphics varptr_bad_ptr_convert)
+if(SPIRV_AS)
+  foreach(shader IN LISTS AURORA_VARPTR_SHADERS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.3
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (spv1.3)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  endforeach()
+else()
+  foreach(shader IN LISTS AURORA_VARPTR_SHADERS)
+    add_custom_target(shader_${shader})
+  endforeach()
+endif()
 if(SPIRV_AS)
   foreach(shader gfx_bad_early_vert gfx_bad_depth_modes)
     add_custom_command(
@@ -1459,6 +1484,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_bda_rowmajor shader_bda_uvec2 shader_row_major_layout
   shader_rowmajor_bad_member shader_rowmajor_missing_stride
   shader_rowmajor_bad_stride
+  shader_varptr_storage shader_varptr_storage_phi shader_varptr_guarded
+  shader_varptr_workgroup shader_varptr_bad_missing_cap
+  shader_varptr_bad_workgroup_cap shader_varptr_bad_storage_class
+  shader_varptr_bad_return shader_varptr_bad_graphics shader_varptr_bad_ptr_convert
   shader_int16_ops shader_subgroup_bad_i16 shader_memory_barrier
   shader_descriptor_indexing shader_subgroup_vote
   shader_subgroup_arith shader_subgroup_ext16 shader_subgroup_float
@@ -2377,6 +2406,19 @@ add_test(NAME protected_memory_host COMMAND test_protected_memory)
 set_tests_properties(protected_memory_host PROPERTIES
   ENVIRONMENT "AURORA_VK_TEST_PROTECTED_READBACK=1")
 
+add_executable(test_variable_pointers tests/test_variable_pointers.cpp)
+target_include_directories(test_variable_pointers PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_variable_pointers PRIVATE vulkan_aurora)
+target_compile_definitions(test_variable_pointers PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_variable_pointers
+  shader_varptr_storage shader_varptr_storage_phi shader_varptr_guarded
+  shader_varptr_workgroup shader_varptr_bad_missing_cap
+  shader_varptr_bad_workgroup_cap shader_varptr_bad_storage_class
+  shader_varptr_bad_return shader_varptr_bad_graphics shader_varptr_bad_ptr_convert)
+add_test(NAME variable_pointers_host COMMAND test_variable_pointers)
+
 # Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.
 add_executable(test_conformance tests/test_conformance.cpp)
 target_include_directories(test_conformance PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -2926,6 +2968,20 @@ add_test(NAME protected_memory_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/protected_memory_rtl" "${AURORA_ROOT}")
 set_tests_properties(protected_memory_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Bounded Vulkan 1.1 variablePointersStorageBuffer / variablePointers
+# RefBackend-vs-RTL differential.
+add_test(NAME variable_pointers_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_variable_pointers_rtl.py"
+          "$<TARGET_FILE:test_variable_pointers>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/variable_pointers_rtl"
+          "${AURORA_ROOT}")
+set_tests_properties(variable_pointers_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

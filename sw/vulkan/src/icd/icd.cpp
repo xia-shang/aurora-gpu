@@ -1718,6 +1718,12 @@ struct VkDevice_T {
     // Pipelines using PhysicalStorageBuffer are rejected unless it is enabled;
     // on the RTL SimBackend it also selects the image-address device space.
     bool buffer_device_address = false;
+    // VK_KHR_variable_pointers / Vulkan 1.1 variable pointer features.
+    // Shaders using StorageBuffer pointer values require
+    // variablePointersStorageBuffer; Workgroup pointer values require
+    // variablePointers (which implies variablePointersStorageBuffer).
+    bool variable_pointers_storage_buffer = false;
+    bool variable_pointers = false;
     // Vulkan 1.2/1.3 core features enabled at device creation.
     bool separate_depth_stencil_layouts = false;
     bool synchronization2 = false;
@@ -4400,6 +4406,9 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_EXT_conditional_rendering", 2},
     {"VK_EXT_robustness2", 1},
     {"VK_KHR_buffer_device_address", 1},
+    // Bounded Vulkan 1.1 variable pointers: StorageBuffer/Workgroup pointer
+    // variables, phi/select/copy and direct pointer function parameters.
+    {"VK_KHR_variable_pointers", 1},
     {"VK_EXT_multi_draw", 1},
     {"VK_EXT_host_query_reset", 1},
     {"VK_KHR_cooperative_matrix", 2},
@@ -18627,6 +18636,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->multiviewGeometryShader = VK_FALSE;
                 f->multiviewTessellationShader = VK_FALSE;
                 f->protectedMemory = VK_TRUE;
+                // Bounded VK_KHR_variable_pointers / core Vulkan 1.1 feature.
+                f->variablePointersStorageBuffer = VK_TRUE;
+                f->variablePointers = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
@@ -19002,6 +19014,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceVariablePointersFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+                f->variablePointersStorageBuffer = VK_TRUE;
+                f->variablePointers = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
@@ -20256,6 +20270,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool null_requested = false;
     bool inherited_conditional_requested = false;
     bool bda_requested = false;
+    bool variable_pointers_storage_buffer_requested = false;
+    bool variable_pointers_requested = false;
     bool pipeline_stats_requested = false;
     bool sampler_filter_minmax_requested = false;
     bool sampler_mirror_clamp_requested = false;
@@ -20429,8 +20445,22 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.storagePushConstant16 = VK_TRUE;
                 allowed.multiview = VK_TRUE;
                 allowed.protectedMemory = VK_TRUE;
+                allowed.variablePointersStorageBuffer = VK_TRUE;
+                allowed.variablePointers = VK_TRUE;
                 if (f->multiview) multiview_requested = true;
                 if (f->protectedMemory) protected_memory_requested = true;
+                if (f->variablePointers && !f->variablePointersStorageBuffer) {
+                    ICD_ERROR("vkCreateDevice: variablePointers requires "
+                              "variablePointersStorageBuffer to also be "
+                              "enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->variablePointersStorageBuffer)
+                    variable_pointers_storage_buffer_requested = true;
+                if (f->variablePointers) {
+                    variable_pointers_requested = true;
+                    variable_pointers_storage_buffer_requested = true;
+                }
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
                 const auto* ok =
@@ -20748,10 +20778,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceVariablePointersFeatures*>(s);
-                if (nonzero(&f->variablePointersStorageBuffer,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceVariablePointersFeatures, variablePointersStorageBuffer))) {
-                    ICD_ERROR("vkCreateDevice: variable pointers is not supported");
+                if (f->variablePointers && !f->variablePointersStorageBuffer) {
+                    ICD_ERROR("vkCreateDevice: variablePointers requires "
+                              "variablePointersStorageBuffer to also be "
+                              "enabled");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->variablePointersStorageBuffer)
+                    variable_pointers_storage_buffer_requested = true;
+                if (f->variablePointers) {
+                    variable_pointers_requested = true;
+                    variable_pointers_storage_buffer_requested = true;
                 }
                 break;
             }
@@ -21228,6 +21265,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->inherited_conditional_rendering = inherited_conditional_requested;
     dev->null_descriptor = null_requested;
     dev->buffer_device_address = bda_requested;
+    dev->variable_pointers_storage_buffer =
+        variable_pointers_storage_buffer_requested;
+    dev->variable_pointers = variable_pointers_requested;
     dev->separate_depth_stencil_layouts = separate_ds_layouts_requested;
     dev->host_query_reset = host_query_reset_requested;
     dev->maintenance4 = maintenance4_requested;
@@ -28366,6 +28406,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (cr.uses_variable_pointers && !d->variable_pointers) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "VariablePointers (Workgroup pointer values) requires "
+                      "the variablePointers feature to be enabled at device "
+                      "creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (cr.uses_variable_pointers_storage_buffer &&
+            !d->variable_pointers_storage_buffer) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "VariablePointersStorageBuffer (StorageBuffer pointer "
+                      "values) requires the variablePointersStorageBuffer "
+                      "feature to be enabled at device creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         if (cr.graphics.push_constant_access_end >
             cr.graphics.push_constant_access_offset) {
             const uint32_t begin = cr.graphics.push_constant_access_offset;
@@ -30333,6 +30392,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                           "(buffer device address) is implemented for compute "
                           "pipelines only in the bounded G5.xb slice");
             }
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.uses_variable_pointers ||
+            vcr.uses_variable_pointers_storage_buffer ||
+            (has_fragment &&
+             (fcr.uses_variable_pointers ||
+              fcr.uses_variable_pointers_storage_buffer))) {
+            ICD_ERROR("graphics pipeline rejected: variable pointers are "
+                      "implemented for compute pipelines only");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }

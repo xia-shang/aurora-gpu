@@ -2751,6 +2751,71 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = v;
         return true;
     }
+    if (name == "@aurora.shared_ptr") {
+        if (args.size() != 1)
+            return fail("LLVM backend: @aurora.shared_ptr expects 1 argument");
+        int off = -1;
+        if (!reg_arg(0, kScratchA, &off)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov(rd, off));
+        Val v;
+        v.kind = Val::Ptr;
+        v.ty = "ptr";
+        v.reg = rd;
+        v.nregs = 1;
+        v.const_offset = 0;
+        v.space = Val::Space::Shared;
+        vals_[lhs] = v;
+        return true;
+    }
+    if (name == "@aurora.shared_offset") {
+        if (args.size() != 1)
+            return fail("LLVM backend: @aurora.shared_offset expects 1 "
+                        "argument");
+        if (args[0].kind != Val::Ptr || args[0].space != Val::Space::Shared)
+            return fail("LLVM backend: @aurora.shared_offset requires a "
+                        "Workgroup pointer");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (args[0].reg > 0) {
+            b_.emit(aisa::make_mov(rd, args[0].reg));
+            if (args[0].const_offset != 0)
+                b_.emit(aisa::make_alu_imm(
+                    aisa::alu::IADD, rd, rd,
+                    static_cast<int32_t>(args[0].const_offset),
+                    aisa::TYP_U32));
+        } else if (args[0].const_offset != 0) {
+            materialize_int(rd, args[0].const_offset);
+        } else {
+            b_.emit(aisa::make_mov_imm(rd, 0));
+        }
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.buffer_ptr") {
+        if (args.size() != 1)
+            return fail("LLVM backend: @aurora.buffer_ptr expects 1 argument");
+        if (args[0].ty != "i64" ||
+            (args[0].kind != Val::Reg && args[0].kind != Val::ImmInt))
+            return fail("LLVM backend: @aurora.buffer_ptr requires an i64 "
+                        "address");
+        int ra = -1;
+        if (!reg_pair_of(args[0], kImplScratch0, &ra)) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov(rd, ra));
+        b_.emit(aisa::make_mov(rd + 1, ra + 1));
+        Val v;
+        v.kind = Val::Ptr;
+        v.ty = "ptr";
+        v.reg = rd;
+        v.nregs = 2;
+        v.const_offset = 0;
+        v.space = Val::Space::Global;
+        vals_[lhs] = v;
+        return true;
+    }
     if (name == "@aurora.stage_in" || name == "@aurora.stage_out") {
         const bool in = name == "@aurora.stage_in";
         int64_t base = 0;

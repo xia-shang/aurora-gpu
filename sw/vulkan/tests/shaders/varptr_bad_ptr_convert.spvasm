@@ -1,0 +1,27 @@
+; Negative: logical variable pointers cannot round-trip through integer
+; addresses (only PhysicalStorageBuffer pointers may); reject loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %SSBO Block
+               OpMemberDecorate %SSBO 0 Offset 0
+               OpDecorate %ssbo DescriptorSet 0
+               OpDecorate %ssbo Binding 0
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+      %ulong = OpTypeInt 64 0
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+       %SSBO = OpTypeStruct %uint
+  %ptrSB_SSBO = OpTypePointer StorageBuffer %SSBO
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+     %fnvoid = OpTypeFunction %void
+       %ssbo = OpVariable %ptrSB_SSBO StorageBuffer
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+         %p0 = OpAccessChain %ptrSB_uint %ssbo %int_0
+          %u = OpBitcast %ulong %p0
+               OpReturn
+               OpFunctionEnd

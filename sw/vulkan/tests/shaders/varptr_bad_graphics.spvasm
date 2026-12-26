@@ -1,0 +1,16 @@
+; Negative: variable pointers are compute-only; a vertex shader declaring a
+; StorageBuffer pointer value must be rejected loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main"
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+   %ptrFN_ptrSB = OpTypePointer Function %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %p = OpVariable %ptrFN_ptrSB Function
+               OpReturn
+               OpFunctionEnd

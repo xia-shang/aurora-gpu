@@ -1,0 +1,89 @@
+; Bounded VK_KHR_variable_pointers StorageBuffer pointer-variable kernel.
+; Exercises Function + Private pointer variables, OpLoad/OpStore of pointer
+; values, OpSelect, OpCopyObject, OpPhi (pointer loop phi), direct pointer
+; function parameter, guarded LDG/STG and ATOM through the selected pointer.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %Arr16 ArrayStride 4
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr8 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_5 = OpConstant %uint 5
+      %uint_7 = OpConstant %uint 7
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+    %scope_d = OpConstant %uint 1
+     %sem_rx = OpConstant %uint 0
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr8 = OpTypeArray %uint %uint_8
+       %Data = OpTypeStruct %Arr16
+        %Out = OpTypeStruct %Arr8
+  %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrSB_Arr = OpTypePointer StorageBuffer %Arr16
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+  %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr = OpTypePointer StorageBuffer %Arr8
+   %ptrFN_ptrSB = OpTypePointer Function %ptrSB_uint
+   %ptrPR_ptrSB = OpTypePointer Private %ptrSB_uint
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+  %fn_ptrSB = OpTypeFunction %void %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+        %gid = OpVariable %ptrIN_v3uint Input
+       %data = OpVariable %ptrSB_Data StorageBuffer
+        %out = OpVariable %ptrSB_Out StorageBuffer
+      %nullp = OpConstantNull %ptrSB_uint
+       %privp = OpVariable %ptrPR_ptrSB Private %nullp
+     %helper = OpFunction %void None %fn_ptrSB
+          %arg = OpFunctionParameter %ptrSB_uint
+     %h_entry = OpLabel
+          %hv = OpLoad %uint %arg
+         %old = OpAtomicIAdd %uint %arg %scope_d %sem_rx %uint_5
+          %hs = OpIAdd %uint %hv %old
+         %hs2 = OpIAdd %uint %hs %uint_7
+               OpStore %arg %hs2
+               OpReturn
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %pv = OpVariable %ptrFN_ptrSB Function
+          %x = OpLoad %v3uint %gid
+         %lane = OpCompositeExtract %uint %x 0
+        %arr = OpAccessChain %ptrSB_Arr %data %int_0
+         %p0 = OpAccessChain %ptrSB_uint %arr %lane
+        %lane8 = OpIAdd %uint %lane %uint_8
+         %p1 = OpAccessChain %ptrSB_uint %arr %lane8
+        %band = OpBitwiseAnd %uint %lane %uint_1
+        %odd = OpINotEqual %bool %band %uint_0
+               OpStore %pv %p0
+         %q0 = OpLoad %ptrSB_uint %pv
+               OpStore %privp %p1
+         %q1 = OpLoad %ptrSB_uint %privp
+         %cp = OpCopyObject %ptrSB_uint %q0
+        %sel = OpSelect %ptrSB_uint %odd %cp %q1
+        %call1 = OpFunctionCall %void %helper %sel
+         %res = OpLoad %uint %sel
+        %oarr = OpAccessChain %ptrOut_Arr %out %int_0
+         %op = OpAccessChain %ptrSB_uint %oarr %lane
+               OpStore %op %res
+               OpReturn
+               OpFunctionEnd

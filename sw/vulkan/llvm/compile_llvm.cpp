@@ -80,6 +80,9 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.bindings = fe.bindings;
     r.graphics = fe.graphics;
     r.uses_bda = fe.uses_bda;
+    r.uses_variable_pointers_storage_buffer =
+        fe.uses_variable_pointers_storage_buffer;
+    r.uses_variable_pointers = fe.uses_variable_pointers;
     r.listing = std::move(be.listing);
     r.warnings.push_back(
         "compiled through the LLVM pipeline (LLVM-18.1.8 opt: " +

@@ -380,6 +380,10 @@ struct CompileResult {
     // the bufferDeviceAddress feature and enables the numeric BDA device
     // address space before any allocation.
     bool uses_bda = false;
+    // SPV_KHR_variable_pointers / VK_KHR_variable_pointers feature gating.
+    // variable_pointers implies variable_pointers_storage_buffer.
+    bool uses_variable_pointers_storage_buffer = false;
+    bool uses_variable_pointers = false;
     std::string listing;          // address / word / disassembly
 };
 

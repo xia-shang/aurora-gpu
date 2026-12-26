@@ -1,0 +1,17 @@
+; Negative: variable pointers are limited to StorageBuffer/Workgroup pointer
+; storage classes; a Private pointer-valued variable must be rejected loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+   %ptrPR_uint = OpTypePointer Private %uint
+  %ptrFN_ptrPR = OpTypePointer Function %ptrPR_uint
+     %fnvoid = OpTypeFunction %void
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %p = OpVariable %ptrFN_ptrPR Function
+               OpReturn
+               OpFunctionEnd

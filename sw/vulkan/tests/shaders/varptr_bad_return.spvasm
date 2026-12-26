@@ -1,0 +1,22 @@
+; Negative: returning a variable pointer value from a helper is outside the
+; bounded function-parameter pointer subset and must be rejected loudly.
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+   %fn_ptrSB_uint = OpTypeFunction %ptrSB_uint
+     %fnvoid = OpTypeFunction %void
+      %nullp = OpConstantNull %ptrSB_uint
+     %helper = OpFunction %ptrSB_uint None %fn_ptrSB_uint
+     %h_entry = OpLabel
+               OpReturnValue %nullp
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %c = OpFunctionCall %ptrSB_uint %helper
+               OpReturn
+               OpFunctionEnd

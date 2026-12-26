@@ -1,0 +1,101 @@
+               OpCapability Shader
+               OpCapability VariablePointers
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr8 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 0
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_1 = OpConstant %uint 1
+      %uint_2 = OpConstant %uint 2
+      %uint_5 = OpConstant %uint 5
+      %uint_7 = OpConstant %uint 7
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+    %scope_d = OpConstant %uint 1
+    %scope_w = OpConstant %uint 2
+     %sem_rx = OpConstant %uint 0
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr8 = OpTypeArray %uint %uint_8
+        %Out = OpTypeStruct %Arr8
+    %ptrWG_Arr = OpTypePointer Workgroup %Arr16
+   %ptrWG_uint = OpTypePointer Workgroup %uint
+   %ptrFN_ptrWG = OpTypePointer Function %ptrWG_uint
+   %ptrPR_ptrWG = OpTypePointer Private %ptrWG_uint
+   %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr = OpTypePointer StorageBuffer %Arr8
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+ %fn_ptrWG = OpTypeFunction %void %ptrWG_uint
+     %fnvoid = OpTypeFunction %void
+        %gid = OpVariable %ptrIN_v3uint Input
+         %wg = OpVariable %ptrWG_Arr Workgroup
+        %out = OpVariable %ptrSB_Out StorageBuffer
+      %nullp = OpConstantNull %ptrWG_uint
+        %prv = OpVariable %ptrPR_ptrWG Private %nullp
+     %helper = OpFunction %void None %fn_ptrWG
+          %arg = OpFunctionParameter %ptrWG_uint
+     %h_entry = OpLabel
+          %hv = OpLoad %uint %arg
+         %old = OpAtomicIAdd %uint %arg %scope_d %sem_rx %uint_5
+          %hs = OpIAdd %uint %hv %old
+         %hs2 = OpIAdd %uint %hs %uint_7
+               OpStore %arg %hs2
+               OpReturn
+               OpFunctionEnd
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %pv = OpVariable %ptrFN_ptrWG Function
+          %x = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %x 0
+       %l8 = OpIAdd %uint %lane %uint_8
+        %p0 = OpAccessChain %ptrWG_uint %wg %lane
+        %p1 = OpAccessChain %ptrWG_uint %wg %l8
+       %init0 = OpIAdd %uint %lane %uint_1
+       %init1 = OpIAdd %uint %l8 %uint_1
+               OpStore %p0 %init0
+               OpStore %p1 %init1
+               OpControlBarrier %scope_w %scope_w %sem_rx
+               OpStore %pv %p0
+               OpStore %prv %p1
+         %q0 = OpLoad %ptrWG_uint %pv
+         %q1 = OpLoad %ptrWG_uint %prv
+         %cp = OpCopyObject %ptrWG_uint %q0
+        %band = OpBitwiseAnd %uint %lane %uint_1
+        %odd = OpINotEqual %bool %band %uint_0
+        %sel = OpSelect %ptrWG_uint %odd %cp %q1
+      %call1 = OpFunctionCall %void %helper %sel
+      %call2 = OpFunctionCall %void %helper %cp
+               OpBranch %header
+     %header = OpLabel
+          %cur = OpPhi %ptrWG_uint %p0 %entry %next %cont
+          %i = OpPhi %int %int_0 %entry %i2 %cont
+          %acc = OpPhi %uint %uint_0 %entry %acc2 %cont
+          %val = OpLoad %uint %cur
+        %acc2 = OpIAdd %uint %acc %val
+          %cmp = OpSLessThan %bool %i %int_1
+               OpLoopMerge %exit %cont None
+               OpBranchConditional %cmp %cont %exit
+       %cont = OpLabel
+       %first = OpIEqual %bool %i %int_0
+        %next = OpSelect %ptrWG_uint %first %p1 %p0
+         %i2 = OpIAdd %int %i %int_1
+               OpBranch %header
+       %exit = OpLabel
+        %oarr = OpAccessChain %ptrOut_Arr %out %int_0
+         %op = OpAccessChain %ptrSB_uint %oarr %lane
+               OpStore %op %acc2
+               OpReturn
+               OpFunctionEnd

@@ -449,6 +449,10 @@ enum ExecutionModel : uint32_t {
     ExecutionModelGLCompute = 5,
 };
 
+// SPV_KHR_variable_pointers capabilities (SPIR-V 1.3 Capability operands).
+constexpr uint32_t kCapVariablePointersStorageBuffer = 4441;
+constexpr uint32_t kCapVariablePointers = 4442;
+
 struct Type {
     enum Kind {
         Void,
@@ -739,6 +743,29 @@ struct Ptr {
     std::string dyn_index;
     uint32_t dyn_count = 0;
     uint32_t dyn_stride = 0;
+    // Bounded variable-pointer value representation (SPV_KHR_variable_pointers).
+    // A pointer-storage variable (Function/Private) whose pointee is another
+    // pointer lives in dedicated scalar slots: StorageBuffer pointers carry a
+    // 64-bit address plus, when robustBufferAccess is enabled, the [base,end)
+    // window; Workgroup pointers carry a 32-bit shared-memory byte offset;
+    // PhysicalStorageBuffer pointer slots keep the 64-bit BDA address.
+    bool pointer_var = false;
+    uint32_t ptr_storage_class = 0;
+    uint32_t ptr_pointee_type = 0;
+    std::string pv_addr_slot;
+    std::string pv_base_slot;
+    std::string pv_end_slot;
+    std::string pv_wg_slot;
+    // Canonical pointer-value components for an SSA pointer value.  These are
+    // filled lazily by materialize_pointer_value() and preserved across
+    // access chains (val_addr/val_wg are recomputed for derived pointers while
+    // val_base/val_end remain the originating storage-buffer window).
+    bool pointer_value_ready = false;
+    uint32_t origin_var = 0;  // storage-buffer descriptor origin (0=unknown)
+    std::string val_addr;
+    std::string val_base;
+    std::string val_end;
+    std::string val_wg;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -781,6 +808,8 @@ public:
         r.entry_name = entry_name_;
         r.smem_bytes = smem_bytes_;
         r.uses_bda = uses_bda_;
+        r.uses_variable_pointers_storage_buffer = uses_vp_sb_;
+        r.uses_variable_pointers = uses_vp_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -895,6 +924,19 @@ private:
                                 "SPIR-V capability GroupNonUniformClustered "
                                 "(clustered subgroup operations) is not "
                                 "supported");
+                if (a[0] == kCapVariablePointersStorageBuffer) {
+                    has_vp_sb_cap_ = true;
+                    return true;
+                }
+                if (a[0] == kCapVariablePointers) {
+                    // VariablePointers implies VariablePointersStorageBuffer.
+                    has_vp_sb_cap_ = true;
+                    has_vp_cap_ = true;
+                    uses_vp_sb_ = true;
+                    uses_vp_ = true;
+                    uses_logical_pointer_values_ = true;
+                    return true;
+                }
                 return true;
             }
             case OpMemoryModel:
@@ -1850,6 +1892,322 @@ private:
         }
     }
 
+    // ----- bounded variable pointers (SPV_KHR_variable_pointers) ----------
+    // Logical pointer values are restricted by SPIR-V to StorageBuffer and
+    // Workgroup storage classes; PhysicalStorageBuffer pointer values remain
+    // on the existing BDA path.  Pointer-valued variables/parameters/phis/
+    // selects/loads/stores/access chains are supported in compute shaders
+    // only.  The feature bits are recorded for ICD pipeline gating.
+    static bool supported_pointer_value_storage(uint32_t storage) {
+        return storage == StorageStorageBuffer ||
+               storage == StorageWorkgroup ||
+               storage == StoragePhysicalStorageBuffer;
+    }
+
+    bool validate_pointer_value_type(uint32_t type_id, const char* what,
+                                     std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Pointer)
+            return fail(error, std::string(what) +
+                                   " requires a pointer type");
+        const uint32_t sc = t->width;
+        if (!supported_pointer_value_storage(sc))
+            return fail(error,
+                        std::string(what) + " uses unsupported pointer storage "
+                        "class " + std::to_string(sc) +
+                        " (only StorageBuffer, Workgroup and "
+                        "PhysicalStorageBuffer pointer values are supported)");
+        const Type* pointee = type_of(t->elem);
+        if (!pointee)
+            return fail(error, std::string(what) +
+                                   " has an unknown pointee type");
+        if (pointee->kind == Type::Pointer)
+            return fail(error, std::string(what) +
+                                   " cannot be a pointer to a pointer value");
+        if (pointee->kind == Type::Matrix)
+            return fail(error, std::string(what) +
+                                   " pointer to a matrix is not supported");
+        if (sc == StorageStorageBuffer) {
+            if (exec_model_ != ExecutionModelGLCompute)
+                return fail(error,
+                            std::string(what) +
+                                " (variable pointers) is supported only in "
+                                "GLCompute shaders");
+            if (!has_vp_sb_cap_)
+                return fail(error,
+                            std::string(what) +
+                                " uses a StorageBuffer pointer value but "
+                                "OpCapability VariablePointersStorageBuffer or "
+                                "VariablePointers is not declared");
+            uses_vp_sb_ = true;
+            uses_logical_pointer_values_ = true;
+        } else if (sc == StorageWorkgroup) {
+            if (exec_model_ != ExecutionModelGLCompute)
+                return fail(error,
+                            std::string(what) +
+                                " (variable pointers) is supported only in "
+                                "GLCompute shaders");
+            if (!has_vp_cap_)
+                return fail(error,
+                            std::string(what) +
+                                " uses a Workgroup pointer value but "
+                                "OpCapability VariablePointers is not declared "
+                                "(VariablePointersStorageBuffer alone only "
+                                "covers StorageBuffer pointers)");
+            uses_vp_sb_ = true;
+            uses_vp_ = true;
+            uses_logical_pointer_values_ = true;
+        }
+        return true;
+    }
+
+    // Check a pointer typed value's storage class when its SPIR-V type id is
+    // not directly available (for example an OpAccessChain result).  `storage`
+    // is SPIR-V pointer storage class, not the pointee's memory storage.
+    bool require_pointer_storage(uint32_t storage, const char* what,
+                                 std::string* error) {
+        if (storage == StoragePhysicalStorageBuffer) return true;
+        if (storage == StorageStorageBuffer) {
+            if (!has_vp_sb_cap_)
+                return fail(error,
+                            std::string(what) +
+                                " requires OpCapability "
+                                "VariablePointersStorageBuffer or "
+                                "VariablePointers");
+            if (exec_model_ != ExecutionModelGLCompute)
+                return fail(error, std::string(what) +
+                                       " is supported only in GLCompute "
+                                       "shaders");
+            uses_vp_sb_ = true;
+            uses_logical_pointer_values_ = true;
+            return true;
+        }
+        if (storage == StorageWorkgroup) {
+            if (!has_vp_cap_)
+                return fail(error,
+                            std::string(what) +
+                                " requires OpCapability VariablePointers");
+            if (exec_model_ != ExecutionModelGLCompute)
+                return fail(error, std::string(what) +
+                                       " is supported only in GLCompute "
+                                       "shaders");
+            uses_vp_sb_ = true;
+            uses_vp_ = true;
+            uses_logical_pointer_values_ = true;
+            return true;
+        }
+        return fail(error, std::string(what) + " has unsupported pointer "
+                               "storage class " +
+                               std::to_string(storage));
+    }
+
+    bool pointer_constant_null(uint32_t id) const {
+        auto cit = constants_.find(id);
+        if (cit == constants_.end() || !cit->second.null_constant)
+            return false;
+        const Type* t = type_of(cit->second.type);
+        return t && t->kind == Type::Pointer;
+    }
+
+    bool validate_pointer_var_initializer(const Variable& v,
+                                          const std::string& label,
+                                          std::string* error) {
+        if (!v.initializer) return true;
+        if (pointer_constant_null(v.initializer)) return true;
+        const Type* it = nullptr;
+        auto cit = constants_.find(v.initializer);
+        if (cit != constants_.end()) it = type_of(cit->second.type);
+        if (it && it->kind == Type::Pointer && cit->second.null_constant)
+            return true;
+        // A null pointer constant of any pointer id is accepted; non-null
+        // pointer initializers are outside the bounded pointer subset.
+        return fail(error,
+                    "pointer variable '" + label +
+                        "' has a non-null initializer; only OpConstantNull "
+                        "pointer initializers are supported");
+    }
+
+    // Infer which StorageBuffer descriptor variable each logical pointer
+    // value originates from.  Values that select/phi pointers from the same
+    // descriptor share one robust window, so the window does not need to be
+    // carried as extra phi/select state.
+    void analyze_pointer_origins() {
+        ptr_origin_.clear();
+        auto origin = [&](uint32_t id) -> uint32_t {
+            auto it = ptr_origin_.find(id);
+            return it == ptr_origin_.end() ? 0u : it->second;
+        };
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer) continue;
+            const Type* pt = type_of(vt->elem);
+            if (!pt || pt->kind == Type::Pointer) continue;
+            if (v.storage == StorageStorageBuffer)
+                ptr_origin_[kv.first] = kv.first;
+        }
+        auto pointer_storage = [&](uint32_t type_id) -> uint32_t {
+            const Type* t = type_of(type_id);
+            return (t && t->kind == Type::Pointer) ? t->width : 0u;
+        };
+        for (int pass = 0; pass < 64; ++pass) {
+            bool changed = false;
+            for (const Function& f : functions_) {
+                for (const Block& b : f.blocks) {
+                    for (const Insn& ins : b.insns) {
+                        if (ins.args.empty()) continue;
+                        uint32_t result = 0, value = 0;
+                        if ((ins.op == OpAccessChain ||
+                             ins.op == OpInBoundsAccessChain ||
+                             ins.op == OpPtrAccessChain ||
+                             ins.op == OpInBoundsPtrAccessChain) &&
+                            ins.args.size() >= 3) {
+                            if (pointer_storage(ins.args[0]) !=
+                                StorageStorageBuffer)
+                                continue;
+                            result = ins.args[1];
+                            value = origin(ins.args[2]);
+                        } else if (ins.op == OpCopyObject &&
+                                   ins.args.size() >= 3 &&
+                                   pointer_storage(ins.args[0]) ==
+                                       StorageStorageBuffer) {
+                            result = ins.args[1];
+                            value = origin(ins.args[2]);
+                        } else if (ins.op == OpSelect &&
+                                   ins.args.size() >= 5 &&
+                                   pointer_storage(ins.args[0]) ==
+                                       StorageStorageBuffer) {
+                            result = ins.args[1];
+                            const uint32_t oa = origin(ins.args[3]);
+                            const uint32_t ob = origin(ins.args[4]);
+                            value = (oa != 0 && oa == ob) ? oa : 0u;
+                        } else if (ins.op == OpPhi && ins.args.size() >= 3 &&
+                                   pointer_storage(ins.args[0]) ==
+                                       StorageStorageBuffer) {
+                            result = ins.args[1];
+                            bool first = true;
+                            bool same = true;
+                            uint32_t seen = 0;
+                            for (size_t k = 2; k + 1 < ins.args.size();
+                                 k += 2) {
+                                const uint32_t in = ins.args[k];
+                                if (pointer_constant_null(in)) continue;
+                                const uint32_t oi = origin(in);
+                                if (first) {
+                                    seen = oi;
+                                    first = false;
+                                } else if (oi != seen) {
+                                    same = false;
+                                }
+                            }
+                            value = (same && !first) ? seen : 0u;
+                        } else {
+                            continue;
+                        }
+                        if (origin(result) != value) {
+                            ptr_origin_[result] = value;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+
+    }
+
+    bool validate_variable_pointers(std::string* error) {
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer) continue;
+            const Type* pt = type_of(vt->elem);
+            if (!pt || pt->kind != Type::Pointer) continue;
+            if (v.storage != StoragePrivate)
+                return fail(error,
+                            "pointer-valued OpVariable must use Function or "
+                            "Private storage class (found storage class " +
+                                std::to_string(v.storage) + ")");
+            const std::string label =
+                v.name.empty() ? std::to_string(kv.first) : v.name;
+            if (!validate_pointer_value_type(vt->elem,
+                                             "OpVariable pointer storage",
+                                             error))
+                return false;
+            if (!validate_pointer_var_initializer(v, label, error))
+                return false;
+        }
+        for (const Function& f : functions_) {
+            for (const auto& kv : f.vars) {
+                const Variable& v = kv.second;
+                const Type* vt = type_of(v.type);
+                if (!vt || vt->kind != Type::Pointer) continue;
+                const Type* pt = type_of(vt->elem);
+                if (!pt || pt->kind != Type::Pointer) continue;
+                if (v.storage != StorageFunction)
+                    return fail(error,
+                                "pointer-valued OpVariable inside a function "
+                                "must use Function storage class (found " +
+                                    std::to_string(v.storage) + ")");
+                const std::string label =
+                    v.name.empty() ? std::to_string(kv.first) : v.name;
+                if (!validate_pointer_value_type(vt->elem,
+                                                 "OpVariable pointer storage",
+                                                 error))
+                    return false;
+                if (!validate_pointer_var_initializer(v, label, error))
+                    return false;
+            }
+            const Type* rt = type_of(f.return_type);
+            if (rt && rt->kind == Type::Pointer && rt->width != StorageFunction)
+                return fail(error,
+                            "helper function returning a pointer value is not "
+                            "supported (variable pointers are supported as "
+                            "variables, phi/select/copy and function "
+                            "parameters)");
+            for (uint32_t ptid : f.param_types) {
+                const Type* pt = type_of(ptid);
+                if (!pt || pt->kind != Type::Pointer) continue;
+                // StorageFunction parameters are the existing pointer-to-local
+                // convention; direct StorageBuffer/Workgroup pointer value
+                // parameters are bounded variable pointers.
+                if (pt->width == StorageFunction) continue;
+                if (!validate_pointer_value_type(ptid,
+                                                 "OpFunctionParameter "
+                                                 "pointer value",
+                                                 error))
+                    return false;
+            }
+            for (const Block& b : f.blocks) {
+                for (const Insn& ins : b.insns) {
+                    if (ins.args.empty()) continue;
+                    if (ins.op == OpPhi || ins.op == OpSelect ||
+                        ins.op == OpCopyObject || ins.op == OpLoad) {
+                        // For OpStore the result-type slot does not exist; its
+                        // pointer value is validated when lowered.
+                        const Type* rt = type_of(ins.args[0]);
+                        if (rt && rt->kind == Type::Pointer) {
+                            const char* what = ins.op == OpPhi
+                                                   ? "OpPhi pointer"
+                                                   : (ins.op == OpSelect
+                                                          ? "OpSelect pointer"
+                                                          : (ins.op ==
+                                                                     OpCopyObject
+                                                                 ? "OpCopyObject "
+                                                                   "pointer"
+                                                                 : "OpLoad "
+                                                                   "pointer"));
+                            if (!validate_pointer_value_type(ins.args[0], what,
+                                                             error))
+                                return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     // ----- block layout validation (scalar / std430 / std140) ------------
     // SPIR-V carries explicit Offset/MatrixStride/ArrayStride decorations.  We
     // lower those offsets verbatim, so the layout feature bits are honest only
@@ -2570,6 +2928,8 @@ private:
                     v.storage = StorageStorageBuffer;
             }
         }
+        if (!validate_variable_pointers(error)) return false;
+        analyze_pointer_origins();
         if (!validate_block_layouts(error)) return false;
         if (!assign_bindings(error)) return false;
 
@@ -4236,6 +4596,9 @@ private:
         coop_var_tiles_.clear();
         forward_ids_.clear();
         switch_blocks_.clear();
+        block_serial_ = 0;
+        desc_base_cache_.clear();
+        desc_range_cache_.clear();
         emit_fn_ = &f;
 
         const Type* ret = type_of(f.return_type);
@@ -4244,20 +4607,58 @@ private:
 
         std::vector<std::string> param_tys;
         for (uint32_t ptid : f.param_types) {
+            const Type* pt = type_of(ptid);
+            if (pt && pt->kind == Type::Pointer &&
+                pt->width != StorageFunction) {
+                param_tys.push_back("");  // expanded pointer-value components
+                continue;
+            }
             std::string pty;
-            if (!signature_type(type_of(ptid), &pty, error)) return false;
+            if (!signature_type(pt, &pty, error)) return false;
             param_tys.push_back(pty);
         }
 
         os_ << "define " << (entry ? "" : "internal ") << ret_ty
             << " @" << (entry ? "main" : ("fn" + std::to_string(f.id)))
             << "(";
+        bool need_param_comma = false;
+        auto param_sep = [&]() {
+            if (need_param_comma) os_ << ", ";
+            need_param_comma = true;
+        };
         for (size_t i = 0; i < f.param_ids.size(); ++i) {
-            if (i) os_ << ", ";
-            os_ << param_tys[i] << " %p" << f.param_ids[i];
+            const uint32_t id = f.param_ids[i];
+            const Type* pt = type_of(f.param_types[i]);
+            if (pt && pt->kind == Type::Pointer &&
+                pt->width != StorageFunction) {
+                const uint32_t sc = pt->width;
+                if (sc == StorageStorageBuffer) {
+                    param_sep();
+                    os_ << "i64 " << pointer_component_name(id, "addr");
+                    if (opts_.robust_buffer_access) {
+                        param_sep();
+                        os_ << "i64 " << pointer_component_name(id, "base");
+                        param_sep();
+                        os_ << "i64 " << pointer_component_name(id, "end");
+                    }
+                } else if (sc == StorageWorkgroup) {
+                    param_sep();
+                    os_ << "i32 " << pointer_component_name(id, "wg");
+                } else if (sc == StoragePhysicalStorageBuffer) {
+                    param_sep();
+                    os_ << "i64 " << pointer_component_name(id, "addr");
+                } else {
+                    return fail(error,
+                                "unsupported helper pointer parameter "
+                                "storage class " + std::to_string(sc));
+                }
+                continue;
+            }
+            param_sep();
+            os_ << param_tys[i] << " %p" << id;
         }
         if (!entry && uses_helper_state_) {
-            if (!f.param_ids.empty()) os_ << ", ";
+            param_sep();
             os_ << "ptr %helper_state_arg";
         }
         os_ << ")" << (entry ? "" : " alwaysinline") << " {\n";
@@ -4266,7 +4667,7 @@ private:
             uses_helper_state_ ? (entry ? "%helper_state"
                                         : "%helper_state_arg")
                                : "";
-        bind_parameters(f, param_tys, error);
+        if (!bind_parameters(f, param_tys, error)) return false;
         const bool zero_wg = entry && workgroup_zero_init_;
         bool first = true;
         if (entry && graphics_) {
@@ -4304,6 +4705,7 @@ private:
             first = false;
         }
         for (const Block& b : f.blocks) {
+            ++block_serial_;
             os_ << "bb" << b.id << ":\n";
             if (first) {
                 if (!emit_function_prologue(f, entry, error)) return false;
@@ -4317,7 +4719,8 @@ private:
                 if (ins.op == OpVariable) continue;
                 if (!lower_insn(ins, error)) return false;
                 if (produces_result(ins.op) && ins.args.size() > 1)
-                    alias_forward_result(ins.args[1]);
+                    if (!alias_forward_result(ins.args[1], error))
+                        return false;
             }
         }
         for (const std::string& block : switch_blocks_) os_ << block;
@@ -4345,10 +4748,44 @@ private:
                 return fail(error, "helper parameter cannot be void");
             if (t->kind == Type::Pointer) {
                 const Type* pointee = type_of(t->elem);
-                if (!pointee || t->width != StorageFunction)
+                if (!pointee)
                     return fail(error,
-                                "helper pointer parameters must point at "
-                                "Function storage");
+                                "helper pointer parameter has an unknown "
+                                "pointee type");
+                if (t->width != StorageFunction) {
+                    if (!validate_pointer_value_type(
+                            f.param_types[i],
+                            "OpFunctionParameter pointer value", error))
+                        return false;
+                    Ptr p;
+                    p.cur_type = t->elem;
+                    p.pointer_value_ready = true;
+                    if (t->width == StorageStorageBuffer) {
+                        p.space = Ptr::Space::Storage;
+                        p.storage = StorageStorageBuffer;
+                        p.val_addr = pointer_component_name(id, "addr");
+                        if (opts_.robust_buffer_access) {
+                            p.val_base =
+                                pointer_component_name(id, "base");
+                            p.val_end = pointer_component_name(id, "end");
+                        }
+                    } else if (t->width == StorageWorkgroup) {
+                        p.space = Ptr::Space::Shared;
+                        p.storage = StorageWorkgroup;
+                        p.val_wg = pointer_component_name(id, "wg");
+                    } else {
+                        p.space = Ptr::Space::Physical;
+                        p.storage = StoragePhysicalStorageBuffer;
+                        p.val_addr = pointer_component_name(id, "addr");
+                        Emitted iv;
+                        iv.ty = "i64";
+                        iv.text = p.val_addr;
+                        values_[id] = iv;
+                        uses_bda_ = true;
+                    }
+                    ptrs_[id] = p;
+                    continue;
+                }
                 Ptr p;
                 p.space = Ptr::Space::Function;
                 p.llvm = arg;
@@ -4413,6 +4850,9 @@ private:
                  "declare ptr @aurora.buffer_array(i32, i32, i32)",
                  "declare ptr @aurora.uniform_buffer_array(i32, i32, i32)",
                  "declare ptr @aurora.shared(i32)",
+                 "declare ptr @aurora.shared_ptr(i32)",
+                 "declare i32 @aurora.shared_offset(ptr)",
+                 "declare ptr @aurora.buffer_ptr(i64)",
                  "declare ptr @aurora.stage_in(i32)",
                  "declare ptr @aurora.stage_out(i32)",
                  "declare void @aurora.barrier()",
@@ -4786,6 +5226,17 @@ private:
                                  ? type_of(vt->elem)
                                  : nullptr;
             if (!pt) return fail(error, "function variable has a bad type");
+            if (pt->kind == Type::Pointer) {
+                Ptr p;
+                p.var_id = kv.first;
+                p.cur_type = vt->elem;
+                p.storage = v.storage;
+                if (!setup_pointer_var(pt, "%var" + std::to_string(kv.first),
+                                       &p, error))
+                    return false;
+                ptrs_[kv.first] = p;
+                continue;
+            }
             if (pt->kind == Type::Coop) {
                 const uint32_t tile = alloc_coop_tile();
                 coop_var_tiles_[kv.first] = tile;
@@ -4998,6 +5449,13 @@ private:
                     break;
                 case StoragePrivate: {
                     p.space = Ptr::Space::Function;
+                    if (pt->kind == Type::Pointer) {
+                        if (!setup_pointer_var(
+                                pt, "%priv" + std::to_string(kv.first), &p,
+                                error))
+                            return false;
+                        break;
+                    }
                     if (pt->kind == Type::Array ||
                         pt->kind == Type::Vector ||
                         pt->kind == Type::Matrix) {
@@ -5130,6 +5588,7 @@ private:
                                  ? type_of(vt->elem)
                                  : nullptr;
             if (!pt) return fail(error, "function variable has a bad type");
+            if (pt->kind == Type::Pointer) continue;  // set up above
             Ptr p;
             p.var_id = kv.first;
             p.cur_type = vt->elem;
@@ -5146,6 +5605,19 @@ private:
                 p.llvm = alloca_names_.at(kv.first);
             }
             ptrs_[kv.first] = p;
+        }
+        // Pointer phi operands from module-level descriptor variables are
+        // materialised once in the entry prologue so the phi itself only
+        // emits SSA phi instructions.
+        for (uint32_t id : pointer_phi_operands_) {
+            auto pit = ptrs_.find(id);
+            if (pit == ptrs_.end() || pit->second.pointer_var) continue;
+            if (pit->second.pointer_value_ready) continue;
+            if (pit->second.space != Ptr::Space::Storage &&
+                pit->second.space != Ptr::Space::Shared)
+                continue;
+            if (!materialize_pointer_value(id, &pit->second, error))
+                return false;
         }
         return true;
     }
@@ -5266,21 +5738,51 @@ private:
     // A phi may textually precede the value defined on its backedge.  When
     // such a value is later emitted under an internal %g name, give it the
     // canonical %v<id> name the phi already references.
-    void alias_forward_result(uint32_t id) {
-        if (!forward_ids_.count(id)) return;
+    bool alias_forward_result(uint32_t id, std::string* error) {
+        if (!forward_ids_.count(id)) return true;
+        auto pit = ptrs_.find(id);
+        if (pit != ptrs_.end() && !pit->second.pointer_var &&
+            pit->second.space != Ptr::Space::Physical) {
+            Ptr& p = pit->second;
+            if (!p.pointer_value_ready) {
+                if (!materialize_pointer_value(id, &p, error)) return false;
+            }
+            auto alias_field = [&](std::string& field, const char* suffix,
+                                   const char* ty) {
+                if (field.empty()) return;
+                const std::string alias =
+                    pointer_component_name(id, suffix);
+                if (field == alias) return;
+                if (field[0] == '%') {
+                    emit_line(alias + " = add " + ty + " " + field + ", 0");
+                    field = alias;
+                }
+            };
+            if (p.space == Ptr::Space::Storage) {
+                alias_field(p.val_addr, "addr", "i64");
+                if (opts_.robust_buffer_access) {
+                    alias_field(p.val_base, "base", "i64");
+                    alias_field(p.val_end, "end", "i64");
+                }
+            } else if (p.space == Ptr::Space::Shared) {
+                alias_field(p.val_wg, "wg", "i32");
+            }
+        }
         auto it = values_.find(id);
-        if (it == values_.end()) return;
+        if (it == values_.end()) return true;
         Emitted& e = it->second;
-        if (e.coop || e.is_vector()) return;
-        if (e.text.size() < 2 || e.text[0] != '%' || e.text[1] != 'g') return;
+        if (e.coop || e.is_vector()) return true;
+        if (e.text.size() < 2 || e.text[0] != '%' || e.text[1] != 'g')
+            return true;
         const std::string alias = "%v" + std::to_string(id);
         if (e.ty == "float")
             emit_line(alias + " = fadd float " + e.text + ", 0.0");
         else if (e.ty == "i16" || e.ty == "i32" || e.ty == "i64")
             emit_line(alias + " = add " + e.ty + " " + e.text + ", 0");
         else
-            return;
+            return true;
         e.text = alias;
+        return true;
     }
 
     uint32_t alloc_coop_tile() {
@@ -5473,6 +5975,32 @@ private:
     // ----- pointer chasing -------------------------------------------------
     void ensure_base(Ptr* p) {
         if (!p->llvm.empty()) return;
+        if (p->pointer_value_ready) {
+            if (p->space == Ptr::Space::Storage && !p->val_addr.empty()) {
+                p->llvm = tmp_expr("call ptr @aurora.buffer_ptr(i64 " +
+                                   p->val_addr + ")");
+                if (opts_.robust_buffer_access && !p->val_base.empty() &&
+                    !p->val_end.empty()) {
+                    p->base_llvm = p->val_base;
+                    if (p->range_llvm.empty())
+                        p->range_llvm = tmp_expr(
+                            "sub i64 " + p->val_end + ", " + p->val_base);
+                    if (p->offset_expr.empty())
+                        p->offset_expr = tmp_expr(
+                            "sub i64 " + p->val_addr + ", " + p->val_base);
+                }
+                return;
+            }
+            if (p->space == Ptr::Space::Shared && !p->val_wg.empty()) {
+                p->llvm = tmp_expr("call ptr @aurora.shared_ptr(i32 " +
+                                   p->val_wg + ")");
+                return;
+            }
+            if (p->space == Ptr::Space::Physical && !p->val_addr.empty()) {
+                p->llvm = tmp_expr("inttoptr i64 " + p->val_addr + " to ptr");
+                return;
+            }
+        }
         if (p->space == Ptr::Space::StageIn ||
             p->space == Ptr::Space::StageOut) {
             p->llvm = tmp_expr(
@@ -5484,6 +6012,19 @@ private:
         if (p->space == Ptr::Space::Storage) {
             auto it = buffer_slots_.find(p->var_id);
             if (it != buffer_slots_.end()) {
+                const bool cacheable =
+                    uses_logical_pointer_values_ && !p->descriptor_array &&
+                    p->var_id != 0 && p->storage == StorageStorageBuffer;
+                const auto key = std::make_pair(p->var_id, block_serial_);
+                if (cacheable && desc_base_cache_.count(key)) {
+                    p->llvm = desc_base_cache_.at(key);
+                    p->base_llvm = p->llvm;
+                    if (opts_.robust_buffer_access) {
+                        p->range_llvm = desc_range_cache_.at(key);
+                        if (p->offset_expr.empty()) p->offset_expr = "0";
+                    }
+                    return;
+                }
                 const char* fn = p->storage == StorageUniform
                                      ? "aurora.uniform_buffer"
                                      : "aurora.buffer";
@@ -5495,6 +6036,11 @@ private:
                         "call i64 @aurora.buffer_range(i32 " +
                         std::to_string(it->second) + ")");
                     if (p->offset_expr.empty()) p->offset_expr = "0";
+                }
+                if (cacheable) {
+                    desc_base_cache_[key] = p->llvm;
+                    if (opts_.robust_buffer_access)
+                        desc_range_cache_[key] = p->range_llvm;
                 }
             }
         }
@@ -5562,20 +6108,414 @@ private:
         return true;
     }
 
+    // Allocate the scalar LLVM slots backing a Function/Private pointer
+    // storage variable whose pointee is a bounded variable-pointer type.
+    bool setup_pointer_var(const Type* pv, const std::string& base,
+                           Ptr* p, std::string* error) {
+        if (!pv || pv->kind != Type::Pointer)
+            return fail(error, "pointer variable has a non-pointer type");
+        const uint32_t sc = pv->width;
+        p->pointer_var = true;
+        p->ptr_storage_class = sc;
+        p->ptr_pointee_type = pv->elem;
+        auto alloc_slot = [&](const std::string& slot,
+                              const std::string& ty, uint32_t align) {
+            os_ << "  " << slot << " = alloca " << ty << ", align " << align
+                << "\n";
+            emit_line("store " + ty + " " + zero_literal(ty) + ", ptr " +
+                      slot + ", align " + std::to_string(align));
+        };
+        if (sc == StorageStorageBuffer) {
+            p->pv_addr_slot = base + "_addr";
+            alloc_slot(p->pv_addr_slot, "i64", 8);
+            if (opts_.robust_buffer_access) {
+                p->pv_base_slot = base + "_base";
+                p->pv_end_slot = base + "_end";
+                alloc_slot(p->pv_base_slot, "i64", 8);
+                alloc_slot(p->pv_end_slot, "i64", 8);
+            }
+            return true;
+        }
+        if (sc == StorageWorkgroup) {
+            p->pv_wg_slot = base + "_wg";
+            alloc_slot(p->pv_wg_slot, "i32", 4);
+            return true;
+        }
+        if (sc == StoragePhysicalStorageBuffer) {
+            p->pv_addr_slot = base + "_addr";
+            alloc_slot(p->pv_addr_slot, "i64", 8);
+            return true;
+        }
+        return fail(error,
+                    "pointer variable storage class " +
+                        std::to_string(sc) +
+                        " is not supported (only StorageBuffer, Workgroup and "
+                        "PhysicalStorageBuffer pointer values are supported)");
+    }
+
+    // Materialise the canonical scalar value representation of an SSA pointer
+    // value.  StorageBuffer pointers carry a 64-bit address and (under robust
+    // buffer access) the [base,end) descriptor window; Workgroup pointers carry
+    // a 32-bit shared-memory offset; PhysicalStorageBuffer pointers carry the
+    // 64-bit BDA address.
+    bool materialize_pointer_address(Ptr* p, std::string* error) {
+        if (p->space == Ptr::Space::Physical) {
+            if (p->val_addr.empty()) {
+                ensure_base(p);
+                flush_ptr(p);
+                if (p->llvm.empty())
+                    return fail(error,
+                                "PhysicalStorageBuffer pointer value has no "
+                                "address");
+                p->val_addr =
+                    tmp_expr("ptrtoint ptr " + p->llvm + " to i64");
+            }
+            p->pointer_value_ready = true;
+            return true;
+        }
+        if (p->space == Ptr::Space::Storage) {
+            if (p->storage != StorageStorageBuffer)
+                return fail(error,
+                            "variable pointer value must reference a "
+                            "StorageBuffer block (uniform blocks are not "
+                            "supported as pointer values)");
+            if (p->val_addr.empty()) {
+                ensure_base(p);
+                flush_ptr(p);
+                if (p->llvm.empty())
+                    return fail(error,
+                                "StorageBuffer pointer value has no base "
+                                "address");
+                p->val_addr = tmp_expr("ptrtoint ptr " + p->llvm + " to i64");
+            }
+            p->pointer_value_ready = true;
+            return true;
+        }
+        if (p->space == Ptr::Space::Shared) {
+            if (p->val_wg.empty()) {
+                ensure_base(p);
+                if (p->llvm.empty())
+                    return fail(error, "Workgroup pointer value has no base");
+                p->val_wg = tmp_expr(
+                    "call i32 @aurora.shared_offset(ptr " + p->llvm + ")");
+            }
+            p->pointer_value_ready = true;
+            return true;
+        }
+        return fail(error,
+                    "pointer value uses an unsupported storage class (only "
+                    "StorageBuffer, Workgroup and PhysicalStorageBuffer pointer "
+                    "values are supported)");
+    }
+
+    bool materialize_pointer_value(uint32_t id, Ptr* p, std::string* error) {
+        (void)id;
+        if (!materialize_pointer_address(p, error)) return false;
+        if (p->space == Ptr::Space::Storage &&
+            opts_.robust_buffer_access && p->val_base.empty()) {
+            if (p->origin_var != 0) {
+                auto sit = buffer_slots_.find(p->origin_var);
+                if (sit == buffer_slots_.end())
+                    return fail(error,
+                                "StorageBuffer pointer origin has no "
+                                "descriptor slot");
+                const std::string basep = tmp_expr(
+                    "call ptr @aurora.buffer(i32 " +
+                    std::to_string(sit->second) + ")");
+                p->val_base =
+                    tmp_expr("ptrtoint ptr " + basep + " to i64");
+                const std::string range = tmp_expr(
+                    "call i64 @aurora.buffer_range(i32 " +
+                    std::to_string(sit->second) + ")");
+                p->val_end = tmp_expr("add i64 " + p->val_base + ", " + range);
+            } else {
+                if (p->base_llvm.empty() || p->range_llvm.empty())
+                    return fail(error,
+                                "StorageBuffer pointer value has no robust "
+                                "descriptor range metadata");
+                p->val_base =
+                    tmp_expr("ptrtoint ptr " + p->base_llvm + " to i64");
+                p->val_end = tmp_expr("add i64 " + p->val_base + ", " +
+                                      p->range_llvm);
+            }
+        }
+        return true;
+    }
+
+    bool pointer_value_components(uint32_t id, uint32_t ptr_type_id,
+                                  std::string* addr, std::string* base,
+                                  std::string* end, std::string* wg,
+                                  std::string* error) {
+        addr->clear();
+        base->clear();
+        end->clear();
+        wg->clear();
+        const Type* pt = type_of(ptr_type_id);
+        if (!pt || pt->kind != Type::Pointer)
+            return fail(error, "pointer value has a non-pointer type");
+        const uint32_t sc = pt->width;
+        if (!supported_pointer_value_storage(sc))
+            return fail(error,
+                        "pointer value uses unsupported pointer storage class " +
+                            std::to_string(sc));
+        if (pointer_constant_null(id)) {
+            if (sc == StorageWorkgroup) {
+                *wg = "0";
+            } else {
+                *addr = "0";
+                if (sc == StorageStorageBuffer &&
+                    opts_.robust_buffer_access) {
+                    *base = "0";
+                    *end = "0";
+                }
+            }
+            return true;
+        }
+        auto pit = ptrs_.find(id);
+        if (pit == ptrs_.end()) {
+            auto vit = values_.find(id);
+            if (sc == StoragePhysicalStorageBuffer && vit != values_.end() &&
+                vit->second.ty == "i64" && !vit->second.is_vector()) {
+                *addr = vit->second.text;
+                return true;
+            }
+            return fail(error,
+                        "pointer value %" + std::to_string(id) +
+                            " has no pointer definition");
+        }
+        Ptr p = pit->second;
+        if (!materialize_pointer_value(id, &p, error)) return false;
+        ptrs_[id] = p;
+        if (sc == StorageStorageBuffer) {
+            if (p.space != Ptr::Space::Storage ||
+                p.storage != StorageStorageBuffer)
+                return fail(error,
+                            "StorageBuffer pointer value has a mismatched "
+                            "memory storage class");
+            *addr = p.val_addr;
+            if (opts_.robust_buffer_access) {
+                *base = p.val_base;
+                *end = p.val_end;
+                if (base->empty() || end->empty())
+                    return fail(error,
+                                "StorageBuffer pointer value is missing its "
+                                "robust range window");
+            }
+            return true;
+        }
+        if (sc == StorageWorkgroup) {
+            if (p.space != Ptr::Space::Shared)
+                return fail(error,
+                            "Workgroup pointer value has a mismatched storage "
+                            "class");
+            *wg = p.val_wg;
+            if (wg->empty())
+                return fail(error,
+                            "Workgroup pointer value has no shared offset");
+            return true;
+        }
+        if (sc == StoragePhysicalStorageBuffer) {
+            if (p.space != Ptr::Space::Physical)
+                return fail(error,
+                            "PhysicalStorageBuffer pointer value has a "
+                            "mismatched storage class");
+            *addr = p.val_addr;
+            if (addr->empty())
+                return fail(error,
+                            "PhysicalStorageBuffer pointer value has no "
+                            "address");
+            uses_bda_ = true;
+            return true;
+        }
+        return fail(error, "unsupported pointer value storage class");
+    }
+
+    bool pointer_address_component(uint32_t id, uint32_t ptr_type_id,
+                                   std::string* addr, std::string* error) {
+        const Type* pt = type_of(ptr_type_id);
+        if (!pt || pt->kind != Type::Pointer)
+            return fail(error, "pointer value has a non-pointer type");
+        if (pointer_constant_null(id)) {
+            *addr = "0";
+            return true;
+        }
+        auto pit = ptrs_.find(id);
+        if (pit == ptrs_.end())
+            return fail(error,
+                        "pointer value %" + std::to_string(id) +
+                            " has no pointer definition");
+        Ptr p = pit->second;
+        if (!materialize_pointer_address(&p, error)) return false;
+        ptrs_[id] = p;
+        if (pt->width == StoragePhysicalStorageBuffer) {
+            if (p.space != Ptr::Space::Physical)
+                return fail(error, "PhysicalStorageBuffer pointer value has a "
+                                   "mismatched storage class");
+            uses_bda_ = true;
+        } else if (pt->width == StorageStorageBuffer) {
+            if (p.space != Ptr::Space::Storage ||
+                p.storage != StorageStorageBuffer)
+                return fail(error, "StorageBuffer pointer value has a "
+                                   "mismatched storage class");
+        } else {
+            return fail(error, "pointer address component is only supported "
+                               "for StorageBuffer/PhysicalStorageBuffer");
+        }
+        *addr = p.val_addr;
+        if (addr->empty())
+            return fail(error, "pointer value has no address");
+        return true;
+    }
+
+    bool pointer_from_components(uint32_t ptr_type_id, const std::string& addr,
+                                 const std::string& base,
+                                 const std::string& end,
+                                 const std::string& wg, Ptr* out,
+                                 std::string* error) {
+        const Type* pt = type_of(ptr_type_id);
+        if (!pt || pt->kind != Type::Pointer)
+            return fail(error, "pointer result has a non-pointer type");
+        const uint32_t sc = pt->width;
+        Ptr p;
+        p.cur_type = pt->elem;
+        p.pointer_value_ready = true;
+        if (sc == StorageStorageBuffer) {
+            if (addr.empty())
+                return fail(error,
+                            "StorageBuffer pointer value has no address");
+            p.space = Ptr::Space::Storage;
+            p.storage = StorageStorageBuffer;
+            p.val_addr = addr;
+            if (opts_.robust_buffer_access) {
+                if (base.empty() || end.empty())
+                    return fail(error,
+                                "StorageBuffer pointer value is missing its "
+                                "robust range window");
+                p.val_base = base;
+                p.val_end = end;
+            }
+            *out = p;
+            return true;
+        }
+        if (sc == StorageWorkgroup) {
+            if (wg.empty())
+                return fail(error,
+                            "Workgroup pointer value has no shared offset");
+            p.space = Ptr::Space::Shared;
+            p.storage = StorageWorkgroup;
+            p.val_wg = wg;
+            *out = p;
+            return true;
+        }
+        if (sc == StoragePhysicalStorageBuffer) {
+            if (addr.empty())
+                return fail(error,
+                            "PhysicalStorageBuffer pointer value has no "
+                            "address");
+            p.space = Ptr::Space::Physical;
+            p.storage = StoragePhysicalStorageBuffer;
+            p.val_addr = addr;
+            uses_bda_ = true;
+            *out = p;
+            return true;
+        }
+        return fail(error,
+                    "pointer value storage class " + std::to_string(sc) +
+                        " is not supported");
+    }
+
+    std::string pointer_component_name(uint32_t id, const char* suffix) {
+        return "%pv" + std::to_string(id) + "_" + suffix;
+    }
+
+    std::string pointer_component_type(uint32_t ptr_type_id,
+                                       const char* suffix) {
+        const Type* pt = type_of(ptr_type_id);
+        if (pt && pt->kind == Type::Pointer &&
+            pt->width == StorageWorkgroup && std::string(suffix) == "wg")
+            return "i32";
+        return "i64";
+    }
+
     bool pointer_operand_i64(uint32_t id, std::string* out,
                              Ptr* space_out, std::string* error) {
+        if (pointer_constant_null(id)) {
+            auto cit = constants_.find(id);
+            const Type* ct = cit == constants_.end()
+                                 ? nullptr
+                                 : type_of(cit->second.type);
+            if (!ct || ct->kind != Type::Pointer)
+                return fail(error, "null pointer constant has a bad type");
+            if (ct->width == StorageStorageBuffer) {
+                if (!require_pointer_storage(StorageStorageBuffer,
+                                             "StorageBuffer pointer operand",
+                                             error))
+                    return false;
+            } else if (ct->width == StorageWorkgroup) {
+                if (!require_pointer_storage(StorageWorkgroup,
+                                             "Workgroup pointer operand",
+                                             error))
+                    return false;
+            } else if (ct->width != StoragePhysicalStorageBuffer) {
+                return fail(error,
+                            "null pointer operand has unsupported storage "
+                            "class " + std::to_string(ct->width));
+            }
+            if (space_out) {
+                Ptr p;
+                p.cur_type = ct->elem;
+                p.storage = ct->width;
+                if (ct->width == StorageWorkgroup) p.space = Ptr::Space::Shared;
+                else if (ct->width == StorageStorageBuffer)
+                    p.space = Ptr::Space::Storage;
+                else p.space = Ptr::Space::Physical;
+                *space_out = p;
+            }
+            *out = "0";
+            return true;
+        }
         auto pit = ptrs_.find(id);
         if (pit == ptrs_.end())
             return fail(error, "pointer operand %" + std::to_string(id) +
                                    " has no pointer definition");
         Ptr p = pit->second;
-        ensure_base(&p);
-        flush_ptr(&p);
-        if (p.llvm.empty())
+        if (!materialize_pointer_value(id, &p, error)) return false;
+        ptrs_[id] = p;
+        if (p.space == Ptr::Space::Shared) {
+            if (p.storage != StorageWorkgroup) {
+                // Ptr::Space::Shared is used only for Workgroup memory.
+            }
+            if (!require_pointer_storage(StorageWorkgroup,
+                                         "Workgroup pointer comparison",
+                                         error))
+                return false;
+            if (p.val_wg.empty())
+                return fail(error,
+                            "Workgroup pointer operand has no shared offset");
+            *out = tmp_expr("zext i32 " + p.val_wg + " to i64");
+        } else if (p.space == Ptr::Space::Storage) {
+            if (p.storage != StorageStorageBuffer)
+                return fail(error,
+                            "logical pointer operand must reference a "
+                            "StorageBuffer block");
+            if (!require_pointer_storage(StorageStorageBuffer,
+                                         "StorageBuffer pointer comparison",
+                                         error))
+                return false;
+            if (p.val_addr.empty())
+                return fail(error, "StorageBuffer pointer operand has no "
+                                   "address");
+            *out = p.val_addr;
+        } else if (p.space == Ptr::Space::Physical) {
+            if (p.val_addr.empty())
+                return fail(error, "PhysicalStorageBuffer pointer operand has "
+                                   "no address");
+            *out = p.val_addr;
+        } else {
             return fail(error, "pointer operand %" + std::to_string(id) +
-                                   " has no base address");
+                                   " has an unsupported storage class");
+        }
         if (space_out) *space_out = p;
-        *out = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
         return true;
     }
 
@@ -5678,8 +6618,29 @@ private:
         if (pit == ptrs_.end())
             return fail(error, "access chain base is not a pointer");
         Ptr p = pit->second;
+        if (p.pointer_var)
+            return fail(error,
+                        "OpAccessChain cannot address a pointer-valued "
+                        "variable directly; load the pointer value first");
+        if (ptr_chain) {
+            if (p.space == Ptr::Space::Storage &&
+                p.storage == StorageStorageBuffer) {
+                if (!require_pointer_storage(StorageStorageBuffer,
+                                             "OpPtrAccessChain", error))
+                    return false;
+            } else if (p.space == Ptr::Space::Shared) {
+                if (!require_pointer_storage(StorageWorkgroup,
+                                             "OpPtrAccessChain", error))
+                    return false;
+            }
+        }
         p.dyn.clear();
+        // Materialise the base before clearing the derived canonical
+        // components; logical pointer values reconstruct their LLVM pointer
+        // lazily from the canonical address/shared offset.
         ensure_base(&p);
+        p.val_addr.clear();
+        p.val_wg.clear();
         size_t first_index = 3;
         if (ptr_chain) {
             // OpPtrAccessChain adds Element * sizeof(Pointee) before the
@@ -6041,6 +7002,16 @@ private:
             e.text = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
             values_[ptr_id] = e;
             uses_bda_ = true;
+            p.val_addr = e.text;
+            p.pointer_value_ready = true;
+        } else if (pointer_phi_operands_.count(ptr_id) &&
+                   (p.space == Ptr::Space::Storage ||
+                    p.space == Ptr::Space::Shared)) {
+            if (!materialize_pointer_value(ptr_id, &p, error)) return false;
+        }
+        if (uses_logical_pointer_values_) {
+            auto oit = ptr_origin_.find(ptr_id);
+            p.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
         }
         ptrs_[ptr_id] = p;
         return true;
@@ -6441,7 +7412,10 @@ private:
         }
         Ptr p;
         p.space = Ptr::Space::Physical;
+        p.storage = StoragePhysicalStorageBuffer;
         p.cur_type = rt->elem;
+        p.val_addr = addr;
+        p.pointer_value_ready = true;
         p.llvm = tmp_expr("inttoptr i64 " + addr + " to ptr");
         ptrs_[ins.args[1]] = p;
         uses_bda_ = true;
@@ -6471,6 +7445,11 @@ private:
             return fail(error,
                         "OpConvertPtrToU operand is not a pointer");
         Ptr p = pit->second;
+        if (p.space != Ptr::Space::Physical)
+            return fail(error,
+                        "OpConvertPtrToU/OpBitcast of a logical pointer value "
+                        "is not supported (only PhysicalStorageBuffer "
+                        "pointers may round-trip through integer addresses)");
         ensure_base(&p);
         flush_ptr(&p);
         if (p.llvm.empty())
@@ -7289,9 +8268,84 @@ private:
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "OpLoad has an unknown type");
         if (rt->kind == Type::Pointer) {
-            // Load a PhysicalStorageBuffer pointer value (for example the
-            // next-node address in a linked list).  The address is a 64-bit
-            // integer in memory; the shader pointer is the same pair.
+            if (!validate_pointer_value_type(result_type,
+                                             "OpLoad pointer value", error))
+                return false;
+            if (p.pointer_var) {
+                const Type* pv = type_of(p.cur_type);
+                if (!pv || pv->kind != Type::Pointer)
+                    return fail(error,
+                                "pointer variable has a non-pointer pointee "
+                                "type");
+                if (pv->width != rt->width || pv->elem != rt->elem)
+                    return fail(error,
+                                "OpLoad pointer type does not match the "
+                                "pointer variable element type");
+                Ptr np;
+                if (rt->width == StorageStorageBuffer) {
+                    if (p.pv_addr_slot.empty())
+                        return fail(error,
+                                    "StorageBuffer pointer variable has no "
+                                    "address slot");
+                    std::string addr = tmp_expr(
+                        "load i64, ptr " + p.pv_addr_slot + ", align 8");
+                    std::string base, end;
+                    if (opts_.robust_buffer_access) {
+                        if (p.pv_base_slot.empty() || p.pv_end_slot.empty())
+                            return fail(error,
+                                        "StorageBuffer pointer variable is "
+                                        "missing its robust range slots");
+                        base = tmp_expr("load i64, ptr " + p.pv_base_slot +
+                                        ", align 8");
+                        end = tmp_expr("load i64, ptr " + p.pv_end_slot +
+                                       ", align 8");
+                    }
+                    if (!pointer_from_components(result_type, addr, base, end,
+                                                 "", &np, error))
+                        return false;
+                } else if (rt->width == StorageWorkgroup) {
+                    if (p.pv_wg_slot.empty())
+                        return fail(error,
+                                    "Workgroup pointer variable has no "
+                                    "offset slot");
+                    const std::string wg = tmp_expr(
+                        "load i32, ptr " + p.pv_wg_slot + ", align 4");
+                    if (!pointer_from_components(result_type, "", "", "", wg,
+                                                 &np, error))
+                        return false;
+                } else if (rt->width == StoragePhysicalStorageBuffer) {
+                    if (p.pv_addr_slot.empty())
+                        return fail(error,
+                                    "PhysicalStorageBuffer pointer variable "
+                                    "has no address slot");
+                    const std::string addr = tmp_expr(
+                        "load i64, ptr " + p.pv_addr_slot + ", align 8");
+                    if (!pointer_from_components(result_type, addr, "", "", "",
+                                                 &np, error))
+                        return false;
+                    Emitted e;
+                    e.ty = "i64";
+                    e.uniform = false;
+                    e.text = addr;
+                    values_[result_id] = e;
+                } else {
+                    return fail(error,
+                                "pointer variable storage class " +
+                                    std::to_string(rt->width) +
+                                    " is not supported");
+                }
+                ptrs_[result_id] = np;
+                return true;
+            }
+            // Load a PhysicalStorageBuffer pointer value from memory (for
+            // example the next-node address in a linked list).  The address is
+            // a 64-bit integer in memory; the shader pointer is the same pair.
+            // Logical pointer values are only supported through pointer
+            // variables (Function/Private pointer storage), not memory.
+            if (rt->width != StoragePhysicalStorageBuffer)
+                return fail(error,
+                            "loading a logical pointer value from non-variable "
+                            "memory is not supported");
             if (!p.scalars.empty())
                 return fail(error,
                             "pointer loads from aggregate slots are not "
@@ -7307,7 +8361,10 @@ private:
             e.text = tmp_expr("load i64, ptr " + q.llvm + ", align 8");
             Ptr np;
             np.space = Ptr::Space::Physical;
+            np.storage = StoragePhysicalStorageBuffer;
             np.cur_type = rt->elem;
+            np.val_addr = e.text;
+            np.pointer_value_ready = true;
             np.llvm = tmp_expr("inttoptr i64 " + e.text + " to ptr");
             ptrs_[result_id] = np;
             uses_bda_ = true;
@@ -8040,14 +9097,33 @@ private:
         *out_ptr = q.llvm;
         out_ok->clear();
         if (!opts_.robust_buffer_access ||
-            q.space != Ptr::Space::Storage || q.base_llvm.empty() ||
-            q.range_llvm.empty())
+            q.space != Ptr::Space::Storage)
             return true;
-        const std::string off = q.offset_expr.empty() ? "0" : q.offset_expr;
+        std::string off, range;
+        if (q.origin_var != 0) {
+            auto sit = buffer_slots_.find(q.origin_var);
+            if (sit == buffer_slots_.end()) return true;
+            const std::string basep = tmp_expr(
+                "call ptr @aurora.buffer(i32 " +
+                std::to_string(sit->second) + ")");
+            const std::string base64 =
+                tmp_expr("ptrtoint ptr " + basep + " to i64");
+            const std::string addr = q.val_addr.empty()
+                                         ? tmp_expr("ptrtoint ptr " + q.llvm +
+                                                    " to i64")
+                                         : q.val_addr;
+            off = tmp_expr("sub i64 " + addr + ", " + base64);
+            range = tmp_expr("call i64 @aurora.buffer_range(i32 " +
+                             std::to_string(sit->second) + ")");
+        } else {
+            if (q.base_llvm.empty() || q.range_llvm.empty()) return true;
+            off = q.offset_expr.empty() ? "0" : q.offset_expr;
+            range = q.range_llvm;
+        }
         const std::string in_range =
-            tmp_expr("icmp ule i64 " + off + ", " + q.range_llvm);
+            tmp_expr("icmp ule i64 " + off + ", " + range);
         const std::string rem =
-            tmp_expr("sub i64 " + q.range_llvm + ", " + off);
+            tmp_expr("sub i64 " + range + ", " + off);
         const std::string fits =
             tmp_expr("icmp uge i64 " + rem + ", " + std::to_string(size));
         const std::string ok = tmp_expr("and i1 " + in_range + ", " + fits);
@@ -8124,6 +9200,60 @@ private:
         auto pit = ptrs_.find(ptr_id);
         if (pit == ptrs_.end()) return fail(error, "OpStore to non-pointer");
         Ptr p = pit->second;
+        if (p.pointer_var) {
+            const Type* st = type_of(p.cur_type);
+            if (!st || st->kind != Type::Pointer)
+                return fail(error,
+                            "pointer variable has a non-pointer element type");
+            if (!validate_pointer_value_type(p.cur_type,
+                                             "OpStore pointer value", error))
+                return false;
+            std::string addr, base, end, wg;
+            if (!pointer_value_components(value_id, p.cur_type, &addr, &base,
+                                          &end, &wg, error))
+                return false;
+            if (p.ptr_storage_class == StorageStorageBuffer) {
+                if (p.pv_addr_slot.empty())
+                    return fail(error,
+                                "StorageBuffer pointer variable has no "
+                                "address slot");
+                emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
+                          ", align 8");
+                if (opts_.robust_buffer_access) {
+                    if (p.pv_base_slot.empty() || p.pv_end_slot.empty())
+                        return fail(error,
+                                    "StorageBuffer pointer variable is "
+                                    "missing its robust range slots");
+                    emit_line("store i64 " + base + ", ptr " + p.pv_base_slot +
+                              ", align 8");
+                    emit_line("store i64 " + end + ", ptr " + p.pv_end_slot +
+                              ", align 8");
+                }
+                return true;
+            }
+            if (p.ptr_storage_class == StorageWorkgroup) {
+                if (p.pv_wg_slot.empty())
+                    return fail(error,
+                                "Workgroup pointer variable has no offset "
+                                "slot");
+                emit_line("store i32 " + wg + ", ptr " + p.pv_wg_slot +
+                          ", align 4");
+                return true;
+            }
+            if (p.ptr_storage_class == StoragePhysicalStorageBuffer) {
+                if (p.pv_addr_slot.empty())
+                    return fail(error,
+                                "PhysicalStorageBuffer pointer variable has "
+                                "no address slot");
+                emit_line("store i64 " + addr + ", ptr " + p.pv_addr_slot +
+                          ", align 8");
+                return true;
+            }
+            return fail(error,
+                        "pointer variable storage class " +
+                            std::to_string(p.ptr_storage_class) +
+                            " is not supported");
+        }
         const Type* whole_st = type_of(p.cur_type);
         if (whole_st && whole_st->kind == Type::Array &&
             !p.scalars.empty() && p.dyn_index.empty() &&
@@ -8152,6 +9282,32 @@ private:
             }
             return true;
         }
+        {
+            const Type* pst = type_of(p.cur_type);
+            if (pst && pst->kind == Type::Pointer) {
+                if (pst->width != StoragePhysicalStorageBuffer)
+                    return fail(error,
+                                "storing a logical pointer value in memory is "
+                                "not supported (use a Function/Private pointer "
+                                "variable or PhysicalStorageBuffer)");
+                if (!validate_pointer_value_type(
+                        p.cur_type, "OpStore pointer value", error))
+                    return false;
+                std::string addr, base, end, wg;
+                if (!pointer_value_components(value_id, p.cur_type, &addr,
+                                              &base, &end, &wg, error))
+                    return false;
+                Ptr q = p;
+                ensure_base(&q);
+                flush_ptr(&q);
+                if (q.llvm.empty())
+                    return fail(error,
+                                "pointer store to a pointer with no base");
+                emit_line("store i64 " + addr + ", ptr " + q.llvm +
+                          ", align 8");
+                return true;
+            }
+        }
         Emitted v;
         if (!operand(value_id, &v, error)) return false;
         if (p.space == Ptr::Space::Storage ||
@@ -8166,24 +9322,6 @@ private:
             return fail(error,
                         "store to a uniform block is not allowed (uniform "
                         "blocks are read-only; use a storage buffer)");
-        const Type* st = type_of(p.cur_type);
-        if (st && st->kind == Type::Pointer) {
-            // Store a PhysicalStorageBuffer pointer value.  Both the
-            // inttoptr result and a pointer loaded from memory carry the raw
-            // 64-bit address in `values_`.
-            if (v.ty != "i64")
-                return fail(error,
-                            "pointer store requires a 64-bit address value");
-            Ptr q = p;
-            ensure_base(&q);
-            flush_ptr(&q);
-            if (q.llvm.empty())
-                return fail(error,
-                            "pointer store to a pointer with no base");
-            emit_line("store i64 " + v.text + ", ptr " + q.llvm +
-                      ", align 8");
-            return true;
-        }
         if (p.helper_aggregate)
             return fail(error,
                         "writes to vector/matrix helper parameters are not "
@@ -10072,30 +11210,96 @@ private:
         if (!operand(ins.args[2], &c, error)) return false;
         Emitted out;
         if (rt->kind == Type::Pointer) {
-            if (c.ty != "i1")
-                return fail(error,
-                            "pointer select condition must be i1");
-            std::string ai, bi;
-            Ptr pa, pb;
-            if (!pointer_operand_i64(ins.args[3], &ai, &pa, error) ||
-                !pointer_operand_i64(ins.args[4], &bi, &pb, error))
+            if (!validate_pointer_value_type(result_type,
+                                             "OpSelect pointer", error))
                 return false;
-            if (pa.space != pb.space)
+            if (c.ty != "i1" || c.is_vector())
                 return fail(error,
-                            "pointer select operands must have the same "
-                            "storage class/address space");
+                            "pointer select condition must be a scalar bool");
+            std::string a_addr, a_base, a_end, a_wg;
+            std::string b_addr, b_base, b_end, b_wg;
+            const uint32_t sc = rt->width;
+            if (sc == StorageStorageBuffer) {
+                auto oit = ptr_origin_.find(result_id);
+                const uint32_t rorigin =
+                    oit == ptr_origin_.end() ? 0u : oit->second;
+                if (opts_.robust_buffer_access && rorigin != 0) {
+                    std::string ai, bi;
+                    if (!pointer_address_component(ins.args[3], result_type,
+                                                   &ai, error) ||
+                        !pointer_address_component(ins.args[4], result_type,
+                                                   &bi, error))
+                        return false;
+                    const std::string addr = tmp_expr(
+                        "select i1 " + c.text + ", i64 " + ai + ", i64 " + bi);
+                    Ptr np;
+                    np.space = Ptr::Space::Storage;
+                    np.storage = StorageStorageBuffer;
+                    np.cur_type = rt->elem;
+                    np.pointer_value_ready = true;
+                    np.origin_var = rorigin;
+                    np.val_addr = addr;
+                    ptrs_[result_id] = np;
+                    return true;
+                }
+            }
+            if (!pointer_value_components(ins.args[3], result_type, &a_addr,
+                                          &a_base, &a_end, &a_wg, error) ||
+                !pointer_value_components(ins.args[4], result_type, &b_addr,
+                                          &b_base, &b_end, &b_wg, error))
+                return false;
+            if (sc == StorageStorageBuffer) {
+                auto oit = ptr_origin_.find(result_id);
+                const uint32_t rorigin =
+                    oit == ptr_origin_.end() ? 0u : oit->second;
+                const std::string addr = tmp_expr(
+                    "select i1 " + c.text + ", i64 " + a_addr + ", i64 " +
+                    b_addr);
+                std::string base, end;
+                if (opts_.robust_buffer_access) {
+                    if (a_base == b_base) {
+                        base = a_base;
+                    } else {
+                        base = tmp_expr("select i1 " + c.text + ", i64 " +
+                                        a_base + ", i64 " + b_base);
+                    }
+                    if (a_end == b_end) {
+                        end = a_end;
+                    } else {
+                        end = tmp_expr("select i1 " + c.text + ", i64 " +
+                                       a_end + ", i64 " + b_end);
+                    }
+                }
+                Ptr np;
+                if (!pointer_from_components(result_type, addr, base, end, "",
+                                             &np, error))
+                    return false;
+                np.origin_var = rorigin;
+                ptrs_[result_id] = np;
+                return true;
+            }
+            if (sc == StorageWorkgroup) {
+                const std::string wg = tmp_expr(
+                    "select i1 " + c.text + ", i32 " + a_wg + ", i32 " + b_wg);
+                Ptr np;
+                if (!pointer_from_components(result_type, "", "", "", wg, &np,
+                                             error))
+                    return false;
+                ptrs_[result_id] = np;
+                return true;
+            }
+            // PhysicalStorageBuffer: preserve the existing raw 64-bit select.
             const std::string text = tmp_expr(
-                "select i1 " + c.text + ", i64 " + ai + ", i64 " + bi);
+                "select i1 " + c.text + ", i64 " + a_addr + ", i64 " + b_addr);
             Ptr np;
-            np.space = pa.space;
-            np.cur_type = rt->elem;
-            np.llvm = tmp_expr("inttoptr i64 " + text + " to ptr");
+            if (!pointer_from_components(result_type, text, "", "", "", &np,
+                                         error))
+                return false;
             ptrs_[result_id] = np;
             Emitted iv;
             iv.ty = "i64";
             iv.text = text;
             values_[result_id] = iv;
-            if (pa.space == Ptr::Space::Physical) uses_bda_ = true;
             return true;
         }
         if (!operand(ins.args[3], &a, error) ||
@@ -13401,10 +14605,44 @@ private:
 
         std::string call = "call " + ret_sig + " @fn" +
                            std::to_string(callee->id) + "(";
-        if (uses_helper_state_) call += "ptr " + helper_state_ptr_;
+        bool need_arg_comma = false;
+        auto append_arg = [&](const std::string& typed_text) {
+            if (need_arg_comma) call += ", ";
+            call += typed_text;
+            need_arg_comma = true;
+        };
+        if (uses_helper_state_)
+            append_arg("ptr " + helper_state_ptr_);
         for (size_t i = 0; i < callee->param_ids.size(); ++i) {
             const uint32_t ptid = callee->param_types[i];
             const Type* pt = type_of(ptid);
+            if (pt && pt->kind == Type::Pointer &&
+                pt->width != StorageFunction) {
+                if (!validate_pointer_value_type(
+                        ptid, "OpFunctionCall pointer argument", error))
+                    return false;
+                std::string addr, base, end, wg;
+                if (!pointer_value_components(ins.args[3 + i], ptid, &addr,
+                                              &base, &end, &wg, error))
+                    return false;
+                if (pt->width == StorageStorageBuffer) {
+                    append_arg("i64 " + addr);
+                    if (opts_.robust_buffer_access) {
+                        append_arg("i64 " + base);
+                        append_arg("i64 " + end);
+                    }
+                } else if (pt->width == StorageWorkgroup) {
+                    append_arg("i32 " + wg);
+                } else if (pt->width == StoragePhysicalStorageBuffer) {
+                    append_arg("i64 " + addr);
+                } else {
+                    return fail(error,
+                                "unsupported helper pointer parameter "
+                                "storage class " +
+                                    std::to_string(pt->width));
+                }
+                continue;
+            }
             std::string sig;
             if (!signature_type(pt, &sig, error)) return false;
             Emitted arg;
@@ -13417,8 +14655,7 @@ private:
                 if (!operand(ins.args[3 + i], &arg, error)) return false;
                 if (!pack_value(pt, arg, &text, error)) return false;
             }
-            if (i || uses_helper_state_) call += ", ";
-            call += sig + " " + text;
+            append_arg(sig + " " + text);
         }
         call += ")";
         if (ret->kind == Type::Void) {
@@ -14940,6 +16177,54 @@ private:
                 return pointer_compare(ins, error);
             case OpCopyObject: {
                 if (ins.args.size() < 3) return fail(error, "malformed copy");
+                const Type* crt = type_of(ins.args[0]);
+                if (crt && crt->kind == Type::Pointer) {
+                    if (!validate_pointer_value_type(
+                            ins.args[0], "OpCopyObject pointer", error))
+                        return false;
+                    const uint32_t src = ins.args[2];
+                    Ptr np;
+                    if (pointer_constant_null(src)) {
+                        if (crt->width == StorageStorageBuffer) {
+                            if (!pointer_from_components(
+                                    ins.args[0], "0",
+                                    opts_.robust_buffer_access ? "0" : "",
+                                    opts_.robust_buffer_access ? "0" : "",
+                                    "", &np, error))
+                                return false;
+                        } else if (crt->width == StorageWorkgroup) {
+                            if (!pointer_from_components(ins.args[0], "", "",
+                                                         "", "0", &np, error))
+                                return false;
+                        } else {
+                            if (!pointer_from_components(ins.args[0], "0", "",
+                                                         "", "", &np, error))
+                                return false;
+                        }
+                    } else {
+                        auto spit = ptrs_.find(src);
+                        if (spit == ptrs_.end())
+                            return fail(error,
+                                        "pointer OpCopyObject operand has no "
+                                        "pointer definition");
+                        np = spit->second;
+                        if (!np.pointer_value_ready) {
+                            Ptr sp = np;
+                            if (!materialize_pointer_value(src, &sp, error))
+                                return false;
+                            ptrs_[src] = sp;
+                            np = sp;
+                        }
+                        np.cur_type = crt->elem;
+                    }
+                    auto oit = ptr_origin_.find(ins.args[1]);
+                    np.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
+                    ptrs_[ins.args[1]] = np;
+                    auto vit = values_.find(src);
+                    if (vit != values_.end())
+                        values_[ins.args[1]] = vit->second;
+                    return true;
+                }
                 Emitted v;
                 if (!operand(ins.args[2], &v, error)) return false;
                 values_[ins.args[1]] = v;
@@ -15281,6 +16566,151 @@ private:
                 if (!t) return fail(error, "OpPhi has an unknown type");
                 if (t->kind == Type::Vector)
                     return fail(error, "vector OpPhi is not supported");
+                if (t->kind == Type::Pointer &&
+                    t->width != StoragePhysicalStorageBuffer) {
+                    if (!validate_pointer_value_type(result_type,
+                                                     "OpPhi pointer", error))
+                        return false;
+                    const uint32_t sc = t->width;
+                    std::vector<std::string> suffixes;
+                    std::vector<std::string> tys;
+                    uint32_t phi_origin = 0;
+                    {
+                        auto oit = ptr_origin_.find(result_id);
+                        if (oit != ptr_origin_.end()) phi_origin = oit->second;
+                    }
+                    const bool shared_window =
+                        sc == StorageStorageBuffer &&
+                        opts_.robust_buffer_access && phi_origin != 0;
+                    if (sc == StorageStorageBuffer) {
+                        suffixes.push_back("addr");
+                        tys.push_back("i64");
+                        if (opts_.robust_buffer_access && !shared_window) {
+                            suffixes.push_back("base");
+                            tys.push_back("i64");
+                            suffixes.push_back("end");
+                            tys.push_back("i64");
+                        }
+                    } else if (sc == StorageWorkgroup) {
+                        suffixes.push_back("wg");
+                        tys.push_back("i32");
+                    } else {
+                        return fail(error,
+                                    "pointer OpPhi has unsupported storage "
+                                    "class " + std::to_string(sc));
+                    }
+                    const size_t ncomp = suffixes.size();
+                    std::vector<std::string> lines(ncomp);
+                    for (size_t ci = 0; ci < ncomp; ++ci) {
+                        lines[ci] = pointer_component_name(result_id,
+                                                           suffixes[ci].c_str()) +
+                                    " = phi " + tys[ci];
+                    }
+                    for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                        const uint32_t operand_id = ins.args[k];
+                        std::vector<std::string> vals(ncomp);
+                        if (pointer_constant_null(operand_id)) {
+                            for (size_t ci = 0; ci < ncomp; ++ci)
+                                vals[ci] = "0";
+                        } else {
+                            auto pit = ptrs_.find(operand_id);
+                            if (pit != ptrs_.end()) {
+                                Ptr op = pit->second;
+                                if (shared_window) {
+                                    if (!materialize_pointer_address(&op,
+                                                                     error))
+                                        return false;
+                                    ptrs_[operand_id] = op;
+                                } else if (!op.pointer_value_ready) {
+                                    if (!materialize_pointer_value(
+                                            operand_id, &op, error))
+                                        return false;
+                                    ptrs_[operand_id] = op;
+                                }
+                                if (sc == StorageStorageBuffer) {
+                                    if (op.space != Ptr::Space::Storage ||
+                                        op.storage != StorageStorageBuffer)
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "value has a mismatched "
+                                                    "storage class");
+                                    if (shared_window &&
+                                        op.val_addr.empty()) {
+                                        if (!materialize_pointer_address(
+                                                &op, error))
+                                            return false;
+                                        ptrs_[operand_id] = op;
+                                    }
+                                    vals[0] = op.val_addr;
+                                    if (ncomp > 1) {
+                                        vals[1] = op.val_base;
+                                        vals[2] = op.val_end;
+                                    }
+                                    if (vals[0].empty() ||
+                                        (ncomp > 1 &&
+                                         (vals[1].empty() ||
+                                          vals[2].empty())))
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "StorageBuffer value is "
+                                                    "missing canonical "
+                                                    "components");
+                                } else {
+                                    if (op.space != Ptr::Space::Shared)
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "value has a mismatched "
+                                                    "storage class");
+                                    vals[0] = op.val_wg;
+                                    if (vals[0].empty())
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "Workgroup value has no "
+                                                    "offset");
+                                }
+                            } else if (constants_.count(operand_id) == 0) {
+                                forward_ids_.insert(operand_id);
+                                for (size_t ci = 0; ci < ncomp; ++ci)
+                                    vals[ci] = pointer_component_name(
+                                        operand_id, suffixes[ci].c_str());
+                            } else {
+                                return fail(error,
+                                            "pointer OpPhi constant must be "
+                                            "OpConstantNull or a pointer "
+                                            "value");
+                            }
+                        }
+                        for (size_t ci = 0; ci < ncomp; ++ci) {
+                            lines[ci] += " [ " + vals[ci] + ", %bb" +
+                                         std::to_string(ins.args[k + 1]) +
+                                         " ]";
+                            if (k + 3 < ins.args.size()) lines[ci] += ",";
+                        }
+                    }
+                    for (size_t ci = 0; ci < ncomp; ++ci)
+                        emit_line(lines[ci]);
+                    Ptr np;
+                    np.cur_type = t->elem;
+                    np.pointer_value_ready = true;
+                    np.origin_var = phi_origin;
+                    if (sc == StorageStorageBuffer) {
+                        np.space = Ptr::Space::Storage;
+                        np.storage = StorageStorageBuffer;
+                        np.val_addr = pointer_component_name(result_id, "addr");
+                        if (ncomp > 1) {
+                            np.val_base =
+                                pointer_component_name(result_id, "base");
+                            np.val_end =
+                                pointer_component_name(result_id, "end");
+                        }
+                    } else {
+                        np.space = Ptr::Space::Shared;
+                        np.storage = StorageWorkgroup;
+                        np.val_wg = pointer_component_name(result_id, "wg");
+                    }
+                    ptrs_[result_id] = np;
+                    return true;
+                }
                 if (t->kind == Type::Pointer) {
                     if (t->width != StoragePhysicalStorageBuffer)
                         return fail(error,
@@ -15504,6 +16934,11 @@ private:
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
     bool uses_bda_ = false;
+    bool has_vp_sb_cap_ = false;
+    bool has_vp_cap_ = false;
+    bool uses_vp_sb_ = false;
+    bool uses_vp_ = false;
+    bool uses_logical_pointer_values_ = false;
     std::map<uint32_t, Variable> variables_;
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
@@ -15626,6 +17061,14 @@ private:
     std::map<uint32_t, std::vector<std::string>> aggregate_slots_;
     std::vector<BindingSlot> bindings_;
     uint32_t temp_ = 0;
+    // Per-block descriptor materialisation cache for variable-pointer
+    // shaders: multiple access chains from the same storage buffer share one
+    // base/range SSA value so pointer values from the same descriptor carry
+    // identical robust windows.
+    uint32_t block_serial_ = 0;
+    std::map<uint32_t, uint32_t> ptr_origin_;
+    std::map<std::pair<uint32_t, uint32_t>, std::string> desc_base_cache_;
+    std::map<std::pair<uint32_t, uint32_t>, std::string> desc_range_cache_;
 };
 
 }  // namespace

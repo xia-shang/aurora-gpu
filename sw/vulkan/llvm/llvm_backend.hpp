@@ -31,6 +31,10 @@ struct FrontendResult {
     uint32_t smem_bytes = 0;        // workgroup + cooperative-matrix tiles
     GraphicsInfo graphics;          // stage/staging layout (graphics only)
     bool uses_bda = false;          // PhysicalStorageBuffer / BDA pointer use
+    // SPV_KHR_variable_pointers capabilities used by the shader (feature
+    // gating).  variable_pointers implies variable_pointers_storage_buffer.
+    bool uses_variable_pointers_storage_buffer = false;
+    bool uses_variable_pointers = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

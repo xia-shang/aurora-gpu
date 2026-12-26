@@ -1,0 +1,70 @@
+               OpCapability Shader
+               OpCapability VariablePointersStorageBuffer
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 8 1 1
+               OpDecorate %Data Block
+               OpMemberDecorate %Data 0 Offset 0
+               OpDecorate %Arr16 ArrayStride 4
+               OpDecorate %data DescriptorSet 0
+               OpDecorate %data Binding 0
+               OpDecorate %Out Block
+               OpMemberDecorate %Out 0 Offset 0
+               OpDecorate %Arr8 ArrayStride 4
+               OpDecorate %out DescriptorSet 0
+               OpDecorate %out Binding 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+       %void = OpTypeVoid
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %bool = OpTypeBool
+      %uint_0 = OpConstant %uint 0
+      %uint_8 = OpConstant %uint 8
+      %uint_16 = OpConstant %uint 16
+      %int_0 = OpConstant %int 0
+      %int_1 = OpConstant %int 1
+      %int_2 = OpConstant %int 2
+     %v3uint = OpTypeVector %uint 3
+     %Arr16 = OpTypeArray %uint %uint_16
+     %Arr8 = OpTypeArray %uint %uint_8
+       %Data = OpTypeStruct %Arr16
+        %Out = OpTypeStruct %Arr8
+  %ptrSB_Data = OpTypePointer StorageBuffer %Data
+    %ptrSB_Arr = OpTypePointer StorageBuffer %Arr16
+   %ptrSB_uint = OpTypePointer StorageBuffer %uint
+  %ptrSB_Out = OpTypePointer StorageBuffer %Out
+  %ptrOut_Arr = OpTypePointer StorageBuffer %Arr8
+  %ptrIN_v3uint = OpTypePointer Input %v3uint
+     %fnvoid = OpTypeFunction %void
+        %gid = OpVariable %ptrIN_v3uint Input
+       %data = OpVariable %ptrSB_Data StorageBuffer
+        %out = OpVariable %ptrSB_Out StorageBuffer
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %x = OpLoad %v3uint %gid
+       %lane = OpCompositeExtract %uint %x 0
+        %arr = OpAccessChain %ptrSB_Arr %data %int_0
+         %p0 = OpAccessChain %ptrSB_uint %arr %lane
+       %lane8 = OpIAdd %uint %lane %uint_8
+         %p1 = OpAccessChain %ptrSB_uint %arr %lane8
+               OpBranch %header
+     %header = OpLabel
+          %cur = OpPhi %ptrSB_uint %p0 %entry %next %cont
+          %i = OpPhi %int %int_0 %entry %i2 %cont
+          %acc = OpPhi %uint %uint_0 %entry %acc2 %cont
+          %val = OpLoad %uint %cur
+        %acc2 = OpIAdd %uint %acc %val
+          %cmp = OpSLessThan %bool %i %int_1
+               OpLoopMerge %exit %cont None
+               OpBranchConditional %cmp %cont %exit
+       %cont = OpLabel
+       %first = OpIEqual %bool %i %int_0
+        %next = OpSelect %ptrSB_uint %first %p1 %p0
+         %i2 = OpIAdd %int %i %int_1
+               OpBranch %header
+       %exit = OpLabel
+        %oarr = OpAccessChain %ptrOut_Arr %out %int_0
+         %op = OpAccessChain %ptrSB_uint %oarr %lane
+               OpStore %op %acc2
+               OpReturn
+               OpFunctionEnd

@@ -7873,6 +7873,159 @@ void test_texel_buffers() {
                 "RGBA8/RGBA16F lowering ok\n");
 }
 
+// Bounded VK_KHR_variable_pointers compiler coverage: positive lowerings
+// (StorageBuffer/Workgroup pointer variables, select/copy/phi/function params,
+// guarded LDG/STG/LDS/STS/ATOMS) and the loud negative matrix.
+void test_variable_pointers_llvm() {
+    aurora::CompileOptions robust;
+    robust.robust_buffer_access = true;
+    const std::vector<uint8_t> storage =
+        read_file(shader("varptr_storage.spv"));
+    CHECK(!storage.empty(), "varptr_storage.spv present");
+    if (!storage.empty()) {
+        aurora::LlvmCompileResult wide =
+            aurora::compile_spirv_llvm(storage.data(), storage.size(), robust);
+        aurora::CompileOptions narrow = robust;
+        narrow.narrow_addresses = true;
+        aurora::LlvmCompileResult rtl =
+            aurora::compile_spirv_llvm(storage.data(), storage.size(), narrow);
+        CHECK(wide.result.ok,
+              ("varptr_storage robust: " + wide.result.error).c_str());
+        CHECK(rtl.result.ok,
+              ("varptr_storage robust narrow: " + rtl.result.error).c_str());
+        if (wide.result.ok) {
+            CHECK(wide.result.uses_variable_pointers_storage_buffer &&
+                      !wide.result.uses_variable_pointers,
+                  "StorageBuffer pointer shader records storage-buffer "
+                  "variable pointers feature requirement");
+            CHECK(wide.result.listing.find("LDG.U32") != std::string::npos &&
+                      wide.result.listing.find("STG.U32") != std::string::npos,
+                  "variable pointers lower to global LDG/STG");
+            CHECK(wide.result.listing.find("ATOM") != std::string::npos,
+                  "variable pointers lower atomics through the selected "
+                  "pointer");
+            CHECK(wide.result.listing.find("SEL64") != std::string::npos,
+                  "pointer select/guard uses 64-bit select");
+            CHECK(wide.spirv_ir.find("inttoptr") == std::string::npos,
+                  "logical pointer values do not use BDA inttoptr");
+        }
+        if (rtl.result.ok) {
+            CHECK(rtl.result.listing.find("LDG.U32") != std::string::npos &&
+                      rtl.result.listing.find("STG.U32") != std::string::npos,
+                  "narrow RTL variable pointers keep LDG/STG");
+        }
+    }
+    const std::vector<uint8_t> phi =
+        read_file(shader("varptr_storage_phi.spv"));
+    CHECK(!phi.empty(), "varptr_storage_phi.spv present");
+    if (!phi.empty()) {
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(phi.data(), phi.size(), robust);
+        CHECK(r.result.ok, ("varptr_storage_phi: " + r.result.error).c_str());
+        if (r.result.ok) {
+            CHECK(r.optimized_ir.find("phi i64") != std::string::npos,
+                  "StorageBuffer pointer loop forms a 64-bit address phi");
+            CHECK(r.result.listing.find("LDG.U32") != std::string::npos &&
+                      r.result.listing.find("STG.U32") != std::string::npos,
+                  "pointer phi loads/stores lower to LDG/STG");
+        }
+    }
+    const std::vector<uint8_t> guarded =
+        read_file(shader("varptr_guarded.spv"));
+    CHECK(!guarded.empty(), "varptr_guarded.spv present");
+    if (!guarded.empty()) {
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(guarded.data(), guarded.size(), robust);
+        CHECK(r.result.ok, ("varptr_guarded: " + r.result.error).c_str());
+        if (r.result.ok) {
+            CHECK(r.optimized_ir.find("@aurora.null_load_ptr") !=
+                          std::string::npos &&
+                      r.optimized_ir.find("@aurora.null_store_ptr") !=
+                          std::string::npos,
+                  "variable-pointer robust guards select null load/store "
+                  "scratch");
+            CHECK(r.result.listing.find("LDG.U32") != std::string::npos &&
+                      r.result.listing.find("STG.U32") != std::string::npos,
+                  "guarded variable-pointer accesses lower to LDG/STG");
+        }
+    }
+    const std::vector<uint8_t> workgroup =
+        read_file(shader("varptr_workgroup.spv"));
+    CHECK(!workgroup.empty(), "varptr_workgroup.spv present");
+    if (!workgroup.empty()) {
+        aurora::LlvmCompileResult wide =
+            aurora::compile_spirv_llvm(workgroup.data(), workgroup.size(),
+                                       robust);
+        aurora::CompileOptions narrow = robust;
+        narrow.narrow_addresses = true;
+        aurora::LlvmCompileResult rtl =
+            aurora::compile_spirv_llvm(workgroup.data(), workgroup.size(),
+                                       narrow);
+        CHECK(wide.result.ok,
+              ("varptr_workgroup: " + wide.result.error).c_str());
+        CHECK(rtl.result.ok,
+              ("varptr_workgroup narrow: " + rtl.result.error).c_str());
+        if (wide.result.ok) {
+            CHECK(wide.result.uses_variable_pointers_storage_buffer &&
+                      wide.result.uses_variable_pointers,
+                  "Workgroup pointer shader requires the variablePointers "
+                  "feature");
+            CHECK(wide.result.listing.find("LDS") != std::string::npos &&
+                      wide.result.listing.find("STS") != std::string::npos &&
+                      wide.result.listing.find("ATOM") != std::string::npos &&
+                      wide.result.listing.find("BAR.SYNC") != std::string::npos,
+                  "Workgroup pointer values lower to LDS/STS/ATOM/BAR");
+            CHECK(wide.spirv_ir.find("@aurora.shared_offset") !=
+                          std::string::npos &&
+                      wide.spirv_ir.find("@aurora.shared_ptr") !=
+                          std::string::npos,
+                  "Workgroup pointer values carry shared-memory offsets");
+        }
+    }
+    const std::vector<uint8_t> bda_ops =
+        read_file(shader("bda_ptr_ops.spv"));
+    if (!bda_ops.empty()) {
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(bda_ops.data(), bda_ops.size(), {});
+        CHECK(r.result.ok, ("bda_ptr_ops: " + r.result.error).c_str());
+        if (r.result.ok) {
+            CHECK(r.result.uses_bda &&
+                      !r.result.uses_variable_pointers &&
+                      !r.result.uses_variable_pointers_storage_buffer,
+                  "PhysicalStorageBuffer pointer ops do not require variable "
+                  "pointer feature bits");
+        }
+    }
+    struct Neg {
+        const char* file;
+        const char* needle;
+    };
+    const Neg negs[] = {
+        {"varptr_bad_missing_cap.spv", "VariablePointersStorageBuffer"},
+        {"varptr_bad_workgroup_cap.spv",
+         "Workgroup pointer value but OpCapability VariablePointers"},
+        {"varptr_bad_storage_class.spv", "unsupported pointer storage class"},
+        {"varptr_bad_return.spv",
+         "returning a pointer value is not supported"},
+        {"varptr_bad_graphics.spv", "supported only in GLCompute shaders"},
+        {"varptr_bad_ptr_convert.spv",
+         "logical pointer value is not supported"},
+    };
+    for (const Neg& n : negs) {
+        const std::vector<uint8_t> blob = read_file(shader(n.file));
+        CHECK(!blob.empty(), (std::string(n.file) + " present").c_str());
+        if (blob.empty()) continue;
+        aurora::LlvmCompileResult r =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!r.result.ok,
+              (std::string(n.file) + " rejected").c_str());
+        CHECK(r.result.error.find(n.needle) != std::string::npos,
+              (std::string(n.file) + " diagnostic: " + r.result.error).c_str());
+    }
+    std::printf("  variable pointers/LLVM: storage+workgroup pointer values, "
+                "phi/select/copy/params and guarded LDG/STG/LDS/STS/ATOM ok\n");
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -7932,6 +8085,7 @@ int main() {
     test_demote_and_terminate();
     test_bda_llvm();
     test_bda_ptr_ops();
+    test_variable_pointers_llvm();
     test_cache_policy_metadata();
     test_compute_pipeline_breadth();
     test_glsl_ops();
