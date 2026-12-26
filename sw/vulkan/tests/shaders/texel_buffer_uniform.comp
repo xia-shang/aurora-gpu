@@ -1,0 +1,56 @@
+// Bounded uniform texel buffer kernel (VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER).
+//
+// One warp (32x1) fetches one scalar texel from each of the R32_SFLOAT,
+// R32_UINT and R32_SINT samplerBuffer bindings and records all four expanded
+// components plus a far out-of-range fetch.  Out-of-range texels follow the
+// shared storage/texel guarded path: the load word is zero and R32 expansion
+// yields (0,0,0,1).  The shader is 1-D so the same SPIR-V runs on the host
+// RefBackend and the RTL SimBackend.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform samplerBuffer uFloat;
+layout(set = 0, binding = 1) uniform usamplerBuffer uUint;
+layout(set = 0, binding = 2) uniform isamplerBuffer uSint;
+layout(std430, set = 0, binding = 3) buffer Out {
+    uint words[768];  // 32 lanes * 24 words (3 fetches + 3 OOB fetches)
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int oob = 1000 + i;
+    uint base = uint(i) * 24u;
+
+    vec4 f = texelFetch(uFloat, i);
+    uvec4 u = texelFetch(uUint, i);
+    ivec4 s = texelFetch(uSint, i);
+    outb.words[base + 0u] = floatBitsToUint(f.x);
+    outb.words[base + 1u] = floatBitsToUint(f.y);
+    outb.words[base + 2u] = floatBitsToUint(f.z);
+    outb.words[base + 3u] = floatBitsToUint(f.w);
+    outb.words[base + 4u] = u.x;
+    outb.words[base + 5u] = u.y;
+    outb.words[base + 6u] = u.z;
+    outb.words[base + 7u] = u.w;
+    outb.words[base + 8u] = uint(s.x);
+    outb.words[base + 9u] = uint(s.y);
+    outb.words[base + 10u] = uint(s.z);
+    outb.words[base + 11u] = uint(s.w);
+
+    vec4 of = texelFetch(uFloat, oob);
+    uvec4 ou = texelFetch(uUint, oob);
+    ivec4 os = texelFetch(uSint, oob);
+    outb.words[base + 12u] = floatBitsToUint(of.x);
+    outb.words[base + 13u] = floatBitsToUint(of.y);
+    outb.words[base + 14u] = floatBitsToUint(of.z);
+    outb.words[base + 15u] = floatBitsToUint(of.w);
+    outb.words[base + 16u] = ou.x;
+    outb.words[base + 17u] = ou.y;
+    outb.words[base + 18u] = ou.z;
+    outb.words[base + 19u] = ou.w;
+    outb.words[base + 20u] = uint(os.x);
+    outb.words[base + 21u] = uint(os.y);
+    outb.words[base + 22u] = uint(os.z);
+    outb.words[base + 23u] = uint(os.w);
+}

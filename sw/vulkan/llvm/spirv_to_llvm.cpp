@@ -570,6 +570,13 @@ struct Emitted {
     // G6.9g.2: fragment subpass input attachment (Dim=SubpassData).
     bool sampled_subpass = false;
     uint32_t input_attachment_index = 0;
+    // Bounded Vulkan texel buffer handle (OpTypeImage Dim=Buffer).  Uniform
+    // texel buffers are samplerBuffer/usamplerBuffer/isamplerBuffer
+    // (OpImageFetch); storage texel buffers are imageBuffer (OpImageRead/
+    // Write and R32 image atomics).  Both carry their storage-image descriptor
+    // offset/format and synthesize a scalar coordinate into (x, 0).
+    bool texel_buffer = false;
+    bool uniform_texel = false;
     // Constant-bank byte offset (an immediate) or an LLVM i32 expression for
     // a dynamically selected image-array descriptor.
     std::string tex_desc;
@@ -637,6 +644,7 @@ struct Ptr {
         Coop,
         SampledImage,
         StorageImage,
+        TexelBuffer,
         ImageTexel,
         Physical,
     } space = Space::Function;
@@ -667,6 +675,9 @@ struct Ptr {
     std::string storage_array_index;
     aurora::BindingSlot::StorageFormat storage_format =
         aurora::BindingSlot::StorageFormat::Rgba8Unorm;
+    // OpTypeImage Dim=Buffer texel buffer variable: uniform (samplerBuffer)
+    // versus storage (imageBuffer).
+    bool texel_uniform = false;
     // OpImageTexelPointer result (Image storage class): the coordinate
     // expressions are consumed by the image atomic lowering.
     std::string texel_x;
@@ -2473,6 +2484,19 @@ private:
                                             "' is missing a descriptor slot");
                         break;
                     }
+                    if (image->image_dim == 5) {
+                        // Bounded texel buffers (samplerBuffer/imageBuffer).
+                        if (is_array && elem->kind != Type::Image &&
+                            elem->kind != Type::SampledImage)
+                            return fail(error,
+                                        "texel buffer array '" + label +
+                                            "' must have an image element");
+                        if (texel_slots_.find(kv.first) == texel_slots_.end())
+                            return fail(error,
+                                        "texel buffer '" + label +
+                                            "' is missing a descriptor slot");
+                        break;
+                    }
                     if (image->image_sampled == 2) {
                         if (is_array && elem->kind != Type::Image)
                             return fail(error,
@@ -2909,6 +2933,144 @@ private:
                     kind = aurora::BindingSlot::Kind::InputAttachment;
                     input_attachment_index =
                         dit_id->second.input_attachment_index;
+                } else if (image->image_dim == 5) {
+                    // Bounded Vulkan texel buffers: OpTypeImage Dim=Buffer.
+                    // Uniform texel buffers (samplerBuffer/usamplerBuffer/
+                    // isamplerBuffer, Sampled=1) lower to OpImageFetch with a
+                    // scalar coordinate over the R32 format selected by the
+                    // sampled type.  Storage texel buffers (imageBuffer,
+                    // Sampled=2) lower to OpImageRead/Write and bounded
+                    // R32_UINT/R32_SINT image atomics over the layout(rX)
+                    // format.
+                    if (image->image_depth != 0 || image->image_arrayed != 0 ||
+                        image->image_ms != 0)
+                        return fail(error,
+                                    "texel buffer '" + v.name +
+                                        "' must be a non-arrayed, non-MS, "
+                                        "non-depth OpTypeImage Dim=Buffer");
+                    const Type* st = type_of(image->elem);
+                    if (image->image_sampled == 2) {
+                        if (image_array && elem->kind != Type::Image)
+                            return fail(error,
+                                        "storage texel buffer array '" +
+                                            v.name +
+                                            "' must be an array of "
+                                            "OpTypeImage");
+                        bool ok_fmt = false;
+                        bool float_fmt = false;
+                        bool int_signed = false;
+                        switch (image->image_format) {
+                            case 33:  // R32ui
+                                storage_format =
+                                    aurora::BindingSlot::StorageFormat::R32Uint;
+                                ok_fmt = true;
+                                break;
+                            case 24:  // R32i
+                                storage_format =
+                                    aurora::BindingSlot::StorageFormat::R32Sint;
+                                ok_fmt = true;
+                                int_signed = true;
+                                break;
+                            case 3:  // R32f
+                                storage_format =
+                                    aurora::BindingSlot::StorageFormat::R32Sfloat;
+                                ok_fmt = true;
+                                float_fmt = true;
+                                break;
+                            case 0:
+                            case 4:  // rgba8
+                                storage_format =
+                                    aurora::BindingSlot::StorageFormat::Rgba8Unorm;
+                                ok_fmt = true;
+                                float_fmt = true;
+                                break;
+                            case 2:  // rgba16f
+                                storage_format =
+                                    aurora::BindingSlot::StorageFormat::Rgba16f;
+                                ok_fmt = true;
+                                float_fmt = true;
+                                break;
+                            default:
+                                break;
+                        }
+                        if (!ok_fmt)
+                            return fail(error,
+                                        "storage texel buffer '" + v.name +
+                                            "' format " +
+                                            std::to_string(
+                                                image->image_format) +
+                                            " is not supported (bounded "
+                                            "texel formats: R32_SFLOAT, "
+                                            "R32_UINT, R32_SINT, RGBA8_UNORM "
+                                            "and RGBA16F)");
+                        if (float_fmt) {
+                            if (!st || st->kind != Type::Float ||
+                                st->width != 32)
+                                return fail(error,
+                                            "storage texel buffer '" +
+                                                v.name +
+                                                "' float format requires a "
+                                                "32-bit float sampled type");
+                        } else {
+                            if (!st || st->kind != Type::Int ||
+                                st->width != 32 ||
+                                st->is_signed != int_signed)
+                                return fail(error,
+                                            "storage texel buffer '" + v.name +
+                                                "' integer format requires a "
+                                                "matching 32-bit signed/"
+                                                "unsigned sampled type");
+                        }
+                        kind = aurora::BindingSlot::Kind::StorageTexelBuffer;
+                    } else if (image->image_sampled == 1) {
+                        if (image_array && elem->kind != Type::SampledImage &&
+                            elem->kind != Type::Image)
+                            return fail(error,
+                                        "uniform texel buffer array '" +
+                                            v.name +
+                                            "' must be an array of "
+                                            "samplerBuffer images");
+                        bool is_int = false, is_signed = false;
+                        if (!sampled_type_info(
+                                image, &is_int, &is_signed,
+                                "uniform texel buffer '" + v.name + "'",
+                                error))
+                            return false;
+                        uint32_t expect_fmt = 0;  // Unknown
+                        if (!is_int) {
+                            storage_format =
+                                aurora::BindingSlot::StorageFormat::R32Sfloat;
+                            sampled = aurora::BindingSlot::SampledType::Float;
+                            expect_fmt = 3;
+                        } else if (is_signed) {
+                            storage_format =
+                                aurora::BindingSlot::StorageFormat::R32Sint;
+                            sampled = aurora::BindingSlot::SampledType::Sint;
+                            expect_fmt = 24;
+                        } else {
+                            storage_format =
+                                aurora::BindingSlot::StorageFormat::R32Uint;
+                            sampled = aurora::BindingSlot::SampledType::Uint;
+                            expect_fmt = 33;
+                        }
+                        if (image->image_format != 0 &&
+                            image->image_format != expect_fmt)
+                            return fail(error,
+                                        "uniform texel buffer '" + v.name +
+                                            "' must use R32_SFLOAT/R32_UINT/"
+                                            "R32_SINT (samplerBuffer format " +
+                                            std::to_string(
+                                                image->image_format) +
+                                            " is outside the bounded slice)");
+                        kind =
+                            aurora::BindingSlot::Kind::UniformTexelBuffer;
+                    } else {
+                        return fail(error,
+                                    "texel buffer '" + v.name +
+                                        "' must be declared sampled "
+                                        "(samplerBuffer) or storage "
+                                        "(imageBuffer)");
+                    }
                 } else if (image->image_sampled == 2) {
                     if (image_array && elem->kind != Type::Image)
                         return fail(error,
@@ -3194,12 +3356,16 @@ private:
                             "sampled-image descriptor array exceeds the "
                             "constant-bank TEX table");
             if (!inline_kind &&
-                descs[i].kind == aurora::BindingSlot::Kind::StorageImage &&
+                (descs[i].kind == aurora::BindingSlot::Kind::StorageImage ||
+                 descs[i].kind ==
+                     aurora::BindingSlot::Kind::UniformTexelBuffer ||
+                 descs[i].kind ==
+                     aurora::BindingSlot::Kind::StorageTexelBuffer) &&
                 slot_index + slot.count + extra_null >
                     abi::STORAGE_IMAGE_DESCRIPTOR_MAX)
                 return fail(error,
-                            "storage-image descriptor array exceeds the "
-                            "constant-bank storage-image table");
+                            "storage-image/texel-buffer descriptor array "
+                            "exceeds the constant-bank storage-image table");
             bindings_.push_back(slot);
             if (inline_kind) {
                 // Inline uniform block data lives in its own constant-bank
@@ -3215,6 +3381,17 @@ private:
                     abi::storage_image_descriptor_offset(
                         slot.const_bank_offset);
                 storage_formats_[descs[i].id] = descs[i].storage_format;
+            } else if (descs[i].kind ==
+                           aurora::BindingSlot::Kind::UniformTexelBuffer ||
+                       descs[i].kind ==
+                           aurora::BindingSlot::Kind::StorageTexelBuffer) {
+                texel_slots_[descs[i].id] =
+                    abi::storage_image_descriptor_offset(
+                        slot.const_bank_offset);
+                storage_formats_[descs[i].id] = descs[i].storage_format;
+                texel_uniform_[descs[i].id] =
+                    descs[i].kind ==
+                    aurora::BindingSlot::Kind::UniformTexelBuffer;
             } else {
                 buffer_slots_[descs[i].id] = slot.const_bank_offset;
                 descriptor_counts_[descs[i].id] = descs[i].count;
@@ -4453,7 +4630,13 @@ private:
                     // the constant-bank offset resolved at OpLoad.  Storage
                     // images use their own descriptor table.
                     auto sit = storage_slots_.find(kv.first);
-                    if (sit != storage_slots_.end()) {
+                    auto tit = texel_slots_.find(kv.first);
+                    if (tit != texel_slots_.end()) {
+                        p.space = Ptr::Space::TexelBuffer;
+                        p.storage_desc = tit->second;
+                        p.storage_format = storage_formats_[kv.first];
+                        p.texel_uniform = texel_uniform_[kv.first];
+                    } else if (sit != storage_slots_.end()) {
                         p.space = Ptr::Space::StorageImage;
                         p.storage_desc = sit->second;
                         p.storage_format = storage_formats_[kv.first];
@@ -5232,7 +5415,8 @@ private:
                     p.cur_type = cur->elem;
                     continue;
                 }
-                if (p.space == Ptr::Space::StorageImage) {
+                if (p.space == Ptr::Space::StorageImage ||
+                    p.space == Ptr::Space::TexelBuffer) {
                     std::string idx32 = idx.text;
                     if (idx.ty == "i64")
                         idx32 = tmp_expr("trunc i64 " + idx.text +
@@ -6830,6 +7014,46 @@ private:
             e.sampled_1d = img && img->image_dim == 0;
             e.sampled_subpass = img && img->image_dim == 6;
             e.tex_desc = p.tex_desc;
+            e.uniform = true;
+            values_[result_id] = e;
+            return true;
+        }
+        if (p.space == Ptr::Space::TexelBuffer) {
+            Emitted e;
+            if (p.texel_uniform) {
+                if (rt->kind != Type::SampledImage && rt->kind != Type::Image)
+                    return fail(error,
+                                "OpLoad of a uniform texel buffer must "
+                                "produce an image/sampled-image type");
+                const Type* img =
+                    rt->kind == Type::Image ? rt : type_of(rt->elem);
+                bool sampled_int = false, sampled_signed = false;
+                if (!sampled_type_info(img, &sampled_int, &sampled_signed,
+                                       "OpLoad of a uniform texel buffer",
+                                       error))
+                    return false;
+                e.sampled_image = true;
+                e.image_only = true;
+                e.sampled_int = sampled_int;
+                e.sampled_signed = sampled_signed;
+                e.sampled_arrayed = false;
+                e.sampled_cube = false;
+                e.sampled_volume = false;
+                e.sampled_subpass = false;
+            } else {
+                if (rt->kind != Type::Image)
+                    return fail(error,
+                                "OpLoad of a storage texel buffer must "
+                                "produce an image type");
+            }
+            e.storage_image = true;
+            e.texel_buffer = true;
+            e.uniform_texel = p.texel_uniform;
+            e.storage_desc = p.storage_desc;
+            e.storage_array = p.storage_array;
+            e.storage_array_count = p.storage_array_count;
+            e.storage_array_index = p.storage_array_index;
+            e.storage_format = p.storage_format;
             e.uniform = true;
             values_[result_id] = e;
             return true;
@@ -11033,6 +11257,80 @@ private:
         if (!operand(ins.args[2], &image, error) ||
             !operand(ins.args[3], &coord, error))
             return false;
+        if (image.texel_buffer) {
+            if (!image.uniform_texel)
+                return fail(error,
+                            "OpImageFetch requires a uniform texel buffer "
+                            "(samplerBuffer); storage texel buffers use "
+                            "OpImageRead/OpImageWrite");
+            if (!sampled_result_type(ins.args[0], image.sampled_int,
+                                     image.sampled_signed, "OpImageFetch",
+                                     error))
+                return false;
+            if (ins.args.size() > 4) {
+                const uint32_t mask = ins.args[4];
+                if (mask == 2 && ins.args.size() > 5) {
+                    uint32_t lod = 0;
+                    if (!constant_u32(ins.args[5], &lod) || lod != 0)
+                        return fail(error,
+                                    "OpImageFetch supports only Lod 0 for "
+                                    "texel buffers");
+                } else if (mask != 0) {
+                    return fail(error,
+                                "OpImageFetch texel buffer image operands are "
+                                "not supported (Lod 0 only)");
+                }
+            }
+            if (coord.is_vector() || coord.ty != "i32")
+                return fail(error,
+                            "OpImageFetch texel buffer coordinate must be a "
+                            "scalar 32-bit integer");
+            const std::string x = coord.text;
+            const std::string y = "0";
+            const std::string word = tmp_expr(
+                image.storage_array
+                    ? "call i32 @aurora.storage_image_load_u32_array(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 " +
+                          x + ", i32 " + y + ")"
+                    : "call i32 @aurora.storage_image_load_u32(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          x + ", i32 " + y + ")");
+            Emitted out;
+            out.ty = image.sampled_int ? "i32" : "float";
+            out.uniform = false;
+            if (!image.sampled_int) {
+                const std::string f =
+                    tmp_expr("bitcast i32 " + word + " to float");
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = false;
+                    ce.text = c == 0
+                                  ? f
+                                  : (c == 3 ? float_literal_bits(0x3F800000u)
+                                            : float_literal_bits(0u));
+                    out.comps.push_back(ce);
+                }
+            } else {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    Emitted ce;
+                    ce.ty = "i32";
+                    ce.uniform = false;
+                    if (c == 0) {
+                        ce.text = word;
+                    } else {
+                        ce.integer_constant = true;
+                        ce.integer = c == 3 ? 1 : 0;
+                        ce.text = c == 3 ? "1" : "0";
+                    }
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
         if (!image.sampled_image || !image.image_only)
             return fail(error,
                         "OpImageFetch requires a loaded image "
@@ -11173,7 +11471,30 @@ private:
         return true;
     }
 
-    bool storage_image_coord(const Emitted& coord, std::string* error) {
+    bool storage_image_coord(const Emitted& coord, bool texel_buffer,
+                             Emitted* out, std::string* error) {
+        if (texel_buffer) {
+            if (coord.is_vector() || coord.ty != "i32" ||
+                ((!coord.integer_constant && coord.text.empty()) &&
+                 coord.comps.empty()))
+                return fail(error,
+                            "storage texel buffer coordinate must be a scalar "
+                            "32-bit integer");
+            Emitted c;
+            c.ty = "i32";
+            c.uniform = coord.uniform;
+            Emitted x = coord;
+            Emitted y;
+            y.ty = "i32";
+            y.uniform = coord.uniform;
+            y.integer_constant = true;
+            y.integer = 0;
+            y.text = "0";
+            c.comps.push_back(x);
+            c.comps.push_back(y);
+            *out = c;
+            return true;
+        }
         if (!coord.is_vector() || coord.count() < 2)
             return fail(error, "storage image coordinate must be an ivec2");
         for (uint32_t c = 0; c < 2; ++c) {
@@ -11183,6 +11504,7 @@ private:
             if (!coord.comp(c).integer_constant && coord.comp(c).text.empty())
                 return fail(error, "storage image coordinate has no value");
         }
+        *out = coord;
         return true;
     }
 
@@ -11459,11 +11781,21 @@ private:
             return true;
         }
         if (!storage_image_handle(image, "OpImageRead", error)) return false;
+        if (image.texel_buffer && image.uniform_texel)
+            return fail(error,
+                        "OpImageRead requires a storage texel buffer "
+                        "(imageBuffer); uniform texel buffers use "
+                        "OpImageFetch");
         if (ins.args.size() > 4 && ins.args[4] != 0)
             return fail(error,
                         "OpImageRead image operands (Lod, sample, offsets) are "
                         "not supported for storage images");
-        if (!storage_image_coord(coord, error)) return false;
+        {
+            Emitted tc;
+            if (!storage_image_coord(coord, image.texel_buffer, &tc, error))
+                return false;
+            coord = tc;
+        }
         const auto fmt = image.storage_format;
         const bool r32_int =
             fmt == aurora::BindingSlot::StorageFormat::R32Uint ||
@@ -11822,12 +12154,21 @@ private:
                         "and 64-bit image atomics are not supported; image "
                         "atomics are bounded to R32_UINT and R32_SINT)");
         auto pit = ptrs_.find(ins.args[2]);
+        const bool texel_buffer =
+            pit != ptrs_.end() &&
+            pit->second.space == Ptr::Space::TexelBuffer;
         if (pit == ptrs_.end() ||
-            pit->second.space != Ptr::Space::StorageImage)
+            (pit->second.space != Ptr::Space::StorageImage &&
+             !texel_buffer))
             return fail(error,
-                        "OpImageTexelPointer requires a storage-image "
-                        "variable");
+                        "OpImageTexelPointer requires a storage-image or "
+                        "storage texel buffer variable");
         Ptr p = pit->second;
+        if (texel_buffer && p.texel_uniform)
+            return fail(error,
+                        "OpImageTexelPointer/atomic operations require a "
+                        "storage texel buffer (imageBuffer), not a uniform "
+                        "samplerBuffer");
         const bool is_r32u =
             p.storage_format ==
             aurora::BindingSlot::StorageFormat::R32Uint;
@@ -11844,12 +12185,17 @@ private:
                         "image atomics");
         Emitted coord;
         if (!operand(ins.args[3], &coord, error)) return false;
-        if (!storage_image_coord(coord, error)) return false;
+        {
+            Emitted tc;
+            if (!storage_image_coord(coord, texel_buffer, &tc, error))
+                return false;
+            coord = tc;
+        }
         uint32_t sample = 0;
         if (!constant_u32(ins.args[4], &sample) || sample != 0)
             return fail(error,
                         "OpImageTexelPointer sample must be constant 0 for "
-                        "single-sampled storage images");
+                        "single-sampled storage images/texel buffers");
         Ptr q = p;
         q.space = Ptr::Space::ImageTexel;
         q.cur_type = rt->elem;
@@ -11869,6 +12215,10 @@ private:
             !operand(ins.args[2], &texel, error))
             return false;
         if (!storage_image_handle(image, "OpImageWrite", error)) return false;
+        if (image.texel_buffer && image.uniform_texel)
+            return fail(error,
+                        "OpImageWrite requires a storage texel buffer "
+                        "(imageBuffer); uniform texel buffers are read-only");
         if (ins.args.size() > 3) {
             const uint32_t mask = ins.args[3];
             constexpr uint32_t kSignExtend = 0x1000u;
@@ -11881,7 +12231,12 @@ private:
                             "for storage images (only SignExtend/ZeroExtend "
                             "no-op flags on 32-bit texels)");
         }
-        if (!storage_image_coord(coord, error)) return false;
+        {
+            Emitted tc;
+            if (!storage_image_coord(coord, image.texel_buffer, &tc, error))
+                return false;
+            coord = tc;
+        }
         if (image.storage_format ==
                 aurora::BindingSlot::StorageFormat::Rgba8Uint ||
             image.storage_format ==
@@ -12305,6 +12660,29 @@ private:
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
+        Emitted image;
+        if (!operand(ins.args[2], &image, error)) return false;
+        if (image.texel_buffer) {
+            if (!rt || rt->kind != Type::Int || rt->width != 32)
+                return fail(error,
+                            "OpImageQuerySize texel buffer result must be a "
+                            "scalar 32-bit integer");
+            if (!storage_image_handle(image, "OpImageQuerySize", error))
+                return false;
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            out.text = tmp_expr(
+                image.storage_array
+                    ? "call i32 @aurora.storage_image_dim_array(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 0)"
+                    : "call i32 @aurora.storage_image_dim(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 0)");
+            values_[result_id] = out;
+            return true;
+        }
         if (!rt || rt->kind != Type::Vector || rt->count != 2)
             return fail(error,
                         "OpImageQuerySize result must be an ivec2");
@@ -12313,8 +12691,6 @@ private:
             return fail(error,
                         "OpImageQuerySize result must be a 32-bit integer "
                         "vector");
-        Emitted image;
-        if (!operand(ins.args[2], &image, error)) return false;
         if (!storage_image_handle(image, "OpImageQuerySize", error))
             return false;
         Emitted out;
@@ -14749,6 +15125,8 @@ private:
     std::map<uint32_t, uint32_t> descriptor_counts_;
     std::map<uint32_t, uint32_t> storage_slots_;
     std::map<uint32_t, aurora::BindingSlot::StorageFormat> storage_formats_;
+    std::map<uint32_t, uint32_t> texel_slots_;
+    std::map<uint32_t, bool> texel_uniform_;
     std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;

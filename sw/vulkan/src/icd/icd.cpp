@@ -410,6 +410,21 @@ struct AuroraImageDesc {
 struct VkBufferView_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkBuffer_T* buffer = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkDeviceSize offset = 0;
+    VkDeviceSize range = 0;
+    uint32_t texel_bytes = 0;
+    uint32_t texel_count = 0;
+};
+
+// One resolved texel-buffer descriptor binding (UNIFORM_TEXEL_BUFFER or
+// STORAGE_TEXEL_BUFFER).  The view/source buffer are validated when the
+// descriptor is written and again at dispatch/submit.
+struct AuroraTexelDesc {
+    VkBufferView_T* view = nullptr;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+    bool valid = false;
 };
 
 struct VkShaderModule_T {
@@ -474,6 +489,8 @@ struct VkDescriptorSet_T {
     // Image/sampler descriptor arrays share the same (binding << 32 | element)
     // key.  A present entry with valid=false is an explicit null descriptor.
     std::map<uint64_t, AuroraImageDesc> images;
+    // Texel-buffer descriptor arrays use the same key layout.
+    std::map<uint64_t, AuroraTexelDesc> texel_buffers;
     // Inline uniform block descriptor data: binding -> layout descriptorCount
     // bytes (or the per-set variable-count capacity).  Initialized to zero;
     // slices are replaced by vkUpdateDescriptorSets writes/copies.
@@ -1379,7 +1396,9 @@ VkPhysicalDevice_T* physical_device() {
         l.maxImageDimension3D = aurora::abi::TEXTURE_MAX_DEPTH;
         l.maxImageDimensionCube = 4096;
         l.maxImageArrayLayers = 64;
-        l.maxTexelBufferElements = 0;
+        // Bounded texel-buffer element limit: views larger than this (in
+        // texels of the view format) are rejected loudly.
+        l.maxTexelBufferElements = 1u << 20;
         l.maxUniformBufferRange = 65536;
         l.maxStorageBufferRange = kHeapSize;
         l.maxPushConstantsSize = kMaxPushConstantBytes;
@@ -1945,6 +1964,25 @@ bool is_storage_image_format(VkFormat format) {
            format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT ||
            is_storage_only_format(format);
+}
+
+// Bounded Vulkan texel-buffer format subset.  Uniform texel buffers
+// (samplerBuffer/usamplerBuffer/isamplerBuffer) support the R32 formats, which
+// the SPIR-V sampled type determines without a layout() format qualifier.
+// Storage texel buffers (imageBuffer) support R32_SFLOAT/UINT/SINT,
+// RGBA8_UNORM and RGBA16F, all reusing the existing storage-image LDG/STG/ATOM
+// lowering and guarded descriptor contract.
+bool is_uniform_texel_buffer_format(VkFormat format) {
+    return format == VK_FORMAT_R32_SFLOAT ||
+           format == VK_FORMAT_R32_UINT ||
+           format == VK_FORMAT_R32_SINT;
+}
+bool is_storage_texel_buffer_format(VkFormat format) {
+    return format == VK_FORMAT_R32_SFLOAT ||
+           format == VK_FORMAT_R32_UINT ||
+           format == VK_FORMAT_R32_SINT ||
+           format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_R16G16B16A16_SFLOAT;
 }
 
 // Batch-14 bounded storage-image layout rule: storage-only formats may only
@@ -3960,7 +3998,9 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
         const bool image_array =
             (lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
              lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
-             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) &&
+             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
             lb->count > 1;
         return image_array ? 1u : 0u;
     };
@@ -4058,10 +4098,12 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
-        if (lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+        if ((lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+             lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+             lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) &&
             cursor + stride > aurora::abi::STORAGE_IMAGE_DESCRIPTOR_MAX) {
-            ICD_ERROR("pipeline layout storage-image descriptors end at slot "
-                      "%u, max is %u", cursor + stride,
+            ICD_ERROR("pipeline layout storage-image/texel-buffer descriptors "
+                      "end at slot %u, max is %u", cursor + stride,
                       aurora::abi::STORAGE_IMAGE_DESCRIPTOR_MAX);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -4238,6 +4280,14 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                 ok = lb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
                 want = "input attachment";
                 break;
+            case aurora::BindingSlot::Kind::UniformTexelBuffer:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+                want = "uniform texel buffer";
+                break;
+            case aurora::BindingSlot::Kind::StorageTexelBuffer:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+                want = "storage texel buffer";
+                break;
         }
         if (!ok) {
             *error = "descriptor set " + std::to_string(b.set) + " binding " +
@@ -4324,6 +4374,22 @@ bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
             (static_cast<uint64_t>(binding) << 32) | element;
         auto it = ds->images.find(key);
         if (it == ds->images.end()) return false;
+        *out = it->second;
+        return true;
+    }
+    return false;
+}
+
+bool resolve_texel_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
+                              uint32_t element, AuroraTexelDesc* out) {
+    for (const BoundDescriptorSet& bs : cmd.sets) {
+        if (bs.set != set) continue;
+        VkDescriptorSet_T* ds = bs.descriptor_set;
+        if (!ds || ds->h.magic != kMagic) return false;
+        const uint64_t key =
+            (static_cast<uint64_t>(binding) << 32) | element;
+        auto it = ds->texel_buffers.find(key);
+        if (it == ds->texel_buffers.end()) return false;
         *out = it->second;
         return true;
     }
@@ -5196,6 +5262,62 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             return VK_SUCCESS;
     };
 
+    auto uniform_texel_format_info =
+        [](aurora::BindingSlot::SampledType st, VkFormat* vk_fmt,
+           uint32_t* abi_fmt, const char** name) -> bool {
+        switch (st) {
+            case aurora::BindingSlot::SampledType::Float:
+                *vk_fmt = VK_FORMAT_R32_SFLOAT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SFLOAT;
+                *name = "R32_SFLOAT";
+                return true;
+            case aurora::BindingSlot::SampledType::Uint:
+                *vk_fmt = VK_FORMAT_R32_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_UINT;
+                *name = "R32_UINT";
+                return true;
+            case aurora::BindingSlot::SampledType::Sint:
+                *vk_fmt = VK_FORMAT_R32_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SINT;
+                *name = "R32_SINT";
+                return true;
+        }
+        return false;
+    };
+    auto storage_texel_format_info =
+        [](aurora::BindingSlot::StorageFormat sf, VkFormat* vk_fmt,
+           uint32_t* abi_fmt, const char** name) -> bool {
+        switch (sf) {
+            case aurora::BindingSlot::StorageFormat::R32Uint:
+                *vk_fmt = VK_FORMAT_R32_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_UINT;
+                *name = "R32_UINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::R32Sint:
+                *vk_fmt = VK_FORMAT_R32_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SINT;
+                *name = "R32_SINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::R32Sfloat:
+                *vk_fmt = VK_FORMAT_R32_SFLOAT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_R32_SFLOAT;
+                *name = "R32_SFLOAT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba8Unorm:
+                *vk_fmt = VK_FORMAT_R8G8B8A8_UNORM;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM;
+                *name = "RGBA8_UNORM";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba16f:
+                *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16F;
+                *name = "RGBA16F";
+                return true;
+            default:
+                return false;
+        }
+    };
+
     std::vector<VkImage_T*> storage_images_used;
     std::vector<VkImage_T*> read_images_used;
     for (const aurora::BindingSlot& b : p->used_bindings) {
@@ -5392,6 +5514,134 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(constants->data() + slot_off, &base, 8);
                 std::memcpy(constants->data() + slot_off + 8, &image->size,
                             8);
+            }
+            continue;
+        }
+        if (b.kind == aurora::BindingSlot::Kind::UniformTexelBuffer ||
+            b.kind == aurora::BindingSlot::Kind::StorageTexelBuffer) {
+            const bool uniform =
+                b.kind == aurora::BindingSlot::Kind::UniformTexelBuffer;
+            VkFormat expect_fmt = VK_FORMAT_UNDEFINED;
+            uint32_t abi_fmt = 0;
+            const char* expect_name = "";
+            bool fmt_ok_meta = false;
+            if (uniform) {
+                fmt_ok_meta = uniform_texel_format_info(
+                    b.sampled, &expect_fmt, &abi_fmt, &expect_name);
+            } else {
+                fmt_ok_meta = storage_texel_format_info(
+                    b.storage_format, &expect_fmt, &abi_fmt, &expect_name);
+            }
+            if (!fmt_ok_meta) {
+                *error = "shader metadata for texel buffer binding " +
+                         std::to_string(b.binding) +
+                         " uses an unsupported bound format";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VkDescriptorType want_type =
+                uniform ? VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                        : VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+            for (uint32_t e = 0; e < bc; ++e) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    e * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "texel-buffer descriptor slot is outside the "
+                             "constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t desc =
+                    aurora::abi::storage_image_descriptor_offset(slot_off);
+                if (static_cast<uint64_t>(desc) +
+                        aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                    constants->size()) {
+                    *error = "texel-buffer descriptor offset is outside the "
+                             "constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                AuroraTexelDesc td;
+                const bool found =
+                    resolve_texel_descriptor(cmd, b.set, b.binding, e, &td);
+                const bool ok =
+                    found && td.valid && td.type == want_type && td.view &&
+                    td.view->buffer && td.view->buffer->bound &&
+                    (td.view->buffer->usage &
+                     (uniform ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+                              : VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) !=
+                        0;
+                if (!ok) {
+                    if (allow_null_at(e)) {
+                        std::memset(constants->data() + desc, 0,
+                                    aurora::abi::
+                                        STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                        std::memcpy(constants->data() + slot_off, &zero, 8);
+                        std::memcpy(constants->data() + slot_off + 8, &zero,
+                                    8);
+                        continue;
+                    }
+                    *error = "descriptor set " + std::to_string(b.set) +
+                             " binding " + std::to_string(b.binding) +
+                             " element " + std::to_string(e) +
+                             " is not a bound " +
+                             (uniform ? "uniform" : "storage") +
+                             " texel buffer descriptor";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkBufferView_T* view = td.view;
+                if (view->format != expect_fmt) {
+                    *error = std::string(uniform ? "uniform" : "storage") +
+                             " texel buffer descriptor format mismatch: "
+                             "shader expects " + expect_name +
+                             " but the bound buffer view is format " +
+                             std::to_string(static_cast<int>(view->format));
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint64_t base =
+                    view->buffer->device_address + view->offset;
+                const uint32_t width = view->texel_count;
+                const uint32_t height = 1;
+                const uint32_t row_pitch =
+                    static_cast<uint32_t>(view->range);
+                const uint32_t flags = 0;
+                uint8_t* d = constants->data() + desc;
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_HEIGHT, &height, 4);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH,
+                            &row_pitch, 4);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &abi_fmt,
+                            4);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &flags, 4);
+                std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &flags,
+                            4);
+                const uint64_t range = view->range;
+                std::memcpy(constants->data() + slot_off, &base, 8);
+                std::memcpy(constants->data() + slot_off + 8, &range, 8);
+            }
+            if (bc > 1) {
+                const uint32_t slot_off =
+                    b.const_bank_offset +
+                    bc * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                    constants->size()) {
+                    *error = "texel-buffer null slot is outside the constant "
+                             "bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t desc =
+                    aurora::abi::storage_image_descriptor_offset(slot_off);
+                if (static_cast<uint64_t>(desc) +
+                        aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                    constants->size()) {
+                    *error = "texel-buffer null descriptor offset is outside "
+                             "the constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::memset(constants->data() + desc, 0,
+                            aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                std::memcpy(constants->data() + slot_off, &zero, 8);
+                std::memcpy(constants->data() + slot_off + 8, &zero, 8);
             }
             continue;
         }
@@ -15610,6 +15860,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (!pFormatProperties) return;
     std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
     if (!is_supported_image_format(format)) return;
+    if (is_uniform_texel_buffer_format(format))
+        pFormatProperties->bufferFeatures |=
+            VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+    if (is_storage_texel_buffer_format(format)) {
+        pFormatProperties->bufferFeatures |=
+            VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+        if (format == VK_FORMAT_R32_UINT || format == VK_FORMAT_R32_SINT)
+            pFormatProperties->bufferFeatures |=
+                VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
+    }
     if (is_storage_only_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
@@ -15697,7 +15957,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     }
     pFormatProperties->optimalTilingFeatures =
         pFormatProperties->linearTilingFeatures;
-    pFormatProperties->bufferFeatures = 0;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -18576,6 +18835,8 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
@@ -21230,19 +21491,105 @@ vkDestroySampler(VkDevice device, VkSampler sampler,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
     VkDevice device, const VkBufferViewCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
-    (void)device;
-    (void)pCreateInfo;
     (void)pAllocator;
-    (void)pView;
-    return unsupported("vkCreateBufferView");
+    if (!valid_device(device) || !pCreateInfo || !pView)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    *pView = VK_NULL_HANDLE;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO) {
+        ICD_ERROR("vkCreateBufferView: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->pNext != nullptr || pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateBufferView: unsupported pNext/flags (flags 0x%x)",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pCreateInfo->buffer);
+    if (!is_obj(&b->h, ObjType::Buffer) ||
+        b->device != reinterpret_cast<VkDevice_T*>(device)) {
+        ICD_ERROR("vkCreateBufferView: invalid buffer handle");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkFormat fmt = pCreateInfo->format;
+    if (!is_uniform_texel_buffer_format(fmt) &&
+        !is_storage_texel_buffer_format(fmt)) {
+        ICD_ERROR("vkCreateBufferView: format %d is not a supported texel "
+                  "buffer format (R32_SFLOAT/UINT/SINT uniform+storage, "
+                  "RGBA8_UNORM/RGBA16F storage)",
+                  static_cast<int>(fmt));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const bool has_uniform_usage =
+        (b->usage & VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) != 0;
+    const bool has_storage_usage =
+        (b->usage & VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT) != 0;
+    const bool fmt_supports_usage =
+        (has_uniform_usage && is_uniform_texel_buffer_format(fmt)) ||
+        (has_storage_usage && is_storage_texel_buffer_format(fmt));
+    if (!fmt_supports_usage) {
+        ICD_ERROR("vkCreateBufferView: buffer usage 0x%x does not include a "
+                  "texel-buffer usage supported by format %d",
+                  static_cast<unsigned>(b->usage), static_cast<int>(fmt));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const uint32_t block_bytes = format_bytes_per_pixel(fmt);
+    if (block_bytes == 0 || (pCreateInfo->offset % block_bytes) != 0) {
+        ICD_ERROR("vkCreateBufferView: offset %llu is not aligned to the "
+                  "%u-byte texel block size",
+                  static_cast<unsigned long long>(pCreateInfo->offset),
+                  block_bytes);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->offset > b->size) {
+        ICD_ERROR("vkCreateBufferView: offset exceeds buffer size");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDeviceSize range = pCreateInfo->range;
+    if (range == VK_WHOLE_SIZE) range = b->size - pCreateInfo->offset;
+    if (range == 0 || (range % block_bytes) != 0) {
+        ICD_ERROR("vkCreateBufferView: range %llu must be a nonzero multiple "
+                  "of the %u-byte texel block size",
+                  static_cast<unsigned long long>(range), block_bytes);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (range > b->size - pCreateInfo->offset) {
+        ICD_ERROR("vkCreateBufferView: offset+range exceeds buffer size");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint64_t texels = range / block_bytes;
+    if (texels > g_physical.props.limits.maxTexelBufferElements) {
+        ICD_ERROR("vkCreateBufferView: %llu texels exceeds "
+                  "maxTexelBufferElements %u",
+                  static_cast<unsigned long long>(texels),
+                  g_physical.props.limits.maxTexelBufferElements);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (range > UINT32_MAX) {
+        ICD_ERROR("vkCreateBufferView: bounded texel-buffer range %llu "
+                  "exceeds the 32-bit descriptor pitch limit",
+                  static_cast<unsigned long long>(range));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkBufferView_T* v = new_obj<VkBufferView_T>();
+    v->h.type = ObjType::BufferView;
+    v->device = reinterpret_cast<VkDevice_T*>(device);
+    v->buffer = b;
+    v->format = fmt;
+    v->offset = pCreateInfo->offset;
+    v->range = range;
+    v->texel_bytes = block_bytes;
+    v->texel_count = static_cast<uint32_t>(texels);
+    *pView = reinterpret_cast<VkBufferView>(v);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyBufferView(VkDevice device, VkBufferView bufferView,
                     const VkAllocationCallbacks* pAllocator) {
-    (void)device;
     (void)pAllocator;
-    if (bufferView) free_obj(reinterpret_cast<VkBufferView_T*>(bufferView));
+    if (!valid_device(device) || !bufferView) return;
+    VkBufferView_T* v = reinterpret_cast<VkBufferView_T*>(bufferView);
+    if (is_obj(&v->h, ObjType::BufferView)) free_obj(v);
 }
 
 // ---------------------------------------------------------------------------
@@ -21398,9 +21745,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             b.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
             b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
             b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        const bool texel_type =
+            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
         const bool inline_type =
             b.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
-        const bool array_type = buffer_type || image_array_type;
+        const bool array_type = buffer_type || image_array_type || texel_type;
         if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC &&
@@ -21408,13 +21758,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
                       "supported (storage/uniform buffer, dynamic storage/"
                       "uniform buffer, combined/sampled/storage image, "
-                      "input attachment, sampler and inline uniform block)",
+                      "uniform/storage texel buffer, input attachment, "
+                      "sampler and inline uniform block)",
                       static_cast<int>(b.descriptorType));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -21683,6 +22036,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
             ps.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
             ps.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
             ps.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
+            ps.type != VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER &&
+            ps.type != VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER &&
             ps.type != VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
             ps.type != VK_DESCRIPTOR_TYPE_SAMPLER &&
             ps.type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
@@ -21973,7 +22328,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
             w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
             w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER;
-        if (!buffer_type && !image_type &&
+        const bool texel_type =
+            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        if (!buffer_type && !image_type && !texel_type &&
             w.descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
             ICD_ERROR("vkUpdateDescriptorSets: unsupported descriptor type %d",
                       static_cast<int>(w.descriptorType));
@@ -22082,6 +22440,77 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "[%u, +%u) exceeds descriptor count %u",
                       w.dstBinding, w.dstArrayElement, w.descriptorCount,
                       max_count);
+            continue;
+        }
+        if (texel_type) {
+            if (w.descriptorCount == 0 || !w.pTexelBufferView) {
+                ICD_ERROR("vkUpdateDescriptorSets: texel buffer descriptor "
+                          "count must be nonzero and pTexelBufferView must be "
+                          "present");
+                continue;
+            }
+            const bool uniform =
+                w.descriptorType ==
+                VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+                const uint32_t elem = w.dstArrayElement + e;
+                const uint64_t key =
+                    (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+                AuroraTexelDesc d;
+                d.type = w.descriptorType;
+                if (w.pTexelBufferView[e] == VK_NULL_HANDLE) {
+                    if (!allow_null) {
+                        ICD_ERROR("vkUpdateDescriptorSets: null texel buffer "
+                                  "descriptor for binding %u element %u "
+                                  "requires PARTIALLY_BOUND or the "
+                                  "nullDescriptor feature",
+                                  w.dstBinding, elem);
+                        set->texel_buffers.erase(key);
+                        continue;
+                    }
+                    set->texel_buffers[key] = d;
+                    continue;
+                }
+                VkBufferView_T* v = reinterpret_cast<VkBufferView_T*>(
+                    w.pTexelBufferView[e]);
+                if (!is_obj(&v->h, ObjType::BufferView) || !v->buffer ||
+                    !v->buffer->bound) {
+                    ICD_ERROR("vkUpdateDescriptorSets: texel buffer view for "
+                              "binding %u element %u is invalid or its buffer "
+                              "is not bound to memory",
+                              w.dstBinding, elem);
+                    set->texel_buffers.erase(key);
+                    continue;
+                }
+                const VkBufferUsageFlags need =
+                    uniform ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+                            : VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+                if ((v->buffer->usage & need) == 0) {
+                    ICD_ERROR("vkUpdateDescriptorSets: buffer for %s texel "
+                              "descriptor binding %u element %u lacks the "
+                              "matching texel-buffer usage bit",
+                              uniform ? "UNIFORM" : "STORAGE", w.dstBinding,
+                              elem);
+                    set->texel_buffers.erase(key);
+                    continue;
+                }
+                const bool fmt_ok =
+                    uniform ? is_uniform_texel_buffer_format(v->format)
+                            : is_storage_texel_buffer_format(v->format);
+                if (!fmt_ok) {
+                    ICD_ERROR("vkUpdateDescriptorSets: format %d is not valid "
+                              "for a %s texel buffer descriptor (binding %u "
+                              "element %u)",
+                              static_cast<int>(v->format),
+                              uniform ? "UNIFORM" : "STORAGE", w.dstBinding,
+                              elem);
+                    set->texel_buffers.erase(key);
+                    continue;
+                }
+                d.view = v;
+                d.valid = true;
+                set->texel_buffers[key] = d;
+            }
             continue;
         }
         if (image_type) {
@@ -22395,12 +22824,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                       "and non-update-after-bind sets/pools", i);
             continue;
         }
-        if (slb->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
-            ICD_ERROR("vkUpdateDescriptorSets: descriptor copies for type %d "
-                      "are not supported (inline uniform blocks are supported)",
-                      static_cast<int>(slb->type));
-            continue;
-        }
         const uint32_t src_cap =
             src->variable_counts.count(c.srcBinding)
                 ? src->variable_counts.at(c.srcBinding)
@@ -22409,6 +22832,87 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             dst->variable_counts.count(c.dstBinding)
                 ? dst->variable_counts.at(c.dstBinding)
                 : dlb->count;
+        if (slb->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            if (c.descriptorCount == 0 ||
+                static_cast<uint64_t>(c.srcArrayElement) + c.descriptorCount >
+                    src_cap ||
+                static_cast<uint64_t>(c.dstArrayElement) + c.descriptorCount >
+                    dst_cap) {
+                ICD_ERROR("vkUpdateDescriptorSets: copy %u descriptor range "
+                          "exceeds binding capacity (src [%u,+%u) of %u, dst "
+                          "[%u,+%u) of %u)", i, c.srcArrayElement,
+                          c.descriptorCount, src_cap, c.dstArrayElement,
+                          c.descriptorCount, dst_cap);
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                std::vector<std::pair<uint64_t, AuroraBufferDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->buffers.find(sk);
+                    if (it != src->buffers.end()) tmp.push_back({dk, it->second});
+                    else absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->buffers.erase(dk);
+                for (auto& kv : tmp) dst->buffers[kv.first] = kv.second;
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                slb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                slb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+                slb->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                std::vector<std::pair<uint64_t, AuroraImageDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->images.find(sk);
+                    if (it != src->images.end()) tmp.push_back({dk, it->second});
+                    else absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->images.erase(dk);
+                for (auto& kv : tmp) dst->images[kv.first] = kv.second;
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                std::vector<std::pair<uint64_t, AuroraTexelDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->texel_buffers.find(sk);
+                    if (it != src->texel_buffers.end())
+                        tmp.push_back({dk, it->second});
+                    else
+                        absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->texel_buffers.erase(dk);
+                for (auto& kv : tmp) dst->texel_buffers[kv.first] = kv.second;
+                continue;
+            }
+            ICD_ERROR("vkUpdateDescriptorSets: descriptor copies for type %d "
+                      "are not supported", static_cast<int>(slb->type));
+            continue;
+        }
         if (c.descriptorCount == 0 || c.srcArrayElement % 4 != 0 ||
             c.dstArrayElement % 4 != 0 || c.descriptorCount % 4 != 0) {
             ICD_ERROR("vkUpdateDescriptorSets: copy %u inline uniform block "

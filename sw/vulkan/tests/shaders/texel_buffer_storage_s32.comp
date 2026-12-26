@@ -1,0 +1,67 @@
+// Bounded R32_SINT storage texel buffer kernel (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER).
+//
+// One warp (32x1) addresses scalar texels of an R32_SINT iimageBuffer: signed
+// load/store, all supported signed/unsigned integer image atomics (signed
+// add/min/max and bitwise forms), compare-exchange, imageSize and the
+// out-of-range read/write/atomic guards.  The view is bounded to a subrange
+// of the backing buffer by the host test.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(r32i, set = 0, binding = 0) uniform readonly iimageBuffer srcBuffer;
+layout(r32i, set = 0, binding = 1) uniform writeonly iimageBuffer dstBuffer;
+layout(r32i, set = 0, binding = 2) uniform iimageBuffer atomBuffer;
+layout(std430, set = 0, binding = 3) buffer Out {
+    int loadv[128];
+    int oldv[288];
+    int finals[32];
+    int oobv[128];
+    int oobAtom[32];
+    int sizev[32];
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int oob = 1000 + i;
+    ivec4 v = imageLoad(srcBuffer, i);
+    outb.loadv[i * 4 + 0] = v.x;
+    outb.loadv[i * 4 + 1] = v.y;
+    outb.loadv[i * 4 + 2] = v.z;
+    outb.loadv[i * 4 + 3] = v.w;
+
+    ivec4 ov = imageLoad(srcBuffer, oob);
+    outb.oobv[i * 4 + 0] = ov.x;
+    outb.oobv[i * 4 + 1] = ov.y;
+    outb.oobv[i * 4 + 2] = ov.z;
+    outb.oobv[i * 4 + 3] = ov.w;
+
+    outb.sizev[i] = imageSize(srcBuffer);
+
+    imageStore(dstBuffer, i, ivec4(v.x ^ 0x11223344, 7, -9, 11));
+    imageStore(dstBuffer, oob, ivec4(1234567, 0, 0, 0));
+
+    int a0 = imageAtomicAdd(atomBuffer, i, 0x01020304);
+    int a1 = imageAtomicMin(atomBuffer, i, 0x7FFFFFF0);
+    int a2 = imageAtomicMax(atomBuffer, i, -2147483648);
+    int a3 = imageAtomicAnd(atomBuffer, i, 0x70F0F0F0);
+    int a4 = imageAtomicOr(atomBuffer, i, 0x0F0F0005);
+    int a5 = imageAtomicXor(atomBuffer, i, 0x05A5000F);
+    int exval = 0x5EADBEEF ^ i;
+    int a6 = imageAtomicExchange(atomBuffer, i, exval);
+    int a7 = imageAtomicCompSwap(atomBuffer, i, exval, 0x12345678 + i);
+    int a8 = imageAtomicCompSwap(atomBuffer, i, exval, 0x7FFFFFFF);
+    int fin = imageLoad(atomBuffer, i).x;
+
+    outb.oldv[i * 9 + 0] = a0;
+    outb.oldv[i * 9 + 1] = a1;
+    outb.oldv[i * 9 + 2] = a2;
+    outb.oldv[i * 9 + 3] = a3;
+    outb.oldv[i * 9 + 4] = a4;
+    outb.oldv[i * 9 + 5] = a5;
+    outb.oldv[i * 9 + 6] = a6;
+    outb.oldv[i * 9 + 7] = a7;
+    outb.oldv[i * 9 + 8] = a8;
+    outb.finals[i] = fin;
+    outb.oobAtom[i] = imageAtomicAdd(atomBuffer, oob, 1);
+}

@@ -162,12 +162,12 @@ int main() {
     EXPECT(vkWaitForFences(dev, 1, &fence, VK_TRUE, 0) == VK_TIMEOUT,
            "wait on unsignaled fence times out");
 
-    // Descriptor layout with an unsupported type fails.  STORAGE_IMAGE is
-    // supported by the G5 storage-image increment, so use a texel buffer.
+    // Descriptor layout with an unsupported type fails.  Texel buffers are
+    // supported by the bounded texel-buffer increment, so use an unknown type.
     {
         VkDescriptorSetLayoutBinding lb{};
         lb.binding = 0;
-        lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        lb.descriptorType = static_cast<VkDescriptorType>(0x7fffffff);
         lb.descriptorCount = 1;
         lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         VkDescriptorSetLayoutCreateInfo li{};

@@ -127,6 +127,23 @@ bool patch_spirv_type_image_format(std::vector<uint8_t>& blob,
     return false;
 }
 
+bool patch_spirv_type_image_dim(std::vector<uint8_t>& blob, uint32_t dim) {
+    if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
+    std::vector<uint32_t> w(blob.size() / 4);
+    std::memcpy(w.data(), blob.data(), blob.size());
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t wc = w[i] >> 16;
+        if (wc == 0 || i + wc > w.size()) return false;
+        if ((w[i] & 0xffffu) == 25 && wc >= 9) {  // OpTypeImage
+            w[i + 3] = dim;
+            std::memcpy(blob.data(), w.data(), blob.size());
+            return true;
+        }
+        i += wc;
+    }
+    return false;
+}
+
 bool patch_spirv_opcode(std::vector<uint8_t>& blob, uint16_t from,
                         uint16_t to) {
     if (blob.size() < 20 || (blob.size() % 4) != 0) return false;
@@ -1281,6 +1298,216 @@ void test_storage_image_g5xc() {
     std::printf("  storage_image_g5xc: R32_SINT + RGBA16F + RGBA8 integer metadata/lowering/negatives ok\n");
 }
 
+// Bounded Vulkan texel buffers: SPIR-V metadata/lowering and loud negatives.
+void test_texel_buffers() {
+    const std::string spv_dir = AURORA_SPV_DIR;
+    const std::string uni_path = spv_dir + "/texel_buffer_uniform.spv";
+    const std::string u32_path = spv_dir + "/texel_buffer_storage_u32.spv";
+    const std::string s32_path = spv_dir + "/texel_buffer_storage_s32.spv";
+    const std::string bad_path =
+        spv_dir + "/texel_buffer_storage_bad_format.spv";
+
+    aurora::CompileResult uni = compile_file(uni_path);
+    CHECK(uni.ok, error_text(uni).c_str());
+    if (uni.ok) {
+        CHECK(uni.bindings.size() == 4, "uniform texel binding count");
+        if (uni.bindings.size() == 4) {
+            for (uint32_t i = 0; i < 3; ++i) {
+                CHECK(uni.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::UniformTexelBuffer,
+                      "uniform texel binding kind");
+                CHECK(uni.bindings[i].set == 0 && uni.bindings[i].binding == i,
+                      "uniform texel binding index");
+            }
+            CHECK(uni.bindings[0].sampled ==
+                          aurora::BindingSlot::SampledType::Float &&
+                      uni.bindings[0].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Sfloat,
+                  "uniform float samplerBuffer metadata");
+            CHECK(uni.bindings[1].sampled ==
+                          aurora::BindingSlot::SampledType::Uint &&
+                      uni.bindings[1].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Uint,
+                  "uniform uint samplerBuffer metadata");
+            CHECK(uni.bindings[2].sampled ==
+                          aurora::BindingSlot::SampledType::Sint &&
+                      uni.bindings[2].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Sint,
+                  "uniform int samplerBuffer metadata");
+            CHECK(uni.bindings[3].kind ==
+                      aurora::BindingSlot::Kind::Buffer,
+                  "uniform texel buffer output binding");
+        }
+        CHECK(uni.listing.find("LDG.U32") != std::string::npos &&
+                  uni.listing.find("LDC") != std::string::npos,
+              "uniform texel fetch lowers to LDC descriptor + guarded LDG");
+        CHECK(uni.listing.find("TEX") == std::string::npos &&
+                  uni.listing.find("TLD") == std::string::npos,
+              "uniform texel buffer avoids the TEX/TLD sampled path");
+    }
+
+    aurora::CompileResult u32 = compile_file(u32_path);
+    CHECK(u32.ok, error_text(u32).c_str());
+    if (u32.ok) {
+        CHECK(u32.bindings.size() == 4, "storage u32 texel binding count");
+        for (uint32_t i = 0; i < 3 && i < u32.bindings.size(); ++i)
+            CHECK(u32.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageTexelBuffer &&
+                      u32.bindings[i].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Uint,
+                  "storage u32 texel binding metadata");
+        for (const char* op :
+             {"ATOM.ADD.U32", "ATOM.MIN.U32", "ATOM.MAX.U32",
+              "ATOM.AND.U32", "ATOM.OR.U32", "ATOM.XOR.U32",
+              "ATOM.EXCH.U32", "ATOM.CAS.U32"})
+            CHECK(u32.listing.find(op) != std::string::npos,
+                  (std::string("storage texel lowering emits ") + op).c_str());
+        CHECK(u32.listing.find("LDG.U32") != std::string::npos &&
+                  u32.listing.find("STG.U32") != std::string::npos,
+              "storage u32 texel load/store lowers to guarded LDG/STG");
+    }
+
+    aurora::CompileResult s32 = compile_file(s32_path);
+    CHECK(s32.ok, error_text(s32).c_str());
+    if (s32.ok) {
+        CHECK(s32.bindings.size() == 4, "storage s32 texel binding count");
+        for (uint32_t i = 0; i < 3 && i < s32.bindings.size(); ++i)
+            CHECK(s32.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageTexelBuffer &&
+                      s32.bindings[i].storage_format ==
+                          aurora::BindingSlot::StorageFormat::R32Sint,
+                  "storage s32 texel binding metadata");
+        CHECK(s32.listing.find("ATOM.ADD.S32") != std::string::npos &&
+                  s32.listing.find("ATOM.MIN.S32") != std::string::npos &&
+                  s32.listing.find("ATOM.MAX.S32") != std::string::npos,
+              "storage s32 texel lowering emits signed ATOMS");
+    }
+
+    struct FmtShaderCase {
+        const char* file;
+        aurora::BindingSlot::StorageFormat fmt;
+        bool needs_clz;
+    };
+    const FmtShaderCase kFmtShaders[] = {
+        {"texel_buffer_storage_rgba8.spv",
+         aurora::BindingSlot::StorageFormat::Rgba8Unorm, false},
+        {"texel_buffer_storage_rgba16f.spv",
+         aurora::BindingSlot::StorageFormat::Rgba16f, true},
+        {"texel_buffer_storage_r32f.spv",
+         aurora::BindingSlot::StorageFormat::R32Sfloat, false},
+    };
+    for (const FmtShaderCase& fc : kFmtShaders) {
+        aurora::CompileResult fmts =
+            compile_file(spv_dir + "/" + fc.file);
+        CHECK(fmts.ok,
+              (std::string(fc.file) + ": " + error_text(fmts)).c_str());
+        if (!fmts.ok) continue;
+        CHECK(fmts.bindings.size() == 3,
+              "storage format texel binding count");
+        for (uint32_t i = 0; i < 2 && i < fmts.bindings.size(); ++i)
+            CHECK(fmts.bindings[i].kind ==
+                          aurora::BindingSlot::Kind::StorageTexelBuffer &&
+                      fmts.bindings[i].storage_format == fc.fmt,
+                  "storage texel buffer format metadata");
+        CHECK(fmts.listing.find("LDG.U32") != std::string::npos &&
+                  fmts.listing.find("STG.U32") != std::string::npos,
+              "storage format texel buffer emits guarded LDG/STG.U32");
+        if (fc.needs_clz)
+            CHECK(fmts.listing.find("CLZ") != std::string::npos,
+                  "RGBA16F texel buffer reuses integer conversion lowering");
+    }
+
+    {
+        std::vector<uint8_t> bad = read_file(bad_path);
+        CHECK(!bad.empty(), "bad-format texel shader present");
+        if (!bad.empty()) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(bad.data(), bad.size());
+            CHECK(!br.ok, "RGBA8_UINT storage texel buffer rejected loudly");
+            CHECK(br.error.find("bounded texel formats") != std::string::npos,
+                  "texel format rejection names the bounded slice");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(uni_path);
+        CHECK(!blob.empty(), "uniform texel SPIR-V present");
+        if (!blob.empty() && patch_spirv_opcode(blob, 95, 98)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "OpImageRead on a uniform texel buffer rejected");
+            CHECK(br.error.find("OpImageRead requires a storage texel buffer") !=
+                      std::string::npos,
+                  "uniform read diagnostic names the storage texel slice");
+        } else {
+            CHECK(false, "could not patch uniform OpImageFetch -> OpImageRead");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(uni_path);
+        if (!blob.empty() && patch_spirv_type_image_dim(blob, 4)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "OpTypeImage Dim=Rect rejected loudly");
+            CHECK(br.error.find("outside the sampled") != std::string::npos,
+                  "unsupported image dimension diagnostic is explicit");
+        } else {
+            CHECK(false, "could not patch OpTypeImage Dim");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(u32_path);
+        if (!blob.empty() && patch_spirv_type_image_format(blob, 31)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "RGBA16_UINT storage texel buffer rejected loudly");
+            CHECK(br.error.find("bounded texel formats") != std::string::npos,
+                  "unsupported texel format diagnostic is explicit");
+        } else {
+            CHECK(false, "could not patch texel OpTypeImage format");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(u32_path);
+        if (!blob.empty() && patch_spirv_type_image_format(blob, 24)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "signed format on unsigned texel image rejected");
+            CHECK(br.error.find("matching 32-bit signed/unsigned") !=
+                      std::string::npos,
+                  "texel sampled-type/format mismatch is explicit");
+        } else {
+            CHECK(false, "could not patch texel format to R32i");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(u32_path);
+        if (!blob.empty() && patch_spirv_opcode(blob, 237, 236)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "signed image atomic on R32_UINT texel rejected");
+            CHECK(br.error.find("R32_SINT") != std::string::npos,
+                  "unsigned texel atomic diagnostic names R32_SINT");
+        } else {
+            CHECK(false, "could not patch texel AtomicUMin");
+        }
+    }
+    {
+        std::vector<uint8_t> blob = read_file(s32_path);
+        if (!blob.empty() && patch_spirv_opcode(blob, 234, 237)) {
+            aurora::CompileResult br =
+                aurora::compile_spirv(blob.data(), blob.size());
+            CHECK(!br.ok, "unsigned image atomic on R32_SINT texel rejected");
+            CHECK(br.error.find("unsigned image atomic opcode") !=
+                      std::string::npos,
+                  "signed texel atomic diagnostic is explicit");
+        } else {
+            CHECK(false, "could not patch texel AtomicIAdd");
+        }
+    }
+    std::printf("  texel_buffers: uniform/storage metadata, lowering and "
+                "format/op negatives ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -1293,6 +1520,7 @@ int main() {
     test_runtime_descriptor_arrays();
     test_storage_image_r32();
     test_storage_image_g5xc();
+    test_texel_buffers();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

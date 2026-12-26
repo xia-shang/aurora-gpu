@@ -1,0 +1,73 @@
+// Bounded R32_UINT storage texel buffer kernel (VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER).
+//
+// One warp (32x1) addresses scalar texels of an R32_UINT imageBuffer: loads
+// and writes (with an out-of-range write discarded), runs all eight integer
+// image atomic forms plus a successful and a failing compare-exchange,
+// queries imageSize, and exercises an out-of-range read/atomic.  The view may
+// cover only part of the backing buffer, so lanes past the view range also
+// exercise the guarded descriptor path.  The shader is 1-D for the shared
+// RefBackend/RTL launch path.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(r32ui, set = 0, binding = 0) uniform readonly uimageBuffer srcBuffer;
+layout(r32ui, set = 0, binding = 1) uniform writeonly uimageBuffer dstBuffer;
+layout(r32ui, set = 0, binding = 2) uniform uimageBuffer atomBuffer;
+layout(std430, set = 0, binding = 3) buffer Out {
+    uint loadv[128];     // 32 lanes * uvec4 load (x,0,0,1)
+    uint oldv[288];      // 32 lanes * 9 atomic old values
+    uint finals[32];     // 32 lanes final texel after the sequence
+    uint oobv[128];      // 32 lanes * uvec4 far-out-of-range load
+    uint oobAtom[32];    // far-out-of-range atomic return (zero)
+    uint sizev[32];      // 32 lanes * imageSize
+} outb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int idx = int(i);
+    int oob = 1000 + idx;
+    uvec4 v = imageLoad(srcBuffer, idx);
+    outb.loadv[i * 4u + 0u] = v.x;
+    outb.loadv[i * 4u + 1u] = v.y;
+    outb.loadv[i * 4u + 2u] = v.z;
+    outb.loadv[i * 4u + 3u] = v.w;
+
+    uvec4 ov = imageLoad(srcBuffer, oob);
+    outb.oobv[i * 4u + 0u] = ov.x;
+    outb.oobv[i * 4u + 1u] = ov.y;
+    outb.oobv[i * 4u + 2u] = ov.z;
+    outb.oobv[i * 4u + 3u] = ov.w;
+
+    outb.sizev[i] = uint(imageSize(srcBuffer));
+
+    imageStore(dstBuffer, idx,
+               uvec4(v.x ^ 0x11223344u, 0x11111111u, 0x22222222u,
+                     0x33333333u));
+    imageStore(dstBuffer, oob,
+               uvec4(0xAAAAAAAAu, 0xBBBBBBBBu, 0xCCCCCCCCu, 0xDDDDDDDDu));
+
+    uint a0 = imageAtomicAdd(atomBuffer, idx, 0x01020304u);
+    uint a1 = imageAtomicMin(atomBuffer, idx, 0x7FFFFFF0u);
+    uint a2 = imageAtomicMax(atomBuffer, idx, 0x80000010u);
+    uint a3 = imageAtomicAnd(atomBuffer, idx, 0xF0F0F0F0u);
+    uint a4 = imageAtomicOr(atomBuffer, idx, 0x0F0F0005u);
+    uint a5 = imageAtomicXor(atomBuffer, idx, 0xA5A5000Fu);
+    uint exval = 0xDEADBEEFu ^ i;
+    uint a6 = imageAtomicExchange(atomBuffer, idx, exval);
+    uint a7 = imageAtomicCompSwap(atomBuffer, idx, exval, 0x12345678u + i);
+    uint a8 = imageAtomicCompSwap(atomBuffer, idx, exval, 0xFFFFFFFFu);
+    uint fin = imageLoad(atomBuffer, idx).x;
+
+    outb.oldv[i * 9u + 0u] = a0;
+    outb.oldv[i * 9u + 1u] = a1;
+    outb.oldv[i * 9u + 2u] = a2;
+    outb.oldv[i * 9u + 3u] = a3;
+    outb.oldv[i * 9u + 4u] = a4;
+    outb.oldv[i * 9u + 5u] = a5;
+    outb.oldv[i * 9u + 6u] = a6;
+    outb.oldv[i * 9u + 7u] = a7;
+    outb.oldv[i * 9u + 8u] = a8;
+    outb.finals[i] = fin;
+    outb.oobAtom[i] = imageAtomicAdd(atomBuffer, oob, 1u);
+}

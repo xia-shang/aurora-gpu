@@ -1,0 +1,33 @@
+// Bounded RGBA16F storage texel buffer kernel.
+//
+// One warp (32x1) loads one scalar RGBA16F imageBuffer texel (8 bytes),
+// records the exact binary32 bits produced by the binary16->binary32
+// conversion, stores the same vec4 back through binary32->binary16 RNE, and
+// exercises far out-of-range read/write guards.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform readonly imageBuffer src16;
+layout(rgba16f, set = 0, binding = 1) uniform writeonly imageBuffer dst16;
+layout(std430, set = 0, binding = 2) buffer Out {
+    uint words[256];  // 32 lanes * 8 words (load + OOB load)
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int oob = 1000 + i;
+    uint base = uint(i) * 8u;
+    vec4 v = imageLoad(src16, i);
+    outb.words[base + 0u] = floatBitsToUint(v.x);
+    outb.words[base + 1u] = floatBitsToUint(v.y);
+    outb.words[base + 2u] = floatBitsToUint(v.z);
+    outb.words[base + 3u] = floatBitsToUint(v.w);
+    imageStore(dst16, i, v);
+    vec4 o = imageLoad(src16, oob);
+    outb.words[base + 4u] = floatBitsToUint(o.x);
+    outb.words[base + 5u] = floatBitsToUint(o.y);
+    outb.words[base + 6u] = floatBitsToUint(o.z);
+    outb.words[base + 7u] = floatBitsToUint(o.w);
+    imageStore(dst16, oob, vec4(1.0, 2.0, 3.0, 4.0));
+}

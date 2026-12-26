@@ -975,6 +975,23 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- bounded Vulkan texel-buffer shaders --------------------------------
+foreach(shader texel_buffer_uniform texel_buffer_storage_u32
+        texel_buffer_storage_s32 texel_buffer_storage_rgba8
+        texel_buffer_storage_rgba16f texel_buffer_storage_r32f
+        texel_buffer_storage_bad_format)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- buffer device address + descriptor indexing test shaders ------------
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/bda.spv"
@@ -1236,7 +1253,11 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
-  shader_storage_image_rgba8_sint)
+  shader_storage_image_rgba8_sint
+  shader_texel_buffer_uniform shader_texel_buffer_storage_u32
+  shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
+  shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
+  shader_texel_buffer_storage_bad_format)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1280,6 +1301,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint shader_integer_fetch_u shader_integer_fetch_i
+  shader_texel_buffer_uniform shader_texel_buffer_storage_u32
+  shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
+  shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
+  shader_texel_buffer_storage_bad_format
   shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
   shader_deriv_frag shader_deriv_bad_frag
   shader_sample_shade_frag shader_sample_mask_frag
@@ -1904,6 +1929,30 @@ add_dependencies(test_storage_images shader_storage_image_rtl
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint)
 add_test(NAME storage_images COMMAND test_storage_images)
+
+# Bounded core Vulkan texel buffers: VkBufferView validation, uniform/storage
+# texel descriptor layouts/pools/writes/copies/updates, R32/RGBA8/RGBA16F
+# fetch/read/write/atomics, null/bounds guards and loud negatives.
+add_executable(test_texel_buffers tests/test_texel_buffers.cpp)
+target_include_directories(test_texel_buffers PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_texel_buffers PRIVATE vulkan_aurora)
+target_compile_definitions(test_texel_buffers PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_texel_buffers shader_texel_buffer_uniform
+  shader_texel_buffer_storage_u32 shader_texel_buffer_storage_s32
+  shader_texel_buffer_storage_rgba8 shader_texel_buffer_storage_rgba16f
+  shader_texel_buffer_storage_r32f shader_texel_buffer_storage_bad_format)
+add_test(NAME texel_buffers_host COMMAND test_texel_buffers)
+add_test(NAME texel_buffers_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_texel_buffers_rtl.py"
+          "$<TARGET_FILE:test_texel_buffers>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/texel_buffers_rtl")
+set_tests_properties(texel_buffers_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 # Batch-14 K1 storage-image format/atomic/layout/alias matrix.
 add_executable(test_storage_matrix tests/test_storage_matrix.cpp)

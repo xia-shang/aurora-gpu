@@ -755,6 +755,16 @@ bool test_buffer_image_sampler(Ctx& ctx) {
                       "zero buffer usage rejected");
         b = bci;
         b.usage = VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        buf = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
+                      VK_SUCCESS,
+                      "storage texel buffer usage accepted");
+        if (buf) {
+            vkDestroyBuffer(ctx.device, buf, nullptr);
+            buf = VK_NULL_HANDLE;
+        }
+        b = bci;
+        b.usage = static_cast<VkBufferUsageFlags>(0x80000000u);
         EXPECT_RESULT(vkCreateBuffer(ctx.device, &b, nullptr, &buf),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "unsupported buffer usage rejected");
@@ -1035,6 +1045,16 @@ bool test_layout_descriptors(Ctx& ctx) {
                       "descriptor binding geometry stage rejected");
         b = bind;
         b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        l = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
+                      VK_SUCCESS,
+                      "storage texel buffer descriptor layout accepted");
+        if (l) {
+            vkDestroyDescriptorSetLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
+        b = bind;
+        b.descriptorType = static_cast<VkDescriptorType>(0x7fffffff);
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "descriptor binding unsupported type rejected");
@@ -1233,6 +1253,17 @@ bool test_layout_descriptors(Ctx& ctx) {
                       VK_ERROR_INITIALIZATION_FAILED,
                       "descriptor pool null sizes rejected");
         VkDescriptorPoolSize bad_sz{VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 1};
+        p = dpi;
+        p.pPoolSizes = &bad_sz;
+        bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),
+                      VK_SUCCESS,
+                      "descriptor pool storage texel buffer type accepted");
+        if (bad) {
+            vkDestroyDescriptorPool(ctx.device, bad, nullptr);
+            bad = VK_NULL_HANDLE;
+        }
+        bad_sz.type = static_cast<VkDescriptorType>(0x7fffffff);
         p = dpi;
         p.pPoolSizes = &bad_sz;
         EXPECT_RESULT(vkCreateDescriptorPool(ctx.device, &p, nullptr, &bad),

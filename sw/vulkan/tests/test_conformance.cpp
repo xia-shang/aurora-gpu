@@ -1348,8 +1348,15 @@ bool test_query_consistency_breadth(Ctx& ctx) {
 }
 
 bool test_format_matrix(Ctx& ctx) {
+    const VkFormatFeatureFlags kUniformTexel =
+        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
+    const VkFormatFeatureFlags kStorageTexel =
+        VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT;
+    const VkFormatFeatureFlags kTexelAtomic =
+        VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
     auto expect = [&](VkFormat fmt, VkFormatFeatureFlags want,
-                      const char* label) {
+                      const char* label,
+                      VkFormatFeatureFlags want_buffer = 0) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
         EXPECT(fp.linearTilingFeatures == want, label);
@@ -1358,15 +1365,17 @@ bool test_format_matrix(Ctx& ctx) {
                          static_cast<int>(fmt),
                          static_cast<unsigned>(fp.linearTilingFeatures),
                          static_cast<unsigned>(want));
-        EXPECT(fp.optimalTilingFeatures == want && fp.bufferFeatures == 0,
-               (std::string(label) + " optimal mirrors linear, no buffer features").c_str());
+        EXPECT(fp.optimalTilingFeatures == want &&
+                   fp.bufferFeatures == want_buffer,
+               (std::string(label) +
+                " optimal mirrors linear, buffer features exact").c_str());
     };
     expect(VK_FORMAT_R8G8B8A8_UNORM,
            kColorAttach | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
                VK_FORMAT_FEATURE_BLIT_DST_BIT | kTransfer | kSampled |
                kStorage | kLinear,
-           "RGBA8_UNORM feature matrix");
+           "RGBA8_UNORM feature matrix", kStorageTexel);
     expect(VK_FORMAT_R8G8B8A8_SRGB,
            kColorAttach | kTransfer | kSampled | kLinear,
            "RGBA8_SRGB feature matrix");
@@ -1382,12 +1391,17 @@ bool test_format_matrix(Ctx& ctx) {
            "RGBA8_SINT feature matrix");
     expect(VK_FORMAT_R32_UINT,
            kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
-           "R32_UINT feature matrix");
+           "R32_UINT feature matrix",
+           kUniformTexel | kStorageTexel | kTexelAtomic);
     expect(VK_FORMAT_R32_SINT,
            kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
-           "R32_SINT feature matrix");
+           "R32_SINT feature matrix",
+           kUniformTexel | kStorageTexel | kTexelAtomic);
     expect(VK_FORMAT_R16G16B16A16_SFLOAT, kStorage | kTransfer,
-           "RGBA16F storage feature matrix");
+           "RGBA16F storage feature matrix", kStorageTexel);
+    expect(VK_FORMAT_R32_SFLOAT, kStorage | kTransfer,
+           "R32_SFLOAT storage feature matrix",
+           kUniformTexel | kStorageTexel);
     for (VkFormat f : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
                        VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
                        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_UINT,

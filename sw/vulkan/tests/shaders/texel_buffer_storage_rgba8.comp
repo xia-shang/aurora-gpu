@@ -1,0 +1,33 @@
+// Bounded RGBA8_UNORM storage texel buffer kernel.
+//
+// One warp (32x1) loads one scalar RGBA8_UNORM imageBuffer texel, records the
+// exact binary32 bits expanded from each channel (byte/255), stores the same
+// vec4 back, and exercises far out-of-range read/write guards.  The host test
+// bounds the views to a subrange of the backing buffer.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba8, set = 0, binding = 0) uniform readonly imageBuffer src8;
+layout(rgba8, set = 0, binding = 1) uniform writeonly imageBuffer dst8;
+layout(std430, set = 0, binding = 2) buffer Out {
+    uint words[256];  // 32 lanes * 8 words (load + OOB load)
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int oob = 1000 + i;
+    uint base = uint(i) * 8u;
+    vec4 v = imageLoad(src8, i);
+    outb.words[base + 0u] = floatBitsToUint(v.x);
+    outb.words[base + 1u] = floatBitsToUint(v.y);
+    outb.words[base + 2u] = floatBitsToUint(v.z);
+    outb.words[base + 3u] = floatBitsToUint(v.w);
+    imageStore(dst8, i, v);
+    vec4 o = imageLoad(src8, oob);
+    outb.words[base + 4u] = floatBitsToUint(o.x);
+    outb.words[base + 5u] = floatBitsToUint(o.y);
+    outb.words[base + 6u] = floatBitsToUint(o.z);
+    outb.words[base + 7u] = floatBitsToUint(o.w);
+    imageStore(dst8, oob, vec4(1.0, 2.0, 3.0, 4.0));
+}

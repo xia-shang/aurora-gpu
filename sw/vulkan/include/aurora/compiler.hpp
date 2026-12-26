@@ -41,6 +41,16 @@ struct BindingSlot {
         // compiler lowers constant-indexed reads to LDC (see
         // CompileOptions::inline_uniform_* and abi::INLINE_UNIFORM_TABLE).
         InlineUniformBlock = 5,
+        // Bounded Vulkan texel buffers (OpTypeImage Dim=Buffer).  Uniform
+        // texel buffers are samplerBuffer/usamplerBuffer/isamplerBuffer
+        // (OpImageFetch, R32_SFLOAT/UINT/SINT); storage texel buffers are
+        // imageBuffer (OpImageRead/Write and bounded R32 integer image
+        // atomics).  Both reuse the 32-byte storage-image descriptor table
+        // fields (width = texel count, height = 1, row_pitch = view range)
+        // and lower to the guarded LDG/STG/ATOM path shared by RefBackend
+        // and the RTL SimBackend.
+        UniformTexelBuffer = 6,
+        StorageTexelBuffer = 7,
     };
     // SPIR-V sampled-image component type for a SampledImage binding.  The
     // ICD checks it against the bound VkImageView format so a usampler2D
