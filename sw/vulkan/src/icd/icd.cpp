@@ -246,6 +246,7 @@ enum class ObjType : uint32_t {
     QueryPool,
     PrivateDataSlot,
     DescriptorUpdateTemplate,
+    SamplerYcbcrConversion,
 };
 
 struct ObjHeader {
@@ -421,6 +422,35 @@ struct VkImage_T {
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
+// Copied Y'CbCr sampler conversion configuration.  Both the sampler and the
+// image view hold an identical copy so descriptor compatibility can be checked
+// without depending on the lifetime of the conversion handle.
+struct YcbcrConfig {
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkSamplerYcbcrModelConversion model =
+        VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
+    VkSamplerYcbcrRange range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+    VkComponentMapping components{};
+    VkChromaLocation x_location = VK_CHROMA_LOCATION_COSITED_EVEN;
+    VkChromaLocation y_location = VK_CHROMA_LOCATION_COSITED_EVEN;
+    VkFilter chroma_filter = VK_FILTER_NEAREST;
+    bool force_explicit = false;
+    uint32_t config_word = 0;
+};
+
+bool ycbcr_config_equal(const YcbcrConfig& a, const YcbcrConfig& b) {
+    return a.format == b.format && a.model == b.model && a.range == b.range &&
+           a.components.r == b.components.r &&
+           a.components.g == b.components.g &&
+           a.components.b == b.components.b &&
+           a.components.a == b.components.a &&
+           a.x_location == b.x_location &&
+           a.y_location == b.y_location &&
+           a.chroma_filter == b.chroma_filter &&
+           a.force_explicit == b.force_explicit &&
+           a.config_word == b.config_word;
+}
+
 struct VkImageView_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -436,6 +466,9 @@ struct VkImageView_T {
     uint32_t base_array_layer = 0;
     uint32_t layer_count = 1;
     bool usage_override = false;
+    // Vulkan 1.1 sampler Y'CbCr conversion attached to a multi-planar view.
+    bool has_ycbcr = false;
+    YcbcrConfig ycbcr{};
 };
 
 struct VkRenderSubpassDesc {
@@ -587,6 +620,9 @@ struct VkSampler_T {
     uint32_t max_anisotropy = 1;
     VkSamplerReductionMode reduction_mode =
         VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    // Vulkan 1.1 Y'CbCr conversion attached through VkSamplerYcbcrConversionInfo.
+    bool has_ycbcr = false;
+    YcbcrConfig ycbcr{};
 };
 
 // One resolved image-sampler descriptor binding.  The TEX unit only supports
@@ -1844,12 +1880,22 @@ struct VkDevice_T {
     // promoted VK_KHR_sampler_mirror_clamp_to_edge extension.  The address
     // mode is rejected unless one of the two was enabled at device creation.
     bool sampler_mirror_clamp_to_edge = false;
+    // Core Vulkan 1.1 samplerYcbcrConversion feature (and
+    // VK_KHR_sampler_ycbcr_conversion).  Conversion creation, sampler/view
+    // conversion info and multi-planar image creation are gated on it.
+    bool sampler_ycbcr_conversion = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.
     uint64_t robust_load_addr = 0;
     uint64_t robust_store_addr = 0;
     uint64_t zero_texel_addr = 0;
+};
+
+struct VkSamplerYcbcrConversion_T {
+    ObjHeader h;
+    VkDevice_T* device = nullptr;
+    YcbcrConfig config{};
 };
 
 namespace {
@@ -2708,6 +2754,45 @@ bool is_bgra8_image_format(VkFormat format) {
     return format == VK_FORMAT_B8G8R8A8_UNORM;
 }
 
+// Bounded Vulkan 1.1 multi-planar format subset: 2-plane G8_B8R8 4:2:0 and
+// 4:2:2.  Plane 0 (Y) is width*height bytes with row pitch == width; plane 1
+// (interleaved Cb,Cr, 2 bytes/chroma texel) starts at align64(width*height)
+// with the same byte row pitch (chroma width = width/2, so 2*chroma_width ==
+// width).  Single mip, single layer, 2D only.
+bool is_ycbcr_planar_format(VkFormat format) {
+    return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+           format == VK_FORMAT_G8_B8R8_2PLANE_422_UNORM;
+}
+bool is_ycbcr_420_format(VkFormat format) {
+    return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+}
+uint32_t ycbcr_plane_count(VkFormat format) {
+    return is_ycbcr_planar_format(format) ? 2u : (format ? 1u : 0u);
+}
+uint32_t ycbcr_plane_width(VkFormat format, uint32_t plane, uint32_t width) {
+    if (!is_ycbcr_planar_format(format) || plane == 0) return width;
+    return width / 2u;
+}
+uint32_t ycbcr_plane_height(VkFormat format, uint32_t plane, uint32_t height) {
+    if (!is_ycbcr_planar_format(format) || plane == 0) return height;
+    return is_ycbcr_420_format(format) ? height / 2u : height;
+}
+uint32_t ycbcr_plane_bytes_per_pixel(VkFormat format, uint32_t plane) {
+    (void)format;
+    return plane == 0 ? 1u : 2u;
+}
+uint64_t ycbcr_plane1_offset(uint32_t width, uint32_t height) {
+    const uint64_t luma = static_cast<uint64_t>(width) * height;
+    return (luma + 63ull) & ~63ull;
+}
+uint64_t ycbcr_plane_size(const VkImage_T* image, uint32_t plane) {
+    const uint32_t w = image->info.extent.width;
+    const uint32_t h = image->info.extent.height;
+    if (plane == 0) return static_cast<uint64_t>(w) * h;
+    return static_cast<uint64_t>(w) *
+           ycbcr_plane_height(image->info.format, 1, h);
+}
+
 bool is_color_image_format(VkFormat format) {
     // Legacy 4-byte RGBA8 UNORM (and its BGRA8 alias): the sampled/storage/
     // transfer path. The ROP v2 render-target formats are listed by
@@ -3194,6 +3279,9 @@ bool image_uses_depth_aspect(const VkImage_T* image) {
 VkImageAspectFlags image_allowed_aspect_mask(const VkImage_T* image) {
     if (!image) return 0;
     const VkFormat format = image->info.format;
+    if (is_ycbcr_planar_format(format))
+        return VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_PLANE_0_BIT |
+               VK_IMAGE_ASPECT_PLANE_1_BIT;
     if (format == VK_FORMAT_D16_UNORM)
         return image_uses_depth_aspect(image) ? VK_IMAGE_ASPECT_DEPTH_BIT
                                               : VK_IMAGE_ASPECT_COLOR_BIT;
@@ -3250,6 +3338,11 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
         case VK_FORMAT_R32_UINT:
         case VK_FORMAT_R32_SINT:
             return 4;
+        case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
+        case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+            // Plane 0 texel size; multi-planar copies/layouts use the
+            // explicit plane helpers instead of this generic value.
+            return 1;
         default:
             return 4;
     }
@@ -3365,6 +3458,7 @@ bool host_depth_format(VkFormat format, uint32_t* out) {
 
 bool is_supported_image_format(VkFormat format) {
     return is_sampled_color_format(format) ||
+           is_ycbcr_planar_format(format) ||
            is_astc_hdr_image_format(format) ||
            is_integer_sampled_format(format) ||
            is_storage_only_format(format) ||
@@ -3598,6 +3692,12 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (usage == 0) return false;
+    if (is_ycbcr_planar_format(format)) {
+        const VkImageUsageFlags ycbcr_allowed =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return (usage & ~ycbcr_allowed) == 0;
+    }
     if (format == VK_FORMAT_D16_UNORM) {
         // Preserve the bounded shadow sampled/transfer subset and add the
         // host 1x depth-attachment role.  Mixing depth attachment usage with
@@ -3815,6 +3915,22 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
         }
         out->optimalTilingFeatures =
             out->linearTilingFeatures;
+        return;
+    }
+    if (is_ycbcr_planar_format(format)) {
+        // Bounded multi-planar support: sampled/transfer plus cosited/midpoint
+        // chroma location and linear reconstruction/filter features implemented
+        // on both host and RTL TMU.  No DISJOINT, storage or attachment role.
+        const VkFormatFeatureFlags ycbcr_features =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_COSITED_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_MIDPOINT_CHROMA_SAMPLES_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT;
+        out->linearTilingFeatures = ycbcr_features;
+        out->optimalTilingFeatures = ycbcr_features;
         return;
     }
     if (is_shadow_sample_format(format)) {
@@ -4221,6 +4337,12 @@ uint64_t image_mip_offset(const VkImage_T* image, uint32_t mip) {
 // Per-layer packed mip ladder size (level 0 plus all finer levels; each volume
 // mip level packs its depth_i z-slices consecutively).
 uint64_t image_layer_size(const VkImage_T* image) {
+    if (is_ycbcr_planar_format(image->info.format)) {
+        const uint32_t w = image->info.extent.width;
+        const uint32_t h = image->info.extent.height;
+        const uint64_t p1 = ycbcr_plane1_offset(w, h);
+        return p1 + ycbcr_plane_size(image, 1);
+    }
     const uint32_t mips = image->info.mipLevels ? image->info.mipLevels : 1;
     return image_mip_offset(image, mips);
 }
@@ -4549,6 +4671,9 @@ const ExtEntry kDeviceExtensions[] = {
     // Bounded mirror-clamp-to-edge addressing (promoted to core Vulkan 1.2
     // VkPhysicalDeviceVulkan12Features::samplerMirrorClampToEdge).
     {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
+    // Bounded Vulkan 1.1 multi-planar 2-plane 4:2:0/4:2:2 Y'CbCr sampling
+    // (promoted to core Vulkan 1.1 samplerYcbcrConversion).
+    {"VK_KHR_sampler_ycbcr_conversion", 14},
     // Bounded UINT8 index buffers (0xFF primitive restart); EXT and KHR are
     // alias names for the same extension/feature structure.
     {"VK_EXT_index_type_uint8", 1},
@@ -5243,6 +5368,11 @@ VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
     const VkAllocationCallbacks*, VkSamplerYcbcrConversion*);
 VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(
     VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversionKHR(
+    VkDevice, const VkSamplerYcbcrConversionCreateInfo*,
+    const VkAllocationCallbacks*, VkSamplerYcbcrConversion*);
+VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversionKHR(
+    VkDevice, VkSamplerYcbcrConversion, const VkAllocationCallbacks*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
     VkDevice, const VkDescriptorUpdateTemplateCreateInfo*,
     const VkAllocationCallbacks*, VkDescriptorUpdateTemplate*);
@@ -5671,6 +5801,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkTrimCommandPoolKHR),
     AURORA_FN(vkCreateSamplerYcbcrConversion),
     AURORA_FN(vkDestroySamplerYcbcrConversion),
+    AURORA_FN(vkCreateSamplerYcbcrConversionKHR),
+    AURORA_FN(vkDestroySamplerYcbcrConversionKHR),
     AURORA_FN(vkCreateDescriptorUpdateTemplate),
     AURORA_FN(vkCreateDescriptorUpdateTemplateKHR),
     AURORA_FN(vkDestroyDescriptorUpdateTemplate),
@@ -6495,6 +6627,97 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "; transition it to SHADER_READ_ONLY_OPTIMAL before "
                          "sampling";
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (is_ycbcr_planar_format(image->info.format)) {
+                if (!img.view->has_ycbcr || !img.sampler ||
+                    !img.sampler->has_ycbcr ||
+                    !ycbcr_config_equal(img.view->ycbcr,
+                                        img.sampler->ycbcr)) {
+                    *error = "YCbCr sampled image for descriptor set " +
+                             std::to_string(b.set) + " binding " +
+                             std::to_string(b.binding) +
+                             " requires matching view and sampler YCbCr "
+                             "conversions";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                    image->info.mipLevels != 1 ||
+                    image->info.arrayLayers != 1 ||
+                    image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
+                    img.view->base_array_layer != 0 ||
+                    img.view->layer_count != 1) {
+                    *error = "YCbCr sampled images are bounded to a 2D "
+                             "single-layer single-mip view";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->compare_enable ||
+                    img.sampler->max_anisotropy > 1 ||
+                    img.sampler->reduction_mode !=
+                        VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE ||
+                    img.sampler->address_u !=
+                        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+                    img.sampler->address_v !=
+                        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+                    img.sampler->address_w !=
+                        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) {
+                    *error = "YCbCr sampler requires CLAMP_TO_EDGE, no "
+                             "compare/anisotropy and WEIGHTED_AVERAGE "
+                             "reduction";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if ((img.sampler->filter == VK_FILTER_LINEAR) !=
+                    (img.view->ycbcr.chroma_filter == VK_FILTER_LINEAR)) {
+                    *error = "YCbCr sampler min/magFilter must equal "
+                             "chromaFilter";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t yw = image->info.extent.width;
+                const uint32_t yh = image->info.extent.height;
+                if ((yw & 1u) != 0 ||
+                    (is_ycbcr_420_format(image->info.format) &&
+                     (yh & 1u) != 0)) {
+                    *error = "YCbCr sampled image requires even width "
+                             "and (4:2:0) even height";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t tex =
+                    aurora::abi::texture_descriptor_offset(slot_off);
+                if (static_cast<uint64_t>(tex) +
+                        aurora::abi::TEXTURE_DESCRIPTOR_BYTES >
+                    constants->size()) {
+                    *error = "YCbCr TEX descriptor offset is outside the "
+                             "constant bank";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                uint8_t* d = constants->data() + tex;
+                std::memset(d, 0, aurora::abi::TEXTURE_DESCRIPTOR_BYTES);
+                const uint64_t base = image->device_address;
+                const uint32_t fmt = is_ycbcr_420_format(image->info.format)
+                    ? aurora::abi::TEXTURE_FORMAT_G8_B8R8_2PLANE_420
+                    : aurora::abi::TEXTURE_FORMAT_G8_B8R8_2PLANE_422;
+                const uint32_t filter =
+                    img.sampler->filter == VK_FILTER_LINEAR ? 1u : 0u;
+                const uint32_t wrap = aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                const uint32_t mip_word = 1u;
+                const uint32_t mip_stride = img.view->ycbcr.config_word;
+                const uint32_t flags = 0u;
+                std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
+                std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &yw, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &yh, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &yw, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_V, &wrap, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &fmt, 4);
+                std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word,
+                            4);
+                std::memcpy(d + aurora::abi::TEXTURE_MIP_STRIDE, &mip_stride,
+                            4);
+                std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);
+                const uint64_t image_base = image->device_address;
+                std::memcpy(constants->data() + slot_off, &image_base, 8);
+                std::memcpy(constants->data() + slot_off + 8, &image->size, 8);
+                return VK_SUCCESS;
             }
             const bool shadow_image =
                 is_shadow_sample_format(view_format);
@@ -13433,6 +13656,82 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t base_layer = r.imageSubresource.baseArrayLayer;
     const uint32_t layer_count = r.imageSubresource.layerCount;
     const VkFormat fmt = image->info.format;
+    if (is_ycbcr_planar_format(fmt)) {
+        const VkImageAspectFlags aspect = r.imageSubresource.aspectMask;
+        if (aspect != VK_IMAGE_ASPECT_PLANE_0_BIT &&
+            aspect != VK_IMAGE_ASPECT_PLANE_1_BIT) {
+            *error = "image copy: YCbCr copy requires one PLANE_0/PLANE_1 "
+                     "aspect";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t plane =
+            aspect == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+        const uint32_t copy_bpp = ycbcr_plane_bytes_per_pixel(fmt, plane);
+        const uint32_t plane_w =
+            ycbcr_plane_width(fmt, plane, image->info.extent.width);
+        const uint32_t plane_h =
+            ycbcr_plane_height(fmt, plane, image->info.extent.height);
+        const uint64_t plane_base =
+            plane == 0
+                ? 0ull
+                : ycbcr_plane1_offset(image->info.extent.width,
+                                      image->info.extent.height);
+        const uint64_t plane_pitch = image->row_pitch;
+        const uint64_t row_bytes =
+            static_cast<uint64_t>(width) * copy_bpp;
+        const uint64_t buffer_row_bytes =
+            static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
+                                                    : width) *
+            copy_bpp;
+        const uint64_t slice_stride =
+            buffer_row_bytes *
+            static_cast<uint64_t>(r.bufferImageHeight ? r.bufferImageHeight
+                                                      : height);
+        (void)plane_w;
+        (void)plane_h;
+        if (r.imageSubresource.mipLevel != 0 ||
+            r.imageSubresource.baseArrayLayer != 0 ||
+            r.imageSubresource.layerCount != 1 ||
+            r.imageExtent.depth != 1 ||
+            r.imageOffset.z != 0) {
+            *error = "image copy: YCbCr copies are single-mip single-layer 2D";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::vector<uint8_t> row(static_cast<size_t>(row_bytes));
+        const uint32_t x0 = static_cast<uint32_t>(r.imageOffset.x);
+        const uint32_t y0 = static_cast<uint32_t>(r.imageOffset.y);
+        for (uint32_t y = 0; y < height; ++y) {
+            const uint64_t img_off =
+                plane_base +
+                static_cast<uint64_t>(y0 + y) * plane_pitch +
+                static_cast<uint64_t>(x0) * copy_bpp;
+            const uint64_t buf_off = r.bufferOffset +
+                                     static_cast<uint64_t>(y) * buffer_row_bytes;
+            (void)slice_stride;
+            if (image_to_buffer) {
+                std::memcpy(row.data(), pixels + img_off,
+                            static_cast<size_t>(row_bytes));
+                if (!device->memory.write(buffer->device_address + buf_off,
+                                          row.data(),
+                                          static_cast<size_t>(row_bytes),
+                                          &err)) {
+                    *error = "image copy: " + err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            } else {
+                if (!device->memory.read(buffer->device_address + buf_off,
+                                         row.data(),
+                                         static_cast<size_t>(row_bytes),
+                                         &err)) {
+                    *error = "image copy: " + err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                std::memcpy(pixels + img_off, row.data(),
+                            static_cast<size_t>(row_bytes));
+            }
+        }
+        return VK_SUCCESS;
+    }
     if (is_depth_image_format(fmt)) {
         uint32_t copy_bpp = 0;
         const VkImageAspectFlags aspect = r.imageSubresource.aspectMask;
@@ -13665,6 +13964,67 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     return VK_SUCCESS;
 }
 
+// Plane/compatible-format view for a multi-planar image-to-image copy side.
+// A multi-planar side must select PLANE_0/PLANE_1; a single-plane side must
+// be the compatible R8_UNORM (plane 0, 1 byte) or R8G8_UNORM (plane 1, 2
+// bytes) transfer endpoint.
+struct YcbcrCopySide {
+    bool ok = false;
+    bool planar = false;
+    uint32_t plane = 0;      // 0/1 for planar; bpp-derived class for single
+    uint32_t bpp = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint64_t base = 0;       // plane byte offset within image storage
+    uint64_t pitch = 0;      // bytes per row
+};
+
+YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
+                              const VkImageSubresourceLayers& sub) {
+    YcbcrCopySide s;
+    if (!img || !is_obj(&img->h, ObjType::Image)) return s;
+    if (img->info.imageType != VK_IMAGE_TYPE_2D || img->info.mipLevels != 1 ||
+        img->info.arrayLayers != 1 || sub.mipLevel != 0 ||
+        sub.baseArrayLayer != 0 || sub.layerCount != 1)
+        return s;
+    if (is_ycbcr_planar_format(img->info.format)) {
+        if (sub.aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
+            sub.aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT)
+            return s;
+        s.planar = true;
+        s.plane = sub.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+        s.bpp = ycbcr_plane_bytes_per_pixel(img->info.format, s.plane);
+        s.width = ycbcr_plane_width(img->info.format, s.plane,
+                                    img->info.extent.width);
+        s.height = ycbcr_plane_height(img->info.format, s.plane,
+                                      img->info.extent.height);
+        s.base = s.plane == 0
+            ? 0ull
+            : ycbcr_plane1_offset(img->info.extent.width,
+                                  img->info.extent.height);
+        s.pitch = img->row_pitch;
+        s.ok = true;
+        return s;
+    }
+    if (sub.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) return s;
+    if (img->info.format == VK_FORMAT_R8_UNORM) {
+        s.bpp = 1;
+        s.plane = 0;
+    } else if (img->info.format == VK_FORMAT_R8G8_UNORM) {
+        s.bpp = 2;
+        s.plane = 1;
+    } else {
+        return s;
+    }
+    s.planar = false;
+    s.width = img->info.extent.width;
+    s.height = img->info.extent.height;
+    s.base = 0;
+    s.pitch = img->row_pitch;
+    s.ok = true;
+    return s;
+}
+
 VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
                                     VkImage_T* dst, const ImageCopyRegion& r,
                                     std::string* error) {
@@ -13681,6 +14041,27 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
     }
     const VkFormat fmt = src->info.format;
     const bool compressed = is_compressed_image_format(fmt);
+    if (is_ycbcr_planar_format(src->info.format) ||
+        is_ycbcr_planar_format(dst->info.format)) {
+        const YcbcrCopySide ss = ycbcr_copy_side(src, r.src_subresource);
+        const YcbcrCopySide ds = ycbcr_copy_side(dst, r.dst_subresource);
+        if (!ss.ok || !ds.ok || ss.bpp != ds.bpp) {
+            *error = "image copy: invalid multi-planar copy side";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint64_t row_bytes = static_cast<uint64_t>(r.extent.width) *
+                                   ss.bpp;
+        for (uint32_t y = 0; y < r.extent.height; ++y) {
+            const uint64_t so = ss.base +
+                static_cast<uint64_t>(r.src_offset.y + y) * ss.pitch +
+                static_cast<uint64_t>(r.src_offset.x) * ss.bpp;
+            const uint64_t doff = ds.base +
+                static_cast<uint64_t>(r.dst_offset.y + y) * ds.pitch +
+                static_cast<uint64_t>(r.dst_offset.x) * ds.bpp;
+            std::memmove(dp + doff, sp + so, static_cast<size_t>(row_bytes));
+        }
+        return VK_SUCCESS;
+    }
     const uint32_t samples = image_sample_count(src);
     const uint32_t bpp = format_bytes_per_pixel(fmt) * samples;
     const uint32_t src_mip = r.src_subresource.mipLevel;
@@ -18994,6 +19375,21 @@ static VkResult query_image_format_properties_impl(
                  static_cast<unsigned>(usage));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if (is_ycbcr_planar_format(format)) {
+        if (type != VK_IMAGE_TYPE_2D || flags != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: YCbCr "
+                     "format %d requires a non-arrayed 2D non-cube image",
+                     static_cast<int>(format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {4096, 4096, 1};
+        out.maxMipLevels = 1;
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
     if (is_astc_hdr_image_format(format)) {
         // 2D single-layer single-mip nearest sampled/transfer only.
         if (type != VK_IMAGE_TYPE_2D || cube_flags) {
@@ -19131,6 +19527,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->variablePointersStorageBuffer = VK_TRUE;
                 f->variablePointers = VK_TRUE;
                 f->shaderDrawParameters = VK_TRUE;
+                f->samplerYcbcrConversion = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
@@ -19534,6 +19931,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+                f->samplerYcbcrConversion = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
@@ -20221,13 +20619,15 @@ vkGetPhysicalDeviceImageFormatProperties2(
     if (pImageFormatProperties->sType !=
         VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2) {
         ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: bad output "
-                  "sType or unsupported pNext");
+                  "sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkExternalImageFormatProperties* external_out = nullptr;
+    VkSamplerYcbcrConversionImageFormatProperties* ycbcr_out = nullptr;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pImageFormatProperties->pNext);
-         s; s = s->pNext) {
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
         if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
             if (external_out) {
                 ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
@@ -20235,6 +20635,21 @@ vkGetPhysicalDeviceImageFormatProperties2(
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             external_out = reinterpret_cast<VkExternalImageFormatProperties*>(s);
+            s = next;
+            continue;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES) {
+            if (ycbcr_out) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate "
+                          "VkSamplerYcbcrConversionImageFormatProperties "
+                          "output");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ycbcr_out = reinterpret_cast<
+                VkSamplerYcbcrConversionImageFormatProperties*>(s);
+            s = next;
             continue;
         }
         ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
@@ -20264,6 +20679,8 @@ vkGetPhysicalDeviceImageFormatProperties2(
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
     }
+    if (ycbcr_out)
+        ycbcr_out->combinedImageSamplerDescriptorCount = 1;
     const VkResult base_result = query_image_format_properties_impl(
         pImageFormatInfo->format, pImageFormatInfo->type,
         pImageFormatInfo->tiling, pImageFormatInfo->usage,
@@ -20696,6 +21113,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         ICD_ERROR("vkCreateDevice: null ppEnabledExtensionNames");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    bool ycbcr_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -20711,6 +21129,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             external_memory_fd_ext_enabled = true;
         if (std::strcmp(name, "VK_KHR_shader_draw_parameters") == 0)
             shader_draw_parameters_ext_enabled = true;
+        if (std::strcmp(name, "VK_KHR_sampler_ycbcr_conversion") == 0)
+            ycbcr_ext_enabled = true;
     }
     const bool core_1_1_instance =
         phys_dev->instance_api_version >= VK_API_VERSION_1_1;
@@ -20809,6 +21229,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool sampler_mirror_clamp_requested = false;
     bool v12_feature_struct_present = false;
     bool v12_sampler_mirror_clamp = false;
+    bool sampler_ycbcr_requested = false;
+    bool v11_sampler_ycbcr = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -20982,6 +21404,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan11Features*>(s);
                 v11_feature_struct_present = true;
+                v11_sampler_ycbcr =
+                    f->samplerYcbcrConversion == VK_TRUE;
                 VkPhysicalDeviceVulkan11Features allowed{};
                 allowed.storageBuffer16BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
@@ -21018,6 +21442,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 if (f->storageInputOutput16)
                     storage_input_output_16_requested = true;
+                allowed.samplerYcbcrConversion = VK_TRUE;
+                if (f->samplerYcbcrConversion) {
+                    sampler_ycbcr_requested = true;
+                }
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
                 const auto* ok =
@@ -21366,11 +21794,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(s);
-                if (nonzero(&f->samplerYcbcrConversion,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceSamplerYcbcrConversionFeatures, samplerYcbcrConversion))) {
-                    ICD_ERROR("vkCreateDevice: sampler YCbCr conversion is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->samplerYcbcrConversion) sampler_ycbcr_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
@@ -21845,6 +22269,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "shaderDrawParameters = VK_TRUE");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (sampler_ycbcr_requested) {
+        const auto* phys =
+            reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+        const bool core11 =
+            phys && phys->instance_api_version >= VK_API_VERSION_1_1;
+        if (!ycbcr_ext_enabled && !core11) {
+            ICD_ERROR("vkCreateDevice: samplerYcbcrConversion requires a "
+                      "Vulkan 1.1 instance or the enabled "
+                      "VK_KHR_sampler_ycbcr_conversion extension");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (ycbcr_ext_enabled && v11_feature_struct_present &&
+        !v11_sampler_ycbcr) {
+        ICD_ERROR("vkCreateDevice: VK_KHR_sampler_ycbcr_conversion with "
+                  "VkPhysicalDeviceVulkan11Features requires "
+                  "samplerYcbcrConversion = VK_TRUE");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkDevice_T* dev = new_obj<VkDevice_T>();
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
@@ -21887,6 +22330,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->sampler_filter_minmax = sampler_filter_minmax_requested;
     dev->sampler_mirror_clamp_to_edge =
         sampler_mirror_clamp_requested || mirror_clamp_ext_enabled;
+    dev->sampler_ycbcr_conversion = sampler_ycbcr_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;
@@ -23957,6 +24401,41 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     const bool one_d_image = pCreateInfo->imageType == VK_IMAGE_TYPE_1D;
     const bool volume_image = pCreateInfo->imageType == VK_IMAGE_TYPE_3D;
+    const bool ycbcr_image = is_ycbcr_planar_format(pCreateInfo->format);
+    if (ycbcr_image) {
+        const bool ycbcr_initial_layout_ok =
+            is_supported_color_layout(pCreateInfo->initialLayout);
+        if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
+            pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
+            pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
+            pCreateInfo->flags != 0 || pCreateInfo->extent.depth != 1 ||
+            pCreateInfo->pNext != nullptr || !ycbcr_initial_layout_ok) {
+            ICD_ERROR("vkCreateImage: YCbCr format %d requires a 2D, "
+                      "mipLevels=1, arrayLayers=1, 1x, flags=0, pNext=null, "
+                      "supported-initial-layout image (got type %d/%u mips/"
+                      "%u layers/samples=%d/flags=0x%x/depth=%u/layout=%d)",
+                      static_cast<int>(pCreateInfo->format),
+                      static_cast<int>(pCreateInfo->imageType),
+                      pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
+                      static_cast<int>(pCreateInfo->samples),
+                      static_cast<unsigned>(pCreateInfo->flags),
+                      pCreateInfo->extent.depth,
+                      static_cast<int>(pCreateInfo->initialLayout));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((pCreateInfo->extent.width & 1u) != 0 ||
+            (is_ycbcr_420_format(pCreateInfo->format) &&
+             (pCreateInfo->extent.height & 1u) != 0)) {
+            ICD_ERROR("vkCreateImage: YCbCr format %d requires even extent "
+                      "width%s (got %ux%u)",
+                      static_cast<int>(pCreateInfo->format),
+                      is_ycbcr_420_format(pCreateInfo->format)
+                          ? " and height"
+                          : "",
+                      pCreateInfo->extent.width, pCreateInfo->extent.height);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     if (pCreateInfo->imageType != VK_IMAGE_TYPE_1D &&
         pCreateInfo->imageType != VK_IMAGE_TYPE_2D && !volume_image) {
         ICD_ERROR("vkCreateImage: only VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D and "
@@ -24476,6 +24955,8 @@ vkDestroyImage(VkDevice device, VkImage image,
 }
 
 static VkDeviceSize image_bind_alignment(const VkImage_T* img) {
+    if (is_ycbcr_planar_format(img->info.format))
+        return 64;
     const uint32_t samples = image_sample_count(img);
     if (samples == 4 || samples == 8) {
         if (!is_depth_image_format(img->info.format)) {
@@ -24568,30 +25049,48 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     VkDevice_T* view_dev = reinterpret_cast<VkDevice_T*>(device);
     VkImageUsageFlags view_usage = 0;
     bool has_view_usage_info = false;
+    const VkSamplerYcbcrConversionInfo* ycbcr_info = nullptr;
+    int chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s;) {
         const VkBaseInStructure* next = s->pNext;
-        if (s->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
-            ICD_ERROR("vkCreateImageView: unsupported pNext structure sType "
-                      "%u", static_cast<unsigned>(s->sType));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!view_dev->maintenance2_available) {
-            ICD_ERROR("vkCreateImageView: VkImageViewUsageCreateInfo requires "
-                      "Vulkan 1.1 or the VK_KHR_maintenance2 extension to be "
-                      "enabled");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (has_view_usage_info) {
-            ICD_ERROR("vkCreateImageView: duplicate "
-                      "VkImageViewUsageCreateInfo in pNext");
+        if (++chain_count > 16) {
+            ICD_ERROR("vkCreateImageView: malformed or cyclic pNext chain");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        has_view_usage_info = true;
-        view_usage = reinterpret_cast<const VkImageViewUsageCreateInfo*>(s)
-                         ->usage;
-        s = next;
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO) {
+            if (!view_dev->maintenance2_available) {
+                ICD_ERROR("vkCreateImageView: VkImageViewUsageCreateInfo "
+                          "requires Vulkan 1.1 or the VK_KHR_maintenance2 "
+                          "extension to be enabled");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (has_view_usage_info) {
+                ICD_ERROR("vkCreateImageView: duplicate "
+                          "VkImageViewUsageCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            has_view_usage_info = true;
+            view_usage =
+                reinterpret_cast<const VkImageViewUsageCreateInfo*>(s)->usage;
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO) {
+            if (ycbcr_info) {
+                ICD_ERROR("vkCreateImageView: duplicate "
+                          "VkSamplerYcbcrConversionInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ycbcr_info =
+                reinterpret_cast<const VkSamplerYcbcrConversionInfo*>(s);
+            s = next;
+            continue;
+        }
+        ICD_ERROR("vkCreateImageView: unsupported pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImage_T* img = reinterpret_cast<VkImage_T*>(pCreateInfo->image);
     if (!is_obj(&img->h, ObjType::Image)) {
@@ -24666,6 +25165,22 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                           static_cast<unsigned>(bit));
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
+        }
+    }
+    const bool ycbcr_image = is_ycbcr_planar_format(img->info.format);
+    if (ycbcr_image) {
+        if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
+            ICD_ERROR("vkCreateImageView: YCbCr multi-planar views are "
+                      "bounded to VK_IMAGE_VIEW_TYPE_2D");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->subresourceRange.aspectMask !=
+            VK_IMAGE_ASPECT_COLOR_BIT) {
+            ICD_ERROR("vkCreateImageView: single-plane YCbCr views "
+                      "(PLANE_0/PLANE_1 aspect views) are not supported; use "
+                      "VK_IMAGE_ASPECT_COLOR_BIT with "
+                      "VkSamplerYcbcrConversionInfo");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
     const VkImageSubresourceRange& r = pCreateInfo->subresourceRange;
@@ -24763,9 +25278,63 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   "RGBA mapping are not supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    bool view_has_ycbcr = false;
+    YcbcrConfig view_ycbcr{};
+    if (ycbcr_image) {
+        if (ycbcr_info) {
+            if (ycbcr_info->conversion == VK_NULL_HANDLE) {
+                ICD_ERROR("vkCreateImageView: VkSamplerYcbcrConversionInfo "
+                          "conversion must not be VK_NULL_HANDLE");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkSamplerYcbcrConversion_T* conv =
+                reinterpret_cast<VkSamplerYcbcrConversion_T*>(
+                    ycbcr_info->conversion);
+            if (!is_obj(&conv->h, ObjType::SamplerYcbcrConversion) ||
+                conv->device != view_dev) {
+                ICD_ERROR("vkCreateImageView: invalid YCbCr conversion "
+                          "handle or wrong device");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (conv->config.format != img->info.format) {
+                ICD_ERROR("vkCreateImageView: conversion format %d does not "
+                          "match image format %d",
+                          static_cast<int>(conv->config.format),
+                          static_cast<int>(img->info.format));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if (cm.r != VK_COMPONENT_SWIZZLE_IDENTITY ||
+                cm.g != VK_COMPONENT_SWIZZLE_IDENTITY ||
+                cm.b != VK_COMPONENT_SWIZZLE_IDENTITY ||
+                cm.a != VK_COMPONENT_SWIZZLE_IDENTITY) {
+                ICD_ERROR("vkCreateImageView: YCbCr image views require the "
+                          "identity component mapping (VUID 01970)");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            view_has_ycbcr = true;
+            view_ycbcr = conv->config;
+        } else if ((img->info.usage &
+                    VK_IMAGE_USAGE_SAMPLED_BIT) != 0) {
+            ICD_ERROR("vkCreateImageView: multi-planar sampled image views "
+                      "require VkSamplerYcbcrConversionInfo");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!(cm.r == VK_COMPONENT_SWIZZLE_IDENTITY &&
+              cm.g == VK_COMPONENT_SWIZZLE_IDENTITY &&
+              cm.b == VK_COMPONENT_SWIZZLE_IDENTITY &&
+              cm.a == VK_COMPONENT_SWIZZLE_IDENTITY)) {
+            ICD_ERROR("vkCreateImageView: YCbCr image views require the "
+                      "identity component mapping");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    } else if (ycbcr_info) {
+        ICD_ERROR("vkCreateImageView: VkSamplerYcbcrConversionInfo is only "
+                  "valid on multi-planar image views");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkImageView_T* v = new_obj<VkImageView_T>();
     v->h.type = ObjType::ImageView;
-    v->device = reinterpret_cast<VkDevice_T*>(device);
+    v->device = view_dev;
     v->image = img;
     v->format = pCreateInfo->format;
     v->view_type = pCreateInfo->viewType;
@@ -24774,6 +25343,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->layer_count = r.layerCount ? r.layerCount : 1;
     v->usage = view_usage;
     v->usage_override = has_view_usage_info;
+    v->has_ycbcr = view_has_ycbcr;
+    v->ycbcr = view_ycbcr;
     *pView = reinterpret_cast<VkImageView>(v);
     return VK_SUCCESS;
 }
@@ -24797,6 +25368,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
     const VkImageAspectFlags allowed_aspect = image_allowed_aspect_mask(img);
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
+    if (is_ycbcr_planar_format(img->info.format)) {
+        if (pSubresource->mipLevel != 0 || pSubresource->arrayLayer != 0 ||
+            (pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
+             pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT)) {
+            ICD_ERROR("vkGetImageSubresourceLayout: YCbCr images require "
+                      "PLANE_0_BIT or PLANE_1_BIT aspect and mip 0/layer 0");
+            return;
+        }
+        const uint32_t plane =
+            pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+        const uint32_t w = img->info.extent.width;
+        const uint32_t h = img->info.extent.height;
+        pLayout->offset = plane == 0 ? 0 : ycbcr_plane1_offset(w, h);
+        pLayout->rowPitch = img->row_pitch;
+        pLayout->size = ycbcr_plane_size(img, plane);
+        pLayout->arrayPitch = image_layer_size(img);
+        pLayout->depthPitch = ycbcr_plane_size(img, plane);
+        return;
+    }
     if (pSubresource->aspectMask == 0 ||
         (pSubresource->aspectMask & ~allowed_aspect) != 0 ||
         pSubresource->mipLevel >= mips ||
@@ -27062,6 +27652,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkSamplerReductionModeCreateInfo* reduction_info = nullptr;
+    const VkSamplerYcbcrConversionInfo* ycbcr_info = nullptr;
     for (const VkBaseInStructure* s = reinterpret_cast<const VkBaseInStructure*>(
              pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -27073,11 +27664,45 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
             }
             reduction_info =
                 reinterpret_cast<const VkSamplerReductionModeCreateInfo*>(s);
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO) {
+            if (ycbcr_info) {
+                ICD_ERROR("vkCreateSampler: duplicate "
+                          "VkSamplerYcbcrConversionInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ycbcr_info = reinterpret_cast<
+                const VkSamplerYcbcrConversionInfo*>(s);
         } else {
             ICD_ERROR("vkCreateSampler: unsupported pNext structure sType %u",
                       static_cast<unsigned>(s->sType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+    }
+    YcbcrConfig sampler_ycbcr_cfg{};
+    bool sampler_has_ycbcr = false;
+    if (ycbcr_info) {
+        if (ycbcr_info->conversion == VK_NULL_HANDLE) {
+            ICD_ERROR("vkCreateSampler: VkSamplerYcbcrConversionInfo "
+                      "conversion must not be VK_NULL_HANDLE");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkSamplerYcbcrConversion_T* conv =
+            reinterpret_cast<VkSamplerYcbcrConversion_T*>(
+                ycbcr_info->conversion);
+        if (!is_obj(&conv->h, ObjType::SamplerYcbcrConversion) ||
+            conv->device != dev) {
+            ICD_ERROR("vkCreateSampler: invalid YCbCr conversion handle or "
+                      "wrong device");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!dev->sampler_ycbcr_conversion) {
+            ICD_ERROR("vkCreateSampler: YCbCr conversion requires the "
+                      "samplerYcbcrConversion feature");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        sampler_ycbcr_cfg = conv->config;
+        sampler_has_ycbcr = true;
     }
     VkSamplerReductionMode reduction_mode =
         VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
@@ -27208,6 +27833,29 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    if (sampler_has_ycbcr) {
+        if (pCreateInfo->addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+            pCreateInfo->addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+            pCreateInfo->addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE) {
+            ICD_ERROR("vkCreateSampler: YCbCr samplers require "
+                      "CLAMP_TO_EDGE on U/V/W (VUID 01646)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->anisotropyEnable != VK_FALSE ||
+            pCreateInfo->compareEnable != VK_FALSE ||
+            reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+            ICD_ERROR("vkCreateSampler: YCbCr samplers require anisotropy/"
+                      "compare disabled and WEIGHTED_AVERAGE reduction");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((mag == VK_FILTER_LINEAR) !=
+            (sampler_ycbcr_cfg.chroma_filter == VK_FILTER_LINEAR)) {
+            ICD_ERROR("vkCreateSampler: YCbCr format does not advertise "
+                      "SEPARATE_RECONSTRUCTION_FILTER; min/magFilter must "
+                      "equal chromaFilter (VUID 01645)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (!(pCreateInfo->maxLod >= pCreateInfo->minLod)) {
         ICD_ERROR("vkCreateSampler: maxLod must be >= minLod");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -27235,6 +27883,8 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     s->compare_op = pCreateInfo->compareOp;
     s->max_anisotropy = max_aniso;
     s->reduction_mode = reduction_mode;
+    s->has_ycbcr = sampler_has_ycbcr;
+    s->ycbcr = sampler_ycbcr_cfg;
     *pSampler = reinterpret_cast<VkSampler>(s);
     return VK_SUCCESS;
 }
@@ -28576,6 +29226,29 @@ bool apply_descriptor_write(
                     images.erase(key);
                     continue;
                 }
+                const bool ycbcr_view =
+                    is_ycbcr_planar_format(v->image->info.format);
+                if (ycbcr_view &&
+                    w.descriptorType !=
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: YCbCr multi-planar image "
+                              "binding %u element %u requires "
+                              "COMBINED_IMAGE_SAMPLER with a matching "
+                              "sampler YCbCr conversion",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                if (ycbcr_view && !v->has_ycbcr) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: YCbCr image view for "
+                              "binding %u element %u has no "
+                              "VkSamplerYcbcrConversionInfo",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
                 if (w.descriptorType ==
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
                     VkSampler_T* s =
@@ -28585,6 +29258,17 @@ bool apply_descriptor_write(
                         ICD_ERROR("descriptor write: "
                                   "COMBINED_IMAGE_SAMPLER binding %u element "
                                   "%u needs a sampler",
+                                  w.dstBinding, e);
+                        images.erase(key);
+                        continue;
+                    }
+                    if (ycbcr_view &&
+                        (!s->has_ycbcr ||
+                         !ycbcr_config_equal(v->ycbcr, s->ycbcr))) {
+                        ok = false;
+                        ICD_ERROR("descriptor write: YCbCr binding %u "
+                                  "element %u view/sampler conversions are "
+                                  "not identically defined",
                                   w.dstBinding, e);
                         images.erase(key);
                         continue;
@@ -34245,6 +34929,10 @@ bool validate_copy_struct_type(VkStructureType actual,
 // a single aspect).  D16 shadow-sampled/transfer images use the colour aspect.
 bool image_copy_aspect_valid(const VkImage_T* image, VkImageAspectFlags aspect) {
     if (!image || aspect == 0) return false;
+    if (is_ycbcr_planar_format(image->info.format)) {
+        return aspect == VK_IMAGE_ASPECT_PLANE_0_BIT ||
+               aspect == VK_IMAGE_ASPECT_PLANE_1_BIT;
+    }
     if (is_depth_image_format(image->info.format)) {
         if (image->info.format == VK_FORMAT_D16_UNORM &&
             !image_uses_depth_aspect(image))
@@ -34288,6 +34976,7 @@ bool depth_copy_aspect_layout(VkFormat fmt, VkImageAspectFlags aspect,
 
 struct ImageRectSpan {
     uint32_t mip = 0;
+    uint32_t plane = 0;
     uint32_t layer0 = 0;
     uint32_t layer1 = 0;
     int64_t z0 = 0;
@@ -34299,7 +34988,8 @@ struct ImageRectSpan {
 };
 
 bool spans_overlap(const ImageRectSpan& a, const ImageRectSpan& b) {
-    return a.mip == b.mip && a.layer0 < b.layer1 && b.layer0 < a.layer1 &&
+    return a.mip == b.mip && a.plane == b.plane &&
+           a.layer0 < b.layer1 && b.layer0 < a.layer1 &&
            a.z0 < b.z1 && b.z0 < a.z1 && a.x0 < b.x1 && b.x0 < a.x1 &&
            a.y0 < b.y1 && b.y0 < a.y1;
 }
@@ -34569,6 +35259,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     const bool volume = image->info.imageType == VK_IMAGE_TYPE_3D;
     const bool compressed = is_compressed_image_format(fmt);
     const bool astc_compressed = is_astc_image_format(fmt);
+    const bool ycbcr_copy = is_ycbcr_planar_format(fmt);
     const uint32_t bpp = format_bytes_per_pixel(fmt);
     const uint32_t block_bytes =
         compressed ? compressed_block_bytes(fmt) : bpp;
@@ -34584,7 +35275,16 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     for (uint32_t i = 0; i < regions.size(); ++i) {
         const VkBufferImageCopy& r = regions[i];
         const uint32_t mip = r.imageSubresource.mipLevel;
-        if (!image_copy_aspect_valid(image, r.imageSubresource.aspectMask)) {
+        if (ycbcr_copy &&
+            r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
+            r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT) {
+            ICD_ERROR("%s: region %u multi-planar image aspect 0x%x must be "
+                      "a single PLANE_0 or PLANE_1 aspect bit", what, i,
+                      static_cast<unsigned>(r.imageSubresource.aspectMask));
+            return false;
+        }
+        if (!ycbcr_copy &&
+            !image_copy_aspect_valid(image, r.imageSubresource.aspectMask)) {
             ICD_ERROR("%s: region %u aspect 0x%x is not valid for format %d "
                       "(single-plane image; depth images use DEPTH, others "
                       "COLOR)", what, i,
@@ -34592,8 +35292,17 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
                       static_cast<int>(fmt));
             return false;
         }
-        uint32_t copy_bpp = bpp;
-        if (!depth_copy_aspect_layout(fmt, r.imageSubresource.aspectMask,
+        const uint32_t copy_plane =
+            ycbcr_copy &&
+                    r.imageSubresource.aspectMask ==
+                        VK_IMAGE_ASPECT_PLANE_1_BIT
+                ? 1u
+                : 0u;
+        uint32_t copy_bpp = ycbcr_copy
+            ? ycbcr_plane_bytes_per_pixel(fmt, copy_plane)
+            : bpp;
+        if (!ycbcr_copy &&
+            !depth_copy_aspect_layout(fmt, r.imageSubresource.aspectMask,
                                       &copy_bpp)) {
             ICD_ERROR("%s: region %u aspect 0x%x must select one present "
                       "aspect for format %d", what, i,
@@ -34621,9 +35330,28 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             ICD_ERROR("%s: region %u has a zero image extent", what, i);
             return false;
         }
-        const uint32_t mip_w = image_mip_width(image, mip);
-        const uint32_t mip_h = image_mip_height(image, mip);
+        const uint32_t mip_w =
+            ycbcr_copy
+                ? ycbcr_plane_width(fmt, copy_plane,
+                                    image->info.extent.width)
+                : image_mip_width(image, mip);
+        const uint32_t mip_h =
+            ycbcr_copy
+                ? ycbcr_plane_height(fmt, copy_plane,
+                                     image->info.extent.height)
+                : image_mip_height(image, mip);
         const uint32_t mip_d = image_mip_depth(image, mip);
+        if (ycbcr_copy && mip != 0) {
+            ICD_ERROR("%s: region %u YCbCr images have one mip level", what,
+                      i);
+            return false;
+        }
+        if (ycbcr_copy && (volume || r.imageSubresource.baseArrayLayer != 0 ||
+                           r.imageSubresource.layerCount != 1)) {
+            ICD_ERROR("%s: region %u YCbCr images are single-layer 2D "
+                      "(baseArrayLayer=0, layerCount=1)", what, i);
+            return false;
+        }
         if (volume) {
             if (r.imageSubresource.baseArrayLayer != 0 ||
                 r.imageSubresource.layerCount != 1) {
@@ -34777,6 +35505,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
         }
         BufferImageSpan sp;
         sp.image.mip = mip;
+        sp.image.plane = copy_plane;
         if (volume) {
             sp.image.layer0 = 0;
             sp.image.layer1 = 1;
@@ -34884,6 +35613,90 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
         ICD_ERROR("%s: source needs TRANSFER_SRC and destination needs "
                   "TRANSFER_DST usage", what);
         return false;
+    }
+    if (is_ycbcr_planar_format(src->info.format) ||
+        is_ycbcr_planar_format(dst->info.format)) {
+        if (regions.empty()) {
+            ICD_ERROR("%s: null or empty region list", what);
+            return false;
+        }
+        std::vector<ImageRectSpan> src_spans, dst_spans;
+        for (uint32_t i = 0; i < regions.size(); ++i) {
+            const ImageCopyRegion& r = regions[i];
+            const YcbcrCopySide ss =
+                ycbcr_copy_side(src, r.src_subresource);
+            const YcbcrCopySide ds =
+                ycbcr_copy_side(dst, r.dst_subresource);
+            if (!ss.ok || !ds.ok || ss.bpp != ds.bpp ||
+                r.extent.depth != 1) {
+                ICD_ERROR("%s: region %u multi-planar copy requires PLANE_0/"
+                          "PLANE_1 aspects (or compatible R8_UNORM/R8G8_UNORM "
+                          "single-plane endpoints) with matching plane byte "
+                          "size and depth=1", what, i);
+                return false;
+            }
+            if (r.src_offset.z != 0 || r.dst_offset.z != 0 ||
+                r.src_offset.x < 0 || r.src_offset.y < 0 ||
+                r.dst_offset.x < 0 || r.dst_offset.y < 0 ||
+                r.extent.width == 0 || r.extent.height == 0 ||
+                static_cast<uint64_t>(r.src_offset.x) + r.extent.width >
+                    ss.width ||
+                static_cast<uint64_t>(r.src_offset.y) + r.extent.height >
+                    ss.height ||
+                static_cast<uint64_t>(r.dst_offset.x) + r.extent.width >
+                    ds.width ||
+                static_cast<uint64_t>(r.dst_offset.y) + r.extent.height >
+                    ds.height) {
+                ICD_ERROR("%s: region %u multi-planar copy extent/offset is "
+                          "outside the selected plane bounds", what, i);
+                return false;
+            }
+            ImageRectSpan a{}, b{};
+            a.plane = ss.plane;
+            b.plane = ds.plane;
+            a.layer0 = 0; a.layer1 = 1; a.z0 = 0; a.z1 = 1;
+            b.layer0 = 0; b.layer1 = 1; b.z0 = 0; b.z1 = 1;
+            a.x0 = r.src_offset.x; a.y0 = r.src_offset.y;
+            a.x1 = a.x0 + r.extent.width; a.y1 = a.y0 + r.extent.height;
+            b.x0 = r.dst_offset.x; b.y0 = r.dst_offset.y;
+            b.x1 = b.x0 + r.extent.width; b.y1 = b.y0 + r.extent.height;
+            for (const auto& prior : dst_spans)
+                if (spans_overlap(b, prior)) {
+                    ICD_ERROR("%s: destination region %u overlaps an earlier "
+                              "region", what, i);
+                    return false;
+                }
+            if (src == dst) {
+                if (spans_overlap(a, b)) {
+                    ICD_ERROR("%s: source region %u overlaps destination "
+                              "region %u in the same image", what, i, i);
+                    return false;
+                }
+                for (const auto& prior : dst_spans)
+                    if (spans_overlap(a, prior)) {
+                        ICD_ERROR("%s: source region %u overlaps destination "
+                                  "region", what, i);
+                        return false;
+                    }
+                for (const auto& prior : src_spans)
+                    if (spans_overlap(b, prior)) {
+                        ICD_ERROR("%s: destination region %u overlaps source "
+                                  "region", what, i);
+                        return false;
+                    }
+            }
+            src_spans.push_back(a);
+            dst_spans.push_back(b);
+        }
+        Cmd c;
+        c.kind = Cmd::Kind::CopyImage;
+        c.copy_src_image = src;
+        c.copy_dst_image = dst;
+        c.image_copy_regions = regions;
+        c.copy_src_layout = src_layout;
+        c.copy_dst_layout = dst_layout;
+        cb->cmds.push_back(std::move(c));
+        return true;
     }
     if (!image_copy_formats_compatible(src, dst)) {
         ICD_ERROR("%s: source format %d and destination format %d are not "
@@ -41477,15 +42290,37 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
         ICD_ERROR("vkGetImageMemoryRequirements2: bad or null pInfo");
         return;
     }
-    if (pInfo->pNext) {
-        ICD_ERROR("vkGetImageMemoryRequirements2: unsupported pInfo pNext "
-                  "chain (multi-planar image-plane requirements are not "
-                  "supported)");
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO) {
+            // VUID 01590: plane info is only valid for disjoint images, and
+            // this ICD does not advertise VK_FORMAT_FEATURE_DISJOINT_BIT.
+            ICD_ERROR("vkGetImageMemoryRequirements2: "
+                      "VkImagePlaneMemoryRequirementsInfo requires a "
+                      "disjoint multi-planar image, which is not supported");
+            return;
+        }
+        ICD_ERROR("vkGetImageMemoryRequirements2: unsupported pNext "
+                  "structure sType %u", static_cast<unsigned>(s->sType));
         return;
     }
     vkGetImageMemoryRequirements(device, pInfo->image,
                                  &pMemoryRequirements->memoryRequirements);
-    fill_dedicated_requirements_output(pMemoryRequirements->pNext);
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pMemoryRequirements->pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+            auto* d = reinterpret_cast<VkMemoryDedicatedRequirements*>(s);
+            d->prefersDedicatedAllocation = VK_FALSE;
+            d->requiresDedicatedAllocation = VK_FALSE;
+        } else {
+            ICD_ERROR("vkGetImageMemoryRequirements2: unsupported output "
+                      "pNext structure sType %u",
+                      static_cast<unsigned>(s->sType));
+        }
+    }
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
@@ -41758,9 +42593,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
         ICD_ERROR("vkGetDeviceImageMemoryRequirements: bad or null pInfo");
         return;
     }
-    // None of the supported formats are multi-planar, so planeAspect must be
-    // zero (VkDeviceImageMemoryRequirements valid usage).
-    if (pInfo->planeAspect != VK_IMAGE_ASPECT_NONE) {
+    // planeAspect is ignored for non-disjoint images (VUID 12399); for
+    // single-plane formats keep the legacy strict rejection of non-zero bits.
+    if (pInfo->planeAspect != VK_IMAGE_ASPECT_NONE &&
+        !is_ycbcr_planar_format(pInfo->pCreateInfo->format)) {
         ICD_ERROR("vkGetDeviceImageMemoryRequirements: non-zero planeAspect "
                   "0x%x for a non-multi-planar format",
                   static_cast<unsigned>(pInfo->planeAspect));
@@ -41851,7 +42687,113 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
         ICD_ERROR("vkCreateSamplerYcbcrConversion: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    return unsupported("vkCreateSamplerYcbcrConversion");
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (!dev->sampler_ycbcr_conversion) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: requires the "
+                  "samplerYcbcrConversion feature (Vulkan 1.1 or "
+                  "VK_KHR_sampler_ycbcr_conversion) to be enabled");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->pNext != nullptr) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: pNext chains are not "
+                  "supported (external formats/degamma are outside the "
+                  "bounded subset)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!is_ycbcr_planar_format(pCreateInfo->format)) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: format %d is not a "
+                  "supported multi-planar format (only "
+                  "VK_FORMAT_G8_B8R8_2PLANE_420_UNORM and "
+                  "VK_FORMAT_G8_B8R8_2PLANE_422_UNORM)",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkSamplerYcbcrModelConversion model = pCreateInfo->ycbcrModel;
+    if (model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY &&
+        model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709 &&
+        model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601 &&
+        model != VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: ycbcrModel %d is not "
+                  "supported (RGB_IDENTITY, YCBCR_709, YCBCR_601 and "
+                  "YCBCR_2020 are backed; YCBCR_IDENTITY and unknown values "
+                  "reject loudly)",
+                  static_cast<int>(model));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->ycbcrRange != VK_SAMPLER_YCBCR_RANGE_ITU_FULL &&
+        pCreateInfo->ycbcrRange != VK_SAMPLER_YCBCR_RANGE_ITU_NARROW) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: invalid ycbcrRange %d",
+                  static_cast<int>(pCreateInfo->ycbcrRange));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->xChromaOffset != VK_CHROMA_LOCATION_COSITED_EVEN &&
+        pCreateInfo->xChromaOffset != VK_CHROMA_LOCATION_MIDPOINT) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: invalid xChromaOffset %d",
+                  static_cast<int>(pCreateInfo->xChromaOffset));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->yChromaOffset != VK_CHROMA_LOCATION_COSITED_EVEN &&
+        pCreateInfo->yChromaOffset != VK_CHROMA_LOCATION_MIDPOINT) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: invalid yChromaOffset %d",
+                  static_cast<int>(pCreateInfo->yChromaOffset));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->chromaFilter != VK_FILTER_NEAREST &&
+        pCreateInfo->chromaFilter != VK_FILTER_LINEAR) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: invalid chromaFilter %d",
+                  static_cast<int>(pCreateInfo->chromaFilter));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->forceExplicitReconstruction != VK_FALSE) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: "
+                  "forceExplicitReconstruction requires the explicit "
+                  "reconstruction feature bit, which is not advertised");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkComponentMapping& cm = pCreateInfo->components;
+    const bool identity = cm.r == VK_COMPONENT_SWIZZLE_IDENTITY &&
+                          cm.g == VK_COMPONENT_SWIZZLE_IDENTITY &&
+                          cm.b == VK_COMPONENT_SWIZZLE_IDENTITY;
+    const bool alpha_ok =
+        cm.a == VK_COMPONENT_SWIZZLE_IDENTITY ||
+        cm.a == VK_COMPONENT_SWIZZLE_ONE ||
+        cm.a == VK_COMPONENT_SWIZZLE_ZERO;
+    if (!identity || !alpha_ok) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: only identity R/G/B "
+                  "swizzles and IDENTITY/ONE/ZERO alpha are supported "
+                  "(got r=%d g=%d b=%d a=%d)",
+                  static_cast<int>(cm.r), static_cast<int>(cm.g),
+                  static_cast<int>(cm.b), static_cast<int>(cm.a));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    YcbcrConfig cfg;
+    cfg.format = pCreateInfo->format;
+    cfg.model = model;
+    cfg.range = pCreateInfo->ycbcrRange;
+    cfg.components = cm;
+    cfg.x_location = pCreateInfo->xChromaOffset;
+    cfg.y_location = pCreateInfo->yChromaOffset;
+    cfg.chroma_filter = pCreateInfo->chromaFilter;
+    cfg.force_explicit = false;
+    uint32_t cw = static_cast<uint32_t>(model) &
+                  aurora::abi::TEXTURE_YCBCR_MODEL_MASK;
+    if (pCreateInfo->ycbcrRange == VK_SAMPLER_YCBCR_RANGE_ITU_NARROW)
+        cw |= aurora::abi::TEXTURE_YCBCR_FLAG_NARROW;
+    if (pCreateInfo->xChromaOffset == VK_CHROMA_LOCATION_COSITED_EVEN)
+        cw |= aurora::abi::TEXTURE_YCBCR_FLAG_X_COSITED;
+    if (pCreateInfo->yChromaOffset == VK_CHROMA_LOCATION_COSITED_EVEN)
+        cw |= aurora::abi::TEXTURE_YCBCR_FLAG_Y_COSITED;
+    if (pCreateInfo->chromaFilter == VK_FILTER_LINEAR)
+        cw |= aurora::abi::TEXTURE_YCBCR_FLAG_CHROMA_LINEAR;
+    if (cm.a == VK_COMPONENT_SWIZZLE_ZERO)
+        cw |= aurora::abi::TEXTURE_YCBCR_FLAG_ALPHA_ZERO;
+    cfg.config_word = cw;
+    VkSamplerYcbcrConversion_T* c = new_obj<VkSamplerYcbcrConversion_T>();
+    c->h.type = ObjType::SamplerYcbcrConversion;
+    c->device = dev;
+    c->config = cfg;
+    *pYcbcrConversion = reinterpret_cast<VkSamplerYcbcrConversion>(c);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(
@@ -41859,8 +42801,28 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversion(
     const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
     if (!valid_device(device) || !ycbcrConversion) return;
-    ICD_ERROR("vkDestroySamplerYcbcrConversion: invalid conversion handle "
-              "(Ycbcr conversions are not supported)");
+    VkSamplerYcbcrConversion_T* c =
+        reinterpret_cast<VkSamplerYcbcrConversion_T*>(ycbcrConversion);
+    if (!is_obj(&c->h, ObjType::SamplerYcbcrConversion)) {
+        ICD_ERROR("vkDestroySamplerYcbcrConversion: invalid conversion "
+                  "handle");
+        return;
+    }
+    free_obj(c);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversionKHR(
+    VkDevice device, const VkSamplerYcbcrConversionCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkSamplerYcbcrConversion* pYcbcrConversion) {
+    return vkCreateSamplerYcbcrConversion(device, pCreateInfo, pAllocator,
+                                          pYcbcrConversion);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroySamplerYcbcrConversionKHR(
+    VkDevice device, VkSamplerYcbcrConversion ycbcrConversion,
+    const VkAllocationCallbacks* pAllocator) {
+    vkDestroySamplerYcbcrConversion(device, ycbcrConversion, pAllocator);
 }
 
 namespace {

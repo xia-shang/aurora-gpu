@@ -1,0 +1,17 @@
+#version 450
+// VK_KHR_sampler_ycbcr_conversion 2-plane sampling probe: 64 lanes cover
+// clamped below-zero, in-range and above-one coordinates with exact
+// power-of-two steps so q16 conversion is identical on host and RTL.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float u = (float(x) - 0.5) * 0.25;
+    float v = (float(y) - 0.5) * 0.25;
+    data[i] = textureLod(uTex, vec2(u, v), 0.0);
+}

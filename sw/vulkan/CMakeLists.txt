@@ -816,7 +816,7 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
                mirror_clamp_2d mirror_clamp_mip mirror_clamp_aniso
                mirror_clamp_array mirror_clamp_cube mirror_clamp_volume
                mirror_clamp_shadow2d mirror_clamp_integer_u
-               mirror_clamp_integer_i)
+               mirror_clamp_integer_i ycbcr_sample)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -2420,6 +2420,17 @@ set_tests_properties(texture_filter_minmax_host PROPERTIES
 add_test(NAME texture_mirror_clamp_host COMMAND test_textures)
 set_tests_properties(texture_mirror_clamp_host PROPERTIES
   ENVIRONMENT "AURORA_VK_MIRROR_CLAMP_ONLY=1")
+
+# VK_KHR_sampler_ycbcr_conversion / core samplerYcbcrConversion host contract,
+# format/property gating, conversion/view/sampler/memory/copy validation and
+# CPU-reference fixed-point sampling of bounded 2-plane 4:2:0/4:2:2 images.
+add_executable(test_ycbcr tests/test_ycbcr.cpp)
+target_include_directories(test_ycbcr PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_ycbcr PRIVATE vulkan_aurora)
+target_compile_definitions(test_ycbcr PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_ycbcr shader_ycbcr_sample)
+add_test(NAME texture_ycbcr_host COMMAND test_ycbcr)
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -5089,6 +5100,21 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_rtl")
   set_tests_properties(formats_layout_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # VK_KHR_sampler_ycbcr_conversion / core samplerYcbcrConversion
+  # RefBackend-vs-RTL differential: 9 64-lane compute probes covering
+  # 2-plane 4:2:0/4:2:2, RGB/601/709/2020 models, full/narrow range,
+  # cosited/midpoint chroma, nearest/linear filtering and alpha zero.
+  add_test(NAME texture_ycbcr_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_ycbcr_rtl.py"
+            "$<TARGET_FILE:test_ycbcr>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/ycbcr_rtl")
+  set_tests_properties(texture_ycbcr_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

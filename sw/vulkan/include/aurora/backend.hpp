@@ -335,7 +335,55 @@ constexpr uint32_t TEXTURE_FORMAT_BC6H_UF16 = 92;
 constexpr uint32_t TEXTURE_FORMAT_BC6H_SF16 = 93;
 constexpr uint32_t TEXTURE_FORMAT_BC7_UNORM = 94;
 constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 91;
+// Bounded Vulkan 1.1 VK_KHR_sampler_ycbcr_conversion internal descriptor IDs.
+// 96/97 are 2-plane G8_B8R8 4:2:0 / 4:2:2 images: plane 0 is one Y byte per
+// texel at TEXTURE_TEXEL_BASE; plane 1 is interleaved Cb,Cr (2 bytes per
+// chroma texel) starting at base + align64(rowPitch*height).  Both planes use
+// the same byte rowPitch (== width, even).  TEXTURE_MIP_STRIDE carries the
+// conversion configuration word (see TEXTURE_YCBCR_* below) because these
+// formats are single-mip, single-layer 2D descriptors.  IDs 92..95 remain
+// loud-rejected BC6H/BC7 holes.
+constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_420 = 96;
+constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_422 = 97;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 97;
+inline bool texture_is_ycbcr_format(uint32_t format) {
+    return format == TEXTURE_FORMAT_G8_B8R8_2PLANE_420 ||
+           format == TEXTURE_FORMAT_G8_B8R8_2PLANE_422;
+}
+// YCbCr conversion configuration word stored in descriptor MIP_STRIDE bits
+// 0..7 (all upper bits must be zero; values reject/fault loudly):
+//   bits 0..2: VkSamplerYcbcrModelConversion numeric value (0 RGB_IDENTITY,
+//              2 YCBCR_709, 3 YCBCR_601, 4 YCBCR_2020; 1 YCBCR_IDENTITY and
+//              5..7 reserved/unsupported)
+//   bit  3:    VK_SAMPLER_YCBCR_RANGE_ITU_NARROW (0 = ITU_FULL)
+//   bit  4:    xChromaOffset == COSITED_EVEN (0 = MIDPOINT)
+//   bit  5:    yChromaOffset == COSITED_EVEN (0 = MIDPOINT; ignored for 422)
+//   bit  6:    chromaFilter == VK_FILTER_LINEAR
+//   bit  7:    components.a == VK_COMPONENT_SWIZZLE_ZERO (alpha 0; else 1)
+constexpr uint32_t TEXTURE_YCBCR_MODEL_SHIFT = 0;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_MASK = 0x7u;
+constexpr uint32_t TEXTURE_YCBCR_FLAG_NARROW = 1u << 3;
+constexpr uint32_t TEXTURE_YCBCR_FLAG_X_COSITED = 1u << 4;
+constexpr uint32_t TEXTURE_YCBCR_FLAG_Y_COSITED = 1u << 5;
+constexpr uint32_t TEXTURE_YCBCR_FLAG_CHROMA_LINEAR = 1u << 6;
+constexpr uint32_t TEXTURE_YCBCR_FLAG_ALPHA_ZERO = 1u << 7;
+constexpr uint32_t TEXTURE_YCBCR_CONFIG_VALID = 0xffu;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_RGB_IDENTITY = 0;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_YCBCR_IDENTITY = 1;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_YCBCR_709 = 2;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_YCBCR_601 = 3;
+constexpr uint32_t TEXTURE_YCBCR_MODEL_YCBCR_2020 = 4;
+// Shared YCbCr plane layout helpers: plane 0 (Y) is width*height bytes with
+// row pitch == width; plane 1 starts at align64(width*height) and holds
+// 2-byte Cb,Cr pairs with the same row pitch (width/2 chroma texels per row).
+inline uint64_t texture_ycbcr_plane1_offset(uint32_t width, uint32_t height,
+                                             uint32_t row_pitch) {
+    const uint64_t luma = static_cast<uint64_t>(row_pitch) * height;
+    return (luma + 63ull) & ~63ull;
+}
+inline uint32_t texture_ycbcr_chroma_height(uint32_t format, uint32_t height) {
+    return format == TEXTURE_FORMAT_G8_B8R8_2PLANE_420 ? height / 2u : height;
+}
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
@@ -725,9 +773,93 @@ inline uint64_t texture_isqrt64(uint64_t x) {
     return res;
 }
 
+inline int64_t texture_floor_shr(int64_t x, unsigned shift) {
+    const int64_t mask = (1ll << shift) - 1ll;
+    if (x >= 0) return x >> shift;
+    return -(((-x) + mask) >> shift);
+}
+
 inline int64_t texture_floor_shr16(int64_t x) {
-    if (x >= 0) return x >> 16;
-    return -(((-x) + 65535) >> 16);
+    return texture_floor_shr(x, 16);
+}
+
+// Shared exact integer YCbCr conversion contract (RefBackend, RTL TMU and
+// Python model).  Inputs are the filtered 8-bit plane samples after chroma
+// reconstruction.  Outputs are 8-bit RGB (clamped to [0,1] for the matrix
+// models) and alpha (0 or 255).  Model 0 (RGB_IDENTITY) returns the raw
+// sampled components (R=Cr, G=Y, B=Cb) with no range expansion; models
+// 601/709/2020 expand range and apply the BT matrix in signed Q16 fixed point.
+// Model 1 (YCbCr identity without matrix) is deliberately rejected loudly by
+// the ICD rather than silently emulated; Y/C are clamped to [0,1]/[-0.5,0.5]
+// (spec-permitted range-expansion clamp) and final RGB is clamped to [0,1]
+// with 8-bit quantization (precision >= the 8-bit source format).
+inline void texture_ycbcr_convert(uint32_t config, uint8_t y, uint8_t cb,
+                                  uint8_t cr, uint8_t* out_r, uint8_t* out_g,
+                                  uint8_t* out_b, uint8_t* out_a) {
+    const uint32_t model =
+        (config >> TEXTURE_YCBCR_MODEL_SHIFT) & TEXTURE_YCBCR_MODEL_MASK;
+    const bool narrow = (config & TEXTURE_YCBCR_FLAG_NARROW) != 0;
+    const bool alpha_zero = (config & TEXTURE_YCBCR_FLAG_ALPHA_ZERO) != 0;
+    if (model == TEXTURE_YCBCR_MODEL_RGB_IDENTITY) {
+        *out_r = cr;
+        *out_g = y;
+        *out_b = cb;
+        *out_a = alpha_zero ? 0 : 255;
+        return;
+    }
+    auto clamp_s = [](int64_t v, int64_t lo, int64_t hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    };
+    int64_t yq;
+    if (narrow) {
+        yq = texture_floor_shr((static_cast<int64_t>(y) - 16) * 76608, 8);
+        yq = clamp_s(yq, 0, 65536);
+    } else {
+        yq = texture_floor_shr(static_cast<int64_t>(y) * 65793, 8);
+        yq = clamp_s(yq, 0, 65536);
+    }
+    int64_t cbq, crq;
+    if (narrow) {
+        cbq = texture_floor_shr((static_cast<int64_t>(cb) - 128) * 74898, 8);
+        crq = texture_floor_shr((static_cast<int64_t>(cr) - 128) * 74898, 8);
+    } else {
+        cbq = texture_floor_shr((static_cast<int64_t>(cb) - 128) * 65793, 8);
+        crq = texture_floor_shr((static_cast<int64_t>(cr) - 128) * 65793, 8);
+    }
+    cbq = clamp_s(cbq, -32768, 32768);
+    crq = clamp_s(crq, -32768, 32768);
+    int64_t r_cr = 0, g_cb = 0, g_cr = 0, b_cb = 0;
+    switch (model) {
+        case TEXTURE_YCBCR_MODEL_YCBCR_601:
+            r_cr = 91881; g_cb = -22553; g_cr = -46802; b_cb = 116130;
+            break;
+        case TEXTURE_YCBCR_MODEL_YCBCR_709:
+            r_cr = 103206; g_cb = -12276; g_cr = -30679; b_cb = 121609;
+            break;
+        case TEXTURE_YCBCR_MODEL_YCBCR_2020:
+            r_cr = 96639; g_cb = -10784; g_cr = -37444; b_cb = 123299;
+            break;
+        default:
+            // YCbCr identity (1) is not advertised; keep deterministic output
+            // if a raw descriptor sneaks through (the backends reject it).
+            r_cr = 0; g_cb = 0; g_cr = 0; b_cb = 0;
+            break;
+    }
+    const int64_t rq_raw =
+        yq + texture_floor_shr(r_cr * crq, 16);
+    const int64_t gq_raw =
+        yq + texture_floor_shr(g_cb * cbq, 16) +
+        texture_floor_shr(g_cr * crq, 16);
+    const int64_t bq_raw =
+        yq + texture_floor_shr(b_cb * cbq, 16);
+    auto quant8 = [&](int64_t q) -> uint8_t {
+        const int64_t c = clamp_s(q, 0, 65536);
+        return static_cast<uint8_t>((c * 255 + 32768) >> 16);
+    };
+    *out_r = quant8(rq_raw);
+    *out_g = quant8(gq_raw);
+    *out_b = quant8(bq_raw);
+    *out_a = alpha_zero ? 0 : 255;
 }
 
 inline int32_t texture_scaled_deriv_signed(uint32_t bits, uint32_t dim) {

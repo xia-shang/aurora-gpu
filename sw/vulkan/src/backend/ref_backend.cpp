@@ -1862,6 +1862,186 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t layer_count_raw = mip_count_word >> 16;
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
+    if (abi::texture_is_ycbcr_format(format)) {
+        // Bounded 2-plane 4:2:0 / 4:2:2 sampling with the shared fixed-point
+        // conversion contract.  Validation is intentionally narrow and any
+        // deviation faults code 1 loudly instead of falling back to a
+        // single-plane RGBA descriptor interpretation.
+        if ((op != aisa::tex::TEX && op != aisa::tex::TXL &&
+             op != aisa::tex::TEX_GRAD)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "YCbCr descriptors support TEX/TXL/TEX.GRAD only "
+                         "(no TLD/TEX.CUBE)");
+        }
+        const bool ycbcr420 =
+            format == abi::TEXTURE_FORMAT_G8_B8R8_2PLANE_420;
+        const uint32_t ymodel =
+            (mip_stride >> abi::TEXTURE_YCBCR_MODEL_SHIFT) &
+            abi::TEXTURE_YCBCR_MODEL_MASK;
+        const bool model_ok =
+            ymodel == abi::TEXTURE_YCBCR_MODEL_RGB_IDENTITY ||
+            ymodel == abi::TEXTURE_YCBCR_MODEL_YCBCR_601 ||
+            ymodel == abi::TEXTURE_YCBCR_MODEL_YCBCR_709 ||
+            ymodel == abi::TEXTURE_YCBCR_MODEL_YCBCR_2020;
+        if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
+            (width & 1u) != 0 || (ycbcr420 && (height & 1u) != 0) ||
+            row_pitch != width || filter > 1 || wrap_u > 0 || wrap_v > 0 ||
+            flags != 0 || mip_count_word != 1u ||
+            (mip_stride & ~abi::TEXTURE_YCBCR_CONFIG_VALID) != 0 ||
+            !model_ok || (base & 63u) != 0) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "YCbCr TEX descriptor is invalid (2D even extent, "
+                         "rowPitch==width, CLAMP, no flags/mips/layers, "
+                         "supported model/range/offset/filter config, 64-byte "
+                         "aligned base)");
+        }
+        const uint64_t plane1_base = base + abi::texture_ycbcr_plane1_offset(
+            width, height, row_pitch);
+        const uint32_t chroma_w = width / 2u;
+        const uint32_t chroma_h =
+            abi::texture_ycbcr_chroma_height(format, height);
+        const bool x_cosited =
+            (mip_stride & abi::TEXTURE_YCBCR_FLAG_X_COSITED) != 0;
+        const bool y_cosited =
+            (mip_stride & abi::TEXTURE_YCBCR_FLAG_Y_COSITED) != 0;
+        const bool chroma_linear =
+            (mip_stride & abi::TEXTURE_YCBCR_FLAG_CHROMA_LINEAR) != 0;
+        const bool luma_linear = filter == 1;
+        auto q16_clamp = [](uint32_t bits) -> uint32_t {
+            const float x = as_float(bits);
+            if (std::isnan(x) || x <= 0.0f) return 0u;
+            if (x >= 1.0f) return 65536u;
+            return static_cast<uint32_t>(
+                std::floor(static_cast<double>(x) * 65536.0));
+        };
+        auto clamp_idx = [](int64_t i, uint32_t n) -> uint32_t {
+            if (i < 0) i = 0;
+            if (static_cast<uint64_t>(i) >= n) i = n - 1;
+            return static_cast<uint32_t>(i);
+        };
+        auto bilin8 = [](uint8_t a00, uint8_t a10, uint8_t a01, uint8_t a11,
+                         uint32_t tx, uint32_t ty) -> uint8_t {
+            const int64_t invx = 65536 - tx;
+            const int64_t invy = 65536 - ty;
+            const int64_t h0 = static_cast<int64_t>(a00) * invx +
+                               static_cast<int64_t>(a10) * tx;
+            const int64_t h1 = static_cast<int64_t>(a01) * invx +
+                               static_cast<int64_t>(a11) * tx;
+            const uint64_t v = static_cast<uint64_t>(h0) * invy +
+                               static_cast<uint64_t>(h1) * ty;
+            return static_cast<uint8_t>((v + (1ull << 31)) >> 32);
+        };
+        const uint32_t rd = i.rd;
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
+            const uint32_t qu = q16_clamp(w.r[i.ra][lane]);
+            const uint32_t qv = q16_clamp(w.r[(i.ra + 1) & 31][lane]);
+            const uint64_t luma_u = static_cast<uint64_t>(qu) * width;
+            const uint64_t luma_v = static_cast<uint64_t>(qv) * height;
+            auto read_luma = [&](uint32_t x, uint32_t y,
+                                 uint8_t* out) -> bool {
+                const uint64_t addr = base +
+                    static_cast<uint64_t>(y) * row_pitch + x;
+                std::string err;
+                if (!ctx.memory->read(addr, out, 1, &err)) {
+                    fault(ctx, w, pc, FaultCode::PageFault, lane,
+                          "YCbCr luma read: " + err);
+                    return false;
+                }
+                return true;
+            };
+            uint8_t y8 = 0;
+            if (!luma_linear) {
+                const uint32_t x =
+                    clamp_idx(static_cast<int64_t>(luma_u >> 16), width);
+                const uint32_t y =
+                    clamp_idx(static_cast<int64_t>(luma_v >> 16), height);
+                if (!read_luma(x, y, &y8)) return false;
+            } else {
+                const int64_t fx =
+                    static_cast<int64_t>(luma_u) - 32768;
+                const int64_t fy =
+                    static_cast<int64_t>(luma_v) - 32768;
+                const int64_t x0 = abi::texture_floor_shr(fx, 16);
+                const int64_t y0 = abi::texture_floor_shr(fy, 16);
+                const uint32_t tx = static_cast<uint32_t>(fx) & 0xffffu;
+                const uint32_t ty = static_cast<uint32_t>(fy) & 0xffffu;
+                const uint32_t ix0 = clamp_idx(x0, width);
+                const uint32_t ix1 = clamp_idx(x0 + 1, width);
+                const uint32_t iy0 = clamp_idx(y0, height);
+                const uint32_t iy1 = clamp_idx(y0 + 1, height);
+                uint8_t c00, c10, c01, c11;
+                if (!read_luma(ix0, iy0, &c00) ||
+                    !read_luma(ix1, iy0, &c10) ||
+                    !read_luma(ix0, iy1, &c01) ||
+                    !read_luma(ix1, iy1, &c11))
+                    return false;
+                y8 = bilin8(c00, c10, c01, c11, tx, ty);
+            }
+            const uint64_t chroma_u =
+                (luma_u + (x_cosited ? 32768ull : 0ull)) >> 1;
+            const uint64_t chroma_v =
+                ycbcr420
+                    ? ((luma_v + (y_cosited ? 32768ull : 0ull)) >> 1)
+                    : luma_v;
+            auto read_chroma = [&](uint32_t x, uint32_t y, uint8_t* cb,
+                                   uint8_t* cr) -> bool {
+                const uint64_t addr = plane1_base +
+                    static_cast<uint64_t>(y) * row_pitch +
+                    static_cast<uint64_t>(x) * 2;
+                uint8_t pair[2] = {0, 0};
+                std::string err;
+                if (!ctx.memory->read(addr, pair, 2, &err)) {
+                    fault(ctx, w, pc, FaultCode::PageFault, lane,
+                          "YCbCr chroma read: " + err);
+                    return false;
+                }
+                *cb = pair[0];
+                *cr = pair[1];
+                return true;
+            };
+            uint8_t cb8 = 0, cr8 = 0;
+            if (!chroma_linear) {
+                const uint32_t x =
+                    clamp_idx(static_cast<int64_t>(chroma_u >> 16), chroma_w);
+                const uint32_t y =
+                    clamp_idx(static_cast<int64_t>(chroma_v >> 16), chroma_h);
+                if (!read_chroma(x, y, &cb8, &cr8)) return false;
+            } else {
+                const int64_t fx =
+                    static_cast<int64_t>(chroma_u) - 32768;
+                const int64_t fy =
+                    static_cast<int64_t>(chroma_v) - 32768;
+                const int64_t x0 = abi::texture_floor_shr(fx, 16);
+                const int64_t y0 = abi::texture_floor_shr(fy, 16);
+                const uint32_t tx = static_cast<uint32_t>(fx) & 0xffffu;
+                const uint32_t ty = static_cast<uint32_t>(fy) & 0xffffu;
+                const uint32_t ix0 = clamp_idx(x0, chroma_w);
+                const uint32_t ix1 = clamp_idx(x0 + 1, chroma_w);
+                const uint32_t iy0 = clamp_idx(y0, chroma_h);
+                const uint32_t iy1 = clamp_idx(y0 + 1, chroma_h);
+                uint8_t cb00, cr00, cb10, cr10, cb01, cr01, cb11, cr11;
+                if (!read_chroma(ix0, iy0, &cb00, &cr00) ||
+                    !read_chroma(ix1, iy0, &cb10, &cr10) ||
+                    !read_chroma(ix0, iy1, &cb01, &cr01) ||
+                    !read_chroma(ix1, iy1, &cb11, &cr11))
+                    return false;
+                cb8 = bilin8(cb00, cb10, cb01, cb11, tx, ty);
+                cr8 = bilin8(cr00, cr10, cr01, cr11, tx, ty);
+            }
+            uint8_t r8 = 0, g8 = 0, b8 = 0, a8 = 0;
+            abi::texture_ycbcr_convert(mip_stride, y8, cb8, cr8, &r8, &g8,
+                                       &b8, &a8);
+            const uint32_t r[4] = {
+                as_bits(static_cast<float>(r8) / 255.0f),
+                as_bits(static_cast<float>(g8) / 255.0f),
+                as_bits(static_cast<float>(b8) / 255.0f),
+                as_bits(static_cast<float>(a8) / 255.0f)};
+            for (int n = 0; n < 4; ++n)
+                w.r[(rd + n) & 31][lane] = r[n];
+        }
+        return true;
+    }
     const bool arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
     const bool cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
     const bool volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
@@ -1935,7 +2115,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "W field is 2 (MIRROR_CLAMP_TO_EDGE)");
     }
     if (format > abi::TEXTURE_FORMAT_MAX ||
-        (format >= 60u && format <= 63u)) {
+        (format >= 60u && format <= 63u) ||
+        (format >= 92u && format <= 95u)) {
         const char* extra =
             (format >= 92u && format <= 95u)
                 ? " (BC6H/BC7 IDs 92..95 are outside the bounded subset)"
@@ -1946,7 +2127,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          " (RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, "
                          "R8/R16/D16/D32, ASTC LDR 16..59, ASTC HDR RGBA16F "
                          "2D 64..77, ASTC HDR RGBA16F 2D-slice volumes "
-                         "78..91; 60..63 reserved)");
+                         "78..91, 2-plane YCbCr 96..97; 60..63 and 92..95 "
+                         "reserved)");
     }
     if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
