@@ -12,13 +12,17 @@
 //   * inline and secondary draws produce byte-identical colour/depth output on
 //     the same backend, including 4x MSAA resolve attachments, and the
 //     RefBackend/RTL dumps are differential-checked by run_secondary_rtl.py;
+//   * VK_EXT_conditional_rendering inheritance pNext (and duplicate rejection)
+//     is validated for render-pass secondaries; active primary conditional
+//     regions require conditionalRenderingEnable=VK_TRUE, and local secondary
+//     conditional begin/end commands execute through the shared backend path;
 //   * unsupported combinations (nested execution, direct queue submission,
 //     mismatched render pass/framebuffer/subpass, inline draw under secondary
 //     contents, execute under inline contents/outside a render pass/dynamic
-//     rendering, active query/conditional context, queries/conditional/
-//     copies/dispatches/barriers/timestamps/clears in secondary buffers,
-//     multi-subpass and input attachments) fail loudly without recording or
-//     mutating state.
+//     rendering, active query context, bad conditional commands directly in a
+//     secondary, copies/dispatches/barriers/timestamps/clears in render-pass
+//     secondary buffers, multi-subpass and input attachments) fail loudly
+//     without recording or mutating state.
 #include <vulkan/vulkan.h>
 
 #include <cmath>
@@ -94,6 +98,12 @@ struct GfxContext {
         VkPhysicalDeviceFeatures feat{};
         feat.occlusionQueryPrecise = VK_TRUE;
         feat.inheritedQueries = VK_TRUE;
+        VkPhysicalDeviceConditionalRenderingFeaturesEXT cond{};
+        cond.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+        cond.conditionalRendering = VK_TRUE;
+        cond.inheritedConditionalRendering = VK_TRUE;
+        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -105,6 +115,9 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
+        dci.pNext = &cond;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
         VkCommandPoolCreateInfo pci{};
@@ -777,6 +790,24 @@ bool test_positive_and_dumps(GfxContext& ctx) {
                                  VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT,
                                  nullptr) != VK_SUCCESS,
                "secondary inheritance pipeline statistics rejected");
+        VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_inh{};
+        cond_inh.sType =
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT;
+        cond_inh.conditionalRenderingEnable = VK_TRUE;
+        EXPECT(inheritance_begin(rp, fb, 0, VK_FALSE, 0, 0, &cond_inh) ==
+                   VK_SUCCESS,
+               "conditional rendering inheritance pNext accepted");
+        EXPECT(vkEndCommandBuffer(sec) == VK_SUCCESS,
+               "accepted conditional inheritance recording closes");
+        VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_dup{};
+        cond_dup.sType =
+            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT;
+        cond_dup.conditionalRenderingEnable = VK_FALSE;
+        cond_inh.pNext = &cond_dup;
+        EXPECT(inheritance_begin(rp, fb, 0, VK_FALSE, 0, 0, &cond_inh) !=
+                   VK_SUCCESS,
+               "duplicate conditional inheritance pNext rejected");
+        cond_inh.pNext = nullptr;
         VkBaseInStructure bad_next{};
         bad_next.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
         EXPECT(inheritance_begin(rp, fb, 0, VK_FALSE, 0, 0, &bad_next) !=

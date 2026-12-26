@@ -13379,6 +13379,109 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         }
         return VK_SUCCESS;
     };
+    auto exec_begin_conditional = [&](const Cmd& cc) -> VkResult {
+        const uint64_t start = gpu_start();
+        VkBuffer_T* b = cc.cond_buffer;
+        if (!b || !is_obj(&b->h, ObjType::Buffer) || !b->bound ||
+            b->device != device || !b->device_address) {
+            *error = "vkCmdBeginConditionalRenderingEXT: predicate buffer "
+                     "was destroyed or is not bound to device memory";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        bool run = false;
+        std::string cerr;
+        if (!device->backend->conditional_begin(
+                device->memory, b->device_address + cc.cond_offset,
+                cc.cond_inverted, &run, &cerr)) {
+            *error = "vkCmdBeginConditionalRenderingEXT: " + cerr;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        cond_active = true;
+        cond_skip = !run;
+        gpu_event("BeginConditionalRendering", start,
+                  aurora::trace::Args()
+                      .num("run", run ? 1 : 0)
+                      .num("inverted", cc.cond_inverted ? 1 : 0));
+        return VK_SUCCESS;
+    };
+    auto exec_end_conditional = [&]() -> VkResult {
+        const uint64_t start = gpu_start();
+        std::string cerr;
+        if (!device->backend->conditional_end(device->memory, &cerr)) {
+            *error = "vkCmdEndConditionalRenderingEXT: " + cerr;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        cond_active = false;
+        cond_skip = false;
+        gpu_event("EndConditionalRendering", start,
+                  aurora::trace::Args());
+        return VK_SUCCESS;
+    };
+    // Validate a secondary command buffer's conditional-rendering
+    // inheritance and local conditional region before executing any command
+    // in the list. A secondary executed while conditional rendering is
+    // inherited from the primary must have
+    // VkCommandBufferInheritanceConditionalRenderingInfoEXT::
+    // conditionalRenderingEnable = VK_TRUE and must not contain a nested
+    // local conditional begin. A local conditional region is self-contained
+    // (begin/end in the same command buffer) and only allowed when the
+    // primary has no active conditional region.
+    auto validate_secondary_conditional = [&](const VkCommandBuffer_T* sec,
+                                              const char* what,
+                                              uint32_t i) -> bool {
+        if (cond_active && !sec->inherited_conditional_rendering) {
+            *error = std::string(what) + ": secondary command buffer " +
+                     std::to_string(i) +
+                     " conditionalRenderingEnable=VK_FALSE cannot execute "
+                     "while primary conditional rendering is active";
+            return false;
+        }
+        bool local_active = false;
+        for (const Cmd& sc : sec->cmds) {
+            if (sc.kind == Cmd::Kind::BeginConditionalRendering) {
+                if (cond_active) {
+                    *error = std::string(what) + ": secondary command buffer " +
+                             std::to_string(i) +
+                             " begins conditional rendering while the "
+                             "primary conditional region is active (nested "
+                             "conditional rendering is not allowed)";
+                    return false;
+                }
+                if (local_active) {
+                    *error = std::string(what) + ": secondary command buffer " +
+                             std::to_string(i) +
+                             " has nested conditional rendering";
+                    return false;
+                }
+                VkBuffer_T* b = sc.cond_buffer;
+                if (!b || !is_obj(&b->h, ObjType::Buffer) || !b->bound ||
+                    b->device != device || !b->device_address) {
+                    *error = std::string(what) + ": secondary command buffer " +
+                             std::to_string(i) +
+                             " conditional predicate buffer was destroyed or "
+                             "is not bound to device memory";
+                    return false;
+                }
+                local_active = true;
+            } else if (sc.kind == Cmd::Kind::EndConditionalRendering) {
+                if (!local_active) {
+                    *error = std::string(what) + ": secondary command buffer " +
+                             std::to_string(i) +
+                             " ends conditional rendering without a matching "
+                             "begin";
+                    return false;
+                }
+                local_active = false;
+            }
+        }
+        if (local_active) {
+            *error = std::string(what) + ": secondary command buffer " +
+                     std::to_string(i) +
+                     " leaves conditional rendering open at execution";
+            return false;
+        }
+        return true;
+    };
     auto validate_secondary_query_inheritance =
         [&](const VkCommandBuffer_T* sec, const char* what) -> bool {
         if (qstate.active && !device->inherited_queries) {
@@ -14713,40 +14816,13 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::BeginConditionalRendering: {
-                const uint64_t start = gpu_start();
-                VkBuffer_T* b = c.cond_buffer;
-                if (!b || !is_obj(&b->h, ObjType::Buffer) || !b->bound) {
-                    *error = "vkCmdBeginConditionalRenderingEXT: predicate "
-                             "buffer is not bound to device memory";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                bool run = false;
-                std::string cerr;
-                if (!device->backend->conditional_begin(
-                        device->memory, b->device_address + c.cond_offset,
-                        c.cond_inverted, &run, &cerr)) {
-                    *error = "vkCmdBeginConditionalRenderingEXT: " + cerr;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                cond_active = true;
-                cond_skip = !run;
-                gpu_event("BeginConditionalRendering", start,
-                          aurora::trace::Args()
-                              .num("run", run ? 1 : 0)
-                              .num("inverted", c.cond_inverted ? 1 : 0));
+                VkResult r = exec_begin_conditional(c);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::EndConditionalRendering: {
-                const uint64_t start = gpu_start();
-                std::string cerr;
-                if (!device->backend->conditional_end(device->memory, &cerr)) {
-                    *error = "vkCmdEndConditionalRenderingEXT: " + cerr;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                cond_active = false;
-                cond_skip = false;
-                gpu_event("EndConditionalRendering", start,
-                          aurora::trace::Args());
+                VkResult r = exec_end_conditional();
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::CopyQueryPoolResults: {
@@ -14787,7 +14863,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     // Validate the whole list before executing anything so a
                     // destroyed/re-recorded secondary cannot leave partial
                     // synchronization or query state.
-                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                    for (uint32_t si = 0; si < c.secondary_cmds.size();
+                         ++si) {
+                        VkCommandBuffer_T* sec = c.secondary_cmds[si];
                         if (!sec ||
                             !is_obj(&sec->h, ObjType::CommandBuffer) ||
                             !sec->is_secondary || sec->recording ||
@@ -14806,6 +14884,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         if (!validate_secondary_query_inheritance(
                                 sec, "vkCmdExecuteCommands"))
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        if (!validate_secondary_conditional(
+                                sec, "vkCmdExecuteCommands", si))
                             return VK_ERROR_INITIALIZATION_FAILED;
                         for (const Cmd& sc : sec->cmds) {
                             if (sc.kind == Cmd::Kind::Dispatch) {
@@ -14831,7 +14912,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 sc.kind != Cmd::Kind::EndQuery &&
                                 sc.kind != Cmd::Kind::WriteTimestamp &&
                                 sc.kind != Cmd::Kind::ResetQueryPool &&
-                                sc.kind != Cmd::Kind::CopyQueryPoolResults) {
+                                sc.kind != Cmd::Kind::CopyQueryPoolResults &&
+                                sc.kind !=
+                                    Cmd::Kind::BeginConditionalRendering &&
+                                sc.kind != Cmd::Kind::EndConditionalRendering) {
                                 *error = "vkCmdExecuteCommands: "
                                          "non-rendering secondary contains an "
                                          "unsupported command";
@@ -14897,6 +14981,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                     if (r != VK_SUCCESS) return r;
                                     break;
                                 }
+                                case Cmd::Kind::BeginConditionalRendering: {
+                                    VkResult r = exec_begin_conditional(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::EndConditionalRendering: {
+                                    VkResult r = exec_end_conditional();
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
                                 default:
                                     *error = "vkCmdExecuteCommands: "
                                              "non-rendering secondary contains "
@@ -14943,7 +15037,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     // Validate the entire list (and every recorded command)
                     // before executing any command, so a destroyed or
                     // re-recorded secondary cannot leave partial output.
-                    for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                    for (uint32_t si = 0; si < c.secondary_cmds.size();
+                         ++si) {
+                        VkCommandBuffer_T* sec = c.secondary_cmds[si];
                         if (!sec ||
                             !is_obj(&sec->h, ObjType::CommandBuffer) ||
                             !sec->is_secondary || sec->recording ||
@@ -14982,10 +15078,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         if (!validate_secondary_query_inheritance(
                                 sec, "vkCmdExecuteCommands"))
                             return VK_ERROR_INITIALIZATION_FAILED;
+                        if (!validate_secondary_conditional(
+                                sec, "vkCmdExecuteCommands", si))
+                            return VK_ERROR_INITIALIZATION_FAILED;
                         for (const Cmd& sc : sec->cmds) {
                             if (sc.kind == Cmd::Kind::BeginQuery ||
                                 sc.kind == Cmd::Kind::EndQuery ||
-                                sc.kind == Cmd::Kind::WriteTimestamp)
+                                sc.kind == Cmd::Kind::WriteTimestamp ||
+                                sc.kind ==
+                                    Cmd::Kind::BeginConditionalRendering ||
+                                sc.kind == Cmd::Kind::EndConditionalRendering)
                                 continue;
                             if (sc.kind != Cmd::Kind::Draw ||
                                 !sc.dynamic_rendering ||
@@ -15036,6 +15138,17 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 if (r != VK_SUCCESS) return r;
                                 continue;
                             }
+                            if (sc.kind ==
+                                Cmd::Kind::BeginConditionalRendering) {
+                                VkResult r = exec_begin_conditional(sc);
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
+                            if (sc.kind == Cmd::Kind::EndConditionalRendering) {
+                                VkResult r = exec_end_conditional();
+                                if (r != VK_SUCCESS) return r;
+                                continue;
+                            }
                             if (cond_skip) continue;
                             Cmd eff = sc;
                             eff.dynamic_rendering = true;
@@ -15076,7 +15189,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 // Validate the entire list before executing any secondary
                 // command so execution-time errors cannot leave partial
                 // output or partial query state.
-                for (VkCommandBuffer_T* sec : c.secondary_cmds) {
+                for (uint32_t si = 0; si < c.secondary_cmds.size(); ++si) {
+                    VkCommandBuffer_T* sec = c.secondary_cmds[si];
                     if (!sec ||
                         !is_obj(&sec->h, ObjType::CommandBuffer) ||
                         !sec->is_secondary || sec->recording ||
@@ -15113,10 +15227,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (!validate_secondary_query_inheritance(
                             sec, "vkCmdExecuteCommands"))
                         return VK_ERROR_INITIALIZATION_FAILED;
+                    if (!validate_secondary_conditional(
+                            sec, "vkCmdExecuteCommands", si))
+                        return VK_ERROR_INITIALIZATION_FAILED;
                     for (const Cmd& sc : sec->cmds) {
                         if (sc.kind == Cmd::Kind::BeginQuery ||
                             sc.kind == Cmd::Kind::EndQuery ||
-                            sc.kind == Cmd::Kind::WriteTimestamp)
+                            sc.kind == Cmd::Kind::WriteTimestamp ||
+                            sc.kind ==
+                                Cmd::Kind::BeginConditionalRendering ||
+                            sc.kind == Cmd::Kind::EndConditionalRendering)
                             continue;
                         if (sc.kind != Cmd::Kind::Draw) {
                             *error = "vkCmdExecuteCommands: secondary command "
@@ -15149,6 +15269,17 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         if (sc.kind == Cmd::Kind::WriteTimestamp) {
                             VkResult r = exec_write_timestamp(sc);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
+                        if (sc.kind ==
+                            Cmd::Kind::BeginConditionalRendering) {
+                            VkResult r = exec_begin_conditional(sc);
+                            if (r != VK_SUCCESS) return r;
+                            continue;
+                        }
+                        if (sc.kind == Cmd::Kind::EndConditionalRendering) {
+                            VkResult r = exec_end_conditional();
                             if (r != VK_SUCCESS) return r;
                             continue;
                         }
@@ -18358,7 +18489,8 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
             VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
-            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+            VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT;
         if (pCreateInfo->usage == 0 ||
             (pCreateInfo->usage & ~allowed) != 0) {
             ICD_ERROR("vkCreateBuffer: usage 0x%x is outside the supported "
@@ -24901,21 +25033,28 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
         inherited_rp =
             reinterpret_cast<VkRenderPass_T*>(ih->renderPass);
         if (inherited_rp) {
+            bool seen_conditional = false;
             for (const VkBaseInStructure* b =
                      reinterpret_cast<const VkBaseInStructure*>(ih->pNext);
                  b; b = b->pNext) {
                 if (b->sType ==
                     VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT) {
+                    if (seen_conditional) {
+                        ICD_ERROR("vkBeginCommandBuffer: duplicate "
+                                  "VkCommandBufferInheritanceConditional"
+                                  "RenderingInfoEXT in the inheritance pNext "
+                                  "chain");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    seen_conditional = true;
                     const auto* ci = reinterpret_cast<
                         const VkCommandBufferInheritanceConditionalRenderingInfoEXT*>(
                         b);
                     if (ci->conditionalRenderingEnable != VK_FALSE) {
-                        if (!cb->device->conditional_rendering ||
-                            !cb->device->inherited_conditional_rendering) {
+                        if (!cb->device->inherited_conditional_rendering) {
                             ICD_ERROR("vkBeginCommandBuffer: inherited "
                                       "conditional rendering requires "
                                       "VK_EXT_conditional_rendering with "
-                                      "conditionalRendering and "
                                       "inheritedConditionalRendering enabled");
                             return VK_ERROR_FEATURE_NOT_PRESENT;
                         }
@@ -24968,6 +25107,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
             // dynamic rendering (there is no render pass / subpass index).
             inherited_subpass = 0;
             const VkCommandBufferInheritanceRenderingInfo* iri = nullptr;
+            bool seen_conditional = false;
             for (const VkBaseInStructure* b =
                      reinterpret_cast<const VkBaseInStructure*>(ih->pNext);
                  b; b = b->pNext) {
@@ -24983,16 +25123,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                         const VkCommandBufferInheritanceRenderingInfo*>(b);
                 } else if (b->sType ==
                            VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT) {
+                    if (seen_conditional) {
+                        ICD_ERROR("vkBeginCommandBuffer: duplicate "
+                                  "VkCommandBufferInheritanceConditional"
+                                  "RenderingInfoEXT in the inheritance pNext "
+                                  "chain");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    seen_conditional = true;
                     const auto* ci = reinterpret_cast<
                         const VkCommandBufferInheritanceConditionalRenderingInfoEXT*>(
                         b);
                     if (ci->conditionalRenderingEnable != VK_FALSE) {
-                        if (!cb->device->conditional_rendering ||
-                            !cb->device->inherited_conditional_rendering) {
+                        if (!cb->device->inherited_conditional_rendering) {
                             ICD_ERROR("vkBeginCommandBuffer: inherited "
                                       "conditional rendering requires "
                                       "VK_EXT_conditional_rendering with "
-                                      "conditionalRendering and "
                                       "inheritedConditionalRendering enabled");
                             return VK_ERROR_FEATURE_NOT_PRESENT;
                         }
@@ -25023,12 +25169,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
                               "the pNext chain");
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (inherited_conditional) {
-                    ICD_ERROR("vkBeginCommandBuffer: a non-rendering "
-                              "secondary cannot inherit conditional "
-                              "rendering state");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                // Non-rendering secondaries support the conditional
+                // rendering inheritance structure as well: an enabled
+                // secondary may be executed while the primary conditional
+                // region is active, and its compute dispatch is gated by
+                // the inherited predicate.
                 inherited_non_rendering = true;
             } else {
             if (iri->flags != 0) {
@@ -28217,13 +28362,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         for (const Cmd& sc : sec->cmds) {
             if (sc.kind == Cmd::Kind::BeginQuery ||
                 sc.kind == Cmd::Kind::EndQuery ||
-                sc.kind == Cmd::Kind::WriteTimestamp) {
+                sc.kind == Cmd::Kind::WriteTimestamp ||
+                sc.kind == Cmd::Kind::BeginConditionalRendering ||
+                sc.kind == Cmd::Kind::EndConditionalRendering) {
                 continue;
             }
             if (sc.kind != Cmd::Kind::Draw) {
                 ICD_ERROR("vkCmdExecuteCommands: dynamic-rendering secondary "
                           "command buffer %u contains a command outside the "
-                          "bounded draw/query subset", i);
+                          "bounded draw/query/conditional subset", i);
                 return false;
             }
             if (!sc.dynamic_rendering || sc.render_pass != nullptr ||
@@ -28366,14 +28513,55 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 }
             }
         }
-        if (sec->inherited_conditional_rendering !=
-            (cb->active_conditional != false)) {
+        // VK_EXT_conditional_rendering: conditionalRenderingEnable=VK_TRUE
+        // permits execution both inside and outside an active primary
+        // conditional region; VK_FALSE (or no inheritance structure) requires
+        // the primary conditional region to be inactive. A secondary local
+        // conditional region is self-contained and cannot be nested inside an
+        // active inherited primary conditional region.
+        if (cb->active_conditional && !sec->inherited_conditional_rendering) {
             ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
-                      "conditionalRenderingEnable=%d does not match the "
-                      "primary active-conditional state (%d)", i,
-                      sec->inherited_conditional_rendering ? 1 : 0,
-                      cb->active_conditional ? 1 : 0);
+                      "conditionalRenderingEnable=VK_FALSE cannot execute "
+                      "while primary conditional rendering is active", i);
             return;
+        }
+        if (cb->active_conditional) {
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::BeginConditionalRendering) {
+                    ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                              "buffer %u begins conditional rendering while "
+                              "the primary conditional region is active "
+                              "(nested conditional rendering is not allowed)",
+                              i);
+                    return;
+                }
+            }
+        } else {
+            bool local_active = false;
+            for (const Cmd& sc : sec->cmds) {
+                if (sc.kind == Cmd::Kind::BeginConditionalRendering) {
+                    if (local_active) {
+                        ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                                  "buffer %u has nested conditional rendering",
+                                  i);
+                        return;
+                    }
+                    local_active = true;
+                } else if (sc.kind == Cmd::Kind::EndConditionalRendering) {
+                    if (!local_active) {
+                        ICD_ERROR("vkCmdExecuteCommands: secondary command "
+                                  "buffer %u ends conditional rendering "
+                                  "without a matching begin", i);
+                        return;
+                    }
+                    local_active = false;
+                }
+            }
+            if (local_active) {
+                ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u "
+                          "leaves conditional rendering open", i);
+                return;
+            }
         }
         if (non_rendering_execute) {
             if (!sec->inherited_non_rendering) {
@@ -28404,11 +28592,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                     sc.kind != Cmd::Kind::EndQuery &&
                     sc.kind != Cmd::Kind::WriteTimestamp &&
                     sc.kind != Cmd::Kind::ResetQueryPool &&
-                    sc.kind != Cmd::Kind::CopyQueryPoolResults) {
+                    sc.kind != Cmd::Kind::CopyQueryPoolResults &&
+                    sc.kind != Cmd::Kind::BeginConditionalRendering &&
+                    sc.kind != Cmd::Kind::EndConditionalRendering) {
                     ICD_ERROR("vkCmdExecuteCommands: non-rendering secondary "
                               "command buffer %u contains a command outside "
-                              "the synchronization/query/compute-dispatch "
-                              "subset", i);
+                              "the synchronization/query/compute-dispatch/"
+                              "conditional subset", i);
                     return;
                 }
             }
@@ -28440,13 +28630,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
             for (const Cmd& sc : sec->cmds) {
                 if (sc.kind == Cmd::Kind::BeginQuery ||
                     sc.kind == Cmd::Kind::EndQuery ||
-                    sc.kind == Cmd::Kind::WriteTimestamp) {
+                    sc.kind == Cmd::Kind::WriteTimestamp ||
+                    sc.kind == Cmd::Kind::BeginConditionalRendering ||
+                    sc.kind == Cmd::Kind::EndConditionalRendering) {
                     continue;
                 }
                 if (sc.kind != Cmd::Kind::Draw) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
                               "%u contains a command outside the bounded "
-                              "draw/query subset", i);
+                              "draw/query/conditional subset", i);
                     return;
                 }
                 if (sc.render_pass != cb->active_render_pass ||
@@ -32332,14 +32524,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
 // predicate from the bound buffer at offset; nonzero runs (zero skips) and the
 // inverted bit flips the decision. The condition must not be nested, must be
 // paired with vkCmdEndConditionalRenderingEXT, and may not span a render-pass
-// or dynamic-rendering boundary. Secondary command buffers stay unsupported
-// (inheritedConditionalRendering is false).
+// or dynamic-rendering boundary. Conditional rendering commands are valid in
+// primary command buffers and in bounded render-pass, dynamic-rendering and
+// non-rendering secondary command buffers; a local secondary region must both
+// begin and end in that secondary and executes in recorded order through the
+// same backend/CP conditional path.
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
     VkCommandBuffer commandBuffer,
     const VkConditionalRenderingBeginInfoEXT* pConditionalRenderingBegin) {
     if (!check_recording(commandBuffer, "vkCmdBeginConditionalRenderingEXT"))
         return;
-    if (reject_secondary_command(commandBuffer, "vkCmdBeginConditionalRenderingEXT")) return;
     VkCommandBuffer_T* cb = commandBuffer;
     VkDevice_T* dev = cb->device;
     if (!dev || !dev->conditional_rendering) {
@@ -32351,9 +32545,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
     }
     if (!pConditionalRenderingBegin ||
         pConditionalRenderingBegin->sType !=
-            VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT) {
+            VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT ||
+        pConditionalRenderingBegin->pNext != nullptr) {
         ICD_ERROR("vkCmdBeginConditionalRenderingEXT: bad or null "
-                  "pConditionalRenderingBegin");
+                  "pConditionalRenderingBegin (or unsupported pNext chain)");
         return;
     }
     if (cb->active_conditional) {
@@ -32371,6 +32566,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
     if (!b->bound || !b->device_address) {
         ICD_ERROR("vkCmdBeginConditionalRenderingEXT: predicate buffer is not "
                   "bound to device memory");
+        return;
+    }
+    if (!(b->usage & VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT)) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: predicate buffer was "
+                  "not created with VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT"
+                  "_EXT");
         return;
     }
     const VkDeviceSize off = pConditionalRenderingBegin->offset;
@@ -32416,7 +32617,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkCmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer) {
     if (!check_recording(commandBuffer, "vkCmdEndConditionalRenderingEXT"))
         return;
-    if (reject_secondary_command(commandBuffer, "vkCmdEndConditionalRenderingEXT")) return;
     VkCommandBuffer_T* cb = commandBuffer;
     if (!cb->device || !cb->device->conditional_rendering) {
         ICD_ERROR("vkCmdEndConditionalRenderingEXT: requires the "

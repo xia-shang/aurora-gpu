@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 
-TIMEOUT = 1800
+TIMEOUT = 3600
 FILES = (
     "executed.bin",
     "skipped.bin",
@@ -32,6 +32,18 @@ FILES = (
     "query_skip.bin",
     "compute_skip.bin",
     "compute_run.bin",
+    "sec_rp_local_run.bin",
+    "sec_rp_local_skip.bin",
+    "sec_rp_inherit_run.bin",
+    "sec_rp_inherit_skip.bin",
+    "sec_dyn_local_run.bin",
+    "sec_dyn_local_skip.bin",
+    "sec_dyn_inherit_run.bin",
+    "sec_dyn_inherit_skip.bin",
+    "sec_compute_local_skip.bin",
+    "sec_compute_local_run.bin",
+    "sec_compute_inherit_skip.bin",
+    "sec_compute_inherit_run.bin",
 )
 
 REG_RE = re.compile(r"reg\[0x([0-9a-fA-F]+)\]=0x([0-9a-fA-F]+)")
@@ -48,6 +60,7 @@ def run_test(test: str, icd: str, backend: str, outdir: str):
     env = dict(os.environ)
     env.update({
         "AURORA_VK_BACKEND": backend,
+        "AURORA_VK_CONDITIONAL_LIGHT": "1",
         "AURORA_VK_CONDITIONAL_OUT": out_dir,
         "VK_ICD_FILENAMES": icd,
         "VK_LOADER_DEBUG": "error",
@@ -170,22 +183,22 @@ def main() -> int:
     run1 = sum(1 for v in begins if v == "1")
     print(f"info: CP conditional starts={len(begins)} (run0={run0}, "
           f"run1={run1}) ends={len(ends)}")
-    if len(begins) != 8 or run0 != 4 or run1 != 4:
+    if len(begins) != 21 or run0 != 10 or run1 != 11:
         failures.append(
-            f"expected 8 CP conditional begins (4 run, 4 skip), got "
+            f"expected 21 CP conditional begins (10 run, 11 skip), got "
             f"{len(begins)} (run0={run0}, run1={run1})")
-    if len(ends) != 8:
-        failures.append(f"expected 8 CP COND_END commands, got {len(ends)}")
+    if len(ends) != 21:
+        failures.append(f"expected 21 CP COND_END commands, got {len(ends)}")
     draws = re.findall(r"aurora-gfx-rtl: draw ", rtl_log)
     rasters = re.findall(r"aurora-rtl: raster ", rtl_log)
     print(f"info: RTL graphics draws={len(draws)} raster={len(rasters)}")
-    if len(draws) != 3:
+    if len(draws) != 8:
         failures.append(
-            f"expected exactly 3 enabled RTL draws (skipped draws must not "
+            f"expected exactly 8 enabled RTL draws (skipped draws must not "
             f"launch), got {len(draws)}")
-    if len(rasters) != 3:
+    if len(rasters) != 8:
         failures.append(
-            f"expected exactly 3 RTL raster jobs, got {len(rasters)}")
+            f"expected exactly 8 RTL raster jobs, got {len(rasters)}")
 
     # CP fault path uses the raw simulator scripts; run even if the main test
     # failed so diagnostics show both.
@@ -198,7 +211,7 @@ def main() -> int:
         for message in failures:
             print(f"FAIL: {message}", file=sys.stderr)
         return 1
-    print(f"conditional_rtl: PASS (7 dumps byte-exact, {len(draws)} enabled "
+    print(f"conditional_rtl: PASS (19 dumps byte-exact, {len(draws)} enabled "
           f"draws, CP fault 0x54)")
     return 0
 

@@ -1464,7 +1464,8 @@ bool test_secondary_inheritance(Ctx& ctx) {
     uint32_t one = 1;
     if (!create_buffer(ctx, &one, 4,
                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                           VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT,
                        &pred))
         return false;
     auto set_pred = [&](uint32_t v) {
@@ -1588,9 +1589,26 @@ bool test_secondary_inheritance(Ctx& ctx) {
         negative_execute(sec_noquery, true, true,
                          "query inheritance mismatch rejected");
     }
-    // Conditional-enabled secondary outside conditional.
-    negative_execute(sec, false, false,
-                     "conditional inheritance outside conditional rejected");
+    // conditionalRenderingEnable=VK_TRUE permits execution both inside and
+    // outside an active primary conditional region (spec semantics), so an
+    // enabled secondary executed with no primary conditional renders normally.
+    {
+        seed_pattern(ctx, color, 0x66);
+        reset_cb(ctx);
+        set_pred(0);
+        if (!begin_cb(ctx)) return false;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdExecuteCommands(ctx.cb, 1, &sec);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_cb(ctx)) return false;
+        auto got = read_image(ctx, color);
+        bool drew = got.size() == static_cast<size_t>(kW) * kH * 4;
+        for (uint32_t i = 0; drew && i < kW * kH; ++i)
+            drew = std::memcmp(got.data() + i * 4, &draw_words.lo, 4) == 0;
+        EXPECT(drew,
+               "conditional-enabled secondary executes outside active "
+               "conditional rendering");
+    }
     // Conditional-disabled secondary inside conditional.
     {
         SecondaryOptions nocond;

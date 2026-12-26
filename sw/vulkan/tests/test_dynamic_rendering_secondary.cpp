@@ -16,7 +16,11 @@
 //     draw/ROP path; inline==secondary dumps are byte-identical on each
 //     backend and the RefBackend/RTL dumps are differential-checked by
 //     run_dynamic_rendering_secondary_rtl.py;
-//   * unsupported inheritance (query/conditional/viewport-scissor structures,
+//   * VK_EXT_conditional_rendering inheritance pNext, secondary-local
+//     conditional regions and inherited primary predicate run/skip/invert
+//     execute through the dynamic-rendering secondary path; mismatched/nested
+//     conditional cases reject loudly;
+//   * unsupported inheritance (query/viewport-scissor structures,
 //     occlusion/query flags, flags/viewMask/multiview, framebuffer/subpass,
 //     invalid formats/sample counts), mismatched execution and atomic list
 //     rejection are covered by the negative matrix with no partial recording.
@@ -84,6 +88,12 @@ struct GfxContext {
         VkPhysicalDeviceFeatures feat{};
         feat.occlusionQueryPrecise = VK_TRUE;
         feat.inheritedQueries = VK_TRUE;
+        VkPhysicalDeviceConditionalRenderingFeaturesEXT cond{};
+        cond.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+        cond.conditionalRendering = VK_TRUE;
+        cond.inheritedConditionalRendering = VK_TRUE;
+        const char* exts[] = {VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME};
         float prio = 1.0f;
         VkDeviceQueueCreateInfo qci{};
         qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
@@ -95,6 +105,9 @@ struct GfxContext {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &feat;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
+        dci.pNext = &cond;
         VkResult r = vkCreateDevice(phys, &dci, nullptr, out_device);
         if (r == VK_SUCCESS && out_queue)
             vkGetDeviceQueue(*out_device, 0, 0, out_queue);
@@ -1045,11 +1058,27 @@ bool test_validation_matrix(GfxContext& ctx) {
                                        VK_SAMPLE_COUNT_1_BIT, 0, 0, nullptr,
                                        false);
     });
-    expect_begin_reject("conditional inheritance pNext rejected", [&] {
-        return begin_dynamic_secondary(
+    {
+        VkResult cr = begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
             VK_SAMPLE_COUNT_1_BIT, 0, 0, &cond_inherit);
-    });
+        EXPECT(cr == VK_SUCCESS,
+               "conditional rendering inheritance pNext accepted");
+        if (cr == VK_SUCCESS)
+            EXPECT(vkEndCommandBuffer(sec) == VK_SUCCESS,
+                   "conditional inheritance dynamic secondary ends");
+    }
+    {
+        VkCommandBufferInheritanceConditionalRenderingInfoEXT cond2 = cond_inherit;
+        cond_inherit.pNext = &cond2;
+        expect_begin_reject("duplicate conditional inheritance pNext rejected",
+                            [&] {
+            return begin_dynamic_secondary(
+                sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
+                VK_SAMPLE_COUNT_1_BIT, 0, 0, &cond_inherit);
+        });
+        cond_inherit.pNext = nullptr;
+    }
     expect_begin_reject("viewport/scissor inheritance pNext rejected", [&] {
         return begin_dynamic_secondary(
             sec, one_rgba8, VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED,
@@ -1822,12 +1851,237 @@ bool test_inherited_state_and_render_area(GfxContext& ctx) {
 }
 }  // namespace
 
+// VK_EXT_conditional_rendering with dynamic-rendering secondary command
+// buffers: local regions, inherited primary predicate run/skip/invert,
+// spec-correct conditionalRenderingEnable execution semantics, and loud
+// mismatch/nested rejection.
+bool test_conditional_secondary(GfxContext& ctx) {
+    VertexBuffer vb;
+    if (!create_vertex_buffer(ctx.device, &vb)) return false;
+    Image color, depth;
+    if (!create_image(ctx.device, &color, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+        !create_image(ctx.device, &depth, VK_FORMAT_D32_SFLOAT, 1,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+        destroy_vertex_buffer(ctx.device, &vb);
+        return false;
+    }
+    const VkViewport full_vp{0.0f, 0.0f, static_cast<float>(kW),
+                             static_cast<float>(kH), 0.0f, 1.0f};
+    const VkRect2D full_sc{{0, 0}, {kW, kH}};
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (create_graphics_pipeline(
+            ctx.device, VK_NULL_HANDLE, true, {VK_FORMAT_R8G8B8A8_UNORM}, 1,
+            VK_FORMAT_D32_SFLOAT, VK_FORMAT_UNDEFINED, "depth_tri.frag.spv",
+            full_vp, full_sc, false, &pipe) != VK_SUCCESS) {
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &color);
+        destroy_vertex_buffer(ctx.device, &vb);
+        return false;
+    }
+    VkBuffer pred = VK_NULL_HANDLE;
+    VkDeviceMemory pred_mem = VK_NULL_HANDLE;
+    void* pred_mapped = nullptr;
+    auto make_pred = [&]() -> bool {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 16;
+        bi.usage = VK_BUFFER_USAGE_CONDITIONAL_RENDERING_BIT_EXT |
+                   VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (vkCreateBuffer(ctx.device, &bi, nullptr, &pred) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, pred, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(ctx.device, &mai, nullptr, &pred_mem) !=
+                VK_SUCCESS ||
+            vkBindBufferMemory(ctx.device, pred, pred_mem, 0) != VK_SUCCESS ||
+            vkMapMemory(ctx.device, pred_mem, 0, VK_WHOLE_SIZE, 0,
+                        &pred_mapped) != VK_SUCCESS)
+            return false;
+        return true;
+    };
+    if (!make_pred()) {
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &color);
+        destroy_vertex_buffer(ctx.device, &vb);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        return false;
+    }
+    auto set_pred = [&](uint32_t v) {
+        std::memcpy(pred_mapped, &v, 4);
+    };
+
+    const std::vector<VkFormat> one_rgba8 = {VK_FORMAT_R8G8B8A8_UNORM};
+    VkCommandBuffer sec_local = allocate_secondary(ctx.device, ctx.pool);
+    VkCommandBuffer sec_inherit = allocate_secondary(ctx.device, ctx.pool);
+    VkCommandBuffer sec_noinherit = allocate_secondary(ctx.device, ctx.pool);
+    VkCommandBuffer sec_nested = allocate_secondary(ctx.device, ctx.pool);
+    if (!sec_local || !sec_inherit || !sec_noinherit || !sec_nested) {
+        destroy_vertex_buffer(ctx.device, &vb);
+        vkUnmapMemory(ctx.device, pred_mem);
+        vkDestroyBuffer(ctx.device, pred, nullptr);
+        vkFreeMemory(ctx.device, pred_mem, nullptr);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &color);
+        return false;
+    }
+    VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_on{};
+    cond_on.sType =
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT;
+    cond_on.conditionalRenderingEnable = VK_TRUE;
+    VkCommandBufferInheritanceConditionalRenderingInfoEXT cond_off{};
+    cond_off.sType =
+        VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_CONDITIONAL_RENDERING_INFO_EXT;
+    cond_off.conditionalRenderingEnable = VK_FALSE;
+    const VkDeviceSize far_off = 0;
+    auto record_dyn_cond = [&](VkCommandBuffer sec, VkBool32 enable,
+                               bool local_cond) -> bool {
+        VkCommandBufferInheritanceConditionalRenderingInfoEXT ci =
+            enable ? cond_on : cond_off;
+        if (begin_dynamic_secondary(sec, one_rgba8,
+                                    VK_FORMAT_D32_SFLOAT,
+                                    VK_FORMAT_UNDEFINED,
+                                    VK_SAMPLE_COUNT_1_BIT, 0, 0,
+                                    &ci) != VK_SUCCESS)
+            return false;
+        vkCmdBindPipeline(sec, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(sec, 0, 1, &vb.buffer, &far_off);
+        if (local_cond) {
+            VkConditionalRenderingBeginInfoEXT cbi{};
+            cbi.sType =
+                VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
+            cbi.buffer = pred;
+            vkCmdBeginConditionalRenderingEXT(sec, &cbi);
+            vkCmdDraw(sec, kQuadVerts, 1, 0, 0);
+            vkCmdEndConditionalRenderingEXT(sec);
+        } else {
+            vkCmdDraw(sec, kQuadVerts, 1, 0, 0);
+        }
+        return vkEndCommandBuffer(sec) == VK_SUCCESS;
+    };
+    if (!record_dyn_cond(sec_local, VK_TRUE, true) ||
+        !record_dyn_cond(sec_inherit, VK_TRUE, false) ||
+        !record_dyn_cond(sec_noinherit, VK_FALSE, false) ||
+        !record_dyn_cond(sec_nested, VK_TRUE, true)) {
+        destroy_vertex_buffer(ctx.device, &vb);
+        vkUnmapMemory(ctx.device, pred_mem);
+        vkDestroyBuffer(ctx.device, pred, nullptr);
+        vkFreeMemory(ctx.device, pred_mem, nullptr);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        destroy_image(ctx.device, &depth);
+        destroy_image(ctx.device, &color);
+        return false;
+    }
+
+    VkClearValue clear_val{};
+    clear_val.color.float32[0] = kClearR;
+    clear_val.color.float32[1] = kClearG;
+    clear_val.color.float32[2] = kClearB;
+    clear_val.color.float32[3] = 1.0f;
+    VkRenderingAttachmentInfo ca =
+        make_color_attachment(color, clear_val);
+    VkRenderingAttachmentInfo da = make_depth_attachment(depth);
+    auto read_pixels = [&](std::vector<uint8_t>& out) -> bool {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                        &mapped) != VK_SUCCESS)
+            return false;
+        out.assign(static_cast<const uint8_t*>(mapped),
+                   static_cast<const uint8_t*>(mapped) +
+                       static_cast<size_t>(kW) * kH * kBytesPerPixel);
+        vkUnmapMemory(ctx.device, color.memory);
+        return true;
+    };
+    auto is_red = [&](const std::vector<uint8_t>& out) {
+        for (size_t i = 0; i < out.size(); i += 4)
+            if (out[i] != 255 || out[i + 1] != 0 || out[i + 2] != 0 ||
+                out[i + 3] != 255)
+                return false;
+        return true;
+    };
+    auto is_clear = [&](const std::vector<uint8_t>& out) {
+        const uint8_t r = static_cast<uint8_t>(std::lround(kClearR * 255.0f));
+        const uint8_t g = static_cast<uint8_t>(std::lround(kClearG * 255.0f));
+        const uint8_t b = static_cast<uint8_t>(std::lround(kClearB * 255.0f));
+        for (size_t i = 0; i < out.size(); i += 4)
+            if (std::abs(static_cast<int>(out[i]) - r) > 1 ||
+                std::abs(static_cast<int>(out[i + 1]) - g) > 1 ||
+                std::abs(static_cast<int>(out[i + 2]) - b) > 1)
+                return false;
+        return true;
+    };
+    auto run_primary = [&](VkCommandBuffer sec, bool primary_cond,
+                           uint32_t pred_word, bool inverted,
+                           std::vector<uint8_t>& out) -> bool {
+        set_pred(pred_word);
+        if (!begin_primary(ctx)) return false;
+        begin_rendering(ctx.cb,
+                        VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT,
+                        {ca}, &da, nullptr);
+        if (primary_cond) {
+            VkConditionalRenderingBeginInfoEXT cbi{};
+            cbi.sType =
+                VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT;
+            cbi.buffer = pred;
+            cbi.flags = inverted
+                            ? VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT
+                            : 0;
+            vkCmdBeginConditionalRenderingEXT(ctx.cb, &cbi);
+        }
+        vkCmdExecuteCommands(ctx.cb, 1, &sec);
+        if (primary_cond) vkCmdEndConditionalRenderingEXT(ctx.cb);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit_primary(ctx)) return false;
+        return read_pixels(out);
+    };
+
+    std::vector<uint8_t> out;
+    // Local conditional secondary: predicate 0 skips, 1 runs.
+    if (run_primary(sec_local, false, 0, false, out))
+        EXPECT(is_clear(out), "dynamic secondary local predicate 0 skips");
+    if (run_primary(sec_local, false, 1, false, out))
+        EXPECT(is_red(out), "dynamic secondary local predicate 1 runs");
+    // Inherited primary predicate run/skip/invert and inactive execution.
+    if (run_primary(sec_inherit, true, 1, false, out))
+        EXPECT(is_red(out), "dynamic inherited predicate 1 runs");
+    if (run_primary(sec_inherit, true, 0, false, out))
+        EXPECT(is_clear(out), "dynamic inherited predicate 0 skips");
+    if (run_primary(sec_inherit, true, 0, true, out))
+        EXPECT(is_red(out), "dynamic inherited inverted predicate 0 runs");
+    if (run_primary(sec_inherit, false, 0, false, out))
+        EXPECT(is_red(out),
+               "dynamic conditional-enabled secondary executes outside "
+               "active conditional");
+    // Mismatched enable false and nested local conditional reject loudly.
+    if (run_primary(sec_noinherit, true, 1, false, out))
+        EXPECT(is_clear(out),
+               "dynamic conditional-disabled secondary rejected when active");
+    if (run_primary(sec_nested, true, 1, false, out))
+        EXPECT(is_clear(out),
+               "dynamic nested secondary conditional rejected when active");
+
+    destroy_vertex_buffer(ctx.device, &vb);
+    vkUnmapMemory(ctx.device, pred_mem);
+    vkDestroyBuffer(ctx.device, pred, nullptr);
+    vkFreeMemory(ctx.device, pred_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    destroy_image(ctx.device, &depth);
+    destroy_image(ctx.device, &color);
+    return g_failures == 0;
+}
+
 int main() {
     const char* out = std::getenv("AURORA_VK_DYNAMIC_SECONDARY_OUT");
     if (out && out[0]) g_outdir = out;
     GfxContext ctx;
     if (!ctx.init()) return 1;
     bool ok = test_positive_and_dumps(ctx);
+    if (ok) ok = test_conditional_secondary(ctx);
     if (ok) ok = test_inherited_state_and_render_area(ctx);
     if (ok) ok = test_validation_matrix(ctx);
     if (!ok || g_failures != 0) {
