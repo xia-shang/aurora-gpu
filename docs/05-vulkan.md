@@ -1246,16 +1246,20 @@ Remaining conditional gaps: only the 32-bit EXT predicate form (no future
 inheritance of an active primary region with mismatched fields is rejected.
 
 Bounded core 1D images/views are implemented on host RefBackend and RTL
-SimBackend (`docs/06` §45): `VK_IMAGE_TYPE_1D` linear 4096×1×1 images with
+SimBackend (`docs/06` §45/§58): `VK_IMAGE_TYPE_1D` linear 4096×1×1 images with
 width-halving mips, 1..64 layers and `VK_IMAGE_VIEW_TYPE_1D`/`1D_ARRAY`
 subset views in RGBA8/BGRA8 UNORM/SRGB/UINT/SINT plus R8/R16/D16/D32 shadow
 formats, sampled/transfer usage and single-layer RGBA8/BGRA8/sRGB colour
-attachments. The SPIR-V compiler accepts `OpTypeImage` `1D`/`1DArray`,
-`sampler1D`/`sampler1DArray`, 1D gradients and shadow/integer fetch and maps
-them onto the existing height-1 2D TMU descriptor/TEX/TLD/TEX.GRAD/TXL ABI
-with `V=0` fixed. 1D blit/resolve, storage images, MSAA, depth attachments,
-compressed/numeric/narrow/storage-only formats, cube/2D-array create flags and
-arrayed 1D colour attachments remain loud rejections.
+attachments. 1D and 1D_ARRAY storage images cover the bounded storage format
+matrix (1 mip/1×/1..64 layers, `STORAGE|TRANSFER`, existing 32-byte storage
+descriptor + LDG/STG/ATOM, R32 atomics, layer-offset views) and 1D blits
+cover matching RGBA8/BGRA8 UNORM/sRGB/UINT/SINT with nearest/UNORM-linear
+filtering and array/offset/scale rules. The SPIR-V compiler accepts
+`OpTypeImage` `1D`/`1DArray` sampled and storage `image1D*` operations,
+`sampler1D`/`sampler1DArray`, 1D gradients and shadow/integer fetch. 1D
+resolve/MSAA/depth attachments, mixed 1D/2D blits, mixed storage+sampled or
+colour usage, arrayed 1D colour attachments and unsupported formats remain
+loud rejections.
 
 ### 5.7 Subgroup operations (G5 general-compute increment)
 
