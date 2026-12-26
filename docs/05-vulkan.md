@@ -1391,6 +1391,8 @@ or RTL ABI is added.
 
 **Mirror clamp to edge.** `VK_KHR_sampler_mirror_clamp_to_edge` (spec 3) and core `samplerMirrorClampToEdge` are implemented on host RefBackend and RTL TMU (`docs/06` §61): checks for feature/extension gating and a new descriptor wrap encoding with 48-byte ABI preserved, exact Q16.16 mirror-clamp folding across 2D/array/cube/3D/mips/aniso/compare/integer paths with reserved-combo loud rejects and word-exact host/RTL output.
 
+**External fence/semaphore.** Bounded Vulkan 1.1 `VK_KHR_external_fence*` / `external_semaphore*` OPAQUE_FD support is implemented on host RefBackend and RTL SimBackend (`docs/06` §63): capability queries, export/import info, eventfd-backed FD get/import, duplicate/ownership/temporary-vs-permanent payload semantics, binary/timeline semaphore handling, real CP FENCE signaling on RTL and workspace fork/process interop; SYNC_FD/Win32/dma-buf and malformed/cross-kind handles reject loudly.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
