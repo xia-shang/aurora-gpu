@@ -279,7 +279,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1287 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1288 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -303,7 +303,7 @@ same change.
 | `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
 | `soc-shared-rtl` | `PASS legacy-shared` + `SOC MATRIX SUMMARY PASS rows=1` (8 evidence + 1 output word; SKIP 77 if firmware/SoC artifacts absent or stale) |
 | `gem5-arch-gate` | 32 golden vectors (`0x20`) |
-| `deqp-vk-api` | 613 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
+| `deqp-vk-api` | 692 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
 | `deqp-vk-sim` | 21 tracked sim cases when `DEQP_VK_BIN` and `aurora_sim` exist; SKIP otherwise |
 
 The four legacy tensor/LLM/MMA/cooperative-matrix entries
@@ -398,7 +398,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1287-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1288-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -444,7 +444,7 @@ corresponding RTL rows were `SKIP`s.
 | V2 | SKIP (release gate) | merged default fresh build + contracts and host sweep are recorded in `docs/06` §22 (Python 1,300 / non-legacy 1,271; configured CTest 275/165; host 97 PASS + 4 SKIP + 1 honest CTS FAIL; smoke/G3/L1D/L1I/L2 contracts exact); full 275-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP (release gate) | configured CTest **294 rows / 175 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim\|rtl'` is **111 rows: 107 PASS + 4 SKIP** (stale host expectations fixed by `rcfix`; `cts_deqp_api` now passes the 613-case host subset); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`, and locally exercised with 1.3.9.2: host 613/613 PASS, fast RTL sim 21/21 PASS (`docs/06` §22-§39); full RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
+| V5 | SKIP (release gate) | configured CTest **299 rows / 177 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim\|rtl'` is **111 rows: 107 PASS + 4 SKIP** (stale host expectations fixed by `rcfix`; `cts_deqp_api` now passes the 692-case host subset); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`, and locally exercised with 1.3.9.2: host 692/692 PASS, fast RTL sim 21/21 PASS (`docs/06` §22-§39); full RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
