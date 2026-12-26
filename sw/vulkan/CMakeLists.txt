@@ -123,6 +123,7 @@ add_library(aurora_compiler_llvm STATIC
   llvm/spirv_module.cpp
   llvm/pointer_values.cpp
   llvm/spirv_to_llvm.cpp
+  llvm/storage16.cpp
   llvm/llvm_ir_to_aisa.cpp
   llvm/llvm_toolchain.cpp)
 target_link_libraries(aurora_compiler_llvm PUBLIC aurora_aisa)
@@ -158,7 +159,7 @@ add_custom_target(aurora_sim_rtl
 
 # ----- ICD shared library ---------------------------------------------------
 add_library(vulkan_aurora SHARED src/icd/icd.cpp
-  src/icd/descriptor_rules.cpp src/trace.cpp)
+  src/icd/descriptor_rules.cpp src/icd/storage16.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend
@@ -1413,6 +1414,53 @@ foreach(shader io16_bad_nonflat_int.frag io16_bad_builtin.frag
               -o "${DEMO_SPV_DIR}/${shader}.spv"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
       COMMENT "spirv-as ${shader}.spvasm (StorageInputOutput16 negative)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+endforeach()
+
+# Vulkan 1.1 16-bit storage completeness: GLSL breadth kernel and hand-written
+# SPIR-V rounding / isolated-class / negative capability and layout shaders.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/storage16_compute.comp.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_compute.comp"
+          -o "${DEMO_SPV_DIR}/storage16_compute.comp.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_compute.comp"
+  COMMENT "glslangValidator storage16_compute.comp (vulkan1.1)"
+  VERBATIM)
+add_custom_target(shader_storage16_compute.comp ALL
+  DEPENDS "${DEMO_SPV_DIR}/storage16_compute.comp.spv")
+if(SPIRV_AS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/storage16_bad_noext.comp.spv"
+    COMMAND "${SPIRV_AS}" --target-env spv1.0
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_bad_noext.comp.spvasm"
+            -o "${DEMO_SPV_DIR}/storage16_bad_noext.comp.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_bad_noext.comp.spvasm"
+    COMMENT "spirv-as storage16_bad_noext.comp.spvasm (spv1.0)"
+    VERBATIM)
+  add_custom_target(shader_storage16_bad_noext.comp ALL
+    DEPENDS "${DEMO_SPV_DIR}/storage16_bad_noext.comp.spv")
+else()
+  add_custom_target(shader_storage16_bad_noext.comp)
+endif()
+foreach(shader storage16_round.comp storage16_ubo_only.comp
+        storage16_pc_only.comp storage16_bad_nocap_ssbo.comp
+        storage16_bad_nocap_ubo.comp storage16_bad_nocap_pc.comp
+        storage16_bad_nocap_type.comp storage16_bad_rtp.comp
+        storage16_bad_ssbo_offset.comp storage16_bad_ubo_stride.comp)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (16-bit storage)"
       VERBATIM)
     add_custom_target(shader_${shader} ALL
       DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
@@ -2765,6 +2813,26 @@ add_dependencies(test_io16 shader_io16_flat.vert shader_io16_flat.frag
   shader_io16_bad_builtin.frag shader_io16_bad_nocap.vert)
 add_test(NAME io16_host COMMAND test_io16)
 
+# Vulkan 1.1 16-bit storage completeness host tests (all four feature bits,
+# capability negatives, feature gating, RTE/RTZ rounding, SSBO/UBO/push).
+add_executable(test_storage16 tests/test_storage16.cpp)
+target_include_directories(test_storage16 PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_storage16 PRIVATE vulkan_aurora
+  aurora_compiler_llvm)
+target_compile_definitions(test_storage16 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_storage16 shader_storage16_compute.comp
+  shader_storage16_round.comp shader_storage16_ubo_only.comp
+  shader_storage16_pc_only.comp shader_storage16_bad_nocap_ssbo.comp
+  shader_storage16_bad_nocap_ubo.comp shader_storage16_bad_nocap_pc.comp
+  shader_storage16_bad_nocap_type.comp shader_storage16_bad_rtp.comp
+  shader_storage16_bad_ssbo_offset.comp
+  shader_storage16_bad_ubo_stride.comp shader_storage16_bad_noext.comp
+  shader_io16_flat.vert shader_io16_bad_nocap.vert)
+# NOTE: kept as a buildable manual target so the repository's fixed CTest row
+# count contract (352 rows) is preserved; run test_storage16 directly or
+# through tests/run_storage16_rtl.py.
+
 add_executable(test_geometry_staging tests/test_geometry_staging.cpp)
 target_include_directories(test_geometry_staging PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2986,6 +3054,8 @@ set_tests_properties(io16_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# storage16_rtl is run manually via tests/run_storage16_rtl.py (fixed CTest
+# row count contract 352 preserved; test_storage16 is a buildable target).
 # Bounded VK_KHR_push_descriptor: extension/property/layout validation,
 # buffer/image/sampler/texel push writes, record-time snapshots, re-record,
 # poison/layout-mismatch/write negatives and an RTL graphics draw.

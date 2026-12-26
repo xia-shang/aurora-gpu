@@ -1,0 +1,25 @@
+; Negative: 16-bit type in StorageBuffer without StorageBuffer16BitAccess.
+               OpCapability Shader
+               OpCapability Float16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %In BufferBlock
+               OpDecorate %inb DescriptorSet 0
+               OpDecorate %inb Binding 0
+               OpMemberDecorate %In 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+         %In = OpTypeStruct %half
+    %ptr_in  = OpTypePointer Uniform %In
+    %ptr_half = OpTypePointer Uniform %half
+        %int  = OpTypeInt 32 1
+        %int0 = OpConstant %int 0
+        %inb = OpVariable %ptr_in Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+      %hptr = OpAccessChain %ptr_half %inb %int0
+         %h = OpLoad %half %hptr
+               OpReturn
+               OpFunctionEnd

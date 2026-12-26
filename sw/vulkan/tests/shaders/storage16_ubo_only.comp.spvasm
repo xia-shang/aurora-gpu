@@ -1,0 +1,48 @@
+; Vulkan 1.1 16-bit storage: Uniform Block (StorageUniform16 capability only).
+               OpCapability Shader
+               OpCapability StorageUniform16
+               OpExtension "SPV_KHR_16bit_storage"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %UBO Block
+               OpMemberDecorate %UBO 0 Offset 0
+               OpDecorate %ubo DescriptorSet 0
+               OpDecorate %ubo Binding 0
+               OpDecorate %Out BufferBlock
+               OpDecorate %outb DescriptorSet 0
+               OpDecorate %outb Binding 1
+               OpDecorate %f32arr ArrayStride 4
+               OpMemberDecorate %Out 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %f32  = OpTypeFloat 32
+       %half = OpTypeFloat 16
+      %v3u32 = OpTypeVector %uint 3
+        %int0 = OpConstant %int 0
+       %c32   = OpConstant %int 32
+  %f32arr = OpTypeArray %f32 %c32
+        %UBO = OpTypeStruct %half
+        %Out = OpTypeStruct %f32arr
+    %ptr_ubo = OpTypePointer Uniform %UBO
+    %ptr_out = OpTypePointer Uniform %Out
+    %ptr_half = OpTypePointer Uniform %half
+       %ptr_f32 = OpTypePointer Uniform %f32
+    %ptr_gid = OpTypePointer Input %v3u32
+        %gid = OpVariable %ptr_gid Input
+        %ubo = OpVariable %ptr_ubo Uniform
+       %outb = OpVariable %ptr_out Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+      %idval = OpLoad %v3u32 %gid
+          %x = OpCompositeExtract %uint %idval 0
+      %hptr = OpAccessChain %ptr_half %ubo %int0
+         %h = OpLoad %half %hptr
+         %f = OpFConvert %f32 %h
+      %optr = OpAccessChain %ptr_f32 %outb %int0 %x
+               OpStore %optr %f
+               OpReturn
+               OpFunctionEnd

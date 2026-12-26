@@ -35,6 +35,13 @@ struct FrontendResult {
     // gating).  variable_pointers implies variable_pointers_storage_buffer.
     bool uses_variable_pointers_storage_buffer = false;
     bool uses_variable_pointers = false;
+    // Vulkan 1.1 16-bit storage / scalar-type feature requirements.
+    bool uses_storage_buffer_16bit_access = false;
+    bool uses_uniform_and_storage_buffer_16bit_access = false;
+    bool uses_storage_push_constant_16 = false;
+    bool uses_storage_input_output_16 = false;
+    bool uses_int16_capability = false;
+    bool uses_float16_capability = false;
 };
 
 // SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.

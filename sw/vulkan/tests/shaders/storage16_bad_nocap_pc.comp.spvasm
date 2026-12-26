@@ -1,0 +1,23 @@
+; Negative: 16-bit type in PushConstant without StoragePushConstant16.
+               OpCapability Shader
+               OpCapability Float16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %PC Block
+               OpMemberDecorate %PC 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+         %PC = OpTypeStruct %half
+     %ptr_pc = OpTypePointer PushConstant %PC
+   %ptr_half = OpTypePointer PushConstant %half
+        %int  = OpTypeInt 32 1
+        %int0 = OpConstant %int 0
+         %pc = OpVariable %ptr_pc PushConstant
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+      %hptr = OpAccessChain %ptr_half %pc %int0
+         %h = OpLoad %half %hptr
+               OpReturn
+               OpFunctionEnd

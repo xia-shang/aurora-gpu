@@ -1,0 +1,55 @@
+; Vulkan 1.1 16-bit storage: FPRoundingMode RTE and RTZ on OpFConvert.
+; Declares only StorageBuffer16BitAccess (no Int16/Float16): storage
+; conversion is executable without shaderFloat16/shaderInt16.
+               OpCapability Shader
+               OpCapability StorageUniformBufferBlock16
+               OpExtension "SPV_KHR_16bit_storage"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gid
+               OpExecutionMode %main LocalSize 32 1 1
+               OpDecorate %gid BuiltIn GlobalInvocationId
+               OpDecorate %In BufferBlock
+               OpDecorate %inb DescriptorSet 0
+               OpDecorate %inb Binding 0
+               OpDecorate %Out BufferBlock
+               OpDecorate %outb DescriptorSet 0
+               OpDecorate %outb Binding 1
+               OpDecorate %f32arr ArrayStride 4
+               OpDecorate %halfarr ArrayStride 2
+               OpMemberDecorate %In 0 Offset 0
+               OpMemberDecorate %Out 0 Offset 0
+               OpMemberDecorate %Out 1 Offset 64
+               OpDecorate %val_rte FPRoundingMode RTP
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+       %f32  = OpTypeFloat 32
+       %half = OpTypeFloat 16
+      %v3u32 = OpTypeVector %uint 3
+        %int0 = OpConstant %int 0
+        %int1 = OpConstant %int 1
+       %c32   = OpConstant %int 32
+  %f32arr = OpTypeArray %f32 %c32
+  %halfarr = OpTypeArray %half %c32
+         %In = OpTypeStruct %f32arr
+        %Out = OpTypeStruct %halfarr %halfarr
+    %ptr_in = OpTypePointer Uniform %In
+   %ptr_out = OpTypePointer Uniform %Out
+       %ptr_f32 = OpTypePointer Uniform %f32
+       %ptr_half = OpTypePointer Uniform %half
+    %ptr_gid = OpTypePointer Input %v3u32
+        %gid = OpVariable %ptr_gid Input
+        %inb = OpVariable %ptr_in Uniform
+       %outb = OpVariable %ptr_out Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+      %idval = OpLoad %v3u32 %gid
+          %x = OpCompositeExtract %uint %idval 0
+      %inptr = OpAccessChain %ptr_f32 %inb %int0 %x
+         %fv = OpLoad %f32 %inptr
+    %val_rte = OpFConvert %half %fv
+     %optr_rte = OpAccessChain %ptr_half %outb %int0 %x
+               OpStore %optr_rte %val_rte
+               OpReturn
+               OpFunctionEnd

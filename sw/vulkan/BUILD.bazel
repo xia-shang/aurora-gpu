@@ -46,6 +46,8 @@ cc_library(
         "llvm/llvm_ir_to_aisa.cpp",
         "llvm/pointer_values.cpp",
         "llvm/spirv_to_llvm.cpp",
+        "llvm/storage16.cpp",
+        "llvm/storage16.hpp",
         "llvm/llvm_toolchain.cpp",
     ],
     hdrs = [
@@ -68,6 +70,8 @@ cc_library(
     name = "icd",
     srcs = [
         "src/icd/icd.cpp",
+        "src/icd/storage16.cpp",
+        "src/icd/storage16.hpp",
         "src/trace.cpp",
     ],
     hdrs = [

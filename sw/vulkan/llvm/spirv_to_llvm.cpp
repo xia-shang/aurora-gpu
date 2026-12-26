@@ -35,6 +35,7 @@
 #include "llvm_backend.hpp"
 #include "spirv_module.hpp"
 #include "pointer_values.hpp"
+#include "storage16.hpp"
 
 namespace aurora {
 namespace llvm_backend {
@@ -334,6 +335,7 @@ enum SpvDecoration : uint32_t {
     DecDescriptorSet = 34,
     DecOffset = 35,
     DecNoContraction = 42,
+    DecFPRoundingMode = 39,
     DecInputAttachmentIndex = 43,
     DecNoSignedWrap = 4469,
     DecNoUnsignedWrap = 4470,
@@ -553,6 +555,9 @@ struct Decoration {
     // MatrixStride on a pointer/array element type (rare but legal).
     bool has_matrix_stride = false;
     uint32_t matrix_stride = 0;
+    // FPRoundingMode decoration on an OpFConvert result (0 RTE, 1 RTZ).
+    bool has_fp_rounding = false;
+    uint32_t fp_rounding = 0;
 };
 
 struct Variable {
@@ -722,6 +727,16 @@ struct Ptr {
     // call is emitted lazily at first use so many vertex inputs/outputs do
     // not keep an address pair live across the whole shader.
     uint32_t stage_base = 0;
+    // Dynamic index terms into PushConstant memory.  AISA LDC has only an
+    // immediate offset, so OpLoad expands a bounded set of candidate constant
+    // offsets and selects with the runtime index(es).  Multiple terms (nested
+    // dynamic arrays) are combined as a cartesian selection.
+    struct PushDynTerm {
+        std::string index;
+        uint32_t stride = 0;
+        uint32_t count = 0;
+    };
+    std::vector<PushDynTerm> push_dyn;
     // G6.2d: fragment input location when this pointer addresses a varying
     // (not a builtin). -1 for everything else.
     int32_t location = -1;
@@ -869,6 +884,14 @@ public:
         r.uses_bda = uses_bda_;
         r.uses_variable_pointers_storage_buffer = uses_vp_sb_;
         r.uses_variable_pointers = uses_vp_;
+        r.uses_storage_buffer_16bit_access =
+            storage16_.uses_storage_buffer;
+        r.uses_uniform_and_storage_buffer_16bit_access =
+            storage16_.uses_uniform_storage;
+        r.uses_storage_push_constant_16 = storage16_.uses_push_constant;
+        r.uses_storage_input_output_16 = storage16_.uses_input_output;
+        r.uses_int16_capability = storage16_.int16_cap;
+        r.uses_float16_capability = storage16_.float16_cap;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -944,6 +967,7 @@ private:
     // ----- parsing ---------------------------------------------------------
     bool parse(std::string* error) {
         if (!env_.init(bytes_, size_, error)) return false;
+        spv_version_ = env_.version();
         size_t i = 5;
         while (i < nwords_) {
             const uint32_t w = words_[i];
@@ -1030,8 +1054,7 @@ private:
                     uses_logical_pointer_values_ = true;
                     return true;
                 }
-                if (a[0] == 4436)
-                    storage_input_output_16_capability_ = true;
+                storage16_.handle_capability(a[0]);
                 return true;
             }
             case OpMemoryModel:
@@ -1199,8 +1222,11 @@ private:
                 return true;
             }
             case OpExtension: {
+                if (a.empty()) return fail(error, "malformed OpExtension");
                 size_t pos = 0;
                 const std::string ext = decode_string(a, &pos);
+                if (ext == "SPV_KHR_16bit_storage")
+                    has_16bit_storage_extension_ = true;
                 return env_.add_extension(ext, error);
             }
             case OpMemberName:
@@ -2009,6 +2035,21 @@ private:
                 if (!need_operand("InputAttachmentIndex")) return false;
                 d.has_input_attachment_index = true;
                 d.input_attachment_index = a[2];
+                break;
+            case DecFPRoundingMode:
+                if (a.size() < 3)
+                    return fail(error, "malformed FPRoundingMode decoration");
+                if (d.has_fp_rounding)
+                    return fail(error,
+                                "duplicate FPRoundingMode decoration on "
+                                "SPIR-V id " + std::to_string(target));
+                if (a[2] != 0 && a[2] != 1)
+                    return fail(error,
+                                "FPRoundingMode " + std::to_string(a[2]) +
+                                    " is not supported (Vulkan allows only "
+                                    "RTE (0) and RTZ (1) for shader modules)");
+                d.has_fp_rounding = true;
+                d.fp_rounding = a[2];
                 break;
             default:
                 if (!known_benign_decoration(dec))
@@ -3323,6 +3364,79 @@ private:
                     v.storage = StorageStorageBuffer;
             }
         }
+        // Vulkan 1.1 16-bit storage: validate SPIR-V 16-bit type/capability
+        // requirements and record the device features each storage class
+        // requires.  Type declarations need Int16/Float16 or at least one of
+        // the four 16-bit storage capabilities; every variable containing a
+        // 16-bit scalar must use a storage class allowed by the declared
+        // capability (and, later, by the device's enabled features).
+        if (storage16_.any_16bit_storage_cap() &&
+            !has_16bit_storage_extension_ &&
+            (spv_version_ & 0x00FFFFFFu) < 0x00010300u) {
+            return fail(error,
+                        "SPIR-V 16-bit storage capabilities require "
+                        "OpExtension \"SPV_KHR_16bit_storage\" before "
+                        "SPIR-V 1.3");
+        }
+        for (const auto& kv : types_) {
+            const Type& t = kv.second;
+            if (t.width != 16) continue;
+            if (t.kind == Type::Int &&
+                !storage16_.allow_int16_type(error))
+                return false;
+            if (t.kind == Type::Float &&
+                !storage16_.allow_float16_type(error))
+                return false;
+        }
+        for (const auto& kv : variables_) {
+            const Variable& v = kv.second;
+            const Type* vt = type_of(v.type);
+            if (!vt || vt->kind != Type::Pointer) continue;
+            const bool has_i16 =
+                type_contains_16bit_kind(vt->elem, true, false);
+            const bool has_f16 =
+                type_contains_16bit_kind(vt->elem, false, true);
+            if (!storage16_.validate_variable_storage(
+                    v.storage, has_i16, has_f16, kv.first, error))
+                return false;
+        }
+        for (const Function& f : functions_) {
+            for (const auto& kv : f.vars) {
+                const Variable& v = kv.second;
+                const Type* vt = type_of(v.type);
+                if (!vt || vt->kind != Type::Pointer) continue;
+                const bool has_i16 =
+                    type_contains_16bit_kind(vt->elem, true, false);
+                const bool has_f16 =
+                    type_contains_16bit_kind(vt->elem, false, true);
+                if (!storage16_.validate_variable_storage(
+                        StorageFunction, has_i16, has_f16, kv.first, error))
+                    return false;
+            }
+        }
+        {
+            std::set<uint32_t> fconvert_results;
+            for (const Function& f : functions_)
+                for (const Block& b : f.blocks)
+                    for (const Insn& ins : b.insns)
+                        if (ins.op == OpFConvert && ins.args.size() >= 2)
+                            fconvert_results.insert(ins.args[1]);
+            for (const auto& kv : decorations_) {
+                if (!kv.second.has_fp_rounding) continue;
+                if (!storage16_.any_16bit_storage_cap())
+                    return fail(
+                        error,
+                        "FPRoundingMode decoration requires one of the SPIR-V "
+                        "16-bit storage capabilities (StorageBuffer16BitAccess, "
+                        "UniformAndStorageBuffer16BitAccess, "
+                        "StoragePushConstant16 or StorageInputOutput16)");
+                if (!fconvert_results.count(kv.first))
+                    return fail(error,
+                                "FPRoundingMode decoration can be applied only "
+                                "to the result of an OpFConvert instruction "
+                                "(id " + std::to_string(kv.first) + ")");
+            }
+        }
         if (!validate_variable_pointers(error)) return false;
         shared_priv_ids_.clear();
         for (const auto& kv : variables_) {
@@ -4449,29 +4563,65 @@ private:
         return true;
     }
 
-    // Recursively detect 16-bit scalar components in a type.  Used to reject
-    // 16-bit builtins, matrices, arrays and output-block members loudly.
-    bool type_contains_16bit(uint32_t type_id, int depth = 0) const {
+    // Recursively detect 16-bit scalar components in a type.  `want_int` and
+    // `want_float` select integer/float components; the combined helper is
+    // used to reject 16-bit builtins, matrices, arrays and output-block
+    // members loudly in the bounded StorageInputOutput16 graphics subset.
+    bool type_contains_16bit_kind(uint32_t type_id, bool want_int,
+                                  bool want_float,
+                                  int depth = 0) const {
         if (depth > 8) return false;
         const Type* t = type_of(type_id);
         if (!t) return false;
         switch (t->kind) {
             case Type::Int:
+                return want_int && t->width == 16;
             case Type::Float:
-                return t->width == 16;
+                return want_float && t->width == 16;
             case Type::Vector:
             case Type::Matrix:
-                return type_contains_16bit(t->elem, depth + 1);
+                return type_contains_16bit_kind(t->elem, want_int, want_float,
+                                                depth + 1);
             case Type::Array:
             case Type::RuntimeArray:
-                return type_contains_16bit(t->elem, depth + 1);
+                return type_contains_16bit_kind(t->elem, want_int, want_float,
+                                                depth + 1);
             case Type::Struct:
                 for (uint32_t m : t->members)
-                    if (type_contains_16bit(m, depth + 1)) return true;
+                    if (type_contains_16bit_kind(m, want_int, want_float,
+                                                 depth + 1))
+                        return true;
                 return false;
             default:
                 return false;
         }
+    }
+    bool type_contains_16bit(uint32_t type_id, int depth = 0) const {
+        return type_contains_16bit_kind(type_id, true, true, depth);
+    }
+
+    // Full arithmetic on 16-bit values requires the Int16/Float16
+    // capabilities; the 16-bit storage capabilities without those only allow
+    // memory interface loads/stores and width-only conversions.
+    bool require_full_16bit_cap(uint32_t type_id, const char* what,
+                                std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t) return true;
+        if (t->kind == Type::Vector || t->kind == Type::Matrix)
+            return require_full_16bit_cap(t->elem, what, error);
+        if (t->kind == Type::Int && t->width == 16 &&
+            !storage16_.int16_cap) {
+            return fail(error, std::string(what) +
+                                   " on 16-bit integers requires the Int16 "
+                                   "capability");
+        }
+        if (t->kind == Type::Float && t->width == 16 &&
+            !storage16_.float16_cap) {
+            return fail(error, std::string(what) +
+                                   " on 16-bit floats requires the Float16 "
+                                   "capability");
+        }
+        return true;
     }
 
     // Parse a location-decorated graphics varying type.  The 32-bit scalar
@@ -4544,7 +4694,7 @@ private:
         }
         if (is16 && !allow16)
             return fail(error, what + " '" + label + "' " + reject16_msg);
-        if (is16 && !storage_input_output_16_capability_)
+        if (is16 && !storage16_.input_output_cap)
             return fail(error, what + " '" + label +
                                    "' uses 16-bit components but the module "
                                    "does not declare the SPIR-V "
@@ -5354,7 +5504,11 @@ private:
             uses_helper_state_ ? (entry ? "%helper_state"
                                         : "%helper_state_arg")
                                : "";
+        const std::streampos params_begin = os_.tellp();
         if (!bind_parameters(f, param_tys, error)) return false;
+        const bool header_code = os_.tellp() != params_begin;
+        if (header_code && !f.blocks.empty())
+            os_ << "  br label %bb" << f.blocks.front().id << "\n";
         const bool zero_wg = entry && workgroup_zero_init_;
         bool first = true;
         if (entry && graphics_) {
@@ -5554,6 +5708,7 @@ private:
                  "declare void @aurora.cache_policy(i32)",
                  "declare float @aurora.f16_to_f32(i16)",
                  "declare i16 @aurora.f32_to_f16(float)",
+                 "declare i16 @aurora.f32_to_f16_rtz(float)",
                  "declare i32 @aurora.dot_i8(i32, i32)",
                  "declare i32 @aurora.dot_u8(i32, i32)",
                  "declare i32 @aurora.dot_i8_sat(i32, i32, i32)",
@@ -7002,6 +7157,29 @@ private:
         return true;
     }
 
+    bool push_dynamic_term(Ptr* p, uint32_t index_id, uint32_t stride,
+                           uint32_t count, std::string* error) {
+        if (count == 0 || stride == 0)
+            return fail(error,
+                        "dynamic push-constant indexing has an unknown "
+                        "element count/stride");
+        Emitted idx;
+        if (!operand(index_id, &idx, error)) return false;
+        if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
+            return fail(error,
+                        "dynamic push-constant index must be a 32/64-bit "
+                        "integer");
+        Ptr::PushDynTerm term;
+        term.index =
+            idx.ty == "i64"
+                ? tmp_expr("trunc i64 " + idx.text + " to i32")
+                : idx.text;
+        term.stride = stride;
+        term.count = count;
+        p->push_dyn.push_back(term);
+        return true;
+    }
+
     // Allocate the scalar LLVM slots backing a Function/Private pointer
     // storage variable whose pointee is a bounded variable-pointer type.
     bool setup_pointer_var(const Type* pv, const std::string& base,
@@ -8102,7 +8280,11 @@ private:
                 uint32_t idx = 0;
                 if (constant_u32(idx_id, &idx))
                     p.const_offset += static_cast<int64_t>(idx) * stride;
-                else {
+                else if (p.space == Ptr::Space::Push) {
+                    if (!push_dynamic_term(&p, idx_id, stride, cur->count,
+                                           error))
+                        return false;
+                } else {
                     if ((stride % 16) != 0) p.aligned16 = false;
                     if (!append_dynamic_index(&p, idx_id, stride, error))
                         return false;
@@ -8148,9 +8330,14 @@ private:
                         return fail(error,
                                     "dynamic matrix column indexing of a "
                                     "function variable is not supported");
-                    if (!append_dynamic_index(&p, idx_id, column_stride,
-                                              error))
+                    if (p.space == Ptr::Space::Push) {
+                        if (!push_dynamic_term(&p, idx_id, column_stride,
+                                               cur->count, error))
+                            return false;
+                    } else if (!append_dynamic_index(&p, idx_id, column_stride,
+                                                     error)) {
                         return false;
+                    }
                 } else {
                     if (idx >= cur->count)
                         return fail(error, "matrix column out of range");
@@ -8197,8 +8384,7 @@ private:
                         p.cur_type = cur->elem;
                         continue;
                     }
-                    if (p.space == Ptr::Space::Push ||
-                        p.space == Ptr::Space::InputBuiltin ||
+                    if (p.space == Ptr::Space::InputBuiltin ||
                         p.space == Ptr::Space::Coop ||
                         p.space == Ptr::Space::SampledImage ||
                         p.space == Ptr::Space::StorageImage)
@@ -8212,9 +8398,16 @@ private:
                     if (comp_stride == 0)
                         return fail(error,
                                     "vector component type has unknown size");
-                    if ((comp_stride % 16) != 0) p.aligned16 = false;
-                    if (!append_dynamic_index(&p, idx_id, comp_stride, error))
-                        return false;
+                    if (p.space == Ptr::Space::Push) {
+                        if (!push_dynamic_term(&p, idx_id, comp_stride,
+                                               cur->count, error))
+                            return false;
+                    } else {
+                        if ((comp_stride % 16) != 0) p.aligned16 = false;
+                        if (!append_dynamic_index(&p, idx_id, comp_stride,
+                                                  error))
+                            return false;
+                    }
                     p.cur_type = cur->elem;
                     p.matrix_row_major = false;
                     p.pending_matrix_layout = false;
@@ -9782,35 +9975,64 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::Push) {
-            if (rt->kind == Type::Matrix) {
+            if (p.push_dyn.empty()) {
                 Emitted e;
-                if (!load_matrix(p, result_type, &e, error)) return false;
+                if (!load_push_value(p, result_type, p.const_offset, &e,
+                                     error))
+                    return false;
                 values_[result_id] = e;
                 return true;
             }
-            if (rt->kind == Type::Vector) {
-                Emitted v;
-                v.ty = llvm_scalar(*type_of(rt->elem));
-                const int64_t stride =
-                    static_cast<int64_t>(size_bytes(rt->elem));
-                if (stride <= 0)
-                    return fail(error, "push-constant vector element has an "
-                                       "unknown size");
-                for (uint32_t c = 0; c < rt->count; ++c) {
-                    Emitted ce;
-                    if (!load_push_scalar(rt->elem,
-                                          p.const_offset + stride * c, &ce,
-                                          error))
-                        return false;
-                    v.comps.push_back(ce);
-                }
-                values_[result_id] = v;
-                return true;
+            // AISA LDC has only an immediate offset.  Expand the bounded
+            // cartesian product of dynamic index terms into constant-offset
+            // loads and select the result with the runtime index(es).
+            size_t combos = 1;
+            for (const Ptr::PushDynTerm& term : p.push_dyn) {
+                if (term.count == 0 || term.count > 4096 ||
+                    combos > 4096 / term.count)
+                    return fail(error,
+                                "dynamic push-constant index expansion "
+                                "exceeds 4096 candidates");
+                combos *= term.count;
             }
-            Emitted e;
-            if (!load_push_scalar(result_type, p.const_offset, &e, error))
-                return false;
-            values_[result_id] = e;
+            Emitted acc;
+            bool have_acc = false;
+            for (size_t linear = 0; linear < combos; ++linear) {
+                size_t rem = linear;
+                int64_t extra = 0;
+                std::string cond;
+                bool baseline = true;
+                for (const Ptr::PushDynTerm& term : p.push_dyn) {
+                    const uint32_t k =
+                        static_cast<uint32_t>(rem % term.count);
+                    rem /= term.count;
+                    extra += static_cast<int64_t>(k) * term.stride;
+                    if (k != 0) baseline = false;
+                    const std::string eq = tmp_expr(
+                        "icmp eq i32 " + term.index + ", " +
+                        std::to_string(k));
+                    cond = cond.empty()
+                               ? eq
+                               : tmp_expr("and i1 " + cond + ", " + eq);
+                }
+                Emitted cand;
+                if (!load_push_value(p, result_type,
+                                     p.const_offset + extra, &cand, error))
+                    return false;
+                if (baseline) {
+                    acc = cand;
+                    have_acc = true;
+                } else {
+                    Emitted sel;
+                    if (!select_emitted_value(cond, cand, acc, &sel, error))
+                        return false;
+                    acc = sel;
+                }
+            }
+            if (!have_acc)
+                return fail(error,
+                            "dynamic push-constant load produced no values");
+            values_[result_id] = acc;
             return true;
         }
         if (p.space == Ptr::Space::InlineUniform) {
@@ -10339,6 +10561,83 @@ private:
         }
         return fail(error, "push constants must be 8/16/32/64-bit int or "
                            "16/32-bit float members");
+    }
+
+    bool select_emitted_value(const std::string& cond, const Emitted& a,
+                              const Emitted& b, Emitted* out,
+                              std::string* error) {
+        if (a.ty != b.ty || a.matrix != b.matrix ||
+            a.is_vector() != b.is_vector())
+            return fail(error,
+                        "push-constant dynamic select type mismatch");
+        if (a.is_matrix() || a.is_vector()) {
+            if (a.comps.size() != b.comps.size() || a.rows != b.rows)
+                return fail(error,
+                            "push-constant dynamic select shape mismatch");
+            Emitted r = b;
+            r.comps.clear();
+            r.uniform = a.uniform && b.uniform;
+            for (size_t k = 0; k < b.comps.size(); ++k) {
+                Emitted ce;
+                if (!select_emitted_value(cond, a.comp(k), b.comp(k), &ce,
+                                          error))
+                    return false;
+                r.comps.push_back(ce);
+            }
+            *out = r;
+            return true;
+        }
+        Emitted r = b;
+        r.uniform = a.uniform && b.uniform;
+        r.text = tmp_expr("select i1 " + cond + ", " + a.ty + " " + a.text +
+                          ", " + b.ty + " " + b.text);
+        *out = r;
+        return true;
+    }
+
+    // Load a scalar/vector/matrix from a PushConstant pointer at a constant
+    // byte offset.  Used both by direct loads and by the bounded expansion of
+    // dynamically indexed push constants (AISA LDC offsets are immediate).
+    bool load_push_value(const Ptr& p, uint32_t type_id, int64_t offset,
+                         Emitted* out, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "push constant has an unknown type");
+        if (t->kind == Type::Matrix) {
+            Ptr q = p;
+            q.const_offset = offset;
+            return load_matrix(q, type_id, out, error);
+        }
+        if (t->kind == Type::Vector) {
+            const Type* et = type_of(t->elem);
+            if (!et)
+                return fail(error,
+                            "push-constant vector element has an unknown "
+                            "type");
+            Emitted v;
+            v.ty = llvm_scalar(*et);
+            v.uniform = true;
+            const uint32_t comp_stride =
+                (p.matrix_row_major && p.matrix_stride != 0)
+                    ? p.matrix_stride
+                    : size_bytes(t->elem);
+            if (comp_stride == 0)
+                return fail(error,
+                            "push-constant vector element has an unknown "
+                            "size");
+            for (uint32_t c = 0; c < t->count; ++c) {
+                Emitted ce;
+                if (!load_push_scalar(t->elem,
+                                      offset + static_cast<int64_t>(c) *
+                                                   comp_stride,
+                                      &ce, error))
+                    return false;
+                v.comps.push_back(ce);
+                v.uniform = v.uniform && ce.uniform;
+            }
+            *out = v;
+            return true;
+        }
+        return load_push_scalar(type_id, offset, out, error);
     }
 
     // Load a scalar from a Vulkan inline uniform block's constant-bank data.
@@ -12102,6 +12401,8 @@ private:
                        const Emitted& b, Emitted* out, std::string* error) {
         const Type* t = type_of(type_id);
         if (!t) return fail(error, "binary result has an unknown type");
+        if (!require_full_16bit_cap(type_id, "binary operation", error))
+            return false;
         if (t->kind == Type::Bool)
             return fail(error, "logical operations on bool values are not "
                                "supported (compare and branch instead)");
@@ -12411,6 +12712,11 @@ private:
         }
         auto scalar_compare = [&](const Emitted& ca, const Emitted& cb,
                                   Emitted* out) -> bool {
+            if (is_float && (ca.ty == "i16" || cb.ty == "i16") &&
+                !storage16_.float16_cap)
+                return fail(error,
+                            "comparison on 16-bit floats requires the Float16 "
+                            "capability");
             if (ca.ty == "i64" || cb.ty == "i64") {
                 if (ca.ty != "i64" || cb.ty != "i64" || is_float)
                     return fail(error,
@@ -12484,6 +12790,10 @@ private:
         if (!rt) return fail(error, "OpIsNan/OpIsInf has an unknown type");
         Emitted v;
         if (!operand(ins.args[2], &v, error)) return false;
+        if ((v.ty == "i16" || (v.is_vector() && v.comp(0).ty == "i16")) &&
+            !storage16_.float16_cap)
+            return fail(error, "16-bit float classification requires the "
+                               "Float16 capability");
         auto scalar = [&](const Emitted& in, Emitted* out) -> bool {
             if (in.ty != "float" && in.ty != "i16")
                 return fail(error, "OpIsNan/OpIsInf needs 32-bit float "
@@ -12557,6 +12867,8 @@ private:
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "select has an unknown type");
+        if (!require_full_16bit_cap(result_type, "OpSelect", error))
+            return false;
         if (!operand(ins.args[2], &c, error)) return false;
         Emitted out;
         if (rt->kind == Type::Pointer) {
@@ -12677,12 +12989,10 @@ private:
                        Emitted* out, std::string* error) {
         if (c.ty != "i1") return fail(error, "select condition must be i1");
         if (a.ty == "i16" && b.ty == "i16") {
-            const std::string fa = f16_to_f32_value(a.text);
-            const std::string fb = f16_to_f32_value(b.text);
-            const std::string r = tmp_expr("select i1 " + c.text +
-                                           ", float " + fa + ", float " + fb);
+            // Raw binary16 bits: select preserves the exact encoding.
             out->ty = "i16";
-            out->text = f32_to_f16_value(r);
+            out->text = tmp_expr("select i1 " + c.text +
+                                 ", i16 " + a.text + ", i16 " + b.text);
             return true;
         }
         Emitted e;
@@ -12701,12 +13011,17 @@ private:
         if (!operand(ins.args[2], &a, error)) return false;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "conversion result has an unknown type");
+        bool round_to_zero = false;
+        auto rdit = decorations_.find(result_id);
+        if (rdit != decorations_.end() && rdit->second.has_fp_rounding)
+            round_to_zero = rdit->second.fp_rounding != 0;
         if (rt->kind == Type::Vector) {
             Emitted out;
             out.ty = llvm_scalar(*type_of(rt->elem));
             for (uint32_t k = 0; k < rt->count; ++k) {
                 Emitted ce;
-                if (!convert_scalar(ins.op, rt->elem, a.comp(k), &ce, error))
+                if (!convert_scalar(ins.op, rt->elem, a.comp(k),
+                                    round_to_zero, &ce, error))
                     return false;
                 out.comps.push_back(ce);
             }
@@ -12716,7 +13031,9 @@ private:
         if (rt->kind == Type::Coop)
             return fail(error, "cannot convert to a cooperative matrix type");
         Emitted out;
-        if (!convert_scalar(ins.op, result_type, a, &out, error)) return false;
+        if (!convert_scalar(ins.op, result_type, a, round_to_zero, &out,
+                            error))
+            return false;
         values_[result_id] = out;
         return true;
     }
@@ -12899,12 +13216,17 @@ private:
     }
 
     bool convert_scalar(uint16_t op, uint32_t type_id, const Emitted& a,
-                        Emitted* out, std::string* error) {
+                        bool round_to_zero, Emitted* out,
+                        std::string* error) {
         const Type* t = type_of(type_id);
         if (!t) return fail(error, "conversion result has an unknown type");
         if (a.ty == "double" || (t->kind == Type::Float && t->width == 64))
             return fail(error, "64-bit floating point (Float64) is not "
                                "supported by the Aurora shader subset");
+        if (op == OpSNegate || op == OpFNegate) {
+            if (!require_full_16bit_cap(type_id, "unary negation", error))
+                return false;
+        }
         out->uniform = a.uniform;
         switch (op) {
             case OpBitcast: {
@@ -12913,6 +13235,39 @@ private:
                     return fail(error, "64-bit floating point (Float64) is "
                                        "not supported by the Aurora shader "
                                        "subset");
+                // 16-bit bitcasts: integer SSA values are promoted to i32
+                // (signedness normalized), float16 is carried as raw i16.
+                if (t->kind == Type::Float && t->width == 16) {
+                    if (a.ty == "i16") {
+                        out->ty = "i16";
+                        out->text = tmp_expr("add i16 " + a.text + ", 0");
+                        return true;
+                    }
+                    if (a.ty == "i32") {
+                        out->ty = "i16";
+                        out->text = tmp_expr("trunc i32 " + a.text +
+                                             " to i16");
+                        return true;
+                    }
+                    return fail(error,
+                                "OpBitcast to a 16-bit float requires a "
+                                "16-bit integer or 16-bit float operand");
+                }
+                if (t->kind == Type::Int && t->width == 16) {
+                    if (a.ty != "i16" && a.ty != "i32")
+                        return fail(error,
+                                    "OpBitcast to a 16-bit integer requires a "
+                                    "16-bit integer or 16-bit float operand");
+                    const std::string raw =
+                        a.ty == "i16"
+                            ? a.text
+                            : tmp_expr("trunc i32 " + a.text + " to i16");
+                    out->ty = "i32";
+                    out->text = tmp_expr(
+                        std::string(t->is_signed ? "sext i16 " : "zext i16 ") +
+                        raw + " to i32");
+                    return true;
+                }
                 if (t->kind == Type::Float && t->width == 32 &&
                     a.ty == "i32") {
                     out->ty = "float";
@@ -12985,7 +13340,7 @@ private:
                 if (a.ty == "float" && t->kind == Type::Float &&
                     t->width == 16) {
                     out->ty = "i16";
-                    out->text = f32_to_f16_value(a.text);
+                    out->text = f32_to_f16_value(a.text, round_to_zero);
                     return true;
                 }
                 if (a.ty == "float") {
@@ -13020,7 +13375,7 @@ private:
                     }
                     if (t->width == 16) {
                         out->ty = "i16";
-                        out->text = f32_to_f16_value(f32);
+                        out->text = f32_to_f16_value(f32, round_to_zero);
                     } else {
                         out->ty = "float";
                         out->text = f32;
@@ -13028,7 +13383,7 @@ private:
                 }
                 return true;
             case OpConvertFToS:
-            case OpConvertFToU:
+            case OpConvertFToU: {
                 if (t->kind != Type::Int)
                     return fail(error, "OpConvertFToS/FToU result must be "
                                        "integer");
@@ -13043,16 +13398,28 @@ private:
                     f.ty = "float";
                     f.uniform = a.uniform;
                     f.text = f16_to_f32_value(a.text);
-                    return convert_scalar(op, type_id, f, out, error);
+                    return convert_scalar(op, type_id, f, round_to_zero, out,
+                                          error);
                 }
                 if (t->width == 64)
                     return emit_f32_to_i64(
                         a, op == OpConvertFToS, out, error);
                 out->ty = "i32";
-                out->text = tmp_expr(
+                const std::string converted = tmp_expr(
                     std::string(op == OpConvertFToS ? "fptosi" : "fptoui") +
                     " " + a.ty + " " + a.text + " to i32");
+                if (t->width < 32) {
+                    const std::string raw =
+                        tmp_expr("trunc i32 " + converted + " to i" +
+                                 std::to_string(t->width));
+                    out->text = tmp_expr(
+                        std::string(op == OpConvertFToS ? "sext i" : "zext i") +
+                        std::to_string(t->width) + " " + raw + " to i32");
+                } else {
+                    out->text = converted;
+                }
                 return true;
+            }
             case OpSConvert:
             case OpUConvert:
                 if (t->kind != Type::Int ||
@@ -14442,181 +14809,19 @@ private:
         return true;
     }
 
-    // Exact IEEE binary16 -> binary32 bit conversion emitted as integer ALU
+    // Exact IEEE binary16 <-> binary32 conversions through integer ALU
     // operations (no F2F.F16/F2F.F32 instruction: the RTL build has no FP16
-    // conversion unit, so storage-image RGBA16F conversions must execute the
-    // same integer words on both backends).  `h` is an i32 containing the
-    // half bits in bits 15..0; the return is an i32 with the exact binary32
-    // bit pattern (NaN payloads preserved, subnormals normalised, signed
-    // zeros preserved).
+    // conversion unit, so conversions must execute the same integer words on
+    // both backends).  Implemented in storage16.cpp.
     std::string storage_f16_to_f32_bits(const std::string& h) {
-        const std::string sign_h = tmp_expr(
-            "and i32 " + h + ", 32768");
-        const std::string sign = tmp_expr(
-            "shl i32 " + sign_h + ", 16");
-        const std::string exp_shift = tmp_expr(
-            "lshr i32 " + h + ", 10");
-        const std::string exp = tmp_expr(
-            "and i32 " + exp_shift + ", 31");
-        const std::string mant = tmp_expr(
-            "and i32 " + h + ", 1023");
-        const std::string lz = tmp_expr(
-            "call i32 @aurora.clz(i32 " + mant + ")");
-        const std::string sub_exp = tmp_expr(
-            "sub i32 134, " + lz);
-        const std::string sub_shift = tmp_expr(
-            "sub i32 " + lz + ", 8");
-        const std::string sub_shifted = tmp_expr(
-            "shl i32 " + mant + ", " + sub_shift);
-        const std::string sub_mant = tmp_expr(
-            "and i32 " + sub_shifted + ", 8380416");
-        const std::string norm_exp = tmp_expr(
-            "add i32 " + exp + ", 112");
-        const std::string norm_mant = tmp_expr(
-            "shl i32 " + mant + ", 13");
-        const std::string is_exp_zero = tmp_expr(
-            "icmp eq i32 " + exp + ", 0");
-        const std::string is_exp_spec = tmp_expr(
-            "icmp eq i32 " + exp + ", 31");
-        const std::string exp_field0 = tmp_expr(
-            "select i1 " + is_exp_zero + ", i32 " + sub_exp + ", i32 " +
-            norm_exp);
-        const std::string exp_field = tmp_expr(
-            "select i1 " + is_exp_spec + ", i32 255, i32 " + exp_field0);
-        const std::string mant_field = tmp_expr(
-            "select i1 " + is_exp_zero + ", i32 " + sub_mant + ", i32 " +
-            norm_mant);
-        const std::string exp_bits = tmp_expr(
-            "shl i32 " + exp_field + ", 23");
-        const std::string body = tmp_expr(
-            "or i32 " + exp_bits + ", " + mant_field);
-        const std::string bits = tmp_expr(
-            "or i32 " + sign + ", " + body);
-        const std::string mant_zero = tmp_expr(
-            "icmp eq i32 " + mant + ", 0");
-        const std::string is_signed_zero = tmp_expr(
-            "and i1 " + is_exp_zero + ", " + mant_zero);
-        return tmp_expr(
-            "select i1 " + is_signed_zero + ", i32 " + sign + ", i32 " +
-            bits);
+        return llvm_backend::f16_to_f32_bits_ir(
+            h, [this](const std::string& expr) { return tmp_expr(expr); });
     }
-
-    // Exact binary32 -> IEEE binary16 bit conversion with round-to-nearest-
-    // even, overflow to infinity, underflow to signed zero and canonical
-    // quiet NaN (sign preserved, payload 0x200).  Same integer-only path as
-    // the decoder above so both backends execute identical AISA words.
-    std::string storage_f32_to_f16_bits(const std::string& fbits) {
-        const std::string sign_shift = tmp_expr(
-            "lshr i32 " + fbits + ", 16");
-        const std::string sign16 = tmp_expr(
-            "and i32 " + sign_shift + ", 32768");
-        const std::string exp_shift = tmp_expr(
-            "lshr i32 " + fbits + ", 23");
-        const std::string exp = tmp_expr(
-            "and i32 " + exp_shift + ", 255");
-        const std::string mant = tmp_expr(
-            "and i32 " + fbits + ", 8388607");
-        const std::string e = tmp_expr(
-            "sub i32 " + exp + ", 112");
-        // Normal path.
-        const std::string e_shift = tmp_expr(
-            "shl i32 " + e + ", 10");
-        const std::string mant_hi = tmp_expr(
-            "lshr i32 " + mant + ", 13");
-        const std::string half_norm0 = tmp_expr(
-            "or i32 " + e_shift + ", " + mant_hi);
-        const std::string norm_rem = tmp_expr(
-            "and i32 " + mant + ", 8191");
-        const std::string norm_gt = tmp_expr(
-            "icmp ugt i32 " + norm_rem + ", 4096");
-        const std::string norm_eq = tmp_expr(
-            "icmp eq i32 " + norm_rem + ", 4096");
-        const std::string norm_lsb = tmp_expr(
-            "and i32 " + half_norm0 + ", 1");
-        const std::string norm_odd = tmp_expr(
-            "icmp ne i32 " + norm_lsb + ", 0");
-        const std::string norm_tie = tmp_expr(
-            "and i1 " + norm_eq + ", " + norm_odd);
-        const std::string norm_round = tmp_expr(
-            "or i1 " + norm_gt + ", " + norm_tie);
-        const std::string norm_inc = tmp_expr(
-            "select i1 " + norm_round + ", i32 1, i32 0");
-        const std::string half_norm = tmp_expr(
-            "add i32 " + half_norm0 + ", " + norm_inc);
-        // Subnormal / underflow path.  The shift is clamped to 4..24 so it
-        // is always a defined 32-bit shift; values with e < -10 select zero.
-        const std::string sh_raw = tmp_expr(
-            "sub i32 14, " + e);
-        const std::string sh_lt4 = tmp_expr(
-            "icmp slt i32 " + sh_raw + ", 4");
-        const std::string sh_lo = tmp_expr(
-            "select i1 " + sh_lt4 + ", i32 4, i32 " + sh_raw);
-        const std::string sh_gt24 = tmp_expr(
-            "icmp sgt i32 " + sh_lo + ", 24");
-        const std::string sh = tmp_expr(
-            "select i1 " + sh_gt24 + ", i32 24, i32 " + sh_lo);
-        const std::string mant_s = tmp_expr(
-            "or i32 " + mant + ", 8388608");
-        const std::string half_sub = tmp_expr(
-            "lshr i32 " + mant_s + ", " + sh);
-        const std::string one = "1";
-        const std::string mask_shift = tmp_expr(
-            "shl i32 " + one + ", " + sh);
-        const std::string mask = tmp_expr(
-            "sub i32 " + mask_shift + ", 1");
-        const std::string rem = tmp_expr(
-            "and i32 " + mant_s + ", " + mask);
-        const std::string sh_m1 = tmp_expr(
-            "sub i32 " + sh + ", 1");
-        const std::string halfway = tmp_expr(
-            "shl i32 " + one + ", " + sh_m1);
-        const std::string sub_gt = tmp_expr(
-            "icmp ugt i32 " + rem + ", " + halfway);
-        const std::string sub_eq = tmp_expr(
-            "icmp eq i32 " + rem + ", " + halfway);
-        const std::string sub_lsb = tmp_expr(
-            "and i32 " + half_sub + ", 1");
-        const std::string sub_odd = tmp_expr(
-            "icmp ne i32 " + sub_lsb + ", 0");
-        const std::string sub_tie = tmp_expr(
-            "and i1 " + sub_eq + ", " + sub_odd);
-        const std::string sub_round = tmp_expr(
-            "or i1 " + sub_gt + ", " + sub_tie);
-        const std::string sub_inc = tmp_expr(
-            "select i1 " + sub_round + ", i32 1, i32 0");
-        const std::string half_sub_r = tmp_expr(
-            "add i32 " + half_sub + ", " + sub_inc);
-        const std::string e_le0 = tmp_expr(
-            "icmp sle i32 " + e + ", 0");
-        const std::string e_lt_m10 = tmp_expr(
-            "icmp slt i32 " + e + ", -10");
-        const std::string sub_bits = tmp_expr(
-            "select i1 " + e_lt_m10 + ", i32 0, i32 " + half_sub_r);
-        const std::string finite_bits = tmp_expr(
-            "select i1 " + e_le0 + ", i32 " + sub_bits + ", i32 " +
-            half_norm);
-        const std::string finite = tmp_expr(
-            "or i32 " + sign16 + ", " + finite_bits);
-        // Overflow to infinity for e >= 31, and canonical quiet NaN/Inf for
-        // exponent 0xff (payload ignored, NaN quiet bit 0x0200 set).
-        const std::string e_ge31 = tmp_expr(
-            "icmp sge i32 " + e + ", 31");
-        const std::string inf_bits = tmp_expr(
-            "or i32 " + sign16 + ", 31744");
-        const std::string overflow = tmp_expr(
-            "select i1 " + e_ge31 + ", i32 " + inf_bits + ", i32 " + finite);
-        const std::string exp_ff = tmp_expr(
-            "icmp eq i32 " + exp + ", 255");
-        const std::string mant_nz = tmp_expr(
-            "icmp ne i32 " + mant + ", 0");
-        const std::string nan_bit = tmp_expr(
-            "select i1 " + mant_nz + ", i32 512, i32 0");
-        const std::string spec_body = tmp_expr(
-            "or i32 " + inf_bits + ", " + nan_bit);
-        const std::string special = tmp_expr(
-            "select i1 " + exp_ff + ", i32 " + spec_body + ", i32 " +
-            overflow);
-        return tmp_expr("and i32 " + special + ", 65535");
+    std::string storage_f32_to_f16_bits(const std::string& fbits,
+                                        bool round_to_zero = false) {
+        return llvm_backend::f32_to_f16_bits_ir(
+            fbits, round_to_zero,
+            [this](const std::string& expr) { return tmp_expr(expr); });
     }
 
     // f16<->f32 conversion value helpers.  Compute shaders keep the legacy
@@ -14626,22 +14831,17 @@ private:
     // (the RTL build has no FP16 conversion unit), so real RTL vertex and
     // fragment shaders execute 16-bit stage I/O exactly like RefBackend.
     std::string f16_to_f32_value(const std::string& i16_text) {
-        if (!graphics_)
-            return tmp_expr("call float @aurora.f16_to_f32(i16 " + i16_text +
-                            ")");
-        const std::string h32 =
-            tmp_expr("zext i16 " + i16_text + " to i32");
-        const std::string bits = storage_f16_to_f32_bits(h32);
-        return tmp_expr("bitcast i32 " + bits + " to float");
+        return tmp_expr("call float @aurora.f16_to_f32(i16 " + i16_text +
+                        ")");
     }
-    std::string f32_to_f16_value(const std::string& f32_text) {
-        if (!graphics_)
-            return tmp_expr("call i16 @aurora.f32_to_f16(float " + f32_text +
-                            ")");
-        const std::string bits =
-            tmp_expr("bitcast float " + f32_text + " to i32");
-        const std::string h32 = storage_f32_to_f16_bits(bits);
-        return tmp_expr("trunc i32 " + h32 + " to i16");
+    std::string f32_to_f16_value(const std::string& f32_text,
+                                 bool round_to_zero = false) {
+        return tmp_expr(std::string(round_to_zero
+                                        ? "call i16 @aurora.f32_to_f16_rtz"
+                                          "(float "
+                                        : "call i16 @aurora.f32_to_f16"
+                                          "(float ") +
+                        f32_text + ")");
     }
 
     bool storage_r32_int_result_type(uint32_t type_id, bool is_signed,
@@ -18556,6 +18756,8 @@ private:
     bool has_draw_parameters_cap_ = false;
     bool has_device_group_cap_ = false;
     bool uses_shader_draw_parameters_ = false;
+    uint32_t spv_version_ = 0;
+    bool has_16bit_storage_extension_ = false;
     bool declared_base_vertex_ = false;
     bool declared_base_instance_ = false;
     bool declared_draw_index_ = false;
@@ -18583,7 +18785,7 @@ private:
     std::set<uint32_t> centroid_input_locations_;
     std::set<uint32_t> sample_input_locations_;
     std::set<uint32_t> derivative_locations_;
-    bool storage_input_output_16_capability_ = false;
+    llvm_backend::Storage16State storage16_;
     std::map<uint32_t, StageVarying> vertex_outputs_;
     std::map<uint32_t, StageVarying> fragment_inputs_;
 

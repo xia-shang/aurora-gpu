@@ -55,6 +55,7 @@
 #include "descriptor_rules.hpp"
 #include "query_support.hpp"
 #include "format_view_alias.hpp"
+#include "storage16.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -1995,8 +1996,12 @@ struct VkDevice_T {
     bool shader_zero_initialize_workgroup_memory = false;
     // Core Vulkan 1.1 multiview feature enabled at device creation.
     bool multiview = false;
-    // Vulkan 1.1 StorageInputOutput16 feature plus the shader scalar type
-    // features gating 16-bit vertex outputs / fragment inputs.
+    // Vulkan 1.1 16-bit storage features (VkPhysicalDevice16BitStorageFeatures
+    // / VkPhysicalDeviceVulkan11Features) plus the shader scalar type
+    // features gating 16-bit arithmetic and stage I/O.
+    bool storage_buffer_16bit_access = false;
+    bool uniform_and_storage_buffer_16bit_access = false;
+    bool storage_push_constant_16 = false;
     bool storage_input_output_16 = false;
     bool shader_float16 = false;
     bool shader_int16 = false;
@@ -8804,6 +8809,18 @@ bool graphics_uses_int16_stage_io(const aurora::GraphicsInfo& g) {
     for (const aurora::StageVarying& v : g.fragment_inputs)
         if (v.is_int16()) return true;
     return false;
+}
+
+aurora_icd::Storage16EnabledFeatures storage16_enabled_features(
+    const VkDevice_T* d) {
+    aurora_icd::Storage16EnabledFeatures f;
+    f.storage_buffer = d->storage_buffer_16bit_access;
+    f.uniform_storage_buffer = d->uniform_and_storage_buffer_16bit_access;
+    f.storage_push_constant = d->storage_push_constant_16;
+    f.storage_input_output = d->storage_input_output_16;
+    f.shader_float16 = d->shader_float16;
+    f.shader_int16 = d->shader_int16;
+    return f;
 }
 
 const char* stage_scalar_name(aurora::StageScalar s) {
@@ -22413,6 +22430,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_draw_parameters_requested = false;
     bool v11_feature_struct_present = false;
     bool v11_shader_draw_parameters = false;
+    bool storage_buffer_16bit_access_requested = false;
+    bool uniform_and_storage_buffer_16bit_access_requested = false;
+    bool storage_push_constant_16_requested = false;
     bool storage_input_output_16_requested = false;
     bool shader_float16_requested = false;
     bool shader_int16_requested = false;
@@ -22586,6 +22606,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     shader_draw_parameters_requested = true;
                     v11_shader_draw_parameters = true;
                 }
+                if (f->storageBuffer16BitAccess)
+                    storage_buffer_16bit_access_requested = true;
+                if (f->uniformAndStorageBuffer16BitAccess)
+                    uniform_and_storage_buffer_16bit_access_requested = true;
+                if (f->storagePushConstant16)
+                    storage_push_constant_16_requested = true;
                 if (f->storageInputOutput16)
                     storage_input_output_16_requested = true;
                 allowed.samplerYcbcrConversion = VK_TRUE;
@@ -22791,6 +22817,30 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevice16BitStorageFeatures*>(s);
+                const uint32_t api_version =
+                    reinterpret_cast<const VkPhysicalDevice_T*>(
+                        physicalDevice)->instance_api_version;
+                bool ext_enabled = false;
+                for (uint32_t i = 0;
+                     i < pCreateInfo->enabledExtensionCount; ++i)
+                    if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                    "VK_KHR_16bit_storage") == 0)
+                        ext_enabled = true;
+                if (api_version < VK_API_VERSION_1_1 && !ext_enabled &&
+                    (f->storageBuffer16BitAccess ||
+                     f->uniformAndStorageBuffer16BitAccess ||
+                     f->storagePushConstant16 || f->storageInputOutput16)) {
+                    ICD_ERROR("vkCreateDevice: VkPhysicalDevice16BitStorage"
+                              "Features requires Vulkan 1.1 or the "
+                              "VK_KHR_16bit_storage extension to be enabled");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->storageBuffer16BitAccess)
+                    storage_buffer_16bit_access_requested = true;
+                if (f->uniformAndStorageBuffer16BitAccess)
+                    uniform_and_storage_buffer_16bit_access_requested = true;
+                if (f->storagePushConstant16)
+                    storage_push_constant_16_requested = true;
                 if (f->storageInputOutput16)
                     storage_input_output_16_requested = true;
                 break;
@@ -23679,6 +23729,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_zero_initialize_workgroup_memory =
         shader_zero_initialize_enabled;
     dev->multiview = multiview_requested;
+    dev->storage_buffer_16bit_access =
+        storage_buffer_16bit_access_requested;
+    dev->uniform_and_storage_buffer_16bit_access =
+        uniform_and_storage_buffer_16bit_access_requested;
+    dev->storage_push_constant_16 = storage_push_constant_16_requested;
     dev->storage_input_output_16 = storage_input_output_16_requested;
     dev->shader_float16 = shader_float16_requested;
     dev->shader_int16 = shader_int16_requested;
@@ -32596,6 +32651,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        {
+            std::string storage16_error;
+            if (!aurora_icd::validate_storage16_pipeline_features(
+                    storage16_enabled_features(d), cr, "compute",
+                    &storage16_error)) {
+                ICD_ERROR("compute pipeline for '%s' rejected: %s",
+                          stage.pName, storage16_error.c_str());
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         if (cr.uses_bda && !d->buffer_device_address) {
             ICD_ERROR("compute pipeline for '%s' rejected: "
                       "PhysicalStorageBuffer requires the bufferDeviceAddress "
@@ -34625,6 +34691,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                       "implemented for compute pipelines only");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
+        }
+        {
+            const aurora_icd::Storage16EnabledFeatures enabled =
+                storage16_enabled_features(d);
+            std::string storage16_error;
+            const char* failed_stage = nullptr;
+            if (!aurora_icd::validate_storage16_pipeline_features(
+                    enabled, vcr, "vertex", &storage16_error))
+                failed_stage = "vertex";
+            else if (has_fragment &&
+                     !aurora_icd::validate_storage16_pipeline_features(
+                         enabled, fcr, "fragment", &storage16_error))
+                failed_stage = "fragment";
+            if (failed_stage) {
+                ICD_ERROR("vkCreateGraphicsPipelines: %s stage rejected: %s",
+                          failed_stage, storage16_error.c_str());
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
         }
         if (vcr.graphics.stage != aurora::GraphicsInfo::Vertex) {
             ICD_ERROR("vkCreateGraphicsPipelines: vertex stage module is not a "

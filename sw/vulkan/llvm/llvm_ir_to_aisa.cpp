@@ -1510,17 +1510,44 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                     " is not supported");
     }
     if (op == "sitofp" || op == "uitofp") {
+        if (from_ty != "i8" && from_ty != "i16" && from_ty != "i32")
+            return fail("LLVM backend: " + op + " supports 8/16/32-bit "
+                                                   "integer sources only");
         int ra = -1;
         if (!reg_of(v, kScratchA, &ra)) return false;
+        int ext = -1;
+        if (from_ty == "i8" || from_ty == "i16") {
+            ext = alloc_regs(1);
+            if (ext < 0) return false;
+            const int width = from_ty == "i8" ? 8 : 16;
+            if (op == "sitofp") {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, ext, ra,
+                                           32 - width, aisa::TYP_U32));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, ext, ext,
+                                           32 - width, aisa::TYP_U32));
+            } else {
+                materialize_int(kScratchB, width == 8 ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, ext, ra, kScratchB,
+                                       aisa::TYP_U32));
+            }
+            ra = ext;
+        }
         int rd = alloc_regs(1);
-        if (rd < 0) return false;
+        if (rd < 0) {
+            if (ext >= 0) free_regs(ext, 1);
+            return false;
+        }
         b_.emit(aisa::make_fp1(op == "sitofp" ? aisa::fp::I2F_S32
                                               : aisa::fp::I2F_U32,
                                rd, ra));
+        if (ext >= 0) free_regs(ext, 1);
         vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0, Val::Space::Global};
         return true;
     }
     if (op == "fptosi" || op == "fptoui") {
+        if (to_ty != "i8" && to_ty != "i16" && to_ty != "i32")
+            return fail("LLVM backend: " + op + " supports 8/16/32-bit "
+                                                   "integer results only");
         int ra = -1;
         if (!reg_of(v, kScratchA, &ra)) return false;
         int rd = alloc_regs(1);
@@ -1528,7 +1555,13 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
         b_.emit(aisa::make_fp1(op == "fptosi" ? aisa::fp::F2I_S32
                                               : aisa::fp::F2I_U32,
                                rd, ra));
-        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        const std::string rty = to_ty == "i32" ? "i32" : to_ty;
+        if (to_ty == "i8" || to_ty == "i16") {
+            materialize_int(kScratchB, to_ty == "i8" ? 0xFF : 0xFFFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchB,
+                                   aisa::TYP_U32));
+        }
+        vals_[lhs] = Val{Val::Reg, rty, rd, 1, 0, 0, 0};
         return true;
     }
     return fail("LLVM backend: conversion '" + op + "' is not supported");
@@ -1885,6 +1918,14 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (head.size() < 3) return fail("LLVM backend: malformed call head");
     const std::string ret_ty = head[1];
     const std::string name = head[2];
+    // LLVM's inliner may surround an inlined helper containing allocas with
+    // stacksave/stackrestore (and lifetime markers).  AISA values live in
+    // registers, so these stack-management intrinsics are complete no-ops.
+    if (name == "@llvm.stacksave.p0" || name == "@llvm.stackrestore.p0" ||
+        name.rfind("@llvm.lifetime.", 0) == 0 ||
+        name.rfind("@llvm.stacksave.", 0) == 0 ||
+        name.rfind("@llvm.stackrestore.", 0) == 0)
+        return true;
     const std::vector<std::string> arg_text =
         split_top(rest.substr(lp + 1, rp - lp - 1), ',');
     std::vector<Val> args;

@@ -1,0 +1,26 @@
+; Negative: std140 half array with ArrayStride 2 (must be a multiple of 16).
+               OpCapability Shader
+               OpCapability Float16
+               OpCapability StorageUniform16
+               OpExtension "SPV_KHR_16bit_storage"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %UBO Block
+               OpDecorate %ubo DescriptorSet 0
+               OpDecorate %ubo Binding 0
+               OpMemberDecorate %UBO 0 Offset 0
+               OpDecorate %halfarr ArrayStride 2
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+        %int = OpTypeInt 32 1
+         %c2 = OpConstant %int 2
+    %halfarr = OpTypeArray %half %c2
+        %UBO = OpTypeStruct %halfarr
+    %ptr_ubo = OpTypePointer Uniform %UBO
+        %ubo = OpVariable %ptr_ubo Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,23 @@
+; Negative: std430 vec2 of 16-bit at Offset 2 (requires 4-byte alignment).
+               OpCapability Shader
+               OpCapability Float16
+               OpCapability StorageUniformBufferBlock16
+               OpExtension "SPV_KHR_16bit_storage"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %Block BufferBlock
+               OpDecorate %blk DescriptorSet 0
+               OpDecorate %blk Binding 0
+               OpMemberDecorate %Block 0 Offset 2
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+        %v2h = OpTypeVector %half 2
+      %Block = OpTypeStruct %v2h
+   %ptr_blk  = OpTypePointer Uniform %Block
+        %blk = OpVariable %ptr_blk Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+               OpReturn
+               OpFunctionEnd

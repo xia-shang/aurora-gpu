@@ -1,0 +1,122 @@
+// Vulkan 1.1 16-bit storage (SSBO/UBO/push constant) compute breadth:
+// scalar/vector/matrix/array/struct float16/int16/uint16 loads/stores,
+// conversions, explicit std140 UBO offsets and dynamically indexed 16-bit
+// push-constant array elements.
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 32) in;
+
+struct Nest {
+    float16_t h;
+    int16_t s;
+    uint16_t u;
+    f16vec2 v;
+};
+
+layout(std430, set = 0, binding = 0) readonly buffer In16 {
+    float16_t h[32];
+    int16_t i[32];
+    uint16_t u[32];
+    f16vec2 hv[32];
+    i16vec4 iv[32];
+    f16mat2 m[32];
+    Nest nest[32];
+} inb;
+
+layout(std140, set = 0, binding = 1) readonly uniform Ubo16 {
+    layout(offset = 0) float16_t h[4];     // std140 array stride 16
+    layout(offset = 64) f16vec2 v[4];      // std140 array stride 16
+    layout(offset = 128) int16_t s;
+    layout(offset = 130) uint16_t u;
+    layout(offset = 132) f16vec2 vv;
+    layout(offset = 136) i16vec4 ivv;
+} ubo;
+
+layout(push_constant) uniform PC16 {
+    layout(offset = 0) int16_t a;
+    layout(offset = 2) uint16_t b;
+    layout(offset = 4) float16_t c;
+    layout(offset = 6) float16_t d;
+    layout(offset = 8) f16vec2 v;
+    layout(offset = 12) int16_t arr[8];
+} pc;
+
+layout(std430, set = 0, binding = 2) writeonly buffer Out32 {
+    uint o[32 * 32];
+} outb;
+
+layout(std430, set = 0, binding = 3) writeonly buffer Out16 {
+    float16_t h[32];
+    int16_t s[32];
+    uint16_t u[32];
+    f16vec2 v[32];
+    f16vec2 hv[32];
+    f16mat2 mm[32];
+    f16vec2 pv[32];
+} out16;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    uint base = id * 32u;
+    outb.o[base + 0u] = uint(float16BitsToUint16(inb.h[id]));
+    outb.o[base + 1u] = uint(int(inb.i[id]));
+    outb.o[base + 2u] = uint(inb.u[id]);
+    outb.o[base + 3u] =
+        uint(float16BitsToUint16(inb.hv[id].x)) |
+        (uint(float16BitsToUint16(inb.hv[id].y)) << 16);
+    outb.o[base + 4u] = uint(int(inb.iv[id].x));
+    outb.o[base + 5u] = uint(int(inb.iv[id].y));
+    outb.o[base + 6u] = uint(int(inb.iv[id].z));
+    outb.o[base + 7u] = uint(int(inb.iv[id].w));
+    outb.o[base + 8u] =
+        uint(float16BitsToUint16(inb.m[id][0].x)) |
+        (uint(float16BitsToUint16(inb.m[id][0].y)) << 16);
+    outb.o[base + 9u] =
+        uint(float16BitsToUint16(inb.m[id][1].x)) |
+        (uint(float16BitsToUint16(inb.m[id][1].y)) << 16);
+    outb.o[base + 10u] = uint(float16BitsToUint16(inb.nest[id].h));
+    outb.o[base + 11u] = uint(int(inb.nest[id].s));
+    outb.o[base + 12u] = uint(inb.nest[id].u);
+    outb.o[base + 13u] =
+        uint(float16BitsToUint16(inb.nest[id].v.x)) |
+        (uint(float16BitsToUint16(inb.nest[id].v.y)) << 16);
+    uint ui = id & 3u;
+    outb.o[base + 14u] = uint(float16BitsToUint16(ubo.h[ui]));
+    outb.o[base + 15u] =
+        uint(float16BitsToUint16(ubo.v[ui].x)) |
+        (uint(float16BitsToUint16(ubo.v[ui].y)) << 16);
+    outb.o[base + 16u] = uint(int(ubo.s));
+    outb.o[base + 17u] = uint(ubo.u);
+    outb.o[base + 18u] =
+        uint(float16BitsToUint16(ubo.vv.x)) |
+        (uint(float16BitsToUint16(ubo.vv.y)) << 16);
+    outb.o[base + 19u] = uint(int(ubo.ivv.x));
+    outb.o[base + 20u] = uint(int(ubo.ivv.y));
+    outb.o[base + 21u] = uint(int(ubo.ivv.z));
+    outb.o[base + 22u] = uint(int(ubo.ivv.w));
+    outb.o[base + 23u] = uint(int(pc.a));
+    outb.o[base + 24u] = uint(pc.b);
+    outb.o[base + 25u] =
+        uint(float16BitsToUint16(pc.c)) |
+        (uint(float16BitsToUint16(pc.d)) << 16);
+    outb.o[base + 26u] =
+        uint(float16BitsToUint16(pc.v.x)) |
+        (uint(float16BitsToUint16(pc.v.y)) << 16);
+    outb.o[base + 27u] = uint(int(pc.arr[(id * 3u) & 7u]));
+    outb.o[base + 28u] = floatBitsToUint(float(inb.h[id]));
+    outb.o[base + 29u] = floatBitsToUint(float(pc.c));
+    outb.o[base + 30u] = floatBitsToUint(float(inb.i[id]));
+    outb.o[base + 31u] = floatBitsToUint(float(inb.u[id]));
+
+    // Store-side 16-bit paths: conversion from 32-bit values plus copies.
+    out16.h[id] = float16_t(float(inb.h[id]));
+    out16.s[id] = int16_t(float(inb.i[id]));
+    out16.u[id] = uint16_t(float(inb.u[id]));
+    out16.v[id] = f16vec2(float(inb.h[id]), float(inb.hv[id].x));
+    out16.hv[id] = inb.hv[id];
+    out16.mm[id] = inb.m[id];
+    out16.pv[id] = pc.v;
+}

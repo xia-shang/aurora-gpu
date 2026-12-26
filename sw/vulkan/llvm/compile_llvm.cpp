@@ -6,6 +6,7 @@
 #include "aurora/compiler_llvm.hpp"
 #include "llvm_backend.hpp"
 #include "spirv_module.hpp"
+#include "storage16.hpp"
 
 namespace aurora {
 namespace {
@@ -65,8 +66,16 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
         }
     }
 
+    std::string expand_error;
+    const std::string backend_ir =
+        llvm_backend::expand_storage16_intrinsics(opt.output_ir,
+                                                   &expand_error);
+    if (backend_ir.empty() && !expand_error.empty()) {
+        out.result.error = "LLVM 16-bit expansion: " + expand_error;
+        return out;
+    }
     llvm_backend::BackendResult be = llvm_backend::llvm_ir_to_aisa(
-        opt.output_ir, options, fe.graphics, fe.smem_bytes);
+        backend_ir, options, fe.graphics, fe.smem_bytes);
     if (!be.ok) {
         out.result.error = "LLVM backend: " + be.error;
         return out;
@@ -88,6 +97,14 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_variable_pointers_storage_buffer =
         fe.uses_variable_pointers_storage_buffer;
     r.uses_variable_pointers = fe.uses_variable_pointers;
+    r.uses_storage_buffer_16bit_access =
+        fe.uses_storage_buffer_16bit_access;
+    r.uses_uniform_and_storage_buffer_16bit_access =
+        fe.uses_uniform_and_storage_buffer_16bit_access;
+    r.uses_storage_push_constant_16 = fe.uses_storage_push_constant_16;
+    r.uses_storage_input_output_16 = fe.uses_storage_input_output_16;
+    r.uses_int16_capability = fe.uses_int16_capability;
+    r.uses_float16_capability = fe.uses_float16_capability;
     r.listing = std::move(be.listing);
     r.warnings.push_back(
         "compiled through the LLVM pipeline (LLVM-18.1.8 opt: " +

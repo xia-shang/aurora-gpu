@@ -1,0 +1,25 @@
+; Negative: 16-bit type in Uniform Block without UniformAndStorageBuffer16BitAccess.
+               OpCapability Shader
+               OpCapability Float16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %UBO Block
+               OpDecorate %ubo DescriptorSet 0
+               OpDecorate %ubo Binding 0
+               OpMemberDecorate %UBO 0 Offset 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+        %UBO = OpTypeStruct %half
+    %ptr_ubo = OpTypePointer Uniform %UBO
+   %ptr_half = OpTypePointer Uniform %half
+        %int  = OpTypeInt 32 1
+        %int0 = OpConstant %int 0
+        %ubo = OpVariable %ptr_ubo Uniform
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+      %hptr = OpAccessChain %ptr_half %ubo %int0
+         %h = OpLoad %half %hptr
+               OpReturn
+               OpFunctionEnd
