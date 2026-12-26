@@ -1,0 +1,2236 @@
+// Instance creation and physical-device queries.
+// (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
+#include "icd_internal.hpp"
+
+// ---------------------------------------------------------------------------
+// Instance
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
+    if (!pApiVersion) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t api_version = effective_api_version();
+    if (!api_version) return VK_ERROR_INITIALIZATION_FAILED;
+    *pApiVersion = api_version;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateInstanceExtensionProperties(const char* pLayerName,
+                                       uint32_t* pPropertyCount,
+                                       VkExtensionProperties* pProperties) {
+    if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t api = effective_api_version();
+    const auto extensions =
+        aurora_icd::advertised_instance_extensions(api ? api : kApiVersion);
+    const uint32_t count = static_cast<uint32_t>(extensions.size());
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t n = *pPropertyCount < count ? *pPropertyCount : count;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        std::snprintf(pProperties[i].extensionName,
+                      sizeof pProperties[i].extensionName, "%s",
+                      extensions[i]->name);
+        pProperties[i].specVersion = extensions[i]->spec_version;
+    }
+    *pPropertyCount = n;
+    return n < count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount,
+                                   VkLayerProperties* pProperties) {
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0;
+    (void)pProperties;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
+                 const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
+    aurora::trace::Span trace_span(
+        "vkCreateInstance",
+        aurora::trace::Args()
+            .num("extensionCount",
+                 pCreateInfo ? pCreateInfo->enabledExtensionCount : 0)
+            .num("layerCount",
+                 pCreateInfo ? pCreateInfo->enabledLayerCount : 0));
+    (void)pAllocator;
+    if (!pCreateInfo || !pInstance) {
+        trace_span.arg(aurora::trace::Args().str("result", "invalid-args"));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO) {
+        ICD_ERROR("vkCreateInstance: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->enabledLayerCount > 0) {
+        ICD_ERROR("vkCreateInstance: instance layers are not supported");
+        return VK_ERROR_LAYER_NOT_PRESENT;
+    }
+    std::set<std::string> instance_extensions;
+    bool device_group_creation = false;
+    if (pCreateInfo->enabledExtensionCount > 0 &&
+        !pCreateInfo->ppEnabledExtensionNames) {
+        ICD_ERROR("vkCreateInstance: null ppEnabledExtensionNames");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t profile_api = effective_api_version();
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!aurora_icd::find_instance_extension(
+                name, profile_api ? profile_api : kApiVersion)) {
+            ICD_ERROR("vkCreateInstance: instance extension '%s' is not "
+                      "supported", name);
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+        instance_extensions.insert(name);
+        if (std::strcmp(name, "VK_KHR_device_group_creation") == 0)
+            device_group_creation = true;
+    }
+    uint32_t requested = VK_API_VERSION_1_0;
+    if (pCreateInfo->pApplicationInfo &&
+        pCreateInfo->pApplicationInfo->apiVersion != 0)
+        requested = pCreateInfo->pApplicationInfo->apiVersion;
+    if (VK_VERSION_MAJOR(requested) > 1 ||
+        (VK_VERSION_MAJOR(requested) == 1 && VK_VERSION_MINOR(requested) > 3)) {
+        ICD_ERROR("vkCreateInstance: apiVersion %u.%u is newer than 1.3",
+                  VK_VERSION_MAJOR(requested), VK_VERSION_MINOR(requested));
+        return VK_ERROR_INCOMPATIBLE_DRIVER;
+    }
+    const uint32_t effective_api = effective_api_version();
+    if (!effective_api) return VK_ERROR_INITIALIZATION_FAILED;
+    // The override caps the negotiated instance API version.  dEQP's
+    // framework probes an instance at its compiled-in maximum (1.3 here)
+    // before inspecting VkPhysicalDeviceProperties::apiVersion, so a newer
+    // request under AURORA_VK_FORCE_API_VERSION is clamped rather than
+    // rejected; the CTS then derives usedApiVersion from the capped device
+    // version and creates its real instance/device at that version.
+    const uint32_t requested_minor = VK_VERSION_MINOR(requested);
+    const uint32_t effective_minor = VK_VERSION_MINOR(effective_api);
+    const uint32_t negotiated =
+        (VK_VERSION_MAJOR(requested) > VK_VERSION_MAJOR(effective_api) ||
+         (VK_VERSION_MAJOR(requested) == VK_VERSION_MAJOR(effective_api) &&
+          requested_minor > effective_minor))
+            ? effective_api
+            : requested;
+    const bool core_1_1 = negotiated >= VK_API_VERSION_1_1;
+    static const std::set<std::string> kNoDeviceExtensions;
+    for (const std::string& ext : instance_extensions) {
+        std::string missing;
+        if (!aurora_icd::extension_dependencies_satisfied(
+                ext.c_str(), negotiated, instance_extensions,
+                kNoDeviceExtensions, &missing)) {
+            ICD_ERROR("vkCreateInstance: instance extension '%s' requires "
+                      "'%s'", ext.c_str(), missing.c_str());
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
+    }
+    VkInstance_T* inst = new_obj<VkInstance_T>();
+    inst->h.type = ObjType::Instance;
+    inst->api_version = negotiated;
+    inst->enabled_extensions = std::move(instance_extensions);
+    inst->device_group_creation_enabled = device_group_creation;
+    physical_device()->instance_api_version = negotiated;
+    physical_device()->instance_extensions = inst->enabled_extensions;
+    physical_device()->external_memory_capabilities =
+        core_1_1 ||
+        inst->enabled_extensions.count(
+            "VK_KHR_external_memory_capabilities") != 0;
+    physical_device()->device_group_creation_enabled = device_group_creation;
+    *pInstance = reinterpret_cast<VkInstance>(inst);
+    trace_span.arg(aurora::trace::Args()
+                       .u64("instance", reinterpret_cast<uintptr_t>(inst))
+                       .num("apiVersion", negotiated));
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_instance(instance)) return;
+    free_obj(reinterpret_cast<VkInstance_T*>(instance));
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
+                           VkPhysicalDevice* pPhysicalDevices) {
+    if (!valid_instance(instance) || !pPhysicalDeviceCount)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pPhysicalDevices) {
+        *pPhysicalDeviceCount = 1;
+        return VK_SUCCESS;
+    }
+    if (*pPhysicalDeviceCount < 1) {
+        *pPhysicalDeviceCount = 0;
+        return VK_INCOMPLETE;
+    }
+    pPhysicalDevices[0] =
+        reinterpret_cast<VkPhysicalDevice>(physical_device());
+    *pPhysicalDeviceCount = 1;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumeratePhysicalDeviceGroups(VkInstance instance,
+                               uint32_t* pPhysicalDeviceGroupCount,
+                               VkPhysicalDeviceGroupProperties*
+                                   pPhysicalDeviceGroupProperties) {
+    if (!valid_instance(instance) || !pPhysicalDeviceGroupCount)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkInstance_T* inst = reinterpret_cast<VkInstance_T*>(instance);
+    if (inst->api_version < VK_API_VERSION_1_1 &&
+        !inst->device_group_creation_enabled) {
+        ICD_ERROR("vkEnumeratePhysicalDeviceGroups: requires Vulkan 1.1 or "
+                  "VK_KHR_device_group_creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pPhysicalDeviceGroupProperties) {
+        *pPhysicalDeviceGroupCount = 1;
+        return VK_SUCCESS;
+    }
+    if (*pPhysicalDeviceGroupCount < 1) {
+        *pPhysicalDeviceGroupCount = 0;
+        return VK_INCOMPLETE;
+    }
+    // Bounded single-device group: one physical device, device index 0 only,
+    // no subset allocation across multiple devices.
+    VkPhysicalDeviceGroupProperties& out =
+        pPhysicalDeviceGroupProperties[0];
+    std::memset(&out, 0, sizeof out);
+    out.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    out.physicalDeviceCount = 1;
+    out.physicalDevices[0] =
+        reinterpret_cast<VkPhysicalDevice>(physical_device());
+    out.subsetAllocation = VK_FALSE;
+    *pPhysicalDeviceGroupCount = 1;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance,
+                                   uint32_t* pPhysicalDeviceGroupCount,
+                                   VkPhysicalDeviceGroupProperties*
+                                       pPhysicalDeviceGroupProperties) {
+    return vkEnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount,
+                                           pPhysicalDeviceGroupProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures* pFeatures) {
+    if (!pFeatures) return;
+    std::memset(pFeatures, 0, sizeof *pFeatures);
+    if (is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+               ObjType::PhysicalDevice))
+        *pFeatures = g_physical.features;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties* pProperties) {
+    if (!pProperties) return;
+    if (is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+               ObjType::PhysicalDevice))
+        *pProperties = g_physical.props;
+    else
+        std::memset(pProperties, 0, sizeof *pProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pQueueFamilyPropertyCount,
+    VkQueueFamilyProperties* pQueueFamilyProperties) {
+    if (!pQueueFamilyPropertyCount) return;
+    if (!pQueueFamilyProperties) {
+        *pQueueFamilyPropertyCount = 1;
+        return;
+    }
+    const uint32_t n = *pQueueFamilyPropertyCount < 1 ? 0u : 1u;
+    if (n == 1) pQueueFamilyProperties[0] = g_physical.queue_family;
+    *pQueueFamilyPropertyCount = n;
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
+    if (!pMemoryProperties) return;
+    *pMemoryProperties = g_physical.memory;
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
+    VkPhysicalDevice physicalDevice, VkFormat format,
+    VkFormatProperties* pFormatProperties) {
+    (void)physicalDevice;
+    if (!pFormatProperties) return;
+    compute_format_properties(format, pFormatProperties);
+}
+
+static VkResult query_image_format_properties_impl(
+    VkFormat format, VkImageType type, VkImageTiling tiling,
+    VkImageUsageFlags usage, VkImageCreateFlags flags,
+    const std::vector<VkFormat>* format_list,
+    VkImageFormatProperties* pImageFormatProperties) {
+    if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
+    std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
+    VkImageFormatProperties out{};
+    const VkImageCreateFlags allowed_flags =
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_PROTECTED_BIT |
+        VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+        VK_IMAGE_CREATE_ALIAS_BIT |
+        VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
+    const bool volume_query = type == VK_IMAGE_TYPE_3D;
+    const bool one_d_query = type == VK_IMAGE_TYPE_1D;
+    if (!is_supported_image_format(format) ||
+        (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D &&
+         type != VK_IMAGE_TYPE_3D) ||
+        (tiling != VK_IMAGE_TILING_LINEAR &&
+         tiling != VK_IMAGE_TILING_OPTIMAL) ||
+        (flags & ~allowed_flags) != 0) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
+                 "type %d / tiling %d / usage 0x%x / flags 0x%x is outside "
+                 "the graphics subset",
+                 static_cast<int>(format), static_cast<int>(type),
+                 static_cast<int>(tiling), static_cast<unsigned>(usage),
+                 static_cast<unsigned>(flags));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const bool query_array_compatible =
+        (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;
+    const bool query_block_texel =
+        (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
+    if (query_array_compatible && type != VK_IMAGE_TYPE_3D) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
+                 "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT requires a 3D "
+                 "image type");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (query_block_texel &&
+        (!is_compressed_image_format(format) ||
+         (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) == 0 ||
+         type != VK_IMAGE_TYPE_2D)) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
+                 "VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT requires a "
+                 "compressed 2D image with MUTABLE_FORMAT");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const std::vector<VkFormat> empty_list;
+    const std::vector<VkFormat>& list =
+        format_list ? *format_list : empty_list;
+    if (!list.empty()) {
+        VkImageFormatListCreateInfo fl{};
+        fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        fl.viewFormatCount = static_cast<uint32_t>(list.size());
+        fl.pViewFormats = list.data();
+        std::string diag;
+        if (!validate_view_format_list(format, type, flags, fl, &diag)) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: %s",
+                     diag.c_str());
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    const std::vector<VkFormat> view_formats =
+        collect_view_formats(format, type, flags, list);
+    const bool extended_usage =
+        (flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
+    const bool cube_flags =
+        (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
+    if (cube_flags && type != VK_IMAGE_TYPE_2D) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: CUBE_COMPATIBLE "
+                 "requires VK_IMAGE_TYPE_2D");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    auto usage_supported = [&](bool one_d) -> bool {
+        if (extended_usage) {
+            // Depth/stencil formats are compatible only with themselves; keep
+            // the bounded combined-usage role rules (e.g. D16 shadow vs depth)
+            // intact rather than allowing an invalid mix through a view.
+            if (format_is_depth_stencil_compat(format))
+                return is_supported_image_usage(format, usage);
+            return extended_usage_supported(view_formats, usage);
+        }
+        return one_d ? is_supported_1d_image_usage(format, usage)
+                     : is_supported_image_usage(format, usage);
+    };
+    if (one_d_query) {
+        if (!is_1d_image_format(format) || !usage_supported(true)) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 1D query "
+                     "format %d / usage 0x%x / flags 0x%x is outside the "
+                     "bounded uncompressed sampled/transfer/colour-attachment/"
+                     "storage 1D subset",
+                     static_cast<int>(format), static_cast<unsigned>(usage),
+                     static_cast<unsigned>(flags));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {4096, 1, 1};
+        const bool one_d_mips_bounded =
+            is_integer_sampled_format(format) ||
+            (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
+            (is_depth_image_format(format) &&
+             format != VK_FORMAT_D16_UNORM);
+        out.maxMipLevels =
+            one_d_mips_bounded ? 1u : max_mip_levels_for(4096, 1);
+        out.maxArrayLayers =
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+                ? 1u
+                : kMaxImageArrayLayers;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
+    if (!usage_supported(false)) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
+                 "tiling %d / usage 0x%x is outside the graphics subset",
+                 static_cast<int>(format), static_cast<int>(tiling),
+                 static_cast<unsigned>(usage));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (is_ycbcr_planar_format(format)) {
+        if (type != VK_IMAGE_TYPE_2D ||
+            (flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: YCbCr "
+                     "format %d requires a 2D non-cube image with flags 0 or "
+                     "MUTABLE_FORMAT", static_cast<int>(format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {4096, 4096, 1};
+        out.maxMipLevels = 1;
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
+    if (is_astc_hdr_image_format(format)) {
+        // 2D single-layer single-mip nearest sampled/transfer only.
+        if (type != VK_IMAGE_TYPE_2D || cube_flags) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: ASTC HDR "
+                     "format %d requires a non-arrayed 2D non-cube image",
+                     static_cast<int>(format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {4096, 4096, 1};
+        out.maxMipLevels = 1;
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
+    const bool depth_format = is_depth_image_format(format);
+    const bool d16_shadow_role =
+        format == VK_FORMAT_D16_UNORM &&
+        !format_uses_depth_aspect(format, usage);
+    auto volume_mip_levels = [&]() -> uint32_t {
+        // D32 (and other depth formats) stay single-mip; only the legacy
+        // D16_UNORM shadow-sampled scalar volume keeps its packed mip ladder.
+        const bool bounded = is_integer_sampled_format(format) ||
+                             (depth_format && !d16_shadow_role);
+        return bounded
+                   ? 1u
+                   : max_mip_levels_for(4096, 4096,
+                                        aurora::abi::TEXTURE_MAX_DEPTH);
+    };
+    if (volume_query) {
+        VkImageUsageFlags volume_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (query_array_compatible)
+            volume_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if (!is_volume_image_format(format) || cube_flags ||
+            (usage & ~volume_usage) != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 3D query "
+                     "for format %d / usage 0x%x is outside the bounded "
+                     "sampled/transfer volume subset",
+                     static_cast<int>(format), static_cast<unsigned>(usage));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {
+            4096, 4096, static_cast<uint32_t>(aurora::abi::TEXTURE_MAX_DEPTH)};
+        out.maxMipLevels = volume_mip_levels();
+        out.maxArrayLayers = 1;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
+    const bool d16_depth_query = depth_format && !d16_shadow_role;
+    // R8/R8G8 are now full mandatory colour formats (mips, arrays, 1x in the
+    // current implementation).
+    const bool narrow_attachment_role = false;
+    out.maxExtent = {4096, 4096, 1};
+    out.maxMipLevels =
+        (d16_depth_query ||
+         ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !query_block_texel) ||
+         is_integer_sampled_format(format) ||
+         is_numeric_color_format(format) ||
+         is_rgba32f_image_format(format) ||
+         (is_storage_only_format(format) && !query_block_texel))
+            ? 1u
+            : max_mip_levels_for(4096, 4096);
+    // 2D array/cube-compatible images support up to maxImageArrayLayers
+    // (60 face layers for cubes), including colour/depth/input attachment
+    // usage for the multiview path; storage and narrow colour-attachment
+    // arrays stay single-layer (block-texel storage views use the separate
+    // query_block_texel path).  RGBA32F supports 4x MSAA colour-attachment
+    // arrays.
+    const bool rgba32f_msaa_array =
+        is_rgba32f_image_format(format) &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+    const bool array_capable =
+        ((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 || query_block_texel) &&
+        (!is_rgba32f_image_format(format) || rgba32f_msaa_array) &&
+        !narrow_attachment_role;
+    if (cube_flags) {
+        const VkImageUsageFlags cube_usage =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (!array_capable || (usage & ~cube_usage) != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: cube query "
+                     "for format %d / usage 0x%x is not sampled/transfer-only",
+                     static_cast<int>(format), static_cast<unsigned>(usage));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    out.maxArrayLayers =
+        cube_flags ? 60u : (array_capable ? kMaxImageArrayLayers : 1u);
+    const VkImageUsageFlags msaa_color_allowed =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    const VkImageUsageFlags msaa_depth_allowed =
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const auto* depth_info = aurora::depthfmt::info(format);
+    const bool depth_msaa_format = depth_info && depth_info->supports_msaa;
+    const bool depth_msaa_usage =
+        depth_format && depth_msaa_format &&
+        usage != 0 &&
+        (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
+        (usage & ~msaa_depth_allowed) == 0;
+    const bool color_msaa_usage =
+        !depth_format && is_color_attachment_format(format) &&
+        !is_narrow_color_attachment_format(format) &&
+        !is_rgba32f_image_format(format) &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        (usage & ~msaa_color_allowed) == 0;
+    if (tiling != VK_IMAGE_TILING_OPTIMAL) {
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    } else if (depth_format) {
+        out.sampleCounts = depth_msaa_usage
+                               ? (VK_SAMPLE_COUNT_1_BIT |
+                                  VK_SAMPLE_COUNT_4_BIT |
+                                  VK_SAMPLE_COUNT_8_BIT)
+                               : VK_SAMPLE_COUNT_1_BIT;
+    } else if (is_rgba32f_image_format(format)) {
+        out.sampleCounts =
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+                : VK_SAMPLE_COUNT_1_BIT;
+    } else {
+        out.sampleCounts = color_msaa_usage
+                               ? (VK_SAMPLE_COUNT_1_BIT |
+                                  VK_SAMPLE_COUNT_4_BIT |
+                                  VK_SAMPLE_COUNT_8_BIT)
+                               : VK_SAMPLE_COUNT_1_BIT;
+    }
+    out.maxResourceSize = kMaxImageResourceSize;
+    *pImageFormatProperties = out;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceImageFormatProperties(
+    VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
+    VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
+    VkImageFormatProperties* pImageFormatProperties) {
+    (void)physicalDevice;
+    return query_image_format_properties_impl(
+        format, type, tiling, usage, flags, nullptr, pImageFormatProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
+    if (!pFeatures) return;
+    pFeatures->features = g_physical.features;
+    // Feature bits backed by extensions that are filtered out for the active
+    // API profile (or by post-1.1 core versions without an advertised
+    // extension) must not be reported as available.
+    const bool case_hidden = !find_device_extension("VK_KHR_shader_integer_dot_product");
+    const bool sync2_hidden = !find_device_extension("VK_KHR_synchronization2");
+    const bool m4_hidden = !find_device_extension("VK_KHR_maintenance4");
+    const bool terminate_hidden =
+        !find_device_extension("VK_KHR_shader_terminate_invocation");
+    const bool zero_init_hidden =
+        !find_device_extension("VK_KHR_zero_initialize_workgroup_memory");
+    const bool coop_hidden = !find_device_extension("VK_KHR_cooperative_matrix");
+    const bool sds_hidden =
+        !find_device_extension("VK_KHR_separate_depth_stencil_layouts");
+    const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pFeatures->pNext);
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
+        switch (s->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan11Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+                f->storageBuffer16BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                f->storagePushConstant16 = VK_TRUE;
+                f->storageInputOutput16 = VK_TRUE;
+                f->multiview = VK_TRUE;
+                f->multiviewGeometryShader = VK_FALSE;
+                f->multiviewTessellationShader = VK_FALSE;
+                f->protectedMemory = VK_TRUE;
+                // Bounded VK_KHR_variable_pointers / core Vulkan 1.1 feature.
+                f->variablePointersStorageBuffer = VK_TRUE;
+                f->variablePointers = VK_TRUE;
+                f->shaderDrawParameters = VK_TRUE;
+                f->samplerYcbcrConversion = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                // VK_KHR_draw_indirect_count is advertised and its indirect
+                // draw count path is implemented; the promoted 1.2 feature
+                // bit must match the extension enumeration.
+                f->drawIndirectCount = VK_TRUE;
+                f->timelineSemaphore = VK_TRUE;
+                f->hostQueryReset = VK_TRUE;
+                f->shaderFloat16 = VK_TRUE;
+                f->shaderInt8 = VK_TRUE;
+                f->storageBuffer8BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                f->storagePushConstant8 = VK_TRUE;
+                // Descriptor arrays are implemented for storage buffers;
+                // sampled/storage image arrays and runtime arrays are not.
+                f->descriptorIndexing = VK_TRUE;
+                f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f->shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingPartiallyBound = VK_TRUE;
+                f->descriptorBindingVariableDescriptorCount = VK_TRUE;
+                f->runtimeDescriptorArray = VK_TRUE;
+                // G5.xb: bounded PhysicalStorageBuffer execution is available
+                // on both the host RefBackend and the RTL SimBackend
+                // (capture replay/multi-device stay unadvertised).
+                f->bufferDeviceAddress = VK_TRUE;
+                // OpGroupNonUniformBroadcast/Shuffle accept a non-constant
+                // per-lane source id through the AISA SHFL register form.
+                f->subgroupBroadcastDynamicId = VK_TRUE;
+                // Batch-15 R4: bounded 8/16-bit subgroup result types are
+                // advertised; 64-bit/clustered subgroup operations stay loud
+                // compile rejections.
+                f->shaderSubgroupExtendedTypes = VK_TRUE;
+                // VK_EXT_sampler_filter_minmax promoted feature: bounded
+                // WEIGHTED_AVERAGE/MIN/MAX sampler reduction on the formats
+                // advertising VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT.
+                f->samplerFilterMinmax = VK_TRUE;
+                // Core 1.2 VK_KHR_sampler_mirror_clamp_to_edge promotion:
+                // exact |x| -> [0,1] coordinate folding on host and RTL TMU.
+                f->samplerMirrorClampToEdge = VK_TRUE;
+                // Vulkan 1.2 promoted features implemented by the ICD:
+                // separate depth/stencil layouts and host-side query reset.
+                f->separateDepthStencilLayouts = sds_hidden ? VK_FALSE : VK_TRUE;
+                f->hostQueryReset = VK_TRUE;
+                // VK_KHR_imageless_framebuffer (core 1.2) is implemented for
+                // host and RTL render-pass/framebuffer attachment resolution.
+                f->imagelessFramebuffer = VK_TRUE;
+                // S4: explicit SPIR-V block offsets/strides are honored for
+                // scalar and std430 uniform-buffer layouts.
+                f->scalarBlockLayout = VK_TRUE;
+                f->uniformBufferStandardLayout = VK_TRUE;
+                // Vertex-stage SPIR-V BuiltIn ViewportIndex output selects
+                // the viewport/scissor slot per primitive on both backends.
+                // Layer output stays unadvertised/rejected loudly.
+                f->shaderOutputViewportIndex = VK_TRUE;
+                f->shaderOutputLayer = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                f->synchronization2 = sync2_hidden ? VK_FALSE : VK_TRUE;
+                f->shaderIntegerDotProduct = case_hidden ? VK_FALSE : VK_TRUE;
+                f->dynamicRendering =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
+                // The bounded 2D nearest ASTC HDR RGBA16F path is implemented
+                // as both the core 1.3 feature and VK_EXT_texture_compression_astc_hdr.
+                f->textureCompressionASTC_HDR = VK_TRUE;
+                // S6.4: storage-image out-of-range loads return zero and
+                // writes/atomics are discarded on both backends.
+                f->robustImageAccess = core13_unavailable ? VK_FALSE : VK_TRUE;
+                // Vulkan 1.3 promoted features implemented by the ICD.
+                f->maintenance4 = m4_hidden ? VK_FALSE : VK_TRUE;
+                f->privateData = VK_TRUE;
+                f->pipelineCreationCacheControl = VK_TRUE;
+                // Core Vulkan 1.3 inline uniform blocks are implemented via
+                // descriptor-set byte storage and constant-bank LDC lowering.
+                f->inlineUniformBlock = VK_TRUE;
+                f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+                // Shader invocation-control and workgroup-memory semantics.
+                f->shaderDemoteToHelperInvocation = VK_TRUE;
+                f->shaderTerminateInvocation =
+                    terminate_hidden ? VK_FALSE : VK_TRUE;
+                f->shaderZeroInitializeWorkgroupMemory =
+                    zero_init_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderFloat16Int8Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                f->shaderFloat16 = VK_TRUE;
+                f->shaderInt8 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+                f->shaderSubgroupExtendedTypes = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+                f->storageBuffer16BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                f->storagePushConstant16 = VK_TRUE;
+                f->storageInputOutput16 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevice8BitStorageFeatures*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+                f->storageBuffer8BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                f->storagePushConstant8 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderIntegerDotProductFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+                f->shaderIntegerDotProduct =
+                    case_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+                f->timelineSemaphore = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceSynchronization2Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+                f->synchronization2 = sync2_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDynamicRenderingFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+                f->dynamicRendering =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+                // The lowering is emulated on the AISA ALU, and every global
+                // access is bounds-checked by the RefBackend, so robust
+                // buffer access is honest too.
+                f->cooperativeMatrix = coop_hidden ? VK_FALSE : VK_TRUE;
+                f->cooperativeMatrixRobustBufferAccess =
+                    coop_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceIndexTypeUint8FeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT;
+                f->indexTypeUint8 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT;
+                f->extendedDynamicState = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState2FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT;
+                f->extendedDynamicState2 = VK_TRUE;
+                f->extendedDynamicState2LogicOp = VK_TRUE;
+                // Tessellation/geometry stages are not implemented, so patch
+                // control points cannot be dynamic state.
+                f->extendedDynamicState2PatchControlPoints = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+                // Only the bounded state set implemented on both the host
+                // RefBackend and the RTL SimBackend is advertised.
+                f->extendedDynamicState3DepthClampEnable = VK_TRUE;
+                f->extendedDynamicState3PolygonMode = VK_TRUE;
+                f->extendedDynamicState3SampleMask = VK_TRUE;
+                f->extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+                f->extendedDynamicState3AlphaToOneEnable = VK_TRUE;
+                f->extendedDynamicState3LogicOpEnable = VK_TRUE;
+                f->extendedDynamicState3ColorBlendEnable = VK_TRUE;
+                f->extendedDynamicState3ColorBlendEquation = VK_TRUE;
+                f->extendedDynamicState3ColorWriteMask = VK_TRUE;
+                f->extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+                // Unsupported feature bits stay honestly false.
+                f->extendedDynamicState3TessellationDomainOrigin = VK_FALSE;
+                f->extendedDynamicState3RasterizationSamples = VK_FALSE;
+                f->extendedDynamicState3RasterizationStream = VK_FALSE;
+                f->extendedDynamicState3ConservativeRasterizationMode =
+                    VK_FALSE;
+                f->extendedDynamicState3ExtraPrimitiveOverestimationSize =
+                    VK_FALSE;
+                f->extendedDynamicState3DepthClipEnable = VK_FALSE;
+                f->extendedDynamicState3SampleLocationsEnable = VK_FALSE;
+                f->extendedDynamicState3ColorBlendAdvanced = VK_FALSE;
+                f->extendedDynamicState3LineRasterizationMode = VK_FALSE;
+                f->extendedDynamicState3LineStippleEnable = VK_FALSE;
+                f->extendedDynamicState3DepthClipNegativeOneToOne =
+                    VK_FALSE;
+                f->extendedDynamicState3ViewportWScalingEnable = VK_FALSE;
+                f->extendedDynamicState3ViewportSwizzle = VK_FALSE;
+                f->extendedDynamicState3CoverageToColorEnable = VK_FALSE;
+                f->extendedDynamicState3CoverageToColorLocation = VK_FALSE;
+                f->extendedDynamicState3CoverageModulationMode = VK_FALSE;
+                f->extendedDynamicState3CoverageModulationTableEnable =
+                    VK_FALSE;
+                f->extendedDynamicState3CoverageModulationTable = VK_FALSE;
+                f->extendedDynamicState3CoverageReductionMode = VK_FALSE;
+                f->extendedDynamicState3RepresentativeFragmentTestEnable =
+                    VK_FALSE;
+                f->extendedDynamicState3ShadingRateImageEnable = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceColorWriteEnableFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
+                f->colorWriteEnable = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
+                // Both bounded FIRST/LAST modes are implemented.  Transform
+                // feedback is not supported, so that feature stays false.
+                f->provokingVertexLast = VK_TRUE;
+                f->transformFeedbackPreservesProvokingVertex = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+                f->vertexAttributeInstanceRateDivisor = VK_TRUE;
+                f->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+                // The implemented slice is storage-buffer descriptor arrays
+                // (fixed or variable count) with update-after-bind and
+                // partial binding.  Image arrays and runtime arrays stay off.
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDescriptorIndexingFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+                f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                // G5.4 image arrays: dynamic sampled images are warp-uniform
+                // (non-uniform stays false); storage-image arrays select
+                // per lane; partial/variable/update-after-bind extend to both.
+                f->shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingPartiallyBound = VK_TRUE;
+                f->descriptorBindingVariableDescriptorCount = VK_TRUE;
+                f->runtimeDescriptorArray = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                f->bufferDeviceAddress = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceRobustness2FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT;
+                f->nullDescriptor = VK_TRUE;
+                f->robustBufferAccess2 = VK_TRUE;
+                f->robustImageAccess2 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceMultiDrawFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
+                f->multiDraw = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceConditionalRenderingFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+                f->conditionalRendering = VK_TRUE;
+                f->inheritedConditionalRendering = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceTextureCompressionASTCHDRFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
+                f->textureCompressionASTC_HDR = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceMultiviewFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+                // Core multiview is implemented for vertex/fragment pipelines;
+                // geometry and tessellation stages are not supported, so
+                // multiviewGeometryShader/multiviewTessellationShader stay
+                // false.
+                f->multiview = VK_TRUE;
+                f->multiviewGeometryShader = VK_FALSE;
+                f->multiviewTessellationShader = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVariablePointersFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+                f->variablePointersStorageBuffer = VK_TRUE;
+                f->variablePointers = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceProtectedMemoryFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+                f->protectedMemory = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePipelineProtectedAccessFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT;
+                // VK_EXT_pipeline_protected_access is not advertised; all
+                // core 1.1 pipelines remain usable in both protected and
+                // unprotected command buffers.
+                f->pipelineProtectedAccess = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSamplerYcbcrConversionFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+                f->samplerYcbcrConversion = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderDrawParametersFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+                f->shaderDrawParameters = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderAtomicInt64Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+                f->scalarBlockLayout = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceImagelessFramebufferFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+                f->imagelessFramebuffer = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+                f->uniformBufferStandardLayout = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+                f->separateDepthStencilLayouts =
+                    sds_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceHostQueryResetFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+                // vkResetQueryPool is implemented for the bounded query pools
+                // and is also core Vulkan 1.2 host query reset.
+                f->hostQueryReset = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+                f->shaderTerminateInvocation =
+                    terminate_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+                f->shaderDemoteToHelperInvocation = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevicePrivateDataFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+                f->privateData = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+                f->pipelineCreationCacheControl = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+                f->shaderZeroInitializeWorkgroupMemory =
+                    zero_init_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceSubgroupSizeControlFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceInlineUniformBlockFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+                f->inlineUniformBlock = VK_TRUE;
+                f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceMaintenance4Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+                f->maintenance4 = m4_hidden ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceTexelBufferAlignmentFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceImageRobustnessFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+                // S6.4: out-of-range storage-image accesses are guarded on
+                // both backends, matching VkPhysicalDeviceVulkan13Features.
+                f->robustImageAccess =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            default:
+                break;  // unknown chains are left untouched
+        }
+        s->pNext = next;  // memset() above may have cleared it
+        s = next;
+    }
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceProperties2* pProperties) {
+    if (!pProperties) return;
+    pProperties->properties = g_physical.props;
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pProperties->pNext);
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
+        switch (s->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
+                auto* p = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+                std::memcpy(p->deviceUUID, kAuroraDeviceUUID, VK_UUID_SIZE);
+                std::memcpy(p->driverUUID, kAuroraDriverUUID, VK_UUID_SIZE);
+                std::memset(p->deviceLUID, 0, VK_LUID_SIZE);
+                p->deviceNodeMask = 0;
+                p->deviceLUIDValid = VK_FALSE;
+                p->subgroupSize = 32;
+                p->subgroupSupportedStages = kSubgroupStages;
+                p->subgroupSupportedOperations = kSubgroupOperations;
+                p->subgroupQuadOperationsInAllStages = VK_FALSE;
+                p->pointClippingBehavior =
+                    VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+                p->maxMultiviewViewCount = kMaxMultiviewViewCount;
+                p->maxMultiviewInstanceIndex = kMaxMultiviewInstanceIndex;
+                p->protectedNoFault = VK_FALSE;
+                p->maxPerSetDescriptors = kMaxPerSetDescriptors;
+                p->maxMemoryAllocationSize = kMaxMemoryAllocationSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
+                auto* p = reinterpret_cast<VkPhysicalDeviceVulkan12Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+                p->driverID = VK_DRIVER_ID_MESA_LLVMPIPE;
+                std::snprintf(p->driverName, sizeof p->driverName,
+                              "aurora AISA RefBackend");
+                std::snprintf(p->driverInfo, sizeof p->driverInfo,
+                              "Aurora Vulkan compute subset");
+                p->conformanceVersion = {1, 3, 0, 0};
+                // Mirror VkPhysicalDeviceFloatControlsProperties exactly so
+                // the promoted 1.2 struct and the standalone query agree.
+                p->denormBehaviorIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->roundingModeIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat16 = VK_TRUE;
+                // Mirror VkPhysicalDeviceDescriptorIndexingProperties
+                // exactly.  Populate every per-stage/per-set update-after-bind
+                // limit from the corresponding base limit; leaving any zero
+                // would violate the advertised minimum limits.
+                const VkPhysicalDeviceLimits& dl =
+                    g_physical.props.limits;
+                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->shaderUniformBufferArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->shaderSampledImageArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->shaderStorageBufferArrayNonUniformIndexingNative =
+                    VK_TRUE;
+                p->shaderStorageImageArrayNonUniformIndexingNative = VK_TRUE;
+                p->shaderInputAttachmentArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->robustBufferAccessUpdateAfterBind = VK_TRUE;
+                p->quadDivergentImplicitLod = VK_FALSE;
+                p->maxPerStageDescriptorUpdateAfterBindSamplers =
+                    dl.maxPerStageDescriptorSamplers;
+                p->maxPerStageDescriptorUpdateAfterBindUniformBuffers =
+                    dl.maxPerStageDescriptorUniformBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+                    dl.maxPerStageDescriptorStorageBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
+                    dl.maxPerStageDescriptorSampledImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
+                    dl.maxPerStageDescriptorStorageImages;
+                p->maxPerStageDescriptorUpdateAfterBindInputAttachments =
+                    dl.maxPerStageDescriptorInputAttachments;
+                p->maxPerStageUpdateAfterBindResources =
+                    dl.maxPerStageResources;
+                p->maxDescriptorSetUpdateAfterBindSamplers =
+                    dl.maxDescriptorSetSamplers;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffers =
+                    dl.maxDescriptorSetUniformBuffers;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+                    dl.maxDescriptorSetUniformBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
+                    dl.maxDescriptorSetStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+                    dl.maxDescriptorSetStorageBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindSampledImages =
+                    dl.maxDescriptorSetSampledImages;
+                p->maxDescriptorSetUpdateAfterBindStorageImages =
+                    dl.maxDescriptorSetStorageImages;
+                p->maxDescriptorSetUpdateAfterBindInputAttachments =
+                    dl.maxDescriptorSetInputAttachments;
+                p->maxTimelineSemaphoreValueDifference =
+                    std::numeric_limits<uint64_t>::max();
+                p->supportedDepthResolveModes =
+                    VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+                    VK_RESOLVE_MODE_AVERAGE_BIT |
+                    VK_RESOLVE_MODE_MIN_BIT |
+                    VK_RESOLVE_MODE_MAX_BIT;
+                p->supportedStencilResolveModes =
+                    VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+                    VK_RESOLVE_MODE_MIN_BIT |
+                    VK_RESOLVE_MODE_MAX_BIT;
+                p->independentResolveNone = VK_TRUE;
+                p->independentResolve = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceDepthStencilResolveProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES;
+                p->supportedDepthResolveModes =
+                    VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+                    VK_RESOLVE_MODE_AVERAGE_BIT |
+                    VK_RESOLVE_MODE_MIN_BIT |
+                    VK_RESOLVE_MODE_MAX_BIT;
+                p->supportedStencilResolveModes =
+                    VK_RESOLVE_MODE_SAMPLE_ZERO_BIT |
+                    VK_RESOLVE_MODE_MIN_BIT |
+                    VK_RESOLVE_MODE_MAX_BIT;
+                p->independentResolveNone = VK_TRUE;
+                p->independentResolve = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceProvokingVertexPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_PROPERTIES_EXT;
+                // Each pipeline stores its own FIRST/LAST mode, including
+                // across pipeline switches in one render pass.
+                p->provokingVertexModePerPipeline = VK_TRUE;
+                p->transformFeedbackPreservesTriangleFanProvokingVertex =
+                    VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePushDescriptorPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
+                p->maxPushDescriptors = kMaxPushDescriptors;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT;
+                // Dynamic topology stays bounded to the supported non-patch
+                // list/strip/fan/point/line set.
+                p->dynamicPrimitiveTopologyUnrestricted = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT;
+                p->maxVertexAttribDivisor = kMaxVertexAttribDivisor;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
+                p->maxVertexAttribDivisor = kMaxVertexAttribDivisor;
+                p->supportsNonZeroFirstInstance = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
+                auto* p = reinterpret_cast<VkPhysicalDeviceVulkan13Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+                // Mirror VkPhysicalDeviceTexelBufferAlignmentProperties.
+                p->storageTexelBufferOffsetAlignmentBytes = 16;
+                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->uniformTexelBufferOffsetAlignmentBytes = 16;
+                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                // Mirror VkPhysicalDeviceMaintenance4Properties.
+                p->maxBufferSize = kMaxBufferSize;
+                // Mirror VkPhysicalDeviceInlineUniformBlockProperties exactly
+                // so promoted 1.3 properties and the standalone query agree.
+                p->maxInlineUniformBlockSize = kMaxInlineUniformBlockSize;
+                p->maxPerStageDescriptorInlineUniformBlocks =
+                    kMaxPerStageInlineUniformBlocks;
+                p->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
+                    kMaxPerStageInlineUniformBlocks;
+                p->maxDescriptorSetInlineUniformBlocks =
+                    kMaxDescriptorSetInlineUniformBlocks;
+                p->maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
+                    kMaxDescriptorSetInlineUniformBlocks;
+                p->maxInlineUniformTotalSize = kMaxInlineUniformTotalSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: {
+                auto* p = reinterpret_cast<VkPhysicalDeviceSubgroupProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+                p->subgroupSize = 32;
+                p->supportedStages = kSubgroupStages;
+                p->supportedOperations = kSubgroupOperations;
+                p->quadOperationsInAllStages = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceDescriptorIndexingProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+                const VkPhysicalDeviceLimits& dl =
+                    g_physical.props.limits;
+                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->shaderUniformBufferArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->shaderSampledImageArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->shaderStorageBufferArrayNonUniformIndexingNative =
+                    VK_TRUE;
+                p->shaderStorageImageArrayNonUniformIndexingNative = VK_TRUE;
+                p->shaderInputAttachmentArrayNonUniformIndexingNative =
+                    VK_FALSE;
+                p->robustBufferAccessUpdateAfterBind = VK_TRUE;
+                p->quadDivergentImplicitLod = VK_FALSE;
+                p->maxPerStageDescriptorUpdateAfterBindSamplers =
+                    dl.maxPerStageDescriptorSamplers;
+                p->maxPerStageDescriptorUpdateAfterBindUniformBuffers =
+                    dl.maxPerStageDescriptorUniformBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+                    dl.maxPerStageDescriptorStorageBuffers;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
+                    dl.maxPerStageDescriptorSampledImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
+                    dl.maxPerStageDescriptorStorageImages;
+                p->maxPerStageDescriptorUpdateAfterBindInputAttachments =
+                    dl.maxPerStageDescriptorInputAttachments;
+                p->maxPerStageUpdateAfterBindResources =
+                    dl.maxPerStageResources;
+                p->maxDescriptorSetUpdateAfterBindSamplers =
+                    dl.maxDescriptorSetSamplers;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffers =
+                    dl.maxDescriptorSetUniformBuffers;
+                p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
+                    dl.maxDescriptorSetUniformBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
+                    dl.maxDescriptorSetStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
+                    dl.maxDescriptorSetStorageBuffersDynamic;
+                p->maxDescriptorSetUpdateAfterBindSampledImages =
+                    dl.maxDescriptorSetSampledImages;
+                p->maxDescriptorSetUpdateAfterBindStorageImages =
+                    dl.maxDescriptorSetStorageImages;
+                p->maxDescriptorSetUpdateAfterBindInputAttachments =
+                    dl.maxDescriptorSetInputAttachments;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceRobustness2PropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_PROPERTIES_EXT;
+                p->robustStorageBufferAccessSizeAlignment = 1;
+                p->robustUniformBufferAccessSizeAlignment = 1;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMultiDrawPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_PROPERTIES_EXT;
+                p->maxMultiDrawCount = 64;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
+                auto* p = reinterpret_cast<VkPhysicalDeviceIDProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                std::memcpy(p->deviceUUID, kAuroraDeviceUUID, VK_UUID_SIZE);
+                std::memcpy(p->driverUUID, kAuroraDriverUUID, VK_UUID_SIZE);
+                p->deviceLUIDValid = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePCIBusInfoPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT;
+                // The UMA SoC model has no discrete PCI function; report the
+                // zero (root) address when the struct is queried. The
+                // VK_EXT_pci_bus_info extension itself is not advertised.
+                p->pciDomain = 0;
+                p->pciBus = 0;
+                p->pciDevice = 0;
+                p->pciFunction = 0;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceFloatControlsProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+                // The RefBackend uses the host's IEEE-754 float operations.
+                p->denormBehaviorIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->roundingModeIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat16 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceShaderIntegerDotProductProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+                // Dot products are emulated with ALU instructions, not
+                // hardware-accelerated: no *_accelerated flag is raised.
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceTimelineSemaphoreProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES;
+                p->maxTimelineSemaphoreValueDifference =
+                    std::numeric_limits<uint64_t>::max();
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceSamplerFilterMinmaxProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
+                // The bounded min/max subset does not guarantee the minimum
+                // single-component format set (depth/R8/R16 sampling stays
+                // compare-only) and image views support identity/RGBA
+                // component mappings only.
+                p->filterMinmaxSingleComponentFormats = VK_FALSE;
+                p->filterMinmaxImageComponentMapping = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceInlineUniformBlockProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES;
+                p->maxInlineUniformBlockSize = kMaxInlineUniformBlockSize;
+                p->maxPerStageDescriptorInlineUniformBlocks =
+                    kMaxPerStageInlineUniformBlocks;
+                p->maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
+                    kMaxPerStageInlineUniformBlocks;
+                p->maxDescriptorSetInlineUniformBlocks =
+                    kMaxDescriptorSetInlineUniformBlocks;
+                p->maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
+                    kMaxDescriptorSetInlineUniformBlocks;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance4Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES;
+                p->maxBufferSize = kMaxBufferSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceSubgroupSizeControlProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceTexelBufferAlignmentProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_PROPERTIES;
+                p->storageTexelBufferOffsetAlignmentBytes = 16;
+                p->storageTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                p->uniformTexelBufferOffsetAlignmentBytes = 16;
+                p->uniformTexelBufferOffsetSingleTexelAlignment = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMultiviewProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+                p->maxMultiviewViewCount = kMaxMultiviewViewCount;
+                p->maxMultiviewInstanceIndex = kMaxMultiviewInstanceIndex;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceProtectedMemoryProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES;
+                p->protectedNoFault = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDevicePointClippingProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
+                p->pointClippingBehavior =
+                    VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceMaintenance3Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+                p->maxPerSetDescriptors = kMaxPerSetDescriptors;
+                p->maxMemoryAllocationSize = kMaxMemoryAllocationSize;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
+                auto* p =
+                    reinterpret_cast<VkPhysicalDeviceDriverProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+                p->driverID = VK_DRIVER_ID_MESA_LLVMPIPE;
+                std::snprintf(p->driverName, sizeof p->driverName,
+                              "aurora AISA RefBackend");
+                std::snprintf(p->driverInfo, sizeof p->driverInfo,
+                              "Aurora Vulkan compute subset");
+                p->conformanceVersion = {1, 3, 0, 0};
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceCooperativeMatrixPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                // The lowering is compute-only.
+                p->cooperativeMatrixSupportedStages =
+                    VK_SHADER_STAGE_COMPUTE_BIT;
+                break;
+            }
+            default:
+                break;
+        }
+        s->pNext = next;  // memset() above may have cleared it
+        s = next;
+    }
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
+    VkPhysicalDevice physicalDevice, uint32_t* pCount,
+    VkQueueFamilyProperties2* pProps) {
+    if (!pCount) return;
+    if (!pProps) {
+        *pCount = 1;
+        return;
+    }
+    const uint32_t n = *pCount < 1 ? 0u : 1u;
+    if (n == 1) pProps[0].queueFamilyProperties = g_physical.queue_family;
+    *pCount = n;
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pProps) {
+    if (!pProps) return;
+    pProps->memoryProperties = g_physical.memory;
+    (void)physicalDevice;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(
+    VkPhysicalDevice physicalDevice, VkFormat format,
+    VkFormatProperties2* pProps) {
+    if (!pProps) return;
+    vkGetPhysicalDeviceFormatProperties(physicalDevice, format,
+                                        &pProps->formatProperties);
+    // Vulkan 1.3 / VK_KHR_format_feature_flags2: mirror the core format
+    // feature flags into any chained VkFormatProperties3 output structure.
+    for (VkBaseOutStructure* s =
+             reinterpret_cast<VkBaseOutStructure*>(pProps->pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3) {
+            auto* f3 = reinterpret_cast<VkFormatProperties3*>(s);
+            f3->linearTilingFeatures =
+                pProps->formatProperties.linearTilingFeatures;
+            f3->optimalTilingFeatures =
+                pProps->formatProperties.optimalTilingFeatures;
+            f3->bufferFeatures = pProps->formatProperties.bufferFeatures;
+        }
+    }
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceImageFormatProperties2(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
+    VkImageFormatProperties2* pImageFormatProperties) {
+    if (!pImageFormatInfo || !pImageFormatProperties)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pImageFormatInfo->sType !=
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2) {
+        ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: bad "
+                  "pImageFormatInfo sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    bool has_external_info = false;
+    VkExternalMemoryHandleTypeFlagBits external_handle_type =
+        static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    std::vector<VkFormat> format_list;
+    bool seen_format_list = false;
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pImageFormatInfo->pNext);
+         s;) {
+        const VkBaseInStructure* next = s->pNext;
+        if (++chain_count > 64) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: malformed "
+                      "or cyclic pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO) {
+            if (has_external_info) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkPhysicalDeviceExternalImageFormatInfo");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const auto* ext =
+                reinterpret_cast<const VkPhysicalDeviceExternalImageFormatInfo*>(
+                    s);
+            has_external_info = true;
+            external_handle_type = ext->handleType;
+            s = next;
+            continue;
+        }
+        if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+            if (seen_format_list) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkImageFormatListCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            seen_format_list = true;
+            const auto* fl =
+                reinterpret_cast<const VkImageFormatListCreateInfo*>(s);
+            if (fl->viewFormatCount != 0 && !fl->pViewFormats) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "VkImageFormatListCreateInfo has viewFormatCount %u "
+                          "with a null pViewFormats", fl->viewFormatCount);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (fl->viewFormatCount != 0)
+                format_list.assign(fl->pViewFormats,
+                                   fl->pViewFormats + fl->viewFormatCount);
+            s = next;
+            continue;
+        }
+        ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
+                  "pImageFormatInfo pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pImageFormatProperties->sType !=
+        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2) {
+        ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: bad output "
+                  "sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkExternalImageFormatProperties* external_out = nullptr;
+    VkSamplerYcbcrConversionImageFormatProperties* ycbcr_out = nullptr;
+    for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
+             pImageFormatProperties->pNext);
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
+        if (s->sType == VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES) {
+            if (external_out) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate VkExternalImageFormatProperties output");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            external_out = reinterpret_cast<VkExternalImageFormatProperties*>(s);
+            s = next;
+            continue;
+        }
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES) {
+            if (ycbcr_out) {
+                ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: "
+                          "duplicate "
+                          "VkSamplerYcbcrConversionImageFormatProperties "
+                          "output");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ycbcr_out = reinterpret_cast<
+                VkSamplerYcbcrConversionImageFormatProperties*>(s);
+            s = next;
+            continue;
+        }
+        ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: unsupported "
+                  "output pNext structure sType %u",
+                  static_cast<unsigned>(s->sType));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const bool external_query =
+        has_external_info &&
+        external_handle_type != static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
+    if (external_query) {
+        if (!g_physical.external_memory_capabilities) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: external "
+                      "memory capabilities are not enabled for this instance");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!external_handle_type_supported(external_handle_type)) {
+            ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: external "
+                      "handle type 0x%x is not supported (only "
+                      "OPAQUE_FD)",
+                      static_cast<unsigned>(external_handle_type));
+            std::memset(&pImageFormatProperties->imageFormatProperties, 0,
+                        sizeof pImageFormatProperties->imageFormatProperties);
+            if (external_out)
+                std::memset(&external_out->externalMemoryProperties, 0,
+                            sizeof external_out->externalMemoryProperties);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    if (ycbcr_out)
+        ycbcr_out->combinedImageSamplerDescriptorCount = 1;
+    const VkResult base_result = query_image_format_properties_impl(
+        pImageFormatInfo->format, pImageFormatInfo->type,
+        pImageFormatInfo->tiling, pImageFormatInfo->usage,
+        pImageFormatInfo->flags,
+        seen_format_list ? &format_list : nullptr,
+        &pImageFormatProperties->imageFormatProperties);
+    if (external_out) {
+        std::memset(&external_out->externalMemoryProperties, 0,
+                    sizeof external_out->externalMemoryProperties);
+        if (base_result == VK_SUCCESS && external_query)
+            fill_external_memory_properties(
+                &external_out->externalMemoryProperties, external_handle_type);
+    }
+    return base_result;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceSparseImageFormatProperties(
+    VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
+    VkSampleCountFlagBits samples, VkImageUsageFlags usage,
+    VkImageTiling tiling, uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties* pProperties) {
+    (void)physicalDevice;
+    (void)format;
+    (void)type;
+    (void)samples;
+    (void)usage;
+    (void)tiling;
+    (void)pProperties;
+    if (pPropertyCount) *pPropertyCount = 0;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties2* pProperties) {
+    (void)physicalDevice;
+    (void)pProperties;
+    if (!pPropertyCount) return;
+    *pPropertyCount = 0;
+    if (!pFormatInfo ||
+        pFormatInfo->sType !=
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2) {
+        ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: null "
+                  "pFormatInfo or bad sType");
+        return;
+    }
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pFormatInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: "
+                      "malformed or cyclic pNext chain");
+            return;
+        }
+        ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: "
+                  "unsupported pNext structure sType %u in a device without "
+                  "sparse binding support",
+                  static_cast<unsigned>(s->sType));
+        return;
+    }
+    // Sparse binding is not advertised (sparseAddressSpaceSize = 0 and the
+    // sparseBinding feature is false), so every format/usage reports zero
+    // sparse image format properties consistently with the sparse memory
+    // requirement queries.
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceSparseImageFormatProperties2KHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties2* pProperties) {
+    vkGetPhysicalDeviceSparseImageFormatProperties2(
+        physicalDevice, pFormatInfo, pPropertyCount, pProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalBufferProperties(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
+    VkExternalBufferProperties* pExternalBufferProperties) {
+    if (!pExternalBufferProperties) return;
+    std::memset(&pExternalBufferProperties->externalMemoryProperties, 0,
+                sizeof pExternalBufferProperties->externalMemoryProperties);
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: invalid "
+                  "physical device");
+        return;
+    }
+    if (!g_physical.external_memory_capabilities) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: external "
+                  "memory capabilities are not enabled for this instance");
+        return;
+    }
+    if (!pExternalBufferInfo) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: null info");
+        return;
+    }
+    if (pExternalBufferInfo->sType !=
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: bad info "
+                  "sType");
+        return;
+    }
+    if (pExternalBufferInfo->pNext) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: unsupported "
+                  "pNext structure sType %u",
+                  static_cast<unsigned>(
+                      reinterpret_cast<const VkBaseInStructure*>(
+                          pExternalBufferInfo->pNext)
+                          ->sType));
+        return;
+    }
+    if (!external_handle_type_supported(pExternalBufferInfo->handleType))
+        return;
+    if (pExternalBufferInfo->flags != 0 ||
+        !buffer_usage_supported(pExternalBufferInfo->usage))
+        return;
+    fill_external_memory_properties(
+        &pExternalBufferProperties->externalMemoryProperties,
+        pExternalBufferInfo->handleType);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalBufferPropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalBufferInfo* pExternalBufferInfo,
+    VkExternalBufferProperties* pExternalBufferProperties) {
+    vkGetPhysicalDeviceExternalBufferProperties(
+        physicalDevice, pExternalBufferInfo, pExternalBufferProperties);
+}
+
+namespace aurora_icd {
+
+bool ext_instance_supports_fence_capabilities(const VkPhysicalDevice_T* pd) {
+    return pd && (pd->instance_api_version >= VK_API_VERSION_1_1 ||
+                  pd->instance_extensions.count(
+                      "VK_KHR_external_fence_capabilities") != 0);
+}
+
+bool ext_instance_supports_sem_capabilities(const VkPhysicalDevice_T* pd) {
+    return pd && (pd->instance_api_version >= VK_API_VERSION_1_1 ||
+                  pd->instance_extensions.count(
+                      "VK_KHR_external_semaphore_capabilities") != 0);
+}
+
+// Device-side availability of the Vulkan 1.1 core external fence/semaphore
+// object model (VkExport*CreateInfo, VkImport*Flags).  On a Vulkan 1.1+
+// instance this is core functionality; on a 1.0 instance it requires both the
+// device extension and its capability instance extension.
+bool ext_fence_core_available(const VkDevice_T* d) {
+    if (!d) return false;
+    if (d->instance_api_version >= VK_API_VERSION_1_1) return true;
+    return d->enabled_extensions.count("VK_KHR_external_fence") != 0 &&
+           d->instance_extensions.count(
+               "VK_KHR_external_fence_capabilities") != 0;
+}
+
+bool ext_sem_core_available(const VkDevice_T* d) {
+    if (!d) return false;
+    if (d->instance_api_version >= VK_API_VERSION_1_1) return true;
+    return d->enabled_extensions.count("VK_KHR_external_semaphore") != 0 &&
+           d->instance_extensions.count(
+               "VK_KHR_external_semaphore_capabilities") != 0;
+}
+
+bool ext_fence_fd_available(const VkDevice_T* d) {
+    return ext_fence_core_available(d) &&
+           d->enabled_extensions.count("VK_KHR_external_fence_fd") != 0;
+}
+
+bool ext_sem_fd_available(const VkDevice_T* d) {
+    return ext_sem_core_available(d) &&
+           d->enabled_extensions.count("VK_KHR_external_semaphore_fd") != 0;
+}
+
+bool valid_single_handle_bit(VkFlags handle) {
+    return handle != 0 && (handle & (handle - 1)) == 0;
+}
+
+void zero_fence_props(VkExternalFenceProperties* p) {
+    if (!p) return;
+    p->sType = VK_STRUCTURE_TYPE_EXTERNAL_FENCE_PROPERTIES;
+    p->exportFromImportedHandleTypes = 0;
+    p->compatibleHandleTypes = 0;
+    p->externalFenceFeatures = 0;
+}
+
+void zero_semaphore_props(VkExternalSemaphoreProperties* p) {
+    if (!p) return;
+    p->sType = VK_STRUCTURE_TYPE_EXTERNAL_SEMAPHORE_PROPERTIES;
+    p->exportFromImportedHandleTypes = 0;
+    p->compatibleHandleTypes = 0;
+    p->externalSemaphoreFeatures = 0;
+}
+
+}  // namespace aurora_icd
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalFenceProperties(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalFenceInfo* pExternalFenceInfo,
+    VkExternalFenceProperties* pExternalFenceProperties) {
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice) ||
+        !pExternalFenceInfo || !pExternalFenceProperties) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: invalid "
+                  "physical device or null argument");
+        zero_fence_props(pExternalFenceProperties);
+        return;
+    }
+    zero_fence_props(pExternalFenceProperties);
+    if (!ext_instance_supports_fence_capabilities(physical_device())) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: requires "
+                  "Vulkan 1.1 or VK_KHR_external_fence_capabilities");
+        return;
+    }
+    if (pExternalFenceInfo->sType !=
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_FENCE_INFO ||
+        pExternalFenceInfo->pNext != nullptr) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: bad sType or "
+                  "unsupported pNext");
+        return;
+    }
+    if (!valid_single_handle_bit(pExternalFenceInfo->handleType)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: invalid "
+                  "handleType 0x%x",
+                  static_cast<unsigned>(pExternalFenceInfo->handleType));
+        return;
+    }
+    if (pExternalFenceInfo->handleType !=
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        // Valid but unsupported external fence handle types report zero
+        // features (e.g. SYNC_FD, Win32).
+        return;
+    }
+    pExternalFenceProperties->exportFromImportedHandleTypes =
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalFenceProperties->compatibleHandleTypes =
+        VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalFenceProperties->externalFenceFeatures =
+        VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT |
+        VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalFencePropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalFenceInfo* pExternalFenceInfo,
+    VkExternalFenceProperties* pExternalFenceProperties) {
+    vkGetPhysicalDeviceExternalFenceProperties(
+        physicalDevice, pExternalFenceInfo, pExternalFenceProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalSemaphoreProperties(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo,
+    VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
+    if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
+                ObjType::PhysicalDevice) ||
+        !pExternalSemaphoreInfo || !pExternalSemaphoreProperties) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "physical device or null argument");
+        zero_semaphore_props(pExternalSemaphoreProperties);
+        return;
+    }
+    zero_semaphore_props(pExternalSemaphoreProperties);
+    if (!ext_instance_supports_sem_capabilities(physical_device())) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: requires "
+                  "Vulkan 1.1 or VK_KHR_external_semaphore_capabilities");
+        return;
+    }
+    if (pExternalSemaphoreInfo->sType !=
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_SEMAPHORE_INFO) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: bad sType");
+        return;
+    }
+    const VkSemaphoreTypeCreateInfo* type_info = nullptr;
+    int prop_chain_count = 0;
+    for (const VkBaseInStructure* b = reinterpret_cast<
+             const VkBaseInStructure*>(pExternalSemaphoreInfo->pNext);
+         b; b = b->pNext) {
+        if (++prop_chain_count > 16 ||
+            b->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO ||
+            type_info) {
+            ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: "
+                      "malformed, unsupported or duplicate pNext structure "
+                      "sType %u",
+                      static_cast<unsigned>(b->sType));
+            return;
+        }
+        type_info = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
+    }
+    if (type_info &&
+        type_info->semaphoreType != VK_SEMAPHORE_TYPE_BINARY &&
+        type_info->semaphoreType != VK_SEMAPHORE_TYPE_TIMELINE) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "semaphoreType %d",
+                  static_cast<int>(type_info->semaphoreType));
+        return;
+    }
+    if (!valid_single_handle_bit(pExternalSemaphoreInfo->handleType)) {
+        ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: invalid "
+                  "handleType 0x%x",
+                  static_cast<unsigned>(pExternalSemaphoreInfo->handleType));
+        return;
+    }
+    if (pExternalSemaphoreInfo->handleType !=
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) {
+        // Valid but unsupported external semaphore handle types (SYNC_FD,
+        // Win32, dma-buf/syncobj, ...) report zero features.
+        return;
+    }
+    pExternalSemaphoreProperties->exportFromImportedHandleTypes =
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalSemaphoreProperties->compatibleHandleTypes =
+        VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    pExternalSemaphoreProperties->externalSemaphoreFeatures =
+        VK_EXTERNAL_SEMAPHORE_FEATURE_EXPORTABLE_BIT |
+        VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceExternalSemaphorePropertiesKHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceExternalSemaphoreInfo* pExternalSemaphoreInfo,
+    VkExternalSemaphoreProperties* pExternalSemaphoreProperties) {
+    vkGetPhysicalDeviceExternalSemaphoreProperties(
+        physicalDevice, pExternalSemaphoreInfo, pExternalSemaphoreProperties);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
+    VkPhysicalDevice physicalDevice, uint32_t* pToolCount,
+    VkPhysicalDeviceToolProperties* pToolProperties) {
+    (void)physicalDevice;
+    (void)pToolProperties;
+    if (pToolCount) *pToolCount = 0;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR* pProperties) {
+    (void)physicalDevice;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t count =
+        sizeof(kCoopMatProperties) / sizeof(kCoopMatProperties[0]);
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    if (*pPropertyCount < count) {
+        *pPropertyCount = count;
+        return VK_INCOMPLETE;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        pProperties[i].sType =
+            VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        pProperties[i].MSize = kCoopMatProperties[i].m;
+        pProperties[i].NSize = kCoopMatProperties[i].n;
+        pProperties[i].KSize = kCoopMatProperties[i].k;
+        pProperties[i].AType = kCoopMatProperties[i].a;
+        pProperties[i].BType = kCoopMatProperties[i].b;
+        pProperties[i].CType = kCoopMatProperties[i].c;
+        pProperties[i].ResultType = kCoopMatProperties[i].r;
+        pProperties[i].saturatingAccumulation =
+            kCoopMatProperties[i].saturating;
+        pProperties[i].scope = kCoopMatProperties[i].scope;
+    }
+    *pPropertyCount = count;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
+                                     const char* pLayerName,
+                                     uint32_t* pPropertyCount,
+                                     VkExtensionProperties* pProperties) {
+    (void)physicalDevice;
+    if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t api = effective_api_version();
+    const auto extensions =
+        aurora_icd::advertised_device_extensions(api ? api : kApiVersion);
+    const uint32_t count = static_cast<uint32_t>(extensions.size());
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    const uint32_t n = *pPropertyCount < count ? *pPropertyCount : count;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        std::snprintf(pProperties[i].extensionName,
+                      sizeof pProperties[i].extensionName, "%s",
+                      extensions[i]->name);
+        pProperties[i].specVersion = extensions[i]->spec_version;
+    }
+    *pPropertyCount = n;
+    return n < count ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumerateDeviceLayerProperties(VkPhysicalDevice physicalDevice,
+                                 uint32_t* pPropertyCount,
+                                 VkLayerProperties* pProperties) {
+    (void)physicalDevice;
+    (void)pProperties;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    *pPropertyCount = 0;
+    return VK_SUCCESS;
+}

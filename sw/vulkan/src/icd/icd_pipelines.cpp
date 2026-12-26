@@ -1,0 +1,3115 @@
+// Pipeline layouts, pipelines, and pipeline caches.
+// (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
+#include "icd_internal.hpp"
+
+// ---------------------------------------------------------------------------
+// Pipeline layout / pipelines
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
+    VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pCreateInfo || !pPipelineLayout)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO) {
+        ICD_ERROR("vkCreatePipelineLayout: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->flags != 0 || pCreateInfo->pNext) {
+        ICD_ERROR("vkCreatePipelineLayout: layout flags/pNext are not "
+                  "supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->setLayoutCount > 0 && !pCreateInfo->pSetLayouts) {
+        ICD_ERROR("vkCreatePipelineLayout: null pSetLayouts with count %u",
+                  pCreateInfo->setLayoutCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->pushConstantRangeCount > 0 &&
+        !pCreateInfo->pPushConstantRanges) {
+        ICD_ERROR("vkCreatePipelineLayout: null pPushConstantRanges with "
+                  "count %u", pCreateInfo->pushConstantRangeCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->setLayoutCount > 8) {
+        ICD_ERROR("vkCreatePipelineLayout: more than 8 descriptor sets");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    std::lock_guard<std::recursive_mutex> descriptor_lock(
+        dev->descriptor_mutex);
+    VkPipelineLayout_T* l = new_obj<VkPipelineLayout_T>();
+    l->h.type = ObjType::PipelineLayout;
+    l->device = dev;
+    uint32_t push_layout_count = 0;
+    for (uint32_t i = 0; i < pCreateInfo->setLayoutCount; ++i) {
+        VkDescriptorSetLayout_T* sl = reinterpret_cast<VkDescriptorSetLayout_T*>(
+            pCreateInfo->pSetLayouts[i]);
+        if (!is_obj(&sl->h, ObjType::DescriptorSetLayout) ||
+            sl->device != dev ||
+            dev->live_descriptor_set_layouts.count(sl) == 0) {
+            ICD_ERROR("vkCreatePipelineLayout: invalid or destroyed descriptor "
+                      "set layout %u", i);
+            free_obj(l);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((sl->flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0) {
+            ++push_layout_count;
+            if (push_layout_count > 1) {
+                // VUID-VkPipelineLayoutCreateInfo-pSetLayouts-00293.
+                ICD_ERROR("vkCreatePipelineLayout: at most one descriptor set "
+                          "layout may be created with "
+                          "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_"
+                          "KHR");
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        l->set_layouts.push_back(sl);
+    }
+    for (uint32_t i = 0; i < pCreateInfo->pushConstantRangeCount; ++i) {
+        const VkPushConstantRange& r = pCreateInfo->pPushConstantRanges[i];
+        const VkShaderStageFlags supported_stages =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+            VK_SHADER_STAGE_COMPUTE_BIT;
+        const bool stage_flags_ok =
+            r.stageFlags != 0 &&
+            (((r.stageFlags & ~supported_stages) == 0) ||
+             r.stageFlags == VK_SHADER_STAGE_ALL ||
+             r.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS);
+        if (!stage_flags_ok) {
+            ICD_ERROR("vkCreatePipelineLayout: push constant range %u has "
+                      "unsupported stageFlags 0x%x", i,
+                      static_cast<unsigned>(r.stageFlags));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((r.offset % 4) != 0 || (r.size % 4) != 0 || r.size == 0 ||
+            r.offset + r.size > kMaxPushConstantBytes ||
+            r.offset > kMaxPushConstantBytes) {
+            ICD_ERROR("vkCreatePipelineLayout: push constant range %u [%u, %u) "
+                      "must be 4-byte aligned within the %u-byte limit", i,
+                      r.offset, r.offset + r.size, kMaxPushConstantBytes);
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        for (uint32_t j = 0; j < i; ++j) {
+            const VkPushConstantRange& p = pCreateInfo->pPushConstantRanges[j];
+            if ((p.stageFlags & r.stageFlags) != 0 &&
+                r.offset < p.offset + p.size &&
+                p.offset < r.offset + r.size) {
+                ICD_ERROR("vkCreatePipelineLayout: push constant ranges %u "
+                          "and %u overlap for overlapping stages", j, i);
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        l->push_ranges.push_back(r);
+        l->push_size = std::max(l->push_size, r.offset + r.size);
+    }
+    if (l->set_layouts.size() > 8) {
+        ICD_ERROR("vkCreatePipelineLayout: more than 8 descriptor sets");
+        free_obj(l);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkResult r = assign_pipeline_layout_slots(l);
+    if (r != VK_SUCCESS) {
+        free_obj(l);
+        return r;
+    }
+    // Pipeline layouts own the descriptor set layout binding tables they
+    // reference; the application may destroy descriptor set layout handles
+    // once the pipeline layout has been created.
+    for (VkDescriptorSetLayout_T* sl : l->set_layouts)
+        add_descriptor_set_layout_ref(sl);
+    *pPipelineLayout = reinterpret_cast<VkPipelineLayout>(l);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
+    VkDevice device, VkPipelineLayout pipelineLayout,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pipelineLayout) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    VkPipelineLayout_T* l =
+        reinterpret_cast<VkPipelineLayout_T*>(pipelineLayout);
+    if (!is_obj(&l->h, ObjType::PipelineLayout) || l->device != dev) {
+        ICD_ERROR("vkDestroyPipelineLayout: invalid pipeline layout or wrong "
+                  "device");
+        return;
+    }
+    // Pipelines keep raw pipeline-layout pointers for runtime descriptor and
+    // protected-memory validation; retire the object until device teardown
+    // while preserving its descriptor-set-layout keep-alive references.
+    l->h.magic = 0;
+    --g_live_objects;
+    dev->retired_pipeline_layouts.push_back(l);
+}
+
+namespace aurora_icd {
+
+constexpr VkPipelineCreateFlags kPipelineDerivativeFlags =
+    VK_PIPELINE_CREATE_ALLOW_DERIVATIVES_BIT |
+    VK_PIPELINE_CREATE_DERIVATIVE_BIT;
+constexpr VkPipelineCreateFlags kPipelineCacheControlFlags =
+    VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
+    VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
+
+// Validates the common pipeline-create flags and derivative/base pair.  The
+// implementation compiles every cache miss from scratch, so derivative flags
+// are accepted as legal specialization hints (the base pipeline may be
+// ignored for optimization) while unsupported flags fail loudly.
+bool validate_pipeline_create_flags(
+    VkDevice_T* d, VkPipelineCreateFlags flags, const char* api,
+    VkResult* error, VkPipelineCreateFlags extra_allowed) {
+    const VkPipelineCreateFlags allowed =
+        kPipelineDerivativeFlags | kPipelineCacheControlFlags |
+        extra_allowed;
+    if ((flags & ~allowed) != 0) {
+        if ((flags & (VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
+                      VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT)) != 0) {
+            ICD_ERROR("%s: VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT/"
+                      "PROTECTED_ACCESS_ONLY_BIT_EXT require "
+                      "VK_EXT_pipeline_protected_access, which is not "
+                      "advertised or implemented (core 1.1 pipelines remain "
+                      "usable in both protected and unprotected command "
+                      "buffers)", api);
+        } else {
+            ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
+                      static_cast<unsigned>(flags));
+        }
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if ((flags & kPipelineCacheControlFlags) != 0 &&
+        !d->pipeline_creation_cache_control) {
+        ICD_ERROR("%s: FAIL_ON_PIPELINE_COMPILE_REQUIRED and "
+                  "EARLY_RETURN_ON_FAILURE require the "
+                  "pipelineCreationCacheControl feature", api);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    return true;
+}
+
+bool validate_derivative_base(VkDevice_T* d, PipelineKind kind,
+                              VkPipelineCreateFlags flags,
+                              VkPipeline basePipelineHandle,
+                              int32_t basePipelineIndex,
+                              const VkPipeline* created, uint32_t index,
+                              const char* api, VkResult* error) {
+    if ((flags & VK_PIPELINE_CREATE_DERIVATIVE_BIT) == 0) {
+        // Per the specification, basePipelineHandle/basePipelineIndex are
+        // ignored unless VK_PIPELINE_CREATE_DERIVATIVE_BIT is set.
+        return true;
+    }
+    const bool has_handle = basePipelineHandle != VK_NULL_HANDLE;
+    const bool has_index = basePipelineIndex != -1;
+    if (has_handle == has_index) {
+        ICD_ERROR("%s: VK_PIPELINE_CREATE_DERIVATIVE_BIT requires exactly one "
+                  "of basePipelineHandle or basePipelineIndex", api);
+        *error = VK_ERROR_INITIALIZATION_FAILED;
+        return false;
+    }
+    if (has_index) {
+        if (basePipelineIndex < 0 ||
+            static_cast<uint32_t>(basePipelineIndex) >= index ||
+            created[basePipelineIndex] == VK_NULL_HANDLE) {
+            ICD_ERROR("%s: basePipelineIndex %d does not refer to an earlier "
+                      "valid pipeline in this batch", api, basePipelineIndex);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+    } else {
+        VkPipeline_T* base =
+            reinterpret_cast<VkPipeline_T*>(basePipelineHandle);
+        if (!is_obj(&base->h, ObjType::Pipeline) || base->device != d ||
+            base->kind != kind) {
+            ICD_ERROR("%s: invalid base pipeline handle", api);
+            *error = VK_ERROR_INITIALIZATION_FAILED;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool collect_specialization_constants(const VkSpecializationInfo* si,
+                                     const char* api,
+                                     std::map<uint32_t, uint32_t>* out) {
+    if (!si || si->mapEntryCount == 0) return true;
+    if (!si->pMapEntries || (si->dataSize > 0 && !si->pData)) {
+        ICD_ERROR("%s: malformed specialization info (null map entries/data)",
+                  api);
+        return false;
+    }
+    for (uint32_t e = 0; e < si->mapEntryCount; ++e) {
+        const VkSpecializationMapEntry& me = si->pMapEntries[e];
+        if (me.size != 4) {
+            ICD_ERROR("%s: specialization constant %u has size %u; only "
+                      "4-byte scalar overrides are supported",
+                      api, me.constantID, static_cast<unsigned>(me.size));
+            return false;
+        }
+        if ((me.offset % 4) != 0 ||
+            static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
+            ICD_ERROR("%s: specialization constant %u range [%llu, +%llu) is "
+                      "outside the %llu-byte data block or misaligned",
+                      api, me.constantID,
+                      static_cast<unsigned long long>(me.offset),
+                      static_cast<unsigned long long>(me.size),
+                      static_cast<unsigned long long>(si->dataSize));
+            return false;
+        }
+        if (out->count(me.constantID)) {
+            ICD_ERROR("%s: duplicate specialization constant id %u", api,
+                      me.constantID);
+            return false;
+        }
+        uint32_t value = 0;
+        std::memcpy(&value,
+                    static_cast<const uint8_t*>(si->pData) + me.offset,
+                    sizeof(value));
+        (*out)[me.constantID] = value;
+    }
+    return true;
+}
+
+VkResult validate_pipeline_cache(VkDevice_T* d, VkPipelineCache cache,
+                                 const char* api) {
+    if (cache == VK_NULL_HANDLE) return VK_SUCCESS;
+    VkPipelineCache_T* c = reinterpret_cast<VkPipelineCache_T*>(cache);
+    if (!is_obj(&c->h, ObjType::PipelineCache) || c->device != d) {
+        ICD_ERROR("%s: invalid pipeline cache handle", api);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
+}
+
+}  // namespace aurora_icd
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkComputePipelineCreateInfo* pCreateInfos,
+    const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    aurora::trace::Span trace_span(
+        "vkCreateComputePipelines",
+        aurora::trace::Args().num("createInfoCount", createInfoCount));
+    (void)pAllocator;
+    if (!valid_device(device) ||
+        (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    {
+        VkResult cache_result =
+            validate_pipeline_cache(d, pipelineCache, "vkCreateComputePipelines");
+        if (cache_result != VK_SUCCESS) return cache_result;
+    }
+    for (uint32_t i = 0; i < createInfoCount; ++i)
+        pPipelines[i] = VK_NULL_HANDLE;
+    VkResult overall = VK_SUCCESS;
+    for (uint32_t i = 0; i < createInfoCount; ++i) {
+        const VkComputePipelineCreateInfo& ci = pCreateInfos[i];
+        const VkPipelineShaderStageCreateInfo& stage = ci.stage;
+        if (ci.sType != VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO) {
+            ICD_ERROR("vkCreateComputePipelines: bad createInfo sType");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        VkResult flag_error = VK_SUCCESS;
+        if (!validate_pipeline_create_flags(
+                d, ci.flags, "vkCreateComputePipelines", &flag_error,
+                VK_PIPELINE_CREATE_DISPATCH_BASE_BIT)) {
+            overall = flag_error;
+            continue;
+        }
+        if ((ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0 &&
+            !device_has_device_group(d)) {
+            ICD_ERROR("vkCreateComputePipelines: "
+                      "VK_PIPELINE_CREATE_DISPATCH_BASE_BIT requires "
+                      "Vulkan 1.1 or VK_KHR_device_group");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (!validate_derivative_base(
+                d, PipelineKind::Compute, ci.flags, ci.basePipelineHandle,
+                ci.basePipelineIndex, pPipelines, i, "vkCreateComputePipelines",
+                &flag_error)) {
+            overall = flag_error;
+            continue;
+        }
+        if ((ci.flags &
+             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
+            // The bounded pipeline cache stores no serialized pipeline blobs,
+            // so every pipeline create requires compilation and must report
+            // VK_PIPELINE_COMPILE_REQUIRED without creating an object.
+            if (overall == VK_SUCCESS)
+                overall = VK_PIPELINE_COMPILE_REQUIRED;
+            if ((ci.flags &
+                 VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+                break;
+            continue;
+        }
+        const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+        bool compute_pnext_ok = true;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+             b; b = b->pNext) {
+            if (b->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                if (feedback) {
+                    ICD_ERROR("vkCreateComputePipelines: duplicate pipeline "
+                              "creation feedback pNext");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    feedback = nullptr;
+                    compute_pnext_ok = false;
+                    break;
+                }
+                feedback = reinterpret_cast<
+                    const VkPipelineCreationFeedbackCreateInfo*>(b);
+            } else {
+                ICD_ERROR("vkCreateComputePipelines: unsupported pipeline "
+                          "create pNext structure sType %u",
+                          static_cast<unsigned>(b->sType));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                feedback = nullptr;
+                compute_pnext_ok = false;
+                break;
+            }
+        }
+        if (!compute_pnext_ok) continue;
+        if (!validate_pipeline_creation_feedback(feedback, 1)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (stage.sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
+            stage.pNext) {
+            ICD_ERROR("vkCreateComputePipelines: invalid shader stage sType "
+                      "or unsupported pNext");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (stage.flags != 0) {
+            ICD_ERROR("vkCreateComputePipelines: shader stage flags 0x%x are "
+                      "not supported",
+                      static_cast<unsigned>(stage.flags));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (stage.stage != VK_SHADER_STAGE_COMPUTE_BIT) {
+            ICD_ERROR("vkCreateComputePipelines: stage is not a compute shader");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        VkShaderModule_T* module =
+            reinterpret_cast<VkShaderModule_T*>(stage.module);
+        VkPipelineLayout_T* layout =
+            reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
+        if (!is_obj(&module->h, ObjType::ShaderModule) ||
+            !is_obj(&layout->h, ObjType::PipelineLayout)) {
+            ICD_ERROR("vkCreateComputePipelines: invalid shader module or "
+                      "pipeline layout");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (!stage.pName || stage.pName[0] == '\0') {
+            ICD_ERROR("vkCreateComputePipelines: missing entry point name");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        aurora::CompileOptions opts;
+        if (!collect_specialization_constants(
+                stage.pSpecializationInfo, "vkCreateComputePipelines",
+                &opts.spec_constant_u32)) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        opts.binding_offsets = layout->slot_offsets;
+        collect_binding_counts(layout, &opts);
+        opts.robust_buffer_access =
+            d->robust_buffer_access || d->null_descriptor ||
+            d->robust_buffer_access2;
+        opts.robust_buffer_access2 = d->robust_buffer_access2;
+        opts.scalar_block_layout = d->scalar_block_layout;
+        opts.uniform_buffer_standard_layout =
+            d->uniform_buffer_standard_layout;
+        opts.relaxed_block_layout = d->relaxed_block_layout_available;
+        opts.shader_demote_to_helper_invocation =
+            d->shader_demote_to_helper_invocation;
+        opts.shader_terminate_invocation = d->shader_terminate_invocation;
+        opts.shader_zero_initialize_workgroup_memory =
+            d->shader_zero_initialize_workgroup_memory;
+        opts.entry_point_name = stage.pName;
+        // Keep the simulator's narrow-address compile mode; compile
+        // storage-buffer addressing with 32-bit adds when that backend is
+        // active.
+        opts.narrow_addresses = d->backend->requires_narrow_addresses();
+        opts.dispatch_base =
+            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+        aurora::CompileResult cr = compile_shader(
+            reinterpret_cast<const uint8_t*>(module->code.data()),
+            module->code.size() * 4, opts);
+        if (!cr.ok) {
+            ICD_ERROR("compute pipeline for '%s' rejected: %s",
+                      stage.pName, cr.error.c_str());
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        {
+            std::string storage16_error;
+            if (!aurora_icd::validate_storage16_pipeline_features(
+                    storage16_enabled_features(d), cr, "compute",
+                    &storage16_error)) {
+                ICD_ERROR("compute pipeline for '%s' rejected: %s",
+                          stage.pName, storage16_error.c_str());
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        if (cr.uses_bda && !d->buffer_device_address) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "PhysicalStorageBuffer requires the bufferDeviceAddress "
+                      "feature to be enabled at device creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (cr.uses_variable_pointers && !d->variable_pointers) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "VariablePointers (Workgroup pointer values) requires "
+                      "the variablePointers feature to be enabled at device "
+                      "creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (cr.uses_variable_pointers_storage_buffer &&
+            !d->variable_pointers_storage_buffer) {
+            ICD_ERROR("compute pipeline for '%s' rejected: "
+                      "VariablePointersStorageBuffer (StorageBuffer pointer "
+                      "values) requires the variablePointersStorageBuffer "
+                      "feature to be enabled at device creation",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (cr.requires_shader_draw_parameters &&
+            !d->shader_draw_parameters) {
+            ICD_ERROR("compute pipeline for '%s' rejected: shader declares "
+                      "the SPIR-V DrawParameters capability or "
+                      "SPV_KHR_shader_draw_parameters extension but the "
+                      "shaderDrawParameters feature is not enabled",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (cr.graphics.push_constant_access_end >
+            cr.graphics.push_constant_access_offset) {
+            const uint32_t begin = cr.graphics.push_constant_access_offset;
+            const uint32_t end = cr.graphics.push_constant_access_end;
+            if (!push_constant_stage_range_covered(
+                    layout, VK_SHADER_STAGE_COMPUTE_BIT, begin, end)) {
+                ICD_ERROR("vkCreateComputePipelines: shader reads push "
+                          "constants in [%u, %u) but no declared compute "
+                          "range covers those bytes", begin, end);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        const uint64_t local_invocations =
+            static_cast<uint64_t>(cr.local_size[0]) * cr.local_size[1] *
+            cr.local_size[2];
+        if (cr.local_size[0] == 0 || cr.local_size[0] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            cr.local_size[1] == 0 || cr.local_size[1] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            cr.local_size[2] == 0 || cr.local_size[2] > aurora::kAisaMaxWorkgroupSizeAxis ||
+            local_invocations == 0 ||
+            local_invocations > aurora::kAisaMaxWorkgroupInvocations) {
+            ICD_ERROR("compute pipeline for '%s' rejected: local size "
+                      "%ux%ux%u exceeds maxComputeWorkGroupSize 128 per axis "
+                      "/ maxComputeWorkGroupInvocations 128",
+                      stage.pName, cr.local_size[0], cr.local_size[1],
+                      cr.local_size[2]);
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        std::string binding_error;
+        if (!validate_used_binding_kinds(layout, cr.bindings,
+                                         &binding_error)) {
+            ICD_ERROR("compute pipeline for '%s' rejected: %s",
+                      stage.pName, binding_error.c_str());
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        for (const auto& w : cr.warnings)
+            ICD_WARN("pipeline '%s': %s", stage.pName, w.c_str());
+        VkPipeline_T* p = new_obj<VkPipeline_T>();
+        p->h.type = ObjType::Pipeline;
+        p->device = d;
+        p->layout = layout;
+        p->kernel.name = stage.pName;
+        p->kernel.code = cr.code;
+        p->kernel.entry_pc = cr.entry_pc[0];
+        p->kernel.smem_bytes = cr.smem_bytes;
+        p->kernel.num_gprs = cr.num_gprs;
+        p->kernel.lanes = cr.num_lanes;
+        p->kernel.max_instructions = 100'000'000;
+        p->used_bindings = cr.bindings;
+        p->local_size[0] = cr.local_size[0];
+        p->local_size[1] = cr.local_size[1];
+        p->local_size[2] = cr.local_size[2];
+        p->dispatch_base =
+            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
+        apply_pipeline_creation_feedback(feedback, 1);
+        if (layout) ++layout->pipeline_refs;
+        pPipelines[i] = reinterpret_cast<VkPipeline>(p);
+        if (i == 0)
+            trace_span.arg(aurora::trace::Args()
+                               .u64("pipeline", reinterpret_cast<uintptr_t>(p))
+                               .str("kernel", p->kernel.name.c_str()));
+    }
+    return overall;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
+    VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
+    const VkGraphicsPipelineCreateInfo* pCreateInfos,
+    const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    (void)pAllocator;
+    if (!valid_device(device) ||
+        (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->backend->supports_graphics()) {
+        ICD_ERROR("vkCreateGraphicsPipelines: the %s backend has no "
+                  "rasterizer; the RTL simulator only supports compute",
+                  d->backend->name());
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    {
+        VkResult cache_result = validate_pipeline_cache(
+            d, pipelineCache, "vkCreateGraphicsPipelines");
+        if (cache_result != VK_SUCCESS) return cache_result;
+    }
+    for (uint32_t i = 0; i < createInfoCount; ++i)
+        pPipelines[i] = VK_NULL_HANDLE;
+    VkResult overall = VK_SUCCESS;
+    for (uint32_t i = 0; i < createInfoCount; ++i) {
+        const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
+        if (ci.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
+            ICD_ERROR("vkCreateGraphicsPipelines: bad sType");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        VkResult flag_error = VK_SUCCESS;
+        if (!validate_pipeline_create_flags(
+                d, ci.flags, "vkCreateGraphicsPipelines", &flag_error)) {
+            overall = flag_error;
+            continue;
+        }
+        if (!validate_derivative_base(
+                d, PipelineKind::Graphics, ci.flags, ci.basePipelineHandle,
+                ci.basePipelineIndex, pPipelines, i, "vkCreateGraphicsPipelines",
+                &flag_error)) {
+            overall = flag_error;
+            continue;
+        }
+        if ((ci.flags &
+             VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
+            if (overall == VK_SUCCESS)
+                overall = VK_PIPELINE_COMPILE_REQUIRED;
+            if ((ci.flags &
+                 VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT) != 0)
+                break;
+            continue;
+        }
+        if (ci.stageCount < 1 || ci.stageCount > 2 || !ci.pStages) {
+            ICD_ERROR("vkCreateGraphicsPipelines: one vertex stage (and a "
+                      "fragment stage unless rasterization is discarded) are "
+                      "required (got %u stages)",
+                      ci.stageCount);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(ci.renderPass);
+        VkPipelineLayout_T* layout =
+            reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
+        const bool dynamic_pipeline = ci.renderPass == VK_NULL_HANDLE;
+        uint32_t pipeline_subpass = 0;
+        uint32_t subpass_declared_colors = 0;
+        uint32_t subpass_active_colors = 0;
+        if (dynamic_pipeline) {
+            // VkGraphicsPipelineCreateInfo::subpass is ignored when
+            // renderPass is VK_NULL_HANDLE (dynamic rendering has no
+            // subpasses).
+            pipeline_subpass = 0;
+        } else {
+            if (!rp || !is_obj(&rp->h, ObjType::RenderPass)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: null or invalid render "
+                          "pass");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (ci.subpass >= rp->subpasses.size()) {
+                ICD_ERROR("vkCreateGraphicsPipelines: subpass %u is outside "
+                          "the render pass (%zu subpass(es))", ci.subpass,
+                          rp->subpasses.size());
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            pipeline_subpass = ci.subpass;
+            const VkRenderSubpassDesc& psub = rp->subpasses[ci.subpass];
+            subpass_declared_colors = psub.declared_color_count;
+            for (const VkAttachmentReference& cr : psub.colors)
+                if (cr.attachment != VK_ATTACHMENT_UNUSED)
+                    ++subpass_active_colors;
+        }
+        std::vector<VkFormat> pipeline_color_formats;
+        VkFormat pipeline_depth_format = VK_FORMAT_UNDEFINED;
+        VkFormat pipeline_stencil_format = VK_FORMAT_UNDEFINED;
+        bool pipeline_has_depth = false;
+        const VkPipelineCreationFeedbackCreateInfo* feedback = nullptr;
+        uint32_t pipeline_view_mask = 0;
+        if (dynamic_pipeline) {
+            const VkPipelineRenderingCreateInfo* ri = nullptr;
+            bool pnext_ok = true;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                    if (ri) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRenderingCreateInfo in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(
+                        b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                    if (feedback) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "pipeline creation feedback in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    feedback = reinterpret_cast<
+                        const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
+                              "rasterization stream state is not supported");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    pnext_ok = false;
+                    break;
+                } else {
+                    ICD_ERROR("vkCreateGraphicsPipelines: unsupported pNext "
+                              "structure sType %u in the pipeline create "
+                              "chain", static_cast<unsigned>(b->sType));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    pnext_ok = false;
+                    break;
+                }
+            }
+            if (!pnext_ok) continue;
+            if (!ri) {
+                ICD_ERROR("vkCreateGraphicsPipelines: a pipeline with no "
+                          "render pass requires VkPipelineRenderingCreateInfo "
+                          "in pNext");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            // Core Vulkan 1.3 dynamic rendering multiview: the pipeline's
+            // VkPipelineRenderingCreateInfo viewMask must be valid for the
+            // enabled features and is checked against VkRenderingInfo at draw
+            // time.
+            if (ri->viewMask != 0) {
+                if ((ri->viewMask & ~kMaxViewMask) != 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
+                              "viewMask 0x%x exceeds maxMultiviewViewCount %u",
+                              ri->viewMask, kMaxMultiviewViewCount);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (!d->multiview) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: non-zero dynamic "
+                              "rendering viewMask 0x%x requires the multiview "
+                              "feature", ri->viewMask);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+            }
+            pipeline_view_mask = ri->viewMask;
+            if (ri->colorAttachmentCount > 4 ||
+                (ri->colorAttachmentCount > 0 &&
+                 !ri->pColorAttachmentFormats)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
+                          "supports 0..4 colour attachments (got %u)",
+                          ri->colorAttachmentCount);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            bool formats_ok = true;
+            for (uint32_t c = 0; c < ri->colorAttachmentCount; ++c) {
+                const VkFormat f = ri->pColorAttachmentFormats[c];
+                if (!is_color_attachment_format(f)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic colour "
+                              "format %d (attachment %u) is not a ROP v2 "
+                              "colour attachment",
+                              static_cast<int>(f), c);
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    formats_ok = false;
+                    break;
+                }
+                if (c > 0 && f == VK_FORMAT_R16G16B16A16_UNORM) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: RGBA16 dynamic "
+                              "colour attachment %u is not supported (the "
+                              "batched ROP keeps RGBA16 at attachment 0 only)",
+                              c);
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    formats_ok = false;
+                    break;
+                }
+                pipeline_color_formats.push_back(f);
+            }
+            if (!formats_ok) continue;
+            if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED) {
+                if (!is_depth_image_format(ri->depthAttachmentFormat) ||
+                    !format_has_depth_aspect(ri->depthAttachmentFormat)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic depth format "
+                              "%d is not supported (depth aspect required: "
+                              "D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT, "
+                              "D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32)",
+                              static_cast<int>(ri->depthAttachmentFormat));
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    continue;
+                }
+                pipeline_depth_format = ri->depthAttachmentFormat;
+                pipeline_has_depth = true;
+            }
+            // Combined depth/stencil formats require the same explicit format
+            // on both pipeline aspects; depth-only formats keep
+            // stencilAttachmentFormat UNDEFINED. A standalone stencil-only
+            // pipeline uses depthAttachmentFormat UNDEFINED and
+            // stencilAttachmentFormat S8_UINT.
+            if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED &&
+                !is_stencil_image_format(ri->stencilAttachmentFormat)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic stencil "
+                          "format %d is not a stencil format",
+                          static_cast<int>(ri->stencilAttachmentFormat));
+                overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                continue;
+            }
+            if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED &&
+                is_stencil_image_format(ri->depthAttachmentFormat)) {
+                if (ri->stencilAttachmentFormat !=
+                    ri->depthAttachmentFormat) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: combined dynamic "
+                              "depth/stencil format %d requires "
+                              "stencilAttachmentFormat to match (got %d)",
+                              static_cast<int>(ri->depthAttachmentFormat),
+                              static_cast<int>(ri->stencilAttachmentFormat));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+            } else if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) {
+                if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED ||
+                    ri->stencilAttachmentFormat != VK_FORMAT_S8_UINT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: depth-less dynamic "
+                              "stencilAttachmentFormat %d must be S8_UINT "
+                              "with depthAttachmentFormat UNDEFINED (got "
+                              "depth %d)",
+                              static_cast<int>(ri->stencilAttachmentFormat),
+                              static_cast<int>(ri->depthAttachmentFormat));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+            }
+            pipeline_stencil_format = ri->stencilAttachmentFormat;
+        } else {
+            bool pnext_ok = true;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO) {
+                    if (feedback) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "pipeline creation feedback in pNext");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        pnext_ok = false;
+                        break;
+                    }
+                    feedback = reinterpret_cast<
+                        const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else {
+                    ICD_ERROR("vkCreateGraphicsPipelines: pNext structure "
+                              "sType %u is not supported when the pipeline "
+                              "names a render pass",
+                              static_cast<unsigned>(b->sType));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    pnext_ok = false;
+                    break;
+                }
+            }
+            if (!pnext_ok) continue;
+            if (!is_obj(&rp->h, ObjType::RenderPass)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (subpass_active_colors > 0) {
+                const VkRenderSubpassDesc& psub = rp->subpasses[ci.subpass];
+                pipeline_color_formats.resize(psub.colors.size(),
+                                              VK_FORMAT_UNDEFINED);
+                for (uint32_t c = 0; c < psub.colors.size(); ++c) {
+                    if (psub.colors[c].attachment != VK_ATTACHMENT_UNUSED)
+                        pipeline_color_formats[c] =
+                            rp->attachments[psub.colors[c].attachment]
+                                .desc.format;
+                }
+            }
+            if (rp->subpasses[ci.subpass].has_depth) {
+                const VkFormat df =
+                    rp->attachments[rp->subpasses[ci.subpass]
+                                        .depth.attachment]
+                        .desc.format;
+                pipeline_has_depth = format_has_depth_aspect(df);
+                if (pipeline_has_depth) pipeline_depth_format = df;
+                if (is_stencil_image_format(df))
+                    pipeline_stencil_format = df;
+            }
+        }
+        if (!is_obj(&layout->h, ObjType::PipelineLayout)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid pipeline layout");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (!validate_pipeline_creation_feedback(feedback, ci.stageCount)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        const VkPipelineShaderStageCreateInfo* vs = nullptr;
+        const VkPipelineShaderStageCreateInfo* fs = nullptr;
+        bool bad_stage = false;
+        VkResult bad_stage_result = VK_ERROR_FEATURE_NOT_PRESENT;
+        for (uint32_t s = 0; s < ci.stageCount; ++s) {
+            const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
+            if (st.sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO ||
+                st.pNext) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid shader stage "
+                          "sType or unsupported pNext");
+                bad_stage = true;
+                break;
+            }
+            if (st.flags != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: shader stage flags 0x%x "
+                          "are not supported",
+                          static_cast<unsigned>(st.flags));
+                bad_stage = true;
+                break;
+            }
+
+            if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) {
+                if (vs) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate vertex "
+                              "stage");
+                    bad_stage = true;
+                    bad_stage_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                vs = &st;
+            } else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+                if (fs) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate fragment "
+                              "stage");
+                    bad_stage = true;
+                    bad_stage_result = VK_ERROR_INITIALIZATION_FAILED;
+                    break;
+                }
+                fs = &st;
+            } else {
+                ICD_ERROR("vkCreateGraphicsPipelines: stage 0x%x is not part "
+                          "of the Aurora graphics subset",
+                          static_cast<unsigned>(st.stage));
+                bad_stage = true;
+                break;
+            }
+        }
+        if (bad_stage) {
+            overall = bad_stage_result;
+            continue;
+        }
+        const bool has_fragment = fs != nullptr;
+        if (!vs || (ci.stageCount == 2 && !fs)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: a vertex stage is required "
+                      "and a two-stage pipeline needs a fragment stage");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        auto module_ok = [&](const VkPipelineShaderStageCreateInfo* st) {
+            VkShaderModule_T* m =
+                reinterpret_cast<VkShaderModule_T*>(st->module);
+            if (!is_obj(&m->h, ObjType::ShaderModule)) return false;
+            if (!st->pName || st->pName[0] == '\0') return false;
+            return true;
+        };
+        if (!module_ok(vs) || (has_fragment && !module_ok(fs))) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid shader module or "
+                      "missing entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+
+        // Fixed-function state accepted by the software rasterizer.
+        const bool subpass_omits_blend_state =
+            dynamic_pipeline ? pipeline_color_formats.empty()
+                             : subpass_active_colors == 0;
+        // Per Vulkan, pTessellationState is ignored when the pipeline has no
+        // tessellation stages; tessellation control/evaluation stages are
+        // rejected above while tessellationShader remains VK_FALSE.
+        bool dyn_viewport = false, dyn_scissor = false;
+        bool dyn_line_width = false, dyn_blend_constants = false;
+        bool dyn_cull_mode = false;
+        bool dyn_front_face = false, dyn_depth_test = false;
+        bool dyn_depth_write = false, dyn_depth_compare = false;
+        bool dyn_stencil_test = false, dyn_stencil_ops = false;
+        bool dyn_stencil_compare_mask = false, dyn_stencil_write_mask = false;
+        bool dyn_stencil_reference = false;
+        bool dyn_depth_bounds_test = false, dyn_depth_bounds = false;
+        bool dyn_depth_bias_enable = false, dyn_depth_bias = false;
+        bool dyn_topology = false, dyn_primitive_restart = false;
+        bool dyn_vertex_stride = false;
+        bool dyn_viewport_count = false, dyn_scissor_count = false;
+        bool dyn_rasterizer_discard = false;
+        bool dyn_depth_clamp = false;
+        bool dyn_polygon_mode = false;
+        bool dyn_logic_op = false;
+        bool dyn_logic_op_enable = false;
+        bool dyn_provoking_vertex_mode = false;
+        bool dyn_sample_mask = false;
+        bool dyn_alpha_to_coverage = false;
+        bool dyn_alpha_to_one = false;
+        bool dyn_color_blend_enable = false;
+        bool dyn_color_blend_equation = false;
+        bool dyn_color_write_mask = false;
+        bool dyn_color_write_enable = false;
+        // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
+        bool pipeline_provoking_last = true;
+        if (ci.pDynamicState) {
+            if (ci.pDynamicState->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
+                ci.pDynamicState->pNext != nullptr) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid dynamic state "
+                          "sType or pNext");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (ci.pDynamicState->flags != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic state flags "
+                          "0x%x are not supported",
+                          static_cast<unsigned>(ci.pDynamicState->flags));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        if (ci.pDynamicState && ci.pDynamicState->dynamicStateCount != 0) {
+            if (!ci.pDynamicState->pDynamicStates) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic state array is "
+                          "null");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            bool dyn_ok = true;
+            auto require_eds3 = [&](bool feature, const char* feature_name,
+                                    const char* state_name) -> bool {
+                if (!d ||
+                    !d->enabled_extensions.count(
+                        "VK_EXT_extended_dynamic_state3")) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s requires the "
+                              "VK_EXT_extended_dynamic_state3 extension to "
+                              "be enabled", state_name);
+                    return false;
+                }
+                if (!feature) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s requires the "
+                              "%s feature to be enabled", state_name,
+                              feature_name);
+                    return false;
+                }
+                return true;
+            };
+            for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount;
+                 ++i) {
+                bool* flag = nullptr;
+                switch (ci.pDynamicState->pDynamicStates[i]) {
+                    case VK_DYNAMIC_STATE_VIEWPORT:
+                        if (dyn_viewport || dyn_viewport_count) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_viewport = true; flag = &dyn_viewport; break;
+                    case VK_DYNAMIC_STATE_SCISSOR:
+                        if (dyn_scissor || dyn_scissor_count) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_scissor = true; flag = &dyn_scissor; break;
+                    case VK_DYNAMIC_STATE_LINE_WIDTH:
+                        if (dyn_line_width) { dyn_ok = false; break; }
+                        dyn_line_width = true; flag = &dyn_line_width; break;
+                    case VK_DYNAMIC_STATE_BLEND_CONSTANTS:
+                        if (dyn_blend_constants) { dyn_ok = false; break; }
+                        dyn_blend_constants = true;
+                        flag = &dyn_blend_constants; break;
+                    case VK_DYNAMIC_STATE_CULL_MODE:
+                        if (dyn_cull_mode) { dyn_ok = false; break; }
+                        dyn_cull_mode = true; flag = &dyn_cull_mode; break;
+                    case VK_DYNAMIC_STATE_FRONT_FACE:
+                        if (dyn_front_face) { dyn_ok = false; break; }
+                        dyn_front_face = true; flag = &dyn_front_face; break;
+                    case VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE:
+                        if (dyn_depth_test) { dyn_ok = false; break; }
+                        dyn_depth_test = true; flag = &dyn_depth_test; break;
+                    case VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE:
+                        if (dyn_depth_write) { dyn_ok = false; break; }
+                        dyn_depth_write = true; flag = &dyn_depth_write; break;
+                    case VK_DYNAMIC_STATE_DEPTH_COMPARE_OP:
+                        if (dyn_depth_compare) { dyn_ok = false; break; }
+                        dyn_depth_compare = true;
+                        flag = &dyn_depth_compare; break;
+                    case VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE:
+                        if (dyn_stencil_test) { dyn_ok = false; break; }
+                        dyn_stencil_test = true;
+                        flag = &dyn_stencil_test; break;
+                    case VK_DYNAMIC_STATE_STENCIL_OP:
+                        if (dyn_stencil_ops) { dyn_ok = false; break; }
+                        dyn_stencil_ops = true;
+                        flag = &dyn_stencil_ops; break;
+                    case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK:
+                        if (dyn_stencil_compare_mask) { dyn_ok = false; break; }
+                        dyn_stencil_compare_mask = true;
+                        flag = &dyn_stencil_compare_mask; break;
+                    case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK:
+                        if (dyn_stencil_write_mask) { dyn_ok = false; break; }
+                        dyn_stencil_write_mask = true;
+                        flag = &dyn_stencil_write_mask; break;
+                    case VK_DYNAMIC_STATE_STENCIL_REFERENCE:
+                        if (dyn_stencil_reference) { dyn_ok = false; break; }
+                        dyn_stencil_reference = true;
+                        flag = &dyn_stencil_reference; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE:
+                        if (dyn_depth_bounds_test) { dyn_ok = false; break; }
+                        dyn_depth_bounds_test = true;
+                        flag = &dyn_depth_bounds_test; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BOUNDS:
+                        if (dyn_depth_bounds) { dyn_ok = false; break; }
+                        dyn_depth_bounds = true;
+                        flag = &dyn_depth_bounds; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE:
+                        if (dyn_depth_bias_enable) { dyn_ok = false; break; }
+                        dyn_depth_bias_enable = true;
+                        flag = &dyn_depth_bias_enable; break;
+                    case VK_DYNAMIC_STATE_DEPTH_BIAS:
+                        if (dyn_depth_bias) { dyn_ok = false; break; }
+                        dyn_depth_bias = true;
+                        flag = &dyn_depth_bias; break;
+                    case VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY:
+                        if (dyn_topology) { dyn_ok = false; break; }
+                        dyn_topology = true;
+                        flag = &dyn_topology; break;
+                    case VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE:
+                        if (dyn_primitive_restart) { dyn_ok = false; break; }
+                        dyn_primitive_restart = true;
+                        flag = &dyn_primitive_restart; break;
+                    case VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE:
+                        if (dyn_vertex_stride) { dyn_ok = false; break; }
+                        dyn_vertex_stride = true;
+                        flag = &dyn_vertex_stride; break;
+                    case VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT:
+                        if (dyn_viewport_count || dyn_viewport) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_viewport_count = true;
+                        flag = &dyn_viewport_count; break;
+                    case VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT:
+                        if (dyn_scissor_count || dyn_scissor) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_scissor_count = true;
+                        flag = &dyn_scissor_count; break;
+                    case VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE:
+                        if (dyn_rasterizer_discard) {
+                            dyn_ok = false; break;
+                        }
+                        dyn_rasterizer_discard = true;
+                        flag = &dyn_rasterizer_discard; break;
+                    case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
+                        if (dyn_depth_clamp) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_depth_clamp_enable,
+                                "extendedDynamicState3DepthClampEnable",
+                                "VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_depth_clamp = true;
+                        flag = &dyn_depth_clamp; break;
+                    case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
+                        if (dyn_polygon_mode) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_polygon_mode,
+                                "extendedDynamicState3PolygonMode",
+                                "VK_DYNAMIC_STATE_POLYGON_MODE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_polygon_mode = true;
+                        flag = &dyn_polygon_mode; break;
+                    case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT:
+                        if (dyn_sample_mask) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_sample_mask,
+                                "extendedDynamicState3SampleMask",
+                                "VK_DYNAMIC_STATE_SAMPLE_MASK_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_sample_mask = true;
+                        flag = &dyn_sample_mask; break;
+                    case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+                        if (dyn_alpha_to_coverage) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_alpha_to_coverage_enable,
+                                "extendedDynamicState3AlphaToCoverageEnable",
+                                "VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_"
+                                "EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_alpha_to_coverage = true;
+                        flag = &dyn_alpha_to_coverage; break;
+                    case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
+                        if (dyn_alpha_to_one) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_alpha_to_one_enable,
+                                "extendedDynamicState3AlphaToOneEnable",
+                                "VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_alpha_to_one = true;
+                        flag = &dyn_alpha_to_one; break;
+                    case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
+                        if (dyn_logic_op) { dyn_ok = false; break; }
+                        if (!d || !d->extended_dynamic_state2_logic_op) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_LOGIC_OP_EXT "
+                                      "requires the extendedDynamicState2LogicOp "
+                                      "feature and VK_EXT_extended_dynamic_"
+                                      "state2 extension to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_logic_op = true;
+                        flag = &dyn_logic_op; break;
+                    case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
+                        if (dyn_logic_op_enable) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_logic_op_enable,
+                                "extendedDynamicState3LogicOpEnable",
+                                "VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_logic_op_enable = true;
+                        flag = &dyn_logic_op_enable; break;
+                    case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+                        if (dyn_color_blend_enable) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_color_blend_enable,
+                                "extendedDynamicState3ColorBlendEnable",
+                                "VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_blend_enable = true;
+                        flag = &dyn_color_blend_enable; break;
+                    case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+                        if (dyn_color_blend_equation) {
+                            dyn_ok = false; break;
+                        }
+                        if (!require_eds3(
+                                d->eds3_color_blend_equation,
+                                "extendedDynamicState3ColorBlendEquation",
+                                "VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_blend_equation = true;
+                        flag = &dyn_color_blend_equation; break;
+                    case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
+                        if (dyn_color_write_mask) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_color_write_mask,
+                                "extendedDynamicState3ColorWriteMask",
+                                "VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_write_mask = true;
+                        flag = &dyn_color_write_mask; break;
+                    case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT:
+                        if (dyn_color_write_enable) { dyn_ok = false; break; }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_color_write_enable")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_"
+                                      "EXT requires the "
+                                      "VK_EXT_color_write_enable extension to "
+                                      "be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d->color_write_enable) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_"
+                                      "EXT requires the colorWriteEnable "
+                                      "feature to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_write_enable = true;
+                        flag = &dyn_color_write_enable; break;
+                    case VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT:
+                        if (dyn_provoking_vertex_mode) {
+                            dyn_ok = false; break;
+                        }
+                        if (!require_eds3(
+                                d->eds3_provoking_vertex_mode,
+                                "extendedDynamicState3ProvokingVertexMode",
+                                "VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_provoking_vertex_mode = true;
+                        flag = &dyn_provoking_vertex_mode; break;
+                    default:
+                        ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
+                                  "is not supported by the bounded EDS1/EDS2/"
+                                  "EDS3 subset (unsupported EDS3 states such "
+                                  "as rasterization samples, tessellation "
+                                  "domain origin, vertex input, conservative "
+                                  "rasterization, extra overestimation, "
+                                  "advanced blend/line/coverage/shading-rate "
+                                  "are rejected loudly)",
+                                  static_cast<int>(
+                                      ci.pDynamicState->pDynamicStates[i]));
+                        dyn_ok = false;
+                        break;
+                }
+                if (!dyn_ok) {
+                    if (flag == nullptr &&
+                        ci.pDynamicState->pDynamicStates[i] >=
+                            VK_DYNAMIC_STATE_VIEWPORT)
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate or "
+                                  "unsupported dynamic state entry");
+                    break;
+                }
+            }
+            if (!dyn_ok) {
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        const bool static_rasterizer_discard =
+            ci.pRasterizationState &&
+            ci.pRasterizationState->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO &&
+            ci.pRasterizationState->rasterizerDiscardEnable != VK_FALSE;
+        // VUID-VkGraphicsPipelineCreateInfo-rasterizerDiscardEnable-09024:
+        // pViewportState may be omitted when static rasterizer discard is
+        // enabled and discard is not dynamic.  A vertex-only discarded
+        // pipeline also has no fragment output interface state, so
+        // pMultisampleState is optional (VUID 09026).
+        const bool discard_omits_viewport_state =
+            static_rasterizer_discard && !dyn_rasterizer_discard;
+        const bool discard_omits_multisample_state =
+            discard_omits_viewport_state && !has_fragment;
+        if (!ci.pVertexInputState || !ci.pInputAssemblyState ||
+            !ci.pRasterizationState ||
+            (!ci.pViewportState && !discard_omits_viewport_state) ||
+            (!ci.pMultisampleState && !discard_omits_multisample_state) ||
+            (!ci.pColorBlendState && !subpass_omits_blend_state)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex input, input "
+                      "assembly, rasterization state are required, as are "
+                      "viewport/multisample/colour blend state unless "
+                      "omitted by static rasterizer discard and a colourless "
+                      "subpass");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        // Rasterization pNext chain: default line rasterization state and
+        // VkPipelineRasterizationProvokingVertexStateCreateInfoEXT (bounded
+        // FIRST/LAST with extension and feature validation per VUID
+        // 04883).  Transform feedback stream state stays rejected loudly.
+        bool raster_pnext_ok = true;
+        if (ci.pRasterizationState &&
+            ci.pRasterizationState->sType ==
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO) {
+            bool line_state_seen = false;
+            bool provoking_state_seen = false;
+            for (const VkBaseInStructure* s =
+                     reinterpret_cast<const VkBaseInStructure*>(
+                         ci.pRasterizationState->pNext);
+                 s; s = s->pNext) {
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
+                              "rasterization pNext is not supported");
+                    raster_pnext_ok = false;
+                    break;
+                }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    const auto* line = reinterpret_cast<
+                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
+                        s);
+                    if (line_state_seen ||
+                        line->lineRasterizationMode !=
+                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT ||
+                        line->stippledLineEnable != VK_FALSE) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate or "
+                                  "non-default line rasterization state "
+                                  "requires VK_EXT_line_rasterization/"
+                                  "VK_KHR_line_rasterization, which is not "
+                                  "advertised");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    line_state_seen = true;
+                    continue;
+                }
+                if (s->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT) {
+                    const auto* pv = reinterpret_cast<
+                        const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT*>(
+                        s);
+                    if (provoking_state_seen) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: duplicate "
+                                  "VkPipelineRasterizationProvokingVertexState"
+                                  "CreateInfoEXT in pNext");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    if (!d->enabled_extensions.count(
+                            "VK_EXT_provoking_vertex")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: "
+                                  "VkPipelineRasterizationProvokingVertexState"
+                                  "CreateInfoEXT requires the "
+                                  "VK_EXT_provoking_vertex extension to be "
+                                  "enabled");
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    if (pv->provokingVertexMode ==
+                        VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT) {
+                        pipeline_provoking_last = false;
+                    } else if (pv->provokingVertexMode ==
+                               VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT) {
+                        if (!d->provoking_vertex_last) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_"
+                                      "EXT requires the provokingVertexLast "
+                                      "feature to be enabled");
+                            raster_pnext_ok = false;
+                            break;
+                        }
+                        pipeline_provoking_last = true;
+                    } else {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid "
+                                  "provokingVertexMode %d",
+                                  static_cast<int>(
+                                      pv->provokingVertexMode));
+                        raster_pnext_ok = false;
+                        break;
+                    }
+                    provoking_state_seen = true;
+                    continue;
+                }
+                ICD_ERROR("vkCreateGraphicsPipelines: unsupported "
+                          "rasterization pNext structure sType %u",
+                          static_cast<unsigned>(s->sType));
+                raster_pnext_ok = false;
+                break;
+            }
+        }
+        if (!raster_pnext_ok) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        auto state_type_ok = [&](const void* pnext, VkStructureType stype,
+                                 const char* name, bool allow_divisor,
+                                 bool allow_line_state = false,
+                                 bool allow_color_write = false) {
+            if (pnext) {
+                const auto* b =
+                    reinterpret_cast<const VkBaseInStructure*>(pnext);
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: transform feedback "
+                              "%s pNext is not supported", name);
+                    return false;
+                }
+                if (allow_divisor &&
+                    b->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT)
+                    return true;
+                if (allow_line_state &&
+                    b->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_LINE_STATE_CREATE_INFO_EXT) {
+                    const auto* line = reinterpret_cast<
+                        const VkPipelineRasterizationLineStateCreateInfoEXT*>(
+                        b);
+                    if (line->pNext == nullptr &&
+                        line->lineRasterizationMode ==
+                            VK_LINE_RASTERIZATION_MODE_DEFAULT_EXT &&
+                        line->stippledLineEnable == VK_FALSE)
+                        return true;
+                    ICD_ERROR("vkCreateGraphicsPipelines: non-default line "
+                              "rasterization state requires "
+                              "VK_EXT_line_rasterization/VK_KHR_line_"
+                              "rasterization, which is not advertised");
+                    return false;
+                }
+                if (allow_color_write &&
+                    b->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) {
+                    if (b->pNext != nullptr) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT must be the final pNext "
+                                  "structure");
+                        return false;
+                    }
+                    if (!d || !d->enabled_extensions.count(
+                                  "VK_EXT_color_write_enable")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT requires the "
+                                  "VK_EXT_color_write_enable extension to be "
+                                  "enabled");
+                        return false;
+                    }
+                    if (!d->color_write_enable) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT requires the "
+                                  "colorWriteEnable feature to be enabled");
+                        return false;
+                    }
+                    return true;
+                }
+                ICD_ERROR("vkCreateGraphicsPipelines: unsupported %s pNext "
+                          "structure sType %u", name,
+                          static_cast<unsigned>(b->sType));
+                return false;
+            }
+            (void)stype;
+            return true;
+        };
+        if (ci.pVertexInputState->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
+            !state_type_ok(ci.pVertexInputState->pNext,
+                           VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                           "vertex input", true) ||
+            ci.pInputAssemblyState->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO ||
+            !state_type_ok(ci.pInputAssemblyState->pNext,
+                           VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                           "input assembly", false) ||
+            ci.pRasterizationState->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
+            (ci.pMultisampleState &&
+             (ci.pMultisampleState->sType !=
+                  VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO ||
+              !state_type_ok(ci.pMultisampleState->pNext,
+                             VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                             "multisample", false))) ||
+            (ci.pDepthStencilState &&
+             (ci.pDepthStencilState->sType !=
+                  VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO ||
+              !state_type_ok(ci.pDepthStencilState->pNext,
+                             VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                             "depth/stencil", false))) ||
+            (ci.pColorBlendState &&
+             (ci.pColorBlendState->sType !=
+                  VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO ||
+              !state_type_ok(ci.pColorBlendState->pNext,
+                             VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                             "colour blend", false, false, true)))) {
+            if (ci.pVertexInputState->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
+                ci.pInputAssemblyState->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO ||
+                ci.pRasterizationState->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
+                (ci.pMultisampleState &&
+                 ci.pMultisampleState->sType !=
+                     VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO) ||
+                (ci.pDepthStencilState &&
+                 ci.pDepthStencilState->sType !=
+                     VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO) ||
+                (ci.pColorBlendState &&
+                 ci.pColorBlendState->sType !=
+                     VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO))
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid fixed-function "
+                          "state sType");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineVertexInputStateCreateInfo& vis =
+            *ci.pVertexInputState;
+        bool vertex_state_ok = true;
+        std::map<uint32_t, uint32_t> binding_divisors;
+        std::set<uint32_t> explicit_divisors;
+        for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b)
+            if (vis.pVertexBindingDescriptions)
+                binding_divisors[vis.pVertexBindingDescriptions[b].binding] = 0;
+        // G6.10: VkPipelineVertexInputDivisorStateCreateInfo{EXT,KHR} in the
+        // vertex-input pNext chain. Only the KHR/EXT numeric sType exists;
+        // the structs share it, so one case covers both spellings.
+        for (const VkBaseInStructure* s =
+                 reinterpret_cast<const VkBaseInStructure*>(vis.pNext);
+             s; s = s->pNext) {
+            if (s->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT) {
+                ICD_ERROR("vkCreateGraphicsPipelines: unsupported vertex "
+                          "input pNext structure sType %u",
+                          static_cast<unsigned>(s->sType));
+                vertex_state_ok = false;
+                break;
+            }
+            const auto* ds = reinterpret_cast<
+                const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(s);
+            if (ds->vertexBindingDivisorCount &&
+                !ds->pVertexBindingDivisors) {
+                ICD_ERROR("vkCreateGraphicsPipelines: vertex divisor state "
+                          "has a null array");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                vertex_state_ok = false;
+                break;
+            }
+            for (uint32_t d = 0; d < ds->vertexBindingDivisorCount; ++d) {
+                const VkVertexInputBindingDivisorDescriptionEXT& bd =
+                    ds->pVertexBindingDivisors[d];
+                if (binding_divisors.find(bd.binding) ==
+                    binding_divisors.end()) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: divisor refers to "
+                              "missing binding %u", bd.binding);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    vertex_state_ok = false;
+                    break;
+                }
+                if (bd.divisor > kMaxVertexAttribDivisor) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u divisor "
+                              "%u exceeds maxVertexAttribDivisor %u",
+                              bd.binding, bd.divisor,
+                              kMaxVertexAttribDivisor);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    vertex_state_ok = false;
+                    break;
+                }
+                binding_divisors[bd.binding] = bd.divisor;
+                explicit_divisors.insert(bd.binding);
+            }
+            if (!vertex_state_ok) break;
+        }
+        if (!vertex_state_ok) continue;
+        if (vis.vertexBindingDescriptionCount > kMaxVertexInputBindings ||
+            vis.vertexAttributeDescriptionCount > 16 ||
+            (vis.vertexBindingDescriptionCount &&
+             !vis.pVertexBindingDescriptions) ||
+            (vis.vertexAttributeDescriptionCount &&
+             !vis.pVertexAttributeDescriptions)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex input description "
+                      "limits exceeded or null arrays");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b) {
+            const VkVertexInputBindingDescription& bd =
+                vis.pVertexBindingDescriptions[b];
+            if ((bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
+                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
+                (!dyn_vertex_stride &&
+                 (bd.stride > 2048 ||
+                  (bd.stride == 0 &&
+                   bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE)))) {
+                ICD_ERROR("vkCreateGraphicsPipelines: binding %u must have "
+                          "VERTEX rate with stride 1..2048 or INSTANCE "
+                          "rate with stride 0..2048",
+                          bd.binding);
+                vertex_state_ok = false;
+                break;
+            }
+            if (bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) {
+                // Vulkan's divisor default is 1 for an instance-rate binding;
+                // an explicit divisor 0 has DIFFERENT semantics that this
+                // backend does not implement, so it is rejected loudly.
+                if (explicit_divisors.count(bd.binding) == 0)
+                    binding_divisors[bd.binding] = 1;
+                else if (binding_divisors[bd.binding] == 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
+                              "instance-rate with divisor 0; use divisor >= 1",
+                              bd.binding);
+                    vertex_state_ok = false;
+                    break;
+                }
+            } else if (binding_divisors[bd.binding] != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
+                          "vertex-rate but declares divisor %u",
+                          bd.binding, binding_divisors[bd.binding]);
+                vertex_state_ok = false;
+                break;
+            }
+        }
+        for (uint32_t a = 0; vertex_state_ok &&
+                             a < vis.vertexAttributeDescriptionCount; ++a) {
+            const VkVertexInputAttributeDescription& ad =
+                vis.pVertexAttributeDescriptions[a];
+            if (ad.location >= 16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u is "
+                          "outside the 0..15 subset",
+                          ad.location);
+                vertex_state_ok = false;
+                break;
+            }
+            for (uint32_t prev = 0; prev < a; ++prev) {
+                if (vis.pVertexAttributeDescriptions[prev].location ==
+                    ad.location) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate vertex "
+                              "attribute location %u",
+                              ad.location);
+                    vertex_state_ok = false;
+                    break;
+                }
+            }
+            if (!vertex_state_ok) break;
+            uint32_t comps = vertex_format_components(ad.format);
+            const VkVertexInputBindingDescription* bd = nullptr;
+            for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b)
+                if (vis.pVertexBindingDescriptions[b].binding == ad.binding)
+                    bd = &vis.pVertexBindingDescriptions[b];
+            if (!bd) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
+                          "refers to missing binding %u",
+                          ad.location, ad.binding);
+                vertex_state_ok = false;
+                break;
+            }
+            if (comps == 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
+                          "format %d is not supported (32-bit float/uint/sint "
+                          "vertex formats only)",
+                          ad.location, static_cast<int>(ad.format));
+                vertex_state_ok = false;
+                break;
+            }
+            // Static vertex attribute offsets may extend past the binding
+            // stride (Vulkan only rejects that under an unenabled portability
+            // subset); fetch bounds are checked per draw against the bound
+            // buffer.
+        }
+        if (!vertex_state_ok) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineInputAssemblyStateCreateInfo& ias =
+            *ci.pInputAssemblyState;
+        if (!dyn_topology &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) {
+            ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST, "
+                      "TRIANGLE_STRIP, TRIANGLE_FAN, POINT_LIST, LINE_LIST, "
+                      "LINE_STRIP and the four adjacency topologies are "
+                      "supported (topology %d)",
+                      static_cast<int>(ias.topology));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        // Primitive restart is bounded to strip topologies (including
+        // adjacency strips), matching Vulkan's requirement that list
+        // topologies leave it disabled.
+        const bool strip_topology =
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
+        if (!dyn_topology && !dyn_primitive_restart &&
+            ias.primitiveRestartEnable != VK_FALSE && !strip_topology) {
+            ICD_ERROR("vkCreateGraphicsPipelines: primitive restart requires "
+                      "a strip topology (topology %d)",
+                      static_cast<int>(ias.topology));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineViewportStateCreateInfo vps_default{};
+        const VkPipelineViewportStateCreateInfo& vps =
+            ci.pViewportState ? *ci.pViewportState : vps_default;
+        if (ci.pViewportState &&
+            (vps.sType !=
+                 VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO ||
+             vps.pNext)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid viewport state "
+                      "sType or pNext");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        const uint32_t pipeline_viewport_count =
+            ci.pViewportState ? vps.viewportCount : 0u;
+        const uint32_t pipeline_scissor_count =
+            ci.pViewportState ? vps.scissorCount : 0u;
+        // Per VUID-VkPipelineViewportStateCreateInfo-viewport/scissorCount-
+        // 04135/04136, a dynamic count form requires the static count to be 0.
+        // Keep accepting matching nonzero counts for compatibility with the
+        // existing bounded pipelines, while also supporting the spec-required
+        // zero count.  The two counts only need to match when neither count is
+        // dynamic (VUID 04134).
+        const bool viewport_count_ok =
+            !ci.pViewportState ||
+            (dyn_viewport_count ? pipeline_viewport_count <= 16
+                                : (pipeline_viewport_count >= 1 &&
+                                   pipeline_viewport_count <= 16));
+        const bool scissor_count_ok =
+            !ci.pViewportState ||
+            (dyn_scissor_count ? pipeline_scissor_count <= 16
+                               : (pipeline_scissor_count >= 1 &&
+                                  pipeline_scissor_count <= 16));
+        const bool counts_match_ok =
+            !ci.pViewportState || dyn_viewport_count || dyn_scissor_count ||
+            pipeline_viewport_count == pipeline_scissor_count;
+        if (!viewport_count_ok || !scissor_count_ok || !counts_match_ok ||
+            (ci.pViewportState && !dyn_viewport && !dyn_viewport_count &&
+             !vps.pViewports) ||
+            (ci.pViewportState && !dyn_scissor && !dyn_scissor_count &&
+             !vps.pScissors)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: 1..16 viewports/scissors "
+                      "are required (got %u/%u, dynamic count viewport=%d "
+                      "scissor=%d)",
+                      pipeline_viewport_count, pipeline_scissor_count,
+                      dyn_viewport_count ? 1 : 0,
+                      dyn_scissor_count ? 1 : 0);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if ((pipeline_viewport_count > 1 || pipeline_scissor_count > 1) &&
+            !d->multi_viewport) {
+            ICD_ERROR("vkCreateGraphicsPipelines: multiple viewports/scissors "
+                      "require the multiViewport feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const uint32_t viewport_slots =
+            std::max<uint32_t>(pipeline_viewport_count, 1u);
+        const uint32_t scissor_slots =
+            std::max<uint32_t>(pipeline_scissor_count, 1u);
+        std::vector<VkViewport> static_viewports(viewport_slots,
+                                                 VkViewport{0.0f, 0.0f,
+                                                            1.0f, 1.0f,
+                                                            0.0f, 1.0f});
+        std::vector<VkRect2D> static_scissors(scissor_slots,
+                                              VkRect2D{{0, 0}, {1, 1}});
+        bool viewport_ok = true;
+        if (ci.pViewportState && !dyn_viewport && !dyn_viewport_count) {
+            for (uint32_t i = 0; i < pipeline_viewport_count; ++i) {
+                const VkViewport& v = vps.pViewports[i];
+                if (!validate_viewport_values(
+                        d, v, "vkCreateGraphicsPipelines", i)) {
+                    viewport_ok = false;
+                    break;
+                }
+                static_viewports[i] = v;
+            }
+        }
+        if (viewport_ok && ci.pViewportState && !dyn_scissor &&
+            !dyn_scissor_count) {
+            for (uint32_t i = 0; i < pipeline_scissor_count; ++i) {
+                const VkRect2D& r = vps.pScissors[i];
+                if (r.offset.x < 0 || r.offset.y < 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: scissor %u offset "
+                              "must be non-negative", i);
+                    viewport_ok = false;
+                    break;
+                }
+                static_scissors[i] = r;
+            }
+        }
+        if (!viewport_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        VkViewport vp = static_viewports.empty()
+                            ? VkViewport{0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f}
+                            : static_viewports[0];
+        VkRect2D sc = static_scissors.empty()
+                          ? VkRect2D{{0, 0}, {1, 1}}
+                          : static_scissors[0];
+        const VkPipelineRasterizationStateCreateInfo& rs =
+            *ci.pRasterizationState;
+        const VkCullModeFlags cull = dyn_cull_mode
+            ? static_cast<VkCullModeFlags>(VK_CULL_MODE_NONE)
+            : rs.cullMode;
+        const bool static_depth_bias_active =
+            !dyn_depth_bias && (rs.depthBiasEnable != VK_FALSE ||
+                                dyn_depth_bias_enable);
+        const bool bias_valid =
+            !static_depth_bias_active ||
+            (std::isfinite(rs.depthBiasConstantFactor) &&
+             std::isfinite(rs.depthBiasClamp) && rs.depthBiasClamp >= 0.0f &&
+             std::isfinite(rs.depthBiasSlopeFactor));
+        const bool bias_slope_topology_ok =
+            !(static_depth_bias_active && !dyn_topology &&
+              rs.depthBiasSlopeFactor != 0.0f &&
+              (ias.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+               ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+               ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+               ias.topology ==
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+               ias.topology ==
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY));
+        const bool bias_effective =
+            rs.depthBiasConstantFactor != 0.0f ||
+            rs.depthBiasSlopeFactor != 0.0f;
+        const bool bias_s8_ok =
+            !(static_depth_bias_active && !pipeline_has_depth &&
+              pipeline_stencil_format == VK_FORMAT_S8_UINT && bias_effective);
+        if (!bias_valid || !bias_slope_topology_ok || !bias_s8_ok ||
+            (!dyn_depth_bias && rs.depthBiasClamp != 0.0f &&
+             !d->depth_bias_clamp) ||
+            (!dyn_depth_clamp && rs.depthClampEnable != VK_FALSE &&
+             !d->depth_clamp) ||
+            (!dyn_polygon_mode && rs.polygonMode != VK_POLYGON_MODE_FILL &&
+             !d->fill_mode_non_solid) ||
+            (!dyn_polygon_mode && rs.polygonMode != VK_POLYGON_MODE_FILL &&
+             rs.polygonMode != VK_POLYGON_MODE_LINE &&
+             rs.polygonMode != VK_POLYGON_MODE_POINT) ||
+            (!dyn_cull_mode &&
+             (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0) ||
+            (!dyn_front_face &&
+             (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
+              rs.frontFace != VK_FRONT_FACE_CLOCKWISE)) ||
+            (dyn_provoking_vertex_mode &&
+             (!d || !d->enabled_extensions.count(
+                        "VK_EXT_extended_dynamic_state3") ||
+              !d->eds3_provoking_vertex_mode))) {
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterization state is "
+                      "invalid or requires an unenabled feature (polygon mode "
+                      "FILL/LINE/POINT needs fillModeNonSolid, non-zero "
+                      "depthBiasClamp needs depthBiasClamp, depthClampEnable "
+                      "needs depthClamp, non-zero depthBiasSlopeFactor is "
+                      "bounded to triangle topology)");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (!dyn_line_width &&
+            (!std::isfinite(rs.lineWidth) || !(rs.lineWidth >= 1.0f) ||
+             !(rs.lineWidth <= 8.0f))) {
+            ICD_ERROR("vkCreateGraphicsPipelines: lineWidth must be a finite "
+                      "value in [1.0, 8.0] (got %f)",
+                      static_cast<double>(rs.lineWidth));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        // The advertised lineWidthGranularity is 1/16 pixel; round to the
+        // nearest supported width (Vulkan's nearest-supported-width rule).
+        uint32_t line_width_fixed = 65536u;
+        if (!dyn_line_width) {
+            const double lw_scaled =
+                static_cast<double>(rs.lineWidth) * 65536.0;
+            line_width_fixed = static_cast<uint32_t>(
+                std::llround(lw_scaled / 4096.0) * 4096.0);
+            if (line_width_fixed < 65536u) line_width_fixed = 65536u;
+            if (line_width_fixed > (8u << 16)) line_width_fixed = 8u << 16;
+        }
+        VkPipelineMultisampleStateCreateInfo ms_default{};
+        ms_default.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        const VkPipelineMultisampleStateCreateInfo& ms =
+            ci.pMultisampleState ? *ci.pMultisampleState : ms_default;
+        const VkSampleCountFlagBits pipeline_samples = ms.rasterizationSamples;
+        const bool non_triangle_topology =
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
+        if (!dyn_topology && non_triangle_topology && !dyn_cull_mode &&
+            cull != VK_CULL_MODE_NONE) {
+            ICD_ERROR("vkCreateGraphicsPipelines: front/back culling does "
+                      "not apply to point/line topologies");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (!dyn_topology && non_triangle_topology &&
+            pipeline_samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("vkCreateGraphicsPipelines: point/line rasterization "
+                      "supports 1x only (got %d samples)",
+                      static_cast<int>(pipeline_samples));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT &&
+            pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
+            pipeline_samples != VK_SAMPLE_COUNT_8_BIT) {
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d is "
+                      "outside the 1x/4x/8x subset",
+                      static_cast<int>(pipeline_samples));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const bool subpass_has_attachments =
+            !dynamic_pipeline &&
+            (subpass_active_colors > 0 ||
+             rp->subpasses[pipeline_subpass].has_depth);
+        if (!dynamic_pipeline && subpass_has_attachments &&
+            pipeline_samples != rp->subpasses[pipeline_subpass].samples) {
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d "
+                      "does not match the subpass sample count %d",
+                      static_cast<int>(pipeline_samples),
+                      static_cast<int>(
+                          rp->subpasses[pipeline_subpass].samples));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT) {
+            bool msaa_formats_ok = true;
+            for (uint32_t c = 0; c < pipeline_color_formats.size(); ++c) {
+                if (pipeline_color_formats[c] == VK_FORMAT_UNDEFINED)
+                    continue;
+                if (!is_color_attachment_format(
+                        pipeline_color_formats[c]) ||
+                    is_narrow_color_attachment_format(
+                        pipeline_color_formats[c]) ||
+                    (is_rgba32f_image_format(pipeline_color_formats[c]) &&
+                     pipeline_samples != VK_SAMPLE_COUNT_4_BIT) ||
+                    (c > 0 && pipeline_color_formats[c] ==
+                                  VK_FORMAT_R16G16B16A16_UNORM)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: MSAA colour "
+                              "attachment %u format %d is not supported "
+                              "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16@0 plus 4x "
+                              "RGBA32F; narrow R8/R8G8 are 1x only)", c,
+                              static_cast<int>(pipeline_color_formats[c]));
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    msaa_formats_ok = false;
+                    break;
+                }
+            }
+            if (!msaa_formats_ok) continue;
+            if (pipeline_has_depth &&
+                pipeline_depth_format != VK_FORMAT_D32_SFLOAT &&
+                !is_stencil_image_format(pipeline_depth_format)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: MSAA depth format %d "
+                          "is not supported",
+                          static_cast<int>(pipeline_depth_format));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        // G6.5: the RTL path implements fixed-pattern 4x/8x for the same
+        // RGBA8 colour / D32 depth attachments as the host reference. The
+        // format combination is checked when the draw runs (the pipeline
+        // object does not retain the render-pass attachment formats).
+
+        const bool static_alpha_to_coverage =
+            !dyn_alpha_to_coverage && ms.alphaToCoverageEnable != VK_FALSE;
+        const bool static_alpha_to_one =
+            !dyn_alpha_to_one && ms.alphaToOneEnable != VK_FALSE;
+        if (static_alpha_to_coverage || static_alpha_to_one) {
+            // G6.5h: alpha-to-coverage/alpha-to-one are defined only for the
+            // bounded 4x/8x MSAA path; 1x (and any other count) is rejected
+            // loudly rather than silently ignored.  Dynamic EDS3 alpha states
+            // validate the effective value at draw time.
+            if (pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
+                pipeline_samples != VK_SAMPLE_COUNT_8_BIT) {
+                ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
+                          "alpha-to-one require 4x or 8x MSAA (got %d "
+                          "samples)",
+                          static_cast<int>(pipeline_samples));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (pipeline_color_formats.empty()) {
+                ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
+                          "alpha-to-one require a colour attachment (target "
+                          "0 alpha drives coverage)");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        if (ms.sampleShadingEnable != VK_FALSE) {
+            // G6.5 fractional sample-rate shading: minSampleShading must be
+            // finite and in (0, 1].  The number of samples shaded per covered
+            // pixel is max(1, ceil(minSampleShading * rasterizationSamples)),
+            // selecting the lowest N covered sample ids.
+            if (!(ms.minSampleShading > 0.0f) ||
+                ms.minSampleShading > 1.0f) {
+                ICD_ERROR("vkCreateGraphicsPipelines: sample shading requires "
+                          "minSampleShading in (0, 1] (got %f)",
+                          static_cast<double>(ms.minSampleShading));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (pipeline_samples == VK_SAMPLE_COUNT_1_BIT) {
+                // One sample per pixel is identical to ordinary 1x shading;
+                // keep the feature path but no per-sample launch is needed.
+            }
+        }
+        if (ci.pDepthStencilState) {
+            const VkPipelineDepthStencilStateCreateInfo& ds =
+                *ci.pDepthStencilState;
+            if (ds.depthBoundsTestEnable != VK_FALSE &&
+                !dyn_depth_bounds_test) {
+                if (!pipeline_has_depth ||
+                    (!dyn_depth_bounds &&
+                     (!std::isfinite(ds.minDepthBounds) ||
+                      !std::isfinite(ds.maxDepthBounds) ||
+                      ds.minDepthBounds < 0.0f ||
+                      ds.maxDepthBounds > 1.0f ||
+                      ds.minDepthBounds > ds.maxDepthBounds))) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: depth bounds need a "
+                              "depth attachment and 0 <= min <= max <= 1");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
+            }
+            if (ds.stencilTestEnable != VK_FALSE &&
+                !dyn_stencil_test) {
+                const bool stencil_capable =
+                    is_stencil_image_format(pipeline_depth_format) ||
+                    is_stencil_image_format(pipeline_stencil_format);
+                // X8_D24_UNORM_PACK32 has no stencil aspect; dEQP's simple
+                // depth case derives stencilTestEnable from the attachment
+                // layout, so the depth-only pipeline ignores stencil state.
+                const bool x8_depth_only =
+                    pipeline_depth_format ==
+                    VK_FORMAT_X8_D24_UNORM_PACK32;
+                if (pipeline_has_depth &&
+                    (!stencil_capable && !x8_depth_only)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
+                              "requires a D24_UNORM_S8_UINT or "
+                              "D32_SFLOAT_S8_UINT depth attachment");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (stencil_capable) {
+                    // G6.5b: per-sample stencil is supported at 4x/8x on
+                    // D24S8/D32S8 attachments with the same front=back state.
+                    const VkStencilOpState& f = ds.front;
+                    const VkStencilOpState& b = ds.back;
+                    if (f.failOp != b.failOp || f.passOp != b.passOp ||
+                        f.depthFailOp != b.depthFailOp ||
+                        f.compareOp != b.compareOp ||
+                        f.compareMask != b.compareMask ||
+                        f.writeMask != b.writeMask ||
+                        f.reference != b.reference) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has "
+                                  "one stencil state; front and back must "
+                                  "match");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        continue;
+                    }
+                    if (f.compareOp < VK_COMPARE_OP_NEVER ||
+                        f.compareOp > VK_COMPARE_OP_ALWAYS ||
+                        f.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid stencil "
+                                  "compare/op state");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        continue;
+                    }
+                }
+            }
+            // Static stencil fields that are not overridden dynamically are
+            // still effective whenever stencil testing can be enabled (either
+            // statically or through VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE).
+            if (ds.stencilTestEnable != VK_FALSE || dyn_stencil_test) {
+                const VkStencilOpState& f = ds.front;
+                const VkStencilOpState& b = ds.back;
+                if (!dyn_stencil_ops) {
+                    if (f.failOp != b.failOp || f.passOp != b.passOp ||
+                        f.depthFailOp != b.depthFailOp ||
+                        f.compareOp != b.compareOp) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has "
+                                  "one stencil state; static front and back "
+                                  "ops/compareOp must match");
+                        overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        continue;
+                    }
+                    if (f.compareOp < VK_COMPARE_OP_NEVER ||
+                        f.compareOp > VK_COMPARE_OP_ALWAYS ||
+                        f.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                        f.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: invalid static "
+                                  "stencil compare/op state");
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        continue;
+                    }
+                }
+                if (!dyn_stencil_compare_mask &&
+                    f.compareMask != b.compareMask) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back "
+                              "compareMask must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (!dyn_stencil_write_mask &&
+                    f.writeMask != b.writeMask) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back "
+                              "writeMask must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (!dyn_stencil_reference &&
+                    f.reference != b.reference) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; static front and back reference "
+                              "must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+            }
+            const bool depth_used =
+                !dyn_depth_test && !dyn_depth_write &&
+                (ds.depthTestEnable != VK_FALSE ||
+                 ds.depthWriteEnable != VK_FALSE);
+            if (!dyn_depth_compare &&
+                (ds.depthTestEnable != VK_FALSE || dyn_depth_test) &&
+                (ds.depthCompareOp < VK_COMPARE_OP_NEVER ||
+                 ds.depthCompareOp > VK_COMPARE_OP_ALWAYS)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid depthCompareOp "
+                          "%d",
+                          static_cast<int>(ds.depthCompareOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            // Vulkan allows depth test/write state on a pipeline whose
+            // render pass has no depth attachment; those tests and writes
+            // are simply skipped at draw time (same for stencil below).
+            (void)depth_used;
+        }
+        const bool uses_color_attachments =
+            dynamic_pipeline ? !pipeline_color_formats.empty()
+                             : subpass_active_colors > 0;
+        bool pipeline_uses_dual_source = false;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        std::vector<uint32_t> blend_modes;
+        std::vector<bool> blend_generic;
+        std::vector<bool> color_write_enables;
+        if (uses_color_attachments) {
+            if (!ci.pColorBlendState) {
+                ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState is "
+                          "required when the subpass uses colour attachments");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            cbs = *ci.pColorBlendState;
+            if (cbs.attachmentCount < 1 || cbs.attachmentCount > 4 ||
+                !cbs.pAttachments) {
+                ICD_ERROR("vkCreateGraphicsPipelines: 1..4 colour blend "
+                          "attachments are required (got %u)",
+                          cbs.attachmentCount);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (!dynamic_pipeline &&
+                cbs.attachmentCount != subpass_declared_colors) {
+                ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState "
+                          "attachmentCount %u does not match the subpass "
+                          "colourAttachmentCount %u",
+                          cbs.attachmentCount, subpass_declared_colors);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            const VkPipelineColorWriteCreateInfoEXT* color_write_info = nullptr;
+            if (cbs.pNext) {
+                const auto* b = reinterpret_cast<const VkBaseInStructure*>(
+                    cbs.pNext);
+                if (b->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: unsupported colour "
+                              "blend pNext structure sType %u",
+                              static_cast<unsigned>(b->sType));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                color_write_info =
+                    reinterpret_cast<const VkPipelineColorWriteCreateInfoEXT*>(
+                        b);
+                if (color_write_info->attachmentCount != cbs.attachmentCount) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColorWrite"
+                              "CreateInfoEXT attachmentCount %u must match "
+                              "the colour blend attachmentCount %u",
+                              color_write_info->attachmentCount,
+                              cbs.attachmentCount);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (color_write_info->attachmentCount != 0 &&
+                    !color_write_info->pColorWriteEnables) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColorWrite"
+                              "CreateInfoEXT has a null pColorWriteEnables "
+                              "array");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
+            }
+            color_write_enables.assign(cbs.attachmentCount, true);
+            if (color_write_info) {
+                for (uint32_t i = 0; i < cbs.attachmentCount; ++i)
+                    color_write_enables[i] =
+                        color_write_info->pColorWriteEnables[i] != VK_FALSE;
+            }
+            if (!dyn_logic_op && !dyn_logic_op_enable &&
+                cbs.logicOpEnable != VK_FALSE &&
+                (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
+                 cbs.logicOp > VK_LOGIC_OP_SET)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: logicOp %d is invalid",
+                          static_cast<int>(cbs.logicOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (!dyn_logic_op && cbs.logicOpEnable != VK_FALSE &&
+                !d->logic_op) {
+                ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable requires "
+                          "the logicOp feature to be enabled");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (dyn_logic_op_enable && !dyn_logic_op &&
+                (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
+                 cbs.logicOp > VK_LOGIC_OP_SET)) {
+                // Static logicOp is still used when dynamic logicOpEnable is
+                // turned on; validate it whenever it can become effective.
+                ICD_ERROR("vkCreateGraphicsPipelines: static logicOp %d is "
+                          "invalid for dynamic logicOpEnable",
+                          static_cast<int>(cbs.logicOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            blend_modes.assign(cbs.attachmentCount, 0);
+            blend_generic.assign(cbs.attachmentCount, false);
+            bool blend_ok = true;
+            bool uses_src1 = false;
+            for (uint32_t i = 0; i < cbs.attachmentCount; ++i) {
+                const VkPipelineColorBlendAttachmentState& ba =
+                    cbs.pAttachments[i];
+                if (!dyn_color_write_mask &&
+                    (ba.colorWriteMask & ~0xFu) != 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
+                              "write mask 0x%x has bits outside R/G/B/A",
+                              i, static_cast<unsigned>(ba.colorWriteMask));
+                    blend_ok = false;
+                    break;
+                }
+                if (i > 0 && !d->independent_blend &&
+                    std::memcmp(&ba, &cbs.pAttachments[0], sizeof ba) != 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
+                              "differs from attachment 0 but the "
+                              "independentBlend feature is not enabled", i);
+                    blend_ok = false;
+                    break;
+                }
+                const bool static_logic_enable =
+                    !dyn_logic_op_enable &&
+                    cbs.logicOpEnable != VK_FALSE;
+                const bool static_blend_enable =
+                    !dyn_color_blend_enable &&
+                    ba.blendEnable != VK_FALSE;
+                // R8/R8G8 are now mandatory Vulkan 1.1 colour formats and
+                // support blending/logicOp in the generic host ROP path.
+                if (static_logic_enable && static_blend_enable) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable "
+                              "requires blendEnable VK_FALSE on attachment %u",
+                              i);
+                    blend_ok = false;
+                    break;
+                }
+                const bool static_equation_active =
+                    !dyn_color_blend_equation &&
+                    (ba.blendEnable != VK_FALSE || dyn_color_blend_enable);
+                if (static_equation_active) {
+                    if (!valid_blend_factor(ba.srcColorBlendFactor) ||
+                        !valid_blend_factor(ba.dstColorBlendFactor) ||
+                        !valid_blend_factor(ba.srcAlphaBlendFactor) ||
+                        !valid_blend_factor(ba.dstAlphaBlendFactor) ||
+                        !valid_blend_op(ba.colorBlendOp) ||
+                        !valid_blend_op(ba.alphaBlendOp)) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: colour "
+                                  "attachment %u has an invalid blend "
+                                  "factor/op enum", i);
+                        overall = VK_ERROR_INITIALIZATION_FAILED;
+                        blend_ok = false;
+                        break;
+                    }
+                    if (dual_source_blend_factor(ba.srcColorBlendFactor) ||
+                        dual_source_blend_factor(ba.dstColorBlendFactor) ||
+                        dual_source_blend_factor(ba.srcAlphaBlendFactor) ||
+                        dual_source_blend_factor(ba.dstAlphaBlendFactor)) {
+                        if (!d->dual_src_blend) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: attachment "
+                                      "%u uses dual-source blend factors but "
+                                      "the dualSrcBlend feature is not "
+                                      "enabled", i);
+                            blend_ok = false;
+                            break;
+                        }
+                        if (i != 0) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: dual-source "
+                                      "blend factors are only valid on "
+                                      "attachment 0 (maxFragmentDualSrc"
+                                      "Attachments=1), got attachment %u",
+                                      i);
+                            blend_ok = false;
+                            break;
+                        }
+                        uses_src1 = true;
+                        if (!dyn_color_blend_enable)
+                            pipeline_uses_dual_source = true;
+                    }
+                    // RGBA32F and the table colour formats support blending
+                    // through the generic host ROP path (Vulkan 1.1 requires
+                    // COLOR_ATTACHMENT_BLEND for RGBA32F).
+                }
+                if (!rtl_blend_mode(ba, &blend_modes[i])) {
+                    blend_modes[i] = 0;
+                    blend_generic[i] = true;
+                }
+            }
+            if (!blend_ok) {
+                overall = (overall == VK_SUCCESS)
+                              ? VK_ERROR_FEATURE_NOT_PRESENT
+                              : overall;
+                continue;
+            }
+            (void)uses_src1;
+            cba = cbs.pAttachments[0];
+        } else if (ci.pColorBlendState && subpass_declared_colors > 0) {
+            // A subpass with zero declared colour attachments ignores colour
+            // blend state (spec: colour blend state applies only when the
+            // pipeline has colour attachments); a declared-but-UNUSED slot
+            // keeps the attachmentCount/logicOp validation.
+            const VkPipelineColorBlendStateCreateInfo* ps =
+                ci.pColorBlendState;
+            if (ps->logicOpEnable != VK_FALSE ||
+                ps->attachmentCount != subpass_declared_colors) {
+                ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState for a "
+                          "subpass with no active colour attachments must "
+                          "have logicOpEnable false and attachmentCount %u "
+                          "(got %u)",
+                          subpass_declared_colors, ps->attachmentCount);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+
+        // Compile both stages through the SPIR-V -> AISA compiler.  The RTL
+        // graphics path runs both stages as 32-thread blocks (the fragment
+        // launch and the ROP share the rasterizer's fragment stream) and needs
+        // the narrow-address codegen; the host reference keeps 64.
+        aurora::CompileOptions opts;
+        opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
+        opts.narrow_addresses = d->backend->requires_narrow_addresses();
+        opts.binding_offsets = layout->slot_offsets;
+        collect_binding_counts(layout, &opts);
+        opts.robust_buffer_access =
+            d->robust_buffer_access || d->null_descriptor ||
+            d->robust_buffer_access2;
+        opts.robust_buffer_access2 = d->robust_buffer_access2;
+        opts.scalar_block_layout = d->scalar_block_layout;
+        opts.uniform_buffer_standard_layout =
+            d->uniform_buffer_standard_layout;
+        opts.relaxed_block_layout = d->relaxed_block_layout_available;
+        opts.shader_demote_to_helper_invocation =
+            d->shader_demote_to_helper_invocation;
+        opts.shader_terminate_invocation = d->shader_terminate_invocation;
+        opts.shader_zero_initialize_workgroup_memory =
+            d->shader_zero_initialize_workgroup_memory;
+        auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
+                                 aurora::CompileResult* out,
+                                 VkResult* err_out) -> bool {
+            aurora::CompileOptions stage_opts = opts;
+            if (!collect_specialization_constants(
+                    st->pSpecializationInfo, "vkCreateGraphicsPipelines",
+                    &stage_opts.spec_constant_u32)) {
+                *err_out = VK_ERROR_FEATURE_NOT_PRESENT;
+                return false;
+            }
+            VkShaderModule_T* m =
+                reinterpret_cast<VkShaderModule_T*>(st->module);
+            opts.entry_point_name = st->pName;
+            *out = compile_shader(
+                reinterpret_cast<const uint8_t*>(m->code.data()),
+                m->code.size() * 4, stage_opts);
+            if (!out->ok) {
+                ICD_ERROR("graphics pipeline %s stage '%s' rejected: %s",
+                          st->stage == VK_SHADER_STAGE_VERTEX_BIT
+                              ? "vertex"
+                              : "fragment",
+                          st->pName, out->error.c_str());
+                *err_out = VK_ERROR_INITIALIZATION_FAILED;
+                return false;
+            }
+            return true;
+        };
+        aurora::CompileResult vcr, fcr;
+        VkResult stage_err = VK_ERROR_INITIALIZATION_FAILED;
+        if (!compile_stage(vs, &vcr, &stage_err)) {
+            overall = stage_err;
+            continue;
+        }
+        if (has_fragment && !compile_stage(fs, &fcr, &stage_err)) {
+            overall = stage_err;
+            continue;
+        }
+        if (vcr.uses_bda || (has_fragment && fcr.uses_bda)) {
+            if (!d->buffer_device_address) {
+                ICD_ERROR("graphics pipeline rejected: PhysicalStorageBuffer "
+                          "requires the bufferDeviceAddress feature to be "
+                          "enabled at device creation");
+            } else {
+                ICD_ERROR("graphics pipeline rejected: PhysicalStorageBuffer "
+                          "(buffer device address) is implemented for compute "
+                          "pipelines only in the bounded G5.xb slice");
+            }
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.uses_variable_pointers ||
+            vcr.uses_variable_pointers_storage_buffer ||
+            (has_fragment &&
+             (fcr.uses_variable_pointers ||
+              fcr.uses_variable_pointers_storage_buffer))) {
+            ICD_ERROR("graphics pipeline rejected: variable pointers are "
+                      "implemented for compute pipelines only");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        {
+            const aurora_icd::Storage16EnabledFeatures enabled =
+                storage16_enabled_features(d);
+            std::string storage16_error;
+            const char* failed_stage = nullptr;
+            if (!aurora_icd::validate_storage16_pipeline_features(
+                    enabled, vcr, "vertex", &storage16_error))
+                failed_stage = "vertex";
+            else if (has_fragment &&
+                     !aurora_icd::validate_storage16_pipeline_features(
+                         enabled, fcr, "fragment", &storage16_error))
+                failed_stage = "fragment";
+            if (failed_stage) {
+                ICD_ERROR("vkCreateGraphicsPipelines: %s stage rejected: %s",
+                          failed_stage, storage16_error.c_str());
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        if (vcr.graphics.stage != aurora::GraphicsInfo::Vertex) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex stage module is not a "
+                      "Vertex SPIR-V entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (has_fragment &&
+            fcr.graphics.stage != aurora::GraphicsInfo::Fragment) {
+            ICD_ERROR("vkCreateGraphicsPipelines: fragment stage module is not "
+                      "a Fragment SPIR-V entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (graphics_uses_16bit_stage_io(vcr.graphics) ||
+            (has_fragment &&
+             graphics_uses_16bit_stage_io(fcr.graphics))) {
+            if (!d->storage_input_output_16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: shaders use 16-bit "
+                          "graphics stage I/O but the storageInputOutput16 "
+                          "feature is not enabled");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            const bool need_f16 =
+                graphics_uses_float16_stage_io(vcr.graphics) ||
+                (has_fragment &&
+                 graphics_uses_float16_stage_io(fcr.graphics));
+            const bool need_i16 =
+                graphics_uses_int16_stage_io(vcr.graphics) ||
+                (has_fragment &&
+                 graphics_uses_int16_stage_io(fcr.graphics));
+            if (need_f16 && !d->shader_float16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: 16-bit float stage I/O "
+                          "requires the shaderFloat16 feature");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (need_i16 && !d->shader_int16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: 16-bit integer stage "
+                          "I/O requires the shaderInt16 feature");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        if ((vcr.graphics.uses_view_index ||
+             fcr.graphics.uses_view_index) &&
+            !d->multiview) {
+            ICD_ERROR("vkCreateGraphicsPipelines: shader reads gl_ViewIndex/"
+                      "gl_Layer but the multiview feature is not enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.graphics.has_point_size && !d->large_points) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex shader gl_PointSize "
+                      "output requires the largePoints feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (vcr.graphics.has_viewport_index &&
+            !d->shader_output_viewport_index) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex shader "
+                      "gl_ViewportIndex output requires the "
+                      "shaderOutputViewportIndex feature to be enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if ((vcr.requires_shader_draw_parameters ||
+             vcr.graphics.uses_shader_draw_parameters ||
+             (has_fragment &&
+              (fcr.requires_shader_draw_parameters ||
+               fcr.graphics.uses_shader_draw_parameters))) &&
+            !d->shader_draw_parameters) {
+            ICD_ERROR("vkCreateGraphicsPipelines: shader declares the SPIR-V "
+                      "DrawParameters capability or "
+                      "SPV_KHR_shader_draw_parameters extension but the "
+                      "shaderDrawParameters feature is not enabled");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (fcr.graphics.has_dual_source && !d->dual_src_blend) {
+            ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment output "
+                      "(Location 0, Index 1) requires the dualSrcBlend feature");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (pipeline_uses_dual_source && !fcr.graphics.has_dual_source) {
+            ICD_ERROR("vkCreateGraphicsPipelines: dual-source blend factors "
+                      "require a fragment output at Location 0, Index 1");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (fcr.graphics.has_dual_source) {
+            bool dual_fmt4 = false;
+            for (VkFormat f : pipeline_color_formats)
+                if (is_rgba32f_image_format(f)) dual_fmt4 = true;
+            if (dual_fmt4) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment "
+                          "output (Location 0, Index 1) cannot share the ROP "
+                          "fragment record with an RGBA32F colour attachment");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        // Every shader vertex input location must be supplied by an attribute.
+        bool inputs_ok = true;
+        for (uint32_t loc : vcr.graphics.input_locations) {
+            bool found = false;
+            for (uint32_t a = 0; a < vis.vertexAttributeDescriptionCount; ++a)
+                if (vis.pVertexAttributeDescriptions[a].location == loc)
+                    found = true;
+            if (!found) {
+                ICD_ERROR("vkCreateGraphicsPipelines: vertex shader input "
+                          "location %u has no VkVertexInputAttributeDescription",
+                          loc);
+                inputs_ok = false;
+            }
+        }
+        if (!inputs_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        // Every fragment varying must be written by the vertex stage.
+        bool varyings_ok = true;
+        if (has_fragment) {
+            for (uint32_t loc : fcr.graphics.input_locations) {
+                if (std::find(vcr.graphics.output_locations.begin(),
+                              vcr.graphics.output_locations.end(),
+                              loc) == vcr.graphics.output_locations.end()) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: fragment input "
+                              "location %u is not written by the vertex stage",
+                              loc);
+                    varyings_ok = false;
+                    continue;
+                }
+                const aurora::StageVarying* vo = find_stage_varying(
+                    vcr.graphics.vertex_outputs, loc);
+                const aurora::StageVarying* fi = find_stage_varying(
+                    fcr.graphics.fragment_inputs, loc);
+                const bool vo16 = vo && vo->is_16bit();
+                const bool fi16 = fi && fi->is_16bit();
+                // 16-bit stage I/O requires an exactly matching interface
+                // (width, signedness, component count); 32-bit interfaces
+                // keep their existing legacy validation.
+                if ((vo16 || fi16) &&
+                    (!vo || !fi || vo->scalar != fi->scalar ||
+                     vo->components != fi->components)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: 16-bit varying "
+                              "location %u mismatch between vertex output "
+                              "(%s, %u component(s)) and fragment input "
+                              "(%s, %u component(s))",
+                              loc, vo ? stage_scalar_name(vo->scalar) : "none",
+                              vo ? vo->components : 0u,
+                              fi ? stage_scalar_name(fi->scalar) : "none",
+                              fi ? fi->components : 0u);
+                    varyings_ok = false;
+                }
+            }
+        }
+        if (!varyings_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        // Every push-constant byte actually read by each shader stage must
+        // be covered by a declared range for that stage.  This permits
+        // non-zero range offsets and disjoint vertex/fragment ranges while
+        // still refusing a silent read of zero-filled constant-bank bytes.
+        auto push_stage_ok = [&](const char* stage_name,
+                                 const aurora::GraphicsInfo& info,
+                                 VkShaderStageFlags stage_bit) -> bool {
+            const uint32_t begin = info.push_constant_access_offset;
+            const uint32_t end = info.push_constant_access_end;
+            if (end <= begin) return true;
+            if (push_constant_stage_range_covered(layout, stage_bit, begin,
+                                                  end))
+                return true;
+            ICD_ERROR("vkCreateGraphicsPipelines: %s shader reads push "
+                      "constants in [%u, %u) but no declared range for that "
+                      "stage covers those bytes", stage_name, begin, end);
+            return false;
+        };
+        if (!push_stage_ok("vertex", vcr.graphics,
+                           VK_SHADER_STAGE_VERTEX_BIT) ||
+            !push_stage_ok("fragment", fcr.graphics,
+                           VK_SHADER_STAGE_FRAGMENT_BIT)) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+
+        VkPipeline_T* p = new_obj<VkPipeline_T>();
+        p->h.type = ObjType::Pipeline;
+        p->kind = PipelineKind::Graphics;
+        p->device = d;
+        p->layout = layout;
+        p->render_pass = dynamic_pipeline ? nullptr : rp;
+        p->subpass = pipeline_subpass;
+        p->dynamic_rendering = dynamic_pipeline;
+        p->dynamic_color_formats = pipeline_color_formats;
+        p->dynamic_depth_format = pipeline_depth_format;
+        p->dynamic_stencil_format = pipeline_stencil_format;
+        p->dynamic_samples = pipeline_samples;
+        p->has_fragment = has_fragment;
+        p->dynamic_view_mask = pipeline_view_mask;
+        p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
+                                    vis.pVertexBindingDescriptions +
+                                        vis.vertexBindingDescriptionCount);
+        p->graphics.attributes.assign(vis.pVertexAttributeDescriptions,
+                                      vis.pVertexAttributeDescriptions +
+                                          vis.vertexAttributeDescriptionCount);
+        p->graphics.divisors = binding_divisors;
+        p->graphics.topology = ias.topology;
+        p->graphics.primitive_restart =
+            ias.primitiveRestartEnable != VK_FALSE;
+        p->graphics.viewport = vp;
+        p->graphics.scissor = sc;
+        p->graphics.viewports = static_viewports;
+        p->graphics.scissors = static_scissors;
+        p->graphics.polygon_mode =
+            dyn_polygon_mode ? VK_POLYGON_MODE_FILL : rs.polygonMode;
+        p->graphics.provoking_last = pipeline_provoking_last;
+        p->graphics.rasterizer_discard =
+            static_rasterizer_discard && !dyn_rasterizer_discard;
+        p->graphics.depth_clamp_enable =
+            !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
+        p->graphics.depth_bias_clamp = rs.depthBiasClamp;
+        p->graphics.depth_bias_slope = rs.depthBiasSlopeFactor;
+        p->graphics.logic_op_enable =
+            cbs.logicOpEnable != VK_FALSE && !dyn_logic_op_enable;
+        p->graphics.logic_op = cbs.logicOp;
+        p->graphics.blend_attachments.clear();
+        if (uses_color_attachments && cbs.pAttachments) {
+            p->graphics.blend_attachments.assign(
+                cbs.pAttachments, cbs.pAttachments + cbs.attachmentCount);
+        } else {
+            p->graphics.blend_attachments.push_back(cba);
+        }
+        p->graphics.blend_generic = blend_generic;
+        if (p->graphics.blend_generic.empty())
+            p->graphics.blend_generic.push_back(false);
+        p->graphics.dynamic_viewport = dyn_viewport;
+        p->graphics.dynamic_scissor = dyn_scissor;
+        p->graphics.dynamic_line_width = dyn_line_width;
+        p->graphics.cull_mode = cull;
+        p->graphics.front_face =
+            dyn_front_face ? VK_FRONT_FACE_COUNTER_CLOCKWISE : rs.frontFace;
+        p->graphics.line_width_fixed = line_width_fixed;
+        p->graphics.dyn_viewport = dyn_viewport;
+        p->graphics.dyn_scissor = dyn_scissor;
+        p->graphics.dyn_line_width = dyn_line_width;
+        p->graphics.dyn_blend_constants = dyn_blend_constants;
+        p->graphics.dyn_cull_mode = dyn_cull_mode;
+        p->graphics.dyn_front_face = dyn_front_face;
+        p->graphics.dyn_depth_test = dyn_depth_test;
+        p->graphics.dyn_depth_write = dyn_depth_write;
+        p->graphics.dyn_depth_compare = dyn_depth_compare;
+        p->graphics.dyn_stencil_test = dyn_stencil_test;
+        p->graphics.dyn_stencil_ops = dyn_stencil_ops;
+        p->graphics.dyn_stencil_compare_mask = dyn_stencil_compare_mask;
+        p->graphics.dyn_stencil_write_mask = dyn_stencil_write_mask;
+        p->graphics.dyn_stencil_reference = dyn_stencil_reference;
+        p->graphics.dyn_depth_bounds_test = dyn_depth_bounds_test;
+        p->graphics.dyn_depth_bounds = dyn_depth_bounds;
+        p->graphics.dyn_depth_bias_enable = dyn_depth_bias_enable;
+        p->graphics.dyn_depth_bias = dyn_depth_bias;
+        p->graphics.dyn_topology = dyn_topology;
+        p->graphics.dyn_primitive_restart = dyn_primitive_restart;
+        p->graphics.dyn_vertex_stride = dyn_vertex_stride;
+        p->graphics.dyn_viewport_count = dyn_viewport_count;
+        p->graphics.dyn_scissor_count = dyn_scissor_count;
+        p->graphics.dyn_rasterizer_discard = dyn_rasterizer_discard;
+        p->graphics.dyn_depth_clamp = dyn_depth_clamp;
+        p->graphics.dyn_polygon_mode = dyn_polygon_mode;
+        p->graphics.dyn_logic_op = dyn_logic_op;
+        p->graphics.dyn_logic_op_enable = dyn_logic_op_enable;
+        p->graphics.dyn_provoking_vertex_mode = dyn_provoking_vertex_mode;
+        p->graphics.dyn_sample_mask = dyn_sample_mask;
+        p->graphics.dyn_alpha_to_coverage = dyn_alpha_to_coverage;
+        p->graphics.dyn_alpha_to_one = dyn_alpha_to_one;
+        p->graphics.dyn_color_blend_enable = dyn_color_blend_enable;
+        p->graphics.dyn_color_blend_equation = dyn_color_blend_equation;
+        p->graphics.dyn_color_write_mask = dyn_color_write_mask;
+        p->graphics.dyn_color_write_enable = dyn_color_write_enable;
+        p->graphics.rasterization_samples = pipeline_samples;
+        p->graphics.line_width =
+            static_cast<float>(line_width_fixed) / 65536.0f;
+        p->graphics.color_write_enables.clear();
+        if (!color_write_enables.empty()) {
+            p->graphics.color_write_enables = color_write_enables;
+        } else {
+            p->graphics.color_write_enables.assign(1, true);
+        }
+        p->graphics.color_write_mask = cba.colorWriteMask;
+        p->graphics.blend_enable = cba.blendEnable != VK_FALSE;
+        (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
+        p->graphics.color_write_masks.clear();
+        p->graphics.blend_enables.clear();
+        p->graphics.blend_modes.clear();
+        for (uint32_t i = 0; i < cbs.attachmentCount; ++i) {
+            p->graphics.color_write_masks.push_back(
+                p->graphics.color_write_enables[i]
+                    ? cbs.pAttachments[i].colorWriteMask
+                    : 0u);
+            p->graphics.blend_enables.push_back(
+                cbs.pAttachments[i].blendEnable != VK_FALSE);
+            p->graphics.blend_modes.push_back(blend_modes[i]);
+        }
+        if (!p->graphics.color_write_masks.empty())
+            p->graphics.color_write_mask =
+                p->graphics.color_write_masks[0];
+        for (int k = 0; k < 4; ++k)
+            p->graphics.blend_constants[k] =
+                dyn_blend_constants ? 0.0f : cbs.blendConstants[k];
+        if (dyn_sample_mask) {
+            p->graphics.sample_mask = 0u;
+        } else if (ms.pSampleMask) {
+            p->graphics.sample_mask = ms.pSampleMask[0];
+            if (pipeline_samples == VK_SAMPLE_COUNT_8_BIT)
+                p->graphics.sample_mask &= 0xFFu;
+            else if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT)
+                p->graphics.sample_mask &= 0xFu;
+            else
+                p->graphics.sample_mask =
+                    (p->graphics.sample_mask & 1u) ? 1u : 0u;
+        } else {
+            p->graphics.sample_mask =
+                pipeline_samples == VK_SAMPLE_COUNT_8_BIT
+                    ? 0xFFu
+                    : (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u);
+        }
+        p->graphics.sample_shading =
+            ms.sampleShadingEnable != VK_FALSE &&
+            (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ||
+             pipeline_samples == VK_SAMPLE_COUNT_8_BIT);
+        p->graphics.min_sample_shading = ms.minSampleShading;
+        p->graphics.alpha_to_coverage =
+            !dyn_alpha_to_coverage && ms.alphaToCoverageEnable != VK_FALSE;
+        p->graphics.alpha_to_one =
+            !dyn_alpha_to_one && ms.alphaToOneEnable != VK_FALSE;
+        p->graphics.depth_bias_enable =
+            !dyn_depth_bias_enable && rs.depthBiasEnable != VK_FALSE;
+        p->graphics.depth_bias_constant =
+            (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
+                ? rs.depthBiasConstantFactor
+                : 0.0f;
+        p->graphics.depth_bias_slope =
+            (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
+                ? rs.depthBiasSlopeFactor
+                : 0.0f;
+        if (ci.pDepthStencilState) {
+            p->graphics.depth_test_enable =
+                !dyn_depth_test &&
+                ci.pDepthStencilState->depthTestEnable != VK_FALSE;
+            p->graphics.depth_write_enable =
+                !dyn_depth_write &&
+                ci.pDepthStencilState->depthWriteEnable != VK_FALSE;
+            p->graphics.depth_compare_op =
+                dyn_depth_compare ? VK_COMPARE_OP_ALWAYS
+                                  : ci.pDepthStencilState->depthCompareOp;
+            p->graphics.depth_bounds_enable =
+                !dyn_depth_bounds_test &&
+                ci.pDepthStencilState->depthBoundsTestEnable != VK_FALSE;
+            p->graphics.depth_bounds_min = ci.pDepthStencilState->minDepthBounds;
+            p->graphics.depth_bounds_max = ci.pDepthStencilState->maxDepthBounds;
+            p->graphics.stencil_test_enable =
+                !dyn_stencil_test &&
+                ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
+            p->graphics.stencil = ci.pDepthStencilState->front;
+        }
+        auto fill_kernel = [](aurora::Kernel* k,
+                              const aurora::CompileResult& cr) {
+            k->code = cr.code;
+            k->entry_pc = cr.entry_pc[0];
+            k->smem_bytes = cr.smem_bytes;
+            k->num_gprs = cr.num_gprs;
+            k->lanes = cr.num_lanes;
+            k->launch.block[0] = cr.local_size[0];
+            k->launch.block[1] = cr.local_size[1];
+            k->launch.block[2] = cr.local_size[2];
+            k->max_instructions = 100'000'000;
+        };
+        fill_kernel(&p->vertex_kernel, vcr);
+        if (has_fragment) fill_kernel(&p->fragment_kernel, fcr);
+        p->vertex_info = vcr.graphics;
+        if (has_fragment) p->fragment_info = fcr.graphics;
+        p->uses_dual_source = pipeline_uses_dual_source;
+        // Descriptor bindings used by either stage (the ICD fills the same
+        // constant-bank slots for both stage launches).  If both stages
+        // declare the same binding, keep the larger shader-visible array
+        // length: glslang lowers an unused unsized buffer block in the other
+        // stage to a 1-element OpTypeArray, and the runtime-array stage still
+        // needs all pipeline-layout slots filled.
+        auto add_binding = [&](const aurora::BindingSlot& b) {
+            for (aurora::BindingSlot& e : p->used_bindings)
+                if (e.set == b.set && e.binding == b.binding) {
+                    if (b.count > e.count) e.count = b.count;
+                    if (b.runtime_array) e.runtime_array = true;
+                    return;
+                }
+            p->used_bindings.push_back(b);
+        };
+        for (const aurora::BindingSlot& b : vcr.bindings) add_binding(b);
+        if (has_fragment)
+            for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
+        std::string binding_error;
+        if (!validate_used_binding_kinds(layout, p->used_bindings,
+                                         &binding_error)) {
+            ICD_ERROR("graphics pipeline rejected: %s",
+                      binding_error.c_str());
+            free_obj(p);
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (!dynamic_pipeline) {
+            const bool input_ok = [&]() {
+                for (const aurora::BindingSlot& b : p->used_bindings) {
+                    if (b.kind !=
+                        aurora::BindingSlot::Kind::InputAttachment)
+                        continue;
+                    if (b.input_attachment_index >=
+                        rp->subpasses[pipeline_subpass].inputs.size()) {
+                        ICD_ERROR("graphics pipeline rejected: shader input "
+                                  "attachment index %u is outside subpass "
+                                  "%u (%zu input attachment(s))",
+                                  b.input_attachment_index,
+                                  pipeline_subpass,
+                                  rp->subpasses[pipeline_subpass]
+                                      .inputs.size());
+                        return false;
+                    }
+                }
+                return true;
+            }();
+            if (!input_ok) {
+                free_obj(p);
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+        }
+        apply_pipeline_creation_feedback(feedback, ci.stageCount);
+        if (layout) ++layout->pipeline_refs;
+        pPipelines[i] = reinterpret_cast<VkPipeline>(p);
+    }
+    return overall;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
+                  const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pipeline) return;
+    VkPipeline_T* p = reinterpret_cast<VkPipeline_T*>(pipeline);
+    if (is_obj(&p->h, ObjType::Pipeline)) {
+        if (p->layout) {
+            VkPipelineLayout_T* l = p->layout;
+            p->layout = nullptr;
+            if (l->pipeline_refs > 0) --l->pipeline_refs;
+            if (l->destroyed && l->pipeline_refs == 0 &&
+                is_obj(&l->h, ObjType::PipelineLayout))
+                free_obj(l);
+        }
+        free_obj(p);
+    }
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(
+    VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pPipelineCache)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pCreateInfo ||
+        pCreateInfo->sType != VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO ||
+        pCreateInfo->pNext ||
+        (pCreateInfo->flags &
+         ~VK_PIPELINE_CACHE_CREATE_EXTERNALLY_SYNCHRONIZED_BIT) != 0 ||
+        (pCreateInfo->initialDataSize > 0 && !pCreateInfo->pInitialData)) {
+        ICD_ERROR("vkCreatePipelineCache: invalid create info or "
+                  "unsupported pNext/flags (only "
+                  "EXTERNALLY_SYNCHRONIZED_BIT is accepted)");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkPipelineCache_T* c = new_obj<VkPipelineCache_T>();
+    c->h.type = ObjType::PipelineCache;
+    c->device = d;
+    // Fixed 32-byte Vulkan cache header: length(4), version(4), vendorID(4),
+    // deviceID(4), pipelineCacheUUID(16).  initialData is validated by the
+    // ICD contract but not replayed into compiled pipelines.
+    const uint32_t header[4] = {32u, 1u, d->props.vendorID,
+                                d->props.deviceID};
+    c->data.resize(32);
+    std::memcpy(c->data.data(), header, 16);
+    std::memcpy(c->data.data() + 16, d->props.pipelineCacheUUID,
+                VK_UUID_SIZE);
+    *pPipelineCache = reinterpret_cast<VkPipelineCache>(c);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineCache(
+    VkDevice device, VkPipelineCache pipelineCache,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pipelineCache) return;
+    VkPipelineCache_T* c = reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
+    if (is_obj(&c->h, ObjType::PipelineCache)) free_obj(c);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPipelineCacheData(
+    VkDevice device, VkPipelineCache pipelineCache, size_t* pDataSize,
+    void* pData) {
+    if (!valid_device(device) || !pDataSize)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineCache_T* c = reinterpret_cast<VkPipelineCache_T*>(pipelineCache);
+    if (!is_obj(&c->h, ObjType::PipelineCache) || c->device != device) {
+        ICD_ERROR("vkGetPipelineCacheData: invalid pipeline cache");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    constexpr size_t kCacheHeaderBytes = 32;
+    const size_t size = c->data.size();
+    if (!pData) {
+        *pDataSize = size;
+        return VK_SUCCESS;
+    }
+    // If even the fixed 32-byte cache header does not fit, Vulkan requires
+    // no bytes to be written and pDataSize to be set to zero.
+    if (*pDataSize < kCacheHeaderBytes) {
+        *pDataSize = 0;
+        return VK_INCOMPLETE;
+    }
+    const size_t copy = std::min(*pDataSize, size);
+    std::memcpy(pData, c->data.data(), copy);
+    if (*pDataSize < size) {
+        *pDataSize = copy;
+        return VK_INCOMPLETE;
+    }
+    *pDataSize = size;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkMergePipelineCaches(
+    VkDevice device, VkPipelineCache dstCache, uint32_t srcCacheCount,
+    const VkPipelineCache* pSrcCaches) {
+    if (!valid_device(device) || !dstCache)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkPipelineCache_T* dst =
+        reinterpret_cast<VkPipelineCache_T*>(dstCache);
+    if (!is_obj(&dst->h, ObjType::PipelineCache) || dst->device != device) {
+        ICD_ERROR("vkMergePipelineCaches: invalid destination pipeline cache");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (srcCacheCount > 0 && !pSrcCaches) {
+        ICD_ERROR("vkMergePipelineCaches: null pSrcCaches with count %u",
+                  srcCacheCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (uint32_t i = 0; i < srcCacheCount; ++i) {
+        VkPipelineCache_T* src =
+            reinterpret_cast<VkPipelineCache_T*>(pSrcCaches[i]);
+        if (!src || !is_obj(&src->h, ObjType::PipelineCache) ||
+            src->device != device) {
+            ICD_ERROR("vkMergePipelineCaches: invalid source pipeline cache "
+                      "%u", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (src == dst) {
+            ICD_ERROR("vkMergePipelineCaches: destination cache appears in "
+                      "pSrcCaches[%u]", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    // Bounded cache payload: each cache carries only the fixed header, which
+    // is identical for caches of the same device, so merging has no
+    // additional serialized blobs to combine.
+    return VK_SUCCESS;
+}

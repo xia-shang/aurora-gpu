@@ -1,0 +1,2105 @@
+// Shader modules, descriptor layouts/pools/sets, and descriptor updates.
+// (split from sw/vulkan/src/icd/icd.cpp; see icd_internal.hpp for shared declarations.)
+#include "icd_internal.hpp"
+
+// ---------------------------------------------------------------------------
+// Shader modules
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
+                     const VkAllocationCallbacks* pAllocator,
+                     VkShaderModule* pShaderModule) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pCreateInfo || !pShaderModule)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+            VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO ||
+        pCreateInfo->flags != 0 || pCreateInfo->pNext != nullptr) {
+        ICD_ERROR("vkCreateShaderModule: bad sType or unsupported "
+                  "flags/pNext");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->codeSize == 0 || pCreateInfo->codeSize % 4 != 0) {
+        ICD_ERROR("vkCreateShaderModule: codeSize must be a non-zero multiple "
+                  "of 4");
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
+    if (!pCreateInfo->pCode) {
+        ICD_ERROR("vkCreateShaderModule: pCode is null");
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
+    std::string header_error;
+    if (!aurora::validate_spirv_header(
+            reinterpret_cast<const uint8_t*>(pCreateInfo->pCode),
+            pCreateInfo->codeSize, &header_error)) {
+        ICD_ERROR("vkCreateShaderModule: invalid SPIR-V module: %s",
+                  header_error.c_str());
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
+    VkShaderModule_T* m = new_obj<VkShaderModule_T>();
+    m->h.type = ObjType::ShaderModule;
+    m->device = reinterpret_cast<VkDevice_T*>(device);
+    m->code.resize(pCreateInfo->codeSize / 4);
+    std::memcpy(m->code.data(), pCreateInfo->pCode, pCreateInfo->codeSize);
+    *pShaderModule = reinterpret_cast<VkShaderModule>(m);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkDestroyShaderModule(VkDevice device, VkShaderModule shaderModule,
+                      const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !shaderModule) return;
+    VkShaderModule_T* m = reinterpret_cast<VkShaderModule_T*>(shaderModule);
+    if (is_obj(&m->h, ObjType::ShaderModule)) free_obj(m);
+}
+
+// ---------------------------------------------------------------------------
+// Descriptors
+// ---------------------------------------------------------------------------
+
+// Internal reference counting for descriptor set layouts.  Public handles
+// become invalid (and stale-handle calls reject) as soon as
+// vkDestroyDescriptorSetLayout runs, but pipeline layouts and descriptor sets
+// created from the layout keep a reference to the immutable binding table so
+// the documented "destroy layout after creating pipeline layout" lifetime
+// pattern remains safe.
+void add_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout) {
+    if (!layout || layout->h.magic != kMagic ||
+        layout->h.type != ObjType::DescriptorSetLayout)
+        return;
+    if (layout->device) {
+        std::lock_guard<std::recursive_mutex> lock(
+            layout->device->descriptor_mutex);
+        ++layout->internal_refs;
+    } else {
+        ++layout->internal_refs;
+    }
+}
+
+void release_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout) {
+    if (!layout) return;
+    if (layout->h.magic != kMagic ||
+        layout->h.type != ObjType::DescriptorSetLayout)
+        return;
+    if (layout->device) {
+        std::lock_guard<std::recursive_mutex> lock(
+            layout->device->descriptor_mutex);
+        if (layout->internal_refs > 0) --layout->internal_refs;
+        if (layout->destroyed && layout->internal_refs == 0)
+            free_obj(layout);
+    } else {
+        if (layout->internal_refs > 0) --layout->internal_refs;
+        if (layout->destroyed && layout->internal_refs == 0)
+            free_obj(layout);
+    }
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout) {
+    (void)pAllocator;
+    if (pSetLayout) *pSetLayout = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pCreateInfo || !pSetLayout)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    const VkDescriptorSetLayoutCreateFlags supported_layout_flags =
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
+        VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+    if ((pCreateInfo->flags & ~supported_layout_flags) != 0) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: layout create flags 0x%x are "
+                  "not supported (accepted: UPDATE_AFTER_BIND_POOL_BIT 0x2 "
+                  "and PUSH_DESCRIPTOR_BIT_KHR 0x1)",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool push_descriptor =
+        (pCreateInfo->flags &
+         VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0;
+    if (push_descriptor &&
+        dev->enabled_extensions.count("VK_KHR_push_descriptor") == 0) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: "
+                  "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR "
+                  "requires the VK_KHR_push_descriptor extension to be "
+                  "enabled at device creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->bindingCount > 0 && !pCreateInfo->pBindings) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: null pBindings with count %u",
+                  pCreateInfo->bindingCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo* flags_info = nullptr;
+    for (const VkBaseInStructure* s = reinterpret_cast<const VkBaseInStructure*>(
+             pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+            if (flags_info) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: duplicate binding "
+                          "flags create info");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            flags_info = reinterpret_cast<
+                const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(s);
+        } else {
+            ICD_ERROR("vkCreateDescriptorSetLayout: unsupported pNext "
+                      "structure sType %u", static_cast<unsigned>(s->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (flags_info &&
+        flags_info->bindingCount != 0 &&
+        flags_info->bindingCount != pCreateInfo->bindingCount) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: bindingFlags count %u does "
+                  "not match bindingCount %u", flags_info->bindingCount,
+                  pCreateInfo->bindingCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (flags_info && flags_info->bindingCount != 0 &&
+        !flags_info->pBindingFlags) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: null pBindingFlags with "
+                  "bindingCount %u", flags_info->bindingCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDescriptorSetLayout_T* l = new_obj<VkDescriptorSetLayout_T>();
+    l->h.type = ObjType::DescriptorSetLayout;
+    l->device = dev;
+    l->flags = pCreateInfo->flags;
+    uint32_t highest_binding = 0;
+    for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i)
+        highest_binding = std::max(highest_binding, pCreateInfo->pBindings[i].binding);
+    uint32_t inline_binding_count = 0;
+    uint32_t inline_byte_count = 0;
+    uint32_t inline_stage_count[3] = {0, 0, 0};
+    uint64_t push_descriptor_total = 0;
+    uint64_t set_descriptor_total = 0;
+    bool any_update_after_bind = false;
+    bool any_dynamic_buffer_type = false;
+    for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
+        const VkDescriptorSetLayoutBinding& b = pCreateInfo->pBindings[i];
+        for (uint32_t j = 0; j < i; ++j)
+            if (pCreateInfo->pBindings[j].binding == b.binding) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: duplicate binding %u",
+                          b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        if (!aurora::descriptors::type_supported(b.descriptorType)) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
+                      "supported (storage/uniform buffer, dynamic storage/"
+                      "uniform buffer, combined/sampled/storage image, "
+                      "uniform/storage texel buffer, input attachment, "
+                      "sampler and inline uniform block)",
+                      static_cast<int>(b.descriptorType));
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const bool inline_type =
+            aurora::descriptors::is_inline_uniform_block(b.descriptorType);
+        const bool dynamic_buffer =
+            aurora::descriptors::is_dynamic_buffer(b.descriptorType);
+        if (dynamic_buffer) any_dynamic_buffer_type = true;
+        if (push_descriptor && dynamic_buffer) {
+            // VUID-VkDescriptorSetLayoutCreateInfo-flags-00280.
+            ICD_ERROR("vkCreateDescriptorSetLayout: a push descriptor layout "
+                      "must not declare dynamic buffer binding %u "
+                      "(descriptor type %d)",
+                      b.binding, static_cast<int>(b.descriptorType));
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (push_descriptor && inline_type) {
+            // VUID-VkDescriptorSetLayoutCreateInfo-flags-02208.
+            ICD_ERROR("vkCreateDescriptorSetLayout: a push descriptor layout "
+                      "must not declare an inline uniform block binding %u",
+                      b.binding);
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (inline_type && !dev->inline_uniform_block) {
+            // VUID-VkDescriptorSetLayoutBinding-descriptorType-04604.
+            ICD_ERROR("vkCreateDescriptorSetLayout: "
+                      "VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK requires the "
+                      "inlineUniformBlock feature to be enabled at device "
+                      "creation");
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        // descriptorCount == 0 marks a reserved binding entry; its type,
+        // stage flags and pImmutableSamplers are not used by any shader and
+        // it consumes no descriptors from a pool (VkDescriptorSetLayoutBinding
+        // explicitly permits this and CTS exercises reserved holes between
+        // active bindings).
+        const bool reserved = b.descriptorCount == 0;
+        if (!reserved) {
+            const VkShaderStageFlags supported_stages =
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+                VK_SHADER_STAGE_COMPUTE_BIT;
+            if (b.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                // VUID-VkDescriptorSetLayoutBinding-descriptorType-01510.
+                // Input attachments are consumed only by the fragment stage;
+                // VK_SHADER_STAGE_ALL / ALL_GRAPHICS include the fragment bit
+                // and are accepted by the conformance suite.
+                const bool input_stage_ok =
+                    b.stageFlags == 0 ||
+                    b.stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT ||
+                    b.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS ||
+                    b.stageFlags == VK_SHADER_STAGE_ALL;
+                if (!input_stage_ok) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: input attachment "
+                              "binding %u stageFlags 0x%x must be 0, "
+                              "VK_SHADER_STAGE_FRAGMENT_BIT, ALL_GRAPHICS or "
+                              "ALL", b.binding,
+                              static_cast<unsigned>(b.stageFlags));
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            } else {
+                const bool stage_flags_ok =
+                    b.stageFlags != 0 &&
+                    (((b.stageFlags & ~supported_stages) == 0) ||
+                     b.stageFlags == VK_SHADER_STAGE_ALL ||
+                     b.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS);
+                if (!stage_flags_ok) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u has "
+                              "unsupported stageFlags 0x%x", b.binding,
+                              static_cast<unsigned>(b.stageFlags));
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
+        if (inline_type && !reserved) {
+            // VUID-VkDescriptorSetLayoutBinding-descriptorType-02209 and
+            // 08004: descriptorCount is the block size in bytes, a multiple
+            // of 4 bounded by maxInlineUniformBlockSize.
+            if ((b.descriptorCount % 4) != 0) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: inline uniform block "
+                          "binding %u descriptorCount %u is not a multiple of "
+                          "4 bytes", b.binding, b.descriptorCount);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (b.descriptorCount > kMaxInlineUniformBlockSize) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: inline uniform block "
+                          "binding %u descriptorCount %u exceeds "
+                          "maxInlineUniformBlockSize %u", b.binding,
+                          b.descriptorCount, kMaxInlineUniformBlockSize);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (!inline_type && !reserved && b.descriptorCount > 32) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount %u "
+                      "exceeds the bounded 32-element descriptor-array limit "
+                      "(VK_DESCRIPTOR_TYPE %d binding %u)",
+                      b.descriptorCount, static_cast<int>(b.descriptorType),
+                      b.binding);
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        // Maintenance3 maxPerSetDescriptors: inline uniform block bindings
+        // count as one descriptor each; other bindings count descriptorCount.
+        // Reserved descriptorCount==0 bindings charge nothing.
+        if (!reserved)
+            set_descriptor_total += inline_type ? 1u : b.descriptorCount;
+        if (set_descriptor_total > kMaxPerSetDescriptors) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: layout declares more than "
+                      "maxPerSetDescriptors (%u) descriptor(s)",
+                      kMaxPerSetDescriptors);
+            l->destroyed = true;
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (push_descriptor) {
+            push_descriptor_total += b.descriptorCount;
+            if (push_descriptor_total > kMaxPushDescriptors) {
+                // VUID-VkDescriptorSetLayoutCreateInfo-flags-00281.
+                ICD_ERROR("vkCreateDescriptorSetLayout: push descriptor layout "
+                          "uses %llu descriptors across all bindings, "
+                          "maxPushDescriptors is %u",
+                          static_cast<unsigned long long>(
+                              push_descriptor_total),
+                          kMaxPushDescriptors);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        LayoutBinding lb;
+        lb.binding = b.binding;
+        lb.type = b.descriptorType;
+        lb.count = b.descriptorCount;
+        lb.stages = b.stageFlags;
+        // Immutable samplers (VUID-VkDescriptorSetLayoutBinding-
+        // descriptorType-00282).  pImmutableSamplers is ignored for other
+        // descriptor types and for zero-count reserved bindings.
+        if (!reserved &&
+            aurora::descriptors::supports_immutable_samplers(b.descriptorType) &&
+            b.pImmutableSamplers != nullptr) {
+            bool saw_ycbcr = false;
+            bool first_ycbcr = false;
+            for (uint32_t e = 0; e < b.descriptorCount; ++e) {
+                VkSampler_T* s = reinterpret_cast<VkSampler_T*>(
+                    b.pImmutableSamplers[e]);
+                if (!is_obj(&s->h, ObjType::Sampler) || s->device != dev) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u "
+                              "immutable sampler %u is not a valid sampler "
+                              "created on this device", b.binding, e);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (s->border_color == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT ||
+                    s->border_color == VK_BORDER_COLOR_INT_CUSTOM_EXT) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u "
+                              "immutable sampler %u uses a custom border "
+                              "color", b.binding, e);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool ycbcr = s->has_ycbcr;
+                if (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER && ycbcr) {
+                    // VUID-VkDescriptorSetLayoutBinding-descriptorType-12215.
+                    ICD_ERROR("vkCreateDescriptorSetLayout: SAMPLER binding %u "
+                              "immutable sampler %u enables YCbCr conversion",
+                              b.binding, e);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (e == 0) first_ycbcr = ycbcr;
+                else if (ycbcr != first_ycbcr || (ycbcr && !saw_ycbcr)) {
+                    // VUID-VkDescriptorSetLayoutBinding-descriptorType-12200:
+                    // combined image sampler immutable samplers must either
+                    // all enable YCbCr conversion or none may.
+                    ICD_ERROR("vkCreateDescriptorSetLayout: COMBINED_IMAGE_"
+                              "SAMPLER binding %u immutable samplers mix "
+                              "YCbCr-conversion and non-YCbCr samplers",
+                              b.binding);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (ycbcr) saw_ycbcr = true;
+                lb.immutable_samplers.push_back(s);
+            }
+        }
+        if (flags_info) {
+            lb.flags = flags_info->pBindingFlags[i];
+            const VkDescriptorBindingFlags supported_binding_flags =
+                VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
+            if (lb.flags & ~(supported_binding_flags |
+                             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT)) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: unsupported descriptor "
+                          "binding flags 0x%x",
+                          static_cast<unsigned>(lb.flags));
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (push_descriptor &&
+                (lb.flags & (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                             VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT))) {
+                // VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-flags-03003.
+                ICD_ERROR("vkCreateDescriptorSetLayout: a push descriptor "
+                          "layout binding %u must not set UPDATE_AFTER_BIND, "
+                          "UPDATE_UNUSED_WHILE_PENDING or VARIABLE_"
+                          "DESCRIPTOR_COUNT binding flags", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if ((lb.flags &
+                 VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT) &&
+                !dev->descriptor_binding_update_unused_while_pending) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: binding %u uses "
+                          "UPDATE_UNUSED_WHILE_PENDING but the "
+                          "descriptorBindingUpdateUnusedWhilePending feature "
+                          "is not enabled", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if ((lb.flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)) {
+                any_update_after_bind = true;
+                if (!(pCreateInfo->flags &
+                      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT)) {
+                    // VUID-VkDescriptorSetLayoutCreateInfo-flags-03000.
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u uses "
+                              "UPDATE_AFTER_BIND without the layout "
+                              "UPDATE_AFTER_BIND_POOL_BIT", b.binding);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool uab_type_supported =
+                    (b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                     b.descriptorType ==
+                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                     b.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+                        ? dev->descriptor_binding_sampled_image_update_after_bind
+                    : b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                        ? dev->descriptor_binding_storage_image_update_after_bind
+                    : b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER
+                        ? dev->descriptor_binding_storage_buffer_update_after_bind
+                    : b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                        ? dev->descriptor_binding_uniform_buffer_update_after_bind
+                    : b.descriptorType ==
+                              VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER
+                        ? dev->descriptor_binding_uniform_texel_buffer_update_after_bind
+                    : b.descriptorType ==
+                              VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER
+                        ? dev->descriptor_binding_storage_texel_buffer_update_after_bind
+                    : inline_type
+                        ? dev->descriptor_binding_inline_uniform_block_update_after_bind
+                        : false;
+                if (!uab_type_supported) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u "
+                              "descriptorType %d cannot use UPDATE_AFTER_BIND "
+                              "(required feature not enabled or type "
+                              "forbidden by VkDescriptorSetLayoutBindingFlags"
+                              "CreateInfo VUIDs 03005..03011/02211)",
+                              b.binding, static_cast<int>(b.descriptorType));
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+            if ((lb.flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) &&
+                !dev->descriptor_binding_partially_bound) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: binding %u uses "
+                          "PARTIALLY_BOUND but the "
+                          "descriptorBindingPartiallyBound feature is not "
+                          "enabled at device creation", b.binding);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            lb.variable_count =
+                (lb.flags &
+                 VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+            if (lb.variable_count) {
+                if (!dev->descriptor_binding_variable_descriptor_count) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: binding %u uses "
+                              "VARIABLE_DESCRIPTOR_COUNT but the "
+                              "descriptorBindingVariableDescriptorCount "
+                              "feature is not enabled at device creation",
+                              b.binding);
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (b.binding != highest_binding) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: a variable-count "
+                              "binding must be the highest binding");
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dynamic_buffer) {
+                    // VUID-VkDescriptorSetLayoutBindingFlagsCreateInfo-
+                    // pBindingFlags-03015.
+                    ICD_ERROR("vkCreateDescriptorSetLayout: variable "
+                              "descriptor count with dynamic buffer bindings "
+                              "is not supported (forbidden by VUID-03015)");
+                    l->destroyed = true;
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
+        if (inline_type && !reserved) {
+            ++inline_binding_count;
+            inline_byte_count += b.descriptorCount;
+            uint32_t stage_mask = 0;
+            if (b.stageFlags == VK_SHADER_STAGE_ALL ||
+                b.stageFlags == VK_SHADER_STAGE_ALL_GRAPHICS)
+                stage_mask = 0x7u;
+            else {
+                if (b.stageFlags & VK_SHADER_STAGE_VERTEX_BIT)
+                    stage_mask |= 1u;
+                if (b.stageFlags & VK_SHADER_STAGE_FRAGMENT_BIT)
+                    stage_mask |= 2u;
+                if (b.stageFlags & VK_SHADER_STAGE_COMPUTE_BIT)
+                    stage_mask |= 4u;
+            }
+            for (uint32_t st = 0; st < 3; ++st) {
+                if (stage_mask & (1u << st)) {
+                    if (++inline_stage_count[st] >
+                        kMaxPerStageInlineUniformBlocks) {
+                        ICD_ERROR("vkCreateDescriptorSetLayout: set uses more "
+                                  "than maxPerStageDescriptorInlineUniformBlocks "
+                                  "%u in stage slot %u",
+                                  kMaxPerStageInlineUniformBlocks, st);
+                        l->destroyed = true;
+                        free_obj(l);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+            }
+            if (inline_binding_count > kMaxDescriptorSetInlineUniformBlocks) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: set uses %u inline "
+                          "uniform blocks, maxDescriptorSetInlineUniformBlocks "
+                          "is %u", inline_binding_count,
+                          kMaxDescriptorSetInlineUniformBlocks);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (inline_byte_count > kMaxInlineUniformTotalSize) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: inline uniform blocks "
+                          "total %u bytes, maxInlineUniformTotalSize is %u",
+                          inline_byte_count, kMaxInlineUniformTotalSize);
+                l->destroyed = true;
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        l->bindings.push_back(std::move(lb));
+    }
+    // VUID-VkDescriptorSetLayoutCreateInfo-descriptorType-03001: a layout
+    // with any update-after-bind binding cannot include dynamic buffer types.
+    if (any_update_after_bind && any_dynamic_buffer_type) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: a layout with UPDATE_AFTER_"
+                  "BIND bindings must not declare dynamic buffer bindings");
+        l->destroyed = true;
+        free_obj(l);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    {
+        std::lock_guard<std::recursive_mutex> lock(dev->descriptor_mutex);
+        dev->live_descriptor_set_layouts.insert(l);
+    }
+    *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(l);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(
+    VkDevice device, VkDescriptorSetLayout descriptorSetLayout,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !descriptorSetLayout) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    VkDescriptorSetLayout_T* l =
+        reinterpret_cast<VkDescriptorSetLayout_T*>(descriptorSetLayout);
+    std::lock_guard<std::recursive_mutex> lock(dev->descriptor_mutex);
+    auto it = dev->live_descriptor_set_layouts.find(l);
+    if (it == dev->live_descriptor_set_layouts.end() ||
+        !is_obj(&l->h, ObjType::DescriptorSetLayout) || l->device != dev)
+        return;
+    dev->live_descriptor_set_layouts.erase(it);
+    l->destroyed = true;
+    if (l->internal_refs == 0) free_obj(l);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
+    VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pDescriptorPool) {
+    (void)pAllocator;
+    if (pDescriptorPool) *pDescriptorPool = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pCreateInfo || !pDescriptorPool)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType !=
+        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO) {
+        ICD_ERROR("vkCreateDescriptorPool: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (pCreateInfo->flags &
+        ~(VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT |
+          VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)) {
+        ICD_ERROR("vkCreateDescriptorPool: unsupported pool flags 0x%x",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->maxSets == 0) {
+        ICD_ERROR("vkCreateDescriptorPool: maxSets must be non-zero");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->poolSizeCount > 0 && !pCreateInfo->pPoolSizes) {
+        ICD_ERROR("vkCreateDescriptorPool: null pPoolSizes with count %u",
+                  pCreateInfo->poolSizeCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t inline_binding_capacity = 0;
+    bool inline_pool_info_seen = false;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO) {
+            if (inline_pool_info_seen) {
+                ICD_ERROR("vkCreateDescriptorPool: duplicate "
+                          "VkDescriptorPoolInlineUniformBlockCreateInfo in "
+                          "pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            inline_pool_info_seen = true;
+            const auto* iub = reinterpret_cast<
+                const VkDescriptorPoolInlineUniformBlockCreateInfo*>(s);
+            inline_binding_capacity = iub->maxInlineUniformBlockBindings;
+        } else {
+            ICD_ERROR("vkCreateDescriptorPool: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(s->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    std::map<VkDescriptorType, uint32_t> capacity;
+    uint32_t inline_byte_capacity = 0;
+    for (uint32_t i = 0; i < pCreateInfo->poolSizeCount; ++i) {
+        const VkDescriptorPoolSize& ps = pCreateInfo->pPoolSizes[i];
+        if (!aurora::descriptors::type_supported(ps.type)) {
+            ICD_ERROR("vkCreateDescriptorPool: unsupported pool descriptor "
+                      "type %d", static_cast<int>(ps.type));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const bool inline_type =
+            aurora::descriptors::is_inline_uniform_block(ps.type);
+        if (inline_type) {
+            if (!dev->inline_uniform_block) {
+                ICD_ERROR("vkCreateDescriptorPool: inline uniform block pool "
+                          "size requires the inlineUniformBlock feature");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            // VkDescriptorPoolSize::descriptorCount for an inline uniform
+            // block is the total number of bytes (4-byte granular).
+            if ((ps.descriptorCount % 4) != 0) {
+                ICD_ERROR("vkCreateDescriptorPool: inline uniform block pool "
+                          "size %u is not a multiple of 4 bytes", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (inline_byte_capacity > UINT32_MAX - ps.descriptorCount) {
+                ICD_ERROR("vkCreateDescriptorPool: inline uniform block pool "
+                          "size bytes overflow");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            inline_byte_capacity += ps.descriptorCount;
+        }
+        if (ps.descriptorCount == 0) {
+            // VUID-VkDescriptorPoolSize-descriptorCount-00302.
+            ICD_ERROR("vkCreateDescriptorPool: poolSize %u descriptorCount "
+                      "must be non-zero", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        uint64_t sum = capacity[ps.type];
+        sum += ps.descriptorCount;
+        if (sum > UINT32_MAX) {
+            ICD_ERROR("vkCreateDescriptorPool: poolSize %u type %d count "
+                      "overflow", i, static_cast<int>(ps.type));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        capacity[ps.type] = static_cast<uint32_t>(sum);
+    }
+    if (capacity.count(VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) &&
+        (!inline_pool_info_seen || inline_binding_capacity == 0)) {
+        // VUID-VkDescriptorPoolCreateInfo-pPoolSizes-09424.
+        ICD_ERROR("vkCreateDescriptorPool: an inline uniform block pool size "
+                  "requires VkDescriptorPoolInlineUniformBlockCreateInfo with "
+                  "non-zero maxInlineUniformBlockBindings");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDescriptorPool_T* p = new_obj<VkDescriptorPool_T>();
+    p->h.type = ObjType::DescriptorPool;
+    p->device = dev;
+    p->max_sets = pCreateInfo->maxSets;
+    p->flags = pCreateInfo->flags;
+    p->capacity = std::move(capacity);
+    p->inline_byte_capacity = inline_byte_capacity;
+    p->inline_binding_capacity = inline_binding_capacity;
+    *pDescriptorPool = reinterpret_cast<VkDescriptorPool>(p);
+    return VK_SUCCESS;
+}
+
+namespace aurora_icd {
+void subtract_pool_usage(VkDescriptorPool_T* pool,
+                         const std::map<VkDescriptorType, uint32_t>& usage,
+                         uint32_t inline_bindings, uint32_t inline_bytes) {
+    for (const auto& kv : usage) {
+        auto it = pool->used.find(kv.first);
+        if (it == pool->used.end()) continue;
+        if (it->second >= kv.second)
+            it->second -= kv.second;
+        else
+            it->second = 0;
+    }
+    if (pool->inline_bindings_used >= inline_bindings)
+        pool->inline_bindings_used -= inline_bindings;
+    else
+        pool->inline_bindings_used = 0;
+    if (pool->inline_bytes_used >= inline_bytes)
+        pool->inline_bytes_used -= inline_bytes;
+    else
+        pool->inline_bytes_used = 0;
+}
+
+void release_descriptor_set_object(VkDescriptorPool_T* pool,
+                                   VkDescriptorSet_T* s) {
+    if (!s) return;
+    auto it = std::find(pool->sets.begin(), pool->sets.end(), s);
+    if (it != pool->sets.end()) pool->sets.erase(it);
+    subtract_pool_usage(pool, s->pool_usage, s->inline_binding_count,
+                        s->inline_byte_size);
+    if (s->layout) release_descriptor_set_layout_ref(s->layout);
+    if (s->device) {
+        std::lock_guard<std::recursive_mutex> lock(
+            s->device->descriptor_mutex);
+        s->device->live_descriptor_sets.erase(s);
+    }
+    free_obj(s);
+}
+}  // namespace aurora_icd
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorPool(
+    VkDevice device, VkDescriptorPool descriptorPool,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !descriptorPool) return;
+    VkDescriptorPool_T* p =
+        reinterpret_cast<VkDescriptorPool_T*>(descriptorPool);
+    if (!is_obj(&p->h, ObjType::DescriptorPool) ||
+        p->device != reinterpret_cast<VkDevice_T*>(device)) {
+        ICD_ERROR("vkDestroyDescriptorPool: invalid pool handle or wrong "
+                  "device");
+        return;
+    }
+    std::vector<VkDescriptorSet_T*> sets = p->sets;
+    for (VkDescriptorSet_T* s : sets) release_descriptor_set_object(p, s);
+    p->sets.clear();
+    free_obj(p);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(
+    VkDevice device, VkDescriptorPool descriptorPool,
+    VkDescriptorPoolResetFlags flags) {
+    if (!valid_device(device) || !descriptorPool)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (flags != 0) {
+        // VUID-vkResetDescriptorPool-flags-zerobitmask.
+        ICD_ERROR("vkResetDescriptorPool: flags 0x%x must be 0",
+                  static_cast<unsigned>(flags));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDescriptorPool_T* p =
+        reinterpret_cast<VkDescriptorPool_T*>(descriptorPool);
+    if (!is_obj(&p->h, ObjType::DescriptorPool) ||
+        p->device != reinterpret_cast<VkDevice_T*>(device)) {
+        ICD_ERROR("vkResetDescriptorPool: invalid pool handle or wrong "
+                  "device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::vector<VkDescriptorSet_T*> sets = p->sets;
+    for (VkDescriptorSet_T* s : sets) release_descriptor_set_object(p, s);
+    p->sets.clear();
+    p->used.clear();
+    p->inline_bytes_used = 0;
+    p->inline_bindings_used = 0;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
+    VkDevice device, const VkDescriptorSetAllocateInfo* pAllocateInfo,
+    VkDescriptorSet* pDescriptorSets) {
+    if (!valid_device(device) || !pAllocateInfo || !pDescriptorSets)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    std::lock_guard<std::recursive_mutex> descriptor_lock(
+        dev->descriptor_mutex);
+    for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i)
+        pDescriptorSets[i] = VK_NULL_HANDLE;
+    if (pAllocateInfo->sType !=
+        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO) {
+        ICD_ERROR("vkAllocateDescriptorSets: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pAllocateInfo->descriptorSetCount == 0) {
+        ICD_ERROR("vkAllocateDescriptorSets: descriptorSetCount must be "
+                  "greater than zero");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pAllocateInfo->pSetLayouts) {
+        ICD_ERROR("vkAllocateDescriptorSets: null pSetLayouts with count %u",
+                  pAllocateInfo->descriptorSetCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDescriptorPool_T* pool =
+        reinterpret_cast<VkDescriptorPool_T*>(pAllocateInfo->descriptorPool);
+    if (!is_obj(&pool->h, ObjType::DescriptorPool) || pool->device != dev) {
+        ICD_ERROR("vkAllocateDescriptorSets: invalid descriptor pool or "
+                  "pool created on a different device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkDescriptorSetVariableDescriptorCountAllocateInfo* var_info =
+        nullptr;
+    for (const VkBaseInStructure* b = reinterpret_cast<const VkBaseInStructure*>(
+             pAllocateInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO) {
+            if (var_info) {
+                ICD_ERROR("vkAllocateDescriptorSets: duplicate "
+                          "VkDescriptorSetVariableDescriptorCountAllocateInfo "
+                          "in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            var_info = reinterpret_cast<
+                const VkDescriptorSetVariableDescriptorCountAllocateInfo*>(b);
+        } else {
+            ICD_ERROR("vkAllocateDescriptorSets: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    if (var_info && var_info->descriptorSetCount != 0 &&
+        var_info->descriptorSetCount != pAllocateInfo->descriptorSetCount) {
+        ICD_ERROR("vkAllocateDescriptorSets: variable descriptor count arrays "
+                  "do not match descriptorSetCount");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (var_info && var_info->descriptorSetCount != 0 &&
+        !var_info->pDescriptorCounts) {
+        ICD_ERROR("vkAllocateDescriptorSets: null pDescriptorCounts with "
+                  "descriptorSetCount %u", var_info->descriptorSetCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // Validate all layouts, variable-count requests and pool capacity before
+    // mutating pool state so a failed allocation leaves the pool unchanged.
+    const uint32_t count = pAllocateInfo->descriptorSetCount;
+    std::vector<std::map<uint32_t, uint32_t>> effective_counts(count);
+    std::vector<std::map<VkDescriptorType, uint32_t>> set_usage(count);
+    std::vector<uint32_t> set_inline_bindings(count, 0);
+    std::vector<uint32_t> set_inline_bytes(count, 0);
+    std::map<VkDescriptorType, uint32_t> total_usage;
+    uint64_t total_inline_bindings = 0;
+    uint64_t total_inline_bytes = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        VkDescriptorSetLayout_T* layout =
+            reinterpret_cast<VkDescriptorSetLayout_T*>(
+                pAllocateInfo->pSetLayouts[i]);
+        if (!is_obj(&layout->h, ObjType::DescriptorSetLayout) ||
+            layout->device != dev ||
+            dev->live_descriptor_set_layouts.count(layout) == 0) {
+            ICD_ERROR("vkAllocateDescriptorSets: invalid or destroyed "
+                      "descriptor set layout %u", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((layout->flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR) != 0) {
+            ICD_ERROR("vkAllocateDescriptorSets: layout %u was created with "
+                      "VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR "
+                      "and cannot be allocated from a descriptor pool", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((layout->flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0 &&
+            (pool->flags & VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) ==
+                0) {
+            // VUID-VkDescriptorSetAllocateInfo-pSetLayouts-03044.
+            ICD_ERROR("vkAllocateDescriptorSets: layout %u uses "
+                      "UPDATE_AFTER_BIND_POOL_BIT but the descriptor pool was "
+                      "not created with UPDATE_AFTER_BIND_BIT", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (const LayoutBinding& lb : layout->bindings) {
+            uint32_t requested = 0;
+            if (lb.variable_count) {
+                if (var_info && var_info->descriptorSetCount != 0 &&
+                    var_info->pDescriptorCounts) {
+                    requested = var_info->pDescriptorCounts[i];
+                    const bool inline_type =
+                        aurora::descriptors::is_inline_uniform_block(lb.type);
+                    if (inline_type) {
+                        if (requested > lb.count || (requested % 4) != 0) {
+                            ICD_ERROR("vkAllocateDescriptorSets: variable "
+                                      "inline uniform block capacity %u is "
+                                      "outside 0..%u bytes (multiple of 4)",
+                                      requested, lb.count);
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                    } else if (requested > lb.count) {
+                        ICD_ERROR("vkAllocateDescriptorSets: variable "
+                                  "descriptor count %u is outside 0..%u",
+                                  requested, lb.count);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                }
+                // If no VkDescriptorSetVariableDescriptorCountAllocateInfo
+                // is supplied (or descriptorSetCount is zero), the spec
+                // considers the variable lengths to be zero.
+                effective_counts[i][lb.binding] = requested;
+            }
+            const auto usage = aurora::descriptors::pool_binding_usage(
+                lb.type, lb.count, lb.variable_count, requested);
+            if (aurora::descriptors::is_inline_uniform_block(lb.type)) {
+                if (usage.inline_binding) ++set_inline_bindings[i];
+                set_inline_bytes[i] += usage.inline_bytes;
+            }
+            if (usage.count > 0) {
+                uint64_t u = set_usage[i][lb.type];
+                u += usage.count;
+                if (u > UINT32_MAX) {
+                    ICD_ERROR("vkAllocateDescriptorSets: descriptor usage "
+                              "overflow");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                set_usage[i][lb.type] = static_cast<uint32_t>(u);
+            }
+        }
+        for (const auto& kv : set_usage[i]) {
+            uint64_t u = total_usage[kv.first];
+            u += kv.second;
+            if (u > UINT32_MAX) {
+                ICD_ERROR("vkAllocateDescriptorSets: total descriptor usage "
+                          "overflow");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            total_usage[kv.first] = static_cast<uint32_t>(u);
+        }
+        total_inline_bindings += set_inline_bindings[i];
+        total_inline_bytes += set_inline_bytes[i];
+    }
+    if (static_cast<uint64_t>(pool->sets.size()) + count > pool->max_sets) {
+        ICD_ERROR("vkAllocateDescriptorSets: descriptor pool maxSets exhausted "
+                  "(%zu + %u > %u)", pool->sets.size(), count, pool->max_sets);
+        return VK_ERROR_OUT_OF_POOL_MEMORY;
+    }
+    for (const auto& kv : total_usage) {
+        auto cit = pool->capacity.find(kv.first);
+        const uint64_t used = pool->used.count(kv.first)
+                                  ? pool->used.at(kv.first)
+                                  : 0;
+        if (cit == pool->capacity.end() ||
+            used + kv.second > cit->second) {
+            ICD_ERROR("vkAllocateDescriptorSets: descriptor pool type %d "
+                      "capacity exhausted (need %u, available %lld)",
+                      static_cast<int>(kv.first), kv.second,
+                      cit == pool->capacity.end()
+                          ? -1ll
+                          : static_cast<long long>(cit->second) -
+                                static_cast<long long>(used));
+            return VK_ERROR_OUT_OF_POOL_MEMORY;
+        }
+    }
+    if (total_inline_bindings > 0 &&
+        (total_inline_bindings >
+             static_cast<uint64_t>(pool->inline_binding_capacity) -
+                 pool->inline_bindings_used ||
+         total_inline_bytes >
+             static_cast<uint64_t>(pool->inline_byte_capacity) -
+                 pool->inline_bytes_used)) {
+        ICD_ERROR("vkAllocateDescriptorSets: descriptor pool inline uniform "
+                  "capacity exhausted (need %llu bindings/%llu bytes, "
+                  "available %u/%u)",
+                  static_cast<unsigned long long>(total_inline_bindings),
+                  static_cast<unsigned long long>(total_inline_bytes),
+                  pool->inline_binding_capacity - pool->inline_bindings_used,
+                  pool->inline_byte_capacity - pool->inline_bytes_used);
+        return VK_ERROR_OUT_OF_POOL_MEMORY;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        VkDescriptorSetLayout_T* layout =
+            reinterpret_cast<VkDescriptorSetLayout_T*>(
+                pAllocateInfo->pSetLayouts[i]);
+        VkDescriptorSet_T* s = new_obj<VkDescriptorSet_T>();
+        s->h.type = ObjType::DescriptorSet;
+        s->device = dev;
+        s->pool = pool;
+        s->layout = layout;
+        s->variable_counts = effective_counts[i];
+        s->pool_usage = set_usage[i];
+        s->inline_binding_count = set_inline_bindings[i];
+        s->inline_byte_size = set_inline_bytes[i];
+        for (const LayoutBinding& lb : layout->bindings) {
+            if (lb.type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+                const uint32_t cap =
+                    lb.variable_count &&
+                            effective_counts[i].count(lb.binding)
+                        ? effective_counts[i][lb.binding]
+                        : lb.count;
+                s->inline_data[lb.binding] = std::vector<uint8_t>(cap, 0);
+                continue;
+            }
+            // Immutable samplers are initialized as soon as the descriptor
+            // set is allocated (vkAllocateDescriptorSets description).
+            if (lb.type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+                !lb.immutable_samplers.empty()) {
+                for (uint32_t e = 0;
+                     e < lb.count && e < lb.immutable_samplers.size(); ++e) {
+                    const uint64_t key =
+                        (static_cast<uint64_t>(lb.binding) << 32) | e;
+                    AuroraImageDesc d;
+                    d.type = VK_DESCRIPTOR_TYPE_SAMPLER;
+                    d.sampler = lb.immutable_samplers[e];
+                    d.valid = true;
+                    s->images[key] = d;
+                }
+            }
+        }
+        add_descriptor_set_layout_ref(layout);
+        dev->live_descriptor_sets.insert(s);
+        pool->sets.push_back(s);
+        pool->inline_bindings_used += s->inline_binding_count;
+        pool->inline_bytes_used += s->inline_byte_size;
+        for (const auto& kv : s->pool_usage)
+            pool->used[kv.first] += kv.second;
+        pDescriptorSets[i] = reinterpret_cast<VkDescriptorSet>(s);
+    }
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFreeDescriptorSets(
+    VkDevice device, VkDescriptorPool descriptorPool, uint32_t count,
+    const VkDescriptorSet* pDescriptorSets) {
+    if (!valid_device(device) || !descriptorPool || count == 0 ||
+        !pDescriptorSets) {
+        ICD_ERROR("vkFreeDescriptorSets: invalid arguments (count %u, "
+                  "pDescriptorSets %s)", count,
+                  pDescriptorSets ? "set" : "null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    VkDescriptorPool_T* pool =
+        reinterpret_cast<VkDescriptorPool_T*>(descriptorPool);
+    if (!is_obj(&pool->h, ObjType::DescriptorPool) || pool->device != dev) {
+        ICD_ERROR("vkFreeDescriptorSets: invalid descriptor pool or wrong "
+                  "device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if ((pool->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) ==
+        0) {
+        // VUID-vkFreeDescriptorSets-descriptorPool-00312.
+        ICD_ERROR("vkFreeDescriptorSets: descriptor pool was not created with "
+                  "VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // Validate the whole list before freeing anything.
+    std::set<VkDescriptorSet_T*> seen;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (pDescriptorSets[i] == VK_NULL_HANDLE) continue;
+        VkDescriptorSet_T* s =
+            reinterpret_cast<VkDescriptorSet_T*>(pDescriptorSets[i]);
+        if (!is_obj(&s->h, ObjType::DescriptorSet) || s->device != dev ||
+            s->pool != pool ||
+            std::find(pool->sets.begin(), pool->sets.end(), s) ==
+                pool->sets.end() ||
+            seen.count(s) != 0) {
+            ICD_ERROR("vkFreeDescriptorSets: element %u is not a live "
+                      "descriptor set allocated from this pool", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        seen.insert(s);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (pDescriptorSets[i] == VK_NULL_HANDLE) continue;
+        VkDescriptorSet_T* s =
+            reinterpret_cast<VkDescriptorSet_T*>(pDescriptorSets[i]);
+        release_descriptor_set_object(pool, s);
+    }
+    return VK_SUCCESS;
+}
+
+// Validate and apply one VkWriteDescriptorSet to a descriptor storage target.
+// Shared by vkUpdateDescriptorSets and vkCmdPushDescriptorSetKHR so pushed
+// descriptors enforce exactly the same binding/type/range/view/buffer/image/
+// texel/usage/layout rules as ordinary descriptor-set writes.  Returns false
+// if any part of the write was rejected (callers may still have applied valid
+// elements of an array write; push descriptors discard the transactional copy).
+bool valid_sampled_image_layout(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool apply_descriptor_write(
+    VkDevice_T* dev, const VkDescriptorSetLayout_T* layout,
+    const std::map<uint32_t, uint32_t>& variable_counts,
+    std::map<uint64_t, AuroraBufferDesc>& buffers,
+    std::map<uint64_t, AuroraImageDesc>& images,
+    std::map<uint64_t, AuroraTexelDesc>& texel_buffers,
+    std::map<uint32_t, std::vector<uint8_t>>* inline_data,
+    const VkWriteDescriptorSet& w, const char* api, uint32_t write_index,
+    bool push_descriptor) {
+    bool ok = true;
+    if (w.sType != VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET) {
+        ok = false;
+        ICD_ERROR("descriptor write: %s write %u has bad sType", api,
+                  write_index);
+        return false;
+    }
+    if (w.pNext != nullptr &&
+        w.descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+        ok = false;
+        ICD_ERROR("descriptor write: %s write %u has unsupported pNext", api,
+                  write_index);
+        return false;
+    }
+    if (w.dstBinding > 0xFFFFu) {
+        ok = false;
+        ICD_ERROR("descriptor write: %s write %u has invalid binding", api,
+                  write_index);
+        return false;
+    }
+    if (w.descriptorCount == 0) {
+        ok = false;
+        ICD_ERROR("descriptor write: %s write %u descriptorCount must be "
+                  "greater than zero", api, write_index);
+        return false;
+    }
+    const bool buffer_type =
+        aurora::descriptors::is_buffer(w.descriptorType);
+    const bool image_type =
+        aurora::descriptors::is_image_info(w.descriptorType);
+    const bool texel_type =
+        aurora::descriptors::is_texel_buffer(w.descriptorType);
+    if (!buffer_type && !image_type && !texel_type &&
+        w.descriptorType != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+        ok = false;
+        ICD_ERROR("descriptor write: unsupported descriptor type %d",
+                  static_cast<int>(w.descriptorType));
+        return false;
+    }
+    const LayoutBinding* lb = nullptr;
+    if (layout) {
+        for (const LayoutBinding& candidate : layout->bindings)
+            if (candidate.binding == w.dstBinding) lb = &candidate;
+    }
+    if (!lb) {
+        ok = false;
+        ICD_ERROR("descriptor write: binding %u is not declared by "
+                  "the descriptor set layout", w.dstBinding);
+        return false;
+    }
+    if (lb->count == 0) {
+        // VUID-VkWriteDescriptorSet-dstBinding-00316.
+        ok = false;
+        ICD_ERROR("descriptor write: binding %u has descriptorCount 0 "
+                  "(reserved) and cannot be updated", w.dstBinding);
+        return false;
+    }
+    if (lb->type != w.descriptorType) {
+        ok = false;
+        ICD_ERROR("descriptor write: binding %u has layout type %d "
+                  "but is updated as type %d", w.dstBinding,
+                  static_cast<int>(lb->type),
+                  static_cast<int>(w.descriptorType));
+        return false;
+    }
+    uint32_t max_count = lb->count;
+    auto vit = variable_counts.find(w.dstBinding);
+    if (vit != variable_counts.end()) max_count = vit->second;
+    // Explicit null descriptors require the nullDescriptor feature.  A
+    // partially-bound binding may be left unwritten, but writing a null
+    // descriptor handle still needs nullDescriptor (VUIDs 02995/02997/02998).
+    const bool allow_null = dev && dev->null_descriptor;
+    const bool has_immutable = !lb->immutable_samplers.empty();
+    if (w.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+        if (!inline_data) {
+            ok = false;
+            ICD_ERROR("descriptor write: inline uniform block writes are "
+                      "not representable in a push descriptor set");
+            return false;
+        }
+        if (w.dstArrayElement % 4 != 0 || w.descriptorCount % 4 != 0) {
+            ok = false;
+            ICD_ERROR("descriptor write: inline uniform block "
+                      "binding %u byte offset %u/count %u must be nonzero "
+                      "multiples of 4", w.dstBinding, w.dstArrayElement,
+                      w.descriptorCount);
+            return false;
+        }
+        if (static_cast<uint64_t>(w.dstArrayElement) + w.descriptorCount >
+            max_count) {
+            ok = false;
+            ICD_ERROR("descriptor write: inline uniform block "
+                      "binding %u byte range [%u, +%u) exceeds the %u-byte "
+                      "capacity", w.dstBinding, w.dstArrayElement,
+                      w.descriptorCount, max_count);
+            return false;
+        }
+        const VkWriteDescriptorSetInlineUniformBlock* inline_info = nullptr;
+        bool pnext_ok = true;
+        for (const VkBaseInStructure* ps =
+                 reinterpret_cast<const VkBaseInStructure*>(w.pNext);
+             ps; ps = ps->pNext) {
+            if (ps->sType ==
+                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK) {
+                if (inline_info) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: duplicate "
+                              "VkWriteDescriptorSetInlineUniformBlock in "
+                              "write %u", write_index);
+                    pnext_ok = false;
+                    break;
+                }
+                inline_info = reinterpret_cast<
+                    const VkWriteDescriptorSetInlineUniformBlock*>(ps);
+            } else {
+                ok = false;
+                ICD_ERROR("descriptor write: unsupported pNext "
+                          "sType %u in inline uniform block write %u",
+                          static_cast<unsigned>(ps->sType), write_index);
+                pnext_ok = false;
+                break;
+            }
+        }
+        if (!pnext_ok) return false;
+        if (!inline_info || inline_info->dataSize != w.descriptorCount ||
+            inline_info->dataSize == 0 ||
+            (inline_info->dataSize % 4) != 0 || !inline_info->pData) {
+            ok = false;
+            ICD_ERROR("descriptor write: inline uniform block "
+                      "binding %u write requires "
+                      "VkWriteDescriptorSetInlineUniformBlock with "
+                      "dataSize == descriptorCount (%u) and non-null pData",
+                      w.dstBinding, w.descriptorCount);
+            return false;
+        }
+        auto dit = (*inline_data).find(w.dstBinding);
+        if (dit == (*inline_data).end())
+            dit = (*inline_data)
+                      .emplace(w.dstBinding, std::vector<uint8_t>(max_count, 0))
+                      .first;
+        if (dit->second.size() < max_count)
+            dit->second.resize(max_count, 0);
+        std::memcpy(dit->second.data() + w.dstArrayElement,
+                    inline_info->pData, w.descriptorCount);
+        return ok;
+    }
+    if (static_cast<uint64_t>(w.dstArrayElement) + w.descriptorCount >
+        max_count) {
+        ok = false;
+        ICD_ERROR("descriptor write: binding %u update range "
+                  "[%u, +%u) exceeds descriptor count %u",
+                  w.dstBinding, w.dstArrayElement, w.descriptorCount,
+                  max_count);
+        return false;
+    }
+    if (texel_type) {
+        if (!w.pTexelBufferView) {
+            ok = false;
+            ICD_ERROR("descriptor write: texel buffer descriptor "
+                      "pTexelBufferView must be present");
+            return false;
+        }
+        const bool uniform =
+            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+        for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+            const uint32_t elem = w.dstArrayElement + e;
+            const uint64_t key =
+                (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+            AuroraTexelDesc d;
+            d.type = w.descriptorType;
+            if (w.pTexelBufferView[e] == VK_NULL_HANDLE) {
+                if (!allow_null) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: null texel buffer "
+                              "descriptor for binding %u element %u "
+                              "requires the nullDescriptor feature",
+                              w.dstBinding, elem);
+                    texel_buffers.erase(key);
+                    continue;
+                }
+                texel_buffers[key] = d;
+                continue;
+            }
+            VkBufferView_T* v = reinterpret_cast<VkBufferView_T*>(
+                w.pTexelBufferView[e]);
+            if (!is_obj(&v->h, ObjType::BufferView) ||
+                v->device != dev || !v->buffer || !v->buffer->bound) {
+                ok = false;
+                ICD_ERROR("descriptor write: texel buffer view for "
+                          "binding %u element %u is invalid or its buffer "
+                          "is not bound to memory",
+                          w.dstBinding, elem);
+                texel_buffers.erase(key);
+                continue;
+            }
+            const VkBufferUsageFlags need =
+                uniform ? VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+                        : VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+            if ((v->buffer->usage & need) == 0) {
+                ok = false;
+                ICD_ERROR("descriptor write: buffer for %s texel "
+                          "descriptor binding %u element %u lacks the "
+                          "matching texel-buffer usage bit",
+                          uniform ? "UNIFORM" : "STORAGE", w.dstBinding,
+                          elem);
+                texel_buffers.erase(key);
+                continue;
+            }
+            const bool fmt_ok =
+                uniform ? is_uniform_texel_buffer_format(v->format)
+                        : is_storage_texel_buffer_format(v->format);
+            if (!fmt_ok) {
+                ok = false;
+                ICD_ERROR("descriptor write: format %d is not valid "
+                          "for a %s texel buffer descriptor (binding %u "
+                          "element %u)",
+                          static_cast<int>(v->format),
+                          uniform ? "UNIFORM" : "STORAGE", w.dstBinding,
+                          elem);
+                texel_buffers.erase(key);
+                continue;
+            }
+            d.view = v;
+            d.valid = true;
+            texel_buffers[key] = d;
+        }
+        return ok;
+    }
+    if (image_type) {
+        if (!w.pImageInfo) {
+            ok = false;
+            ICD_ERROR("descriptor write: image pImageInfo must be present");
+            return false;
+        }
+        for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+            const uint32_t elem = w.dstArrayElement + e;
+            const uint64_t key =
+                (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+            const VkDescriptorImageInfo& ii = w.pImageInfo[e];
+            AuroraImageDesc d;
+            d.type = w.descriptorType;
+            d.layout = ii.imageLayout;
+            const bool immutable_slot_valid =
+                has_immutable && elem < lb->immutable_samplers.size();
+            VkSampler_T* immutable_sampler =
+                immutable_slot_valid ? lb->immutable_samplers[elem] : nullptr;
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                if (has_immutable) {
+                    if (!push_descriptor) {
+                        // VUID-VkWriteDescriptorSet-descriptorType-02752.
+                        ok = false;
+                        ICD_ERROR("descriptor write: SAMPLER binding %u "
+                                  "uses immutable samplers and cannot be "
+                                  "written through vkUpdateDescriptorSets",
+                                  w.dstBinding);
+                        images.erase(key);
+                        continue;
+                    }
+                    if (!immutable_slot_valid) {
+                        ok = false;
+                        ICD_ERROR("descriptor write: push SAMPLER binding %u "
+                                  "has no immutable sampler for element %u",
+                                  w.dstBinding, elem);
+                        images.erase(key);
+                        continue;
+                    }
+                    // Push descriptor semantics: pImageInfo is ignored and
+                    // the immutable sampler from the layout is pushed.
+                    d.sampler = immutable_sampler;
+                    d.valid = true;
+                    images[key] = d;
+                    continue;
+                }
+                VkSampler_T* s =
+                    reinterpret_cast<VkSampler_T*>(ii.sampler);
+                if (!is_obj(&s->h, ObjType::Sampler) ||
+                    s->device != dev) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: SAMPLER binding %u element "
+                              "%u needs a valid sampler created on this "
+                              "device", w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                d.sampler = s;
+                d.valid = true;
+                images[key] = d;
+                continue;
+            }
+            const bool view_null = ii.imageView == VK_NULL_HANDLE;
+            const VkSampler_T* raw_sampler =
+                reinterpret_cast<const VkSampler_T*>(ii.sampler);
+            const bool sampler_null = ii.sampler == VK_NULL_HANDLE;
+            const bool combined =
+                w.descriptorType ==
+                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            const bool combined_immutable = combined && has_immutable;
+            const bool null_desc =
+                view_null || (combined && !has_immutable && sampler_null);
+            if (null_desc) {
+                if (!allow_null || w.descriptorType ==
+                                       VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: null image "
+                              "descriptor for binding %u element %u "
+                              "requires the nullDescriptor feature%s",
+                              w.dstBinding, e,
+                              w.descriptorType ==
+                                      VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT
+                                  ? " (input attachments cannot be null)"
+                                  : "");
+                    images.erase(key);
+                    continue;
+                }
+                if (combined_immutable && immutable_slot_valid)
+                    d.sampler = immutable_sampler;
+                d.valid = false;
+                images[key] = d;
+                continue;
+            }
+            VkImageView_T* v =
+                reinterpret_cast<VkImageView_T*>(ii.imageView);
+            if (!is_obj(&v->h, ObjType::ImageView) || v->device != dev ||
+                !v->image || !v->image->bound) {
+                ok = false;
+                ICD_ERROR("descriptor write: image view for binding "
+                          "%u element %u is invalid or not bound to memory",
+                          w.dstBinding, e);
+                images.erase(key);
+                continue;
+            }
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                if (!(v->usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: image view for "
+                              "STORAGE_IMAGE binding %u element %u was "
+                              "not created with a usage permitting "
+                              "VK_IMAGE_USAGE_STORAGE_BIT",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                const VkImage_T* simg = v->image;
+                const bool storage_fmt_ok =
+                    is_storage_image_format(v->format);
+                const bool one_d =
+                    simg->info.imageType == VK_IMAGE_TYPE_1D;
+                const bool view_ok =
+                    one_d ? (v->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                             v->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+                          : (v->view_type == VK_IMAGE_VIEW_TYPE_2D);
+                const bool image_is_3d =
+                    simg->info.imageType == VK_IMAGE_TYPE_3D;
+                const bool view_3d_2d_array =
+                    image_is_3d &&
+                    (simg->info.flags &
+                     VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0 &&
+                    v->view_type == VK_IMAGE_VIEW_TYPE_2D;
+                const uint32_t max_layers =
+                    view_3d_2d_array
+                        ? aurora::vk11::maint::image_mip_depth_sized(
+                              simg->info.extent.depth,
+                              v->base_mip_level)
+                        : image_array_layers(simg);
+                const bool layer_range_ok =
+                    one_d ? (v->layer_count >= 1 &&
+                             v->layer_count <= simg->info.arrayLayers &&
+                             v->base_array_layer < simg->info.arrayLayers)
+                          : (v->layer_count == 1 &&
+                             v->base_array_layer < max_layers &&
+                             v->base_mip_level <
+                                 (simg->info.mipLevels
+                                      ? simg->info.mipLevels
+                                      : 1));
+                if (!storage_fmt_ok || !view_ok || !layer_range_ok ||
+                    simg->info.samples != VK_SAMPLE_COUNT_1_BIT ||
+                    v->mip_levels != 1 ||
+                    (one_d && simg->info.mipLevels != 1)) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: STORAGE_IMAGE "
+                              "binding %u element %u requires a 1x, "
+                              "single-mip-level 1D/1D_ARRAY or 2D view "
+                              "of an RGBA8_UNORM/UINT/SINT, R32_UINT/"
+                              "SINT/SFLOAT, RGBA16F/UINT/SINT or R8/R16/"
+                              "RG16 UINT/SINT/SFLOAT-compatible image",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                if (ii.imageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: STORAGE_IMAGE "
+                              "binding %u element %u requires "
+                              "VK_IMAGE_LAYOUT_GENERAL (got %d)",
+                              w.dstBinding, e,
+                              static_cast<int>(ii.imageLayout));
+                    images.erase(key);
+                    continue;
+                }
+                d.view = v;
+                d.valid = true;
+                images[key] = d;
+                continue;
+            }
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT) {
+                // Maintenance2 input attachments: 1x single-mip views of
+                // colour (bounded to RGBA8/BGRA8 in the TEX input path) or
+                // depth/stencil attachments, optionally arrayed for
+                // multiview and with an aspect selected in the render
+                // pass's VkRenderPassInputAttachmentAspectCreateInfo.
+                const bool color_input_fmt =
+                    input_attachment_tex_format(v->format, nullptr);
+                const bool depth_input_fmt =
+                    is_depth_image_format(v->format);
+                const bool view_ok =
+                    v->view_type == VK_IMAGE_VIEW_TYPE_2D ||
+                    v->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                const ViewGeometry vg_in = image_view_geometry(v);
+                if (!view_ok || !(color_input_fmt || depth_input_fmt) ||
+                    !vg_in.ok || v->layer_count < 1 ||
+                    v->mip_levels != 1 ||
+                    v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: INPUT_ATTACHMENT "
+                              "binding %u element %u requires a 1x, "
+                              "single-mip 2D/2D_ARRAY view of a "
+                              "RGBA8_UNORM/BGRA8_UNORM or depth/stencil "
+                              "attachment image",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                const bool input_usage_ok =
+                    v->usage_override
+                        ? ((v->usage &
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0)
+                        : ((v->usage &
+                            (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0);
+                if (!input_usage_ok) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: image view for "
+                              "INPUT_ATTACHMENT binding %u element %u "
+                              "usage 0x%x does not include the required "
+                              "input-attachment usage",
+                              w.dstBinding, e,
+                              static_cast<unsigned>(v->usage));
+                    images.erase(key);
+                    continue;
+                }
+                const bool input_layout_ok =
+                    ii.imageLayout ==
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                    ii.imageLayout == VK_IMAGE_LAYOUT_GENERAL ||
+                    (depth_input_fmt &&
+                     (ii.imageLayout ==
+                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                      ii.imageLayout ==
+                          VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                      ii.imageLayout ==
+                          VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+                      ii.imageLayout ==
+                          VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                      ii.imageLayout ==
+                          VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
+                if (!input_layout_ok) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: INPUT_ATTACHMENT "
+                              "binding %u element %u layout %d is not a "
+                              "valid read-only input-attachment layout",
+                              w.dstBinding, e,
+                              static_cast<int>(ii.imageLayout));
+                    images.erase(key);
+                    continue;
+                }
+                d.view = v;
+                d.valid = true;
+                images[key] = d;
+                continue;
+            }
+            if (!(v->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                ok = false;
+                ICD_ERROR("descriptor write: image view for binding %u "
+                          "element %u does not permit "
+                          "VK_IMAGE_USAGE_SAMPLED_BIT",
+                          w.dstBinding, e);
+                images.erase(key);
+                continue;
+            }
+            if (!valid_sampled_image_layout(ii.imageLayout)) {
+                ok = false;
+                ICD_ERROR("descriptor write: %s binding %u element %u "
+                          "imageLayout %d is not valid for a sampled image "
+                          "descriptor",
+                          combined ? "COMBINED_IMAGE_SAMPLER"
+                                   : "SAMPLED_IMAGE",
+                          w.dstBinding, e,
+                          static_cast<int>(ii.imageLayout));
+                images.erase(key);
+                continue;
+            }
+            const bool ycbcr_view =
+                is_ycbcr_planar_format(v->image->info.format) &&
+                !v->ycbcr_plane_view;
+            if (ycbcr_view && !combined) {
+                ok = false;
+                ICD_ERROR("descriptor write: YCbCr multi-planar image "
+                          "binding %u element %u requires "
+                          "COMBINED_IMAGE_SAMPLER with a matching "
+                          "sampler YCbCr conversion",
+                          w.dstBinding, e);
+                images.erase(key);
+                continue;
+            }
+            if (ycbcr_view && !v->has_ycbcr) {
+                ok = false;
+                ICD_ERROR("descriptor write: YCbCr image view for "
+                          "binding %u element %u has no "
+                          "VkSamplerYcbcrConversionInfo",
+                          w.dstBinding, e);
+                images.erase(key);
+                continue;
+            }
+            if (combined) {
+                VkSampler_T* s = nullptr;
+                if (has_immutable) {
+                    if (!immutable_slot_valid) {
+                        ok = false;
+                        ICD_ERROR("descriptor write: COMBINED_IMAGE_SAMPLER "
+                                  "binding %u has no immutable sampler for "
+                                  "element %u", w.dstBinding, elem);
+                        images.erase(key);
+                        continue;
+                    }
+                    // Immutable sampler: pImageInfo::sampler is ignored.
+                    s = immutable_sampler;
+                } else {
+                    s = const_cast<VkSampler_T*>(raw_sampler);
+                    if (!is_obj(&s->h, ObjType::Sampler) ||
+                        s->device != dev) {
+                        ok = false;
+                        ICD_ERROR("descriptor write: "
+                                  "COMBINED_IMAGE_SAMPLER binding %u element "
+                                  "%u needs a valid sampler created on this "
+                                  "device", w.dstBinding, e);
+                        images.erase(key);
+                        continue;
+                    }
+                }
+                if (ycbcr_view &&
+                    (!s->has_ycbcr ||
+                     !ycbcr_config_equal(v->ycbcr, s->ycbcr))) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: YCbCr binding %u "
+                              "element %u view/sampler conversions are "
+                              "not identically defined",
+                              w.dstBinding, e);
+                    images.erase(key);
+                    continue;
+                }
+                d.sampler = s;
+            }
+            d.view = v;
+            d.valid = true;
+            images[key] = d;
+        }
+        return ok;
+    }
+    if (!w.pBufferInfo) {
+        ok = false;
+        ICD_ERROR("descriptor write: pBufferInfo must be set");
+        return false;
+    }
+    const bool uniform_buffer =
+        w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+        w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    const VkPhysicalDeviceLimits& limits =
+        dev ? dev->props.limits : g_physical.props.limits;
+    const uint64_t offset_alignment =
+        uniform_buffer
+            ? std::max<uint32_t>(1, limits.minUniformBufferOffsetAlignment)
+            : std::max<uint32_t>(1, limits.minStorageBufferOffsetAlignment);
+    const uint64_t max_range =
+        uniform_buffer ? limits.maxUniformBufferRange
+                       : limits.maxStorageBufferRange;
+    for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+        const uint32_t elem = w.dstArrayElement + e;
+        const uint64_t key =
+            (static_cast<uint64_t>(w.dstBinding) << 32) | elem;
+        const VkDescriptorBufferInfo& bi = w.pBufferInfo[e];
+        if (bi.buffer == VK_NULL_HANDLE) {
+            if (allow_null) {
+                if (bi.offset != 0 || bi.range != VK_WHOLE_SIZE) {
+                    ok = false;
+                    ICD_ERROR("descriptor write: null buffer descriptor for "
+                              "binding %u element %u must use offset 0 and "
+                              "range VK_WHOLE_SIZE", w.dstBinding, e);
+                    buffers.erase(key);
+                    continue;
+                }
+                AuroraBufferDesc nd;
+                buffers[key] = nd;  // explicit valid=false null
+                continue;
+            }
+            ok = false;
+            ICD_ERROR("descriptor write: binding %u element %u has "
+                      "a null buffer but nullDescriptor is disabled",
+                      w.dstBinding, e);
+            buffers.erase(key);
+            continue;
+        }
+        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
+        if (!is_obj(&b->h, ObjType::Buffer) || b->device != dev ||
+            !b->bound) {
+            ok = false;
+            ICD_ERROR("descriptor write: buffer is not bound to memory or "
+                      "was created on another device");
+            buffers.erase(key);
+            continue;
+        }
+        const VkBufferUsageFlags need_usage =
+            uniform_buffer ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+                           : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        if ((b->usage & need_usage) == 0) {
+            ok = false;
+            ICD_ERROR("descriptor write: buffer for %s descriptor binding %u "
+                      "element %u lacks the required usage bit",
+                      uniform_buffer ? "UNIFORM_BUFFER" : "STORAGE_BUFFER",
+                      w.dstBinding, e);
+            buffers.erase(key);
+            continue;
+        }
+        if (bi.offset % offset_alignment != 0) {
+            ok = false;
+            ICD_ERROR("descriptor write: descriptor offset %llu for binding "
+                      "%u element %u is not aligned to %llu",
+                      static_cast<unsigned long long>(bi.offset),
+                      w.dstBinding, e,
+                      static_cast<unsigned long long>(offset_alignment));
+            buffers.erase(key);
+            continue;
+        }
+        if (bi.offset >= b->size) {
+            ok = false;
+            ICD_ERROR("descriptor write: descriptor offset out of "
+                      "range");
+            buffers.erase(key);
+            continue;
+        }
+        if (bi.range != VK_WHOLE_SIZE && bi.range == 0) {
+            ok = false;
+            ICD_ERROR("descriptor write: descriptor range must be greater "
+                      "than zero unless VK_WHOLE_SIZE");
+            buffers.erase(key);
+            continue;
+        }
+        uint64_t range = bi.range;
+        if (range == VK_WHOLE_SIZE) range = b->size - bi.offset;
+        if (range > b->size - bi.offset) {
+            ok = false;
+            ICD_ERROR("descriptor write: descriptor range out of "
+                      "bounds");
+            buffers.erase(key);
+            continue;
+        }
+        if (range > max_range) {
+            ok = false;
+            ICD_ERROR("descriptor write: descriptor range %llu exceeds the "
+                      "%s limit %llu (binding %u element %u)",
+                      static_cast<unsigned long long>(range),
+                      uniform_buffer ? "maxUniformBufferRange"
+                                     : "maxStorageBufferRange",
+                      static_cast<unsigned long long>(max_range),
+                      w.dstBinding, e);
+            buffers.erase(key);
+            continue;
+        }
+        AuroraBufferDesc d;
+        d.address = b->device_address + bi.offset;
+        d.range = range;
+        d.buffer_size = b->size;
+        d.base_offset = bi.offset;
+        d.valid = true;
+        d.protected_resource = b->protected_resource;
+        buffers[key] = d;
+    }
+    return ok;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
+    VkDevice device, uint32_t descriptorWriteCount,
+    const VkWriteDescriptorSet* pDescriptorWrites, uint32_t descriptorCopyCount,
+    const VkCopyDescriptorSet* pDescriptorCopies) {
+    if (!valid_device(device)) return;
+    if (descriptorWriteCount > 0 && !pDescriptorWrites) {
+        ICD_ERROR("vkUpdateDescriptorSets: descriptorWriteCount %u with null "
+                  "pDescriptorWrites", descriptorWriteCount);
+        return;
+    }
+    if (descriptorCopyCount > 0 && !pDescriptorCopies) {
+        ICD_ERROR("vkUpdateDescriptorSets: descriptorCopyCount %u with null "
+                  "pDescriptorCopies", descriptorCopyCount);
+        return;
+    }
+    for (uint32_t i = 0; i < descriptorWriteCount; ++i) {
+        const VkWriteDescriptorSet& w = pDescriptorWrites[i];
+        if (w.dstSet == VK_NULL_HANDLE) {
+            ICD_ERROR("vkUpdateDescriptorSets: write %u has null dstSet", i);
+            continue;
+        }
+        VkDescriptorSet_T* set =
+            reinterpret_cast<VkDescriptorSet_T*>(w.dstSet);
+        if (!is_obj(&set->h, ObjType::DescriptorSet) ||
+            set->device != reinterpret_cast<VkDevice_T*>(device)) {
+            ICD_ERROR("vkUpdateDescriptorSets: invalid destination set or "
+                      "set from another device");
+            continue;
+        }
+        apply_descriptor_write(reinterpret_cast<VkDevice_T*>(device),
+                               set->layout, set->variable_counts, set->buffers,
+                               set->images, set->texel_buffers,
+                               &set->inline_data, w, "vkUpdateDescriptorSets",
+                               i, false);
+    }
+    // Spec vkUpdateDescriptorSets ordering: all writes are performed first,
+    // then the copy operations in array order.  Inline uniform blocks copy
+    // bytes (srcArrayElement/dstArrayElement/descriptorCount are byte
+    // offsets and byte counts, multiples of 4).
+    for (uint32_t i = 0; i < descriptorCopyCount; ++i) {
+        const VkCopyDescriptorSet& c = pDescriptorCopies[i];
+        if (c.sType != VK_STRUCTURE_TYPE_COPY_DESCRIPTOR_SET ||
+            c.pNext != nullptr) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u has bad sType or "
+                      "non-null pNext", i);
+            continue;
+        }
+        VkDescriptorSet_T* src =
+            reinterpret_cast<VkDescriptorSet_T*>(c.srcSet);
+        VkDescriptorSet_T* dst =
+            reinterpret_cast<VkDescriptorSet_T*>(c.dstSet);
+        if (!is_obj(&src->h, ObjType::DescriptorSet) ||
+            !is_obj(&dst->h, ObjType::DescriptorSet) ||
+            src->device != reinterpret_cast<VkDevice_T*>(device) ||
+            dst->device != reinterpret_cast<VkDevice_T*>(device)) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u has invalid source/"
+                      "destination set", i);
+            continue;
+        }
+        const LayoutBinding* slb = nullptr;
+        const LayoutBinding* dlb = nullptr;
+        if (src->layout)
+            for (const LayoutBinding& lb : src->layout->bindings)
+                if (lb.binding == c.srcBinding) slb = &lb;
+        if (dst->layout)
+            for (const LayoutBinding& lb : dst->layout->bindings)
+                if (lb.binding == c.dstBinding) dlb = &lb;
+        if (!slb || !dlb) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u references a binding "
+                      "not present in its descriptor set layout", i);
+            continue;
+        }
+        if (slb->type != dlb->type) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u types differ (src %d, "
+                      "dst %d)", i, static_cast<int>(slb->type),
+                      static_cast<int>(dlb->type));
+            continue;
+        }
+        if (dlb->type == VK_DESCRIPTOR_TYPE_SAMPLER &&
+            !dlb->immutable_samplers.empty()) {
+            // VUID-VkCopyDescriptorSet-dstBinding-02753.
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u targets SAMPLER "
+                      "binding %u with immutable samplers", i, c.dstBinding);
+            continue;
+        }
+        // VUID-VkCopyDescriptorSet-srcSet-01918/01920 and 04885/04887 require
+        // matching UPDATE_AFTER_BIND layout/pool flags on both sets.
+        const bool src_layout_uab =
+            src->layout &&
+            (src->layout->flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+        const bool dst_layout_uab =
+            dst->layout &&
+            (dst->layout->flags &
+             VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0;
+        const bool src_pool_uab =
+            src->pool &&
+            (src->pool->flags &
+             VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) != 0;
+        const bool dst_pool_uab =
+            dst->pool &&
+            (dst->pool->flags &
+             VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT) != 0;
+        if (src_layout_uab != dst_layout_uab ||
+            src_pool_uab != dst_pool_uab) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u mixes update-after-bind "
+                      "and non-update-after-bind sets/pools", i);
+            continue;
+        }
+        const uint32_t src_cap =
+            src->variable_counts.count(c.srcBinding)
+                ? src->variable_counts.at(c.srcBinding)
+                : slb->count;
+        const uint32_t dst_cap =
+            dst->variable_counts.count(c.dstBinding)
+                ? dst->variable_counts.at(c.dstBinding)
+                : dlb->count;
+        if (slb->type != VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            if (c.descriptorCount == 0 ||
+                static_cast<uint64_t>(c.srcArrayElement) + c.descriptorCount >
+                    src_cap ||
+                static_cast<uint64_t>(c.dstArrayElement) + c.descriptorCount >
+                    dst_cap) {
+                ICD_ERROR("vkUpdateDescriptorSets: copy %u descriptor range "
+                          "exceeds binding capacity (src [%u,+%u) of %u, dst "
+                          "[%u,+%u) of %u)", i, c.srcArrayElement,
+                          c.descriptorCount, src_cap, c.dstArrayElement,
+                          c.descriptorCount, dst_cap);
+                continue;
+            }
+            if (src == dst && c.srcBinding == c.dstBinding &&
+                c.srcArrayElement < c.dstArrayElement + c.descriptorCount &&
+                c.dstArrayElement < c.srcArrayElement + c.descriptorCount) {
+                // VUID-VkCopyDescriptorSet-srcSet-00349.
+                ICD_ERROR("vkUpdateDescriptorSets: copy %u source and "
+                          "destination ranges overlap within the same set and "
+                          "binding", i);
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC ||
+                slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+                std::vector<std::pair<uint64_t, AuroraBufferDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->buffers.find(sk);
+                    if (it != src->buffers.end()) tmp.push_back({dk, it->second});
+                    else absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->buffers.erase(dk);
+                for (auto& kv : tmp) dst->buffers[kv.first] = kv.second;
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                slb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                slb->type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT ||
+                slb->type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                std::vector<std::pair<uint64_t, AuroraImageDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->images.find(sk);
+                    if (it != src->images.end()) tmp.push_back({dk, it->second});
+                    else absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->images.erase(dk);
+                for (auto& kv : tmp) {
+                    if (slb->type ==
+                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+                        !dlb->immutable_samplers.empty()) {
+                        const uint32_t dst_elem =
+                            static_cast<uint32_t>(kv.first & 0xffffffffu);
+                        if (dst_elem < dlb->immutable_samplers.size())
+                            kv.second.sampler =
+                                dlb->immutable_samplers[dst_elem];
+                    }
+                    dst->images[kv.first] = kv.second;
+                }
+                continue;
+            }
+            if (slb->type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+                slb->type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER) {
+                std::vector<std::pair<uint64_t, AuroraTexelDesc>> tmp;
+                std::vector<uint64_t> absent;
+                for (uint32_t e = 0; e < c.descriptorCount; ++e) {
+                    const uint64_t sk =
+                        (static_cast<uint64_t>(c.srcBinding) << 32) |
+                        (c.srcArrayElement + e);
+                    const uint64_t dk =
+                        (static_cast<uint64_t>(c.dstBinding) << 32) |
+                        (c.dstArrayElement + e);
+                    auto it = src->texel_buffers.find(sk);
+                    if (it != src->texel_buffers.end())
+                        tmp.push_back({dk, it->second});
+                    else
+                        absent.push_back(dk);
+                }
+                for (uint64_t dk : absent) dst->texel_buffers.erase(dk);
+                for (auto& kv : tmp) dst->texel_buffers[kv.first] = kv.second;
+                continue;
+            }
+            ICD_ERROR("vkUpdateDescriptorSets: descriptor copies for type %d "
+                      "are not supported", static_cast<int>(slb->type));
+            continue;
+        }
+        if (c.descriptorCount == 0 || c.srcArrayElement % 4 != 0 ||
+            c.dstArrayElement % 4 != 0 || c.descriptorCount % 4 != 0) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u inline uniform block "
+                      "offsets/count must be nonzero multiples of 4 (src "
+                      "offset %u, dst offset %u, count %u)", i,
+                      c.srcArrayElement, c.dstArrayElement, c.descriptorCount);
+            continue;
+        }
+        if (static_cast<uint64_t>(c.srcArrayElement) + c.descriptorCount >
+                src_cap ||
+            static_cast<uint64_t>(c.dstArrayElement) + c.descriptorCount >
+                dst_cap) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u inline uniform block "
+                      "range exceeds capacity (src [%u,+%u) of %u, dst "
+                      "[%u,+%u) of %u)", i, c.srcArrayElement,
+                      c.descriptorCount, src_cap, c.dstArrayElement,
+                      c.descriptorCount, dst_cap);
+            continue;
+        }
+        if (src == dst && c.srcBinding == c.dstBinding &&
+            c.srcArrayElement < c.dstArrayElement + c.descriptorCount &&
+            c.dstArrayElement < c.srcArrayElement + c.descriptorCount) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u source and destination "
+                      "byte ranges overlap within the same binding", i);
+            continue;
+        }
+        auto sit = src->inline_data.find(c.srcBinding);
+        if (sit == src->inline_data.end() ||
+            sit->second.size() < src_cap) {
+            ICD_ERROR("vkUpdateDescriptorSets: copy %u source inline uniform "
+                      "block has no descriptor data", i);
+            continue;
+        }
+        std::vector<uint8_t> tmp(sit->second.begin() + c.srcArrayElement,
+                                 sit->second.begin() + c.srcArrayElement +
+                                     c.descriptorCount);
+        auto dit = dst->inline_data.find(c.dstBinding);
+        if (dit == dst->inline_data.end())
+            dit = dst->inline_data
+                      .emplace(c.dstBinding, std::vector<uint8_t>(dst_cap, 0))
+                      .first;
+        if (dit->second.size() < dst_cap) dit->second.resize(dst_cap, 0);
+        std::memcpy(dit->second.data() + c.dstArrayElement, tmp.data(),
+                    c.descriptorCount);
+    }
+}

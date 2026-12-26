@@ -97,7 +97,12 @@ message(STATUS "Vulkan loader: ${VULKAN_LOADER_LIBRARY}")
 add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
 
 # ----- core libraries -------------------------------------------------------
-add_library(aurora_aisa STATIC src/aisa.cpp src/format_info.cpp)
+set(AURORA_AISA_SOURCES
+  src/aisa.cpp
+  src/format_info.cpp
+  include/aurora/aisa.hpp
+  include/aurora/format_info.hpp)
+add_library(aurora_aisa STATIC ${AURORA_AISA_SOURCES})
 target_include_directories(aurora_aisa PUBLIC include "${VULKAN_INCLUDE_DIR}")
 
 # ----- LLVM shader compiler (the only compiler) ----------------------------
@@ -118,15 +123,37 @@ if(NOT AURORA_LLVM_OPT)
     "-DAURORA_LLVM_DIR=<repo>/.tools/llvm, or set AURORA_LLVM_OPT.")
 endif()
 message(STATUS "LLVM opt: ${AURORA_LLVM_OPT}")
-add_library(aurora_compiler_llvm STATIC
+set(AURORA_COMPILER_LLVM_SOURCES
   llvm/compile_llvm.cpp
   llvm/spirv_module.cpp
   llvm/pointer_values.cpp
   llvm/spirv_to_llvm.cpp
+  llvm/spirv_to_llvm_prepare.cpp
+  llvm/spirv_to_llvm_emit.cpp
+  llvm/spirv_to_llvm_pointers.cpp
+  llvm/spirv_to_llvm_subgroup.cpp
+  llvm/spirv_to_llvm_memory.cpp
+  llvm/spirv_to_llvm_compute.cpp
+  llvm/spirv_to_llvm_image.cpp
+  llvm/spirv_to_llvm_glsl.cpp
+  llvm/llvm_ir_to_aisa.cpp
+  llvm/llvm_ir_to_aisa_arith.cpp
+  llvm/llvm_ir_to_aisa_control.cpp
   llvm/storage16.cpp
   llvm/uniform_texel_decode.cpp
-  llvm/llvm_ir_to_aisa.cpp
-  llvm/llvm_toolchain.cpp)
+  llvm/llvm_toolchain.cpp
+  include/aurora/compiler.hpp
+  include/aurora/compiler_llvm.hpp
+  llvm/llvm_backend.hpp
+  llvm/spirv_module.hpp
+  llvm/pointer_values.hpp
+  llvm/storage16.hpp
+  llvm/uniform_texel_decode.hpp
+  llvm/subgroup_ops.hpp
+  llvm/block_layout_validate.inc
+  llvm/spirv_to_llvm_internal.hpp
+  llvm/llvm_ir_to_aisa_internal.hpp)
+add_library(aurora_compiler_llvm STATIC ${AURORA_COMPILER_LLVM_SOURCES})
 target_link_libraries(aurora_compiler_llvm PUBLIC aurora_aisa)
 target_include_directories(aurora_compiler_llvm PUBLIC include)
 target_compile_definitions(aurora_compiler_llvm PRIVATE
@@ -135,8 +162,20 @@ target_compile_definitions(aurora_compiler_llvm PRIVATE
 option(AURORA_VK_SIM_BACKEND
   "Build the Verilator/RTL simulator backend (AURORA_VK_BACKEND=sim)" ON)
 
-add_library(aurora_backend STATIC src/backend/ref_backend.cpp
-  src/backend/rasterizer.cpp src/backend/sim_backend.cpp)
+set(AURORA_BACKEND_SOURCES
+  src/backend/ref_backend.cpp
+  src/backend/ref_backend_memory.cpp
+  src/backend/ref_backend_mem.cpp
+  src/backend/ref_backend_tex.cpp
+  src/backend/rasterizer.cpp
+  src/backend/sim_backend.cpp
+  include/aurora/backend.hpp
+  include/aurora/rasterizer.hpp
+  src/backend/ref_backend_internal.hpp
+  src/backend/astc_decode.h
+  src/backend/bc_decode.h
+  src/backend/srgb_lut.h)
+add_library(aurora_backend STATIC ${AURORA_BACKEND_SOURCES})
 target_link_libraries(aurora_backend PUBLIC aurora_aisa)
 target_include_directories(aurora_backend PUBLIC include)
 if(AURORA_VK_SIM_BACKEND)
@@ -159,9 +198,55 @@ add_custom_target(aurora_sim_rtl
   USES_TERMINAL)
 
 # ----- ICD shared library ---------------------------------------------------
-add_library(vulkan_aurora SHARED src/icd/icd.cpp
-  src/icd/descriptor_rules.cpp src/icd/storage16.cpp
-  src/icd/ycbcr_format.cpp src/icd/extension_metadata.cpp src/trace.cpp)
+set(AURORA_ICD_SOURCES
+  src/icd/icd.cpp
+  src/icd/icd_core.cpp
+  src/icd/icd_external_fd.cpp
+  src/icd/icd_formats.cpp
+  src/icd/icd_format_vulkan11.cpp
+  src/icd/icd_function_tables.cpp
+  src/icd/icd_dispatch_build.cpp
+  src/icd/icd_graphics_host.cpp
+  src/icd/icd_rtl_graphics.cpp
+  src/icd/icd_rtl_draw.cpp
+  src/icd/icd_rtl_draw_view.cpp
+  src/icd/icd_command_execute.cpp
+  src/icd/icd_instance.cpp
+  src/icd/icd_device.cpp
+  src/icd/icd_queue_sync.cpp
+  src/icd/icd_memory.cpp
+  src/icd/icd_render_pass.cpp
+  src/icd/icd_descriptors.cpp
+  src/icd/icd_pipelines.cpp
+  src/icd/icd_command_pool.cpp
+  src/icd/icd_command_recording.cpp
+  src/icd/icd_graphics_commands.cpp
+  src/icd/icd_copy_commands2.cpp
+  src/icd/icd_query.cpp
+  src/icd/icd_core11.cpp
+  src/icd/descriptor_rules.cpp
+  src/icd/storage16.cpp
+  src/icd/ycbcr_format.cpp
+  src/icd/extension_metadata.cpp
+  src/trace.cpp
+  include/aurora/trace.hpp
+  include/aurora/ycbcr.hpp
+  src/icd/icd_types.hpp
+  src/icd/icd_internal.hpp
+  src/icd/depth_formats.hpp
+  src/icd/maintenance.hpp
+  src/icd/descriptor_rules.hpp
+  src/icd/descriptor_template_helpers.hpp
+  src/icd/query_support.hpp
+  src/icd/format_view_alias.hpp
+  src/icd/storage16.hpp
+  src/icd/ycbcr_format.hpp
+  src/icd/extension_metadata.hpp
+  src/icd/renderpass_core.hpp
+  src/icd/format_clear.hpp
+  src/icd/sync_queue.hpp
+  src/icd/transfer_cmd.hpp)
+add_library(vulkan_aurora SHARED ${AURORA_ICD_SOURCES})
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend

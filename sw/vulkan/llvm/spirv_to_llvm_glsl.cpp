@@ -1,0 +1,2854 @@
+// Matrix, dot, function calls, GLSL.std.450, derivatives and instruction dispatch.
+// (split from the single-file SPIR-V front-end; shared declarations live in
+// spirv_to_llvm_internal.hpp.)
+#include "spirv_to_llvm_internal.hpp"
+
+namespace aurora {
+namespace llvm_backend {
+namespace spirv_detail {
+
+    bool Frontend::vector_times_scalar(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4)
+            return fail(error, "malformed OpVectorTimesScalar");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Vector)
+            return fail(error,
+                        "OpVectorTimesScalar result must be a vector");
+        Emitted v, s;
+        if (!operand(ins.args[2], &v, error) ||
+            !operand(ins.args[3], &s, error))
+            return false;
+        if (!v.is_vector() || v.count() != rt->count)
+            return fail(error,
+                        "OpVectorTimesScalar vector width mismatch");
+        if (s.is_vector() || s.ty != "float")
+            return fail(error,
+                        "OpVectorTimesScalar scalar must be a 32-bit float");
+        Emitted out;
+        out.ty = "float";
+        out.uniform = v.uniform && s.uniform;
+        for (uint32_t c = 0; c < rt->count; ++c) {
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = out.uniform;
+            ce.text = tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
+            ce.deriv_uses_flat =
+                v.comp(c).deriv_uses_flat || s.deriv_uses_flat;
+            std::string vx, vy, sx, sy;
+            if (value_derivative(v.comp(c), false, &vx, error) &&
+                value_derivative(v.comp(c), true, &vy, error) &&
+                value_derivative(s, false, &sx, error) &&
+                value_derivative(s, true, &sy, error)) {
+                const std::string gx0 =
+                    tmp_expr("fmul float " + vx + ", " + s.text);
+                const std::string gx1 =
+                    tmp_expr("fmul float " + v.comp(c).text + ", " + sx);
+                const std::string gy0 =
+                    tmp_expr("fmul float " + vy + ", " + s.text);
+                const std::string gy1 =
+                    tmp_expr("fmul float " + v.comp(c).text + ", " + sy);
+                ce.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
+                ce.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+            }
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    // ----- matrix arithmetic ----------------------------------------------
+    // SPIR-V matrices are column-major: `comps[c*rows + r]` is column c,
+    // row r.  All operations scalarise to fmul/fadd SSA; the AISA backend
+    // then sees plain float arithmetic (no matrix instruction exists).
+    bool Frontend::matrix_math(const Insn& ins, std::string* error) {
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "matrix op has an unknown result type");
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error)) return false;
+        if (ins.op != OpTranspose)
+            if (!operand(ins.args[3], &b, error)) return false;
+
+        auto fmul = [&](const Emitted& x, const Emitted& y) {
+            return tmp_expr("fmul float " + x.text + ", " + y.text);
+        };
+        auto sum_terms = [&](std::vector<std::string> terms) {
+            std::string acc = terms.front();
+            for (size_t i = 1; i < terms.size(); ++i)
+                acc = tmp_expr("fadd float " + acc + ", " + terms[i]);
+            return acc;
+        };
+
+        if (ins.op == OpTranspose) {
+            const uint32_t rows = a.rows;
+            const uint32_t cols = a.is_matrix()
+                                      ? static_cast<uint32_t>(a.comps.size()) /
+                                            (rows ? rows : 1)
+                                      : 0;
+            if (!a.is_matrix() || rows == 0 || cols == 0)
+                return fail(error, "OpTranspose operand is not a matrix");
+            if (matrix_rows(result_type) != cols ||
+                matrix_cols(result_type) != rows)
+                return fail(error, "OpTranspose result shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = cols;  // transposed rows = original columns
+            out.ty = a.ty;
+            out.uniform = a.uniform;
+            for (uint32_t j = 0; j < rows; ++j)
+                for (uint32_t i = 0; i < cols; ++i)
+                    out.comps.push_back(a.comps[i * rows + j]);
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpOuterProduct) {
+            if (rt->kind != Type::Matrix || !a.is_vector() ||
+                !b.is_vector())
+                return fail(error,
+                            "OpOuterProduct needs two vectors and a matrix "
+                            "result");
+            const uint32_t rows = a.count();
+            const uint32_t cols = b.count();
+            if (matrix_rows(result_type) != rows ||
+                matrix_cols(result_type) != cols)
+                return fail(error, "OpOuterProduct shape mismatch");
+            if (a.ty != "float" || b.ty != "float")
+                return fail(error, "OpOuterProduct needs 32-bit float "
+                                   "vectors");
+            Emitted out;
+            out.matrix = true;
+            out.rows = rows;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = fmul(a.comp(r), b.comp(c));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesScalar) {
+            if (!a.is_matrix() || rt->kind != Type::Matrix)
+                return fail(error,
+                            "OpMatrixTimesScalar needs matrix operands");
+            if (matrix_rows(result_type) != a.rows ||
+                matrix_cols(result_type) * a.rows != a.comps.size())
+                return fail(error, "OpMatrixTimesScalar shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = a.rows;
+            out.ty = a.ty;
+            out.uniform = a.uniform;
+            for (const Emitted& c : a.comps) {
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = a.uniform;
+                ce.text = fmul(c, b);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesVector ||
+            ins.op == OpVectorTimesMatrix) {
+            if (rt->kind != Type::Vector)
+                return fail(error, "matrix*vector result must be a vector");
+            const bool vec_left = ins.op == OpVectorTimesMatrix;
+            if (vec_left ? (!a.is_vector() || !b.is_matrix())
+                         : (!a.is_matrix() || !b.is_vector()))
+                return fail(error, "matrix*vector operand shape mismatch");
+            const Emitted& v = vec_left ? a : b;
+            const Emitted& m = vec_left ? b : a;
+            const uint32_t mrows = m.rows;
+            const uint32_t mcols = m.comps.size() / (mrows ? mrows : 1);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            if (!vec_left) {
+                if (v.count() != mcols || rt->count != mrows)
+                    return fail(error, "matrix*vector shape mismatch");
+                for (uint32_t r = 0; r < mrows; ++r) {
+                    std::vector<std::string> terms;
+                    for (uint32_t c = 0; c < mcols; ++c)
+                        terms.push_back(
+                            fmul(m.comps[c * mrows + r], v.comps[c]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            } else {
+                if (v.count() != mrows || rt->count != mcols)
+                    return fail(error, "vector*matrix shape mismatch");
+                for (uint32_t c = 0; c < mcols; ++c) {
+                    std::vector<std::string> terms;
+                    for (uint32_t r = 0; r < mrows; ++r)
+                        terms.push_back(
+                            fmul(v.comps[r], m.comps[c * mrows + r]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesMatrix) {
+            if (rt->kind != Type::Matrix || !a.is_matrix() || !b.is_matrix())
+                return fail(error, "OpMatrixTimesMatrix needs matrix operands");
+            const uint32_t arows = a.rows;
+            const uint32_t acols =
+                a.comps.size() / (arows ? arows : 1);
+            const uint32_t brows = b.rows;
+            const uint32_t bcols =
+                b.comps.size() / (brows ? brows : 1);
+            if (acols != brows)
+                return fail(error, "OpMatrixTimesMatrix inner shape mismatch");
+            if (matrix_rows(result_type) != arows ||
+                matrix_cols(result_type) != bcols)
+                return fail(error,
+                            "OpMatrixTimesMatrix result shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = arows;
+            out.ty = a.ty;
+            out.uniform = a.uniform && b.uniform;
+            for (uint32_t c = 0; c < bcols; ++c) {
+                for (uint32_t r = 0; r < arows; ++r) {
+                    std::vector<std::string> terms;
+                    for (uint32_t k = 0; k < acols; ++k)
+                        terms.push_back(fmul(a.comps[k * arows + r],
+                                             b.comps[c * brows + k]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        return fail(error, "unsupported matrix opcode");
+    }
+
+    // OpDot: GLSL `dot()` inside helper functions and shader bodies.
+    bool Frontend::dot_product(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4) return fail(error, "malformed OpDot");
+        const uint32_t result_id = ins.args[1];
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error) ||
+            !operand(ins.args[3], &b, error))
+            return false;
+        if (!a.is_vector() || !b.is_vector() ||
+            a.comps.size() != b.comps.size())
+            return fail(error, "OpDot operand shape mismatch");
+        if (a.comps.empty()) return fail(error, "OpDot of a zero-width vector");
+        std::string acc = tmp_expr("fmul float " + a.comps[0].text + ", " +
+                                   b.comps[0].text);
+        for (size_t i = 1; i < a.comps.size(); ++i) {
+            const std::string term = tmp_expr(
+                "fmul float " + a.comps[i].text + ", " + b.comps[i].text);
+            acc = tmp_expr("fadd float " + acc + ", " + term);
+        }
+        Emitted e;
+        e.ty = "float";
+        e.uniform = a.uniform && b.uniform;
+        e.text = acc;
+        values_[result_id] = e;
+        return true;
+    }
+
+    // Materialise the pointer components returned by an inlined helper.
+    // The call's LLVM return value is unpacked according to the canonical
+    // pointer-return ABI in pointer_values.hpp.
+    bool Frontend::bind_pointer_return_value(uint32_t result_type_id, uint32_t result_id,
+                                   const std::string& value_name,
+                                   std::string* error) {
+        PointerReturnAbi abi;
+        if (!pointer_return_abi_for(result_type_id, &abi, error))
+            return false;
+        const Type* pt = type_of(result_type_id);
+        if (!pt || pt->kind != Type::Pointer)
+            return fail(error, "pointer return has a non-pointer type");
+        Ptr p;
+        p.cur_type = pt->elem;
+        p.storage = pt->width;
+        p.pointer_value_ready = true;
+        p.variable_pointer = true;
+        if (pt->width == StorageStorageBuffer) {
+            p.space = Ptr::Space::Storage;
+            if (opts_.robust_buffer_access) {
+                p.val_addr = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                      value_name + ", 0");
+                p.val_base = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                      value_name + ", 1");
+                p.val_end = tmp_expr("extractvalue " + abi.llvm_type + " " +
+                                     value_name + ", 2");
+            } else {
+                p.val_addr = value_name;
+            }
+        } else if (pt->width == StorageWorkgroup) {
+            p.space = Ptr::Space::Shared;
+            p.val_wg = value_name;
+        } else if (pt->width == StoragePhysicalStorageBuffer) {
+            p.space = Ptr::Space::Physical;
+            p.val_addr = value_name;
+            p.llvm = tmp_expr("inttoptr i64 " + value_name + " to ptr");
+            uses_bda_ = true;
+            Emitted iv;
+            iv.ty = "i64";
+            iv.uniform = false;
+            iv.text = value_name;
+            values_[result_id] = iv;
+        } else {
+            return fail(error, "pointer return storage class " +
+                                   std::to_string(pt->width) +
+                                   " is not supported");
+        }
+        auto oit = ptr_origin_.find(result_id);
+        p.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
+        ptrs_[result_id] = p;
+        return true;
+    }
+
+    // OpFunctionCall.  The callee stays a real LLVM function here; `opt`'s
+    // AlwaysInliner expands every helper into @main before the AISA backend,
+    // which has no call/return instruction.  Vectors and matrices cross the
+    // signature as scalar structs.
+    bool Frontend::function_call(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpFunctionCall");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t callee_id = ins.args[2];
+        const Function* callee = nullptr;
+        for (const Function& f : functions_)
+            if (f.id == callee_id) callee = &f;
+        if (!callee)
+            return fail(error, "OpFunctionCall names an unknown function");
+        if (callee->id == entry_id_)
+            return fail(error,
+                        "recursive/cross-entry OpFunctionCall is not "
+                        "supported");
+        if (result_type != callee->return_type)
+            return fail(error,
+                        "OpFunctionCall result type does not match the callee");
+        if (callee->param_ids.size() != ins.args.size() - 3)
+            return fail(error, "OpFunctionCall argument count mismatch");
+
+        const Type* ret = type_of(callee->return_type);
+        std::string ret_sig;
+        PointerReturnAbi ret_abi;
+        const bool ret_is_pointer = ret && ret->kind == Type::Pointer;
+        if (ret_is_pointer) {
+            if (!pointer_return_abi_for(callee->return_type, &ret_abi, error))
+                return false;
+            ret_sig = ret_abi.llvm_type;
+        } else if (!signature_type(ret, &ret_sig, error)) {
+            return false;
+        }
+
+        std::string call = "call " + ret_sig + " @fn" +
+                           std::to_string(callee->id) + "(";
+        bool need_arg_comma = false;
+        auto append_arg = [&](const std::string& typed_text) {
+            if (need_arg_comma) call += ", ";
+            call += typed_text;
+            need_arg_comma = true;
+        };
+        for (size_t i = 0; i < callee->param_ids.size(); ++i) {
+            const uint32_t ptid = callee->param_types[i];
+            const Type* pt = type_of(ptid);
+            if (pt && pt->kind == Type::Pointer &&
+                pt->width != StorageFunction &&
+                pt->width != StoragePrivate) {
+                if (!validate_pointer_value_type(
+                        ptid, "OpFunctionCall pointer argument", error))
+                    return false;
+                std::string addr, base, end, wg;
+                if (!pointer_value_components(ins.args[3 + i], ptid, &addr,
+                                              &base, &end, &wg, error))
+                    return false;
+                if (pt->width == StorageStorageBuffer) {
+                    append_arg("i64 " + addr);
+                    if (opts_.robust_buffer_access) {
+                        append_arg("i64 " + base);
+                        append_arg("i64 " + end);
+                    }
+                } else if (pt->width == StorageWorkgroup) {
+                    append_arg("i32 " + wg);
+                } else if (pt->width == StoragePhysicalStorageBuffer) {
+                    append_arg("i64 " + addr);
+                } else {
+                    return fail(error,
+                                "unsupported helper pointer parameter "
+                                "storage class " +
+                                    std::to_string(pt->width));
+                }
+                continue;
+            }
+            std::string sig;
+            if (!signature_type(pt, &sig, error)) return false;
+            Emitted arg;
+            std::string text;
+            if (pt && pt->kind == Type::Pointer) {
+                if (!pointer_argument(ins.args[3 + i], pt, ins.args[1],
+                                      static_cast<uint32_t>(i), &text, error))
+                    return false;
+            } else {
+                if (!operand(ins.args[3 + i], &arg, error)) return false;
+                if (!pack_value(pt, arg, &text, error)) return false;
+            }
+            append_arg(sig + " " + text);
+        }
+        if (uses_helper_state_)
+            append_arg("ptr " + helper_state_ptr_);
+        for (uint32_t id : shared_priv_ids_) {
+            auto pit = ptrs_.find(id);
+            if (pit == ptrs_.end() || pit->second.llvm.empty())
+                return fail(error,
+                            "shared Private variable '" +
+                                std::to_string(id) +
+                                "' has no storage pointer");
+            append_arg("ptr " + pit->second.llvm);
+        }
+        call += ")";
+        if (ret->kind == Type::Void) {
+            emit_line(call);
+            return true;
+        }
+        const std::string res = tmp_expr(call);
+        if (ret_is_pointer)
+            return bind_pointer_return_value(result_type, result_id, res,
+                                             error);
+        Emitted out;
+        if (ret->kind == Type::Vector || ret->kind == Type::Matrix) {
+            const Type* st = scalar_of(ret);
+            out.ty = promoted_ty(*st);
+            out.matrix = ret->kind == Type::Matrix;
+            if (out.matrix) out.rows = matrix_rows(callee->return_type);
+            out.uniform = false;
+            for (uint32_t k = 0; k < value_scalars(ret); ++k) {
+                Emitted ce;
+                ce.ty = out.ty;
+                ce.text = tmp_expr("extractvalue " + ret_sig + " " + res +
+                                   ", " + std::to_string(k));
+                out.comps.push_back(ce);
+            }
+        } else {
+            out.ty = promoted_ty(*ret);
+            out.text = res;
+            out.uniform = false;
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    // Pointer argument to an LLVM helper.  glslang passes function parameters
+    // as pointers into Function storage.  Scalars already have one alloca;
+    // vectors/matrices are stored scalar-wise, so they are packed into a
+    // fresh contiguous alloca that SROA removes after inlining.
+    bool Frontend::pointer_argument(uint32_t ptr_id, const Type* ptr_type,
+                          uint32_t call_id, uint32_t arg_index,
+                          std::string* out, std::string* error) {
+        if (!ptr_type || ptr_type->kind != Type::Pointer)
+            return fail(error, "helper pointer argument has a bad type");
+        auto pit = ptrs_.find(ptr_id);
+        if (pit == ptrs_.end())
+            return fail(error, "helper pointer argument is not a pointer");
+        Ptr p = pit->second;
+        if (p.space != Ptr::Space::Function)
+            return fail(error, "helper pointer argument must be Function "
+                               "storage");
+        if (p.scalars.empty() && p.llvm.empty())
+            return fail(error, "helper pointer argument has no address");
+        if (p.scalars.empty()) {
+            Ptr q = p;
+            flush_ptr(&q);
+            *out = q.llvm;
+            return true;
+        }
+        const uint32_t pointee = ptr_type->elem;
+        const Type* t = type_of(pointee);
+        if (!t || (t->kind != Type::Vector && t->kind != Type::Matrix))
+            return fail(error, "unsupported aggregate helper argument");
+        // Load the aggregate through the normal load path (it emits loads
+        // from the per-element allocas).
+        const uint32_t saved = temp_value_id_;
+        Insn li;
+        li.op = OpLoad;
+        li.args = {pointee, saved, ptr_id};
+        if (!load(li, error)) return false;
+        Emitted v;
+        auto vit = values_.find(saved);
+        if (vit == values_.end())
+            return fail(error, "aggregate helper argument load failed");
+        v = vit->second;
+        values_.erase(saved);
+
+        const bool mat = t->kind == Type::Matrix;
+        const uint32_t rows = mat ? matrix_rows(pointee) : 0;
+        const uint32_t cols = mat ? matrix_cols(pointee) : 0;
+        const uint32_t stride =
+            mat ? (matrix_stride(pointee) ? matrix_stride(pointee) : 4 * rows)
+                : 4;
+        const uint32_t words =
+            mat ? cols * (stride / 4) : static_cast<uint32_t>(v.comps.size());
+        const std::string elem_ty = v.ty.empty() ? "float" : v.ty;
+        const Type* st = scalar_of(t);
+        const uint32_t elem_bytes =
+            st && st->kind == Type::Bool
+                ? 1u
+                : (st && (st->kind == Type::Int || st->kind == Type::Float) &&
+                           st->width >= 8
+                       ? st->width / 8u
+                       : 4u);
+        std::string slot;
+        auto sit = call_arg_slots_.find({call_id, arg_index});
+        if (sit != call_arg_slots_.end()) {
+            slot = sit->second;
+        } else {
+            slot = new_tmp();
+            os_ << "  " << slot << " = alloca [" << words << " x "
+                << elem_ty << "], align 16\n";
+        }        for (uint32_t k = 0; k < v.comps.size(); ++k) {
+            const uint32_t word =
+                mat ? (k / rows) * (stride / 4) + (k % rows) : k;
+            const std::string at = new_tmp();
+            os_ << "  " << at << " = getelementptr i8, ptr " << slot
+                << ", i64 " << (mat ? word * 4u : word * elem_bytes)
+                << "\n";
+            os_ << "  store " << elem_ty << " " << v.comps[k].text
+                << ", ptr " << at << ", align 4\n";
+        }
+        *out = slot;
+        return true;
+    }
+
+    // Package a scalarised Emitted value into the LLVM type used by a helper
+    // signature (scalar passthrough, or an insertvalue struct).
+    bool Frontend::pack_value(const Type* t, const Emitted& v, std::string* text,
+                    std::string* error) {
+        std::string sig;
+        if (!signature_type(t, &sig, error)) return false;
+        if (t->kind != Type::Vector && t->kind != Type::Matrix) {
+            *text = v.text;
+            return true;
+        }
+        const uint32_t n = value_scalars(t);
+        if (v.comps.size() != n)
+            return fail(error, "helper call argument shape mismatch");
+        std::string cur = "undef";
+        for (uint32_t k = 0; k < n; ++k)
+            cur = tmp_expr("insertvalue " + sig + " " + cur + ", " +
+                           v.comps[k].ty + " " + v.comps[k].text + ", " +
+                           std::to_string(k));
+        *text = cur;
+        return true;
+    }
+
+    // Vector-wide and matrix GLSL.std.450 operations (length/distance/cross/
+    // normalize/faceforward/reflect/refract and square-matrix determinant/
+    // inverse).  These need whole-operand access rather than the componentwise
+    // scalariser used for ordinary unary/binary extended instructions.
+    bool Frontend::glsl_vector_op(uint32_t op, uint32_t result_type,
+                        const std::vector<Emitted>& args, uint32_t result_id,
+                        std::string* error) {
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "GLSL.std.450 op has an unknown type");
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        auto fbin = [&](const char* name, const std::string& x,
+                        const std::string& y) {
+            return tmp_expr(std::string(name) + " float " + x + ", " + y);
+        };
+        auto require_vec = [&](const Emitted& e, uint32_t n) -> bool {
+            if (!e.is_vector() || e.count() != n)
+                return fail(error, "GLSL.std.450 vector operand width "
+                                   "mismatch");
+            for (const Emitted& c : e.comps)
+                if (c.ty != "float")
+                    return fail(error, "GLSL.std.450 vector operand must be "
+                                       "32-bit float");
+            return true;
+        };
+        auto dot_of = [&](const Emitted& a, const Emitted& b,
+                          std::string* out) -> bool {
+            if (a.count() != b.count() || a.count() == 0)
+                return fail(error, "GLSL.std.450 dot operand width mismatch");
+            for (uint32_t i = 0; i < a.count(); ++i)
+                if (a.comp(i).ty != "float" || b.comp(i).ty != "float")
+                    return fail(error, "GLSL.std.450 dot needs 32-bit float "
+                                       "operands");
+            std::string acc =
+                fbin("fmul", a.comp(0).text, b.comp(0).text);
+            for (uint32_t i = 1; i < a.count(); ++i) {
+                const std::string term =
+                    fbin("fmul", a.comp(i).text, b.comp(i).text);
+                acc = fbin("fadd", acc, term);
+            }
+            *out = acc;
+            return true;
+        };
+
+        if (op == GlslDeterminant || op == GlslMatrixInverse) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 matrix op expects one "
+                                   "operand");
+            const Emitted& m = args[0];
+            if (!m.is_matrix())
+                return fail(error, "GLSL.std.450 determinant/inverse needs a "
+                                   "matrix operand");
+            const uint32_t rows = m.rows;
+            if (rows == 0 || rows > 4 || m.comps.size() != rows * rows)
+                return fail(error, "GLSL.std.450 determinant/inverse supports "
+                                   "square 1x1..4x4 matrices only");
+            std::vector<std::string> ent(rows * rows);
+            for (uint32_t r = 0; r < rows; ++r)
+                for (uint32_t c = 0; c < rows; ++c)
+                    ent[r * rows + c] = m.comps[c * rows + r].text;
+            std::function<std::string(int, const std::vector<std::string>&)>
+                det = [&](int n, const std::vector<std::string>& e) {
+                    if (n == 1) return e[0];
+                    if (n == 2)
+                        return fbin("fsub", fbin("fmul", e[0], e[3]),
+                                    fbin("fmul", e[1], e[2]));
+                    std::string acc;
+                    for (int c = 0; c < n; ++c) {
+                        std::vector<std::string> sub;
+                        for (int r = 1; r < n; ++r)
+                            for (int cc = 0; cc < n; ++cc)
+                                if (cc != c) sub.push_back(e[r * n + cc]);
+                        const std::string term =
+                            fbin("fmul", e[c], det(n - 1, sub));
+                        if (c == 0) acc = term;
+                        else if (c & 1) acc = fbin("fsub", acc, term);
+                        else acc = fbin("fadd", acc, term);
+                    }
+                    return acc;
+                };
+            const std::string d = det(static_cast<int>(rows), ent);
+            if (op == GlslDeterminant) {
+                if (rt->kind != Type::Float || rt->width != 32)
+                    return fail(error, "GLSL.std.450 Determinant result must "
+                                       "be a 32-bit float");
+                Emitted out;
+                out.ty = "float";
+                out.uniform = m.uniform;
+                out.text = d;
+                values_[result_id] = out;
+                return true;
+            }
+            if (rt->kind != Type::Matrix ||
+                matrix_rows(result_type) != rows ||
+                matrix_cols(result_type) != rows)
+                return fail(error, "GLSL.std.450 MatrixInverse result shape "
+                                   "mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = rows;
+            out.ty = "float";
+            out.uniform = m.uniform;
+            const std::string invdet = fbin("fdiv", flit(1.0f), d);
+            for (uint32_t c = 0; c < rows; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    std::string cof;
+                    if (rows == 1) {
+                        cof = flit(1.0f);
+                    } else {
+                        std::vector<std::string> sub;
+                        for (uint32_t rr = 0; rr < rows; ++rr) {
+                            if (rr == c) continue;
+                            for (uint32_t cc = 0; cc < rows; ++cc)
+                                if (cc != r)
+                                    sub.push_back(ent[rr * rows + cc]);
+                        }
+                        cof = det(static_cast<int>(rows - 1), sub);
+                    }
+                    if ((r + c) & 1u)
+                        cof = fbin("fsub", flit(0.0f), cof);
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = fbin("fmul", cof, invdet);
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (op == GlslLength) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 Length expects one operand");
+            if (rt->kind != Type::Float || rt->width != 32)
+                return fail(error, "GLSL.std.450 Length result must be float");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform;
+            if (args[0].is_vector()) {
+                if (!require_vec(args[0], args[0].count())) return false;
+                std::string dot;
+                if (!dot_of(args[0], args[0], &dot)) return false;
+                out.text =
+                    tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
+            } else {
+                if (args[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Length needs a float "
+                                       "operand");
+                out.text =
+                    tmp_expr("call float @aurora.fabs(float " +
+                             args[0].text + ")");
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslDistance) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Distance expects two "
+                                   "operands");
+            if (rt->kind != Type::Float || rt->width != 32)
+                return fail(error, "GLSL.std.450 Distance result must be "
+                                   "float");
+            const bool vec = args[0].is_vector() || args[1].is_vector();
+            std::string sum;
+            const uint32_t count = vec ? args[0].count() : 1u;
+            if (vec && (!require_vec(args[0], count) ||
+                        !require_vec(args[1], count)))
+                return false;
+            if (!vec && (args[0].ty != "float" || args[1].ty != "float"))
+                return fail(error, "GLSL.std.450 Distance needs float "
+                                   "operands");
+            for (uint32_t i = 0; i < count; ++i) {
+                const std::string a0 =
+                    vec ? args[0].comp(i).text : args[0].text;
+                const std::string b0 =
+                    vec ? args[1].comp(i).text : args[1].text;
+                const std::string d = fbin("fsub", a0, b0);
+                const std::string sq = fbin("fmul", d, d);
+                sum = i == 0 ? sq : fbin("fadd", sum, sq);
+            }
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform;
+            out.text =
+                tmp_expr("call float @aurora.fsqrt(float " + sum + ")");
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslCross) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Cross expects two operands");
+            if (rt->kind != Type::Vector || rt->count != 3)
+                return fail(error, "GLSL.std.450 Cross result must be vec3");
+            if (!require_vec(args[0], 3) || !require_vec(args[1], 3))
+                return false;
+            const Emitted& a = args[0];
+            const Emitted& b = args[1];
+            Emitted out;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            const uint32_t idx[3][2][2] = {
+                {{1, 2}, {2, 1}}, {{2, 0}, {0, 2}}, {{0, 1}, {1, 0}}};
+            for (int k = 0; k < 3; ++k) {
+                const std::string p0 = fbin(
+                    "fmul", a.comp(idx[k][0][0]).text,
+                    b.comp(idx[k][0][1]).text);
+                const std::string p1 = fbin(
+                    "fmul", a.comp(idx[k][1][0]).text,
+                    b.comp(idx[k][1][1]).text);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fsub", p0, p1);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslNormalize) {
+            if (args.size() != 1)
+                return fail(error, "GLSL.std.450 Normalize expects one "
+                                   "operand");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Normalize result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count)) return false;
+            std::string dot;
+            if (!dot_of(args[0], args[0], &dot)) return false;
+            const std::string len =
+                tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fdiv", args[0].comp(i).text, len);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslFaceForward) {
+            if (args.size() != 3)
+                return fail(error, "GLSL.std.450 FaceForward expects three "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 FaceForward result must be "
+                                   "a vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count) ||
+                !require_vec(args[2], rt->count))
+                return false;
+            std::string dot;
+            if (!dot_of(args[2], args[1], &dot)) return false;
+            const std::string neg = tmp_expr(
+                "fcmp olt float " + dot + ", " + flit(0.0f));
+            Emitted out;
+            out.ty = "float";
+            out.uniform =
+                args[0].uniform && args[1].uniform && args[2].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string n = args[0].comp(i).text;
+                const std::string nn = fbin("fsub", flit(0.0f), n);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = tmp_expr("select i1 " + neg + ", float " + n +
+                                   ", float " + nn);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslReflect) {
+            if (args.size() != 2)
+                return fail(error, "GLSL.std.450 Reflect expects two "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Reflect result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count))
+                return false;
+            std::string dot;
+            if (!dot_of(args[1], args[0], &dot)) return false;
+            const std::string two = fbin("fmul", flit(2.0f), dot);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string p =
+                    fbin("fmul", two, args[1].comp(i).text);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = fbin("fsub", args[0].comp(i).text, p);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        if (op == GlslRefract) {
+            if (args.size() != 3)
+                return fail(error, "GLSL.std.450 Refract expects three "
+                                   "operands");
+            if (rt->kind != Type::Vector)
+                return fail(error, "GLSL.std.450 Refract result must be a "
+                                   "vector");
+            if (!require_vec(args[0], rt->count) ||
+                !require_vec(args[1], rt->count))
+                return false;
+            if (args[2].ty != "float" || args[2].is_vector())
+                return fail(error, "GLSL.std.450 Refract eta must be a float");
+            const std::string eta = args[2].text;
+            std::string dot;
+            if (!dot_of(args[1], args[0], &dot)) return false;
+            const std::string eta2 = fbin("fmul", eta, eta);
+            const std::string dot2 = fbin("fmul", dot, dot);
+            const std::string omd = fbin("fsub", flit(1.0f), dot2);
+            const std::string k =
+                fbin("fsub", flit(1.0f), fbin("fmul", eta2, omd));
+            const std::string under =
+                tmp_expr("fcmp olt float " + k + ", " + flit(0.0f));
+            const std::string sk =
+                tmp_expr("call float @aurora.fsqrt(float " + k + ")");
+            const std::string coef =
+                fbin("fadd", fbin("fmul", eta, dot), sk);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = args[0].uniform && args[1].uniform &&
+                          args[2].uniform;
+            for (uint32_t i = 0; i < rt->count; ++i) {
+                const std::string ei =
+                    fbin("fmul", eta, args[0].comp(i).text);
+                const std::string cn =
+                    fbin("fmul", coef, args[1].comp(i).text);
+                const std::string val = fbin("fsub", ei, cn);
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = out.uniform;
+                ce.text = tmp_expr("select i1 " + under + ", float " +
+                                   flit(0.0f) + ", float " + val);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        return fail(error, "GLSL.std.450 op " + std::to_string(op) +
+                               " is not a vector/matrix operation");
+    }
+
+    // Bounded GLSL.std.450 pack/unpack family (2x16 and 4x8 snorm/unorm,
+    // plus half2x16).  Every step lowers to existing AISA integer/FP
+    // operations and the existing f16 conversion intrinsics.
+    bool Frontend::glsl_pack_unpack(uint32_t op, uint32_t result_type,
+                          const std::vector<Emitted>& args, uint32_t result_id,
+                          std::string* error) {
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "GLSL.std.450 pack/unpack has an unknown "
+                                   "result type");
+        if (args.size() != 1)
+            return fail(error, "GLSL.std.450 pack/unpack expects one operand");
+        const Emitted& a = args[0];
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const bool packing = op == GlslPackSnorm4x8 ||
+                             op == GlslPackUnorm4x8 ||
+                             op == GlslPackSnorm2x16 ||
+                             op == GlslPackUnorm2x16 ||
+                             op == GlslPackHalf2x16;
+        if (packing) {
+            if (rt->kind != Type::Int || rt->width != 32)
+                return fail(error, "GLSL.std.450 pack result must be a "
+                                   "32-bit integer");
+            const bool half = op == GlslPackHalf2x16;
+            const bool lanes16 = op == GlslPackSnorm2x16 ||
+                                 op == GlslPackUnorm2x16 || half;
+            const bool snorm = op == GlslPackSnorm4x8 ||
+                               op == GlslPackSnorm2x16;
+            const uint32_t count = lanes16 ? 2u : 4u;
+            if (!a.is_vector() || a.count() != count)
+                return fail(error, "GLSL.std.450 pack operand width does not "
+                                   "match the instruction");
+            for (uint32_t c = 0; c < count; ++c)
+                if (a.comp(c).ty != "float")
+                    return fail(error, "GLSL.std.450 pack needs 32-bit float "
+                                       "components");
+            const uint32_t width = lanes16 ? 16u : 8u;
+            const uint32_t mask = (1u << width) - 1u;
+            const float scale = snorm ? (lanes16 ? 32767.0f : 127.0f)
+                                      : (lanes16 ? 65535.0f : 255.0f);
+            std::string acc;
+            for (uint32_t c = 0; c < count; ++c) {
+                std::string part;
+                if (half) {
+                    const std::string h = f32_to_f16_value(a.comp(c).text);
+                    part = tmp_expr("zext i16 " + h + " to i32");
+                } else {
+                    std::string x = a.comp(c).text;
+                    if (snorm) {
+                        x = tmp_expr("call float @aurora.fmax(float " + x +
+                                     ", float " + flit(-1.0f) + ")");
+                        x = tmp_expr("call float @aurora.fmin(float " + x +
+                                     ", float " + flit(1.0f) + ")");
+                    } else {
+                        x = tmp_expr("call float @aurora.fmax(float " + x +
+                                     ", float " + flit(0.0f) + ")");
+                        x = tmp_expr("call float @aurora.fmin(float " + x +
+                                     ", float " + flit(1.0f) + ")");
+                    }
+                    const std::string scaled = tmp_expr(
+                        "fmul float " + x + ", " + flit(scale));
+                    std::string rounded;
+                    if (snorm) {
+                        const std::string neg = tmp_expr(
+                            "fcmp olt float " + scaled + ", " +
+                            flit(0.0f));
+                        const std::string adj = tmp_expr(
+                            "select i1 " + neg + ", float " + flit(-0.5f) +
+                            ", float " + flit(0.5f));
+                        const std::string adjv =
+                            tmp_expr("fadd float " + scaled + ", " + adj);
+                        rounded =
+                            tmp_expr("fptosi float " + adjv + " to i32");
+                    } else {
+                        const std::string adjv =
+                            tmp_expr("fadd float " + scaled + ", " +
+                                     flit(0.5f));
+                        rounded =
+                            tmp_expr("fptoui float " + adjv + " to i32");
+                    }
+                    part = tmp_expr("and i32 " + rounded + ", " +
+                                    std::to_string(mask));
+                }
+                if (c > 0)
+                    part = tmp_expr("shl i32 " + part + ", " +
+                                    std::to_string(width * c));
+                acc = c == 0 ? part
+                             : tmp_expr("or i32 " + acc + ", " + part);
+            }
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = a.uniform;
+            out.text = acc;
+            values_[result_id] = out;
+            return true;
+        }
+        const bool unpacking = op == GlslUnpackSnorm2x16 ||
+                               op == GlslUnpackUnorm2x16 ||
+                               op == GlslUnpackHalf2x16 ||
+                               op == GlslUnpackSnorm4x8 ||
+                               op == GlslUnpackUnorm4x8;
+        if (!unpacking)
+            return fail(error, "GLSL.std.450 pack/unpack opcode " +
+                                   std::to_string(op) + " is not supported");
+        if (a.ty != "i32" || a.is_vector())
+            return fail(error, "GLSL.std.450 unpack operand must be a scalar "
+                               "32-bit integer");
+        if (rt->kind != Type::Vector)
+            return fail(error, "GLSL.std.450 unpack result must be a vector");
+        const Type* et = type_of(rt->elem);
+        if (!et || et->kind != Type::Float || et->width != 32)
+            return fail(error, "GLSL.std.450 unpack result must be a 32-bit "
+                               "float vector");
+        const bool half = op == GlslUnpackHalf2x16;
+        const bool lanes16 = op == GlslUnpackSnorm2x16 ||
+                             op == GlslUnpackUnorm2x16 || half;
+        const bool snorm = op == GlslUnpackSnorm2x16 ||
+                           op == GlslUnpackSnorm4x8;
+        const uint32_t count = lanes16 ? 2u : 4u;
+        if (rt->count != count)
+            return fail(error, "GLSL.std.450 unpack result width does not "
+                               "match the instruction");
+        const uint32_t width = lanes16 ? 16u : 8u;
+        const uint32_t mask = (1u << width) - 1u;
+        const float scale = snorm ? (lanes16 ? 32767.0f : 127.0f)
+                                  : (lanes16 ? 65535.0f : 255.0f);
+        Emitted out;
+        out.ty = "float";
+        out.uniform = a.uniform;
+        for (uint32_t c = 0; c < count; ++c) {
+            std::string raw = a.text;
+            if (width * c > 0)
+                raw = tmp_expr("lshr i32 " + a.text + ", " +
+                               std::to_string(width * c));
+            if (width < 32)
+                raw = tmp_expr("and i32 " + raw + ", " +
+                               std::to_string(mask));
+            std::string f;
+            if (half) {
+                const std::string h =
+                    tmp_expr("trunc i32 " + raw + " to i16");
+                f = f16_to_f32_value(h);
+            } else if (snorm) {
+                const std::string sh = std::to_string(32 - width);
+                const std::string sx = tmp_expr(
+                    "ashr i32 " + tmp_expr("shl i32 " + raw + ", " + sh) +
+                    ", " + sh);
+                const std::string ff =
+                    tmp_expr("sitofp i32 " + sx + " to float");
+                // Scale by the pre-rounded reciprocal rather than emitting
+                // FDIV, which the bounded AISA FPU does not implement.
+                std::string v = tmp_expr("fmul float " + ff + ", " +
+                                         flit(1.0f / scale));
+                v = tmp_expr("call float @aurora.fmax(float " + v +
+                             ", float " + flit(-1.0f) + ")");
+                f = tmp_expr("call float @aurora.fmin(float " + v +
+                             ", float " + flit(1.0f) + ")");
+            } else {
+                const std::string ff =
+                    tmp_expr("uitofp i32 " + raw + " to float");
+                f = tmp_expr("fmul float " + ff + ", " +
+                             flit(1.0f / scale));
+            }
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = a.uniform;
+            ce.text = f;
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool Frontend::glsl_scalar(uint32_t op, uint32_t type_id,
+                     const std::vector<Emitted>& a, Emitted* out,
+                     std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "GLSL ext result has an unknown type");
+        auto need = [&](size_t n) -> bool {
+            if (a.size() != n)
+                return fail(error, "GLSL.std.450 op " + std::to_string(op) +
+                                       " expects " + std::to_string(n) +
+                                       " operand(s)");
+            return true;
+        };
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        const bool half_result =
+            t->kind == Type::Float && t->width == 16;
+        auto float_unary = [&](const char* fn) -> bool {
+            if (!need(1)) return false;
+            if (a[0].ty != "float") {
+                if (a[0].ty == "i16" && half_result) {
+                    const std::string f = f16_to_f32_value(a[0].text);
+                    const std::string r = tmp_expr(
+                        std::string("call float @aurora.") + fn +
+                        "(float " + f + ")");
+                    out->ty = "i16";
+                    out->uniform = a[0].uniform;
+                    out->text = f32_to_f16_value(r);
+                    return true;
+                }
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs a 32-bit float operand");
+            }
+            out->ty = "float";
+            out->uniform = a[0].uniform;
+            out->text = tmp_expr(std::string("call float @aurora.") + fn +
+                                 "(float " + a[0].text + ")");
+            return true;
+        };
+        auto float_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            const bool x16 = a[0].ty == "i16" && a[1].ty == "i16" &&
+                             half_result;
+            if (a[0].ty != "float" && !x16)
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit float operands");
+            if (a[1].ty != "float" && !x16)
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit float operands");
+            const std::string x =
+                x16 ? f16_to_f32_value(a[0].text) : a[0].text;
+            const std::string y =
+                x16 ? f16_to_f32_value(a[1].text) : a[1].text;
+            const std::string r = tmp_expr(
+                std::string("call float @aurora.") + fn + "(float " + x +
+                ", float " + y + ")");
+            out->ty = x16 ? "i16" : "float";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = x16 ? f32_to_f16_value(r) : r;
+            return true;
+        };
+        auto int_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            if (a[0].ty == "i64" || a[1].ty == "i64") {
+                if (a[0].ty != "i64" || a[1].ty != "i64")
+                    return fail(error, std::string("GLSL.std.450 ") + fn +
+                                           " needs matching integer widths");
+                const bool is_min =
+                    std::strcmp(fn, "imin") == 0 ||
+                    std::strcmp(fn, "umin") == 0;
+                const bool is_signed =
+                    std::strcmp(fn, "imin") == 0 ||
+                    std::strcmp(fn, "imax") == 0;
+                const std::string pred = is_min
+                    ? (is_signed ? "slt" : "ult")
+                    : (is_signed ? "sgt" : "ugt");
+                const std::string c = tmp_expr(
+                    "icmp " + pred + " i64 " + a[0].text + ", " +
+                    a[1].text);
+                out->ty = "i64";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = tmp_expr(
+                    "select i1 " + c + ", i64 " + a[0].text + ", i64 " +
+                    a[1].text);
+                return true;
+            }
+            if (a[0].ty != "i32" || a[1].ty != "i32")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32/64-bit integer operands");
+            out->ty = "i32";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = tmp_expr(std::string("call i32 @aurora.") + fn +
+                                 "(i32 " + a[0].text + ", i32 " + a[1].text +
+                                 ")");
+            return true;
+        };
+        auto find_bit = [&](uint32_t which) -> bool {
+            if (!need(1)) return false;
+            const Emitted& v = a[0];
+            if (v.ty != "i32" && v.ty != "i64")
+                return fail(error, "GLSL.std.450 FindILsb/FindSMsb/FindUMsb "
+                                   "needs a 32/64-bit integer operand");
+            if (t->kind != Type::Int || (t->width != 32 && t->width != 64))
+                return fail(error, "GLSL.std.450 Find* result must be a "
+                                   "32/64-bit integer");
+            const bool wide = v.ty == "i64";
+            std::string lo = v.text;
+            std::string hi;
+            if (wide) {
+                const std::string hi_sh =
+                    tmp_expr("lshr i64 " + v.text + ", 32");
+                lo = tmp_expr("trunc i64 " + v.text + " to i32");
+                hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+            }
+            std::string idx;
+            if (which == GlslFindILsb) {
+                if (!wide) {
+                    const std::string nz =
+                        tmp_expr("icmp ne i32 " + v.text + ", 0");
+                    const std::string ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + v.text +
+                                 ")");
+                    idx = tmp_expr("select i1 " + nz + ", i32 " + ctz +
+                                   ", i32 -1");
+                } else {
+                    const std::string lo_nz =
+                        tmp_expr("icmp ne i32 " + lo + ", 0");
+                    const std::string hi_nz =
+                        tmp_expr("icmp ne i32 " + hi + ", 0");
+                    const std::string lo_ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + lo + ")");
+                    const std::string hi_ctz =
+                        tmp_expr("call i32 @aurora.ctz(i32 " + hi + ")");
+                    const std::string hi_pos =
+                        tmp_expr("add i32 " + hi_ctz + ", 32");
+                    const std::string pick_hi = tmp_expr(
+                        "select i1 " + hi_nz + ", i32 " + hi_pos +
+                        ", i32 -1");
+                    idx = tmp_expr("select i1 " + lo_nz + ", i32 " +
+                                   lo_ctz + ", i32 " + pick_hi);
+                }
+            } else {
+                std::string src = v.text;
+                if (which == GlslFindSMsb) {
+                    const std::string neg =
+                        tmp_expr("icmp slt " + v.ty + " " + v.text + ", 0");
+                    const std::string inv = tmp_expr(
+                        "xor " + v.ty + " " + v.text + ", -1");
+                    src = tmp_expr("select i1 " + neg + ", " + v.ty + " " +
+                                   inv + ", " + v.ty + " " + v.text);
+                    if (wide) {
+                        const std::string hi_sh =
+                            tmp_expr("lshr i64 " + src + ", 32");
+                        lo = tmp_expr("trunc i64 " + src + " to i32");
+                        hi = tmp_expr("trunc i64 " + hi_sh + " to i32");
+                    }
+                }
+                if (!wide) {
+                    const std::string nz =
+                        tmp_expr("icmp ne i32 " + src + ", 0");
+                    const std::string clz =
+                        tmp_expr("call i32 @aurora.clz(i32 " + src + ")");
+                    const std::string msb =
+                        tmp_expr("sub i32 31, " + clz);
+                    idx = tmp_expr("select i1 " + nz + ", i32 " + msb +
+                                   ", i32 -1");
+                } else {
+                    const std::string lo_nz =
+                        tmp_expr("icmp ne i32 " + lo + ", 0");
+                    const std::string hi_nz =
+                        tmp_expr("icmp ne i32 " + hi + ", 0");
+                    const std::string clz_lo =
+                        tmp_expr("call i32 @aurora.clz(i32 " + lo + ")");
+                    const std::string clz_hi =
+                        tmp_expr("call i32 @aurora.clz(i32 " + hi + ")");
+                    const std::string msb_lo =
+                        tmp_expr("sub i32 31, " + clz_lo);
+                    const std::string msb_hi =
+                        tmp_expr("sub i32 63, " + clz_hi);
+                    const std::string pick_lo = tmp_expr(
+                        "select i1 " + lo_nz + ", i32 " + msb_lo +
+                        ", i32 -1");
+                    idx = tmp_expr("select i1 " + hi_nz + ", i32 " +
+                                   msb_hi + ", i32 " + pick_lo);
+                }
+            }
+            out->ty = t->width == 64 ? "i64" : "i32";
+            out->uniform = v.uniform;
+            if (t->width == 64)
+                out->text = tmp_expr("sext i32 " + idx + " to i64");
+            else
+                out->text = idx;
+            return true;
+        };
+        switch (op) {
+            case GlslFAbs:
+                return float_unary("fabs");
+            case GlslRound: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Round needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string neg = tmp_expr(
+                    "fcmp olt float " + x + ", " + flit(0.0f));
+                const std::string adj = tmp_expr(
+                    "select i1 " + neg + ", float " + flit(-0.5f) +
+                    ", float " + flit(0.5f));
+                const std::string shifted =
+                    tmp_expr("fadd float " + x + ", " + adj);
+                const std::string fl = tmp_expr(
+                    "call float @aurora.ffloor(float " + shifted + ")");
+                const std::string ce = tmp_expr(
+                    "call float @aurora.fceil(float " + shifted + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("select i1 " + neg + ", float " + ce +
+                                     ", float " + fl);
+                return true;
+            }
+            case GlslRoundEven: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 RoundEven needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                const std::string fl = tmp_expr(
+                    "call float @aurora.ffloor(float " + x + ")");
+                const std::string frac = tmp_expr("fsub float " + x + ", " +
+                                                  fl);
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + frac + ", " + flit(0.5f));
+                const std::string eq = tmp_expr(
+                    "fcmp oeq float " + frac + ", " + flit(0.5f));
+                const std::string ni =
+                    tmp_expr("fptosi float " + fl + " to i32");
+                const std::string odd = tmp_expr(
+                    "icmp ne i32 " + tmp_expr("and i32 " + ni + ", 1") +
+                    ", 0");
+                const std::string tie =
+                    tmp_expr("and i1 " + eq + ", " + odd);
+                const std::string bump =
+                    tmp_expr("or i1 " + gt + ", " + tie);
+                const std::string inc =
+                    tmp_expr("fadd float " + fl + ", " + flit(1.0f));
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("select i1 " + bump + ", float " + inc +
+                                     ", float " + fl);
+                return true;
+            }
+            case GlslRadians:
+            case GlslDegrees: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Radians/Degrees needs a "
+                                       "32-bit float operand");
+                const float pi = 3.14159265358979323846f;
+                const float k = op == GlslRadians ? pi / 180.0f
+                                                  : 180.0f / pi;
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fmul float " + a[0].text + ", " +
+                                     flit(k));
+                return true;
+            }
+            case GlslInverseSqrt: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 InverseSqrt needs a "
+                                       "32-bit float operand");
+                const std::string sq = tmp_expr(
+                    "call float @aurora.fsqrt(float " + a[0].text + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fdiv float " + flit(1.0f) + ", " + sq);
+                return true;
+            }
+            case GlslFSign: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 FSign needs a 32-bit "
+                                       "float operand");
+                const std::string gt = tmp_expr(
+                    "fcmp ogt float " + a[0].text + ", " + flit(0.0f));
+                const std::string lt = tmp_expr(
+                    "fcmp olt float " + a[0].text + ", " + flit(0.0f));
+                const std::string one =
+                    tmp_expr("select i1 " + gt + ", float " + flit(1.0f) +
+                             ", float " + flit(0.0f));
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text =
+                    tmp_expr("select i1 " + lt + ", float " + flit(-1.0f) +
+                             ", float " + one);
+                return true;
+            }
+            case GlslFMix: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 FMix needs 32-bit "
+                                           "float operands");
+                const std::string inv = tmp_expr(
+                    "fsub float " + flit(1.0f) + ", " + a[2].text);
+                const std::string p0 =
+                    tmp_expr("fmul float " + a[0].text + ", " + inv);
+                const std::string p1 =
+                    tmp_expr("fmul float " + a[1].text + ", " + a[2].text);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr("fadd float " + p0 + ", " + p1);
+                return true;
+            }
+            case GlslStep: {
+                if (!need(2)) return false;
+                if (a[0].ty != "float" || a[1].ty != "float")
+                    return fail(error, "GLSL.std.450 Step needs 32-bit float "
+                                       "operands");
+                const std::string ge = tmp_expr(
+                    "fcmp oge float " + a[1].text + ", " + a[0].text);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = tmp_expr("select i1 " + ge + ", float " +
+                                     flit(1.0f) + ", float " + flit(0.0f));
+                return true;
+            }
+            case GlslSmoothStep: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 SmoothStep needs "
+                                           "32-bit float operands");
+                const std::string span =
+                    tmp_expr("fsub float " + a[1].text + ", " + a[0].text);
+                const std::string dx =
+                    tmp_expr("fsub float " + a[2].text + ", " + a[0].text);
+                const std::string q = tmp_expr("fdiv float " + dx + ", " +
+                                               span);
+                const std::string lo = tmp_expr(
+                    "call float @aurora.fmax(float " + q + ", float " +
+                    flit(0.0f) + ")");
+                const std::string t = tmp_expr(
+                    "call float @aurora.fmin(float " + lo + ", float " +
+                    flit(1.0f) + ")");
+                const std::string t2 = tmp_expr("fmul float " + t + ", " + t);
+                const std::string two_t =
+                    tmp_expr("fmul float " + flit(2.0f) + ", " + t);
+                const std::string c = tmp_expr(
+                    "fsub float " + flit(3.0f) + ", " + two_t);
+                out->ty = "float";
+                out->uniform =
+                    a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr("fmul float " + t2 + ", " + c);
+                return true;
+            }
+            case GlslFma: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 Fma needs 32-bit "
+                                           "float operands");
+                out->ty = "float";
+                out->uniform =
+                    a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    "call float @aurora.ffma(float " + a[0].text +
+                    ", float " + a[1].text + ", float " + a[2].text + ")");
+                return true;
+            }
+            case GlslExp2: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Exp2 needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                // Range reduction x = n + t, n = floor(x), t in [0,1).
+                // 2^t uses a degree-5 minimax/Taylor polynomial around 1
+                // (max relative error ~1e-5 on [0,1]); 2^n is built directly
+                // from the IEEE-754 exponent field, so integer exponents are
+                // exact.
+                const std::string n = tmp_expr(
+                    "call float @aurora.ffloor(float " + x + ")");
+                const std::string t =
+                    tmp_expr("fsub float " + x + ", " + n);
+                std::string poly = flit(0.00133335581f);
+                for (float c : {0.00961812911f, 0.05550410866f,
+                                0.24022650696f, 0.69314718056f}) {
+                    const std::string prod =
+                        tmp_expr("fmul float " + t + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+                }
+                {
+                    const std::string prod =
+                        tmp_expr("fmul float " + t + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(1.0f) + ", " +
+                                    prod);
+                }
+                const std::string nc = tmp_expr(
+                    "call float @aurora.fmin(float " +
+                    tmp_expr("call float @aurora.fmax(float " + n +
+                             ", float " + flit(-126.0f) + ")") +
+                    ", float " + flit(127.0f) + ")");
+                const std::string ni =
+                    tmp_expr("fptosi float " + nc + " to i32");
+                const std::string bits = tmp_expr(
+                    "shl i32 " + tmp_expr("add i32 " + ni + ", 127") +
+                    ", 23");
+                const std::string pow2n =
+                    tmp_expr("bitcast i32 " + bits + " to float");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fmul float " + poly + ", " + pow2n);
+                return true;
+            }
+            case GlslSqrt:
+                return float_unary("fsqrt");
+            case GlslTrunc:
+                return float_unary("ftrunc");
+            case GlslFloor:
+                return float_unary("ffloor");
+            case GlslCeil:
+                return float_unary("fceil");
+            case GlslFract:
+                return float_unary("ffract");
+            case GlslSSign:
+                if (!need(1)) return false;
+                if (a[0].ty != "i32" && a[0].ty != "i64")
+                    return fail(error, "GLSL.std.450 SSign needs a 32/64-bit "
+                                       "integer operand");
+                {
+                    const std::string ty = a[0].ty;
+                    const std::string neg = tmp_expr(
+                        "icmp slt " + ty + " " + a[0].text + ", 0");
+                    const std::string pos = tmp_expr(
+                        "icmp sgt " + ty + " " + a[0].text + ", 0");
+                    const std::string nz = tmp_expr(
+                        "select i1 " + neg + ", " + ty + " -1, " + ty +
+                        " 0");
+                    out->ty = ty;
+                    out->uniform = a[0].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + pos + ", " + ty + " 1, " + ty + " " +
+                        nz);
+                    return true;
+                }
+            case GlslSAbs:
+                if (!need(1)) return false;
+                if (a[0].ty == "i64") {
+                    const std::string neg =
+                        tmp_expr("sub i64 0, " + a[0].text);
+                    const std::string lt =
+                        tmp_expr("icmp slt i64 " + a[0].text + ", 0");
+                    out->ty = "i64";
+                    out->uniform = a[0].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + lt + ", i64 " + neg + ", i64 " +
+                        a[0].text);
+                    return true;
+                }
+                if (a[0].ty != "i32")
+                    return fail(error, "GLSL.std.450 SAbs needs a 32/64-bit "
+                                       "integer operand");
+                out->ty = "i32";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("call i32 @aurora.iabs(i32 " +
+                                     a[0].text + ")");
+                return true;
+            case GlslFMin:
+                return float_binary("fmin");
+            case GlslFMax:
+                return float_binary("fmax");
+            case GlslSMin:
+                return int_binary("imin");
+            case GlslSMax:
+                return int_binary("imax");
+            case GlslUMin:
+                return int_binary("umin");
+            case GlslUMax:
+                return int_binary("umax");
+            case GlslFClamp: {
+                if (!need(3)) return false;
+                const bool half_clamp = half_result && a[0].ty == "i16" &&
+                                        a[1].ty == "i16" && a[2].ty == "i16";
+                for (const Emitted& e : a)
+                    if (e.ty != "float" && !half_clamp)
+                        return fail(error, "GLSL.std.450 FClamp needs "
+                                           "32-bit float operands");
+                auto to_f32 = [&](const Emitted& e) {
+                    return half_clamp ? f16_to_f32_value(e.text) : e.text;
+                };
+                const std::string lo = tmp_expr(
+                    "call float @aurora.fmax(float " + to_f32(a[0]) +
+                    ", float " + to_f32(a[1]) + ")");
+                const std::string r = tmp_expr(
+                    "call float @aurora.fmin(float " + lo + ", float " +
+                    to_f32(a[2]) + ")");
+                out->ty = half_clamp ? "i16" : "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = half_clamp ? f32_to_f16_value(r) : r;
+                return true;
+            }
+            case GlslSClamp:
+            case GlslUClamp: {
+                if (!need(3)) return false;
+                if (a[0].ty == "i64" || a[1].ty == "i64" || a[2].ty == "i64") {
+                    for (const Emitted& e : a)
+                        if (e.ty != "i64")
+                            return fail(error, "GLSL.std.450 i64 clamp needs "
+                                               "matching 64-bit integer "
+                                               "operands");
+                    const bool sign = op == GlslSClamp;
+                    const std::string hi_pred = tmp_expr(
+                        std::string("icmp ") + (sign ? "sgt" : "ugt") +
+                        " i64 " + a[0].text + ", " + a[1].text);
+                    const std::string lo = tmp_expr(
+                        "select i1 " + hi_pred + ", i64 " + a[0].text +
+                        ", i64 " + a[1].text);
+                    const std::string lo_pred = tmp_expr(
+                        std::string("icmp ") + (sign ? "slt" : "ult") +
+                        " i64 " + lo + ", " + a[2].text);
+                    out->ty = "i64";
+                    out->uniform =
+                        a[0].uniform && a[1].uniform && a[2].uniform;
+                    out->text = tmp_expr(
+                        "select i1 " + lo_pred + ", i64 " + lo + ", i64 " +
+                        a[2].text);
+                    return true;
+                }
+                for (const Emitted& e : a)
+                    if (e.ty != "i32")
+                        return fail(error, "GLSL.std.450 integer clamp needs "
+                                           "32-bit integer operands");
+                const bool sign = op == GlslSClamp;
+                const std::string lo = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imax" : "umax") + "(i32 " + a[0].text +
+                    ", i32 " + a[1].text + ")");
+                out->ty = "i32";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imin" : "umin") + "(i32 " + lo + ", i32 " +
+                    a[2].text + ")");
+                return true;
+            }
+            case GlslFindILsb:
+            case GlslFindSMsb:
+            case GlslFindUMsb:
+                return find_bit(op);
+            default:
+                return fail(error, "GLSL.std.450 instruction " +
+                                       std::to_string(op) +
+                                       " is not supported by the Aurora "
+                                       "shader front-end");
+        }
+    }
+
+    bool Frontend::glsl_ext_inst(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 5)
+            return fail(error, "malformed OpExtInst");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t set_id = ins.args[2];
+        const uint32_t op = ins.args[3];
+        auto sit = ext_imports_.find(set_id);
+        if (sit == ext_imports_.end() || sit->second != "GLSL.std.450")
+            return fail(error, "OpExtInst references an unknown "
+                               "extended-instruction set");
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "OpExtInst has an unknown result type");
+        std::vector<Emitted> args;
+        for (size_t k = 4; k < ins.args.size(); ++k) {
+            Emitted e;
+            if (!operand(ins.args[k], &e, error)) return false;
+            args.push_back(std::move(e));
+        }
+        if (op == GlslLength || op == GlslDistance || op == GlslCross ||
+            op == GlslNormalize || op == GlslFaceForward ||
+            op == GlslReflect || op == GlslRefract ||
+            op == GlslDeterminant || op == GlslMatrixInverse)
+            return glsl_vector_op(op, result_type, args, result_id, error);
+        if (op == GlslPackSnorm4x8 || op == GlslPackUnorm4x8 ||
+            op == GlslPackSnorm2x16 || op == GlslPackUnorm2x16 ||
+            op == GlslPackHalf2x16 || op == GlslUnpackSnorm2x16 ||
+            op == GlslUnpackUnorm2x16 || op == GlslUnpackHalf2x16 ||
+            op == GlslUnpackSnorm4x8 || op == GlslUnpackUnorm4x8)
+            return glsl_pack_unpack(op, result_type, args, result_id, error);
+        if (rt->kind == Type::Vector) {
+            Emitted out;
+            out.ty = llvm_scalar(*type_of(rt->elem));
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                std::vector<Emitted> comps;
+                for (const Emitted& e : args) {
+                    if (!e.is_vector())
+                        return fail(error,
+                                    "GLSL.std.450 vector/scalar width mismatch");
+                    if (e.count() != rt->count)
+                        return fail(error,
+                                    "GLSL.std.450 vector width mismatch");
+                    comps.push_back(e.comp(c));
+                }
+                Emitted ce;
+                if (!glsl_scalar(op, rt->elem, comps, &ce, error))
+                    return false;
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        Emitted out;
+        if (!glsl_scalar(op, result_type, args, &out, error)) return false;
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool Frontend::lower_switch(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 2 || (ins.args.size() % 2) != 0)
+            return fail(error, "malformed OpSwitch");
+        Emitted sel;
+        if (!operand(ins.args[0], &sel, error)) return false;
+        if (sel.is_vector() || (sel.ty != "i32" && sel.ty != "i64"))
+            return fail(error, "OpSwitch selector must be a 32-bit integer");
+        if (sel.ty != "i32")
+            return fail(error, "OpSwitch on 64-bit selectors is not supported");
+        if (sel.text.empty())
+            return fail(error, "OpSwitch selector has no value");
+        const uint32_t id = switch_counter_++;
+        std::string default_lbl = "%bb" + std::to_string(ins.args[1]);
+        const size_t cases = (ins.args.size() - 2) / 2;
+        emit_line("br label %sw" + std::to_string(id) + "_0");
+        for (size_t k = 0; k < cases + 1; ++k) {
+            std::string b = "sw" + std::to_string(id) + "_" +
+                            std::to_string(k) + ":\n";
+            if (k == cases) {
+                b += "  br label " + default_lbl + "\n";
+                switch_blocks_.push_back(b);
+                break;
+            }
+            const std::string lit = std::to_string(
+                static_cast<int32_t>(ins.args[2 + 2 * k]));
+            const std::string cmp = "%swc" + std::to_string(id) + "_" +
+                                    std::to_string(k);
+            b += "  " + cmp + " = icmp eq i32 " + sel.text + ", " + lit +
+                 "\n";
+            b += "  br i1 " + cmp + ", label %bb" +
+                 std::to_string(ins.args[3 + 2 * k]) + ", label %sw" +
+                 std::to_string(id) + "_" + std::to_string(k + 1) + "\n";
+            switch_blocks_.push_back(b);
+        }
+        return true;
+    }
+
+    // ----- G6.2d fragment derivatives --------------------------------------
+    // OpDPdx/OpDPdy/OpFwidth (and the Fine/Coarse forms) read the ddx/ddy
+    // staging words the rasterizer writes for each interpolated varying. The
+    // operand must be a direct fragment-input value (a load, possibly of a
+    // vector component); anything else fails loudly instead of silently
+    // producing a fabricated gradient. Flat inputs are rejected because this
+    // increment has no interpolated gradient for them.
+    bool Frontend::derivative_load(uint32_t loc, uint32_t comp, bool ddy, Emitted* out,
+                         std::string* error) {
+        if (!graphics_ || exec_model_ != ExecutionModelFragment)
+            return fail(error,
+                        "dFdx/dFdy/fwidth are only valid in a fragment "
+                        "shader");
+        if (flat_input_locations_.count(loc))
+            return fail(error,
+                        "dFdx/dFdy/fwidth of flat-qualified fragment input "
+                        "location " +
+                            std::to_string(loc) +
+                            " is not supported (flat inputs have no "
+                            "interpolated gradient)");
+        // G6.5i: centroid-qualified inputs carry a derivative of their
+        // unqualified interpolation plane, so they are accepted here.
+        derivative_locations_.insert(loc);
+        if (comp > 3)
+            return fail(error, "derivative component is outside the vec4");
+        const uint32_t off =
+            deriv_base_ + 32u * loc + (ddy ? 16u : 0u) + 4u * comp;
+        const std::string sp = tmp_expr(
+            "call ptr @aurora.stage_in(i32 " + std::to_string(off) + ")");
+        Emitted e;
+        e.ty = "float";
+        e.uniform = false;
+        e.text = tmp_expr("load float, ptr " + sp + ", align 4");
+        *out = e;
+        return true;
+    }
+
+    bool Frontend::derivative_insn(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3) return fail(error, "malformed derivative");
+        if (!graphics_ || exec_model_ != ExecutionModelFragment)
+            return fail(error,
+                        "dFdx/dFdy/fwidth are only valid in a fragment "
+                        "shader");
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt) return fail(error, "derivative has an unknown result type");
+        Emitted a;
+        if (!operand(ins.args[2], &a, error)) return false;
+        const bool fwidth = ins.op == OpFwidth || ins.op == OpFwidthFine ||
+                            ins.op == OpFwidthCoarse;
+        const bool ddy = ins.op == OpDPdy || ins.op == OpDPdyFine ||
+                         ins.op == OpDPdyCoarse;
+        auto scalar = [&](const Emitted& c, Emitted* out) -> bool {
+            if (c.ty == "i16")
+                return fail(error,
+                            "dFdx/dFdy/fwidth of 16-bit fragment inputs is "
+                            "not supported by the bounded "
+                            "StorageInputOutput16 subset");
+            if (c.ty != "float")
+                return fail(error,
+                            "dFdx/dFdy/fwidth operands must be 32-bit floats");
+            if (c.deriv_uses_flat)
+                return fail(error,
+                            "dFdx/dFdy/fwidth of a flat-qualified fragment "
+                            "input is not supported (flat inputs have no "
+                            "interpolated gradient)");
+            std::string gx, gy;
+            if (!fwidth) {
+                const bool ok = value_derivative(c, ddy, &gx, error);
+                if (!ok) {
+                    if (error->empty())
+                        return fail(error,
+                                    "dFdx/dFdy/fwidth of an expression that is "
+                                    "not a direct fragment input (or a linear "
+                                    "expression of one) is not supported by "
+                                    "the Aurora front-end");
+                    return false;
+                }
+                out->ty = "float";
+                out->uniform = false;
+                out->text = gx;
+                return true;
+            }
+            if (!value_derivative(c, false, &gx, error) ||
+                !value_derivative(c, true, &gy, error)) {
+                if (error->empty())
+                    return fail(error,
+                                "fwidth of an expression with no known "
+                                "fragment-input gradient is not supported by "
+                                "the Aurora front-end");
+                return false;
+            }
+            out->ty = "float";
+            out->uniform = false;
+            const std::string absx =
+                tmp_expr("call float @aurora.fabs(float " + gx + ")");
+            const std::string absy =
+                tmp_expr("call float @aurora.fabs(float " + gy + ")");
+            out->text = tmp_expr("fadd float " + absx + ", " + absy);
+            return true;
+        };
+        if (rt->kind == Type::Vector) {
+            if (!a.is_vector() || a.count() != rt->count)
+                return fail(error, "derivative vector width mismatch");
+            Emitted out;
+            out.ty = llvm_scalar(*type_of(rt->elem));
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                Emitted ce;
+                if (!scalar(a.comp(c), &ce)) return false;
+                out.comps.push_back(ce);
+            }
+            values_[ins.args[1]] = out;
+            return true;
+        }
+        Emitted out;
+        if (!scalar(a, &out)) return false;
+        values_[ins.args[1]] = out;
+        return true;
+    }
+
+    // ----- pointer comparisons / differences ------------------------------
+    bool Frontend::pointer_compare(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed pointer comparison/difference");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "pointer operation has unknown result type");
+        std::string a, b;
+        Ptr pa, pb;
+        if (!pointer_operand_i64(ins.args[2], &a, &pa, error) ||
+            !pointer_operand_i64(ins.args[3], &b, &pb, error))
+            return false;
+        if (ins.op == 401 || ins.op == 402) {
+            if (rt->kind != Type::Bool)
+                return fail(error,
+                            "OpPtrEqual/OpPtrNotEqual result must be bool");
+            const char* pred = ins.op == 401 ? "eq" : "ne";
+            Emitted e;
+            e.ty = "i1";
+            e.uniform = false;
+            e.text = tmp_expr("icmp " + std::string(pred) + " i64 " + a +
+                              ", " + b);
+            values_[result_id] = e;
+            return true;
+        }
+        // OpPtrDiff: element-granularity signed difference, independent of
+        // the signedness of the result type (SPIR-V 1.4 OpPtrDiff: the result
+        // is the low N bits of the signed element count).
+        if (rt->kind != Type::Int || (rt->width != 32 && rt->width != 64))
+            return fail(error,
+                        "OpPtrDiff result must be a 32/64-bit integer");
+        const uint32_t size = size_bytes(pa.cur_type);
+        if (size == 0)
+            return fail(error,
+                        "OpPtrDiff pointee type has unknown size");
+        std::string val = tmp_expr("sub i64 " + a + ", " + b);
+        if (size > 1)
+            val = tmp_expr("sdiv i64 " + val + ", " +
+                           std::to_string(size));
+        Emitted e;
+        e.ty = rt->width == 64 ? "i64" : "i32";
+        if (rt->width == 32)
+            val = tmp_expr("trunc i64 " + val + " to i32");
+        e.text = val;
+        e.uniform = false;
+        values_[result_id] = e;
+        return true;
+    }
+
+    // ----- instruction dispatch -------------------------------------------
+    // Demoted helper invocations must not have memory side effects (stores,
+    // atomics and image writes).  Wrap only the externally visible effects;
+    // private/function locals and stage output staging remain available so
+    // control flow and the ROP discard-status word keep working.
+    bool Frontend::guarded_store(const Insn& ins, std::string* error) {
+        bool side_effect = false;
+        if (may_demote_ && !ins.args.empty()) {
+            auto pit = ptrs_.find(ins.args[0]);
+            if (pit != ptrs_.end()) {
+                const Ptr::Space sp = pit->second.space;
+                side_effect = sp == Ptr::Space::Storage ||
+                              sp == Ptr::Space::Physical ||
+                              sp == Ptr::Space::Shared;
+            }
+        }
+        if (!side_effect) return store(ins, error);
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        (void)dblk;
+        if (!store(ins, error)) return false;
+        helper_guard_end(skip, merge);
+        return true;
+    }
+    bool Frontend::guarded_image_write(const Insn& ins, std::string* error) {
+        if (!may_demote_) return image_write_storage(ins, error);
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        (void)dblk;
+        if (!image_write_storage(ins, error)) return false;
+        helper_guard_end(skip, merge);
+        return true;
+    }
+    bool Frontend::guarded_atomic(const Insn& ins, bool via_extra, std::string* error) {
+        if (!may_demote_ || ins.op == OpAtomicLoad) {
+            return via_extra ? atomic_extra(ins, error)
+                             : atomic(ins, error);
+        }
+        const bool has_result =
+            ins.op != OpAtomicStore && ins.op != OpAtomicFlagClear;
+        std::string skip, dblk, merge;
+        helper_guard_begin(&skip, &dblk, &merge);
+        if (!(via_extra ? atomic_extra(ins, error) : atomic(ins, error)))
+            return false;
+        if (!has_result) {
+            helper_guard_end(skip, merge);
+            return true;
+        }
+        if (ins.args.size() < 2)
+            return fail(error, "guarded atomic has no result id");
+        auto vit = values_.find(ins.args[1]);
+        if (vit == values_.end())
+            return fail(error, "guarded atomic did not produce its result");
+        const std::string ty = vit->second.ty;
+        const std::string old = vit->second.text;
+        emit_line("br label %" + merge);
+        os_ << skip << ":\n";
+        emit_line("br label %" + merge);
+        os_ << merge << ":\n";
+        const std::string phi = tmp_expr(
+            "phi " + ty + " [ " + old + ", %" + dblk + " ], [ 0, %" + skip +
+            " ]");
+        vit->second.text = phi;
+        vit->second.uniform = false;
+        vit->second.integer_constant = false;
+        return true;
+    }
+
+    bool Frontend::lower_insn(const Insn& ins, std::string* error) {
+        current_op_ = ins.op;
+        if (produces_result(ins.op) && ins.args.size() >= 2)
+            value_type_ids_[ins.args[1]] = ins.args[0];
+        switch (ins.op) {
+            case OpDPdx:
+            case OpDPdy:
+            case OpFwidth:
+            case OpDPdxFine:
+            case OpDPdyFine:
+            case OpFwidthFine:
+            case OpDPdxCoarse:
+            case OpDPdyCoarse:
+            case OpFwidthCoarse:
+                return derivative_insn(ins, error);
+            case OpVariable:
+                return true;  // prologue
+            case OpConvertUToPtr:
+                return convert_u_to_ptr(ins, error);
+            case OpConvertPtrToU:
+                return convert_ptr_to_u(ins, error);
+            case OpBitcast: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpBitcast");
+                const Type* rt = type_of(ins.args[0]);
+                if (rt && rt->kind == Type::Pointer)
+                    return convert_u_to_ptr(ins, error);
+                if (ptrs_.count(ins.args[2]))
+                    return convert_ptr_to_u(ins, error);
+                return convert(ins, error);
+            }
+            case OpLoad: return load(ins, error);
+            case OpStore: return guarded_store(ins, error);
+            case OpAccessChain:
+            case OpInBoundsAccessChain: return access_chain(ins, error, false);
+            case OpArrayLength: return array_length(ins, error);
+            case OpPtrAccessChain:
+            case OpInBoundsPtrAccessChain:
+                return access_chain(ins, error, true);
+            case OpPtrEqual:
+            case OpPtrNotEqual:
+            case OpPtrDiff:
+                return pointer_compare(ins, error);
+            case OpCopyLogical: {
+                if (ins.args.size() != 3)
+                    return fail(error, "malformed OpCopyLogical");
+                if (env_.version() < kSpirvVersion14)
+                    return fail(error,
+                                "OpCopyLogical requires SPIR-V 1.4 or later");
+                const Type* crt = type_of(ins.args[0]);
+                if (!crt)
+                    return fail(error,
+                                "OpCopyLogical result type is unknown (id " +
+                                    std::to_string(ins.args[0]) + ")");
+                if (crt->kind == Type::Pointer)
+                    return fail(error,
+                                "OpCopyLogical does not support pointer "
+                                "results");
+                auto ocit = constants_.find(ins.args[2]);
+                if (ocit != constants_.end()) {
+                    const Type* ot = type_of(ocit->second.type);
+                    if (!types_logically_match(crt, ot))
+                        return fail(error,
+                                    "OpCopyLogical result type does not "
+                                    "logically match its operand type");
+                }
+                Emitted v;
+                if (!operand(ins.args[2], &v, error)) return false;
+                if (!emitted_matches_type(v, crt))
+                    return fail(error,
+                                "OpCopyLogical result type does not logically "
+                                "match its operand type");
+                values_[ins.args[1]] = v;
+                return true;
+            }
+            case OpCopyObject: {
+                if (ins.args.size() < 3) return fail(error, "malformed copy");
+                const Type* crt = type_of(ins.args[0]);
+                if (crt && crt->kind == Type::Pointer) {
+                    if (!validate_pointer_value_type(
+                            ins.args[0], "OpCopyObject pointer", error))
+                        return false;
+                    const uint32_t src = ins.args[2];
+                    Ptr np;
+                    if (pointer_constant_null(src)) {
+                        if (crt->width == StorageStorageBuffer) {
+                            if (!pointer_from_components(
+                                    ins.args[0], "0",
+                                    opts_.robust_buffer_access ? "0" : "",
+                                    opts_.robust_buffer_access ? "0" : "",
+                                    "", &np, error))
+                                return false;
+                        } else if (crt->width == StorageWorkgroup) {
+                            if (!pointer_from_components(ins.args[0], "", "",
+                                                         "", "0", &np, error))
+                                return false;
+                        } else {
+                            if (!pointer_from_components(ins.args[0], "0", "",
+                                                         "", "", &np, error))
+                                return false;
+                        }
+                    } else {
+                        auto spit = ptrs_.find(src);
+                        if (spit == ptrs_.end())
+                            return fail(error,
+                                        "pointer OpCopyObject operand has no "
+                                        "pointer definition");
+                        np = spit->second;
+                        if (!np.pointer_value_ready) {
+                            Ptr sp = np;
+                            if (!materialize_pointer_value(src, &sp, error))
+                                return false;
+                            ptrs_[src] = sp;
+                            np = sp;
+                        }
+                        if (crt->width == StorageStorageBuffer ||
+                            crt->width == StorageWorkgroup)
+                            np.variable_pointer = true;
+                        np.cur_type = crt->elem;
+                    }
+                    auto oit = ptr_origin_.find(ins.args[1]);
+                    np.origin_var = oit == ptr_origin_.end() ? 0u : oit->second;
+                    ptrs_[ins.args[1]] = np;
+                    auto vit = values_.find(src);
+                    if (vit != values_.end())
+                        values_[ins.args[1]] = vit->second;
+                    return true;
+                }
+                Emitted v;
+                if (!operand(ins.args[2], &v, error)) return false;
+                values_[ins.args[1]] = v;
+                return true;
+            }
+            case OpIAdd:
+            case OpISub:
+            case OpIMul:
+            case OpFAdd:
+            case OpFSub:
+            case OpFMul:
+            case OpFDiv:
+            case OpUDiv:
+            case OpSDiv:
+            case OpUMod:
+            case OpSRem:
+            case OpSMod:
+            case OpFRem:
+            case OpFMod:
+            case OpShiftLeftLogical:
+            case OpShiftRightLogical:
+            case OpShiftRightArithmetic:
+            case OpBitwiseAnd:
+            case OpBitwiseOr:
+            case OpBitwiseXor:
+                return binary(ins, error);
+            case OpAll:
+            case OpAny: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpAll/OpAny");
+                Emitted v;
+                if (!operand(ins.args[2], &v, error)) return false;
+                if (!v.is_vector())
+                    return fail(error, "OpAll/OpAny requires a bool vector");
+                const char* lop = ins.op == OpAll ? "and" : "or";
+                std::string acc = v.comp(0).text;
+                for (uint32_t c = 1; c < v.count(); ++c)
+                    acc = tmp_expr(std::string(lop) + " i1 " + acc + ", " +
+                                   v.comp(c).text);
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = v.uniform;
+                e.text = acc;
+                values_[ins.args[1]] = e;
+                return true;
+            }
+            case OpLogicalAnd:
+            case OpLogicalOr:
+            case OpLogicalEqual:
+            case OpLogicalNotEqual: {
+                if (ins.args.size() < 4)
+                    return fail(error, "malformed logical binary op");
+                Emitted a, b;
+                if (!operand(ins.args[2], &a, error) ||
+                    !operand(ins.args[3], &b, error))
+                    return false;
+                auto emit_bool_bin = [&](const Emitted& ca, const Emitted& cb,
+                                         Emitted* out) -> bool {
+                    std::string expr;
+                    if (ins.op == OpLogicalAnd)
+                        expr = "and i1 " + ca.text + ", " + cb.text;
+                    else if (ins.op == OpLogicalOr)
+                        expr = "or i1 " + ca.text + ", " + cb.text;
+                    else
+                        expr = std::string("icmp ") +
+                               (ins.op == OpLogicalEqual ? "eq" : "ne") +
+                               " i1 " + ca.text + ", " + cb.text;
+                    out->ty = "i1";
+                    out->uniform = ca.uniform && cb.uniform;
+                    out->text = tmp_expr(expr);
+                    return true;
+                };
+                Emitted out;
+                if (a.is_vector() || b.is_vector()) {
+                    if (!a.is_vector() || !b.is_vector() ||
+                        a.count() != b.count())
+                        return fail(error,
+                                    "logical vector operands need equal size");
+                    out.ty = "i1";
+                    out.uniform = a.uniform && b.uniform;
+                    for (uint32_t c = 0; c < a.count(); ++c) {
+                        Emitted ce;
+                        if (!emit_bool_bin(a.comp(c), b.comp(c), &ce))
+                            return false;
+                        out.comps.push_back(ce);
+                        out.uniform = out.uniform && ce.uniform;
+                    }
+                } else if (!emit_bool_bin(a, b, &out)) {
+                    return false;
+                }
+                values_[ins.args[1]] = out;
+                return true;
+            }
+            case OpBitFieldInsert:
+            case OpBitFieldSExtract:
+            case OpBitFieldUExtract:
+                return bitfield_insn(ins, error);
+            case OpBitReverse:
+            case OpBitCount:
+                return bit_ops(ins, error);
+            case OpIAddCarry:
+            case OpISubBorrow:
+            case OpUMulExtended:
+            case OpSMulExtended:
+                return extended_arith(ins, error);
+            case OpNot: {
+                Emitted a;
+                if (!operand(ins.args[2], &a, error)) return false;
+                const Type* rt = type_of(ins.args[0]);
+                Emitted e;
+                e.uniform = a.uniform;
+                if (a.ty == "i64") {
+                    e.ty = "i64";
+                    e.text = tmp_expr("xor i64 " + a.text + ", -1");
+                } else {
+                    e.ty = "i32";
+                    std::string raw =
+                        tmp_expr("xor i32 " + a.text + ", 4294967295");
+                    if (rt && rt->kind == Type::Int && rt->width < 32) {
+                        const std::string tr = tmp_expr(
+                            "trunc i32 " + raw + " to i" +
+                            std::to_string(rt->width));
+                        raw = tmp_expr(
+                            (rt->is_signed ? "sext i" : "zext i") +
+                            std::to_string(rt->width) + " " + tr +
+                            " to i32");
+                    }
+                    e.text = raw;
+                }
+                values_[ins.args[1]] = e;
+                return true;
+            }
+            case OpLogicalNot: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpLogicalNot");
+                Emitted a;
+                if (!operand(ins.args[2], &a, error)) return false;
+                if (a.is_vector()) {
+                    Emitted out;
+                    out.ty = "i1";
+                    out.uniform = a.uniform;
+                    for (uint32_t c = 0; c < a.count(); ++c) {
+                        Emitted ce;
+                        ce.ty = "i1";
+                        ce.uniform = a.comp(c).uniform;
+                        ce.text = tmp_expr("xor i1 " + a.comp(c).text +
+                                           ", true");
+                        out.comps.push_back(ce);
+                    }
+                    values_[ins.args[1]] = out;
+                    return true;
+                }
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = a.uniform;
+                e.text = tmp_expr("xor i1 " + a.text + ", true");
+                values_[ins.args[1]] = e;
+                return true;
+            }
+            case OpIsNan:
+            case OpIsInf:
+            case OpIsFinite:
+            case OpIsNormal:
+            case OpSignBitSet:
+                return float_class_insn(ins, error);
+            case OpIEqual:
+            case OpINotEqual:
+            case OpUGreaterThan:
+            case OpSGreaterThan:
+            case OpUGreaterThanEqual:
+            case OpSGreaterThanEqual:
+            case OpULessThan:
+            case OpSLessThan:
+            case OpULessThanEqual:
+            case OpSLessThanEqual:
+            case OpFOrdEqual:
+            case OpFUnordEqual:
+            case OpFOrdNotEqual:
+            case OpFUnordNotEqual:
+            case OpFOrdLessThan:
+            case OpFUnordLessThan:
+            case OpFOrdGreaterThan:
+            case OpFUnordGreaterThan:
+            case OpFOrdLessThanEqual:
+            case OpFUnordLessThanEqual:
+            case OpFOrdGreaterThanEqual:
+            case OpFUnordGreaterThanEqual:
+                return comparison(ins, error);
+            case OpSelect:
+                return select(ins, error);
+            case OpConvertFToU:
+            case OpConvertFToS:
+            case OpConvertSToF:
+            case OpConvertUToF:
+            case OpSNegate:
+            case OpFNegate:
+            case OpFConvert:
+            case OpSConvert:
+            case OpUConvert:
+                return convert(ins, error);
+            case OpCompositeConstruct:
+                return composite_construct(ins, error);
+            case OpCompositeExtract:
+                return composite_extract(ins, error);
+            case OpVectorShuffle:
+                return vector_shuffle(ins, error);
+            case OpVectorExtractDynamic:
+            case OpVectorInsertDynamic:
+                return vector_dynamic_index(ins, error);
+            case OpTranspose:
+            case OpOuterProduct:
+            case OpMatrixTimesScalar:
+            case OpMatrixTimesVector:
+            case OpVectorTimesMatrix:
+            case OpMatrixTimesMatrix:
+                return matrix_math(ins, error);
+            case OpDot:
+                return dot_product(ins, error);
+            case OpFunctionCall:
+                return function_call(ins, error);
+            case OpSDot:
+                return dot(ins, true, true, false, false, error);
+            case OpUDot:
+                return dot(ins, false, false, false, false, error);
+            case OpSUDot:
+                return dot(ins, true, false, false, false, error);
+            case OpSDotAccSat:
+                return dot(ins, true, true, true, true, error);
+            case OpUDotAccSat:
+                return dot(ins, false, false, true, true, error);
+            case OpSUDotAccSat:
+                return dot(ins, true, false, true, true, error);
+            case OpCooperativeMatrixLoadKHR:
+                return coop_load(ins, error);
+            case OpCooperativeMatrixStoreKHR:
+                return coop_store(ins, error);
+            case OpCooperativeMatrixMulAddKHR:
+                return coop_muladd(ins, error);
+            case OpCooperativeMatrixLengthKHR:
+                return coop_length(ins, error);
+            case OpImageSampleImplicitLod:
+                return image_sample(ins, false, error);
+            case OpImageSampleExplicitLod:
+                return image_sample(ins, true, error);
+            case OpImageSampleDrefImplicitLod:
+                return image_sample_dref(ins, false, error);
+            case OpImageSampleDrefExplicitLod:
+                return image_sample_dref(ins, true, error);
+            case OpImageFetch:
+                return image_fetch(ins, error);
+            case OpImage:
+                return image_extract(ins, error);
+            case OpImageRead:
+                return image_read_storage(ins, error);
+            case OpImageWrite:
+                return guarded_image_write(ins, error);
+            case OpImageQuerySize:
+                return image_query_size_storage(ins, error);
+            case OpImageTexelPointer:
+                return image_texel_pointer(ins, error);
+            case OpImageQuerySizeLod:
+                return image_query_sampled(ins, false, error);
+            case OpImageQueryLevels:
+                return image_query_sampled(ins, true, error);
+            case OpImageQuerySamples:
+                return fail(error,
+                            "OpImageQuerySamples is not supported (all "
+                            "bounded sampled images are single-sampled)");
+            case OpVectorTimesScalar:
+                return vector_times_scalar(ins, error);
+            case OpExtInst:
+                return glsl_ext_inst(ins, error);
+            case OpSampledImage:
+                return fail(error,
+                            "separate image/sampler objects are not supported; "
+                            "declare a combined `sampler2D`");
+            case OpGroupNonUniformElect:
+            case OpGroupNonUniformAll:
+            case OpGroupNonUniformAny:
+            case OpGroupNonUniformAllEqual:
+            case OpGroupNonUniformBroadcast:
+            case OpGroupNonUniformBroadcastFirst:
+            case OpGroupNonUniformBallot:
+            case OpGroupNonUniformInverseBallot:
+            case OpGroupNonUniformBallotBitExtract:
+            case OpGroupNonUniformBallotBitCount:
+            case OpGroupNonUniformBallotFindLSB:
+            case OpGroupNonUniformBallotFindMSB:
+            case OpGroupNonUniformShuffle:
+            case OpGroupNonUniformShuffleXor:
+            case OpGroupNonUniformShuffleUp:
+            case OpGroupNonUniformShuffleDown:
+            case OpGroupNonUniformIAdd:
+            case OpGroupNonUniformFAdd:
+            case OpGroupNonUniformIMul:
+            case OpGroupNonUniformFMul:
+            case OpGroupNonUniformSMin:
+            case OpGroupNonUniformUMin:
+            case OpGroupNonUniformFMin:
+            case OpGroupNonUniformSMax:
+            case OpGroupNonUniformUMax:
+            case OpGroupNonUniformFMax:
+            case OpGroupNonUniformBitwiseAnd:
+            case OpGroupNonUniformBitwiseOr:
+            case OpGroupNonUniformBitwiseXor:
+            case OpGroupNonUniformLogicalAnd:
+            case OpGroupNonUniformLogicalOr:
+            case OpGroupNonUniformLogicalXor:
+            case OpGroupNonUniformQuadBroadcast:
+            case OpGroupNonUniformQuadSwap:
+                return subgroup_insn(ins, error);
+            case OpControlBarrier:
+            case OpMemoryBarrier:
+                return barrier_insn(ins, error);
+            case OpAtomicExchange:
+            case OpAtomicCompareExchange:
+            case OpAtomicIAdd:
+            case OpAtomicISub:
+            case OpAtomicSMin:
+            case OpAtomicUMin:
+            case OpAtomicSMax:
+            case OpAtomicUMax:
+            case OpAtomicAnd:
+            case OpAtomicOr:
+            case OpAtomicXor:
+                return guarded_atomic(ins, false, error);
+            case OpAtomicLoad:
+            case OpAtomicStore:
+            case OpAtomicCompareExchangeWeak:
+            case OpAtomicIIncrement:
+            case OpAtomicIDecrement:
+            case OpAtomicFlagTestAndSet:
+            case OpAtomicFlagClear:
+                return guarded_atomic(ins, true, error);
+            case OpPhi: {
+                if (ins.args.size() < 3 || (ins.args.size() - 2) % 2 != 0)
+                    return fail(error, "malformed OpPhi");
+                const uint32_t result_type = ins.args[0];
+                const uint32_t result_id = ins.args[1];
+                const Type* t = type_of(result_type);
+                if (!t) return fail(error, "OpPhi has an unknown type");
+                if (t->kind == Type::Vector)
+                    return fail(error, "vector OpPhi is not supported");
+                if (t->kind == Type::Pointer &&
+                    t->width != StoragePhysicalStorageBuffer) {
+                    if (!validate_pointer_value_type(result_type,
+                                                     "OpPhi pointer", error))
+                        return false;
+                    const uint32_t sc = t->width;
+                    std::vector<std::string> suffixes;
+                    std::vector<std::string> tys;
+                    uint32_t phi_origin = 0;
+                    {
+                        auto oit = ptr_origin_.find(result_id);
+                        if (oit != ptr_origin_.end()) phi_origin = oit->second;
+                    }
+                    const bool shared_window =
+                        sc == StorageStorageBuffer &&
+                        opts_.robust_buffer_access && phi_origin != 0;
+                    if (sc == StorageStorageBuffer) {
+                        suffixes.push_back("addr");
+                        tys.push_back("i64");
+                        if (opts_.robust_buffer_access && !shared_window) {
+                            suffixes.push_back("base");
+                            tys.push_back("i64");
+                            suffixes.push_back("end");
+                            tys.push_back("i64");
+                        }
+                    } else if (sc == StorageWorkgroup) {
+                        suffixes.push_back("wg");
+                        tys.push_back("i32");
+                    } else {
+                        return fail(error,
+                                    "pointer OpPhi has unsupported storage "
+                                    "class " + std::to_string(sc));
+                    }
+                    const size_t ncomp = suffixes.size();
+                    std::vector<std::string> lines(ncomp);
+                    for (size_t ci = 0; ci < ncomp; ++ci) {
+                        lines[ci] = pointer_component_name(result_id,
+                                                           suffixes[ci].c_str()) +
+                                    " = phi " + tys[ci];
+                    }
+                    for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                        const uint32_t operand_id = ins.args[k];
+                        std::vector<std::string> vals(ncomp);
+                        if (pointer_constant_null(operand_id)) {
+                            for (size_t ci = 0; ci < ncomp; ++ci)
+                                vals[ci] = "0";
+                        } else {
+                            auto pit = ptrs_.find(operand_id);
+                            if (pit != ptrs_.end()) {
+                                Ptr op = pit->second;
+                                if (shared_window) {
+                                    if (!materialize_pointer_address(&op,
+                                                                     error))
+                                        return false;
+                                    ptrs_[operand_id] = op;
+                                } else if (!op.pointer_value_ready) {
+                                    if (!materialize_pointer_value(
+                                            operand_id, &op, error))
+                                        return false;
+                                    ptrs_[operand_id] = op;
+                                }
+                                if (sc == StorageStorageBuffer) {
+                                    if (op.space != Ptr::Space::Storage ||
+                                        op.storage != StorageStorageBuffer)
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "value has a mismatched "
+                                                    "storage class");
+                                    if (shared_window &&
+                                        op.val_addr.empty()) {
+                                        if (!materialize_pointer_address(
+                                                &op, error))
+                                            return false;
+                                        ptrs_[operand_id] = op;
+                                    }
+                                    vals[0] = op.val_addr;
+                                    if (ncomp > 1) {
+                                        vals[1] = op.val_base;
+                                        vals[2] = op.val_end;
+                                    }
+                                    if (vals[0].empty() ||
+                                        (ncomp > 1 &&
+                                         (vals[1].empty() ||
+                                          vals[2].empty())))
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "StorageBuffer value is "
+                                                    "missing canonical "
+                                                    "components");
+                                } else {
+                                    if (op.space != Ptr::Space::Shared)
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "value has a mismatched "
+                                                    "storage class");
+                                    vals[0] = op.val_wg;
+                                    if (vals[0].empty())
+                                        return fail(error,
+                                                    "pointer OpPhi incoming "
+                                                    "Workgroup value has no "
+                                                    "offset");
+                                }
+                            } else if (constants_.count(operand_id) == 0) {
+                                forward_ids_.insert(operand_id);
+                                for (size_t ci = 0; ci < ncomp; ++ci)
+                                    vals[ci] = pointer_component_name(
+                                        operand_id, suffixes[ci].c_str());
+                            } else {
+                                return fail(error,
+                                            "pointer OpPhi constant must be "
+                                            "OpConstantNull or a pointer "
+                                            "value");
+                            }
+                        }
+                        for (size_t ci = 0; ci < ncomp; ++ci) {
+                            lines[ci] += " [ " + vals[ci] + ", %bb" +
+                                         std::to_string(ins.args[k + 1]) +
+                                         " ]";
+                            if (k + 3 < ins.args.size()) lines[ci] += ",";
+                        }
+                    }
+                    for (size_t ci = 0; ci < ncomp; ++ci)
+                        emit_line(lines[ci]);
+                    Ptr np;
+                    np.cur_type = t->elem;
+                    np.pointer_value_ready = true;
+                    np.variable_pointer = true;
+                    np.origin_var = phi_origin;
+                    if (sc == StorageStorageBuffer) {
+                        np.space = Ptr::Space::Storage;
+                        np.storage = StorageStorageBuffer;
+                        np.val_addr = pointer_component_name(result_id, "addr");
+                        if (ncomp > 1) {
+                            np.val_base =
+                                pointer_component_name(result_id, "base");
+                            np.val_end =
+                                pointer_component_name(result_id, "end");
+                        }
+                    } else {
+                        np.space = Ptr::Space::Shared;
+                        np.storage = StorageWorkgroup;
+                        np.val_wg = pointer_component_name(result_id, "wg");
+                    }
+                    ptrs_[result_id] = np;
+                    return true;
+                }
+                if (t->kind == Type::Pointer) {
+                    if (t->width != StoragePhysicalStorageBuffer)
+                        return fail(error,
+                                    "pointer OpPhi is supported only for "
+                                    "PhysicalStorageBuffer pointers");
+                    std::string line = "%v" + std::to_string(result_id) +
+                                       " = phi i64";
+                    for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                        std::string text;
+                        const uint32_t operand_id = ins.args[k];
+                        auto pit = ptrs_.find(operand_id);
+                        if (pit != ptrs_.end()) {
+                            Ptr p = pit->second;
+                            ensure_base(&p);
+                            flush_ptr(&p);
+                            if (p.llvm.empty())
+                                return fail(error,
+                                            "pointer OpPhi incoming value has "
+                                            "no base address");
+                            text = tmp_expr(
+                                "ptrtoint ptr " + p.llvm + " to i64");
+                        } else if (values_.count(operand_id)) {
+                            text = values_[operand_id].text;
+                        } else if (constants_.count(operand_id) == 0) {
+                            forward_ids_.insert(operand_id);
+                            text = "%v" + std::to_string(operand_id);
+                        } else {
+                            Emitted pe;
+                            if (!operand(operand_id, &pe, error))
+                                return false;
+                            if (pe.ty != "i64")
+                                return fail(error,
+                                            "pointer OpPhi constant must be "
+                                            "a 64-bit null/address");
+                            text = pe.text;
+                        }
+                        line += " [ " + text + ", %bb" +
+                                std::to_string(ins.args[k + 1]) + " ]";
+                        if (k + 3 < ins.args.size()) line += ",";
+                    }
+                    emit_line(line);
+                    Emitted e;
+                    e.ty = "i64";
+                    e.text = "%v" + std::to_string(result_id);
+                    values_[result_id] = e;
+                    Ptr np;
+                    np.space = Ptr::Space::Physical;
+                    np.cur_type = t->elem;
+                    np.llvm = tmp_expr(
+                        "inttoptr i64 " + e.text + " to ptr");
+                    ptrs_[result_id] = np;
+                    uses_bda_ = true;
+                    return true;
+                }
+                const std::string ty = promoted_ty(*t);
+                std::string line = "%v" + std::to_string(result_id) +
+                                   " = phi " + ty;
+                for (size_t k = 2; k + 1 < ins.args.size(); k += 2) {
+                    std::string text;
+                    auto vit = values_.find(ins.args[k]);
+                    if (vit != values_.end()) {
+                        text = vit->second.text;
+                    } else if (constants_.count(ins.args[k]) == 0) {
+                        forward_ids_.insert(ins.args[k]);
+                        text = "%v" + std::to_string(ins.args[k]);
+                    } else {
+                        Emitted e;
+                        if (!operand(ins.args[k], &e, error)) return false;
+                        text = e.text;
+                    }
+                    line += " [ " + text + ", %bb" +
+                            std::to_string(ins.args[k + 1]) + " ]";
+                    if (k + 3 < ins.args.size()) line += ",";
+                }
+                Emitted e;
+                e.ty = ty;
+                e.text = "%v" + std::to_string(result_id);
+                values_[result_id] = e;
+                emit_line(line);
+                if (t->kind == Type::Pointer) {
+                    if (t->width != StoragePhysicalStorageBuffer)
+                        return fail(error,
+                                    "pointer OpPhi supports only the "
+                                    "PhysicalStorageBuffer storage class");
+                    Ptr np;
+                    np.space = Ptr::Space::Physical;
+                    np.cur_type = t->elem;
+                    np.llvm = tmp_expr("inttoptr i64 " + e.text +
+                                       " to ptr");
+                    ptrs_[result_id] = np;
+                    uses_bda_ = true;
+                }
+                return true;
+            }
+            case OpSelectionMerge:
+            case OpLoopMerge:
+                return true;
+            case OpBranch: {
+                if (ins.args.empty()) return fail(error, "malformed OpBranch");
+                emit_line("br label %bb" + std::to_string(ins.args[0]));
+                return true;
+            }
+            case OpBranchConditional: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpBranchConditional");
+                Emitted c;
+                if (!operand(ins.args[0], &c, error)) return false;
+                // Uniformity is re-analysed on the optimized LLVM IR; the
+                // AISA backend keeps uniform branches on the fast path and
+                // lowers structured non-uniform branches to BSSY/BSYNC.
+                emit_line("br i1 " + c.text + ", label %bb" +
+                          std::to_string(ins.args[1]) + ", label %bb" +
+                          std::to_string(ins.args[2]));
+                return true;
+            }
+            case OpSwitch:
+                return lower_switch(ins, error);
+            case OpReturn:
+                if (graphics_ && emit_fn_ == entry_fn_)
+                    emit_line("br label %gfx_exit");
+                else
+                    emit_line("ret void");
+                return true;
+            case OpReturnValue: {
+                if (ins.args.empty())
+                    return fail(error, "malformed OpReturnValue");
+                const Function* cur = emit_fn_;
+                if (!cur)
+                    return fail(error, "OpReturnValue outside a function");
+                const Type* rt = type_of(cur->return_type);
+                if (!rt || rt->kind == Type::Void)
+                    return fail(error, "OpReturnValue in a void function");
+                if (rt->kind == Type::Pointer) {
+                    PointerReturnAbi abi;
+                    if (!pointer_return_abi_for(cur->return_type, &abi,
+                                                error))
+                        return false;
+                    std::string addr, base, end, wg;
+                    if (!pointer_value_components(ins.args[0],
+                                                  cur->return_type, &addr,
+                                                  &base, &end, &wg, error))
+                        return false;
+                    if (rt->width == StorageStorageBuffer &&
+                        opts_.robust_buffer_access &&
+                        (base.empty() || end.empty()))
+                        return fail(error,
+                                    "StorageBuffer pointer return is missing "
+                                    "its robust range window");
+                    const std::string packed = pack_pointer_return_value(
+                        abi, addr, base, end, wg, error);
+                    if (packed.empty()) return false;
+                    emit_line("ret " + abi.llvm_type + " " + packed);
+                    return true;
+                }
+                Emitted v;
+                if (!operand(ins.args[0], &v, error)) return false;
+                std::string text;
+                if (!pack_value(rt, v, &text, error)) return false;
+                std::string sig;
+                if (!signature_type(rt, &sig, error)) return false;
+                emit_line("ret " + sig + " " + text);
+                return true;
+            }
+            case OpUnreachable:
+                emit_line("unreachable");
+                return true;
+            case OpKill:
+            case OpTerminateInvocation: {
+                if (!graphics_ || exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                ins.op == OpKill
+                                    ? "OpKill is only valid in a fragment "
+                                      "shader"
+                                    : "OpTerminateInvocation is only valid "
+                                      "in a fragment shader");
+                const std::string ptr =
+                    tmp_expr("call ptr @aurora.stage_out(i32 " +
+                             std::to_string(discard_offset_) + ")");
+                emit_line("store i32 1, ptr " + ptr + ", align 4");
+                emit_line("call void @aurora.discard()");
+                if (graphics_ && emit_fn_ == entry_fn_)
+                    emit_line("br label %gfx_exit");
+                else
+                    emit_line("ret void");
+                return true;
+            }
+            case OpDemoteToHelperInvocation: {
+                if (!graphics_ || exec_model_ != ExecutionModelFragment)
+                    return fail(error, "OpDemoteToHelperInvocation is only "
+                                       "valid in a fragment shader");
+                if (!opts_.shader_demote_to_helper_invocation)
+                    return fail(error,
+                                "OpDemoteToHelperInvocation requires the "
+                                "shaderDemoteToHelperInvocation feature");
+                // Mark the fragment for ROP discard (outputs written by a
+                // demoted invocation are not visible) and latch the helper
+                // state; execution continues so derivatives/group operations
+                // still observe the invocation.
+                const std::string ptr =
+                    tmp_expr("call ptr @aurora.stage_out(i32 " +
+                             std::to_string(discard_offset_) + ")");
+                emit_line("store i32 1, ptr " + ptr + ", align 4");
+                emit_line("store i32 1, ptr " + helper_state_ptr_ +
+                          ", align 4");
+                return true;
+            }
+            case OpIsHelperInvocationEXT: {
+                if (ins.args.size() != 2)
+                    return fail(error,
+                                "malformed OpIsHelperInvocationEXT");
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "OpIsHelperInvocationEXT is only valid in a "
+                                "fragment shader");
+                const Type* rt = type_of(ins.args[0]);
+                if (!rt || rt->kind != Type::Bool)
+                    return fail(error,
+                                "OpIsHelperInvocationEXT result must be bool");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = helper_state_query();
+                values_[ins.args[1]] = e;
+                return true;
+            }
+            case OpNop:
+            case OpUndef:
+            case OpLine:
+            case OpNoLine:
+                return true;
+            default:
+                return fail(error, "SPIR-V opcode " + std::to_string(ins.op) +
+                                       " is not supported by the Aurora "
+                                       "shader front-end");
+        }
+    }
+
+    void Frontend::note_push_access(int64_t offset, uint32_t bytes) {
+        if (offset < 0) return;
+        const uint32_t begin = static_cast<uint32_t>(offset);
+        push_access_min_ = std::min(push_access_min_, begin);
+        push_access_end_ = std::max(push_access_end_, begin + bytes);
+    }
+
+}  // namespace spirv_detail
+}  // namespace llvm_backend
+}  // namespace aurora
