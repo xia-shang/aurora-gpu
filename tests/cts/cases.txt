@@ -787,6 +787,125 @@ dEQP-VK.api.device_init.create_device_unsupported_features.buffer_device_address
 dEQP-VK.api.device_init.create_device_unsupported_features.multi_draw_features_ext
 dEQP-VK.api.device_init.create_device_unsupported_features.texture_compression_astchdr_features
 
+# Feature-family host expansion: VK_EXT_provoking_vertex, core texel buffers,
+# 1D images/views, VK_EXT_extended_dynamic_state(2) dynamic/depth-bias state,
+# conditional secondary rendering, synchronization2 barrier/event/timestamp
+# commands, and additional R8G8_UNORM render-pass2 attachment cases.
+# VK_EXT_provoking_vertex: feature/device-init queries.
+dEQP-VK.api.info.get_physical_device_properties2.features.provoking_vertex_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.provoking_vertex_features_ext
+# VK_EXT_provoking_vertex FIRST/LAST/per-pipeline rasterization cases.
+dEQP-VK.rasterization.provoking_vertex.draw.first.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.first.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.first.triangle_strip
+dEQP-VK.rasterization.provoking_vertex.draw.last.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.last.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.last.triangle_strip
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.line_list
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.line_strip
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_fan
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_list
+dEQP-VK.rasterization.provoking_vertex.draw.per_pipeline.triangle_strip
+# Core Vulkan texel buffers: VkBufferView create/access for bounded uniform R32 and
+# storage RGBA8_UNORM/RGBA16F/R32 formats, plus compute/vertex storage texel access.
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_uint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.storage.r32_sint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_sfloat
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_uint
+dEQP-VK.api.buffer_view.create.dedicated_alloc.uniform.r32_sint
+dEQP-VK.api.buffer_view.create.suballocation.storage.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.create.suballocation.storage.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_uint
+dEQP-VK.api.buffer_view.create.suballocation.storage.r32_sint
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_sfloat
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_uint
+dEQP-VK.api.buffer_view.create.suballocation.uniform.r32_sint
+dEQP-VK.api.buffer_view.access.storage_texel_buffer.r8g8b8a8_unorm
+dEQP-VK.api.buffer_view.access.storage_texel_buffer.r16g16b16a16_sfloat
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_sfloat
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_uint
+dEQP-VK.api.buffer_view.access.uniform_texel_buffer.r32_sint
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_texel_buffer.compute.single_descriptor.offset_zero
+dEQP-VK.binding_model.shader_access.primary_cmd_buf.bind.storage_texel_buffer.vertex.single_descriptor.offset_zero
+# Core 1D images/views: 1D/1D-array buffer<->image copies and 1D nearest
+# sampler mag/min filter cases.
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.array_larger_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.array_tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.larger_buffer
+dEQP-VK.api.copy_and_blit.core.buffer_to_image.1d_images.tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.array_larger_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.array_tightly_sized_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.larger_buffer
+dEQP-VK.api.copy_and_blit.core.image_to_buffer.1d_images.tightly_sized_buffer
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.r8g8b8a8_unorm.mag_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.r8g8b8a8_unorm.min_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.b8g8r8a8_unorm.mag_filter.nearest
+dEQP-VK.pipeline.monolithic.sampler.view_type.1d.format.b8g8r8a8_unorm.min_filter.nearest
+# VK_EXT_extended_dynamic_state(2) feature/device-init queries, dynamic-state
+# persistence/blend/stencil/image breadth and non-zero depth-bias constant/slope state.
+dEQP-VK.api.info.get_physical_device_properties2.features.extended_dynamic_state_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.extended_dynamic_state2_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.extended_dynamic_state_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.extended_dynamic_state2_features_ext
+dEQP-VK.dynamic_state.monolithic.cb_state.blend_constants
+dEQP-VK.dynamic_state.monolithic.ds_state.stencil_params_advanced
+dEQP-VK.dynamic_state.monolithic.general_state.double_static_bind
+dEQP-VK.dynamic_state.monolithic.general_state.static_stencil_mask_zero
+dEQP-VK.dynamic_state.monolithic.image.blit
+dEQP-VK.dynamic_state.monolithic.image.clear
+dEQP-VK.dynamic_state.monolithic.image.copy
+dEQP-VK.dynamic_state.monolithic.rs_state.nonzero_depth_bias_constant
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.depth_bias.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.compute.depth_bias.after
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.transfer.depth_bias.before
+dEQP-VK.dynamic_state.monolithic.compute_transfer.single.transfer.depth_bias.after
+# VK_EXT_conditional_rendering in secondary/inherited command buffers:
+# secondary-local and inherited conditional dispatch, predicate size/offset breadth.
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_expect_noop.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_inherited_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_host_memory_secondary_buffer_inherited_expect_noop.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_local_memory_secondary_buffer_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_local_memory_secondary_buffer_inherited_expect_execution.dispatch
+dEQP-VK.conditional_rendering.dispatch.condition_size.secondary.first_byte
+dEQP-VK.conditional_rendering.dispatch.condition_size.inherited.first_byte
+dEQP-VK.conditional_rendering.dispatch.alloc_offset.secondary.nonzero.host_visible
+dEQP-VK.conditional_rendering.dispatch.alloc_offset.secondary_inherited.nonzero.host_visible
+# synchronization2 single-queue barrier/event command breadth and timestamp queries
+# (compute-stage, availability-bit, vertex-stage and draw-indirect cases).
+dEQP-VK.synchronization2.op.single_queue.barrier.write_copy_buffer_read_copy_buffer.buffer_16384
+dEQP-VK.synchronization2.op.single_queue.event.write_copy_buffer_read_copy_buffer.buffer_16384
+dEQP-VK.synchronization2.op.single_queue.barrier.write_copy_buffer_to_image_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.event.write_copy_buffer_to_image_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.barrier.write_clear_attachments_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.synchronization2.op.single_queue.event.write_clear_attachments_read_copy_image_to_buffer.image_128x128_r8g8b8a8_unorm
+dEQP-VK.pipeline.monolithic.timestamp.basic_compute_tests.compute_shader_stage_out_of_render_pass
+dEQP-VK.pipeline.monolithic.timestamp.basic_compute_tests.compute_shader_stage_out_of_render_pass_with_availability_bit
+dEQP-VK.pipeline.monolithic.timestamp.basic_graphics_tests.vertex_shader_stage_out_of_render_pass
+dEQP-VK.pipeline.monolithic.timestamp.advanced_graphics_tests.draw_indirect_stage_out_of_render_pass
+# Additional R8G8_UNORM 1x colour-attachment render-pass2 clear/load/store/draw
+# combinations (completing the 9-operation renderpass2 matrix per allocation).
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.clear_draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.clear_draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.dont_care.draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.dont_care.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.draw
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
