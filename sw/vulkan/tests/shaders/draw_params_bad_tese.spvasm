@@ -1,0 +1,18 @@
+; Negative SPIR-V: draw-parameter builtin in an unsupported tessellation
+; evaluation stage (only Vertex ExecutionModel permits BaseInstance).
+               OpCapability Shader
+               OpCapability Tessellation
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint TessellationEvaluation %main "main" %bi
+               OpDecorate %bi BuiltIn BaseInstance
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %bi = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %bi
+               OpReturn
+               OpFunctionEnd

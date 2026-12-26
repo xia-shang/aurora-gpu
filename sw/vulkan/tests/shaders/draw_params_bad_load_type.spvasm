@@ -1,5 +1,5 @@
-; Negative SPIR-V: BaseVertex OpLoad uses an unsigned result type even
-; though the Input variable is declared signed int32.
+; Negative SPIR-V: BaseVertex OpLoad uses a float result type even though
+; the Input variable is declared as a 32-bit integer.
                OpCapability Shader
                OpCapability DrawParameters
                OpMemoryModel Logical GLSL450
@@ -25,7 +25,7 @@
      %color = OpConstantComposite %v4float %c0f %c1f %c0f %c1f
        %main = OpFunction %void None %fn
           %l = OpLabel
-        %bad = OpLoad %uint %bv
+        %bad = OpLoad %float %bv
          %pp = OpAccessChain %_ptr_Out_v4 %pervertex_var %uint_0
                OpStore %pp %color
                OpReturn

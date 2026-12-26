@@ -7344,6 +7344,29 @@ void test_draw_parameters() {
         CHECK(!frag.result.graphics.uses_shader_draw_parameters,
               "draw_params.frag has no draw-parameter metadata");
     }
+    {
+        aurora::LlvmCompileResult u =
+            llvm_compile(shader("draw_params_unsigned.spv"));
+        CHECK(u.result.ok,
+              ("draw_params_unsigned: " + u.result.error).c_str());
+        if (u.result.ok) {
+            CHECK(u.result.requires_shader_draw_parameters &&
+                      u.result.graphics.uses_shader_draw_parameters,
+                  "unsigned vertex builtins accepted with metadata");
+        }
+    }
+    for (const char* file : {"draw_params_cap_only.spv",
+                             "draw_params_ext_only.spv"}) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(file));
+        CHECK(lr.result.ok,
+              (std::string(file) + ": " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.requires_shader_draw_parameters &&
+                      !lr.result.graphics.uses_shader_draw_parameters,
+                  (std::string(file) +
+                   ": capability/ext-only feature metadata").c_str());
+        }
+    }
     struct Negative {
         const char* file;
         const char* needle;
@@ -7356,11 +7379,11 @@ void test_draw_parameters() {
          "compute BaseInstance rejected"},
         {"draw_params_bad_frag_out.spv", "Input variable",
          "fragment BaseVertex output rejected"},
-        {"draw_params_bad_uint.spv", "signed 32-bit",
-         "unsigned BaseVertex rejected"},
-        {"draw_params_bad_vec.spv", "signed 32-bit",
+        {"draw_params_bad_float.spv", "32-bit scalar",
+         "float BaseVertex rejected"},
+        {"draw_params_bad_vec.spv", "32-bit scalar",
          "vector BaseInstance rejected"},
-        {"draw_params_bad_i64.spv", "signed 32-bit",
+        {"draw_params_bad_i64.spv", "32-bit scalar",
          "int64 DrawIndex rejected"},
         {"draw_params_bad_alias.spv", "Location/Index",
          "BaseVertex/Location alias rejected"},
@@ -7378,10 +7401,31 @@ void test_draw_parameters() {
          "store to BaseInstance input rejected"},
         {"draw_params_bad_nocap.spv", "DrawParameters capability",
          "BaseVertex without DrawParameters capability rejected"},
-        {"draw_params_bad_load_type.spv", "signed 32-bit integer",
+        {"draw_params_bad_load_type.spv", "load as a 32-bit integer",
          "malformed BaseVertex OpLoad result type rejected"},
         {"draw_params_bad_geom.spv", "execution model 3",
          "geometry draw-parameter builtin rejected"},
+        {"draw_params_bad_tesc.spv", "Tessellation is not supported",
+         "tessellation-control draw-parameter builtin rejected"},
+        {"draw_params_bad_tese.spv", "Tessellation is not supported",
+         "tessellation-evaluation draw-parameter builtin rejected"},
+        {"draw_params_bad_vindex_frag.spv", "VertexIndex is a vertex-stage",
+         "fragment VertexIndex rejected"},
+        {"draw_params_bad_vindex_vec.spv", "VertexIndex must be a 32-bit scalar",
+         "vector VertexIndex rejected"},
+        {"draw_params_bad_iindex_type.spv",
+         "InstanceIndex must be a 32-bit scalar",
+         "float InstanceIndex rejected"},
+        {"draw_params_bad_vindex_loc.spv", "Location/Index",
+         "VertexIndex/Location alias rejected"},
+        {"draw_params_bad_iindex_store.spv", "read-only",
+         "store to InstanceIndex input rejected"},
+        {"draw_params_bad_vindex_dup.spv", "multiple vertex VertexIndex",
+         "duplicate VertexIndex declarations rejected"},
+        {"draw_params_bad_iindex_struct.spv", "standalone Input variable",
+         "struct-member InstanceIndex rejected"},
+        {"draw_params_bad_vindex_interp.spv", "interpolation qualifier",
+         "VertexIndex interpolation qualifier rejected"},
     };
     for (const Negative& n : kNeg) {
         aurora::LlvmCompileResult bad = llvm_compile(shader(n.file));
@@ -7390,7 +7434,7 @@ void test_draw_parameters() {
               (std::string(n.label) + ": " + bad.result.error).c_str());
     }
     std::printf("  draw_parameters/LLVM: 3 constant-bank intrinsics, preserved "
-                "metadata, 16 negatives rejected\n");
+                "metadata, 26 negatives rejected\n");
 }
 
 void test_glsl_ops() {

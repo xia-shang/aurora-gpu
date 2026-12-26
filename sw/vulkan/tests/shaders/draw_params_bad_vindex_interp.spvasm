@@ -1,0 +1,16 @@
+; Negative SPIR-V: VertexIndex carries an interpolation qualifier.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %vi
+               OpDecorate %vi BuiltIn VertexIndex
+               OpDecorate %vi Flat
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+%_ptr_In_int = OpTypePointer Input %int
+         %vi = OpVariable %_ptr_In_int Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %int %vi
+               OpReturn
+               OpFunctionEnd

@@ -1,0 +1,44 @@
+; Positive SPIR-V: all five 32-bit integer vertex builtins declared with
+; OpTypeInt 32 0 (unsigned).  Vulkan requires scalar 32-bit integer values and
+; SPIR-V does not require signedness for these BuiltIns.
+               OpCapability Shader
+               OpCapability DrawParameters
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %pv %bv %bi %di %vi %ii
+               OpDecorate %pvT Block
+               OpMemberDecorate %pvT 0 BuiltIn Position
+               OpDecorate %bv BuiltIn BaseVertex
+               OpDecorate %bi BuiltIn BaseInstance
+               OpDecorate %di BuiltIn DrawIndex
+               OpDecorate %vi BuiltIn VertexIndex
+               OpDecorate %ii BuiltIn InstanceIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+         %uint = OpTypeInt 32 0
+          %pvT = OpTypeStruct %v4float
+%_ptr_Out_pvT = OpTypePointer Output %pvT
+%_ptr_Out_v4 = OpTypePointer Output %v4float
+%_ptr_In_uint = OpTypePointer Input %uint
+          %pv = OpVariable %_ptr_Out_pvT Output
+          %bv = OpVariable %_ptr_In_uint Input
+          %bi = OpVariable %_ptr_In_uint Input
+          %di = OpVariable %_ptr_In_uint Input
+          %vi = OpVariable %_ptr_In_uint Input
+          %ii = OpVariable %_ptr_In_uint Input
+       %uint0 = OpConstant %uint 0
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+      %color = OpConstantComposite %v4float %c0f %c0f %c0f %c1f
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %lbv = OpLoad %uint %bv
+         %lbi = OpLoad %uint %bi
+         %ldi = OpLoad %uint %di
+         %lvi = OpLoad %uint %vi
+         %lii = OpLoad %uint %ii
+         %pp = OpAccessChain %_ptr_Out_v4 %pv %uint0
+               OpStore %pp %color
+               OpReturn
+               OpFunctionEnd

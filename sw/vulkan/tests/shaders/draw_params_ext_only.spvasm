@@ -1,0 +1,28 @@
+; Positive SPIR-V: declares the SPV_KHR_shader_draw_parameters extension
+; without DrawParameters capability or builtins.  Pipeline creation must still
+; gate on the shaderDrawParameters feature.
+               OpCapability Shader
+               OpExtension "SPV_KHR_shader_draw_parameters"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %pv
+               OpDecorate %pvT Block
+               OpMemberDecorate %pvT 0 BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+          %pvT = OpTypeStruct %v4float
+%_ptr_Out_pvT = OpTypePointer Output %pvT
+%_ptr_Out_v4 = OpTypePointer Output %v4float
+          %pv = OpVariable %_ptr_Out_pvT Output
+       %uint = OpTypeInt 32 0
+       %uint0 = OpConstant %uint 0
+       %c0f = OpConstant %float 0
+       %c1f = OpConstant %float 1
+      %color = OpConstantComposite %v4float %c0f %c0f %c0f %c1f
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %pp = OpAccessChain %_ptr_Out_v4 %pv %uint0
+               OpStore %pp %color
+               OpReturn
+               OpFunctionEnd

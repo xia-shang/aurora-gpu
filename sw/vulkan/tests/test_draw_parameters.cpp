@@ -500,6 +500,8 @@ struct DeviceOpts {
     bool v11_value = true;
     bool multi_draw_ext = false;
     bool multi_draw_feature = false;
+    bool multi_draw_indirect = false;
+    bool draw_indirect_first_instance = false;
 };
 
 VkResult create_device_probe(const DeviceOpts& o, VkDevice* out) {
@@ -523,6 +525,12 @@ VkResult create_device_probe(const DeviceOpts& o, VkDevice* out) {
     VkPhysicalDeviceMultiDrawFeaturesEXT md{};
     md.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
     md.multiDraw = o.multi_draw_feature ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceFeatures2 pf2{};
+    pf2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    pf2.features.multiDrawIndirect =
+        o.multi_draw_indirect ? VK_TRUE : VK_FALSE;
+    pf2.features.drawIndirectFirstInstance =
+        o.draw_indirect_first_instance ? VK_TRUE : VK_FALSE;
     const char* exts[2] = {"VK_KHR_shader_draw_parameters",
                            "VK_EXT_multi_draw"};
     uint32_t ext_count = 0;
@@ -536,6 +544,7 @@ VkResult create_device_probe(const DeviceOpts& o, VkDevice* out) {
         else tail->pNext = s;
         tail = s;
     };
+    append(reinterpret_cast<VkBaseOutStructure*>(&pf2));
     if (o.multi_draw_feature)
         append(reinterpret_cast<VkBaseOutStructure*>(&md));
     if (o.v11_struct) append(reinterpret_cast<VkBaseOutStructure*>(&v11));
@@ -585,6 +594,15 @@ bool test_contract() {
         EXPECT(v11.shaderDrawParameters == VK_TRUE,
                "VkPhysicalDeviceVulkan11Features::shaderDrawParameters "
                "advertised true");
+    }
+    {
+        VkPhysicalDeviceFeatures f{};
+        vkGetPhysicalDeviceFeatures(g_phys, &f);
+        EXPECT(f.multiDrawIndirect == VK_TRUE,
+               "multiDrawIndirect advertised for multi-draw indirect");
+        EXPECT(f.drawIndirectFirstInstance == VK_TRUE,
+               "drawIndirectFirstInstance advertised for indirect "
+               "firstInstance");
     }
     VkDevice d = VK_NULL_HANDLE;
     {
@@ -641,6 +659,7 @@ bool test_contract() {
 bool test_negative_pipelines() {
     const std::string dir = AURORA_SPV_DIR;
     const std::string good_fs = dir + "/draw_params_pack.frag.spv";
+    const std::string solid_fs = dir + "/draw_params_solid.frag.spv";
     const std::string good_vs = dir + "/draw_params_pack.vert.spv";
     int failures_before = g_failures;
 
@@ -662,6 +681,19 @@ bool test_negative_pipelines() {
             EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT && p == VK_NULL_HANDLE,
                    "shaderDrawParameters pipeline rejected without feature");
             if (p) vkDestroyPipeline(dev, p, nullptr);
+            for (const char* file : {"draw_params_cap_only.spv",
+                                     "draw_params_ext_only.spv"}) {
+                VkPipeline cp = VK_NULL_HANDLE;
+                const std::string path = dir + "/" + file;
+                VkResult cr = make_pipeline_raw(dev, c.layout, t.rp, path,
+                                                solid_fs, &cp);
+                EXPECT(cr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                           cp == VK_NULL_HANDLE,
+                       (std::string(file) +
+                        " pipeline rejected without shaderDrawParameters "
+                        "feature").c_str());
+                if (cp) vkDestroyPipeline(dev, cp, nullptr);
+            }
             destroy_target(c, t);
             c.destroy();
             vkDestroyDevice(dev, nullptr);
@@ -686,6 +718,18 @@ bool test_negative_pipelines() {
                    "extension-only device creates shaderDrawParameters "
                    "pipeline");
             if (p) vkDestroyPipeline(dev, p, nullptr);
+            for (const char* file : {"draw_params_cap_only.spv",
+                                     "draw_params_ext_only.spv"}) {
+                VkPipeline cp = VK_NULL_HANDLE;
+                const std::string path = dir + "/" + file;
+                VkResult cr = make_pipeline_raw(dev, c.layout, t.rp, path,
+                                                solid_fs, &cp);
+                EXPECT(cr == VK_SUCCESS && cp != VK_NULL_HANDLE,
+                       (std::string(file) +
+                        " pipeline accepted with shaderDrawParameters "
+                        "extension").c_str());
+                if (cp) vkDestroyPipeline(dev, cp, nullptr);
+            }
             destroy_target(c, t);
             c.destroy();
             vkDestroyDevice(dev, nullptr);
@@ -718,8 +762,8 @@ bool test_negative_pipelines() {
                  "compute BaseInstance input rejected"},
                 {"draw_params_bad_frag_out.spv",
                  "fragment BaseVertex output rejected"},
-                {"draw_params_bad_uint.spv",
-                 "unsigned BaseVertex rejected"},
+                {"draw_params_bad_float.spv",
+                 "float BaseVertex rejected"},
                 {"draw_params_bad_vec.spv",
                  "vector BaseInstance rejected"},
                 {"draw_params_bad_i64.spv",
@@ -744,6 +788,26 @@ bool test_negative_pipelines() {
                  "malformed BaseVertex OpLoad result type rejected"},
                 {"draw_params_bad_geom.spv",
                  "geometry-stage draw-parameter builtin rejected"},
+                {"draw_params_bad_tesc.spv",
+                 "tessellation-control draw-parameter builtin rejected"},
+                {"draw_params_bad_tese.spv",
+                 "tessellation-evaluation draw-parameter builtin rejected"},
+                {"draw_params_bad_vindex_frag.spv",
+                 "fragment VertexIndex rejected"},
+                {"draw_params_bad_vindex_vec.spv",
+                 "vector VertexIndex rejected"},
+                {"draw_params_bad_iindex_type.spv",
+                 "float InstanceIndex rejected"},
+                {"draw_params_bad_vindex_loc.spv",
+                 "VertexIndex/Location alias rejected"},
+                {"draw_params_bad_iindex_store.spv",
+                 "store to InstanceIndex input rejected"},
+                {"draw_params_bad_vindex_dup.spv",
+                 "duplicate VertexIndex declarations rejected"},
+                {"draw_params_bad_iindex_struct.spv",
+                 "struct-member InstanceIndex rejected"},
+                {"draw_params_bad_vindex_interp.spv",
+                 "VertexIndex interpolation qualifier rejected"},
             };
             for (const Negative& n : kNeg) {
                 VkPipeline p = VK_NULL_HANDLE;
@@ -771,6 +835,8 @@ void test_positive_draws() {
     o.sdp_struct = true;
     o.multi_draw_ext = true;
     o.multi_draw_feature = true;
+    o.multi_draw_indirect = true;
+    o.draw_indirect_first_instance = true;
     VkDevice dev = VK_NULL_HANDLE;
     VK_CHECK(create_device_probe(o, &dev));
     Ctx c;
@@ -903,6 +969,31 @@ void test_positive_draws() {
         expect_draw(px, 1, 0, 4, "indirect count non-indexed draw 1");
         c.destroy_buffer(ind);
         c.destroy_buffer(cb);
+    }
+    // 7b. Indirect with a skipped zero-instance command before a live one:
+    // gl_DrawIndex is the command's original array index (1), not the
+    // compacted executed-draw ordinal.
+    {
+        VkDrawIndirectCommand cmds[2]{};
+        cmds[0].vertexCount = 6;
+        cmds[0].instanceCount = 0;
+        cmds[0].firstVertex = 6;
+        cmds[0].firstInstance = 5;
+        cmds[1].vertexCount = 6;
+        cmds[1].instanceCount = 1;
+        cmds[1].firstVertex = 0;
+        cmds[1].firstInstance = 2;
+        Buffer ind = c.upload(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, cmds,
+                              sizeof cmds);
+        std::vector<uint8_t> px =
+            render_dump(c, t, "indirect_skipped.bin", [&]() {
+                bind_draw_state(c, pipe, vb.buffer);
+                vkCmdDrawIndirect(c.cb, ind.buffer, 0, 2,
+                                  sizeof(VkDrawIndirectCommand));
+            });
+        expect_draw(px, 1, 0, 2, "indirect skipped zero-instance command");
+        pixel_clear(px, 2, 8, "indirect skipped command drew nothing");
+        c.destroy_buffer(ind);
     }
     // 8. Indirect indexed, two commands with negative/positive offsets.
     {
@@ -1041,6 +1132,156 @@ void test_positive_draws() {
     std::printf("draw parameters positive matrix PASS\n");
 }
 
+// Core draw feature gating needed by the indirect/multi-draw
+// shaderDrawParameters paths: multiDrawIndirect for drawCount > 1 in
+// vkCmdDraw*Indirect, drawIndirectFirstInstance for non-zero firstInstance in
+// indirect commands, and the VK_EXT_multi_draw multiDraw feature for
+// vkCmdDrawMultiEXT/vkCmdDrawMultiIndexedEXT.
+void test_draw_feature_gating() {
+    DeviceOpts o;
+    o.sdp_struct = true;
+    o.multi_draw_ext = true;
+    o.multi_draw_feature = false;
+    VkDevice dev = VK_NULL_HANDLE;
+    VK_CHECK(create_device_probe(o, &dev));
+    Ctx c;
+    c.attach(dev);
+    Target t;
+    make_target(c, &t);
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VK_CHECK(make_pipeline(c, t, &pipe));
+    Buffer vb = c.upload(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, kSmallQuad,
+                         sizeof kSmallQuad);
+    VkDrawIndirectCommand cmds[2]{};
+    cmds[0].vertexCount = 6;
+    cmds[0].instanceCount = 1;
+    cmds[1].vertexCount = 6;
+    cmds[1].instanceCount = 1;
+    Buffer ind = c.upload(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, cmds,
+                          sizeof cmds);
+    {
+        std::vector<uint8_t> px =
+            render_dump(c, t, "feature_gate_multidraw_rejected.bin", [&]() {
+                bind_draw_state(c, pipe, vb.buffer);
+                vkCmdDrawIndirect(c.cb, ind.buffer, 0, 2,
+                                  sizeof(VkDrawIndirectCommand));
+            });
+        pixel_clear(px, 2, 8,
+                    "drawIndirect drawCount>1 without multiDrawIndirect");
+    }
+    {
+        VkMultiDrawInfoEXT infos[2] = {{0, 6}, {0, 6}};
+        std::vector<uint8_t> px =
+            render_dump(c, t, "feature_gate_multidrawext_rejected.bin",
+                        [&]() {
+                            bind_draw_state(c, pipe, vb.buffer);
+                            vkCmdDrawMultiEXT(c.cb, 2, infos, 1, 0,
+                                              sizeof(VkMultiDrawInfoEXT));
+                        });
+        pixel_clear(px, 2, 8,
+                    "vkCmdDrawMultiEXT without the multiDraw feature");
+    }
+    {
+        const uint16_t idx[6] = {0, 1, 2, 3, 4, 5};
+        Buffer ib = c.upload(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, idx,
+                             sizeof idx);
+        VkMultiDrawIndexedInfoEXT infos[2] = {{0, 6, 0}, {0, 6, 0}};
+        std::vector<uint8_t> px =
+            render_dump(c, t, "feature_gate_multidrawext_indexed_rejected.bin",
+                        [&]() {
+                            bind_draw_state(c, pipe, vb.buffer);
+                            vkCmdBindIndexBuffer(c.cb, ib.buffer, 0,
+                                                 VK_INDEX_TYPE_UINT16);
+                            vkCmdDrawMultiIndexedEXT(
+                                c.cb, 2, infos, 1, 0,
+                                sizeof(VkMultiDrawIndexedInfoEXT), nullptr);
+                        });
+        pixel_clear(px, 2, 8,
+                    "vkCmdDrawMultiIndexedEXT without the multiDraw feature");
+        c.destroy_buffer(ib);
+    }
+    vkDestroyPipeline(dev, pipe, nullptr);
+    c.destroy_buffer(ind);
+    c.destroy_buffer(vb);
+    destroy_target(c, t);
+    c.destroy();
+    vkDestroyDevice(dev, nullptr);
+
+    // Non-zero indirect firstInstance requires drawIndirectFirstInstance:
+    // the argument block is read at submit time, so that submit must fail
+    // with VK_ERROR_FEATURE_NOT_PRESENT.  Each failed submit marks the ICD
+    // device lost, so each form gets a fresh device.
+    auto expect_first_instance_rejected = [&](bool indexed, const char* label) {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_device_probe(o, &d) == VK_SUCCESS && d,
+               "create device for indirect firstInstance gate");
+        if (!d) return;
+        Ctx dc;
+        dc.attach(d);
+        Target dt;
+        make_target(dc, &dt);
+        VkPipeline dp = VK_NULL_HANDLE;
+        VK_CHECK(make_pipeline(dc, dt, &dp));
+        Buffer dvb = dc.upload(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, kSmallQuad,
+                               sizeof kSmallQuad);
+        Buffer dib{};
+        Buffer dind{};
+        if (indexed) {
+            const uint16_t idx[6] = {0, 1, 2, 3, 4, 5};
+            dib = dc.upload(VK_BUFFER_USAGE_INDEX_BUFFER_BIT, idx,
+                            sizeof idx);
+            VkDrawIndexedIndirectCommand fi{};
+            fi.indexCount = 6;
+            fi.instanceCount = 1;
+            fi.firstInstance = 1;
+            dind = dc.upload(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &fi,
+                             sizeof fi);
+        } else {
+            VkDrawIndirectCommand fi{};
+            fi.vertexCount = 6;
+            fi.instanceCount = 1;
+            fi.firstInstance = 1;
+            dind = dc.upload(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, &fi,
+                             sizeof fi);
+        }
+        dc.begin();
+        begin_clear_pass(dc, dt);
+        bind_draw_state(dc, dp, dvb.buffer);
+        if (indexed) {
+            vkCmdBindIndexBuffer(dc.cb, dib.buffer, 0,
+                                 VK_INDEX_TYPE_UINT16);
+            vkCmdDrawIndexedIndirect(
+                dc.cb, dind.buffer, 0, 1,
+                sizeof(VkDrawIndexedIndirectCommand));
+        } else {
+            vkCmdDrawIndirect(dc.cb, dind.buffer, 0, 1,
+                              sizeof(VkDrawIndirectCommand));
+        }
+        vkCmdEndRenderPass(dc.cb);
+        VK_CHECK(vkEndCommandBuffer(dc.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &dc.cb;
+        VkResult r = vkQueueSubmit(dc.queue, 1, &si, VK_NULL_HANDLE);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT, label);
+        dc.destroy_buffer(dind);
+        if (indexed) dc.destroy_buffer(dib);
+        dc.destroy_buffer(dvb);
+        vkDestroyPipeline(d, dp, nullptr);
+        destroy_target(dc, dt);
+        dc.destroy();
+        vkDestroyDevice(d, nullptr);
+    };
+    expect_first_instance_rejected(
+        false, "indirect firstInstance without drawIndirectFirstInstance "
+               "rejected at execution");
+    expect_first_instance_rejected(
+        true, "indexed indirect firstInstance without "
+              "drawIndirectFirstInstance rejected at execution");
+    std::printf("draw parameters draw-feature gating PASS\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1061,6 +1302,7 @@ int main() {
 
     test_contract();
     test_negative_pipelines();
+    test_draw_feature_gating();
     test_positive_draws();
 
     vkDestroyInstance(g_instance, nullptr);

@@ -105,6 +105,8 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     r.uses_storage_input_output_16 = fe.uses_storage_input_output_16;
     r.uses_int16_capability = fe.uses_int16_capability;
     r.uses_float16_capability = fe.uses_float16_capability;
+
+    r.requires_shader_draw_parameters = fe.requires_shader_draw_parameters;
     r.listing = std::move(be.listing);
     r.warnings.push_back(
         "compiled through the LLVM pipeline (LLVM-18.1.8 opt: " +

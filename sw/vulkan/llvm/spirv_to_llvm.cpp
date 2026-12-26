@@ -892,6 +892,9 @@ public:
         r.uses_storage_input_output_16 = storage16_.uses_input_output;
         r.uses_int16_capability = storage16_.int16_cap;
         r.uses_float16_capability = storage16_.float16_cap;
+
+        r.requires_shader_draw_parameters =
+            requires_shader_draw_parameters_;
         if (graphics_) {
             r.graphics.stage = exec_model_ == ExecutionModelVertex
                                    ? GraphicsInfo::Vertex
@@ -1037,10 +1040,13 @@ private:
                             std::string* error) {
         switch (op) {
             case OpCapability: {
-                if (a.size() != 1) return fail(error, "malformed OpCapability");
+                if (a.size() != 1)
+                    return fail(error, "malformed OpCapability");
                 if (!env_.add_capability(a[0], error)) return false;
-                if (a[0] == 4427)  // DrawParameters (SPV_KHR_shader_draw_parameters)
+                if (a[0] == 4427) {  // DrawParameters
                     has_draw_parameters_cap_ = true;
+                    requires_shader_draw_parameters_ = true;
+                }
                 if (a[0] == kCapVariablePointersStorageBuffer) {
                     has_vp_sb_cap_ = true;
                     return true;
@@ -1222,11 +1228,14 @@ private:
                 return true;
             }
             case OpExtension: {
-                if (a.empty()) return fail(error, "malformed OpExtension");
+                if (a.empty())
+                    return fail(error, "malformed OpExtension");
                 size_t pos = 0;
                 const std::string ext = decode_string(a, &pos);
                 if (ext == "SPV_KHR_16bit_storage")
                     has_16bit_storage_extension_ = true;
+                if (ext == "SPV_KHR_shader_draw_parameters")
+                    requires_shader_draw_parameters_ = true;
                 return env_.add_extension(ext, error);
             }
             case OpMemberName:
@@ -3228,9 +3237,12 @@ private:
         // BuiltIn PrimitiveId is a standalone fragment-stage Input variable.
         // Reject malformed declarations (non-variable targets, output/other
         // storage classes, struct members) before per-variable preparation.
-        // The Vulkan 1.1 shaderDrawParameters builtins are standalone vertex
-        // Input variables and must not appear on outputs or struct members.
-        auto draw_parameter_builtin_name = [](uint32_t b) -> const char* {
+        // The vertex-stage index and Vulkan 1.1 shaderDrawParameters builtins
+        // are standalone vertex Input variables and must not appear on
+        // outputs or struct members.
+        auto vertex_input_builtin_name = [](uint32_t b) -> const char* {
+            if (b == BuiltInVertexIndex) return "VertexIndex";
+            if (b == BuiltInInstanceIndex) return "InstanceIndex";
             if (b == BuiltInBaseVertex) return "BaseVertex";
             if (b == BuiltInBaseInstance) return "BaseInstance";
             if (b == BuiltInDrawIndex) return "DrawIndex";
@@ -3251,13 +3263,13 @@ private:
                                 "supported)");
             }
             if (d.has_builtin) {
-                const char* name = draw_parameter_builtin_name(d.builtin);
+                const char* name = vertex_input_builtin_name(d.builtin);
                 if (name) {
                     auto vit = variables_.find(kv.first);
                     if (vit == variables_.end())
                         return fail(error,
                                     std::string(name) +
-                                        " BuiltIn decoration must target a "
+                                        " BuiltIn decoration must target an "
                                         "Input variable");
                     if (vit->second.storage != StorageInput)
                         return fail(error,
@@ -3272,7 +3284,7 @@ private:
                     return fail(error,
                                 "PrimitiveId must be a standalone Input "
                                 "variable, not a struct member");
-                const char* name = draw_parameter_builtin_name(mb.second);
+                const char* name = vertex_input_builtin_name(mb.second);
                 if (name)
                     return fail(error,
                                 std::string(name) +
@@ -4766,17 +4778,41 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
-            if (builtin == BuiltInVertexIndex) {
+            if (builtin == BuiltInVertexIndex ||
+                builtin == BuiltInInstanceIndex) {
+                const char* bname = builtin == BuiltInVertexIndex
+                                        ? "VertexIndex"
+                                        : "InstanceIndex";
                 if (exec_model_ != ExecutionModelVertex)
                     return fail(error,
-                                "VertexIndex is a vertex-stage builtin");
-                input_builtins_[id] = builtin;
-                return true;
-            }
-            if (builtin == BuiltInInstanceIndex) {
-                if (exec_model_ != ExecutionModelVertex)
+                                std::string(bname) +
+                                    " is a vertex-stage builtin (fragment, "
+                                    "compute and pre-rasterization stages are "
+                                    "unsupported)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
                     return fail(error,
-                                "InstanceIndex is a vertex-stage builtin");
+                                std::string(bname) +
+                                    " must be a 32-bit scalar integer");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must not carry a Location/Index "
+                                    "decoration (a builtin cannot alias a "
+                                    "location)");
+                if (dec->has_flat || dec->has_noperspective ||
+                    dec->has_centroid || dec->has_sample)
+                    return fail(error,
+                                std::string(bname) +
+                                    " must not carry an interpolation "
+                                    "qualifier");
+                bool& declared = builtin == BuiltInVertexIndex
+                                     ? declared_vertex_index_
+                                     : declared_instance_index_;
+                if (declared)
+                    return fail(error,
+                                "multiple vertex " + std::string(bname) +
+                                    " declarations are not supported");
+                declared = true;
                 input_builtins_[id] = builtin;
                 return true;
             }
@@ -4800,11 +4836,10 @@ private:
                                     " is a vertex-stage builtin (fragment, "
                                     "compute and pre-rasterization stages are "
                                     "unsupported)");
-                if (!pt || pt->kind != Type::Int || pt->width != 32 ||
-                    !pt->is_signed)
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
                     return fail(error,
                                 std::string(bname) +
-                                    " must be a signed 32-bit scalar integer");
+                                    " must be a 32-bit scalar integer");
                 if (dec->has_location || dec->has_index)
                     return fail(error,
                                 std::string(bname) +
@@ -5081,15 +5116,21 @@ private:
                         const std::string& label, std::string* error) {
         (void)v;
         if (dec && dec->has_builtin) {
-            if (dec->builtin == BuiltInBaseVertex ||
+            if (dec->builtin == BuiltInVertexIndex ||
+                dec->builtin == BuiltInInstanceIndex ||
+                dec->builtin == BuiltInBaseVertex ||
                 dec->builtin == BuiltInBaseInstance ||
                 dec->builtin == BuiltInDrawIndex) {
                 const char* bname =
-                    dec->builtin == BuiltInBaseVertex
-                        ? "BaseVertex"
-                        : (dec->builtin == BuiltInBaseInstance
-                               ? "BaseInstance"
-                               : "DrawIndex");
+                    dec->builtin == BuiltInVertexIndex
+                        ? "VertexIndex"
+                        : (dec->builtin == BuiltInInstanceIndex
+                               ? "InstanceIndex"
+                               : (dec->builtin == BuiltInBaseVertex
+                                      ? "BaseVertex"
+                                      : (dec->builtin == BuiltInBaseInstance
+                                             ? "BaseInstance"
+                                             : "DrawIndex")));
                 return fail(error,
                             std::string(bname) +
                                 " is a vertex-stage input builtin and "
@@ -10223,19 +10264,25 @@ private:
                 values_[result_id] = e;
                 return true;
             }
-            if (p.builtin == BuiltInBaseVertex ||
+            if (p.builtin == BuiltInVertexIndex ||
+                p.builtin == BuiltInInstanceIndex ||
+                p.builtin == BuiltInBaseVertex ||
                 p.builtin == BuiltInBaseInstance ||
                 p.builtin == BuiltInDrawIndex) {
                 const char* bname =
-                    p.builtin == BuiltInBaseVertex
-                        ? "BaseVertex"
-                        : (p.builtin == BuiltInBaseInstance ? "BaseInstance"
-                                                            : "DrawIndex");
-                if (rt->kind != Type::Int || rt->width != 32 ||
-                    !rt->is_signed)
+                    p.builtin == BuiltInVertexIndex
+                        ? "VertexIndex"
+                        : (p.builtin == BuiltInInstanceIndex
+                               ? "InstanceIndex"
+                               : (p.builtin == BuiltInBaseVertex
+                                      ? "BaseVertex"
+                                      : (p.builtin == BuiltInBaseInstance
+                                             ? "BaseInstance"
+                                             : "DrawIndex")));
+                if (rt->kind != Type::Int || rt->width != 32)
                     return fail(error,
                                 std::string(bname) +
-                                    " must load as a signed 32-bit integer");
+                                    " must load as a 32-bit integer");
                 if (p.component != 0)
                     return fail(error,
                                 std::string(bname) + " is a scalar builtin");
@@ -18758,6 +18805,9 @@ private:
     bool uses_shader_draw_parameters_ = false;
     uint32_t spv_version_ = 0;
     bool has_16bit_storage_extension_ = false;
+    bool requires_shader_draw_parameters_ = false;
+    bool declared_vertex_index_ = false;
+    bool declared_instance_index_ = false;
     bool declared_base_vertex_ = false;
     bool declared_base_instance_ = false;
     bool declared_draw_index_ = false;

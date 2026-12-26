@@ -22,7 +22,7 @@ import subprocess
 import sys
 
 TIMEOUT = 7200
-TOTAL_DRAWS = 17
+TOTAL_DRAWS = 18
 CASES = (
     "direct_nonindexed_zero.bin",
     "direct_nonindexed_first_vertex.bin",
@@ -30,6 +30,7 @@ CASES = (
     "direct_indexed_negative_offset.bin",
     "direct_indexed_positive_offset.bin",
     "indirect_nonindexed.bin",
+    "indirect_skipped.bin",
     "indirect_count_nonindexed.bin",
     "indirect_indexed.bin",
     "indirect_count_indexed.bin",

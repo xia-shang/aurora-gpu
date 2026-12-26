@@ -450,6 +450,12 @@ struct CompileResult {
     bool uses_storage_input_output_16 = false;
     bool uses_int16_capability = false;
     bool uses_float16_capability = false;
+
+    // The shader declares the SPIR-V DrawParameters capability or the
+    // SPV_KHR_shader_draw_parameters extension (including draw-parameter
+    // builtins).  Pipeline creation requires shaderDrawParameters to be
+    // enabled for every stage when this is set.
+    bool requires_shader_draw_parameters = false;
     std::string listing;          // address / word / disassembly
 };
 

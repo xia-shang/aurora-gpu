@@ -1,0 +1,15 @@
+; Negative SPIR-V: InstanceIndex as an input struct member.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %v
+               OpMemberDecorate %S 0 BuiltIn InstanceIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+         %int = OpTypeInt 32 1
+          %S = OpTypeStruct %int
+%_ptr_In_S = OpTypePointer Input %S
+          %v = OpVariable %_ptr_In_S Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+               OpReturn
+               OpFunctionEnd

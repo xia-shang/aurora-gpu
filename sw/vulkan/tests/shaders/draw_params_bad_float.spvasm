@@ -1,4 +1,4 @@
-; Negative SPIR-V: BaseVertex declared unsigned instead of signed int32.
+; Negative SPIR-V: BaseVertex declared as a float instead of a 32-bit int.
                OpCapability Shader
                OpCapability DrawParameters
                OpMemoryModel Logical GLSL450
@@ -6,11 +6,11 @@
                OpDecorate %bv BuiltIn BaseVertex
        %void = OpTypeVoid
          %fn = OpTypeFunction %void
-       %uint = OpTypeInt 32 0
-%_ptr_In_uint = OpTypePointer Input %uint
-         %bv = OpVariable %_ptr_In_uint Input
+      %float = OpTypeFloat 32
+%_ptr_In_float = OpTypePointer Input %float
+         %bv = OpVariable %_ptr_In_float Input
        %main = OpFunction %void None %fn
           %l = OpLabel
-         %v = OpLoad %uint %bv
+         %v = OpLoad %float %bv
                OpReturn
                OpFunctionEnd

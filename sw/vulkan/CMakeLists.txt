@@ -1321,7 +1321,8 @@ foreach(shader draw_params_base_vertex.vert
                draw_params_all.vert
                draw_params_pack.vert
                draw_params_pack.frag
-               draw_params.frag)
+               draw_params.frag
+               draw_params_solid.frag)
   string(REPLACE "." "_" target_suffix "${shader}")
   set(target "shader_${target_suffix}")
   add_custom_command(
@@ -1336,14 +1337,21 @@ foreach(shader draw_params_base_vertex.vert
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
   list(APPEND AURORA_DRAW_PARAMS_SHADER_TARGETS ${target})
 endforeach()
-foreach(shader draw_params_bad_frag draw_params_bad_compute
-               draw_params_bad_frag_out draw_params_bad_uint
+foreach(shader draw_params_unsigned draw_params_cap_only
+               draw_params_ext_only
+               draw_params_bad_frag draw_params_bad_compute
+               draw_params_bad_frag_out draw_params_bad_float
                draw_params_bad_vec draw_params_bad_i64
                draw_params_bad_alias draw_params_bad_index
                draw_params_bad_interp draw_params_bad_dup_var
                draw_params_bad_dup_deco draw_params_bad_struct
                draw_params_bad_store draw_params_bad_nocap
-               draw_params_bad_load_type draw_params_bad_geom)
+               draw_params_bad_load_type draw_params_bad_geom
+               draw_params_bad_tesc draw_params_bad_tese
+               draw_params_bad_vindex_frag draw_params_bad_vindex_vec
+               draw_params_bad_iindex_type draw_params_bad_vindex_loc
+               draw_params_bad_iindex_store draw_params_bad_vindex_dup
+               draw_params_bad_iindex_struct draw_params_bad_vindex_interp)
   if(SPIRV_AS)
     add_custom_command(
       OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
@@ -1351,7 +1359,7 @@ foreach(shader draw_params_bad_frag draw_params_bad_compute
               "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
               -o "${DEMO_SPV_DIR}/${shader}.spv"
       DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
-      COMMENT "spirv-as ${shader}.spvasm (negative draw parameters)"
+      COMMENT "spirv-as ${shader}.spvasm (draw parameters probes)"
       VERBATIM)
     add_custom_target(shader_${shader} ALL
       DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")

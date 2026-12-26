@@ -1,0 +1,15 @@
+; Negative SPIR-V: BuiltIn InstanceIndex declared as a 32-bit float.
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %ii
+               OpDecorate %ii BuiltIn InstanceIndex
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+%_ptr_In_float = OpTypePointer Input %float
+         %ii = OpVariable %_ptr_In_float Input
+       %main = OpFunction %void None %fn
+          %l = OpLabel
+         %v = OpLoad %float %ii
+               OpReturn
+               OpFunctionEnd

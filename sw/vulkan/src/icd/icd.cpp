@@ -2014,6 +2014,14 @@ struct VkDevice_T {
     // VK_KHR_shader_draw_parameters): gl_BaseVertex/gl_BaseInstance/
     // gl_DrawIndex vertex inputs.
     bool shader_draw_parameters = false;
+    // Core Vulkan 1.0 optional draw features (advertised true and gated).
+    // multiDrawIndirect permits drawCount > 1 in vkCmdDrawIndirect/
+    // vkCmdDrawIndexedIndirect; drawIndirectFirstInstance permits non-zero
+    // firstInstance members in indirect draw commands; multi_draw is the
+    // VK_EXT_multi_draw feature for vkCmdDrawMultiEXT/MultiIndexedEXT.
+    bool multi_draw_indirect = false;
+    bool draw_indirect_first_instance = false;
+    bool multi_draw = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
     bool depth_bias_clamp = false;
@@ -2759,6 +2767,10 @@ VkPhysicalDevice_T* physical_device() {
         f.dualSrcBlend = VK_TRUE;
         f.logicOp = VK_TRUE;
         f.multiViewport = VK_TRUE;
+        // Indirect draw multi-draw and non-zero firstInstance are implemented
+        // by the shared direct/indirect expansion path on host and RTL.
+        f.multiDrawIndirect = VK_TRUE;
+        f.drawIndirectFirstInstance = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -8591,6 +8603,12 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
                 device, cmd.indirect_buffer, offset, &a, struct_bytes,
                 "vkCmdDrawIndirect", error);
             if (r != VK_SUCCESS) return r;
+            if (a.firstInstance != 0 && !device->draw_indirect_first_instance) {
+                *error = "vkCmdDrawIndirect: firstInstance=" +
+                         std::to_string(a.firstInstance) +
+                         " requires the drawIndirectFirstInstance feature";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             if (a.instanceCount == 0) continue;
             if (a.instanceCount > kMaxInstanceCount) {
                 *error = "vkCmdDrawIndirect: instanceCount=" +
@@ -8621,6 +8639,12 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
                 device, cmd.indirect_buffer, offset, &a, struct_bytes,
                 "vkCmdDrawIndexedIndirect", error);
             if (r != VK_SUCCESS) return r;
+            if (a.firstInstance != 0 && !device->draw_indirect_first_instance) {
+                *error = "vkCmdDrawIndexedIndirect: firstInstance=" +
+                         std::to_string(a.firstInstance) +
+                         " requires the drawIndirectFirstInstance feature";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
             if (a.instanceCount == 0) continue;
             if (a.instanceCount > kMaxInstanceCount) {
                 *error = "vkCmdDrawIndexedIndirect: instanceCount=" +
@@ -22433,10 +22457,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool storage_buffer_16bit_access_requested = false;
     bool uniform_and_storage_buffer_16bit_access_requested = false;
     bool storage_push_constant_16_requested = false;
+    bool multi_draw_indirect_enabled = false;
+    bool draw_indirect_first_instance_enabled = false;
+    bool multi_draw_requested = false;
     bool storage_input_output_16_requested = false;
     bool shader_float16_requested = false;
     bool shader_int16_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
+        if (f.multiDrawIndirect == VK_TRUE) multi_draw_indirect_enabled = true;
+        if (f.drawIndirectFirstInstance == VK_TRUE)
+            draw_indirect_first_instance_enabled = true;
+        f.multiDrawIndirect = VK_FALSE;
+        f.drawIndirectFirstInstance = VK_FALSE;
         if (f.depthClamp == VK_TRUE) depth_clamp_enabled = true;
         if (f.depthBiasClamp == VK_TRUE) depth_bias_clamp_enabled = true;
         if (f.fillModeNonSolid == VK_TRUE) fill_mode_non_solid_enabled = true;
@@ -23077,6 +23109,34 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     shader_draw_parameters_requested = true;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
+                if (f->vertexAttributeInstanceRateZeroDivisor) {
+                    ICD_ERROR("vkCreateDevice: "
+                              "vertexAttributeInstanceRateZeroDivisor is not "
+                              "supported (divisor 0 is rejected loudly)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->vertexAttributeInstanceRateDivisor) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_vertex_attribute_divisor") == 0 ||
+                            std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_KHR_vertex_attribute_divisor") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: "
+                                  "vertexAttributeInstanceRateDivisor requires "
+                                  "the VK_EXT_vertex_attribute_divisor "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderAtomicInt64Features*>(s);
                 if (nonzero(&f->shaderBufferInt64Atomics,
@@ -23406,35 +23466,6 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
-                const auto* f = reinterpret_cast<
-                    const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
-                // Per-instance divisors 1..maxVertexAttribDivisor are
-                // implemented; divisor 0 (zero-divisor constant fetch) is not
-                // advertised and rejects loudly.
-                if (f->vertexAttributeInstanceRateZeroDivisor) {
-                    ICD_ERROR("vkCreateDevice: vertexAttributeInstanceRate"
-                              "ZeroDivisor is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                if (f->vertexAttributeInstanceRateDivisor) {
-                    bool ext_enabled = false;
-                    for (uint32_t i = 0;
-                         i < pCreateInfo->enabledExtensionCount; ++i)
-                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
-                                        "VK_EXT_vertex_attribute_divisor") ==
-                            0)
-                            ext_enabled = true;
-                    if (!ext_enabled) {
-                        ICD_ERROR("vkCreateDevice: "
-                                  "vertexAttributeInstanceRateDivisor requires "
-                                  "the VK_EXT_vertex_attribute_divisor "
-                                  "extension to be enabled");
-                        return VK_ERROR_FEATURE_NOT_PRESENT;
-                    }
-                }
-                break;
-            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
@@ -23476,6 +23507,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                   "VK_EXT_multi_draw extension to be enabled");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
+                    multi_draw_requested = true;
                 }
                 break;
             }
@@ -23745,6 +23777,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_draw_parameters =
         shader_draw_parameters_requested ||
         shader_draw_parameters_ext_enabled;
+    dev->multi_draw_indirect = multi_draw_indirect_enabled;
+    dev->draw_indirect_first_instance =
+        draw_indirect_first_instance_enabled;
+    dev->multi_draw = multi_draw_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -32689,6 +32725,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (cr.requires_shader_draw_parameters &&
+            !d->shader_draw_parameters) {
+            ICD_ERROR("compute pipeline for '%s' rejected: shader declares "
+                      "the SPIR-V DrawParameters capability or "
+                      "SPV_KHR_shader_draw_parameters extension but the "
+                      "shaderDrawParameters feature is not enabled",
+                      stage.pName);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         if (cr.graphics.push_constant_access_end >
             cr.graphics.push_constant_access_offset) {
             const uint32_t begin = cr.graphics.push_constant_access_offset;
@@ -34777,11 +34823,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if ((vcr.graphics.uses_shader_draw_parameters ||
-             (has_fragment && fcr.graphics.uses_shader_draw_parameters)) &&
+        if ((vcr.requires_shader_draw_parameters ||
+             vcr.graphics.uses_shader_draw_parameters ||
+             (has_fragment &&
+              (fcr.requires_shader_draw_parameters ||
+               fcr.graphics.uses_shader_draw_parameters))) &&
             !d->shader_draw_parameters) {
-            ICD_ERROR("vkCreateGraphicsPipelines: shader reads "
-                      "gl_BaseVertex/gl_BaseInstance/gl_DrawIndex but the "
+            ICD_ERROR("vkCreateGraphicsPipelines: shader declares the SPIR-V "
+                      "DrawParameters capability or "
+                      "SPV_KHR_shader_draw_parameters extension but the "
                       "shaderDrawParameters feature is not enabled");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -41859,6 +41909,13 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
                   draw_count, kMaxDrawIndirectCount);
         return;
     }
+    if (!count_from_buffer && draw_count > 1 &&
+        !cb->device->multi_draw_indirect) {
+        ICD_ERROR("%s: drawCount %u requires the multiDrawIndirect feature "
+                  "(drawCount must be 0 or 1 when it is not enabled)",
+                  what, draw_count);
+        return;
+    }
     if (count_from_buffer) {
         VkBuffer_T* count_buf = reinterpret_cast<VkBuffer_T*>(count_buffer);
         if (!validate_indirect_count_buffer(count_buf, count_offset, draw_count,
@@ -42499,6 +42556,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiEXT(
     const VkMultiDrawInfoEXT* pVertexInfo, uint32_t instanceCount,
     uint32_t firstInstance, uint32_t stride) {
     if (!check_recording(commandBuffer, "vkCmdDrawMultiEXT")) return;
+    if (!commandBuffer->device->multi_draw) {
+        ICD_ERROR("vkCmdDrawMultiEXT: requires the VK_EXT_multi_draw "
+                  "multiDraw feature to be enabled");
+        return;
+    }
     if (drawCount > 64) {
         ICD_ERROR("vkCmdDrawMultiEXT: drawCount %u exceeds the bounded "
                   "maxMultiDrawCount 64", drawCount);
@@ -42534,6 +42596,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawMultiIndexedEXT(
     const VkMultiDrawIndexedInfoEXT* pIndexInfo, uint32_t instanceCount,
     uint32_t firstInstance, uint32_t stride, const int32_t* pVertexOffset) {
     if (!check_recording(commandBuffer, "vkCmdDrawMultiIndexedEXT")) return;
+    if (!commandBuffer->device->multi_draw) {
+        ICD_ERROR("vkCmdDrawMultiIndexedEXT: requires the VK_EXT_multi_draw "
+                  "multiDraw feature to be enabled");
+        return;
+    }
     if (drawCount > 64) {
         ICD_ERROR("vkCmdDrawMultiIndexedEXT: drawCount %u exceeds the "
                   "bounded maxMultiDrawCount 64", drawCount);

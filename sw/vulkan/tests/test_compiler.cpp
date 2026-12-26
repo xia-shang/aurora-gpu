@@ -1875,6 +1875,26 @@ void test_draw_parameters() {
     }
     {
         const std::string path =
+            std::string(AURORA_SPV_DIR) + "/draw_params_unsigned.spv";
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, ("draw_params_unsigned: " + error_text(cr)).c_str());
+        CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex &&
+                  cr.graphics.uses_shader_draw_parameters &&
+                  cr.requires_shader_draw_parameters,
+              "unsigned 32-bit vertex builtins accepted with metadata");
+    }
+    for (const char* file : {"draw_params_cap_only.spv",
+                             "draw_params_ext_only.spv"}) {
+        const std::string path = std::string(AURORA_SPV_DIR) + "/" + file;
+        aurora::CompileResult cr = compile_file(path);
+        CHECK(cr.ok, (std::string(file) + ": " + error_text(cr)).c_str());
+        CHECK(cr.requires_shader_draw_parameters &&
+                  !cr.graphics.uses_shader_draw_parameters,
+              (std::string(file) + ": capability/ext-only feature metadata")
+                  .c_str());
+    }
+    {
+        const std::string path =
             std::string(AURORA_SPV_DIR) + "/draw_params.frag.spv";
         aurora::CompileResult cr = compile_file(path);
         CHECK(cr.ok, ("draw_params.frag: " + error_text(cr)).c_str());
@@ -1898,11 +1918,11 @@ void test_draw_parameters() {
         {"draw_params_bad_frag_out.spv",
          "BaseVertex must be an Input variable",
          "fragment BaseVertex output rejected"},
-        {"draw_params_bad_uint.spv", "BaseVertex must be a signed 32-bit",
-         "unsigned BaseVertex rejected"},
-        {"draw_params_bad_vec.spv", "BaseInstance must be a signed 32-bit",
+        {"draw_params_bad_float.spv", "BaseVertex must be a 32-bit scalar",
+         "float BaseVertex rejected"},
+        {"draw_params_bad_vec.spv", "BaseInstance must be a 32-bit scalar",
          "vector BaseInstance rejected"},
-        {"draw_params_bad_i64.spv", "DrawIndex must be a signed 32-bit",
+        {"draw_params_bad_i64.spv", "DrawIndex must be a 32-bit scalar",
          "int64 DrawIndex rejected"},
         {"draw_params_bad_alias.spv",
          "BaseVertex must not carry a Location/Index",
@@ -1926,10 +1946,37 @@ void test_draw_parameters() {
         {"draw_params_bad_nocap.spv", "DrawParameters capability",
          "BaseVertex without DrawParameters capability rejected"},
         {"draw_params_bad_load_type.spv",
-         "BaseVertex must load as a signed 32-bit integer",
+         "BaseVertex must load as a 32-bit integer",
          "malformed BaseVertex OpLoad result type rejected"},
         {"draw_params_bad_geom.spv", "execution model 3",
          "geometry draw-parameter builtin rejected"},
+        {"draw_params_bad_tesc.spv", "Tessellation is not supported",
+         "tessellation-control draw-parameter builtin rejected"},
+        {"draw_params_bad_tese.spv", "Tessellation is not supported",
+         "tessellation-evaluation draw-parameter builtin rejected"},
+        {"draw_params_bad_vindex_frag.spv", "VertexIndex is a vertex-stage",
+         "fragment VertexIndex rejected"},
+        {"draw_params_bad_vindex_vec.spv",
+         "VertexIndex must be a 32-bit scalar integer",
+         "vector VertexIndex rejected"},
+        {"draw_params_bad_iindex_type.spv",
+         "InstanceIndex must be a 32-bit scalar integer",
+         "float InstanceIndex rejected"},
+        {"draw_params_bad_vindex_loc.spv",
+         "VertexIndex must not carry a Location/Index",
+         "VertexIndex/Location alias rejected"},
+        {"draw_params_bad_iindex_store.spv",
+         "store to a read-only storage class",
+         "store to InstanceIndex input rejected"},
+        {"draw_params_bad_vindex_dup.spv",
+         "multiple vertex VertexIndex declarations",
+         "duplicate VertexIndex declarations rejected"},
+        {"draw_params_bad_iindex_struct.spv",
+         "InstanceIndex must be a standalone Input variable",
+         "struct-member InstanceIndex rejected"},
+        {"draw_params_bad_vindex_interp.spv",
+         "VertexIndex must not carry an interpolation qualifier",
+         "VertexIndex interpolation qualifier rejected"},
     };
     for (const Negative& n : kNeg) {
         const std::string path = std::string(AURORA_SPV_DIR) + "/" + n.file;
@@ -1938,7 +1985,7 @@ void test_draw_parameters() {
         CHECK(cr.error.find(n.needle) != std::string::npos,
               (std::string(n.label) + ": " + cr.error).c_str());
     }
-    std::printf("  draw_parameters: metadata + 16 negative declarations ok\n");
+    std::printf("  draw_parameters: metadata + 26 negative declarations ok\n");
 }
 
 // Vulkan 1.1 StorageInputOutput16: 16-bit vertex outputs / fragment inputs
