@@ -45,6 +45,7 @@ void usage() {
         "                          (out-of-range/null reads zero, writes drop)\n"
         "  --scalar-block-layout   enable Vulkan scalarBlockLayout rules\n"
         "  --uniform-buffer-standard-layout  enable std430 uniform blocks\n"
+        "  --relaxed-block-layout  enable Vulkan 1.1 relaxed block layout\n"
         "  --shader-demote-to-helper-invocation  enable OpDemoteToHelperInvocation\n"
         "  --shader-terminate-invocation  enable OpTerminateInvocation\n"
         "  --shader-zero-initialize-workgroup-memory  enable Workgroup zero-init\n"
@@ -160,6 +161,8 @@ int main(int argc, char** argv) {
             opts.scalar_block_layout = true;
         } else if (a == "--uniform-buffer-standard-layout") {
             opts.uniform_buffer_standard_layout = true;
+        } else if (a == "--relaxed-block-layout") {
+            opts.relaxed_block_layout = true;
         } else if (a == "--shader-demote-to-helper-invocation") {
             opts.shader_demote_to_helper_invocation = true;
         } else if (a == "--shader-terminate-invocation") {

@@ -1,0 +1,1397 @@
+// Vulkan 1.1 promoted format/layout extensions: VK_KHR_image_format_list
+// (VkImageFormatListCreateInfo, mutable-format views, extended usage and
+// view usage), VK_KHR_relaxed_block_layout, and the bounded
+// VK_KHR_maintenance1/2 image-view interactions on host RefBackend and the
+// RTL SimBackend.
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                    \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,       \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(_r), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+bool dump_enabled(std::string* dir) {
+    const char* d = std::getenv("AURORA_VK_FORMATS_OUT");
+    if (!d || !*d) return false;
+    *dir = d;
+    return true;
+}
+
+void write_dump(const std::string& dir, const char* name,
+                const std::vector<uint8_t>& data) {
+    if (dir.empty()) return;
+    std::string path = dir + "/" + name;
+    std::ofstream f(path, std::ios::binary);
+    if (!f) {
+        std::fprintf(stderr, "FAIL: cannot write dump %s\n", path.c_str());
+        ++g_failures;
+        return;
+    }
+    f.write(reinterpret_cast<const char*>(data.data()),
+            static_cast<std::streamsize>(data.size()));
+}
+
+bool has_extension(const std::vector<VkExtensionProperties>& exts,
+                   const char* name) {
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+
+struct Ctx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    std::string backend;
+
+    bool init() {
+        CHECK(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        CHECK(count == 1, "one physical device");
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        const char* b = std::getenv("AURORA_VK_BACKEND");
+        backend = b ? b : "ref";
+
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        const char* wanted[] = {
+            "VK_KHR_image_format_list",
+            "VK_KHR_relaxed_block_layout",
+            "VK_KHR_maintenance1",
+            "VK_KHR_maintenance2",
+        };
+        bool all_exts = true;
+        for (const char* w : wanted)
+            if (!has_extension(exts, w)) {
+                std::fprintf(stderr, "missing extension %s\n", w);
+                all_exts = false;
+            }
+        CHECK(all_exts, "format/layout promoted extensions advertised");
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount =
+            static_cast<uint32_t>(sizeof(wanted) / sizeof(wanted[0]));
+        dci.ppEnabledExtensionNames = wanted;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        if (!device) return false;
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        PFN_vkVoidFunction p = vkGetDeviceProcAddr(device,
+                                                    "vkTrimCommandPoolKHR");
+        CHECK(p != nullptr, "maintenance1 vkTrimCommandPoolKHR resolves");
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo cai{};
+        cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        cai.commandPool = pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &cai, &cb));
+        return device != VK_NULL_HANDLE;
+    }
+
+    void destroy() {
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+        device = VK_NULL_HANDLE;
+        instance = VK_NULL_HANDLE;
+    }
+
+    uint32_t mem_type(VkMemoryPropertyFlags flags) {
+        VkPhysicalDeviceMemoryProperties mp{};
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i)
+            if ((mp.memoryTypes[i].propertyFlags & flags) == flags) return i;
+        return 0;
+    }
+
+    VkShaderModule shader(const std::string& name) {
+        std::vector<uint8_t> blob =
+            read_file(std::string(AURORA_SPV_DIR) + "/" + name);
+        VkShaderModuleCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+        si.codeSize = blob.size();
+        si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (blob.empty() || (blob.size() % 4) != 0) {
+            std::fprintf(stderr, "FAIL: missing/invalid shader %s\n",
+                         name.c_str());
+            ++g_failures;
+            return m;
+        }
+        VK_CHECK(vkCreateShaderModule(device, &si, nullptr, &m));
+        return m;
+    }
+
+    void begin() {
+        VK_CHECK(vkResetCommandBuffer(cb, 0));
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(cb, &bi));
+    }
+
+    void submit() {
+        VK_CHECK(vkEndCommandBuffer(cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(queue));
+    }
+};
+
+struct Buffer {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkDeviceSize size = 0;
+};
+
+Buffer make_buffer(Ctx& c, VkDeviceSize size, VkBufferUsageFlags usage) {
+    Buffer b{};
+    b.size = size;
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VK_CHECK(vkCreateBuffer(c.device, &bi, nullptr, &b.buffer));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(c.device, b.buffer, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = c.mem_type(
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    VK_CHECK(vkAllocateMemory(c.device, &ai, nullptr, &b.memory));
+    VK_CHECK(vkBindBufferMemory(c.device, b.buffer, b.memory, 0));
+    return b;
+}
+
+void destroy_buffer(Ctx& c, Buffer& b) {
+    if (b.buffer) vkDestroyBuffer(c.device, b.buffer, nullptr);
+    if (b.memory) vkFreeMemory(c.device, b.memory, nullptr);
+    b = {};
+}
+
+void write_buffer(Ctx& c, Buffer& b, const void* data, size_t size) {
+    void* p = nullptr;
+    VK_CHECK(vkMapMemory(c.device, b.memory, 0, VK_WHOLE_SIZE, 0, &p));
+    std::memcpy(p, data, std::min<size_t>(size, static_cast<size_t>(b.size)));
+    vkUnmapMemory(c.device, b.memory);
+}
+
+std::vector<uint8_t> read_buffer(Ctx& c, Buffer& b, size_t size) {
+    std::vector<uint8_t> out(size, 0);
+    void* p = nullptr;
+    VK_CHECK(vkMapMemory(c.device, b.memory, 0, VK_WHOLE_SIZE, 0, &p));
+    std::memcpy(out.data(), p, std::min<size_t>(size, out.size()));
+    vkUnmapMemory(c.device, b.memory);
+    return out;
+}
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    uint32_t width = 0, height = 0;
+};
+
+VkResult try_create_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
+                          VkImageUsageFlags usage, VkImageCreateFlags flags,
+                          const std::vector<VkFormat>& list,
+                          VkImageLayout initial, Image* out) {
+    *out = Image{};
+    VkImageFormatListCreateInfo fl{};
+    fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+    fl.viewFormatCount = static_cast<uint32_t>(list.size());
+    fl.pViewFormats = list.empty() ? nullptr : list.data();
+    VkImageCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ci.pNext = list.empty() ? nullptr : &fl;
+    ci.flags = flags;
+    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.format = fmt;
+    ci.extent = {w, h, 1};
+    ci.mipLevels = 1;
+    ci.arrayLayers = 1;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_LINEAR;
+    ci.usage = usage;
+    ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ci.initialLayout = initial;
+    VkImage im = VK_NULL_HANDLE;
+    VkResult r = vkCreateImage(c.device, &ci, nullptr, &im);
+    if (r != VK_SUCCESS) return r;
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(c.device, im, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = c.mem_type(VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    r = vkAllocateMemory(c.device, &ai, nullptr, &mem);
+    if (r != VK_SUCCESS) {
+        vkDestroyImage(c.device, im, nullptr);
+        return r;
+    }
+    r = vkBindImageMemory(c.device, im, mem, 0);
+    if (r != VK_SUCCESS) {
+        vkFreeMemory(c.device, mem, nullptr);
+        vkDestroyImage(c.device, im, nullptr);
+        return r;
+    }
+    out->image = im;
+    out->memory = mem;
+    out->format = fmt;
+    out->width = w;
+    out->height = h;
+    return VK_SUCCESS;
+}
+
+Image make_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
+                 VkImageUsageFlags usage, VkImageCreateFlags flags,
+                 const std::vector<VkFormat>& list,
+                 VkImageLayout initial = VK_IMAGE_LAYOUT_UNDEFINED) {
+    Image im{};
+    VkResult r = try_create_image(c, fmt, w, h, usage, flags, list, initial,
+                                  &im);
+    CHECK(r == VK_SUCCESS, "valid image creation");
+    return im;
+}
+
+void destroy_image(Ctx& c, Image& im) {
+    if (im.image) vkDestroyImage(c.device, im.image, nullptr);
+    if (im.memory) vkFreeMemory(c.device, im.memory, nullptr);
+    im = {};
+}
+
+VkResult try_create_view(Ctx& c, const Image& im, VkFormat fmt,
+                         const VkImageViewUsageCreateInfo* usage_info,
+                         VkImageView* out) {
+    *out = VK_NULL_HANDLE;
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.pNext = usage_info;
+    vi.image = im.image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = fmt;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return vkCreateImageView(c.device, &vi, nullptr, out);
+}
+
+VkImageView make_view(Ctx& c, const Image& im, VkFormat fmt,
+                      bool with_usage = false,
+                      VkImageUsageFlags usage = 0) {
+    VkImageViewUsageCreateInfo ui{};
+    ui.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+    ui.usage = usage;
+    VkImageView v = VK_NULL_HANDLE;
+    VkResult r = try_create_view(c, im, fmt, with_usage ? &ui : nullptr, &v);
+    CHECK(r == VK_SUCCESS, "valid image view creation");
+    return v;
+}
+
+void upload_image(Ctx& c, Image& im, const std::vector<uint8_t>& bytes,
+                  VkImageLayout final_layout) {
+    Buffer src = make_buffer(c, bytes.size(),
+                             VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    write_buffer(c, src, bytes.data(), bytes.size());
+    c.begin();
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.image = im.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {im.width, im.height, 1};
+    vkCmdCopyBufferToImage(c.cb, src.buffer, im.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    VkImageMemoryBarrier b2 = b;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b2.newLayout = final_layout;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                       VK_ACCESS_SHADER_WRITE_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT |
+                             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 0, nullptr, 0, nullptr, 1, &b2);
+    c.submit();
+    destroy_buffer(c, src);
+}
+
+std::vector<uint8_t> readback_image(Ctx& c, Image& im,
+                                    VkImageLayout layout) {
+    const size_t bytes = static_cast<size_t>(im.width) * im.height * 4u;
+    Buffer dst = make_buffer(c, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    c.begin();
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {im.width, im.height, 1};
+    vkCmdCopyImageToBuffer(c.cb, im.image, layout, dst.buffer, 1, &r);
+    c.submit();
+    std::vector<uint8_t> out = read_buffer(c, dst, bytes);
+    destroy_buffer(c, dst);
+    return out;
+}
+
+struct Compute {
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+
+    bool create(Ctx& c, const char* shader,
+                const std::vector<VkDescriptorSetLayoutBinding>& bindings) {
+        VkDescriptorSetLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount = static_cast<uint32_t>(bindings.size());
+        li.pBindings = bindings.data();
+        VK_CHECK(vkCreateDescriptorSetLayout(c.device, &li, nullptr, &dsl));
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        pli.setLayoutCount = 1;
+        pli.pSetLayouts = &dsl;
+        VK_CHECK(vkCreatePipelineLayout(c.device, &pli, nullptr, &layout));
+        VkShaderModule mod = c.shader(shader);
+        VkComputePipelineCreateInfo cpi{};
+        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+        cpi.stage.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = layout;
+        VK_CHECK(vkCreateComputePipelines(c.device, VK_NULL_HANDLE, 1, &cpi,
+                                          nullptr, &pipe));
+        vkDestroyShaderModule(c.device, mod, nullptr);
+        VkDescriptorPoolSize sizes[3] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+            {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
+        };
+        // Also cover the two storage-buffer bindings used by probes.
+        VkDescriptorPoolSize all[4] = {
+            sizes[0], sizes[1], sizes[2],
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4},
+        };
+        VkDescriptorPoolCreateInfo dpi{};
+        dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        dpi.maxSets = 1;
+        dpi.poolSizeCount = 4;
+        dpi.pPoolSizes = all;
+        VK_CHECK(vkCreateDescriptorPool(c.device, &dpi, nullptr, &pool));
+        VkDescriptorSetAllocateInfo dai{};
+        dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dai.descriptorPool = pool;
+        dai.descriptorSetCount = 1;
+        dai.pSetLayouts = &dsl;
+        VK_CHECK(vkAllocateDescriptorSets(c.device, &dai, &set));
+        return pipe != VK_NULL_HANDLE;
+    }
+
+    void destroy(Ctx& c) {
+        if (pool) vkDestroyDescriptorPool(c.device, pool, nullptr);
+        if (pipe) vkDestroyPipeline(c.device, pipe, nullptr);
+        if (layout) vkDestroyPipelineLayout(c.device, layout, nullptr);
+        if (dsl) vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+        *this = {};
+    }
+};
+
+VkDescriptorSetLayoutBinding binding(uint32_t b, VkDescriptorType t,
+                                     VkShaderStageFlags stage) {
+    VkDescriptorSetLayoutBinding x{};
+    x.binding = b;
+    x.descriptorType = t;
+    x.descriptorCount = 1;
+    x.stageFlags = stage;
+    return x;
+}
+
+VkSampler make_sampler(Ctx& c) {
+    VkSamplerCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = VK_FILTER_NEAREST;
+    si.minFilter = VK_FILTER_NEAREST;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler s = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSampler(c.device, &si, nullptr, &s));
+    return s;
+}
+
+std::vector<uint8_t> sample_image(Ctx& c, const Image& img, VkFormat vfmt,
+                                  bool with_usage,
+                                  VkImageUsageFlags view_usage) {
+    VkImageView view =
+        make_view(c, img, vfmt, with_usage, view_usage);
+    VkSampler sampler = make_sampler(c);
+    Buffer out = make_buffer(c, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Compute cu;
+    cu.create(c, "format_list_sample.spv",
+              {binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                       VK_SHADER_STAGE_COMPUTE_BIT),
+               binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                       VK_SHADER_STAGE_COMPUTE_BIT)});
+    VkDescriptorImageInfo ii{};
+    ii.sampler = sampler;
+    ii.imageView = view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = out.buffer;
+    bi.offset = 0;
+    bi.range = out.size;
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = cu.set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType =
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[0].pImageInfo = &ii;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = cu.set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &bi;
+    vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+
+    c.begin();
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.pipe);
+    vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.layout,
+                            0, 1, &cu.set, 0, nullptr);
+    vkCmdDispatch(c.cb, 1, 1, 1);
+    c.submit();
+    std::vector<uint8_t> bytes = read_buffer(c, out, 64 * 16);
+    destroy_buffer(c, out);
+    vkDestroySampler(c.device, sampler, nullptr);
+    vkDestroyImageView(c.device, view, nullptr);
+    cu.destroy(c);
+    return bytes;
+}
+
+std::vector<uint8_t> storage_r32_read(Ctx& c, const Image& img,
+                                      VkFormat vfmt, bool with_usage,
+                                      VkImageUsageFlags view_usage) {
+    VkImageView view =
+        make_view(c, img, vfmt, with_usage, view_usage);
+    Buffer out = make_buffer(c, 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Compute cu;
+    cu.create(c, "format_storage_r32.spv",
+              {binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                       VK_SHADER_STAGE_COMPUTE_BIT),
+               binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                       VK_SHADER_STAGE_COMPUTE_BIT)});
+    VkDescriptorImageInfo ii{};
+    ii.imageView = view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = out.buffer;
+    bi.offset = 0;
+    bi.range = out.size;
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = cu.set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    writes[0].pImageInfo = &ii;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = cu.set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &bi;
+    vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+    c.begin();
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.pipe);
+    vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.layout,
+                            0, 1, &cu.set, 0, nullptr);
+    vkCmdDispatch(c.cb, 1, 1, 1);
+    c.submit();
+    std::vector<uint8_t> bytes = read_buffer(c, out, 64 * 4);
+    destroy_buffer(c, out);
+    vkDestroyImageView(c.device, view, nullptr);
+    cu.destroy(c);
+    return bytes;
+}
+
+std::vector<uint8_t> storage_rgba8_copy(Ctx& c, const Image& src,
+                                        VkFormat vfmt, bool with_usage,
+                                        VkImageUsageFlags view_usage) {
+    Image dst = make_image(c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+                           VK_IMAGE_USAGE_STORAGE_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                               VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                           VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+                           {VK_FORMAT_R8G8B8A8_UNORM},
+                           VK_IMAGE_LAYOUT_GENERAL);
+    VkImageView src_view =
+        make_view(c, src, vfmt, with_usage, view_usage);
+    VkImageView dst_view =
+        make_view(c, dst, VK_FORMAT_R8G8B8A8_UNORM, true,
+                  VK_IMAGE_USAGE_STORAGE_BIT |
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    Compute cu;
+    cu.create(c, "storage_image.spv",
+              {binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                       VK_SHADER_STAGE_COMPUTE_BIT),
+               binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                       VK_SHADER_STAGE_COMPUTE_BIT)});
+    VkDescriptorImageInfo ii[2]{};
+    ii[0].imageView = src_view;
+    ii[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ii[1].imageView = dst_view;
+    ii[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkWriteDescriptorSet writes[2]{};
+    for (int i = 0; i < 2; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = cu.set;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &ii[i];
+    }
+    vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+    c.begin();
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.pipe);
+    vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.layout,
+                            0, 1, &cu.set, 0, nullptr);
+    vkCmdDispatch(c.cb, 1, 1, 1);
+    c.submit();
+    std::vector<uint8_t> out =
+        readback_image(c, dst, VK_IMAGE_LAYOUT_GENERAL);
+    vkDestroyImageView(c.device, src_view, nullptr);
+    vkDestroyImageView(c.device, dst_view, nullptr);
+    cu.destroy(c);
+    destroy_image(c, dst);
+    return out;
+}
+
+std::vector<uint8_t> relaxed_layout_compute(Ctx& c) {
+    Buffer ub = make_buffer(c, 64, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+    Buffer sb = make_buffer(c, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    Buffer ob = make_buffer(c, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::vector<uint8_t> uinit(64, 0), sinit(64, 0);
+    auto put = [](std::vector<uint8_t>& v, size_t off, float x) {
+        std::memcpy(v.data() + off, &x, 4);
+    };
+    // UBO/SSBO relaxed offsets: vec3s at byte offsets 4..16 and 20..32.
+    for (int i = 0; i < 3; ++i) {
+        put(uinit, 4 + 4 * i, 1.0f + i);
+        put(uinit, 20 + 4 * i, 4.0f + i);
+        put(sinit, 4 + 4 * i, 7.0f + i);
+        put(sinit, 20 + 4 * i, 10.0f + i);
+    }
+    write_buffer(c, ub, uinit.data(), uinit.size());
+    write_buffer(c, sb, sinit.data(), sinit.size());
+    Compute cu;
+    cu.create(c, "relaxed_layout.spv",
+              {binding(0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                       VK_SHADER_STAGE_COMPUTE_BIT),
+               binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                       VK_SHADER_STAGE_COMPUTE_BIT),
+               binding(2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                       VK_SHADER_STAGE_COMPUTE_BIT)});
+    VkDescriptorBufferInfo bi[3]{};
+    bi[0] = {ub.buffer, 0, ub.size};
+    bi[1] = {sb.buffer, 0, sb.size};
+    bi[2] = {ob.buffer, 0, ob.size};
+    VkWriteDescriptorSet writes[3]{};
+    for (int i = 0; i < 3; ++i) {
+        writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = cu.set;
+        writes[i].dstBinding = static_cast<uint32_t>(i);
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = i == 0
+                                       ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+                                       : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &bi[i];
+    }
+    vkUpdateDescriptorSets(c.device, 3, writes, 0, nullptr);
+    c.begin();
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.pipe);
+    vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cu.layout,
+                            0, 1, &cu.set, 0, nullptr);
+    vkCmdDispatch(c.cb, 1, 1, 1);
+    c.submit();
+    std::vector<uint8_t> out = read_buffer(c, ob, 64 * 16);
+    destroy_buffer(c, ub);
+    destroy_buffer(c, sb);
+    destroy_buffer(c, ob);
+    cu.destroy(c);
+    return out;
+}
+
+struct DrawResult {
+    bool ok = false;
+    std::vector<uint8_t> bytes;
+};
+
+DrawResult draw_to_image(Ctx& c, Image& img, VkFormat vfmt,
+                         bool with_usage, VkImageUsageFlags view_usage) {
+    DrawResult res;
+    VkImageView view = make_view(c, img, vfmt, with_usage, view_usage);
+    if (!view) return res;
+    VkAttachmentDescription att{};
+    att.format = vfmt;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &view;
+    fbi.width = img.width;
+    fbi.height = img.height;
+    fbi.layers = 1;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+
+    VkShaderModule vs = c.shader("format_list_draw.vert.spv");
+    VkShaderModule fs = c.shader("format_list_draw.frag.spv");
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType =
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1] = stages[0];
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    VkVertexInputBindingDescription bind{0, 16,
+                                         VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attr{
+        0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    VkPipelineVertexInputStateCreateInfo vi{};
+    vi.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vi.vertexBindingDescriptionCount = 1;
+    vi.pVertexBindingDescriptions = &bind;
+    vi.vertexAttributeDescriptionCount = 1;
+    vi.pVertexAttributeDescriptions = &attr;
+    VkPipelineInputAssemblyStateCreateInfo ia{};
+    ia.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, float(img.width), float(img.height), 0, 1};
+    VkRect2D sc{{0, 0}, {img.width, img.height}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(c.device, &pli, nullptr, &layout));
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 2;
+    gp.pStages = stages;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pColorBlendState = &cbs;
+    gp.layout = layout;
+    gp.renderPass = rp;
+    gp.subpass = 0;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateGraphicsPipelines(c.device, VK_NULL_HANDLE, 1, &gp,
+                                       nullptr, &pipe));
+
+    const float verts[6 * 4] = {
+        -1.0f, -1.0f, 0.0f, 1.0f, 1.0f, -1.0f, 0.0f, 1.0f,
+        -1.0f, 1.0f, 0.0f, 1.0f, -1.0f, 1.0f, 0.0f, 1.0f,
+        1.0f, -1.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 1.0f,
+    };
+    Buffer vb = make_buffer(c, sizeof verts,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+    write_buffer(c, vb, verts, sizeof verts);
+    const size_t image_bytes =
+        static_cast<size_t>(img.width) * img.height * 4u;
+    Buffer dst = make_buffer(c, image_bytes,
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+    c.begin();
+    VkClearValue clear{};
+    clear.color = {{0.0f, 0.0f, 0.0f, 1.0f}};
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {img.width, img.height}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize zero = 0;
+    vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &zero);
+    vkCmdDraw(c.cb, 6, 1, 0, 0);
+    vkCmdEndRenderPass(c.cb);
+    VkImageMemoryBarrier bar{};
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.image = img.image;
+    bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+    bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                        VK_ACCESS_TRANSFER_WRITE_BIT;
+    bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &bar);
+    VkBufferImageCopy r{};
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {img.width, img.height, 1};
+    vkCmdCopyImageToBuffer(c.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.buffer,
+                           1, &r);
+    c.submit();
+    res.bytes = read_buffer(c, dst, image_bytes);
+    res.ok = true;
+    destroy_buffer(c, vb);
+    destroy_buffer(c, dst);
+    vkDestroyPipeline(c.device, pipe, nullptr);
+    vkDestroyPipelineLayout(c.device, layout, nullptr);
+    vkDestroyShaderModule(c.device, vs, nullptr);
+    vkDestroyShaderModule(c.device, fs, nullptr);
+    vkDestroyFramebuffer(c.device, fb, nullptr);
+    vkDestroyRenderPass(c.device, rp, nullptr);
+    vkDestroyImageView(c.device, view, nullptr);
+    return res;
+}
+
+}  // namespace
+
+int main() {
+    std::string dump_dir;
+    dump_enabled(&dump_dir);
+    Ctx c;
+    if (!c.init()) {
+        std::fprintf(stderr, "FAIL: context init\n");
+        return 1;
+    }
+
+    // ---- extension / query / format-property argument validation --------
+    {
+        const VkImageCreateFlags flags =
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+            VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        VkImageFormatProperties ifp{};
+        VK_CHECK(vkGetPhysicalDeviceImageFormatProperties(
+            c.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_LINEAR,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT, &ifp));
+        CHECK(ifp.maxExtent.width >= 4096, "mutable format query limits");
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D,
+                  VK_IMAGE_TILING_LINEAR,
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, flags, &ifp) ==
+                  VK_SUCCESS,
+              "extended-usage query accepts a compatible color view");
+        CHECK(vkGetPhysicalDeviceImageFormatProperties(
+                  c.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D,
+                  VK_IMAGE_TILING_LINEAR,
+                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, flags, &ifp) !=
+                  VK_SUCCESS,
+              "extended-usage query rejects unsupported depth usage");
+
+        VkPhysicalDeviceImageFormatInfo2 info{};
+        info.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2;
+        info.format = VK_FORMAT_R8G8B8A8_UNORM;
+        info.type = VK_IMAGE_TYPE_2D;
+        info.tiling = VK_IMAGE_TILING_LINEAR;
+        info.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT;
+        info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        VkFormat good_list[] = {VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_FORMAT_R8G8B8A8_SRGB};
+        VkImageFormatListCreateInfo fl{};
+        fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+        fl.viewFormatCount = 2;
+        fl.pViewFormats = good_list;
+        info.pNext = &fl;
+        VkImageFormatProperties2 ifp2{};
+        ifp2.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2;
+        VK_CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                            &ifp2));
+        CHECK(ifp2.imageFormatProperties.maxExtent.width >= 4096,
+              "format-list query accepted");
+        VkFormat bad_list[] = {VK_FORMAT_D32_SFLOAT};
+        fl.viewFormatCount = 1;
+        fl.pViewFormats = bad_list;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) != VK_SUCCESS,
+              "incompatible format-list query rejected");
+        VkFormat undef_list[] = {VK_FORMAT_UNDEFINED};
+        fl.pViewFormats = undef_list;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) != VK_SUCCESS,
+              "undefined format-list query rejected");
+        fl.viewFormatCount = 2;
+        fl.pViewFormats = good_list;
+        info.flags = 0;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) != VK_SUCCESS,
+              "multi-format list without MUTABLE_FORMAT rejected");
+        info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        fl.viewFormatCount = 1;
+        fl.pViewFormats = nullptr;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) != VK_SUCCESS,
+              "null format-list pointer rejected");
+        fl.viewFormatCount = 2;
+        fl.pViewFormats = good_list;
+        VkImageFormatListCreateInfo fl2 = fl;
+        fl.pNext = &fl2;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) != VK_SUCCESS,
+              "duplicate format-list pNext rejected");
+        fl.pNext = nullptr;
+        VkBaseInStructure bad_chain{};
+        bad_chain.sType = static_cast<VkStructureType>(0x7fff0001);
+        info.pNext = &bad_chain;
+        CHECK(vkGetPhysicalDeviceImageFormatProperties2(c.phys, &info,
+                                                        &ifp2) ==
+                  VK_ERROR_FEATURE_NOT_PRESENT,
+              "unknown query pNext rejected loudly");
+        info.pNext = nullptr;
+    }
+    std::printf("formats_layout extension/feature contract PASS\n");
+
+    // ---- image creation format-list / mutable / extended usage matrix ---
+    {
+        Image tmp{};
+        auto try_img = [&](VkFormat fmt, VkImageUsageFlags usage,
+                           VkImageCreateFlags flags,
+                           const std::vector<VkFormat>& list,
+                           VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED) {
+            return try_create_image(c, fmt, 8, 8, usage, flags, list, layout,
+                                    &tmp);
+        };
+        const auto mut = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        const auto ext = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        const VkImageUsageFlags sampled = VK_IMAGE_USAGE_SAMPLED_BIT;
+        // null pViewFormats can only be built directly, not via helper.
+        {
+            VkImageFormatListCreateInfo fl{};
+            fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
+            fl.viewFormatCount = 1;
+            fl.pViewFormats = nullptr;
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.pNext = &fl;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ci.extent = {8, 8, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+            ci.usage = sampled;
+            ci.flags = mut;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage out = VK_NULL_HANDLE;
+            CHECK(vkCreateImage(c.device, &ci, nullptr, &out) != VK_SUCCESS,
+                  "null pViewFormats rejected");
+        }
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, mut,
+                      {VK_FORMAT_UNDEFINED}) != VK_SUCCESS,
+              "undefined view format rejected");
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, mut,
+                      {VK_FORMAT_D32_SFLOAT}) != VK_SUCCESS,
+              "incompatible view format rejected");
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, mut,
+                      {VK_FORMAT_R8G8B8A8_SNORM}) != VK_SUCCESS,
+              "unsupported compatible-class format rejected loudly");
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, 0,
+                      {VK_FORMAT_R8G8B8A8_UNORM,
+                       VK_FORMAT_R8G8B8A8_SRGB}) != VK_SUCCESS,
+              "multi-format list requires MUTABLE_FORMAT");
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, mut,
+                      {VK_FORMAT_R8G8B8A8_UNORM}) == VK_SUCCESS,
+              "mutable format list image accepts");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_img(VK_FORMAT_R32_UINT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                      mut, {VK_FORMAT_R32_UINT,
+                            VK_FORMAT_R8G8B8A8_UNORM}) != VK_SUCCESS,
+              "R32_UINT color usage rejected without EXTENDED_USAGE");
+        CHECK(try_img(VK_FORMAT_R32_UINT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                      mut | ext, {VK_FORMAT_R32_UINT,
+                                  VK_FORMAT_R8G8B8A8_UNORM}) == VK_SUCCESS,
+              "R32_UINT color usage accepted with EXTENDED_USAGE");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_SRGB,
+                      VK_IMAGE_USAGE_STORAGE_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                      mut | ext, {VK_FORMAT_R8G8B8A8_SRGB,
+                                  VK_FORMAT_R8G8B8A8_UNORM}) == VK_SUCCESS,
+              "sRGB image STORAGE accepted via compatible UNORM view");
+        if (tmp.image) destroy_image(c, tmp);
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_SRGB,
+                      VK_IMAGE_USAGE_STORAGE_BIT, mut | ext,
+                      {VK_FORMAT_R8G8B8A8_SRGB}) != VK_SUCCESS,
+              "extended usage still rejects no-view-format support");
+        CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled,
+                      mut | VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT,
+                      {VK_FORMAT_R8G8B8A8_UNORM}) != VK_SUCCESS,
+              "block-texel-view-compatible bit rejected loudly");
+        {
+            VkBaseInStructure bad{};
+            bad.sType = static_cast<VkStructureType>(0x7fff0002);
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.pNext = &bad;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ci.extent = {8, 8, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_LINEAR;
+            ci.usage = sampled;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage out = VK_NULL_HANDLE;
+            CHECK(vkCreateImage(c.device, &ci, nullptr, &out) ==
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                  "unknown image pNext rejected loudly");
+        }
+    }
+    std::printf("formats_layout image format list/query validation PASS\n");
+
+    // ---- mutable view / usage override validation -----------------------
+    {
+        const auto mut = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+        const auto ext = VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        Image plain = make_image(c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                                 0, {});
+        VkImageView iv = VK_NULL_HANDLE;
+        CHECK(try_create_view(c, plain, VK_FORMAT_R8G8B8A8_SRGB, nullptr,
+                              &iv) != VK_SUCCESS,
+              "view format change without MUTABLE_FORMAT rejected");
+        CHECK(try_create_view(c, plain, VK_FORMAT_R8G8B8A8_UNORM, nullptr,
+                              &iv) == VK_SUCCESS,
+              "matching view format accepted");
+        if (iv) vkDestroyImageView(c.device, iv, nullptr);
+
+        Image with_list = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            mut, {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB});
+        CHECK(try_create_view(c, with_list, VK_FORMAT_R8G8B8A8_SRGB, nullptr,
+                              &iv) == VK_SUCCESS,
+              "view in explicit format list accepted");
+        if (iv) vkDestroyImageView(c.device, iv, nullptr);
+        CHECK(try_create_view(c, with_list, VK_FORMAT_R32_UINT, nullptr,
+                              &iv) != VK_SUCCESS,
+              "compatible format absent from list rejected");
+        Image excl_list = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            mut, {VK_FORMAT_R8G8B8A8_SRGB});
+        CHECK(try_create_view(c, excl_list, VK_FORMAT_R8G8B8A8_UNORM, nullptr,
+                              &iv) != VK_SUCCESS,
+              "image format omitted from format list rejected for view");
+        CHECK(try_create_view(c, excl_list, VK_FORMAT_R8G8B8A8_SRGB, nullptr,
+                              &iv) == VK_SUCCESS,
+              "listed format view accepted");
+        if (iv) vkDestroyImageView(c.device, iv, nullptr);
+
+        Image no_list = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_STORAGE_BIT,
+            mut, {});
+        {
+            VkImageViewUsageCreateInfo ui{};
+            ui.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            ui.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+            CHECK(try_create_view(c, no_list, VK_FORMAT_R32_UINT, &ui, &iv) ==
+                      VK_SUCCESS,
+                  "compatible mutable view without list accepted");
+            if (iv) vkDestroyImageView(c.device, iv, nullptr);
+            CHECK(try_create_view(c, no_list, VK_FORMAT_R32_UINT, nullptr,
+                                  &iv) != VK_SUCCESS,
+                  "incompatible inherited view usage rejected");
+        }
+        CHECK(try_create_view(c, no_list, VK_FORMAT_R16_UNORM, nullptr, &iv) !=
+                  VK_SUCCESS,
+              "incompatible-size mutable view rejected");
+        CHECK(try_create_view(c, no_list, VK_FORMAT_D32_SFLOAT, nullptr,
+                              &iv) != VK_SUCCESS,
+              "depth format mutable view rejected");
+
+        Image ext_img = make_image(
+            c, VK_FORMAT_R32_UINT, 8, 8,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            mut | ext, {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM});
+        {
+            VkImageViewUsageCreateInfo ui{};
+            ui.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            ui.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R32_UINT, &ui, &iv) ==
+                      VK_SUCCESS,
+                  "valid view usage subset accepted");
+            if (iv) vkDestroyImageView(c.device, iv, nullptr);
+            ui.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R32_UINT, &ui, &iv) !=
+                      VK_SUCCESS,
+                  "view usage unsupported by view format rejected");
+            ui.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, &ui,
+                                  &iv) != VK_SUCCESS,
+                  "view usage absent from image usage rejected");
+            ui.usage = 0;
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, &ui,
+                                  &iv) != VK_SUCCESS,
+                  "zero view usage rejected");
+            VkImageViewUsageCreateInfo ui2 = ui;
+            ui.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO;
+            ui.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+            ui.pNext = &ui2;
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, &ui,
+                                  &iv) != VK_SUCCESS,
+                  "duplicate view usage pNext rejected");
+            ui.pNext = nullptr;
+            VkBaseInStructure bad{};
+            bad.sType = static_cast<VkStructureType>(0x7fff0003);
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.pNext = &bad;
+            vi.image = ext_img.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            CHECK(vkCreateImageView(c.device, &vi, nullptr, &iv) ==
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                  "unknown view pNext rejected loudly");
+        }
+        destroy_image(c, ext_img);
+        destroy_image(c, no_list);
+        destroy_image(c, excl_list);
+        destroy_image(c, with_list);
+        destroy_image(c, plain);
+    }
+    std::printf("formats_layout mutable view/extended usage validation PASS\n");
+
+    // ---- mutable-format sampling compute --------------------------------
+    {
+        std::vector<uint8_t> raw(8 * 8 * 4);
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 8; ++x) {
+                uint8_t* p = raw.data() + (y * 8 + x) * 4;
+                p[0] = static_cast<uint8_t>(128 + x * 3);
+                p[1] = static_cast<uint8_t>(64 + y * 5);
+                p[2] = static_cast<uint8_t>(200 - x * 2);
+                p[3] = 255;
+            }
+        Image mut_img = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB});
+        upload_image(c, mut_img, raw,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        Image native_img = make_image(
+            c, VK_FORMAT_R8G8B8A8_SRGB, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0,
+            {});
+        upload_image(c, native_img, raw,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        std::vector<uint8_t> out_srgb_mut =
+            sample_image(c, mut_img, VK_FORMAT_R8G8B8A8_SRGB, true,
+                         VK_IMAGE_USAGE_SAMPLED_BIT);
+        std::vector<uint8_t> out_srgb_native =
+            sample_image(c, native_img, VK_FORMAT_R8G8B8A8_SRGB, false, 0);
+        std::vector<uint8_t> out_unorm_mut =
+            sample_image(c, mut_img, VK_FORMAT_R8G8B8A8_UNORM, false, 0);
+        CHECK(out_srgb_mut == out_srgb_native,
+              "mutable sRGB view sampling matches native sRGB image");
+        CHECK(out_srgb_mut != out_unorm_mut,
+              "mutable sRGB and UNORM views decode differently");
+        float lane0[4] = {};
+        std::memcpy(lane0, out_srgb_mut.data(), sizeof lane0);
+        const float expect_r = std::pow(128.0f / 255.0f, 2.2f);
+        CHECK(std::fabs(lane0[0] - expect_r) < 0.02f,
+              "sRGB view sampled value is sRGB-decoded");
+        float unorm0[4] = {};
+        std::memcpy(unorm0, out_unorm_mut.data(), sizeof unorm0);
+        CHECK(std::fabs(unorm0[0] - 128.0f / 255.0f) < 1e-4f,
+              "UNORM view sampled value is linear");
+        write_dump(dump_dir, "sample_srgb_mutable.bin", out_srgb_mut);
+        write_dump(dump_dir, "sample_srgb_native.bin", out_srgb_native);
+        write_dump(dump_dir, "sample_unorm_mutable.bin", out_unorm_mut);
+        destroy_image(c, native_img);
+        destroy_image(c, mut_img);
+    }
+    std::printf("formats_layout mutable sampling compute PASS\n");
+
+    // ---- mutable-format storage image view (R32_UINT of RGBA8_UNORM) ----
+    {
+        std::vector<uint8_t> raw(64 * 4);
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t w = 0x11223344u + i * 0x01010101u;
+            std::memcpy(raw.data() + i * 4, &w, 4);
+        }
+        Image im = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R32_UINT},
+            VK_IMAGE_LAYOUT_GENERAL);
+        upload_image(c, im, raw, VK_IMAGE_LAYOUT_GENERAL);
+        std::vector<uint8_t> out =
+            storage_r32_read(c, im, VK_FORMAT_R32_UINT, true,
+                             VK_IMAGE_USAGE_STORAGE_BIT);
+        int bad = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t got = 0, want = 0;
+            std::memcpy(&got, out.data() + i * 4, 4);
+            std::memcpy(&want, raw.data() + i * 4, 4);
+            if (got != want) ++bad;
+        }
+        CHECK(bad == 0, "R32_UINT mutable view sees raw RGBA8 words");
+        write_dump(dump_dir, "storage_r32_view.bin", out);
+        destroy_image(c, im);
+    }
+    std::printf("formats_layout mutable storage compute PASS\n");
+
+    // ---- extended-usage image storage compute ---------------------------
+    {
+        std::vector<uint8_t> raw(64 * 4);
+        for (uint32_t i = 0; i < raw.size(); ++i)
+            raw[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        Image src = make_image(
+            c, VK_FORMAT_R8G8B8A8_SRGB, 8, 8,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM},
+            VK_IMAGE_LAYOUT_GENERAL);
+        upload_image(c, src, raw, VK_IMAGE_LAYOUT_GENERAL);
+        std::vector<uint8_t> out =
+            storage_rgba8_copy(c, src, VK_FORMAT_R8G8B8A8_UNORM, true,
+                               VK_IMAGE_USAGE_STORAGE_BIT |
+                                   VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        CHECK(out == raw,
+              "extended-usage RGBA8_UNORM view storage copy exact");
+        write_dump(dump_dir, "storage_ext_usage.bin", out);
+        destroy_image(c, src);
+    }
+    std::printf("formats_layout extended usage compute PASS\n");
+
+    // ---- relaxed block layout compute -----------------------------------
+    {
+        std::vector<uint8_t> out = relaxed_layout_compute(c);
+        int bad = 0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            float got[4] = {};
+            std::memcpy(got, out.data() + i * 16, 16);
+            const float base[3] = {1.0f + 7.0f + 4.0f + 10.0f,
+                                   2.0f + 8.0f + 5.0f + 11.0f,
+                                   3.0f + 9.0f + 6.0f + 12.0f};
+            for (int k = 0; k < 3; ++k)
+                if (got[k] != base[k] + static_cast<float>(i)) ++bad;
+            if (got[3] != 1.0f) ++bad;
+        }
+        CHECK(bad == 0, "relaxed UBO/SSBO offsets compute exact");
+        write_dump(dump_dir, "relaxed_layout.bin", out);
+    }
+    std::printf("formats_layout relaxed layout compute PASS\n");
+
+    // ---- mutable-format draw + extended usage draw ----------------------
+    {
+        const VkImageUsageFlags draw_usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        Image native_srgb = make_image(
+            c, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, draw_usage, 0, {});
+        Image native_unorm = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, draw_usage, 0, {});
+        Image mut = make_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, draw_usage,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB});
+        Image ext_img = make_image(
+            c, VK_FORMAT_R32_UINT, 8, 8, draw_usage,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM});
+
+        DrawResult rs = draw_to_image(c, native_srgb, VK_FORMAT_R8G8B8A8_SRGB,
+                                      false, 0);
+        DrawResult ru = draw_to_image(c, native_unorm,
+                                      VK_FORMAT_R8G8B8A8_UNORM, false, 0);
+        DrawResult rm = draw_to_image(
+            c, mut, VK_FORMAT_R8G8B8A8_SRGB, true,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        DrawResult re = draw_to_image(
+            c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        CHECK(rs.ok && ru.ok && rm.ok && re.ok, "all draws completed");
+        if (rs.ok && ru.ok && rm.ok && re.ok) {
+            CHECK(rm.bytes == rs.bytes,
+                  "mutable sRGB view draw matches native sRGB draw");
+            CHECK(rm.bytes != ru.bytes,
+                  "mutable sRGB view draw differs from UNORM draw");
+            CHECK(re.bytes == ru.bytes,
+                  "extended-usage RGBA8 view draw matches native UNORM draw");
+            // Exact linear/sRGB encoding for the constant fragment colour.
+            uint32_t px_u = 0, px_s = 0;
+            std::memcpy(&px_u, ru.bytes.data(), 4);
+            std::memcpy(&px_s, rs.bytes.data(), 4);
+            CHECK((px_u & 0xFFu) == 64u && ((px_u >> 8) & 0xFFu) == 128u &&
+                      ((px_u >> 16) & 0xFFu) == 191u,
+                  "UNORM draw colour encodes linearly");
+            CHECK(((px_s >> 8) & 0xFFu) > 170u,
+                  "sRGB view draw colour encodes sRGB");
+            write_dump(dump_dir, "draw_srgb_native.bin", rs.bytes);
+            write_dump(dump_dir, "draw_unorm_native.bin", ru.bytes);
+            write_dump(dump_dir, "draw_srgb_mutable.bin", rm.bytes);
+            write_dump(dump_dir, "draw_ext_usage.bin", re.bytes);
+        }
+        destroy_image(c, ext_img);
+        destroy_image(c, mut);
+        destroy_image(c, native_unorm);
+        destroy_image(c, native_srgb);
+    }
+    std::printf("formats_layout mutable-format draw PASS\n");
+    std::printf("test_formats_layout: %s\n",
+                g_failures == 0 ? "PASS" : "FAIL");
+
+    c.destroy();
+    if (g_failures) {
+        std::fprintf(stderr, "test_formats_layout: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    return 0;
+}

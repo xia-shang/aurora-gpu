@@ -422,8 +422,12 @@ enum SpvStorage : uint32_t {
 // Block layout rule selected by the enabled Vulkan features.  Uniform blocks
 // default to std140, storage/push blocks to std430; scalarBlockLayout relaxes
 // both to scalar alignment (SPIR-V Offset/MatrixStride/ArrayStride must still
-// be explicit and aligned to the selected rules).
-enum class LayoutRule { Std140, Std430, Scalar };
+// be explicit and aligned to the selected rules).  Vulkan 1.1's relaxed block
+// layout (VK_KHR_relaxed_block_layout) aligns vector members to scalar
+// alignment while retaining base alignment for arrays/structures/matrices and
+// the improper-straddle rule; RelaxedStd140 is the same vector relaxation for
+// a Block-decorated Uniform block without uniformBufferStandardLayout.
+enum class LayoutRule { Std140, Std430, Scalar, Relaxed, RelaxedStd140 };
 
 // SPIR-V scope and memory-semantics values (SPIR-V 1.6 §3.27).  The AISA v1
 // ATOM/ATOMS word is sequentially consistent at device scope, so it subsumes
@@ -1868,10 +1872,16 @@ private:
     }
     static uint32_t layout_vector_align(uint32_t n, uint32_t comp,
                                         LayoutRule rule) {
-        if (rule == LayoutRule::Scalar) return comp;
+        if (rule == LayoutRule::Scalar || rule == LayoutRule::Relaxed ||
+            rule == LayoutRule::RelaxedStd140)
+            return comp;
         if (n == 2) return 2 * comp;
         if (n == 3 || n == 4) return 4 * comp;
         return n * comp;
+    }
+    static bool layout_is_relaxed(LayoutRule rule) {
+        return rule == LayoutRule::Relaxed ||
+               rule == LayoutRule::RelaxedStd140;
     }
     uint32_t layout_align_of(uint32_t type_id, LayoutRule rule,
                              bool row_major) const {
@@ -1893,13 +1903,34 @@ private:
                 const Type* col = type_of(t->elem);
                 const uint32_t comp =
                     col ? layout_scalar_size(type_of(col->elem)) : 0;
-                const uint32_t va = layout_vector_align(n, comp, rule);
-                return rule == LayoutRule::Std140
-                           ? layout_round_up(va, 16)
-                           : va;
+                if (rule == LayoutRule::Scalar) return comp;
+                // Relaxed block layout only relaxes vector *members*; a
+                // matrix keeps the base alignment of its column/row vector
+                // array (std430), or the std140 extended alignment in a
+                // Block-decorated uniform block.
+                const uint32_t vec_align =
+                    n == 2 ? 2 * comp : (n == 3 || n == 4 ? 4 * comp
+                                                          : n * comp);
+                if (rule == LayoutRule::Std140 ||
+                    rule == LayoutRule::RelaxedStd140)
+                    return layout_round_up(vec_align, 16);
+                return vec_align;
             }
             case Type::Array:
             case Type::RuntimeArray: {
+                if (rule == LayoutRule::Relaxed) {
+                    // Arrays keep their element base alignment (std430).
+                    const uint32_t ea =
+                        layout_align_of(t->elem, LayoutRule::Std430,
+                                        row_major);
+                    return ea;
+                }
+                if (rule == LayoutRule::RelaxedStd140) {
+                    const uint32_t ea =
+                        layout_align_of(t->elem, LayoutRule::Std140,
+                                        row_major);
+                    return layout_round_up(ea, 16);
+                }
                 const uint32_t ea =
                     layout_align_of(t->elem, rule, row_major);
                 return rule == LayoutRule::Std140
@@ -1918,7 +1949,8 @@ private:
                         max_align, layout_align_of(t->members[m], rule, rm));
                 }
                 if (max_align == 0) max_align = 1;
-                return rule == LayoutRule::Std140
+                return (rule == LayoutRule::Std140 ||
+                        rule == LayoutRule::RelaxedStd140)
                            ? layout_round_up(max_align, 16)
                            : max_align;
             }
@@ -1931,16 +1963,29 @@ private:
     bool layout_error(LayoutRule rule, uint32_t storage,
                       const std::string& label, const std::string& detail,
                       std::string* error) const {
-        const char* rule_name = rule == LayoutRule::Std140
-                                    ? "std140"
-                                    : (rule == LayoutRule::Std430 ? "std430"
-                                                                   : "scalar");
+        const char* rule_name =
+            rule == LayoutRule::Std140
+                ? "std140"
+                : (rule == LayoutRule::Std430
+                       ? "std430"
+                       : ((rule == LayoutRule::Scalar)
+                              ? "scalar"
+                              : ((rule == LayoutRule::Relaxed)
+                                     ? "relaxed"
+                                     : "relaxed-std140")));
         std::string hint;
-        if (storage == StorageUniform && rule == LayoutRule::Std140) {
+        if (storage == StorageUniform &&
+            (rule == LayoutRule::Std140 ||
+             rule == LayoutRule::RelaxedStd140)) {
             hint = " (enable uniformBufferStandardLayout for std430 uniform "
-                   "blocks or scalarBlockLayout for scalar layout)";
-        } else if (rule == LayoutRule::Std430) {
-            hint = " (enable scalarBlockLayout for scalar layout)";
+                   "blocks, scalarBlockLayout for scalar layout or "
+                   "relaxedBlockLayout / VK_KHR_relaxed_block_layout for "
+                   "relaxed block layout)";
+        } else if (rule == LayoutRule::Std430 ||
+                   rule == LayoutRule::Relaxed) {
+            hint = " (enable scalarBlockLayout for scalar layout or "
+                   "relaxedBlockLayout / VK_KHR_relaxed_block_layout for "
+                   "relaxed block layout)";
         }
         return fail(error, "block '" + label + "' " + detail +
                                " violates the enabled " + rule_name +
@@ -1987,6 +2032,14 @@ private:
         if (seen && seen->count(key)) return true;
         if (seen) seen->insert(key);
         auto dit = decorations_.find(type_id);
+        struct RelaxedMemberTail {
+            uint32_t offset = 0;
+            uint32_t size = 0;
+            uint32_t align = 0;
+            uint32_t index = 0;
+            bool gap_type = false;
+        };
+        std::vector<RelaxedMemberTail> relaxed_members;
         for (size_t m = 0; m < t->members.size(); ++m) {
             const uint32_t mi = static_cast<uint32_t>(m);
             const bool row_major =
@@ -2008,6 +2061,33 @@ private:
                                         " is not aligned to " +
                                         std::to_string(align),
                                     error);
+            if (layout_is_relaxed(rule)) {
+                const Type* mt = type_of(member_type);
+                if (mt && mt->kind == Type::Vector) {
+                    const Type* et = type_of(mt->elem);
+                    const uint32_t comp = layout_scalar_size(et);
+                    const uint64_t bytes =
+                        static_cast<uint64_t>(mt->count) * comp;
+                    bool straddles = false;
+                    if (bytes <= 16 && bytes != 0) {
+                        const uint64_t last =
+                            static_cast<uint64_t>(off) + bytes - 1;
+                        straddles = (static_cast<uint64_t>(off) / 16) !=
+                                    (last / 16);
+                    } else if (bytes > 16) {
+                        straddles = (off % 16) != 0;
+                    }
+                    if (straddles)
+                        return layout_error(
+                            rule, storage, label,
+                            "member " + std::to_string(mi) +
+                                " Offset " + std::to_string(off) +
+                                " makes a " + std::to_string(mt->count) +
+                                "-component vector improperly straddle a "
+                                "16-byte boundary",
+                            error);
+                }
+            }
             const uint32_t matrix_id = matrix_leaf_type(member_type);
             if (matrix_id != 0) {
                 if (!dit->second.member_matrix_strides.count(mi))
@@ -2027,13 +2107,21 @@ private:
                 const uint32_t rows = matrix_rows(matrix_id);
                 const uint32_t cols = matrix_cols(matrix_id);
                 const uint32_t n = row_major ? cols : rows;
-                const uint32_t va =
-                    layout_vector_align(n, comp, rule);
-                const uint32_t req =
-                    rule == LayoutRule::Std140 ? layout_round_up(va, 16) : va;
+                uint32_t req = 0;
+                if (rule == LayoutRule::Scalar) {
+                    req = comp;
+                } else {
+                    const uint32_t va =
+                        n == 2 ? 2 * comp
+                               : (n == 3 || n == 4 ? 4 * comp : n * comp);
+                    req = (rule == LayoutRule::Std140 ||
+                           rule == LayoutRule::RelaxedStd140)
+                              ? layout_round_up(va, 16)
+                              : va;
+                }
                 const uint32_t min_bytes = n * comp;
-                if (comp == 0 || stride == 0 || (stride % req) != 0 ||
-                    stride < min_bytes)
+                if (comp == 0 || stride == 0 || req == 0 ||
+                    (stride % req) != 0 || stride < min_bytes)
                     return layout_error(rule, storage, label,
                                         "member " + std::to_string(mi) +
                                             " MatrixStride " +
@@ -2047,6 +2135,62 @@ private:
                                       label + "." + std::to_string(mi), seen,
                                       error))
                 return false;
+            if (layout_is_relaxed(rule)) {
+                const Type* mt = type_of(member_type);
+                RelaxedMemberTail rm;
+                rm.offset = off;
+                rm.index = mi;
+                rm.align = align;
+                rm.gap_type = mt && (mt->kind == Type::Struct ||
+                                     mt->kind == Type::Array ||
+                                     mt->kind == Type::RuntimeArray ||
+                                     mt->kind == Type::Matrix);
+                if (mt && mt->kind == Type::Matrix) {
+                    const uint32_t rows = matrix_rows(member_type);
+                    const uint32_t cols = matrix_cols(member_type);
+                    const uint32_t stride =
+                        dit != decorations_.end() &&
+                                dit->second.member_matrix_strides.count(mi)
+                            ? dit->second.member_matrix_strides.at(mi)
+                            : matrix_stride(member_type);
+                    rm.size = (row_major ? rows : cols) * stride;
+                } else if (matrix_id != 0 && mt &&
+                           mt->kind != Type::Array &&
+                           mt->kind != Type::RuntimeArray) {
+                    rm.size = size_bytes(member_type);
+                } else {
+                    rm.size = static_cast<uint32_t>(size_bytes(member_type));
+                }
+                relaxed_members.push_back(rm);
+            }
+        }
+        if (layout_is_relaxed(rule) && relaxed_members.size() > 1) {
+            std::sort(relaxed_members.begin(), relaxed_members.end(),
+                      [](const RelaxedMemberTail& a,
+                         const RelaxedMemberTail& b) {
+                          return a.offset < b.offset;
+                      });
+            for (size_t i = 0; i + 1 < relaxed_members.size(); ++i) {
+                const RelaxedMemberTail& prev = relaxed_members[i];
+                const RelaxedMemberTail& next = relaxed_members[i + 1];
+                if (!prev.gap_type || prev.align == 0 || prev.size == 0)
+                    continue;
+                const uint64_t end =
+                    static_cast<uint64_t>(prev.offset) + prev.size;
+                const uint64_t boundary =
+                    static_cast<uint64_t>(layout_round_up(
+                        static_cast<uint32_t>(end), prev.align));
+                if (next.offset > end && next.offset < boundary)
+                    return layout_error(
+                        rule, storage, label,
+                        "member " + std::to_string(next.index) +
+                            " Offset " + std::to_string(next.offset) +
+                            " lies in the tail padding of member " +
+                            std::to_string(prev.index) + " ending at " +
+                            std::to_string(end) + " before aligned offset " +
+                            std::to_string(boundary),
+                        error);
+            }
         }
         return true;
     }
@@ -2075,11 +2219,17 @@ private:
             }
             if (!pt || pt->kind != Type::Struct) continue;
             LayoutRule rule = LayoutRule::Std430;
-            if (opts_.scalar_block_layout)
+            if (opts_.scalar_block_layout) {
                 rule = LayoutRule::Scalar;
-            else if (storage == StorageUniform &&
-                     !opts_.uniform_buffer_standard_layout)
+            } else if (opts_.relaxed_block_layout) {
+                rule = (storage == StorageUniform &&
+                        !opts_.uniform_buffer_standard_layout)
+                           ? LayoutRule::RelaxedStd140
+                           : LayoutRule::Relaxed;
+            } else if (storage == StorageUniform &&
+                       !opts_.uniform_buffer_standard_layout) {
                 rule = LayoutRule::Std140;
+            }
             const std::string label =
                 v.name.empty() ? std::to_string(kv.first) : v.name;
             if (!validate_block_struct(pt_id, rule, storage, label, &seen,

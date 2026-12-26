@@ -829,6 +829,37 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# Vulkan 1.1 image format list / mutable views / relaxed block layout probes.
+foreach(shader format_list_sample format_storage_r32 relaxed_layout)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+foreach(spec "format_list_draw.vert:format_list_draw_vert:vertex"
+        "format_list_draw.frag:format_list_draw_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
+endforeach()
+
 # ----- G6.6l bounded 3D/volume texture shaders ------------------------------
 foreach(shader volume_sample volume_lod volume_aniso volume_grad volume_lod_nz volume_shadow_src volume_shadow_lod_src)
   add_custom_command(
@@ -2062,6 +2093,23 @@ target_compile_definitions(test_validation_matrix PRIVATE
 add_dependencies(test_validation_matrix shader_depth_tri_vert
   shader_depth_tri_frag shader_vecadd)
 add_test(NAME validation_matrix_host COMMAND test_validation_matrix)
+add_executable(test_formats_layout tests/test_formats_layout.cpp)
+target_include_directories(test_formats_layout PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_formats_layout PRIVATE vulkan_aurora)
+target_compile_definitions(test_formats_layout PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_formats_layout shader_format_list_sample
+  shader_format_storage_r32 shader_relaxed_layout
+  shader_format_list_draw_vert shader_format_list_draw_frag
+  shader_storage_image)
+add_test(NAME formats_layout_host COMMAND test_formats_layout)
+add_test(NAME formats_layout_compiler
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relaxed_layout.py"
+          "$<TARGET_FILE:spirv2aisa>"
+          "${DEMO_SPV_DIR}"
+          "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_compiler")
 
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
@@ -4800,6 +4848,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/mirror_clamp_rtl")
   set_tests_properties(texture_mirror_clamp_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # VK_KHR_image_format_list / VK_KHR_relaxed_block_layout RefBackend-vs-RTL
+  # differential: mutable-format views/extended usage validation, mutable
+  # sampling/storage compute, relaxed UBO/SSBO compute and real RTL draws.
+  add_test(NAME formats_layout_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_formats_layout_rtl.py"
+            "$<TARGET_FILE:test_formats_layout>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_rtl")
+  set_tests_properties(formats_layout_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

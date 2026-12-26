@@ -1,0 +1,15 @@
+#version 450
+// VK_KHR_image_format_list mutable-format view sampling probe: 64 lanes read
+// an 8x8 image at texel centres with explicit Lod 0 and write float RGBA.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3u);
+    vec2 uv = vec2((float(x) + 0.5) / 8.0, (float(y) + 0.5) / 8.0);
+    data[i] = textureLod(uTex, uv, 0.0);
+}

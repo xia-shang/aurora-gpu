@@ -213,6 +213,12 @@ struct CompileOptions {
     // std430 alignment rules.  Without this (and scalar_block_layout), UBO
     // layouts are validated against std140.
     bool uniform_buffer_standard_layout = false;
+    // Vulkan 1.1 / VK_KHR_relaxed_block_layout: vectors in explicitly laid
+    // out blocks align to scalar alignment while offset/stride, improper
+    // straddle and UBO/std140 extended-alignment rules still apply.  Without
+    // this (and scalar_block_layout / uniform_buffer_standard_layout) such
+    // layouts are rejected loudly rather than mis-compiled.
+    bool relaxed_block_layout = false;
     // Vulkan 1.3 shaderDemoteToHelperInvocation: OpDemoteToHelperInvocation,
     // OpIsHelperInvocationEXT and BuiltIn HelperInvocation.  Demoted
     // invocations remain active for derivatives/group operations while all
