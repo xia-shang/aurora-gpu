@@ -14,7 +14,7 @@ from its denominator.
 
 Current batch-15 release-candidate snapshot: Python **1,300 tests / 5 skipped**
 (non-legacy release-gate denominator **1,271** PASS), configured Vulkan CTest
-**330 rows / 193 `SKIP_RETURN_CODE` properties**, and fresh default simulator
+**332 rows / 194 `SKIP_RETURN_CODE` properties**, and fresh default simulator
 plus subsystem/differential evidence in
 [`06-verification.md`](06-verification.md) §9.  The measured table in §5 below
 retains earlier bring-up numbers as historical context; it is not a
@@ -208,7 +208,7 @@ cycles, not performance claims.
   4 SKIP and 1 honest FAIL (`cts_deqp_api`, because an ignored local dEQP
   1.3.9.2 checkout exposes real CTS gaps; see `docs/06` §22).
 - **Long RTL CTest rows and full matrix were not rerun on the merged base.**
-  The configured matrix is 330 rows / 193 `SKIP_RETURN_CODE` properties; the
+  The configured matrix is 332 rows / 194 `SKIP_RETURN_CODE` properties; the
   final merged host sweep is recorded above, while long full-ICD
   graphics/texture/SoC RTL rows remain documented gaps.
 - **Heavy standalone unit/config rebuilds:** the long sbt/Verilator unit rows
