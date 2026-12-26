@@ -2761,12 +2761,18 @@ bool is_bgra8_image_format(VkFormat format) {
 // width).  Single mip, single layer, 2D only.
 bool is_ycbcr_planar_format(VkFormat format) {
     return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
-           format == VK_FORMAT_G8_B8R8_2PLANE_422_UNORM;
+           format == VK_FORMAT_G8_B8R8_2PLANE_422_UNORM ||
+           format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
+}
+bool is_ycbcr_3plane_format(VkFormat format) {
+    return format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
 }
 bool is_ycbcr_420_format(VkFormat format) {
-    return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+    return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+           format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM;
 }
 uint32_t ycbcr_plane_count(VkFormat format) {
+    if (is_ycbcr_3plane_format(format)) return 3u;
     return is_ycbcr_planar_format(format) ? 2u : (format ? 1u : 0u);
 }
 uint32_t ycbcr_plane_width(VkFormat format, uint32_t plane, uint32_t width) {
@@ -2778,12 +2784,24 @@ uint32_t ycbcr_plane_height(VkFormat format, uint32_t plane, uint32_t height) {
     return is_ycbcr_420_format(format) ? height / 2u : height;
 }
 uint32_t ycbcr_plane_bytes_per_pixel(VkFormat format, uint32_t plane) {
-    (void)format;
-    return plane == 0 ? 1u : 2u;
+    if (plane == 0) return 1u;
+    return is_ycbcr_3plane_format(format) ? 1u : 2u;
 }
 uint64_t ycbcr_plane1_offset(uint32_t width, uint32_t height) {
     const uint64_t luma = static_cast<uint64_t>(width) * height;
     return (luma + 63ull) & ~63ull;
+}
+// 3-plane images use the same internal interleaved Cb/Cr storage as the
+// 2-plane layout: plane 1 (Cb) occupies even bytes and plane 2 (Cr) odd bytes
+// of the interleaved chroma region.  This keeps the 48-byte TEX descriptor
+// contract and RTL TMU path unchanged while exposing the required 3-plane
+// 4:2:0 format with correct API plane copies/layouts.
+uint64_t ycbcr_plane_internal_offset(VkFormat format, uint32_t width,
+                                     uint32_t height, uint32_t plane) {
+    if (plane == 0) return 0ull;
+    const uint64_t base = ycbcr_plane1_offset(width, height);
+    return (is_ycbcr_3plane_format(format) && plane == 2) ? base + 1ull
+                                                            : base;
 }
 uint64_t ycbcr_plane_size(const VkImage_T* image, uint32_t plane) {
     const uint32_t w = image->info.extent.width;
@@ -3340,6 +3358,7 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
             return 4;
         case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
         case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+        case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
             // Plane 0 texel size; multi-planar copies/layouts use the
             // explicit plane helpers instead of this generic value.
             return 1;
@@ -13658,24 +13677,31 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const VkFormat fmt = image->info.format;
     if (is_ycbcr_planar_format(fmt)) {
         const VkImageAspectFlags aspect = r.imageSubresource.aspectMask;
-        if (aspect != VK_IMAGE_ASPECT_PLANE_0_BIT &&
-            aspect != VK_IMAGE_ASPECT_PLANE_1_BIT) {
-            *error = "image copy: YCbCr copy requires one PLANE_0/PLANE_1 "
-                     "aspect";
+        const bool aspect_ok =
+            aspect == VK_IMAGE_ASPECT_PLANE_0_BIT ||
+            aspect == VK_IMAGE_ASPECT_PLANE_1_BIT ||
+            (is_ycbcr_3plane_format(fmt) &&
+             aspect == VK_IMAGE_ASPECT_PLANE_2_BIT);
+        const uint32_t aspect_plane =
+            aspect == VK_IMAGE_ASPECT_PLANE_1_BIT
+                ? 1u
+                : (aspect == VK_IMAGE_ASPECT_PLANE_2_BIT ? 2u : 0u);
+        if (!aspect_ok) {
+            *error = "image copy: YCbCr copy requires one PLANE_0/PLANE_1"
+                     " (or PLANE_2 for 3-plane) aspect";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const uint32_t plane =
-            aspect == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+        const uint32_t plane = aspect_plane;
         const uint32_t copy_bpp = ycbcr_plane_bytes_per_pixel(fmt, plane);
         const uint32_t plane_w =
             ycbcr_plane_width(fmt, plane, image->info.extent.width);
         const uint32_t plane_h =
             ycbcr_plane_height(fmt, plane, image->info.extent.height);
-        const uint64_t plane_base =
-            plane == 0
-                ? 0ull
-                : ycbcr_plane1_offset(image->info.extent.width,
-                                      image->info.extent.height);
+        const uint64_t plane_base = ycbcr_plane_internal_offset(
+            fmt, image->info.extent.width, image->info.extent.height, plane);
+        const bool interleaved_component =
+            is_ycbcr_3plane_format(fmt) && plane != 0;
+        const uint32_t element_step = interleaved_component ? 2u : copy_bpp;
         const uint64_t plane_pitch = image->row_pitch;
         const uint64_t row_bytes =
             static_cast<uint64_t>(width) * copy_bpp;
@@ -13704,13 +13730,18 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
             const uint64_t img_off =
                 plane_base +
                 static_cast<uint64_t>(y0 + y) * plane_pitch +
-                static_cast<uint64_t>(x0) * copy_bpp;
+                static_cast<uint64_t>(x0) * element_step;
             const uint64_t buf_off = r.bufferOffset +
                                      static_cast<uint64_t>(y) * buffer_row_bytes;
             (void)slice_stride;
             if (image_to_buffer) {
-                std::memcpy(row.data(), pixels + img_off,
-                            static_cast<size_t>(row_bytes));
+                if (interleaved_component) {
+                    for (uint32_t x = 0; x < width; ++x)
+                        row[x] = pixels[img_off + x * 2];
+                } else {
+                    std::memcpy(row.data(), pixels + img_off,
+                                static_cast<size_t>(row_bytes));
+                }
                 if (!device->memory.write(buffer->device_address + buf_off,
                                           row.data(),
                                           static_cast<size_t>(row_bytes),
@@ -13726,8 +13757,13 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                     *error = "image copy: " + err;
                     return VK_ERROR_DEVICE_LOST;
                 }
-                std::memcpy(pixels + img_off, row.data(),
-                            static_cast<size_t>(row_bytes));
+                if (interleaved_component) {
+                    for (uint32_t x = 0; x < width; ++x)
+                        pixels[img_off + x * 2] = row[x];
+                } else {
+                    std::memcpy(pixels + img_off, row.data(),
+                                static_cast<size_t>(row_bytes));
+                }
             }
         }
         return VK_SUCCESS;
@@ -13977,6 +14013,7 @@ struct YcbcrCopySide {
     uint32_t height = 0;
     uint64_t base = 0;       // plane byte offset within image storage
     uint64_t pitch = 0;      // bytes per row
+    uint32_t element_stride = 1;  // bytes between adjacent plane elements
 };
 
 YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
@@ -13988,21 +14025,30 @@ YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
         sub.baseArrayLayer != 0 || sub.layerCount != 1)
         return s;
     if (is_ycbcr_planar_format(img->info.format)) {
-        if (sub.aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
-            sub.aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT)
-            return s;
+        const bool aspect_ok =
+            sub.aspectMask == VK_IMAGE_ASPECT_PLANE_0_BIT ||
+            sub.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT ||
+            (is_ycbcr_3plane_format(img->info.format) &&
+             sub.aspectMask == VK_IMAGE_ASPECT_PLANE_2_BIT);
+        if (!aspect_ok) return s;
         s.planar = true;
-        s.plane = sub.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+        s.plane = sub.aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT
+                      ? 1u
+                      : (sub.aspectMask == VK_IMAGE_ASPECT_PLANE_2_BIT ? 2u
+                                                                        : 0u);
         s.bpp = ycbcr_plane_bytes_per_pixel(img->info.format, s.plane);
         s.width = ycbcr_plane_width(img->info.format, s.plane,
                                     img->info.extent.width);
         s.height = ycbcr_plane_height(img->info.format, s.plane,
                                       img->info.extent.height);
-        s.base = s.plane == 0
-            ? 0ull
-            : ycbcr_plane1_offset(img->info.extent.width,
-                                  img->info.extent.height);
+        s.base = ycbcr_plane_internal_offset(img->info.format,
+                                             img->info.extent.width,
+                                             img->info.extent.height,
+                                             s.plane);
         s.pitch = img->row_pitch;
+        s.element_stride =
+            (is_ycbcr_3plane_format(img->info.format) && s.plane != 0) ? 2u
+                                                                      : s.bpp;
         s.ok = true;
         return s;
     }
@@ -14054,11 +14100,20 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         for (uint32_t y = 0; y < r.extent.height; ++y) {
             const uint64_t so = ss.base +
                 static_cast<uint64_t>(r.src_offset.y + y) * ss.pitch +
-                static_cast<uint64_t>(r.src_offset.x) * ss.bpp;
+                static_cast<uint64_t>(r.src_offset.x) * ss.element_stride;
             const uint64_t doff = ds.base +
                 static_cast<uint64_t>(r.dst_offset.y + y) * ds.pitch +
-                static_cast<uint64_t>(r.dst_offset.x) * ds.bpp;
-            std::memmove(dp + doff, sp + so, static_cast<size_t>(row_bytes));
+                static_cast<uint64_t>(r.dst_offset.x) * ds.element_stride;
+            if (ss.element_stride != ss.bpp ||
+                ds.element_stride != ds.bpp) {
+                for (uint32_t x = 0; x < r.extent.width; ++x)
+                    std::memmove(dp + doff + x * ds.element_stride,
+                                 sp + so + x * ss.element_stride,
+                                 ss.bpp);
+            } else {
+                std::memmove(dp + doff, sp + so,
+                             static_cast<size_t>(row_bytes));
+            }
         }
         return VK_SUCCESS;
     }
@@ -19376,10 +19431,11 @@ static VkResult query_image_format_properties_impl(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (is_ycbcr_planar_format(format)) {
-        if (type != VK_IMAGE_TYPE_2D || flags != 0) {
+        if (type != VK_IMAGE_TYPE_2D ||
+            (flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: YCbCr "
-                     "format %d requires a non-arrayed 2D non-cube image",
-                     static_cast<int>(format));
+                     "format %d requires a 2D non-cube image with flags 0 or "
+                     "MUTABLE_FORMAT", static_cast<int>(format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         out.maxExtent = {4096, 4096, 1};
@@ -24408,11 +24464,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
             pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
             pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
-            pCreateInfo->flags != 0 || pCreateInfo->extent.depth != 1 ||
+            (pCreateInfo->flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 ||
+            pCreateInfo->extent.depth != 1 ||
             pCreateInfo->pNext != nullptr || !ycbcr_initial_layout_ok) {
             ICD_ERROR("vkCreateImage: YCbCr format %d requires a 2D, "
-                      "mipLevels=1, arrayLayers=1, 1x, flags=0, pNext=null, "
-                      "supported-initial-layout image (got type %d/%u mips/"
+                      "mipLevels=1, arrayLayers=1, 1x, flags=MUTABLE_FORMAT "
+                      "or 0, pNext=null, supported-initial-layout image "
+                      "(got type %d/%u mips/"
                       "%u layers/samples=%d/flags=0x%x/depth=%u/layout=%d)",
                       static_cast<int>(pCreateInfo->format),
                       static_cast<int>(pCreateInfo->imageType),
@@ -25369,18 +25427,26 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
     if (is_ycbcr_planar_format(img->info.format)) {
+        const bool plane2_ok =
+            is_ycbcr_3plane_format(img->info.format) &&
+            pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_2_BIT;
         if (pSubresource->mipLevel != 0 || pSubresource->arrayLayer != 0 ||
             (pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
-             pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT)) {
+             pSubresource->aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT &&
+             !plane2_ok)) {
             ICD_ERROR("vkGetImageSubresourceLayout: YCbCr images require "
-                      "PLANE_0_BIT or PLANE_1_BIT aspect and mip 0/layer 0");
+                      "PLANE_0_BIT/PLANE_1_BIT (or PLANE_2_BIT for 3-plane) "
+                      "aspect and mip 0/layer 0");
             return;
         }
         const uint32_t plane =
-            pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT ? 1u : 0u;
+            pSubresource->aspectMask == VK_IMAGE_ASPECT_PLANE_1_BIT
+                ? 1u
+                : (plane2_ok ? 2u : 0u);
         const uint32_t w = img->info.extent.width;
         const uint32_t h = img->info.extent.height;
-        pLayout->offset = plane == 0 ? 0 : ycbcr_plane1_offset(w, h);
+        pLayout->offset =
+            ycbcr_plane_internal_offset(img->info.format, w, h, plane);
         pLayout->rowPitch = img->row_pitch;
         pLayout->size = ycbcr_plane_size(img, plane);
         pLayout->arrayPitch = image_layer_size(img);
@@ -34931,7 +34997,9 @@ bool image_copy_aspect_valid(const VkImage_T* image, VkImageAspectFlags aspect) 
     if (!image || aspect == 0) return false;
     if (is_ycbcr_planar_format(image->info.format)) {
         return aspect == VK_IMAGE_ASPECT_PLANE_0_BIT ||
-               aspect == VK_IMAGE_ASPECT_PLANE_1_BIT;
+               aspect == VK_IMAGE_ASPECT_PLANE_1_BIT ||
+               (is_ycbcr_3plane_format(image->info.format) &&
+                aspect == VK_IMAGE_ASPECT_PLANE_2_BIT);
     }
     if (is_depth_image_format(image->info.format)) {
         if (image->info.format == VK_FORMAT_D16_UNORM &&
@@ -35277,9 +35345,12 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
         const uint32_t mip = r.imageSubresource.mipLevel;
         if (ycbcr_copy &&
             r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_PLANE_0_BIT &&
-            r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT) {
+            r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_PLANE_1_BIT &&
+            !(is_ycbcr_3plane_format(fmt) &&
+              r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_PLANE_2_BIT)) {
             ICD_ERROR("%s: region %u multi-planar image aspect 0x%x must be "
-                      "a single PLANE_0 or PLANE_1 aspect bit", what, i,
+                      "one PLANE_0/PLANE_1 (or PLANE_2 for 3-plane) aspect "
+                      "bit", what, i,
                       static_cast<unsigned>(r.imageSubresource.aspectMask));
             return false;
         }
@@ -35293,11 +35364,15 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             return false;
         }
         const uint32_t copy_plane =
-            ycbcr_copy &&
-                    r.imageSubresource.aspectMask ==
-                        VK_IMAGE_ASPECT_PLANE_1_BIT
-                ? 1u
-                : 0u;
+            !ycbcr_copy
+                ? 0u
+                : (r.imageSubresource.aspectMask ==
+                           VK_IMAGE_ASPECT_PLANE_1_BIT
+                       ? 1u
+                       : (r.imageSubresource.aspectMask ==
+                                  VK_IMAGE_ASPECT_PLANE_2_BIT
+                              ? 2u
+                              : 0u));
         uint32_t copy_bpp = ycbcr_copy
             ? ycbcr_plane_bytes_per_pixel(fmt, copy_plane)
             : bpp;
@@ -35630,7 +35705,8 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
             if (!ss.ok || !ds.ok || ss.bpp != ds.bpp ||
                 r.extent.depth != 1) {
                 ICD_ERROR("%s: region %u multi-planar copy requires PLANE_0/"
-                          "PLANE_1 aspects (or compatible R8_UNORM/R8G8_UNORM "
+                          "PLANE_1 aspects (or PLANE_2 for 3-plane, or "
+                          "compatible R8_UNORM/R8G8_UNORM "
                           "single-plane endpoints) with matching plane byte "
                           "size and depth=1", what, i);
                 return false;

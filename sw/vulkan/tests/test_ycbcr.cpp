@@ -963,13 +963,13 @@ bool test_features_and_conversion(Ctx& ctx) {
                    VK_CHROMA_LOCATION_COSITED_EVEN,
                    VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
                    VK_FALSE);
-    bad_conversion("3-plane format rejected",
+    bad_conversion("3-plane 4:2:0 format accepted",
                    VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
                    VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
                    VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
                    VK_CHROMA_LOCATION_COSITED_EVEN,
                    VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident,
-                   VK_FALSE);
+                   VK_TRUE);
     if (found && v11.samplerYcbcrConversion == VK_TRUE &&
         yc.samplerYcbcrConversion == VK_TRUE)
         std::printf("ok   ycbcr extension/feature/format/conversion\n");
