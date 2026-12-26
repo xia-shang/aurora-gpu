@@ -97,7 +97,9 @@ dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_any_current_value
 dEQP-VK.synchronization.basic.timeline_semaphore.wait_for_all_current_value
 dEQP-VK.synchronization.timeline_semaphore.device_host.misc.initial_value
 dEQP-VK.synchronization2.basic.binary_semaphore.none_wait_submit
-dEQP-VK.synchronization2.basic.event.none_set_reset
+# dEQP-VK.synchronization2.basic.event.none_set_reset omitted: 1.3.9.2 leaf sets
+# VkMemoryBarrier2::dstStageMask to VK_PIPELINE_STAGE_2_HOST_BIT in vkCmdSetEvent2,
+# which current VUID-vkCmdSetEvent2-dstStageMask-09392 forbids and the ICD rejects loudly.
 dEQP-VK.pipeline.monolithic.timestamp.misc_tests.timestamp_only
 dEQP-VK.pipeline.monolithic.cache.compute_tests.compute_stage
 dEQP-VK.renderpass.no_draws.no_draw_clear_load_store
