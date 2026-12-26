@@ -41,23 +41,27 @@ duplicate live roadmap/status snapshots across other documents.
 - **Board:** Backlog 0 / Ready 0 / In progress 0 / Review 0 / Done 142
   (batch 14 seven tasks, batch 15 eleven tasks and the CTS closure task
   archived Done; no open backlog items remain).
-- **Verification snapshot:** Python **1,350 tests / 5 skipped** (non-legacy
-  release-gate denominator **1,329** PASS); configured Vulkan CTest **352 rows /
-  203 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim|rtl'` **121
-  rows: 117 PASS + 4 SKIP**; fresh unified default RTL build rc=0 with ABI
-  **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and Verilator 911.781 s (final merged build);
-  exact smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence
-  is in `docs/06` §22-§71. Local ignored dEQP 1.3.9.2 compatibility runs pass the
-  tracked Vulkan 1.1 host subset **729/729** (archived Vulkan 1.3 list 796/817; expanded API/object/copy/blit, entry points,
-  image/render-pass/format/D16/RGBA32F/BGRA8 breadth, descriptor indexing,
-  RowMajor BDA, draw/raster/culling/scissor, dynamic rendering/state,
+- **Verification snapshot:** Python **1,363 tests / 5 skipped** (non-legacy
+  release-gate denominator **1,334**); configured Vulkan CTest **364 rows /
+  208 `SKIP_RETURN_CODE` properties**; Vulkan 1.1 wave + render-pass core
+  merged with host/RTL differentials and fresh default contracts
+  (`docs/06` §72-§75); fresh unified default RTL build ABI
+  **`L2 275 / GpuMcu 240 / CP 439 / ROP 134 / CU 238`** and exact
+  smoke/G3/L1D/L1I/L2 contracts; per-slice RTL/TMU/MMU/SoC/model evidence is in
+  `docs/06` §22-§75. Local ignored dEQP 1.3.9.2 compatibility runs pass the
+  tracked Vulkan 1.1 host subset **729/729** (archived Vulkan 1.3 list 796/817;
+  expanded API/object/copy/blit, entry points, image/render-pass/format/D16/
+  RGBA32F/BGRA8 breadth, descriptor indexing, RowMajor BDA,
+  draw/raster/culling/scissor, dynamic rendering/state,
   sync/timeline/event/query, compute/SSBO, limits/features, graphics UBO and
   `inheritedQueries` secondary query/compute breadth) and fast RTL sim subset
-  **21/21** (API/object/copy/empty-compute/event/semaphore), with full 256x256
-  graphics-draw CTS on RTL deferred by `-O0` simulator throughput and validation
-  layers absent; no conformance claim is made (`docs/06` §36-§37). The CTS board
-  item is closed with this bounded scope; the deferred gap is documented in
-  `docs/17-conformance.md`.
+  **21/21** (API/object/copy/empty-compute/event/semaphore); official
+  Vulkan 1.1.6.3 diagnostic probes pass depth/stencil-resolve 830/876 (0 fail,
+  46 NotSupported), subgroup 1,314 (0 fail, 93 NotSupported), multiview 228
+  (0 fail, 32 NotSupported), and 411/412 available tracked leaves (only the
+  environment loader/version check fails). Full 256x256 graphics-draw CTS on
+  RTL is deferred by `-O0` simulator throughput and validation layers are
+  absent; no conformance claim is made (`docs/06` §72-§75).
 - **Checked-in default contracts:** smoke vecadd **1,018** / saxpy **6,138** /
   shared_reduce **3,066** cycles; G3 `g3_dual_mem` **297 grid cycles /
   `max_pending=2`**; L1D **410** / L1I **306** / L2 **1,064** cycles.

@@ -1,14 +1,19 @@
 # 17 — Vulkan conformance subset plan (V5, graphics + general compute)
 
-Status: **tracked harness exists; no CTS run exists.** This document defines
-the dEQP-VK subset for the Vulkan 1.3 **graphics + general-compute** product
-scope, the expected-failure policy, and the checked-in harness that runs the
-subset against a user-supplied pinned `deqp-vk` (optionally SHA-256-pinned
-with `--deqp-sha256`/`DEQP_VK_BIN_SHA256`). It does **not** contain a CTS
-pass, a subset pass or a conformance claim. The release gate records the CTS
+Status: **tracked harness + bounded local compatibility-run evidence; no
+conformance claim.** This document defines the dEQP-VK subset for the
+Vulkan 1.1/1.3 **graphics + general-compute** product scope, the
+expected-failure policy, and the checked-in harness that runs the subset
+against a user-supplied pinned `deqp-vk` (optionally SHA-256-pinned with
+`--deqp-sha256`/`DEQP_VK_BIN_SHA256`). Local, non-vendored runs exercised the
+tracked 729-case Vulkan 1.1 host subset and targeted official Vulkan 1.1.6.3
+feature probes (including depth/stencil resolve, subgroups and multiview);
+the full 544,882-test official Vulkan 1.1.6.3 caselist is not run and no
+feature is claimed from a partial probe. The release gate records the CTS
 rows as `SKIP` without a real result log; a skip is not a pass. The current
-Vulkan evidence is the CTest suite and the LLVM-compiler gate described in
-[`05-vulkan.md`](05-vulkan.md) and [`17-release-gate.md`](17-release-gate.md).
+Vulkan evidence is the CTest suite, targeted RTL differentials and the
+LLVM-compiler gate described in [`05-vulkan.md`](05-vulkan.md) and
+[`17-release-gate.md`](17-release-gate.md).
 
 The runnable selection is [`../tests/cts/cases.txt`](../tests/cts/cases.txt)
 (Vulkan 1.1 default profile: 750 exact leaf cases 729 `[host]`, 21 `[sim]`; archived Vulkan 1.3 list 817 cases 796 host + 21 sim). It is a **tracked subset**, not
@@ -336,12 +341,12 @@ errors.
 
 | Item | Current |
 |---|---|
-| dEQP-VK binary | not vendored or downloaded by the gate; an ignored local `external/vk-gl-cts` checkout (tag `vulkan-cts-1.3.9.2`, commit `24c1b14`) was used for compatibility runs. The local checkout carries a local-only API-version-graph compatibility patch so the system Vulkan loader (1.4.341) is accepted by this 1.3.9.2 CTS build; rebuilt binary SHA-256 `730ea1e3…3a2c4`. Without a binary `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
+| dEQP-VK binary | not vendored or downloaded by the gate. Two ignored local checkouts were used only for diagnostics: (1) tag `vulkan-cts-1.3.9.2`, commit `24c1b14`, with a local-only API-version-graph compatibility patch so the system Vulkan loader (1.4.341) is accepted, rebuilt binary SHA-256 `730ea1e3…3a2c4`; (2) official `vulkan-cts-1.1.6.3`, commit `90b2d2a9` (`external/vk-gl-cts/build/.../deqp-vk`, SHA-256 `0d16d054…f2238`), unpatched. The 1.1.6.3 binary cannot accept the 1.4.341 loader for `api.version_check.version` (environment-only failure) and contains only 412 of the 729 tracked host leaves. Without a binary `run_cts.py` emits `CTS: SKIP external-blocked` (exit 77) |
 | CTS harness | `tests/cts/run_cts.py`; tracked 750 official 1.3.9.2 cases in the Vulkan 1.1 profile (729 host, 21 fast RTL sim); archived Vulkan 1.3 list 817 cases (796 host, 21 sim); caselist-file trie + `VK_ICD_FILENAMES`; 18 self-tests pass with the fake stub; optional SHA-256 pin (`--deqp-sha256`/`DEQP_VK_BIN_SHA256`) enforced before cases run |
-| CTS result | **bounded subset PASS** in the local compatibility run: host RefBackend Vulkan 1.1 profile **729/729 PASS** (expanded draw/raster/culling/scissor, indexed/topology variants, dynamic rendering, render-pass attachment matrix, D16/RGBA32F/BGRA8 formats, descriptor indexing, RowMajor BDA, dynamic state/wideLines, copy/blit, synchronization/fence/timeline/event breadth, API/limit/feature/extension queries, compute/SSBO, graphics uniform-block, entry-point and image query/layout/transfer/atomic coverage), RTL SimBackend **21/21 PASS** (API/format/feature queries, object management, buffer copies, empty compute/zero-workgroup dispatch, device/host events and binary semaphores). `conformance_claim=false`; this is not a full Vulkan conformance verdict. Full 256x256 graphics draw cases are tracked on host but omitted from the RTL sim selection because the default `-O0` Verilator model cannot finish them in practical wall time; RTL graphics remains covered by the repository's own graphics differentials. Validation layers are not installed. |
+| CTS result | **bounded tracked-subset PASS** in local compatibility runs: RefBackend Vulkan 1.1 profile **729/729 PASS** on the tracked 1.3.9.2 selection (expanded API/copy/blit, draw/raster/culling/scissor, dynamic rendering, render-pass attachment matrix, D16/RGBA32F/BGRA8 formats, descriptor indexing, RowMajor BDA, dynamic state/wideLines, sync/timeline/event/query, compute/SSBO, graphics uniform-block, entry/exit point and image query/layout/transfer/atomic coverage), RTL SimBackend **21/21 PASS** on the fast selection (API/format/feature queries, object management, buffer copies, empty compute/zero-workgroup dispatch, device/host events and binary semaphores). Official 1.1.6.3 local diagnostic runs: the tracked-selection intersection available in 1.1.6.3 was **411/412 PASS**, with only the environment mismatch `api.version_check.version` (loader 1.4.341 vs 1.1.6.3 CTS); targeted 1.1.6.3 probes on the bounded features included depth/stencil-resolve **830 pass / 0 fail / 46 NotSupported** (geometryShader-required cases), subgroup compute **1,314 pass / 0 fail / 93 NotSupported**, and multiview **228 pass / 0 fail / 32 NotSupported**. `conformance_claim=false`; this is not a full Vulkan conformance verdict. Full 256x256 graphics draw cases are tracked on host but omitted from the RTL sim selection because the default `-O0` Verilator model cannot finish them in practical wall time; RTL graphics remains covered by the repository's own graphics differentials. Validation layers are not installed. |
 | Expected-failure list | empty; all currently tracked cases pass on their selected backend |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment; validation-layer-clean runs remain a gap |
-| CTest | 352 configured entries (203 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (passes the 729-case Vulkan 1.1 host subset when the local 1.3.9.2 binary is supplied (archived 1.3 list 796 host cases)); see `docs/06-verification.md` as the measured authority; `run_cts.py --api-version 1.3` selects the archived 1.3 list |
+| CTest | 364 configured entries (208 `SKIP_RETURN_CODE` rows for optional simulator/special-build/CTS prerequisites): host/API/compute/graphics/texture rows pass, targeted RTL rows pass on the simulator, and `cts_deqp_api` SKIPs without a compatible pinned binary (passes the 729-case tracked Vulkan 1.1 host subset when `DEQP_VK_BIN` points at the local 1.3.9.2 compatibility binary; archived 1.3 list 796 host cases); the unpatched 1.1.6.3 binary has only 412 of those leaves and fails the environment-only version check, so it is used only for targeted 1.1.6.3 probes, not the 729 case subset. See `docs/06-verification.md` as the measured authority; `run_cts.py --api-version 1.3` selects the archived 1.3 list |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |

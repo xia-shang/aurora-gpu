@@ -247,19 +247,19 @@ and other optional core bits not listed above report false. The implemented
 optional features are advertised through extension structures too -- see the
 extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix).
 
-Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D colour
-images (including `VK_IMAGE_USAGE_SAMPLED_BIT` textures), `R8G8B8A8_UINT` and
-`R8G8B8A8_SINT` for linear 2D integer images used as storage images or sampled
-textures (storage/transfer-only, or sampled+transfer; no atomics),
-`R32_UINT`, `R32_SINT` and `R16G16B16A16_SFLOAT` for linear 2D storage images
-(storage/transfer only; `VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT` and transfer
-bits for all three, plus `VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT` only
-for `R32_UINT` and `R32_SINT`), `D32_SFLOAT` for
-linear 2D depth images and `R32_SFLOAT`,
-`R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for vertex
-attributes. The target list (`R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`,
-`R8_UNORM`, `D24S8`) remains for the BO-backed implementation; D24S8/D16 are
-explicitly rejected today.
+Formats implemented by `sw/vulkan` cover the Vulkan 1.1 mandatory format
+matrix as bounded by `format_info.hpp` / `uniform_texel_decode.hpp`: RGBA8
+UNORM/SRGB/UINT/SINT, BGRA8 UNORM/SRGB, R8/R8G8 UNORM, R16/RG16/RGBA16
+UNORM/SFLOAT/UINT/SINT, R32/RG32/RGBA32 SFLOAT/UINT/SINT, RGB10A2 UNORM,
+the depth/stencil formats D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT,
+D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32 and S8_UINT, the bounded ASTC/BC
+compressed family, and the bounded 2/3-plane YCbCr formats. Colour images
+support the implemented sampling, storage, attachment, clear, blit, resolve
+and transfer roles; RGBA32F colour attachments support 1× and 4× MSAA on
+optimal tiling; multisampled colour images accept COLOR_ATTACHMENT,
+TRANSFER_SRC/DST and INPUT_ATTACHMENT usage while sampled/storage MSAA usage
+stays rejected. Uniform/storage texel buffers, mutable format lists, view
+formats and format aliasing are routed through the same format table.
 `vkGetPhysicalDeviceFormatProperties` reports only implemented bits. An
 unsupported format/image returns `VK_ERROR_FORMAT_NOT_SUPPORTED`; an
 unsupported feature returns `VK_ERROR_FEATURE_NOT_PRESENT`; an unknown
@@ -1874,7 +1874,48 @@ CPU model.
 
 ## 8.99 Staged Vulkan version profiles
 
-The ICD defaults to Vulkan 1.3 for the existing bounded test suite, while `AURORA_VK_FORCE_API_VERSION=1.0|1.1|1.2|1.3` provides a test/CTS profile that caps instance/device API version reporting and rejects feature structures above the selected version. The tracked CTS default now targets Vulkan 1.1 (`tests/cts/cases.txt` / `cases-vk11.txt`: 729 host + 21 fast sim) with the previous Vulkan 1.3 tracked selection archived as `tests/cts/cases-vk13.txt` (796 host + 21 sim); `tests/cts/run_cts.py --api-version 1.3` selects the archived profile. See `docs/06` §62.
+The ICD defaults to Vulkan 1.3 for the existing bounded test suite, while `AURORA_VK_FORCE_API_VERSION=1.0|1.1|1.2|1.3` provides a test/CTS profile that caps instance/device API version reporting, filters extension visibility for the selected milestone and rejects feature structures above the selected version. The tracked CTS default targets Vulkan 1.1 (`tests/cts/cases.txt` / `cases-vk11.txt`: 729 host + 21 fast sim) with the previous Vulkan 1.3 tracked selection archived as `tests/cts/cases-vk13.txt` (796 host + 21 sim); `tests/cts/run_cts.py --api-version 1.3` selects the archived profile. Local diagnostics also exercise targeted official Vulkan 1.1.6.3 probes (depth/stencil resolve, subgroup compute, multiview and the 1.1.6.3 subset of tracked leaves) without claiming full CTS conformance; see `docs/06` §62, §72-§75 and `docs/17-conformance.md`.
+
+## 8.100 Vulkan 1.1 completion summary
+
+The Vulkan 1.1 feature-completion wave implements, on the bounded
+RefBackend + RTL SimBackend paths:
+
+- **Core/API surface:** single-device-group commands and queries, maintenance
+  1/2/3 helpers, distinct `VkPhysicalDeviceFeatures2`/`VkPhysicalDeviceVulkan11Features`
+  support, protectedMemory model, query/occlusion/pipeline-statistics
+  semantics, external OPAQUE_FD memory/fence/semaphore interop, and strict
+  extension/dependency/proc-addr metadata (`extension_metadata.cpp`).
+- **Formats/images:** the mandatory Vulkan 1.1 colour format matrix and
+  uniform/storage texel formats, depth/stencil formats and aspect rules,
+  mutable-format image lists/alias layouts, format clears/blits/resolves,
+  bounded 2/3-plane YCbCr sampling, and KHR `create_renderpass2` aliases.
+- **Descriptors:** immutable samplers, push descriptors (spec version 2),
+  descriptor update templates, layout support queries, pool accounting and
+  bounded descriptor-indexing rules (`descriptor_rules.cpp`).
+- **Compiler/SPIR-V:** SPIR-V 1.3 validation and `OpCopyLogical`/DeviceIndex,
+  variable-pointer compute graphs, 16-bit storage semantics, shader draw
+  parameters, wave32 subgroup operations (with 8/16/64-bit extended types),
+  `Exp2`/reciprocal/FDIV lowering, draw-time `OpSwitch` lowering and the
+  bounded render-pass input-attachment/colour/shadow format fetch paths.
+- **Graphics/render-pass:** arbitrary attachment ordering, unused/input/
+  preserve timelines, per-subpass resolves, depth/stencil resolve modes,
+  multiview broadcast over 2D-array layers and per-view input attachments,
+  layered 4× RGBA32F MSAA optimal-tiling resolves, dynamic-rendering resolve
+  parity, imageless framebuffer usage validation, and corrected
+  `CmdClearAttachments` slot semantics.
+- **Synchronization:** per-queue pending submissions, wait-before-signal,
+  timeline/event progress, D16/3D/raw clears, graphics specialization
+  constants and secondary transfer commands.
+
+**Honest gaps:** only one physical device group; no geometry/tessellation
+stages; no sparse bindings; no protected swapchain/WSI or physical
+cryptographic isolation; protected memory is a model/SoC filter; YCbCr is a
+bounded planar subset; host and RTL differ for some new-format/8× RGBA32F ROP
+paths; descriptor indexing and variable pointers are bounded compute subsets;
+full RTL graphics-draw CTS throughput and validation-layer-clean conformance
+remain open. The detailed feature matrix, test commands and measured counts
+are in `docs/06-verification.md` §72-§74.
 
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.

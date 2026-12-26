@@ -41,7 +41,7 @@ command-level form of the G8.1 row. On every run it:
    the deterministic release-bundle row (`release_manifest.py bundle
    --verify-twice --skip-if-dirty`; SKIP on a dirty tree) and the V3/V4/V5
    level meta rows;
-5. checks a fixed **count contract** per row (for example Python `1271` tests
+5. checks a fixed **count contract** per row (for example Python `1334` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `9` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -279,7 +279,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 1329 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 1334 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `timing-v7-trace` | PASS line + `gem5 adapter checks=` (offline event-queue trace/replay) |
 | `calibration-v7` | `PASS: v7 calibration/holdout report` (explicit fitted/exact/structural annotations) |
 | `soc-portable-matrix` | `PORTABLE MATRIX PASS rows=5` (host-side portable/contract checks) |
@@ -398,7 +398,7 @@ corresponding RTL rows were `SKIP`s.
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 1329-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 1334-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -444,7 +444,7 @@ corresponding RTL rows were `SKIP`s.
 | V2 | SKIP (release gate) | merged default fresh build + contracts and host sweep are recorded in `docs/06` §22 (Python 1,300 / non-legacy 1,271; configured CTest 275/165; host 97 PASS + 4 SKIP + 1 honest CTS FAIL; smoke/G3/L1D/L1I/L2 contracts exact); full 275-row CTest, full 14-row SoC rerun, arbitrary fault injection and 24 h soak remain open |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; offline recorded-table/event-queue v1–v6 timing evidence exists, but full gem5 event-queue/cache-hierarchy integration remains open |
 | V4 | SKIP | external-blocked: no synthesis/FPGA toolchain or board supplied; static portable-constraints audit and explicit gap list only |
-| V5 | SKIP (release gate) | configured CTest **352 rows / 203 `SKIP_RETURN_CODE` properties**; merged host sweep `-E 'sim\|rtl'` is **121 rows: 117 PASS + 4 SKIP** (stale host expectations fixed by `rcfix`; `cts_deqp_api` now passes the 729-case Vulkan 1.1 host subset (archived 1.3 list 796 host cases)); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`, and locally exercised with 1.3.9.2: Vulkan 1.1 host 729/729 PASS, fast RTL sim 21/21 PASS (`docs/06` §22-§71); full RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
+| V5 | SKIP (release gate) | configured CTest **364 rows / 208 `SKIP_RETURN_CODE` properties**; targeted host Vulkan/render/compiler/descriptor/query/sync/format rows and the Vulkan 1.1 final host checks pass (see `docs/06` §72-§75); local compatibility run of the tracked Vulkan 1.1 host subset is **729/729 PASS** on the patched 1.3.9.2 binary, and official 1.1.6.3 diagnostic probes pass 411/412 of the available tracked host leaves (only environment `api.version_check.version` fails), 830/876 depth/stencil resolve (0 fail, 46 NotSupported), 1,314 subgroup cases (0 fail, 93 NotSupported) and 228 multiview cases (0 fail, 32 NotSupported); dEQP-VK harness SKIPs (exit 77) without `DEQP_VK_BIN`; full 544,882-test official CTS caselist, RTL graphics-draw CTS throughput and validation-layer-clean conformance remain open |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
