@@ -1,0 +1,75 @@
+// Bounded 1D storage format matrix: RGBA16F, R32_SFLOAT, RGBA8_UINT/SINT,
+// R16_UINT, RG16_SINT and R8_UINT load/store through scalar image1D
+// coordinates.  Loaded components are published to the output buffer in
+// raw-word form and each image receives a distinct constant texel so both
+// LDG and STG are observable.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba16f, set = 0, binding = 0) uniform image1D f16Image;
+layout(r32f, set = 0, binding = 1) uniform image1D f32Image;
+layout(rgba8ui, set = 0, binding = 2) uniform uimage1D u8Image;
+layout(rgba8i, set = 0, binding = 3) uniform iimage1D s8Image;
+layout(r16ui, set = 0, binding = 4) uniform uimage1D r16uiImage;
+layout(rg16i, set = 0, binding = 5) uniform iimage1D rg16iImage;
+layout(r8ui, set = 0, binding = 6) uniform uimage1D r8uiImage;
+
+layout(std430, set = 0, binding = 7) buffer Out {
+    uint outv[896];
+} outb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i);
+    uint base = i * 28u;
+
+    vec4 f16v = imageLoad(f16Image, x);
+    outb.outv[base + 0u] = floatBitsToUint(f16v.x);
+    outb.outv[base + 1u] = floatBitsToUint(f16v.y);
+    outb.outv[base + 2u] = floatBitsToUint(f16v.z);
+    outb.outv[base + 3u] = floatBitsToUint(f16v.w);
+    imageStore(f16Image, x, vec4(1.0, 2.0, 0.5, 1.0));
+
+    vec4 f32v = imageLoad(f32Image, x);
+    outb.outv[base + 4u] = floatBitsToUint(f32v.x);
+    outb.outv[base + 5u] = floatBitsToUint(f32v.y);
+    outb.outv[base + 6u] = floatBitsToUint(f32v.z);
+    outb.outv[base + 7u] = floatBitsToUint(f32v.w);
+    imageStore(f32Image, x, vec4(-1.5, 2.25, 0.0, 4.0));
+
+    uvec4 u8v = imageLoad(u8Image, x);
+    outb.outv[base + 8u] = u8v.x;
+    outb.outv[base + 9u] = u8v.y;
+    outb.outv[base + 10u] = u8v.z;
+    outb.outv[base + 11u] = u8v.w;
+    imageStore(u8Image, x, uvec4(11u, 22u, 33u, 44u));
+
+    ivec4 s8v = imageLoad(s8Image, x);
+    outb.outv[base + 12u] = uint(s8v.x);
+    outb.outv[base + 13u] = uint(s8v.y);
+    outb.outv[base + 14u] = uint(s8v.z);
+    outb.outv[base + 15u] = uint(s8v.w);
+    imageStore(s8Image, x, ivec4(-11, 22, -33, 44));
+
+    uvec4 r16v = imageLoad(r16uiImage, x);
+    outb.outv[base + 16u] = r16v.x;
+    outb.outv[base + 17u] = r16v.y;
+    outb.outv[base + 18u] = r16v.z;
+    outb.outv[base + 19u] = r16v.w;
+    imageStore(r16uiImage, x, uvec4(0x1234u, 0u, 0u, 1u));
+
+    ivec4 rg16v = imageLoad(rg16iImage, x);
+    outb.outv[base + 20u] = uint(rg16v.x);
+    outb.outv[base + 21u] = uint(rg16v.y);
+    outb.outv[base + 22u] = uint(rg16v.z);
+    outb.outv[base + 23u] = uint(rg16v.w);
+    imageStore(rg16iImage, x, ivec4(-1234, 5678, 0, 1));
+
+    uvec4 r8v = imageLoad(r8uiImage, x);
+    outb.outv[base + 24u] = r8v.x;
+    outb.outv[base + 25u] = r8v.y;
+    outb.outv[base + 26u] = r8v.z;
+    outb.outv[base + 27u] = r8v.w;
+    imageStore(r8uiImage, x, uvec4(0x5Au, 0u, 0u, 1u));
+}

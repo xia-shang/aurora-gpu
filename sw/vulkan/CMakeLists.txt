@@ -1012,7 +1012,9 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rgba8_float_atomic storage_image_rgba8_uint storage_image_rgba8_sint storage_alias
         storage_image_matrix_a1 storage_image_matrix_a2
         storage_image_matrix_a3 storage_image_matrix_b1
-        storage_image_matrix_b2)
+        storage_image_matrix_b2
+        storage_image_1d_unorm storage_image_1d_u32
+        storage_image_1d_array_r32i storage_image_1d_formats)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1327,6 +1329,8 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
   shader_storage_image_rgba8_sint
+  shader_storage_image_1d_unorm shader_storage_image_1d_u32
+  shader_storage_image_1d_array_r32i shader_storage_image_1d_formats
   shader_texel_buffer_uniform shader_texel_buffer_storage_u32
   shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
   shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
@@ -1383,7 +1387,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage_image_r32sint shader_storage_image_r32sint_atomic
   shader_storage_image_rgba16f shader_storage_image_rgba16f_float_atomic
   shader_storage_image_rgba8_float_atomic shader_storage_image_rgba8_uint
-  shader_storage_image_rgba8_sint shader_integer_fetch_u shader_integer_fetch_i
+  shader_storage_image_rgba8_sint
+  shader_storage_image_1d_unorm shader_storage_image_1d_u32
+  shader_storage_image_1d_array_r32i shader_storage_image_1d_formats
+  shader_integer_fetch_u shader_integer_fetch_i
   shader_texel_buffer_uniform shader_texel_buffer_storage_u32
   shader_texel_buffer_storage_s32 shader_texel_buffer_storage_rgba8
   shader_texel_buffer_storage_rgba16f shader_texel_buffer_storage_r32f
@@ -2157,6 +2164,21 @@ set_tests_properties(texture_bcpartial_host PROPERTIES
 add_test(NAME texture_1d_host COMMAND test_textures)
 set_tests_properties(texture_1d_host PROPERTIES
   ENVIRONMENT "AURORA_VK_IMAGE1D_ONLY=1")
+
+# Bounded 1D image/view breadth: 1D/1D_ARRAY storage images (all bounded
+# storage formats, image1D/image1DArray coordinates/query, R32 atomics,
+# descriptor/layout/view negatives) and 1D vkCmdBlitImage nearest/linear
+# scaling/offset/cropping/array/alias plus the loud negative matrix.
+add_executable(test_1d_breadth tests/test_1d_breadth.cpp)
+target_include_directories(test_1d_breadth PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_1d_breadth PRIVATE vulkan_aurora)
+target_compile_definitions(test_1d_breadth PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_1d_breadth
+  shader_storage_image_1d_unorm shader_storage_image_1d_u32
+  shader_storage_image_1d_array_r32i shader_storage_image_1d_formats
+  shader_image1d_fetch_u)
+add_test(NAME texture_1d_breadth_host COMMAND test_1d_breadth)
 # VK_EXT_sampler_filter_minmax / core samplerFilterMinmax host contract,
 # format properties, sampler validation and CPU-reference MIN/MAX semantics.
 add_test(NAME texture_filter_minmax_host COMMAND test_textures)
@@ -4689,6 +4711,21 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/image1d_rtl")
   set_tests_properties(texture_1d_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # Bounded 1D storage + blit breadth through the ICD/RefBackend and RTL
+  # SimBackend: 1D/1D_ARRAY storage kernels (formats/atomics/view base
+  # layers), 1D blits and a 1D blit -> RTL storage compute chain must match
+  # byte-exact.
+  add_test(NAME texture_1d_breadth_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_1d_breadth_rtl.py"
+            "$<TARGET_FILE:test_1d_breadth>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/image1d_breadth_rtl")
+  set_tests_properties(texture_1d_breadth_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

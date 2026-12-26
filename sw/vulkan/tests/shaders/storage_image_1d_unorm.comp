@@ -1,0 +1,21 @@
+// Bounded 1D RGBA8_UNORM storage image: scalar image1D coordinate,
+// scalar imageSize(srcImage), guarded out-of-range read/write and a
+// swizzled write to prove the STG path reaches the height-1 descriptor.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(rgba8, set = 0, binding = 0) uniform readonly image1D srcImage;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image1D dstImage;
+
+layout(std430, set = 0, binding = 2) buffer Out {
+    int sizev[32];
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    vec4 v = imageLoad(srcImage, i);
+    outb.sizev[i] = imageSize(srcImage);
+    imageStore(dstImage, i, vec4(v.b, v.a, v.r, v.g));
+    imageStore(dstImage, 64, vec4(1.0, 0.0, 1.0, 0.0));
+}

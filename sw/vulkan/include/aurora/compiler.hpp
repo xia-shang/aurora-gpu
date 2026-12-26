@@ -135,6 +135,11 @@ struct BindingSlot {
     // sampled-image descriptors use a conservative R8_UNORM compare
     // descriptor whose compare op is NEVER and whose reads are zero.
     bool sampled_depth = false;
+    // Bounded 1D storage images (image1D / image1DArray).  The ICD requires
+    // the bound VkImageView type to match (1D vs 1D_ARRAY) and a
+    // VK_IMAGE_TYPE_1D image; non-1D storage images stay 2D.
+    bool storage_1d = false;
+    bool storage_arrayed = false;
     // G6.9g.2: InputAttachmentIndex decoration for InputAttachment bindings.
     uint32_t input_attachment_index = 0;
 };

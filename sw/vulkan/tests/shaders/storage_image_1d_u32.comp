@@ -1,0 +1,58 @@
+// Bounded 1D R32_UINT storage image: scalar coordinate/imageSize,
+// guarded out-of-range read/write and all eight unsigned 32-bit image
+// atomics through the existing storage-image LDG/STG/ATOM lowering.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(r32ui, set = 0, binding = 0) uniform readonly uimage1D srcImage;
+layout(r32ui, set = 0, binding = 1) uniform writeonly uimage1D dstImage;
+layout(r32ui, set = 0, binding = 2) uniform uimage1D atomImage;
+
+layout(std430, set = 0, binding = 3) buffer Out {
+    uvec4 loadv[32];
+    uint sizev[32];
+    uint oldv[288];
+    uint finals[32];
+    uvec4 oobv[32];
+    uint oobAtom[32];
+} outb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int p = int(i);
+    int oob = 64;
+
+    uvec4 v = imageLoad(srcImage, p);
+    outb.loadv[i] = v;
+    outb.sizev[i] = uint(imageSize(srcImage));
+    uvec4 ov = imageLoad(srcImage, oob);
+    outb.oobv[i] = ov;
+
+    imageStore(dstImage, p, uvec4(v.x ^ 0x11223344u, 0x11111111u,
+                                  0x22222222u, 0x33333333u));
+    imageStore(dstImage, oob, uvec4(0xAAAAAAAAu, 0xBBBBBBBBu,
+                                    0xCCCCCCCCu, 0xDDDDDDDDu));
+
+    uint a0 = imageAtomicAdd(atomImage, p, 0x01020304u);
+    uint a1 = imageAtomicMin(atomImage, p, 0x7FFFFFF0u);
+    uint a2 = imageAtomicMax(atomImage, p, 0x80000010u);
+    uint a3 = imageAtomicAnd(atomImage, p, 0xF0F0F0F0u);
+    uint a4 = imageAtomicOr(atomImage, p, 0x0F0F0005u);
+    uint a5 = imageAtomicXor(atomImage, p, 0xA5A5000Fu);
+    uint exval = 0xDEADBEEFu ^ i;
+    uint a6 = imageAtomicExchange(atomImage, p, exval);
+    uint a7 = imageAtomicCompSwap(atomImage, p, exval, 0x12345678u + i);
+    uint a8 = imageAtomicCompSwap(atomImage, p, exval, 0xFFFFFFFFu);
+    outb.oldv[i * 9u + 0u] = a0;
+    outb.oldv[i * 9u + 1u] = a1;
+    outb.oldv[i * 9u + 2u] = a2;
+    outb.oldv[i * 9u + 3u] = a3;
+    outb.oldv[i * 9u + 4u] = a4;
+    outb.oldv[i * 9u + 5u] = a5;
+    outb.oldv[i * 9u + 6u] = a6;
+    outb.oldv[i * 9u + 7u] = a7;
+    outb.oldv[i * 9u + 8u] = a8;
+    outb.finals[i] = imageLoad(atomImage, p).x;
+    outb.oobAtom[i] = imageAtomicAdd(atomImage, oob, 1u);
+}

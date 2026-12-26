@@ -2208,20 +2208,39 @@ bool is_volume_image_format(VkFormat format) {
 }
 
 // Bounded core 1D image subset: uncompressed linear sampled/transfer formats
-// shared with 2D plus the RGBA8 colour-attachment role.  Block-compressed
-// BC/ASTC, numeric colour, storage-only, depth/stencil-attachment and
-// narrow R8/R8G8 colour-attachment formats are rejected loudly for 1D.
+// shared with 2D, the RGBA8 colour-attachment role and the bounded storage-
+// image format matrix (1D/1D_ARRAY storage images mapped to height/layer
+// count descriptors).  Block-compressed BC/ASTC, numeric colour,
+// depth/stencil-attachment and narrow R8/R8G8 colour-attachment formats are
+// rejected loudly for 1D.
 bool is_1d_image_format(VkFormat format) {
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT ||
-           is_shadow_sample_format(format);
+           is_shadow_sample_format(format) ||
+           is_storage_image_format(format);
 }
 
 bool is_supported_1d_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (!is_1d_image_format(format) || usage == 0) return false;
+    // Storage role: the same bounded format matrix as 2D storage images,
+    // restricted to STORAGE + transfer (no sampling/attachment mixing).  For
+    // 1D this also admits the storage-only formats (R32*, RGBA16*, R8/R16/
+    // RG16*) that are rejected without STORAGE usage below.
+    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+        if (!is_storage_image_format(format)) return false;
+        const VkImageUsageFlags storage_allowed =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return (usage & ~storage_allowed) == 0;
+    }
+    // Storage-only formats are valid 1D images only in the STORAGE role;
+    // transfer-only/sampled use stays rejected loudly (unlike 2D, where they
+    // can act as copy endpoints).
+    if (is_storage_only_format(format) && !is_integer_sampled_format(format))
+        return false;
     const VkImageUsageFlags sampled_transfer =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
         VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -5361,8 +5380,35 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                   const aurora::BindingSlot& b,
                                   const AuroraImageDesc& img) -> VkResult {
             VkImage_T* image = img.view->image;
-            if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
-                image->info.arrayLayers != 1) {
+            const bool one_d = image->info.imageType == VK_IMAGE_TYPE_1D;
+            if (one_d != b.storage_1d) {
+                *error = std::string("storage image descriptor dimension "
+                                     "mismatch: shader expects ") +
+                         (b.storage_1d ? "a 1D/1DArray image1D*"
+                                       : "a 2D image2D") +
+                         " but the bound image is " +
+                         (one_d ? "VK_IMAGE_TYPE_1D" : "2D");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (one_d) {
+                const VkImageViewType want_view =
+                    b.storage_arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY
+                                      : VK_IMAGE_VIEW_TYPE_1D;
+                if ((img.view->view_type != VK_IMAGE_VIEW_TYPE_1D &&
+                     img.view->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
+                    img.view->view_type != want_view ||
+                    !is_storage_image_format(image->info.format) ||
+                    img.view->mip_levels != 1 ||
+                    img.view->layer_count < 1 ||
+                    img.view->layer_count > image->info.arrayLayers ||
+                    img.view->base_array_layer >= image->info.arrayLayers) {
+                    *error = "1D storage image descriptor requires a 1x, "
+                             "mipLevels=1 1D/1D_ARRAY view matching the "
+                             "shader's image1D/image1DArray type";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            } else if (img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                       image->info.arrayLayers != 1) {
                 *error = "storage image descriptor requires a non-arrayed 2D "
                          "view";
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -5509,13 +5555,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "constant bank";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const uint64_t base = image->device_address;
+            const uint64_t view_base =
+                one_d ? image->device_address +
+                            image_subresource_offset(
+                                image, img.view->base_array_layer, 0)
+                      : image->device_address;
             const uint32_t width = image->info.extent.width;
-            const uint32_t height = image->info.extent.height;
+            // 1D descriptors reuse the height field as the view's layer
+            // count: non-arrayed 1D views have height=1 (y fixed to 0), and
+            // 1D_ARRAY views map the shader's layer coordinate onto y with
+            // row_pitch = width * bpp as the per-layer byte stride.
+            const uint32_t height = one_d ? img.view->layer_count
+                                          : image->info.extent.height;
             const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
             const uint32_t zero = 0;
             uint8_t* d = constants->data() + desc;
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &view_base, 8);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_HEIGHT, &height, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, &row_pitch,
@@ -5523,9 +5578,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &zero, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
-            // Also publish the image range in the ordinary descriptor slot so
-            // the address is visible if the shader ever loads it as a buffer.
-            std::memcpy(constants->data() + slot_off, &base, 8);
+            // Also publish the whole image range (base of layer 0, not the
+            // view's layer offset) in the ordinary descriptor slot so the
+            // address is visible if the shader ever loads it as a buffer and
+            // the RTL relocation range stays inside the allocation.
+            const uint64_t image_base = image->device_address;
+            std::memcpy(constants->data() + slot_off, &image_base, 8);
             std::memcpy(constants->data() + slot_off + 8,
                         &image->size, 8);
             return VK_SUCCESS;
@@ -16664,8 +16722,8 @@ vkGetPhysicalDeviceImageFormatProperties(
             !is_supported_1d_image_usage(format, usage) || flags != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 1D query "
                      "format %d / usage 0x%x / flags 0x%x is outside the "
-                     "bounded uncompressed sampled/transfer/colour-attachment "
-                     "1D subset",
+                     "bounded uncompressed sampled/transfer/colour-attachment/"
+                     "storage 1D subset",
                      static_cast<int>(format), static_cast<unsigned>(usage),
                      static_cast<unsigned>(flags));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -16673,6 +16731,7 @@ vkGetPhysicalDeviceImageFormatProperties(
         out.maxExtent = {4096, 1, 1};
         const bool one_d_mips_bounded =
             is_integer_sampled_format(format) ||
+            (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
             (is_depth_image_format(format) &&
              format != VK_FORMAT_D16_UNORM);
         out.maxMipLevels =
@@ -19788,10 +19847,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (one_d_image && !is_1d_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: 1D images support only uncompressed "
-                  "RGBA8 UNORM/SRGB/UINT/SINT (plus the BGRA8 UNORM alias) "
-                  "and R8/R16/D16/D32 shadow formats; format %d rejected "
-                  "(compressed/numeric/storage/narrow/depth-attachment "
-                  "formats are not supported as 1D images)",
+                  "RGBA8 UNORM/SRGB/UINT/SINT (plus the BGRA8 UNORM alias), "
+                  "R8/R16/D16/D32 shadow formats, and the bounded storage-"
+                  "image format matrix with STORAGE usage; format %d rejected "
+                  "(compressed/numeric/depth-attachment/other formats are not "
+                  "supported as 1D images)",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -19939,7 +19999,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "SFLOAT, RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT: STORAGE|TRANSFER_SRC|"
                   "TRANSFER_DST (STORAGE or transfer-only copy endpoint); "
                   "depth: DEPTH_STENCIL_ATTACHMENT only; 1D: SAMPLED/TRANSFER, "
-                  "plus COLOR_ATTACHMENT for RGBA8/BGRA8/sRGB)",
+                  "plus COLOR_ATTACHMENT for RGBA8/BGRA8/sRGB, and STORAGE|"
+                  "TRANSFER for the bounded storage-image format matrix)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         if ((is_storage_only_format(pCreateInfo->format) &&
@@ -20006,22 +20067,29 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if ((pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 &&
         !is_rgba32f_image_format(pCreateInfo->format)) {
-        // Storage images are single-layer, single-level, single-sample 2D
-        // images over the bounded nine-format matrix (RGBA8 UNORM dual-use,
-        // RGBA8 UINT/SINT dual-use, R32 UINT/SINT/SFLOAT, RGBA16F/UINT/SINT).
-        // The shader addresses mip 0/layer 0 with the row-pitch descriptor.
+        // Storage images are single-level, single-sample images over the
+        // bounded storage format matrix (RGBA8 UNORM/UINT/SINT, R32
+        // UINT/SINT/SFLOAT, RGBA16F/UINT/SINT and R8/R16/RG16 UINT/SINT/
+        // SFLOAT).  2D storage images stay single-layer; 1D storage images
+        // map naturally to height-1 (or layer-count) descriptors and admit
+        // 1..64 layers with 1D/1D_ARRAY views.
         const bool storage_format_ok =
             is_storage_image_format(pCreateInfo->format);
+        const bool storage_layers_ok =
+            one_d_image ? array_layers >= 1 && array_layers <= 64
+                        : array_layers == 1;
         if (!storage_format_ok ||
             pCreateInfo->mipLevels != 1 || multisampled ||
-            array_layers != 1) {
-            ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1, "
-                      "arrayLayers=1 RGBA8_UNORM, RGBA8_UINT/SINT, "
-                      "R32_UINT/SINT/SFLOAT, RGBA16F, RGBA16_UINT/SINT or R8/R16/RG16 UINT/SINT/SFLOAT "
-                      "2D image (format %d, %u mips, layers %u, 4x=%d)",
+            !storage_layers_ok) {
+            ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1 "
+                      "image over the bounded storage format matrix "
+                      "(RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, "
+                      "RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT); 2D "
+                      "images are single-layer, 1D images allow 1..64 layers "
+                      "(format %d, %u mips, layers %u, 4x=%d, 1D=%d)",
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->mipLevels, array_layers,
-                      multisampled ? 1 : 0);
+                      multisampled ? 1 : 0, one_d_image ? 1 : 0);
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         if (is_storage_r8r16_format(pCreateInfo->format)) {
@@ -20117,16 +20185,19 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       array_layers, static_cast<int>(pCreateInfo->samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        const VkImageUsageFlags array_usage =
+        VkImageUsageFlags array_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        if (one_d_image) array_usage |= VK_IMAGE_USAGE_STORAGE_BIT;
         if ((pCreateInfo->usage & ~array_usage) != 0) {
-            ICD_ERROR("vkCreateImage: 2D array images support only "
+            ICD_ERROR("vkCreateImage: %s array images support only "
                       "SAMPLED/TRANSFER/COLOUR_ATTACHMENT/INPUT_ATTACHMENT/"
-                      "DEPTH_STENCIL_ATTACHMENT usage (no storage usage)");
+                      "DEPTH_STENCIL_ATTACHMENT usage%s",
+                      one_d_image ? "1D" : "2D",
+                      one_d_image ? " plus STORAGE" : " (no storage usage)");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (pCreateInfo->mipLevels != 1 &&
@@ -23512,22 +23583,35 @@ bool apply_descriptor_write(
                         images.erase(key);
                         continue;
                     }
+                    const VkImage_T* simg = v->image;
                     const bool storage_fmt_ok =
-                        is_storage_image_format(v->image->info.format);
-                    if (!storage_fmt_ok ||
-                        v->image->info.mipLevels != 1 ||
-                        v->image->info.samples != VK_SAMPLE_COUNT_1_BIT ||
-                        v->image->info.arrayLayers != 1 ||
-                        v->view_type != VK_IMAGE_VIEW_TYPE_2D ||
-                        v->mip_levels != 1 || v->layer_count != 1 ||
-                        v->base_array_layer != 0) {
+                        is_storage_image_format(simg->info.format);
+                    const bool one_d =
+                        simg->info.imageType == VK_IMAGE_TYPE_1D;
+                    const bool view_ok =
+                        one_d ? (v->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                                 v->view_type ==
+                                     VK_IMAGE_VIEW_TYPE_1D_ARRAY)
+                              : v->view_type == VK_IMAGE_VIEW_TYPE_2D;
+                    const bool layer_range_ok =
+                        one_d ? (v->layer_count >= 1 &&
+                                 v->layer_count <= simg->info.arrayLayers &&
+                                 v->base_array_layer <
+                                     simg->info.arrayLayers)
+                              : (simg->info.arrayLayers == 1 &&
+                                 v->layer_count == 1 &&
+                                 v->base_array_layer == 0);
+                    if (!storage_fmt_ok || !view_ok || !layer_range_ok ||
+                        simg->info.mipLevels != 1 ||
+                        simg->info.samples != VK_SAMPLE_COUNT_1_BIT ||
+                        v->mip_levels != 1) {
                         ok = false;
                         ICD_ERROR("descriptor write: STORAGE_IMAGE "
                                   "binding %u element %u requires a 1x, "
-                                  "mipLevels=1, arrayLayers=1 2D view of an "
-                                  "RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/"
-                                  "SFLOAT, RGBA16F, RGBA16_UINT/SINT or "
-                                  "R8/R16/RG16 UINT/SINT/SFLOAT image",
+                                  "mipLevels=1 1D/1D_ARRAY or single-layer 2D "
+                                  "view of an RGBA8_UNORM/UINT/SINT, R32_UINT/"
+                                  "SINT/SFLOAT, RGBA16F/UINT/SINT or R8/R16/"
+                                  "RG16 UINT/SINT/SFLOAT image",
                                   w.dstBinding, e);
                         images.erase(key);
                         continue;
@@ -29301,16 +29385,21 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
     if (!blit_format_supported(src->info.format, filter) ||
         !blit_format_supported(dst->info.format, filter)) {
         ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
-                  "blit: uncompressed RGBA8 UNORM/SRGB/UINT/SINT images, "
-                  "NEAREST for all and LINEAR only for RGBA8_UNORM)", what,
-                  static_cast<int>(src->info.format),
+                  "1D/2D blit: uncompressed RGBA8/BGRA8 UNORM, RGBA8 sRGB/"
+                  "UINT/SINT images; NEAREST for all and LINEAR only for "
+                  "RGBA8/BGRA8_UNORM; sRGB linear and other formats rejected)",
+                  what, static_cast<int>(src->info.format),
                   static_cast<int>(filter));
         return false;
     }
-    if (src->info.imageType != VK_IMAGE_TYPE_2D ||
-        dst->info.imageType != VK_IMAGE_TYPE_2D) {
-        ICD_ERROR("%s: only 2D images (including array layers) are supported; "
-                  "1D and 3D blits are rejected", what);
+    const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
+    const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
+    if (blit_1d != dst_1d ||
+        (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
+                      dst->info.imageType != VK_IMAGE_TYPE_2D))) {
+        ICD_ERROR("%s: bounded blits support matching 1D/1D_ARRAY images "
+                  "(height-1 regions) or 2D images (including array layers); "
+                  "1D/2D mixing and 3D blits are rejected", what);
         return false;
     }
     if (regions.empty()) {
@@ -29348,6 +29437,13 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
             offsets[1].y < 0 || offsets[0].z != 0 || offsets[1].z != 1) {
             ICD_ERROR("%s: region %u %s offsets must have non-negative x/y "
                       "and z=(0,1)", what, index, side);
+            return false;
+        }
+        if (image->info.imageType == VK_IMAGE_TYPE_1D &&
+            (offsets[0].y != 0 || offsets[1].y != 1)) {
+            ICD_ERROR("%s: region %u %s 1D blit y offsets must be 0 and 1 "
+                      "(got %d and %d)", what, index, side, offsets[0].y,
+                      offsets[1].y);
             return false;
         }
         // Reversed (lower > upper) x/y endpoints mirror the blit axis; the

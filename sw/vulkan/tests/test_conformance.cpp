@@ -1621,8 +1621,14 @@ bool test_image_query_matrix(Ctx& ctx) {
            "1D shadow transfer-only query accepted");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                 &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
+           "1D storage usage query accepted with one mip / 64 layers");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
                  &ifp) != VK_SUCCESS,
-           "1D storage usage query rejected");
+           "1D storage+SAMPLED usage query rejected");
     EXPECT(query(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
            "1D compressed query rejected");
@@ -1693,6 +1699,27 @@ bool test_create_negative_matrix(Ctx& ctx) {
         if (img) vkDestroyImage(ctx.device, img, nullptr);
         EXPECT(r == VK_SUCCESS, "1D sampled/transfer image accepted");
     }
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = VK_FORMAT_R32_UINT;
+        ii.extent = {8, 1, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 4;
+        ii.samples = one;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS,
+               "1D 4-layer R32_UINT storage image accepted");
+    }
     fail("1D height 2 rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 2, 1, 1, 1, one, 0, sampled);
     fail("1D depth 2 rejected", VK_IMAGE_TYPE_1D,
@@ -1702,9 +1729,9 @@ bool test_create_negative_matrix(Ctx& ctx) {
     fail("1D numeric colour rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 1, 1, 1, 1, one, 0,
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    fail("1D storage usage rejected", VK_IMAGE_TYPE_1D,
+    fail("1D storage+SAMPLED usage rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 1, one, 0,
-         VK_IMAGE_USAGE_STORAGE_BIT);
+         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     fail("1D depth attachment usage rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_D32_SFLOAT, 8, 1, 1, 1, 1, one, 0,
          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);

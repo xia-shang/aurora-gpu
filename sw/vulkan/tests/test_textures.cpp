@@ -2087,8 +2087,16 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+               &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64 &&
+               ifp.maxExtent.height == 1,
+           "1D storage usage query accepted with one mip and 64 layers");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+               VK_IMAGE_TILING_LINEAR,
+               VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
                &ifp) != VK_SUCCESS,
-           "1D storage usage query rejected loudly");
+           "1D storage+SAMPLED usage query rejected loudly");
     if (g_failures == 0)
         std::printf("ok   1D format properties/limits queried\n");
 
@@ -3330,8 +3338,10 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     ok = ok && expect_image_fail("1D depth D24S8", 8, 1, 1, 1, 1, one, 0,
                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                  VK_FORMAT_D24_UNORM_S8_UINT);
-    ok = ok && expect_image_fail("1D storage usage", 8, 1, 1, 1, 1, one, 0,
-                                 VK_IMAGE_USAGE_STORAGE_BIT);
+    ok = ok && expect_image_fail("1D storage+SAMPLED usage", 8, 1, 1, 1, 1,
+                                 one, 0,
+                                 VK_IMAGE_USAGE_STORAGE_BIT |
+                                     VK_IMAGE_USAGE_SAMPLED_BIT);
     ok = ok && expect_image_fail("1D input-attachment usage", 8, 1, 1, 1, 1,
                                  one, 0,
                                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);

@@ -53,7 +53,7 @@ MARKERS = (
     "1D array RGBA8_SINT texelFetch",
     "1D height 2 rejected loudly",
     "1D compressed format rejected loudly",
-    "1D storage usage rejected loudly",
+    "1D storage+SAMPLED usage rejected loudly",
     "1D 4x MSAA rejected loudly",
     "1D cube-compatible flag rejected loudly",
     "1D colour-attachment array rejected loudly",

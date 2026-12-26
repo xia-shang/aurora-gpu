@@ -1,0 +1,46 @@
+// Bounded 1D_ARRAY R32_SINT storage image: ivec2(x, layer) coordinates,
+// ivec2 imageSize (width, layers), per-layer addressing through the
+// height=layer-count descriptor, signed atomics and guarded OOB accesses.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(r32i, set = 0, binding = 0) uniform readonly iimage1DArray srcImage;
+layout(r32i, set = 0, binding = 1) uniform writeonly iimage1DArray dstImage;
+layout(r32i, set = 0, binding = 2) uniform iimage1DArray atomImage;
+
+layout(std430, set = 0, binding = 3) buffer Out {
+    ivec4 loadv[32];
+    ivec2 sizev[32];
+    int oldv[128];
+    int finals[32];
+    ivec4 oobv[32];
+    int oobAtom[32];
+} outb;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int x = i & 7;
+    int layer = i >> 3;
+    ivec2 p = ivec2(x, layer);
+    ivec2 oob = ivec2(100, 1);
+
+    ivec4 v = imageLoad(srcImage, p);
+    outb.loadv[i] = v;
+    outb.sizev[i] = imageSize(srcImage);
+    outb.oobv[i] = imageLoad(srcImage, oob);
+
+    imageStore(dstImage, p, ivec4(v.x ^ 0x55, v.y + 7, v.z - 3, v.w));
+    imageStore(dstImage, oob, ivec4(9, 8, 7, 6));
+
+    int a0 = imageAtomicAdd(atomImage, p, -3);
+    int a1 = imageAtomicMin(atomImage, p, -5);
+    int a2 = imageAtomicMax(atomImage, p, 17);
+    int a3 = imageAtomicExchange(atomImage, p, 2 * i - 11);
+    outb.oldv[i * 4 + 0] = a0;
+    outb.oldv[i * 4 + 1] = a1;
+    outb.oldv[i * 4 + 2] = a2;
+    outb.oldv[i * 4 + 3] = a3;
+    outb.finals[i] = imageLoad(atomImage, p).x;
+    outb.oobAtom[i] = imageAtomicAdd(atomImage, oob, 1);
+}

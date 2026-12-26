@@ -591,6 +591,11 @@ struct Emitted {
     bool storage_array = false;
     uint32_t storage_array_count = 0;
     std::string storage_array_index;
+    // OpTypeImage Dim=1D / Arrayed=1 metadata for storage images.  1D images
+    // take a scalar x coordinate (y fixed to 0); 1D array images take
+    // ivec2(x, layer), mapped to the height/layer-count descriptor.
+    bool storage_1d = false;
+    bool storage_arrayed = false;
     aurora::BindingSlot::StorageFormat storage_format =
         aurora::BindingSlot::StorageFormat::Rgba8Unorm;
     std::vector<Emitted> comps;
@@ -675,6 +680,8 @@ struct Ptr {
     bool storage_array = false;
     uint32_t storage_array_count = 0;
     std::string storage_array_index;
+    bool storage_1d = false;
+    bool storage_arrayed = false;
     aurora::BindingSlot::StorageFormat storage_format =
         aurora::BindingSlot::StorageFormat::Rgba8Unorm;
     // OpTypeImage Dim=Buffer texel buffer variable: uniform (samplerBuffer)
@@ -2870,6 +2877,8 @@ private:
             bool sampled_volume = false;
             bool sampled_1d = false;
             bool sampled_depth = false;
+            bool storage_1d = false;
+            bool storage_arrayed = false;
             bool image_array = false;
             bool runtime_array = false;
             uint32_t count;
@@ -2894,6 +2903,8 @@ private:
             bool sampled_volume = false;
             bool sampled_1d = false;
             bool sampled_depth = false;
+            bool storage_1d = false;
+            bool storage_arrayed = false;
             bool image_array = false;
             bool runtime_array = false;
             uint32_t count = 1;
@@ -3148,12 +3159,16 @@ private:
                         return fail(error,
                                     "storage image array '" + v.name +
                                         "' must be an array of OpTypeImage");
-                    if (image->image_dim != 1 || image->image_depth != 0 ||
-                        image->image_arrayed != 0 || image->image_ms != 0)
+                    const bool storage_dim_ok =
+                        image->image_dim == 1 || image->image_dim == 0;
+                    const bool storage_arrayed_ok =
+                        image->image_dim == 0 || image->image_arrayed == 0;
+                    if (!storage_dim_ok || image->image_depth != 0 ||
+                        image->image_ms != 0 || !storage_arrayed_ok)
                         return fail(error,
                                     "storage image '" + v.name +
-                                        "' must be a non-arrayed, non-MS 2D "
-                                        "image");
+                                        "' must be a non-MS 1D/1DArray or a "
+                                        "non-arrayed 2D image");
                     const Type* st = type_of(image->elem);
                     struct StorageFmtCase {
                         uint32_t image_format;
@@ -3235,6 +3250,8 @@ private:
                                             sf->spelling + ")");
                     }
                     storage_format = sf->fmt;
+                    storage_1d = image->image_dim == 0;
+                    storage_arrayed = image->image_arrayed != 0;
                     kind = aurora::BindingSlot::Kind::StorageImage;
                 } else {
                     kind = aurora::BindingSlot::Kind::SampledImage;
@@ -3324,7 +3341,8 @@ private:
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, storage_format, sampled_arrayed,
                              sampled_cube, sampled_volume, sampled_1d,
-                             sampled_depth, image_array, runtime_array, count,
+                             sampled_depth, storage_1d, storage_arrayed,
+                             image_array, runtime_array, count,
                              input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
@@ -3343,6 +3361,8 @@ private:
             slot.sampled_volume = descs[i].sampled_volume;
             slot.sampled_1d = descs[i].sampled_1d;
             slot.sampled_depth = descs[i].sampled_depth;
+            slot.storage_1d = descs[i].storage_1d;
+            slot.storage_arrayed = descs[i].storage_arrayed;
             slot.input_attachment_index =
                 descs[i].input_attachment_index;
             slot.count = descs[i].count;
@@ -4783,6 +4803,18 @@ private:
                         p.space = Ptr::Space::StorageImage;
                         p.storage_desc = sit->second;
                         p.storage_format = storage_formats_[kv.first];
+                        const Type* img_t = nullptr;
+                        if (pt->kind == Type::Image) {
+                            img_t = pt;
+                        } else if (pt->kind == Type::Array ||
+                                   pt->kind == Type::RuntimeArray) {
+                            const Type* e = type_of(pt->elem);
+                            if (e && e->kind == Type::Image) img_t = e;
+                        }
+                        if (img_t) {
+                            p.storage_1d = img_t->image_dim == 0;
+                            p.storage_arrayed = img_t->image_arrayed != 0;
+                        }
                     } else {
                         p.space = Ptr::Space::SampledImage;
                         p.tex_desc =
@@ -7199,6 +7231,8 @@ private:
             e.storage_image = true;
             e.texel_buffer = true;
             e.uniform_texel = p.texel_uniform;
+            e.storage_1d = false;
+            e.storage_arrayed = false;
             e.storage_desc = p.storage_desc;
             e.storage_array = p.storage_array;
             e.storage_array_count = p.storage_array_count;
@@ -7215,6 +7249,8 @@ private:
                             "type");
             Emitted e;
             e.storage_image = true;
+            e.storage_1d = rt->image_dim == 0;
+            e.storage_arrayed = rt->image_arrayed != 0;
             e.storage_desc = p.storage_desc;
             e.storage_array = p.storage_array;
             e.storage_array_count = p.storage_array_count;
@@ -11632,22 +11668,25 @@ private:
                               std::string* error) {
         if (!e.storage_image)
             return fail(error, std::string(what) +
-                                   " requires a loaded storage image "
-                                   "(`layout(rgba8)`/`layout(rgba16f)` "
-                                   "image2D or `layout(r32ui)`/`layout(r32i)` "
-                                   "uimage2D/iimage2D)");
+                                   " requires a loaded 1D/1DArray/2D storage "
+                                   "image (`layout(rgba8)`/`layout(rgba16f)`/"
+                                   "`layout(r32ui)`/`layout(r32i)` "
+                                   "image*/uimage*/iimage*)");
         return true;
     }
 
     bool storage_image_coord(const Emitted& coord, bool texel_buffer,
-                             Emitted* out, std::string* error) {
-        if (texel_buffer) {
+                             bool one_d, bool arrayed, Emitted* out,
+                             std::string* error) {
+        if (texel_buffer || (one_d && !arrayed)) {
             if (coord.is_vector() || coord.ty != "i32" ||
                 ((!coord.integer_constant && coord.text.empty()) &&
                  coord.comps.empty()))
-                return fail(error,
-                            "storage texel buffer coordinate must be a scalar "
-                            "32-bit integer");
+                return fail(error, texel_buffer
+                                       ? "storage texel buffer coordinate must "
+                                         "be a scalar 32-bit integer"
+                                       : "storage 1D image coordinate must be "
+                                         "a scalar 32-bit integer");
             Emitted c;
             c.ty = "i32";
             c.uniform = coord.uniform;
@@ -11663,8 +11702,12 @@ private:
             *out = c;
             return true;
         }
-        if (!coord.is_vector() || coord.count() < 2)
-            return fail(error, "storage image coordinate must be an ivec2");
+        if (!coord.is_vector() || coord.count() < 2 ||
+            (one_d && arrayed && coord.count() != 2))
+            return fail(error,
+                        one_d ? "storage 1D array image coordinate must be an "
+                                "ivec2 (x, layer)"
+                              : "storage image coordinate must be an ivec2");
         for (uint32_t c = 0; c < 2; ++c) {
             if (coord.comp(c).ty != "i32")
                 return fail(error,
@@ -11960,7 +12003,9 @@ private:
                         "not supported for storage images");
         {
             Emitted tc;
-            if (!storage_image_coord(coord, image.texel_buffer, &tc, error))
+            if (!storage_image_coord(coord, image.texel_buffer,
+                                     image.storage_1d, image.storage_arrayed,
+                                     &tc, error))
                 return false;
             coord = tc;
         }
@@ -12355,7 +12400,8 @@ private:
         if (!operand(ins.args[3], &coord, error)) return false;
         {
             Emitted tc;
-            if (!storage_image_coord(coord, texel_buffer, &tc, error))
+            if (!storage_image_coord(coord, texel_buffer, p.storage_1d,
+                                     p.storage_arrayed, &tc, error))
                 return false;
             coord = tc;
         }
@@ -12401,7 +12447,9 @@ private:
         }
         {
             Emitted tc;
-            if (!storage_image_coord(coord, image.texel_buffer, &tc, error))
+            if (!storage_image_coord(coord, image.texel_buffer,
+                                     image.storage_1d, image.storage_arrayed,
+                                     &tc, error))
                 return false;
             coord = tc;
         }
@@ -12835,6 +12883,27 @@ private:
                 return fail(error,
                             "OpImageQuerySize texel buffer result must be a "
                             "scalar 32-bit integer");
+            if (!storage_image_handle(image, "OpImageQuerySize", error))
+                return false;
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            out.text = tmp_expr(
+                image.storage_array
+                    ? "call i32 @aurora.storage_image_dim_array(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 " +
+                          std::to_string(image.storage_array_count) +
+                          ", i32 " + image.storage_array_index + ", i32 0)"
+                    : "call i32 @aurora.storage_image_dim(i32 " +
+                          std::to_string(image.storage_desc) + ", i32 0)");
+            values_[result_id] = out;
+            return true;
+        }
+        if (image.storage_1d && !image.storage_arrayed) {
+            if (!rt || rt->kind != Type::Int || rt->width != 32)
+                return fail(error,
+                            "OpImageQuerySize for a 1D storage image must be "
+                            "a scalar 32-bit integer");
             if (!storage_image_handle(image, "OpImageQuerySize", error))
                 return false;
             Emitted out;

@@ -1858,6 +1858,142 @@ void test_1d_textures() {
                 "with height-1 V=0 lowering\n");
 }
 
+void test_1d_storage_images() {
+    // Bounded 1D/1D_ARRAY storage images: scalar/ivec2 coordinates, scalar
+    // imageSize (1D) and ivec2 imageSize (1D_ARRAY), metadata and lowering.
+    struct Case {
+        const char* file;
+        size_t bindings;
+        bool arrayed;
+        aurora::BindingSlot::StorageFormat fmt[3];
+    };
+    const Case cases[] = {
+        {"storage_image_1d_unorm.spv", 3, false,
+         {aurora::BindingSlot::StorageFormat::Rgba8Unorm,
+          aurora::BindingSlot::StorageFormat::Rgba8Unorm}},
+        {"storage_image_1d_u32.spv", 4, false,
+         {aurora::BindingSlot::StorageFormat::R32Uint,
+          aurora::BindingSlot::StorageFormat::R32Uint,
+          aurora::BindingSlot::StorageFormat::R32Uint}},
+        {"storage_image_1d_array_r32i.spv", 4, true,
+         {aurora::BindingSlot::StorageFormat::R32Sint,
+          aurora::BindingSlot::StorageFormat::R32Sint,
+          aurora::BindingSlot::StorageFormat::R32Sint}},
+    };
+    for (const Case& c : cases) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.file));
+        CHECK(lr.result.ok, (std::string(c.file) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.result.bindings.size() == c.bindings,
+              "1D storage binding count");
+        const size_t imgs = c.bindings - 1;
+        for (size_t i = 0; i < imgs && i < lr.result.bindings.size(); ++i) {
+            const aurora::BindingSlot& b = lr.result.bindings[i];
+            CHECK(b.kind == aurora::BindingSlot::Kind::StorageImage &&
+                      b.storage_format == c.fmt[i] && b.storage_1d &&
+                      b.storage_arrayed == c.arrayed,
+                  "1D storage binding metadata");
+        }
+        if (lr.result.bindings.size() == c.bindings)
+            CHECK(lr.result.bindings.back().kind ==
+                      aurora::BindingSlot::Kind::Buffer,
+                  "1D storage scratch buffer binding");
+        CHECK(lr.spirv_ir.find("@aurora.storage_image_load_u32") !=
+                      std::string::npos ||
+                  lr.spirv_ir.find("@aurora.storage_image_load") !=
+                      std::string::npos,
+              "1D storage load intrinsic emitted");
+        CHECK(lr.spirv_ir.find("@aurora.storage_image_store") !=
+                  std::string::npos,
+              "1D storage store intrinsic emitted");
+        CHECK(lr.result.listing.find("LDG.U32") != std::string::npos &&
+                  lr.result.listing.find("STG.U32") != std::string::npos,
+              "1D storage lowers to guarded LDG/STG");
+    }
+    {
+        aurora::LlvmCompileResult f = llvm_compile(
+            shader("storage_image_1d_formats.spv"));
+        CHECK(f.result.ok, ("storage_image_1d_formats.spv: " +
+                            f.result.error).c_str());
+        if (f.result.ok) {
+            CHECK(f.result.bindings.size() == 8,
+                  "1D storage format matrix binding count");
+            const aurora::BindingSlot::StorageFormat want[7] = {
+                aurora::BindingSlot::StorageFormat::Rgba16f,
+                aurora::BindingSlot::StorageFormat::R32Sfloat,
+                aurora::BindingSlot::StorageFormat::Rgba8Uint,
+                aurora::BindingSlot::StorageFormat::Rgba8Sint,
+                aurora::BindingSlot::StorageFormat::R16Uint,
+                aurora::BindingSlot::StorageFormat::Rg16Sint,
+                aurora::BindingSlot::StorageFormat::R8Uint,
+            };
+            for (size_t i = 0; i < 7 && i < f.result.bindings.size(); ++i) {
+                const aurora::BindingSlot& b = f.result.bindings[i];
+                CHECK(b.kind == aurora::BindingSlot::Kind::StorageImage &&
+                          b.storage_format == want[i] && b.storage_1d &&
+                          !b.storage_arrayed,
+                      "1D storage format matrix metadata");
+            }
+            CHECK(f.result.bindings.size() == 8 &&
+                      f.result.bindings[7].kind ==
+                          aurora::BindingSlot::Kind::Buffer,
+                  "1D storage format matrix output buffer");
+            CHECK(f.result.listing.find("LDG.U32") != std::string::npos &&
+                      f.result.listing.find("STG.U32") != std::string::npos &&
+                      f.result.listing.find("ATOM.AND.U32") !=
+                          std::string::npos &&
+                      f.result.listing.find("ATOM.OR.U32") !=
+                          std::string::npos,
+                  "1D format matrix lowers to guarded LDG/STG + narrow-word "
+                  "ATOM AND/OR");
+        }
+    }
+    // Negative: a 3D storage image and a scalar coordinate on 1D_ARRAY are
+    // rejected loudly by the dimension/coordinate validation.
+    auto patch_image = [](std::vector<uint8_t> blob, uint32_t word,
+                          uint32_t value) -> std::vector<uint8_t> {
+        if (blob.size() < 20 || (blob.size() % 4) != 0) return {};
+        std::vector<uint32_t> w(blob.size() / 4);
+        std::memcpy(w.data(), blob.data(), blob.size());
+        for (size_t i = 5; i < w.size();) {
+            const uint32_t wc = w[i] >> 16;
+            if (wc == 0 || i + wc > w.size()) return {};
+            if ((w[i] & 0xffffu) == 25 && wc >= 9) {
+                w[i + word] = value;
+                std::vector<uint8_t> out(w.size() * 4);
+                std::memcpy(out.data(), w.data(), out.size());
+                return out;
+            }
+            i += wc;
+        }
+        return {};
+    };
+    const std::vector<uint8_t> base =
+        read_file(shader("storage_image_1d_unorm.spv"));
+    if (!base.empty()) {
+        std::vector<uint8_t> dim3 = patch_image(base, 3, 2);
+        aurora::LlvmCompileResult bad =
+            aurora::compile_spirv_llvm(dim3.data(), dim3.size(), {});
+        CHECK(!bad.result.ok &&
+                  bad.result.error.find("non-MS 1D/1DArray or a non-arrayed "
+                                        "2D") != std::string::npos,
+              "3D storage image rejected loudly");
+        std::vector<uint8_t> arr = patch_image(base, 5, 1);
+        aurora::LlvmCompileResult bad2 =
+            aurora::compile_spirv_llvm(arr.data(), arr.size(), {});
+        CHECK(!bad2.result.ok &&
+                  bad2.result.error.find("storage 1D array image coordinate "
+                                         "must be an ivec2 (x, layer)") !=
+                      std::string::npos,
+              "scalar coordinate on 1D_ARRAY rejected loudly");
+    } else {
+        CHECK(false, "storage_image_1d_unorm.spv missing");
+    }
+    std::printf("  1D storage/LLVM: 1D/1D_ARRAY metadata, scalar/ivec2 "
+                "coordinates, format matrix + negatives ok\n");
+}
+
 void test_integer_textures() {
     constexpr uint32_t kW = 8, kH = 8;
     constexpr size_t kImgBytes = kW * kH * 4;
@@ -7767,6 +7903,7 @@ int main() {
     test_textures();
     test_array_textures();
     test_1d_textures();
+    test_1d_storage_images();
     test_integer_textures();
     test_coopmat();
     test_diagnostics();
