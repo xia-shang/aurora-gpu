@@ -226,19 +226,26 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             return false;
         }
         for (const RasterViewport& v : config.viewports) {
-            if (!(v.width > 0.0f) || !(v.height > 0.0f)) {
-                *error = "rasterizer viewport width/height must be positive";
+            if (!(v.width > 0.0f) || !std::isfinite(v.width) ||
+                !std::isfinite(v.height)) {
+                *error = "rasterizer viewport width must be positive and "
+                         "height finite";
                 return false;
             }
         }
     } else {
-        if (config.viewport.width <= 0.0f ||
-            config.viewport.height <= 0.0f) {
-            *error = "rasterizer viewport width/height must be positive";
+        if (!(config.viewport.width > 0.0f) ||
+            !std::isfinite(config.viewport.width) ||
+            !std::isfinite(config.viewport.height)) {
+            *error = "rasterizer viewport width must be positive and height "
+                     "finite";
             return false;
         }
-        if (config.scissor_width == 0 || config.scissor_height == 0) {
-            return true;  // empty scissor: nothing to draw
+        // A zero-height viewport has no rasterization area (core 1.1 /
+        // maintenance1); negative height is a legal y-flip.
+        if (config.viewport.height == 0.0f ||
+            config.scissor_width == 0 || config.scissor_height == 0) {
+            return true;  // empty viewport/scissor: nothing to draw
         }
     }
     if (config.samples != 1 && config.samples != 4 && config.samples != 8) {
@@ -476,6 +483,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             sx1 = sx0 + static_cast<int64_t>(ts.width);
             sy1 = sy0 + static_cast<int64_t>(ts.height);
         }
+        if (vp.height == 0.0) continue;
         const int64_t clip_x0 = std::max<int64_t>(0, sx0);
         const int64_t clip_y0 = std::max<int64_t>(0, sy0);
         const int64_t clip_x1 = std::min<int64_t>(fbw, sx1);
@@ -563,7 +571,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
 
             if (config.prim_kind == 1) {
                 const ClipVertex& p = poly_in[0];
+                // VK_KHR_maintenance2 / core 1.1 pointClippingBehavior =
+                // ALL_CLIP_PLANES: a point must lie inside the clip volume
+                // (x/y within +-w and z in [0,w] unless depthClamp clamps z).
                 if (!(p.clip[3] > eps) ||
+                    p.clip[0] < -p.clip[3] || p.clip[0] > p.clip[3] ||
+                    p.clip[1] < -p.clip[3] || p.clip[1] > p.clip[3] ||
                     (!config.depth_clamp &&
                      (p.clip[2] < 0.0 || p.clip[2] > p.clip[3]))) {
                     local.clipped++;

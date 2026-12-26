@@ -466,7 +466,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       (io.indexFormat === 0.U && io.indexBase(0) =/= 0.U) ||
       (io.indexFormat === 1.U && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
-    (io.vpW <= 0.S) || (io.vpH <= 0.S) ||
+    // Negative viewport height is a Vulkan 1.1 / VK_KHR_maintenance1 y-flip;
+    // zero height is handled by the host as an empty viewport/scissor.
+    (io.vpW <= 0.S) || (io.vpH === 0.S) ||
     (io.triBase(5, 0) =/= 0.U) || (io.tvBase(5, 0) =/= 0.U) ||
     (io.payloadOffset =/= 0.U && io.payloadOffset(1, 0) =/= 0.U) ||
     // The attribute block is four words and must sit inside one 64-byte line
@@ -1189,10 +1191,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       val vfin = pickV(0).finite &&
         Mux(isPoint, true.B, pickV(1).finite) &&
         Mux(isTri, pickV(2).finite, true.B)
-      // Points are clipped only by the near/far depth range: a point has no
-      // area, so there is no guard-band or polygon intersection. A point
-      // exactly on a depth plane is kept. w must be positive for the divide.
+      // Core 1.1 maintenance2 pointClippingBehavior = ALL_CLIP_PLANES: a
+      // point is discarded unless its centre lies inside the clip volume
+      // (-w <= x,y <= w and 0 <= z <= w; depthClamp clamps z instead). A
+      // point exactly on a clip plane is kept. w must be positive.
       val pointOk = (pickV(0).w > 0.S) &&
+        (pickV(0).x >= -pickV(0).w) && (pickV(0).x <= pickV(0).w) &&
+        (pickV(0).y >= -pickV(0).w) && (pickV(0).y <= pickV(0).w) &&
         Mux(depthClamp, true.B,
           (pickV(0).z >= 0.S) && ((pickV(0).w - pickV(0).z) >= 0.S))
       val vpRangeBad = hasVpLine &&

@@ -181,13 +181,16 @@ def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
 
 
 def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False) -> bool:
-    """Vulkan point clipping: near/far depth only (guard band is line/triangle).
+    """Vulkan point clipping with pointClippingBehavior ALL_CLIP_PLANES.
 
-    A point has no area, so it is dropped when its centre is outside
-    ``0 <= z <= w``; with depth clamp the depth planes are skipped but w must
-    still be positive for the perspective divide.
+    The core 1.1 / VK_KHR_maintenance2 advertised behavior clips the point
+    centre against the clip volume (``-w <= x,y <= w`` and ``0 <= z <= w``;
+    depthClamp skips the depth planes).  Points exactly on a clip plane are
+    kept; w must be positive for the perspective divide.
     """
     if v.w <= 0:
+        return False
+    if not (-v.w <= v.x <= v.w and -v.w <= v.y <= v.w):
         return False
     if depth_clamp:
         return True
@@ -717,6 +720,25 @@ class TestClip(unittest.TestCase):
             ClipVertex(3 << 32, -4 << 32, 0, 1 << 32),
         ]
         self.assertEqual(clip_polygon(tri, 2), [])
+
+    def test_point_clips_all_planes(self) -> None:
+        inside = clip_vertex((0.0, 0.0, 0.5, 1.0))
+        self.assertIsNotNone(inside)
+        self.assertTrue(clip_point(inside, 2))
+        for pos in ((1.25, 0.0, 0.5, 1.0), (-1.25, 0.0, 0.5, 1.0),
+                    (0.0, 1.25, 0.5, 1.0), (0.0, -1.25, 0.5, 1.0),
+                    (0.0, 0.0, -0.1, 1.0), (0.0, 0.0, 1.1, 1.0)):
+            v = clip_vertex(pos)
+            self.assertIsNotNone(v)
+            self.assertFalse(clip_point(v, 2), pos)
+        # Exact clip-plane positions are kept, and depth clamp skips only z.
+        on_plane = clip_vertex((1.0, -1.0, 0.0, 1.0))
+        self.assertIsNotNone(on_plane)
+        self.assertTrue(clip_point(on_plane, 2))
+        self.assertTrue(clip_point(clip_vertex((0.0, 0.0, 1.1, 1.0)), 2,
+                                  depth_clamp=True))
+        self.assertFalse(clip_point(clip_vertex((1.25, 0.0, 0.5, 1.0)), 2,
+                                   depth_clamp=True))
 
     def test_culling(self) -> None:
         # Screen-space positive area (front when the front face is CW).

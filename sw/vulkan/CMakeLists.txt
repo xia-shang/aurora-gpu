@@ -2175,6 +2175,22 @@ add_dependencies(test_imageless_framebuffer shader_triangle_vert
 add_test(NAME imageless_framebuffer_host
   COMMAND test_imageless_framebuffer)
 
+# Core Vulkan 1.1 API/promoted-extension contract and negative matrix,
+# including single-device-group semantics, maintenance1 negative viewport
+# height, maintenance2 point clipping/input-attachment aspects/image view
+# usage, maintenance3 descriptor support, bind/get_memory_requirements2 and
+# RefBackend-vs-RTL dumps for host-vs-RTL differentials.
+add_executable(test_core11_api tests/test_core11_api.cpp)
+target_include_directories(test_core11_api PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_core11_api PRIVATE vulkan_aurora)
+target_compile_definitions(test_core11_api PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_core11_api shader_provoking_vert
+  shader_provoking_frag shader_core_pointsize_vert shader_core_rast_frag
+  shader_frontfacing_frag shader_dispatch3d)
+add_test(NAME core11_api_host COMMAND test_core11_api)
+
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2961,6 +2977,19 @@ add_test(NAME provoking_vertex_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/provoking_vertex_rtl")
 set_tests_properties(provoking_vertex_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# Core Vulkan 1.1 API slice RefBackend-vs-RTL differential (negative
+# viewport height/zero height, front-facing winding flip, all-clip-plane point
+# clipping, device-group render area and vkCmdDispatchBase).
+add_test(NAME core11_api_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_core11_api_rtl.py"
+          "$<TARGET_FILE:test_core11_api>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/core11_api_rtl")
+set_tests_properties(core11_api_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

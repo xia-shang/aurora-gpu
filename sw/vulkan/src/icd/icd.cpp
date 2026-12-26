@@ -152,6 +152,21 @@ constexpr uint8_t kAuroraDeviceUUID[VK_UUID_SIZE] = {
 constexpr uint8_t kAuroraDriverUUID[VK_UUID_SIZE] = {
     0x41, 0x55, 0x52, 0x4f, 0x52, 0x41, 0x2d, 0x56,
     0x4b, 0x2d, 0x31, 0x2d, 0x33, 0x00, 0x01, 0x00};
+// Vulkan 1.1 maintenance3 minimums.  A descriptor set layout accepts at most
+// this many descriptors (inline uniform blocks count as one descriptor each);
+// maxMemoryAllocationSize reports the spec-required 1 GiB allocation-size
+// limit even though the flat UMA heap is smaller, so allocations above the
+// heap fail with VK_ERROR_OUT_OF_DEVICE_MEMORY rather than invalid usage.
+constexpr uint32_t kMaxPerSetDescriptors = 1024;
+constexpr uint64_t kMaxMemoryAllocationSize = 1ull << 30;
+// Image usage bits with defined image-view/attachment semantics in this ICD.
+constexpr VkImageUsageFlags kKnownImageUsageBits =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 // Vulkan's VkPhysicalDeviceMaintenance4Properties::maxBufferSize has a 1 GiB
 // minimum.  Buffer creation is metadata-only until memory is bound, so the
 // driver can honestly accept buffers up to that size while device-memory
@@ -298,12 +313,16 @@ struct VkPhysicalDevice_T {
     // creating instance.  Used by physical-device external-memory queries and
     // device-extension dependency validation.
     bool external_memory_capabilities = true;
+    // VK_KHR_device_group_creation enabled on the most recently created
+    // instance (promoted to core Vulkan 1.1).
+    bool device_group_creation_enabled = false;
 };
 
 struct VkInstance_T {
     ObjHeader h;
     uint32_t api_version = kApiVersion;
     std::set<std::string> enabled_extensions;
+    bool device_group_creation_enabled = false;
 };
 
 struct AuroraBufferDesc {
@@ -416,6 +435,7 @@ struct VkImageView_T {
     // G6.6j: array subresource range selected by the view.
     uint32_t base_array_layer = 0;
     uint32_t layer_count = 1;
+    bool usage_override = false;
 };
 
 struct VkRenderSubpassDesc {
@@ -1463,7 +1483,9 @@ struct VkCommandBuffer_T {
     VkRect2D dyn_scissor_count{};
     uint32_t dyn_scissor_count_value = 0;
     // Vulkan 1.1/1.3 bounded command state stored on the recording buffer.
+    uint32_t initial_device_mask = 1;
     uint32_t active_device_mask = 1;
+    uint32_t active_render_pass_device_mask = 1;
     bool active_rasterizer_discard = false;
     bool has_rasterizer_discard = false;
     std::vector<Cmd> cmds;
@@ -1679,6 +1701,8 @@ struct VkDevice_T {
     bool external_memory_fd = false;
     // Core Vulkan 1.1 protectedMemory feature enabled at device creation.
     bool protected_memory = false;
+    // Promoted Vulkan 1.1 device-group availability.
+    bool device_group_available = false;
     // VK_KHR_descriptor_update_template is core Vulkan 1.1 (it has no
     // feature bit in the promoted VkPhysicalDeviceVulkan11Features).  It is
     // usable with a 1.1+ instance or when the extension was enabled on a
@@ -2571,6 +2595,87 @@ bool valid_instance(VkInstance instance) {
 
 bool valid_device(VkDevice device) {
     return is_obj(reinterpret_cast<ObjHeader*>(device), ObjType::Device);
+}
+
+// Single-device group helpers: only device index 0 and device mask bit 0 are
+// valid.  Anything else is rejected loudly by the callers instead of being
+// silently mapped onto device 0.
+bool valid_device_mask(uint32_t mask) { return mask == 1u; }
+bool valid_device_index(uint32_t index) { return index == 0u; }
+
+bool device_has_device_group(const VkDevice_T* d) {
+    return d && d->device_group_available;
+}
+
+bool device_has_maintenance1(const VkDevice_T* d) {
+    return d && d->maintenance1_available;
+}
+
+bool device_has_promoted_1_1(const VkDevice_T* d, const char* ext_name) {
+    return d && (d->instance_api_version >= VK_API_VERSION_1_1 ||
+                 d->enabled_extensions.count(ext_name) != 0);
+}
+
+bool device_has_maintenance2(const VkDevice_T* d) {
+    return device_has_promoted_1_1(d, "VK_KHR_maintenance2");
+}
+
+bool device_has_maintenance3(const VkDevice_T* d) {
+    return device_has_promoted_1_1(d, "VK_KHR_maintenance3");
+}
+
+bool device_has_bind_memory2(const VkDevice_T* d) {
+    return device_has_promoted_1_1(d, "VK_KHR_bind_memory2");
+}
+
+bool device_has_get_memory_requirements2(const VkDevice_T* d) {
+    return device_has_promoted_1_1(d, "VK_KHR_get_memory_requirements2");
+}
+
+bool device_has_dedicated_allocation(const VkDevice_T* d) {
+    return device_has_promoted_1_1(d, "VK_KHR_dedicated_allocation");
+}
+
+// Validate a viewport extent/depth range.  Negative viewport height is a core
+// Vulkan 1.1 / VK_KHR_maintenance1 feature; zero height is legal and produces
+// no fragments.  Pre-1.1 devices without the extension still require a
+// positive height.
+bool validate_viewport_values(const VkDevice_T* dev, const VkViewport& vp,
+                              const char* what, uint32_t index) {
+    if (!std::isfinite(vp.width) || !(vp.width > 0.0f) ||
+        !std::isfinite(vp.height) || !std::isfinite(vp.x) ||
+        !std::isfinite(vp.y) || !std::isfinite(vp.minDepth) ||
+        !std::isfinite(vp.maxDepth)) {
+        ICD_ERROR("%s: viewport %u must have a positive finite width, finite "
+                  "height/offset/depth range", what, index);
+        return false;
+    }
+    if (!device_has_maintenance1(dev) && !(vp.height > 0.0f)) {
+        ICD_ERROR("%s: viewport %u negative/zero height requires Vulkan 1.1 "
+                  "or VK_KHR_maintenance1", what, index);
+        return false;
+    }
+    if (vp.width > 4096.0f || std::fabs(vp.height) > 4096.0f) {
+        ICD_ERROR("%s: viewport %u extent exceeds maxViewportDimensions 4096",
+                  what, index);
+        return false;
+    }
+    const double x1 = static_cast<double>(vp.x) + vp.width;
+    const double y0 = std::min<double>(vp.y, vp.y + vp.height);
+    const double y1 = std::max<double>(vp.y, vp.y + vp.height);
+    if (vp.x < -8192.0f || x1 > 8191.0 || y0 < -8192.0 ||
+        y1 > 8191.0 || vp.y < -8192.0f || vp.y > 8191.0f) {
+        ICD_ERROR("%s: viewport %u is outside viewportBoundsRange "
+                  "[-8192, 8191]", what, index);
+        return false;
+    }
+    if (vp.minDepth < 0.0f || vp.maxDepth > 1.0f ||
+        vp.minDepth > vp.maxDepth) {
+        ICD_ERROR("%s: viewport %u depth range [%g, %g] is outside 0..1 or "
+                  "inverted", what, index, vp.minDepth, vp.maxDepth);
+        return false;
+    }
+    return true;
 }
 
 VkResult unsupported(const char* what) {
@@ -4383,6 +4488,18 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_16bit_storage", 1},
     {"VK_KHR_8bit_storage", 1},
     {"VK_KHR_storage_buffer_storage_class", 1},
+    // Core Vulkan 1.1 promoted extensions (excluding the shader-draw-
+    // parameters, variable-pointers, YCbCr and external-* families which stay
+    // unadvertised).
+    {"VK_KHR_multiview", 1},
+    {"VK_KHR_dedicated_allocation", 3},
+    // Core Vulkan 1.1 single-device-group and maintenance promotions.
+    {"VK_KHR_device_group", 4},
+    {"VK_KHR_maintenance1", 2},
+    {"VK_KHR_maintenance2", 1},
+    {"VK_KHR_maintenance3", 1},
+    {"VK_KHR_bind_memory2", 1},
+    {"VK_KHR_get_memory_requirements2", 1},
     {"VK_KHR_shader_float_controls", 1},
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
@@ -5225,6 +5342,54 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirements(
     VkDevice, const VkDeviceImageMemoryRequirements*, uint32_t*,
     VkSparseImageMemoryRequirements2*);
+// Vulkan 1.1 core + promoted-extension entry points and KHR aliases.
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroups(
+    VkInstance, uint32_t*, VkPhysicalDeviceGroupProperties*);
+VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroupsKHR(
+    VkInstance, uint32_t*, VkPhysicalDeviceGroupProperties*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2KHR(
+    VkPhysicalDevice, VkPhysicalDeviceFeatures2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2KHR(
+    VkPhysicalDevice, VkPhysicalDeviceProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2KHR(
+    VkPhysicalDevice, VkFormat, VkFormatProperties2*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceImageFormatProperties2KHR(
+    VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2*,
+    VkImageFormatProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2KHR(
+    VkPhysicalDevice, uint32_t*, VkQueueFamilyProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties2KHR(
+    VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2*,
+    uint32_t*, VkSparseImageFormatProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceSparseImageFormatProperties2KHR(
+    VkPhysicalDevice, const VkPhysicalDeviceSparseImageFormatInfo2*,
+    uint32_t*, VkSparseImageFormatProperties2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeaturesKHR(
+    VkDevice, uint32_t, uint32_t, uint32_t, VkPeerMemoryFeatureFlags*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMaskKHR(VkCommandBuffer, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBaseKHR(
+    VkCommandBuffer, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkTrimCommandPoolKHR(VkDevice, VkCommandPool,
+                                                VkCommandPoolTrimFlags);
+VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2KHR(
+    VkDevice, uint32_t, const VkBindBufferMemoryInfo*);
+VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2KHR(
+    VkDevice, uint32_t, const VkBindImageMemoryInfo*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2KHR(
+    VkDevice, const VkImageMemoryRequirementsInfo2*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2KHR(
+    VkDevice, const VkBufferMemoryRequirementsInfo2*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2KHR(
+    VkDevice, const VkImageSparseMemoryRequirementsInfo2*, uint32_t*,
+    VkSparseImageMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupportKHR(
+    VkDevice, const VkDescriptorSetLayoutCreateInfo*,
+    VkDescriptorSetLayoutSupport*);
 }  // extern "C"
 
 const FnEntry kGlobalFns[] = {
@@ -5238,6 +5403,8 @@ const FnEntry kGlobalFns[] = {
 const FnEntry kInstanceFns[] = {
     AURORA_FN(vkDestroyInstance),
     AURORA_FN(vkEnumeratePhysicalDevices),
+    AURORA_FN(vkEnumeratePhysicalDeviceGroups),
+    AURORA_FN(vkEnumeratePhysicalDeviceGroupsKHR),
     AURORA_FN(vkGetPhysicalDeviceFeatures),
     AURORA_FN(vkGetPhysicalDeviceProperties),
     AURORA_FN(vkGetPhysicalDeviceQueueFamilyProperties),
@@ -5257,6 +5424,8 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceImageFormatProperties2),
     AURORA_FN(vkGetPhysicalDeviceImageFormatProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceSparseImageFormatProperties),
+    AURORA_FN(vkGetPhysicalDeviceSparseImageFormatProperties2),
+    AURORA_FN(vkGetPhysicalDeviceSparseImageFormatProperties2KHR),
     AURORA_FN(vkGetPhysicalDeviceExternalBufferProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalBufferPropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceExternalFenceProperties),
@@ -5475,16 +5644,24 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBeginConditionalRenderingEXT),
     AURORA_FN(vkCmdEndConditionalRenderingEXT),
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeatures),
+    AURORA_FN(vkGetDeviceGroupPeerMemoryFeaturesKHR),
     AURORA_FN(vkGetImageSparseMemoryRequirements),
     AURORA_FN(vkGetRenderAreaGranularity),
     AURORA_FN(vkCmdClearAttachments),
     AURORA_FN(vkBindBufferMemory2),
+    AURORA_FN(vkBindBufferMemory2KHR),
     AURORA_FN(vkBindImageMemory2),
+    AURORA_FN(vkBindImageMemory2KHR),
     AURORA_FN(vkCmdSetDeviceMask),
+    AURORA_FN(vkCmdSetDeviceMaskKHR),
     AURORA_FN(vkCmdDispatchBase),
+    AURORA_FN(vkCmdDispatchBaseKHR),
     AURORA_FN(vkGetImageMemoryRequirements2),
+    AURORA_FN(vkGetImageMemoryRequirements2KHR),
     AURORA_FN(vkGetBufferMemoryRequirements2),
+    AURORA_FN(vkGetBufferMemoryRequirements2KHR),
     AURORA_FN(vkGetImageSparseMemoryRequirements2),
+    AURORA_FN(vkGetImageSparseMemoryRequirements2KHR),
     AURORA_FN(vkTrimCommandPool),
     AURORA_FN(vkTrimCommandPoolKHR),
     AURORA_FN(vkCreateSamplerYcbcrConversion),
@@ -5496,6 +5673,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkUpdateDescriptorSetWithTemplate),
     AURORA_FN(vkUpdateDescriptorSetWithTemplateKHR),
     AURORA_FN(vkGetDescriptorSetLayoutSupport),
+    AURORA_FN(vkGetDescriptorSetLayoutSupportKHR),
     AURORA_FN(vkCmdBeginRenderPass2),
     AURORA_FN(vkCmdEndRenderPass2),
     AURORA_FN(vkGetBufferOpaqueCaptureAddress),
@@ -5580,6 +5758,8 @@ PFN_vkVoidFunction lookup_physical(const char* name) {
         "vkGetPhysicalDeviceImageFormatProperties2",
         "vkGetPhysicalDeviceImageFormatProperties2KHR",
         "vkGetPhysicalDeviceSparseImageFormatProperties",
+        "vkGetPhysicalDeviceSparseImageFormatProperties2",
+        "vkGetPhysicalDeviceSparseImageFormatProperties2KHR",
         "vkGetPhysicalDeviceExternalBufferProperties",
         "vkGetPhysicalDeviceExternalBufferPropertiesKHR",
         "vkGetPhysicalDeviceExternalFenceProperties",
@@ -6295,8 +6475,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if ((img.view->usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
-                *error = "image for descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
+                *error = "image view for descriptor set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) +
                          " lacks VK_IMAGE_USAGE_SAMPLED_BIT";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -6835,8 +7016,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if ((img.view->usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
-                *error = "image for descriptor set " + std::to_string(b.set) +
-                         " binding " + std::to_string(b.binding) +
+                *error = "image view for descriptor set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) +
                          " lacks VK_IMAGE_USAGE_STORAGE_BIT";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -11421,15 +11603,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!vi.has_viewport_index &&
-        (sc.extent.width == 0 || sc.extent.height == 0)) {
+        (sc.extent.width == 0 || sc.extent.height == 0 ||
+         vp.height == 0.0f)) {
         record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         return VK_SUCCESS;
     }
     if (vi.has_viewport_index) {
         bool any_nonempty = false;
-        for (const VkRect2D& s : eff_scissors) {
+        for (size_t i = 0; i < eff_scissors.size(); ++i) {
+            if (i < eff_viewports.size() &&
+                eff_viewports[i].height == 0.0f)
+                continue;
             const EffectiveScissorRect r =
-                clip_scissor_to_target(cmd, width, height, s);
+                clip_scissor_to_target(cmd, width, height, eff_scissors[i]);
             if (r.width != 0 && r.height != 0) any_nonempty = true;
         }
         if (!any_nonempty) {
@@ -11616,16 +11802,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         rj.viewport_count = static_cast<uint32_t>(eff_viewports.size());
         for (size_t i = 0; i < eff_viewports.size(); ++i) {
             const VkViewport& s_vp = eff_viewports[i];
+            const bool zero_height = s_vp.height == 0.0f;
             aurora::RtlViewportSlot slot;
             slot.x = fixed16_16(s_vp.x);
             slot.y = fixed16_16(s_vp.y);
             slot.width = fixed16_16(s_vp.width);
-            slot.height = fixed16_16(s_vp.height);
+            // Zero-height viewports are represented by an empty scissor and a
+            // positive placeholder height so the assembler config stays valid
+            // while no primitive assigned to this slot can produce fragments.
+            slot.height =
+                zero_height ? 65536 : fixed16_16(s_vp.height);
             slot.depth_min = fixed16_16(s_vp.minDepth);
             slot.depth_max = fixed16_16(s_vp.maxDepth);
             rj.viewports.push_back(slot);
             const EffectiveScissorRect s_sc =
-                clip_scissor_to_target(cmd, width, height, eff_scissors[i]);
+                zero_height
+                    ? EffectiveScissorRect{0, 0, 0, 0}
+                    : clip_scissor_to_target(cmd, width, height,
+                                             eff_scissors[i]);
             aurora::RtlScissorSlot sc_slot;
             sc_slot.x = s_sc.x;
             sc_slot.y = s_sc.y;
@@ -11692,7 +11886,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.viewport_x = fixed16_16(vp.x);
     rj.viewport_y = fixed16_16(vp.y);
     rj.viewport_w = fixed16_16(vp.width);
-    rj.viewport_h = fixed16_16(vp.height);
+    rj.viewport_h = fixed16_16(vp.height == 0.0f ? 1.0f : vp.height);
     rj.depth_min = fixed16_16(vp.minDepth);
     rj.depth_max = fixed16_16(vp.maxDepth);
     rj.depth_clamp = p->graphics.depth_clamp_enable;
@@ -18227,6 +18421,9 @@ const ExtEntry kInstanceExtensions[] = {
     // Promoted to Vulkan 1.1; provides external buffer/image capability
     // queries and VkPhysicalDeviceIDProperties (device/driver UUIDs).
     {"VK_KHR_external_memory_capabilities", 1},
+    // Single-device-group enumeration (promoted to core Vulkan 1.1
+    // vkEnumeratePhysicalDeviceGroups).
+    {"VK_KHR_device_group_creation", 1},
 };
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -18286,6 +18483,12 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
     std::set<std::string> instance_extensions;
+    bool device_group_creation = false;
+    if (pCreateInfo->enabledExtensionCount > 0 &&
+        !pCreateInfo->ppEnabledExtensionNames) {
+        ICD_ERROR("vkCreateInstance: null ppEnabledExtensionNames");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         bool known = false;
@@ -18297,6 +18500,8 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
         instance_extensions.insert(name);
+        if (std::strcmp(name, "VK_KHR_device_group_creation") == 0)
+            device_group_creation = true;
     }
     uint32_t requested = VK_API_VERSION_1_0;
     if (pCreateInfo->pApplicationInfo &&
@@ -18338,12 +18543,14 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     inst->h.type = ObjType::Instance;
     inst->api_version = negotiated;
     inst->enabled_extensions = std::move(instance_extensions);
+    inst->device_group_creation_enabled = device_group_creation;
     physical_device()->instance_api_version = negotiated;
     physical_device()->instance_extensions = inst->enabled_extensions;
     physical_device()->external_memory_capabilities =
         core_1_1 ||
         inst->enabled_extensions.count(
             "VK_KHR_external_memory_capabilities") != 0;
+    physical_device()->device_group_creation_enabled = device_group_creation;
     *pInstance = reinterpret_cast<VkInstance>(inst);
     trace_span.arg(aurora::trace::Args()
                        .u64("instance", reinterpret_cast<uintptr_t>(inst))
@@ -18375,6 +18582,51 @@ vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
         reinterpret_cast<VkPhysicalDevice>(physical_device());
     *pPhysicalDeviceCount = 1;
     return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumeratePhysicalDeviceGroups(VkInstance instance,
+                               uint32_t* pPhysicalDeviceGroupCount,
+                               VkPhysicalDeviceGroupProperties*
+                                   pPhysicalDeviceGroupProperties) {
+    if (!valid_instance(instance) || !pPhysicalDeviceGroupCount)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkInstance_T* inst = reinterpret_cast<VkInstance_T*>(instance);
+    if (inst->api_version < VK_API_VERSION_1_1 &&
+        !inst->device_group_creation_enabled) {
+        ICD_ERROR("vkEnumeratePhysicalDeviceGroups: requires Vulkan 1.1 or "
+                  "VK_KHR_device_group_creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pPhysicalDeviceGroupProperties) {
+        *pPhysicalDeviceGroupCount = 1;
+        return VK_SUCCESS;
+    }
+    if (*pPhysicalDeviceGroupCount < 1) {
+        *pPhysicalDeviceGroupCount = 1;
+        return VK_INCOMPLETE;
+    }
+    // Bounded single-device group: one physical device, device index 0 only,
+    // no subset allocation across multiple devices.
+    VkPhysicalDeviceGroupProperties& out =
+        pPhysicalDeviceGroupProperties[0];
+    std::memset(&out, 0, sizeof out);
+    out.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
+    out.physicalDeviceCount = 1;
+    out.physicalDevices[0] =
+        reinterpret_cast<VkPhysicalDevice>(physical_device());
+    out.subsetAllocation = VK_FALSE;
+    *pPhysicalDeviceGroupCount = 1;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkEnumeratePhysicalDeviceGroupsKHR(VkInstance instance,
+                                   uint32_t* pPhysicalDeviceGroupCount,
+                                   VkPhysicalDeviceGroupProperties*
+                                       pPhysicalDeviceGroupProperties) {
+    return vkEnumeratePhysicalDeviceGroups(instance, pPhysicalDeviceGroupCount,
+                                           pPhysicalDeviceGroupProperties);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
@@ -19216,6 +19468,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
         switch (s->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
                 auto* p = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
                 std::memcpy(p->deviceUUID, kAuroraDeviceUUID, VK_UUID_SIZE);
                 std::memcpy(p->driverUUID, kAuroraDriverUUID, VK_UUID_SIZE);
                 std::memset(p->deviceLUID, 0, VK_LUID_SIZE);
@@ -19230,8 +19485,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->maxMultiviewViewCount = kMaxMultiviewViewCount;
                 p->maxMultiviewInstanceIndex = kMaxMultiviewInstanceIndex;
                 p->protectedNoFault = VK_FALSE;
-                p->maxPerSetDescriptors = 96;
-                p->maxMemoryAllocationSize = kHeapSize;
+                p->maxPerSetDescriptors = kMaxPerSetDescriptors;
+                p->maxMemoryAllocationSize = kMaxMemoryAllocationSize;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES: {
@@ -19594,8 +19849,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::memset(p, 0, sizeof *p);
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
-                p->maxPerSetDescriptors = 96;
-                p->maxMemoryAllocationSize = kHeapSize;
+                p->maxPerSetDescriptors = kMaxPerSetDescriptors;
+                p->maxMemoryAllocationSize = kMaxMemoryAllocationSize;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
@@ -19824,6 +20079,29 @@ vkGetPhysicalDeviceSparseImageFormatProperties(
     (void)tiling;
     (void)pProperties;
     if (pPropertyCount) *pPropertyCount = 0;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceSparseImageFormatProperties2(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties2* pProperties) {
+    (void)physicalDevice;
+    (void)pFormatInfo;
+    (void)pProperties;
+    if (!pPropertyCount) return;
+    *pPropertyCount = 0;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceSparseImageFormatProperties2KHR(
+    VkPhysicalDevice physicalDevice,
+    const VkPhysicalDeviceSparseImageFormatInfo2* pFormatInfo,
+    uint32_t* pPropertyCount,
+    VkSparseImageFormatProperties2* pProperties) {
+    vkGetPhysicalDeviceSparseImageFormatProperties2(
+        physicalDevice, pFormatInfo, pPropertyCount, pProperties);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -20198,6 +20476,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool external_memory_ext_enabled = false;
     bool external_memory_fd_ext_enabled = false;
     bool shader_draw_parameters_ext_enabled = false;
+    if (pCreateInfo->enabledExtensionCount > 0 &&
+        !pCreateInfo->ppEnabledExtensionNames) {
+        ICD_ERROR("vkCreateDevice: null ppEnabledExtensionNames");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -20241,7 +20524,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         return VK_ERROR_LAYER_NOT_PRESENT;
     }
     if (pCreateInfo->queueCreateInfoCount == 0) {
-        ICD_ERROR("vkCreateDevice: at least one compute queue family is "
+        ICD_ERROR("vkCreateDevice: at least one queue create info is "
                   "required");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -20265,6 +20548,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         if (q.queueFamilyIndex != 0) {
             ICD_ERROR("vkCreateDevice: queue family %u does not exist",
                       q.queueFamilyIndex);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (q.queueCount > 0 && !q.pQueuePriorities) {
+            ICD_ERROR("vkCreateDevice: null pQueuePriorities");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (q.flags & ~(VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)) {
@@ -20419,6 +20706,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inline_block_uab_requested = false;
     bool multiview_requested = false;
     bool protected_memory_requested = false;
+    bool device_group_info_seen = false;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -21265,6 +21553,46 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO: {
+                const auto* f = reinterpret_cast<
+                    const VkDeviceGroupDeviceCreateInfo*>(s);
+                if (device_group_info_seen) {
+                    ICD_ERROR("vkCreateDevice: duplicate "
+                              "VkDeviceGroupDeviceCreateInfo in pNext");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                device_group_info_seen = true;
+                const VkPhysicalDevice_T* pd =
+                    reinterpret_cast<const VkPhysicalDevice_T*>(
+                        physicalDevice);
+                if (pd->instance_api_version < VK_API_VERSION_1_1 &&
+                    !pd->device_group_creation_enabled) {
+                    ICD_ERROR("vkCreateDevice: VkDeviceGroupDeviceCreateInfo "
+                              "requires Vulkan 1.1 or "
+                              "VK_KHR_device_group_creation");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->physicalDeviceCount == 0) {
+                    // No explicit list: the single physical device passed to
+                    // vkCreateDevice forms the group.
+                } else if (f->physicalDeviceCount == 1) {
+                    if (!f->pPhysicalDevices ||
+                        f->pPhysicalDevices[0] != physicalDevice) {
+                        ICD_ERROR("vkCreateDevice: "
+                                  "VkDeviceGroupDeviceCreateInfo physical "
+                                  "device list must reference the requested "
+                                  "physical device");
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else {
+                    ICD_ERROR("vkCreateDevice: multi-device groups are not "
+                              "supported (physicalDeviceCount=%u; this ICD "
+                              "exposes one physical device group of size 1)",
+                              f->physicalDeviceCount);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
             default:
                 ICD_ERROR("vkCreateDevice: unsupported pNext structure "
                           "sType %u in the device-create chain",
@@ -21411,6 +21739,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
             ->instance_extensions;
     const bool core_11 = dev->instance_api_version >= VK_API_VERSION_1_1;
+    dev->device_group_available =
+        dev->instance_api_version >= VK_API_VERSION_1_1 ||
+        dev->enabled_extensions.count("VK_KHR_device_group") != 0;
     dev->descriptor_update_template_available =
         core_11 ||
         dev->enabled_extensions.count("VK_KHR_descriptor_update_template") !=
@@ -21553,6 +21884,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
         return;
     }
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (d->instance_api_version < VK_API_VERSION_1_1) {
+        ICD_ERROR("vkGetDeviceQueue2: requires a Vulkan 1.1 instance");
+        return;
+    }
+    if (pQueueInfo->pNext) {
+        ICD_ERROR("vkGetDeviceQueue2: non-null pQueueInfo pNext is not "
+                  "supported");
+        return;
+    }
     VkQueue_T* q = find_device_queue(
         d, pQueueInfo->queueFamilyIndex, pQueueInfo->flags,
         pQueueInfo->queueIndex);
@@ -21830,6 +22170,11 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
     };
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo& s = pSubmits[i];
+        if (s.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO) {
+            ICD_ERROR("vkQueueSubmit: submit %u has bad sType %u", i,
+                      static_cast<unsigned>(s.sType));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (s.waitSemaphoreCount > 0 && !s.pWaitSemaphores) {
             ICD_ERROR("vkQueueSubmit: pWaitSemaphores is null");
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -21843,13 +22188,49 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         bool protected_duplicate = false;
-        const VkProtectedSubmitInfo* psi =
-            protected_submit_info(s.pNext, &protected_duplicate);
-        if (protected_duplicate) {
-            ICD_ERROR("vkQueueSubmit: duplicate VkProtectedSubmitInfo in the "
-                      "submit pNext chain");
-            return VK_ERROR_INITIALIZATION_FAILED;
+        const VkProtectedSubmitInfo* psi = nullptr;
+        const VkTimelineSemaphoreSubmitInfo* tsi = nullptr;
+        const VkDeviceGroupSubmitInfo* dg = nullptr;
+        int submit_chain_count = 0;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(s.pNext);
+             b; b = b->pNext) {
+            if (++submit_chain_count > 16) {
+                ICD_ERROR("vkQueueSubmit: malformed or cyclic pNext chain");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (b->sType ==
+                VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO) {
+                if (psi) {
+                    ICD_ERROR("vkQueueSubmit: duplicate "
+                              "VkProtectedSubmitInfo in pNext");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                psi = reinterpret_cast<const VkProtectedSubmitInfo*>(b);
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO) {
+                if (tsi) {
+                    ICD_ERROR("vkQueueSubmit: duplicate "
+                              "VkTimelineSemaphoreSubmitInfo in pNext");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                tsi = reinterpret_cast<
+                    const VkTimelineSemaphoreSubmitInfo*>(b);
+            } else if (b->sType ==
+                       VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO) {
+                if (dg) {
+                    ICD_ERROR("vkQueueSubmit: duplicate "
+                              "VkDeviceGroupSubmitInfo in pNext");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                dg = reinterpret_cast<const VkDeviceGroupSubmitInfo*>(b);
+            } else {
+                ICD_ERROR("vkQueueSubmit: unsupported pNext structure sType "
+                          "%u", static_cast<unsigned>(b->sType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
+        (void)protected_duplicate;
         const bool protected_batch =
             psi && psi->protectedSubmit == VK_TRUE;
         if (protected_batch &&
@@ -21859,8 +22240,6 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                       "VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const VkTimelineSemaphoreSubmitInfo* tsi =
-            timeline_submit_info(s.pNext);
         if (tsi) {
             if (tsi->waitSemaphoreValueCount != s.waitSemaphoreCount ||
                 tsi->signalSemaphoreValueCount != s.signalSemaphoreCount ||
@@ -21875,6 +22254,53 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                           tsi->signalSemaphoreValueCount,
                           s.waitSemaphoreCount, s.signalSemaphoreCount);
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+        if (dg) {
+            if (!device_has_device_group(d)) {
+                ICD_ERROR("vkQueueSubmit: VkDeviceGroupSubmitInfo requires "
+                          "Vulkan 1.1 or VK_KHR_device_group");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (dg->waitSemaphoreCount != s.waitSemaphoreCount ||
+                dg->commandBufferCount != s.commandBufferCount ||
+                dg->signalSemaphoreCount != s.signalSemaphoreCount ||
+                (dg->waitSemaphoreCount > 0 &&
+                 !dg->pWaitSemaphoreDeviceIndices) ||
+                (dg->commandBufferCount > 0 &&
+                 !dg->pCommandBufferDeviceMasks) ||
+                (dg->signalSemaphoreCount > 0 &&
+                 !dg->pSignalSemaphoreDeviceIndices)) {
+                ICD_ERROR("vkQueueSubmit: VkDeviceGroupSubmitInfo counts/"
+                          "pointers do not match the submission");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            for (uint32_t wi = 0; wi < dg->waitSemaphoreCount; ++wi) {
+                if (!valid_device_index(
+                        dg->pWaitSemaphoreDeviceIndices[wi])) {
+                    ICD_ERROR("vkQueueSubmit: wait semaphore device index %u "
+                              "is outside the single-device group",
+                              dg->pWaitSemaphoreDeviceIndices[wi]);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            for (uint32_t si = 0; si < dg->signalSemaphoreCount; ++si) {
+                if (!valid_device_index(
+                        dg->pSignalSemaphoreDeviceIndices[si])) {
+                    ICD_ERROR("vkQueueSubmit: signal semaphore device index "
+                              "%u is outside the single-device group",
+                              dg->pSignalSemaphoreDeviceIndices[si]);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            }
+            for (uint32_t ci = 0; ci < dg->commandBufferCount; ++ci) {
+                if (!valid_device_mask(
+                        dg->pCommandBufferDeviceMasks[ci])) {
+                    ICD_ERROR("vkQueueSubmit: command buffer device mask "
+                              "0x%x is invalid for the single-device group",
+                              dg->pCommandBufferDeviceMasks[ci]);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
         }
         for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
@@ -22321,10 +22747,57 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
                   const VkBindSparseInfo* pBindInfo, VkFence fence) {
-    (void)queue;
-    (void)bindInfoCount;
-    (void)pBindInfo;
     (void)fence;
+    if (!queue || !is_obj(&queue->h, ObjType::Queue)) {
+        ICD_ERROR("vkQueueBindSparse: invalid queue");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = queue->device;
+    if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (bindInfoCount > 0 && !pBindInfo) {
+        ICD_ERROR("vkQueueBindSparse: bindInfoCount %u with null pBindInfo",
+                  bindInfoCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    for (uint32_t i = 0; i < bindInfoCount; ++i) {
+        // Sparse binding is not advertised (sparseAddressSpaceSize=0 and no
+        // sparse flags); still validate the device-group pNext structure so
+        // multi-device / unsupported masks fail loudly before the feature
+        // rejection.
+        const VkBaseInStructure* b = reinterpret_cast<const VkBaseInStructure*>(
+            pBindInfo[i].pNext);
+        bool group_seen = false;
+        while (b) {
+            if (b->sType !=
+                VK_STRUCTURE_TYPE_DEVICE_GROUP_BIND_SPARSE_INFO) {
+                ICD_ERROR("vkQueueBindSparse: bind info %u unsupported pNext "
+                          "sType %u", i, static_cast<unsigned>(b->sType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (group_seen) {
+                ICD_ERROR("vkQueueBindSparse: duplicate "
+                          "VkDeviceGroupBindSparseInfo in bind info %u", i);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            group_seen = true;
+            const auto* dg = reinterpret_cast<
+                const VkDeviceGroupBindSparseInfo*>(b);
+            if (!device_has_device_group(d)) {
+                ICD_ERROR("vkQueueBindSparse: "
+                          "VkDeviceGroupBindSparseInfo requires Vulkan 1.1 "
+                          "or VK_KHR_device_group");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (!valid_device_index(dg->resourceDeviceIndex) ||
+                !valid_device_index(dg->memoryDeviceIndex)) {
+                ICD_ERROR("vkQueueBindSparse: device indices (%u, %u) are "
+                          "outside the single-device group",
+                          dg->resourceDeviceIndex, dg->memoryDeviceIndex);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            b = b->pNext;
+        }
+    }
     return unsupported("vkQueueBindSparse");
 }
 
@@ -22337,11 +22810,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(
     VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex,
     uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags* pPeerMemoryFeatures) {
-    (void)device;
-    (void)heapIndex;
-    (void)localDeviceIndex;
-    (void)remoteDeviceIndex;
     if (pPeerMemoryFeatures) *pPeerMemoryFeatures = 0;
+    if (!pPeerMemoryFeatures) {
+        ICD_ERROR("vkGetDeviceGroupPeerMemoryFeatures: null "
+                  "pPeerMemoryFeatures");
+        return;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!valid_device(device) || !device_has_device_group(d)) {
+        ICD_ERROR("vkGetDeviceGroupPeerMemoryFeatures: invalid device or "
+                  "device-group support unavailable");
+        return;
+    }
+    if (heapIndex >= g_physical.memory.memoryHeapCount ||
+        !valid_device_index(localDeviceIndex) ||
+        !valid_device_index(remoteDeviceIndex) ||
+        localDeviceIndex == remoteDeviceIndex) {
+        ICD_ERROR("vkGetDeviceGroupPeerMemoryFeatures: heap %u / device "
+                  "indices (%u, %u) are outside the single-device group "
+                  "(only heap 0 and device index 0 exist and no peer "
+                  "device exists)",
+                  heapIndex, localDeviceIndex, remoteDeviceIndex);
+        return;
+    }
+    // Unreachable for a single-device group; peer memory features are zero.
 }
 
 // ---------------------------------------------------------------------------
@@ -22355,6 +22847,11 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
     (void)pAllocator;
     if (!valid_device(device) || !pAllocateInfo || !pMemory)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (pAllocateInfo->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO) {
+        ICD_ERROR("vkAllocateMemory: bad sType %u",
+                  static_cast<unsigned>(pAllocateInfo->sType));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
     if (pAllocateInfo->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO) {
         ICD_ERROR("vkAllocateMemory: bad sType");
@@ -22456,6 +22953,12 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                 break;
             }
             case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO: {
+                if (!device_has_dedicated_allocation(d)) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VkMemoryDedicatedAllocateInfo requires "
+                              "Vulkan 1.1 or VK_KHR_dedicated_allocation");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 if (has_dedicated) {
                     ICD_ERROR("vkAllocateMemory: duplicate "
                               "VkMemoryDedicatedAllocateInfo");
@@ -22498,6 +23001,14 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                               "VkMemoryAllocateFlagsInfo");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (!device_has_device_group(d) &&
+                    !d->buffer_device_address) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VkMemoryAllocateFlagsInfo requires Vulkan 1.1, "
+                              "VK_KHR_device_group or "
+                              "VK_KHR_buffer_device_address");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 const auto* fl =
                     reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(s);
                 const VkMemoryAllocateFlags allowed =
@@ -22509,17 +23020,26 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                               static_cast<unsigned>(fl->flags));
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if ((fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0 &&
-                    fl->deviceMask == 0) {
-                    ICD_ERROR("vkAllocateMemory: VK_MEMORY_ALLOCATE_DEVICE_"
-                              "MASK_BIT requires a non-zero deviceMask");
+                if ((fl->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0 &&
+                    !d->buffer_device_address) {
+                    ICD_ERROR("vkAllocateMemory: "
+                              "VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT requires "
+                              "the bufferDeviceAddress feature");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (fl->deviceMask != 0 && fl->deviceMask != 1) {
-                    ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is outside "
-                              "the single-device group",
-                              fl->deviceMask);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                if ((fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
+                    if (!device_has_device_group(d)) {
+                        ICD_ERROR("vkAllocateMemory: "
+                                  "VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT requires "
+                                  "Vulkan 1.1 or VK_KHR_device_group");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    if (!valid_device_mask(fl->deviceMask)) {
+                        ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is "
+                                  "invalid for the single-device group",
+                                  fl->deviceMask);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 if (protected_alloc &&
                     (fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
@@ -22558,6 +23078,14 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                       static_cast<unsigned long long>(dedicated_image->size));
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    }
+    if (pAllocateInfo->allocationSize > kMaxMemoryAllocationSize) {
+        ICD_ERROR("vkAllocateMemory: allocationSize %llu exceeds "
+                  "maxMemoryAllocationSize %llu",
+                  static_cast<unsigned long long>(
+                      pAllocateInfo->allocationSize),
+                  static_cast<unsigned long long>(kMaxMemoryAllocationSize));
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     if (pAllocateInfo->allocationSize > kHeapSize) {
         ICD_ERROR("vkAllocateMemory: allocationSize %llu exceeds memory heap "
@@ -24015,11 +24543,12 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->device = reinterpret_cast<VkDevice_T*>(device);
     v->image = img;
     v->format = pCreateInfo->format;
-    v->usage = view_usage;
     v->view_type = pCreateInfo->viewType;
     v->mip_levels = r.levelCount ? r.levelCount : 1;
     v->base_array_layer = r.baseArrayLayer;
     v->layer_count = r.layerCount ? r.layerCount : 1;
+    v->usage = view_usage;
+    v->usage_override = has_view_usage_info;
     *pView = reinterpret_cast<VkImageView>(v);
     return VK_SUCCESS;
 }
@@ -24860,23 +25389,102 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     const uint32_t subpass_count = pCreateInfo->subpassCount;
     std::vector<uint32_t> view_masks(subpass_count, 0);
     const VkRenderPassMultiviewCreateInfo* mv = nullptr;
+    const VkRenderPassInputAttachmentAspectCreateInfo* ia_aspects = nullptr;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          b; b = b->pNext) {
-        if (b->sType !=
+        if (b->sType ==
             VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO) {
+            if (mv) {
+                ICD_ERROR("vkCreateRenderPass: duplicate "
+                          "VkRenderPassMultiviewCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            mv = reinterpret_cast<const VkRenderPassMultiviewCreateInfo*>(b);
+        } else if (b->sType ==
+                   VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO) {
+            if (ia_aspects) {
+                ICD_ERROR("vkCreateRenderPass: duplicate "
+                          "VkRenderPassInputAttachmentAspectCreateInfo in "
+                          "pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ia_aspects = reinterpret_cast<
+                const VkRenderPassInputAttachmentAspectCreateInfo*>(b);
+        } else {
             ICD_ERROR("vkCreateRenderPass: unsupported pNext structure sType "
-                      "%u (only VkRenderPassMultiviewCreateInfo is "
-                      "supported)",
-                      static_cast<unsigned>(b->sType));
+                      "%u", static_cast<unsigned>(b->sType));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (mv) {
-            ICD_ERROR("vkCreateRenderPass: duplicate "
-                      "VkRenderPassMultiviewCreateInfo in pNext");
+    }
+    // VK_KHR_maintenance2 / core 1.1 input-attachment aspect maintenance
+    // rules: every aspect reference must name a declared non-unused input
+    // attachment and only aspects present in that attachment's format.  The
+    // bounded input-attachment path reads colour aspects only, so depth/
+    // stencil aspect references reject loudly.
+    if (ia_aspects) {
+        if (!device_has_maintenance2(
+                reinterpret_cast<VkDevice_T*>(device))) {
+            ICD_ERROR("vkCreateRenderPass: "
+                      "VkRenderPassInputAttachmentAspectCreateInfo requires "
+                      "Vulkan 1.1 or VK_KHR_maintenance2");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (ia_aspects->aspectReferenceCount == 0 ||
+            !ia_aspects->pAspectReferences) {
+            ICD_ERROR("vkCreateRenderPass: "
+                      "VkRenderPassInputAttachmentAspectCreateInfo requires "
+                      "a non-zero aspectReferenceCount and non-null "
+                      "pAspectReferences");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        mv = reinterpret_cast<const VkRenderPassMultiviewCreateInfo*>(b);
+        for (uint32_t i = 0; i < ia_aspects->aspectReferenceCount; ++i) {
+            const VkInputAttachmentAspectReference& ref =
+                ia_aspects->pAspectReferences[i];
+            if (ref.subpass >= subpass_count) {
+                ICD_ERROR("vkCreateRenderPass: input attachment aspect "
+                          "reference %u subpass %u is outside 0..%u", i,
+                          ref.subpass, subpass_count - 1);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkSubpassDescription& sp =
+                pCreateInfo->pSubpasses[ref.subpass];
+            if (ref.inputAttachmentIndex >= sp.inputAttachmentCount ||
+                !sp.pInputAttachments) {
+                ICD_ERROR("vkCreateRenderPass: input attachment aspect "
+                          "reference %u index %u is outside subpass %u's "
+                          "inputAttachmentCount %u", i,
+                          ref.inputAttachmentIndex, ref.subpass,
+                          sp.inputAttachmentCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkAttachmentReference& ir =
+                sp.pInputAttachments[ref.inputAttachmentIndex];
+            if (ir.attachment == VK_ATTACHMENT_UNUSED ||
+                ir.attachment >= pCreateInfo->attachmentCount) {
+                ICD_ERROR("vkCreateRenderPass: input attachment aspect "
+                          "reference %u targets an unused or out-of-range "
+                          "attachment", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkFormat fmt =
+                pCreateInfo->pAttachments[ir.attachment].format;
+            const VkImageAspectFlags known_aspects =
+                VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_DEPTH_BIT |
+                VK_IMAGE_ASPECT_STENCIL_BIT;
+            if (ref.aspectMask == 0 ||
+                (ref.aspectMask & ~known_aspects) != 0 ||
+                !is_color_attachment_format(fmt) ||
+                (ref.aspectMask & ~VK_IMAGE_ASPECT_COLOR_BIT) != 0 ||
+                (ref.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) == 0) {
+                ICD_ERROR("vkCreateRenderPass: input attachment aspect "
+                          "reference %u aspectMask 0x%x is not a supported "
+                          "colour aspect for attachment %u format %d", i,
+                          static_cast<unsigned>(ref.aspectMask),
+                          ir.attachment, static_cast<int>(fmt));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
     }
     if (mv) {
         if (mv->subpassCount != 0) {
@@ -25356,13 +25964,6 @@ static std::vector<ExpectedAttachmentInfo> expected_render_pass_attachments(
     return expected;
 }
 
-static const VkImageUsageFlags kKnownImageUsageBits =
-    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
-    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
-    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
 
 // Validate the VkFramebufferAttachmentImageInfo array of an imageless
 // framebuffer against the render pass attachment roles, usage, dimensions,
@@ -25558,6 +26159,14 @@ static VkResult resolve_imageless_framebuffer_views(
                       static_cast<unsigned>(info.usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        if ((v->usage & ~info.usage) != 0) {
+            ICD_ERROR("%s: %s attachment %u view usage 0x%x is not a subset "
+                      "of the imageless framebuffer image info usage 0x%x",
+                      what, e.role, e.index,
+                      static_cast<unsigned>(v->usage),
+                      static_cast<unsigned>(info.usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (v->image->info.extent.width != info.width ||
             v->image->info.extent.height != info.height ||
             v->image->info.extent.width != fb->width ||
@@ -25598,9 +26207,10 @@ static VkResult resolve_imageless_framebuffer_views(
                       e.index, static_cast<int>(v->format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if ((v->image->info.usage & e.required_usage) != e.required_usage) {
-            ICD_ERROR("%s: %s attachment %u image was not created with the "
-                      "required usage 0x%x", what, e.role, e.index,
+        if ((v->usage & e.required_usage) != e.required_usage) {
+            ICD_ERROR("%s: %s attachment %u view usage 0x%x does not include "
+                      "the required usage 0x%x", what, e.role, e.index,
+                      static_cast<unsigned>(v->usage),
                       static_cast<unsigned>(e.required_usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -25909,9 +26519,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                       "not bound to memory", i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if ((cv->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
-            ICD_ERROR("vkCreateFramebuffer: colour attachment %u image was "
-                      "not created with COLOR_ATTACHMENT usage", i);
+        if (!(cv->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+            ICD_ERROR("vkCreateFramebuffer: colour attachment %u view usage "
+                      "0x%x does not include COLOR_ATTACHMENT usage", i,
+                      static_cast<unsigned>(cv->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!layer_view_ok(cv, required_color_layers(i), "colour", i))
@@ -25960,10 +26571,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                       "bound to memory");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if ((depth_view->usage &
-             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
-            ICD_ERROR("vkCreateFramebuffer: depth attachment image was not "
-                      "created with DEPTH_STENCIL_ATTACHMENT usage");
+        if (!(depth_view->usage &
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
+            ICD_ERROR("vkCreateFramebuffer: depth attachment view usage 0x%x "
+                      "does not include DEPTH_STENCIL_ATTACHMENT usage",
+                      static_cast<unsigned>(depth_view->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!layer_view_ok(depth_view, required_depth_layers(), "depth",
@@ -26013,10 +26625,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                           "is not bound to memory", i);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if ((resolve_view->usage &
-                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
-                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u image "
-                          "was not created with COLOR_ATTACHMENT usage", i);
+            if (!(resolve_view->usage &
+                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u view "
+                          "usage 0x%x does not include COLOR_ATTACHMENT usage",
+                          i, static_cast<unsigned>(resolve_view->usage));
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (!layer_view_ok(resolve_view,
@@ -26067,11 +26680,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                       "image is not bound to memory");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if ((ds_resolve_view->usage &
-             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
+        if (!(ds_resolve_view->usage &
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
             ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
-                      "image was not created with DEPTH_STENCIL_ATTACHMENT "
-                      "usage");
+                      "view usage 0x%x does not include "
+                      "DEPTH_STENCIL_ATTACHMENT usage",
+                      static_cast<unsigned>(ds_resolve_view->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         const uint32_t ds_required =
@@ -26638,6 +27252,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     uint32_t inline_byte_count = 0;
     uint32_t inline_stage_count[3] = {0, 0, 0};
     uint64_t push_descriptor_total = 0;
+    uint64_t set_descriptor_total = 0;
     for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
         const VkDescriptorSetLayoutBinding& b =
             pCreateInfo->pBindings[i];
@@ -26778,6 +27393,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                 free_obj(l);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
+        }
+        // Maintenance3 maxPerSetDescriptors: inline uniform block bindings
+        // count as one descriptor each; other bindings count descriptorCount.
+        set_descriptor_total += inline_type ? 1u : b.descriptorCount;
+        if (set_descriptor_total > kMaxPerSetDescriptors) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: layout declares more than "
+                      "maxPerSetDescriptors (%u) descriptor(s)",
+                      kMaxPerSetDescriptors);
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (push_descriptor) {
             push_descriptor_total += b.descriptorCount;
@@ -27602,7 +28227,8 @@ bool apply_descriptor_write(
                     // No sampled-image shortcut: a storage image must carry
                     // STORAGE usage, a sampler is forbidden, and only the
                     // bounded storage format matrix is representable.
-                    if ((v->usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
+                    if (!(v->usage &
+                          VK_IMAGE_USAGE_STORAGE_BIT)) {
                         ok = false;
                         ICD_ERROR("descriptor write: image view for "
                                   "STORAGE_IMAGE binding %u element %u was "
@@ -27683,13 +28309,21 @@ bool apply_descriptor_write(
                         images.erase(key);
                         continue;
                     }
-                    if ((v->usage &
-                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+                    const bool input_usage_ok =
+                        v->usage_override
+                            ? ((v->usage &
+                                VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) != 0)
+                            : ((v->usage &
+                                (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0);
+                    if (!input_usage_ok) {
                         ok = false;
                         ICD_ERROR("descriptor write: image view for "
                                   "INPUT_ATTACHMENT binding %u element %u "
-                                  "does not permit COLOR_ATTACHMENT usage",
-                                  w.dstBinding, e);
+                                  "usage 0x%x does not include the required "
+                                  "input-attachment usage",
+                                  w.dstBinding, e,
+                                  static_cast<unsigned>(v->usage));
                         images.erase(key);
                         continue;
                     }
@@ -27708,7 +28342,7 @@ bool apply_descriptor_write(
                     images[key] = d;
                     continue;
                 }
-                if ((v->usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
+                if (!(v->usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
                     ok = false;
                     ICD_ERROR("descriptor write: image view for binding %u "
                               "element %u does not permit "
@@ -28171,11 +28805,12 @@ constexpr VkPipelineCreateFlags kPipelineCacheControlFlags =
 // implementation compiles every cache miss from scratch, so derivative flags
 // are accepted as legal specialization hints (the base pipeline may be
 // ignored for optimization) while unsupported flags fail loudly.
-bool validate_pipeline_create_flags(VkDevice_T* d,
-                                    VkPipelineCreateFlags flags,
-                                    const char* api, VkResult* error) {
+bool validate_pipeline_create_flags(
+    VkDevice_T* d, VkPipelineCreateFlags flags, const char* api,
+    VkResult* error, VkPipelineCreateFlags extra_allowed = 0) {
     const VkPipelineCreateFlags allowed =
-        kPipelineDerivativeFlags | kPipelineCacheControlFlags;
+        kPipelineDerivativeFlags | kPipelineCacheControlFlags |
+        extra_allowed;
     if ((flags & ~allowed) != 0) {
         if ((flags & (VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
                       VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT)) != 0) {
@@ -28287,8 +28922,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         VkResult flag_error = VK_SUCCESS;
         if (!validate_pipeline_create_flags(
-                d, ci.flags, "vkCreateComputePipelines", &flag_error)) {
+                d, ci.flags, "vkCreateComputePipelines", &flag_error,
+                VK_PIPELINE_CREATE_DISPATCH_BASE_BIT)) {
             overall = flag_error;
+            continue;
+        }
+        if ((ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0 &&
+            !device_has_device_group(d)) {
+            ICD_ERROR("vkCreateComputePipelines: "
+                      "VK_PIPELINE_CREATE_DISPATCH_BASE_BIT requires "
+                      "Vulkan 1.1 or VK_KHR_device_group");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         if (!validate_derivative_base(
@@ -29785,13 +30429,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (!dyn_viewport && !dyn_viewport_count) {
             for (uint32_t i = 0; i < pipeline_viewport_count; ++i) {
                 const VkViewport& v = vps.pViewports[i];
-                if (!(v.width > 0.0f) || !(v.height > 0.0f) ||
-                    !std::isfinite(v.x) || !std::isfinite(v.y) ||
-                    !std::isfinite(v.minDepth) ||
-                    !std::isfinite(v.maxDepth)) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: viewport %u must "
-                              "have a positive, finite extent and finite "
-                              "depth range", i);
+                if (!validate_viewport_values(
+                        d, v, "vkCreateGraphicsPipelines", i)) {
                     viewport_ok = false;
                     break;
                 }
@@ -31103,7 +31742,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
             cb->dyn_color_write_enables[di] = false;
             cb->dyn_color_write_enable_set[di] = false;
         }
+        cb->initial_device_mask = 1;
         cb->active_device_mask = 1;
+        cb->active_render_pass_device_mask = 1;
         cb->active_rasterizer_discard = false;
         cb->has_rasterizer_discard = false;
         cb->active_color_views.clear();
@@ -31195,6 +31836,48 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     if (!commandBuffer || !is_obj(&commandBuffer->h, ObjType::CommandBuffer))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer_T* cb = commandBuffer;
+    if (!pBeginInfo ||
+        pBeginInfo->sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO) {
+        ICD_ERROR("vkBeginCommandBuffer: null pBeginInfo or bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t begin_device_mask = 1;
+    {
+        const VkDeviceGroupCommandBufferBeginInfo* group_begin = nullptr;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(
+                     pBeginInfo->pNext);
+             b; b = b->pNext) {
+            if (b->sType !=
+                VK_STRUCTURE_TYPE_DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO) {
+                ICD_ERROR("vkBeginCommandBuffer: unsupported pNext structure "
+                          "sType %u", static_cast<unsigned>(b->sType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (group_begin) {
+                ICD_ERROR("vkBeginCommandBuffer: duplicate "
+                          "VkDeviceGroupCommandBufferBeginInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            group_begin = reinterpret_cast<
+                const VkDeviceGroupCommandBufferBeginInfo*>(b);
+        }
+        if (group_begin) {
+            if (!device_has_device_group(cb->device)) {
+                ICD_ERROR("vkBeginCommandBuffer: "
+                          "VkDeviceGroupCommandBufferBeginInfo requires "
+                          "Vulkan 1.1 or VK_KHR_device_group");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (!valid_device_mask(group_begin->deviceMask)) {
+                ICD_ERROR("vkBeginCommandBuffer: deviceMask 0x%x is invalid "
+                          "for the single-device group (must be 0x1)",
+                          group_begin->deviceMask);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            begin_device_mask = group_begin->deviceMask;
+        }
+    }
     VkRenderPass_T* inherited_rp = nullptr;
     uint32_t inherited_subpass = 0;
     VkFramebuffer_T* inherited_fb = nullptr;
@@ -31580,7 +32263,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
-    cb->active_device_mask = 1;
+    cb->initial_device_mask = begin_device_mask;
+    cb->active_device_mask = begin_device_mask;
+    cb->active_render_pass_device_mask = begin_device_mask;
     cb->active_rasterizer_discard = false;
     cb->has_rasterizer_discard = false;
     cb->active_color_views.clear();
@@ -31750,7 +32435,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_line_width = 1.0f;
     cb->active_line_width_fixed = 65536u;
     cb->has_dynamic_line_width = false;
+    cb->initial_device_mask = 1;
     cb->active_device_mask = 1;
+    cb->active_render_pass_device_mask = 1;
     cb->active_rasterizer_discard = false;
     cb->has_rasterizer_discard = false;
     cb->inherited_render_pass = nullptr;
@@ -32533,9 +33220,7 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                 return reject("dynamic viewport slot " + std::to_string(i) +
                               " was not set before draw");
             const VkViewport& vp = cb->dyn_viewports[i];
-            if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-                !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-                !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth))
+            if (!validate_viewport_values(cb->device, vp, what, i))
                 return reject("dynamic viewport has an invalid extent/depth");
             gs->viewports[i] = vp;
         }
@@ -35006,22 +35691,71 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         return;
     }
     const VkRenderPassAttachmentBeginInfo* begin_attachments = nullptr;
+    const VkDeviceGroupRenderPassBeginInfo* group_begin = nullptr;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pBeginInfo->pNext);
          s; s = s->pNext) {
-        if (s->sType !=
+        if (s->sType ==
             VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+            if (begin_attachments) {
+                ICD_ERROR("vkCmdBeginRenderPass: duplicate "
+                          "VkRenderPassAttachmentBeginInfo in pNext");
+                return;
+            }
+            begin_attachments = reinterpret_cast<
+                const VkRenderPassAttachmentBeginInfo*>(s);
+        } else if (s->sType ==
+                   VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO) {
+            if (group_begin) {
+                ICD_ERROR("vkCmdBeginRenderPass: duplicate "
+                          "VkDeviceGroupRenderPassBeginInfo in pNext");
+                return;
+            }
+            group_begin = reinterpret_cast<
+                const VkDeviceGroupRenderPassBeginInfo*>(s);
+        } else {
             ICD_ERROR("vkCmdBeginRenderPass: unsupported pNext structure "
                       "sType %u", static_cast<unsigned>(s->sType));
             return;
         }
-        if (begin_attachments) {
-            ICD_ERROR("vkCmdBeginRenderPass: duplicate "
-                      "VkRenderPassAttachmentBeginInfo in pNext");
+    }
+    VkRect2D effective_render_area = pBeginInfo->renderArea;
+    if (group_begin) {
+        if (!device_has_device_group(commandBuffer->device)) {
+            ICD_ERROR("vkCmdBeginRenderPass: "
+                      "VkDeviceGroupRenderPassBeginInfo requires Vulkan 1.1 "
+                      "or VK_KHR_device_group");
             return;
         }
-        begin_attachments = reinterpret_cast<
-            const VkRenderPassAttachmentBeginInfo*>(s);
+        if (!valid_device_mask(group_begin->deviceMask) ||
+            (group_begin->deviceMask &
+             ~commandBuffer->initial_device_mask) != 0) {
+            ICD_ERROR("vkCmdBeginRenderPass: deviceMask 0x%x is invalid for "
+                      "the single-device group (initial mask 0x%x)",
+                      group_begin->deviceMask,
+                      commandBuffer->initial_device_mask);
+            return;
+        }
+        if (group_begin->deviceRenderAreaCount != 0 &&
+            group_begin->deviceRenderAreaCount != 1) {
+            ICD_ERROR("vkCmdBeginRenderPass: deviceRenderAreaCount %u is not "
+                      "supported by the single-device group (expected 0 or 1)",
+                      group_begin->deviceRenderAreaCount);
+            return;
+        }
+        if (group_begin->deviceRenderAreaCount == 1) {
+            if (!group_begin->pDeviceRenderAreas) {
+                ICD_ERROR("vkCmdBeginRenderPass: null pDeviceRenderAreas with "
+                          "deviceRenderAreaCount 1");
+                return;
+            }
+            if (!validate_render_area(
+                    "vkCmdBeginRenderPass(device group)",
+                    group_begin->pDeviceRenderAreas[0], fb->width,
+                    fb->height))
+                return;
+            effective_render_area = group_begin->pDeviceRenderAreas[0];
+        }
     }
     FramebufferViewSet resolved_views;
     if (fb->imageless) {
@@ -35067,7 +35801,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     if (!validate_render_area("vkCmdBeginRenderPass", pBeginInfo->renderArea,
                               fb->width, fb->height))
         return;
-    const VkRect2D rp_area = pBeginInfo->renderArea;
+    const VkRect2D rp_area = effective_render_area;
     Cmd c;
     c.kind = Cmd::Kind::BeginRenderPass;
     c.render_pass = rp;
@@ -35075,7 +35809,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     c.fb_views = resolved_views;
     c.has_fb_views = true;
     c.has_render_area = true;
-    c.render_area = pBeginInfo->renderArea;
+    c.render_area = effective_render_area;
     const uint32_t color_count =
         static_cast<uint32_t>(rp->color_formats.size());
     // Vulkan clearValueCount must cover the highest attachment index that
@@ -35117,9 +35851,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_render_area_valid = true;
     commandBuffer->active_render_area = rp_area;
+    commandBuffer->active_render_pass_device_mask =
+        group_begin ? group_begin->deviceMask
+                    : commandBuffer->active_device_mask;
     commandBuffer->active_secondary_contents =
         contents == VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS;
-    commandBuffer->active_render_area = pBeginInfo->renderArea;
     commandBuffer->active_clear = c.clear_value;
     commandBuffer->active_depth_clear = c.depth_clear;
     commandBuffer->cmds.push_back(std::move(c));
@@ -35175,6 +35911,7 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_secondary_contents = false;
     commandBuffer->active_render_area_valid = false;
     commandBuffer->active_render_area = VkRect2D{};
+    commandBuffer->active_render_pass_device_mask = 1;
 }
 
 // G6.9g.2 bounded multi-subpass transitions (core + render-pass 2 forms).
@@ -35877,8 +36614,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       i);
             return;
         }
-        if ((color_view->usage &
-             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0) {
+        if (!(color_view->usage &
+              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
             ICD_ERROR("vkCmdBeginRendering: colour attachment %u image was "
                       "not created with COLOR_ATTACHMENT usage", i);
             return;
@@ -36056,7 +36793,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "image is not bound", i);
                 return;
             }
-            if (!(rimg->info.usage &
+            if (!(rv->usage &
                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
                 ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
                           "image was not created with COLOR_ATTACHMENT usage",
@@ -36165,8 +36902,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "bound");
             return;
         }
-        if ((depth_view->usage &
-             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
+        if (!(depth_view->usage &
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
             ICD_ERROR("vkCmdBeginRendering: depth attachment image was not "
                       "created with DEPTH_STENCIL_ATTACHMENT usage");
             return;
@@ -36240,7 +36977,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "not bound");
                 return;
             }
-            if (!(rimg->info.usage &
+            if (!(drv->usage &
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve image "
                           "was not created with DEPTH_STENCIL_ATTACHMENT "
@@ -36407,8 +37144,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "bound");
             return;
         }
-        if ((stencil_view->usage &
-             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
+        if (!(stencil_view->usage &
+              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
             ICD_ERROR("vkCmdBeginRendering: stencil attachment image was not "
                       "created with DEPTH_STENCIL_ATTACHMENT usage");
             return;
@@ -36506,7 +37243,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "is not bound");
                 return;
             }
-            if (!(rimg->info.usage &
+            if (!(srv->usage &
                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve image "
                           "was not created with DEPTH_STENCIL_ATTACHMENT "
@@ -37202,15 +37939,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetViewport(
         return;
     }
     for (uint32_t i = 0; i < viewportCount; ++i) {
-        const VkViewport& vp = pViewports[i];
-        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
-            ICD_ERROR("vkCmdSetViewport: viewport %u must have a positive "
-                      "finite extent and finite depth range",
-                      firstViewport + i);
+        if (!validate_viewport_values(cb->device, pViewports[i],
+                                      "vkCmdSetViewport",
+                                      firstViewport + i))
             return;
-        }
     }
     const uint32_t need = firstViewport + viewportCount;
     if (cb->dyn_viewports.size() < need)
@@ -37571,14 +38303,9 @@ vkCmdSetViewportWithCount(VkCommandBuffer commandBuffer,
         return;
     }
     for (uint32_t i = 0; i < viewportCount; ++i) {
-        const VkViewport& vp = pViewports[i];
-        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
-            !std::isfinite(vp.x) || !std::isfinite(vp.y) ||
-            !std::isfinite(vp.minDepth) || !std::isfinite(vp.maxDepth)) {
-            ICD_ERROR("vkCmdSetViewportWithCount: viewport %u must have a "
-                      "positive finite extent and finite depth range", i);
+        if (!validate_viewport_values(commandBuffer->device, pViewports[i],
+                                      "vkCmdSetViewportWithCount", i))
             return;
-        }
     }
     VkCommandBuffer_T* cb = commandBuffer;
     cb->dyn_viewports.assign(pViewports, pViewports + viewportCount);
@@ -40365,6 +41092,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2(
     (void)pSparseMemoryRequirements;
     if (!valid_device(device) || !pSparseMemoryRequirementCount) return;
     *pSparseMemoryRequirementCount = 0;
+    if (!device_has_get_memory_requirements2(
+            reinterpret_cast<VkDevice_T*>(device))) {
+        ICD_ERROR("vkGetImageSparseMemoryRequirements2: requires Vulkan 1.1 "
+                  "or VK_KHR_get_memory_requirements2");
+        return;
+    }
     if (!pInfo || pInfo->sType !=
                      VK_STRUCTURE_TYPE_IMAGE_SPARSE_MEMORY_REQUIREMENTS_INFO_2 ||
         pInfo->pNext) {
@@ -40454,10 +41187,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2(
     if (!valid_device(device) || !pMemoryRequirements) return;
     std::memset(&pMemoryRequirements->memoryRequirements, 0,
                 sizeof pMemoryRequirements->memoryRequirements);
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!device_has_get_memory_requirements2(d)) {
+        ICD_ERROR("vkGetImageMemoryRequirements2: requires Vulkan 1.1 or "
+                  "VK_KHR_get_memory_requirements2");
+        return;
+    }
     if (!pInfo ||
-        pInfo->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 ||
-        pInfo->pNext) {
+        pInfo->sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2) {
         ICD_ERROR("vkGetImageMemoryRequirements2: bad or null pInfo");
+        return;
+    }
+    if (pInfo->pNext) {
+        ICD_ERROR("vkGetImageMemoryRequirements2: unsupported pInfo pNext "
+                  "chain (multi-planar image-plane requirements are not "
+                  "supported)");
         return;
     }
     vkGetImageMemoryRequirements(device, pInfo->image,
@@ -40471,6 +41215,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2(
     if (!valid_device(device) || !pMemoryRequirements) return;
     std::memset(&pMemoryRequirements->memoryRequirements, 0,
                 sizeof pMemoryRequirements->memoryRequirements);
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!device_has_get_memory_requirements2(d)) {
+        ICD_ERROR("vkGetBufferMemoryRequirements2: requires Vulkan 1.1 or "
+                  "VK_KHR_get_memory_requirements2");
+        return;
+    }
     if (!pInfo || pInfo->sType !=
                       VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 ||
         pInfo->pNext) {
@@ -40486,29 +41236,77 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2(
     VkDevice device, uint32_t bindInfoCount,
     const VkBindBufferMemoryInfo* pBindInfos) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    if (bindInfoCount > 0 && !pBindInfos)
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!device_has_bind_memory2(d)) {
+        ICD_ERROR("vkBindBufferMemory2: requires Vulkan 1.1 or "
+                  "VK_KHR_bind_memory2");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (bindInfoCount == 0 || !pBindInfos) {
+        ICD_ERROR("vkBindBufferMemory2: bindInfoCount must be non-zero and "
+                  "pBindInfos non-null");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::set<VkBuffer_T*> seen;
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindBufferMemoryInfo& bi = pBindInfos[i];
         if (bi.sType != VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO) {
             ICD_ERROR("vkBindBufferMemory2: bind info %u has bad sType", i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (bi.pNext) {
-            std::string err;
-            if (!validate_bind_device_group_pnext(bi.pNext, false, &err)) {
-                ICD_ERROR("vkBindBufferMemory2: bind info %u pNext: %s", i,
-                          err.c_str());
+        bool group_seen = false;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(bi.pNext);
+             b; b = b->pNext) {
+            if (b->sType !=
+                VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_DEVICE_GROUP_INFO) {
+                ICD_ERROR("vkBindBufferMemory2: bind info %u has unsupported "
+                          "pNext sType %u", i,
+                          static_cast<unsigned>(b->sType));
                 return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (group_seen) {
+                ICD_ERROR("vkBindBufferMemory2: duplicate "
+                          "VkBindBufferMemoryDeviceGroupInfo in bind info %u",
+                          i);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            group_seen = true;
+            const auto* gi = reinterpret_cast<
+                const VkBindBufferMemoryDeviceGroupInfo*>(b);
+            if (!device_has_device_group(d)) {
+                ICD_ERROR("vkBindBufferMemory2: device group bind info "
+                          "requires Vulkan 1.1 or VK_KHR_device_group");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (gi->deviceIndexCount > 1) {
+                ICD_ERROR("vkBindBufferMemory2: multi-device bind "
+                          "deviceIndexCount %u is not supported by the "
+                          "single-device group", gi->deviceIndexCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (gi->deviceIndexCount == 1) {
+                if (!gi->pDeviceIndices ||
+                    !valid_device_index(gi->pDeviceIndices[0])) {
+                    ICD_ERROR("vkBindBufferMemory2: bind info %u device "
+                              "index array is null or outside the "
+                              "single-device group", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
         }
         VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
         VkDeviceMemory_T* m =
             reinterpret_cast<VkDeviceMemory_T*>(bi.memory);
-        if (!is_obj(&b->h, ObjType::Buffer) ||
-            !is_obj(&m->h, ObjType::DeviceMemory)) {
+        if (!is_obj(&b->h, ObjType::Buffer) || b->device != d ||
+            !is_obj(&m->h, ObjType::DeviceMemory) || m->device != d) {
             ICD_ERROR("vkBindBufferMemory2: bind info %u has invalid handles",
                       i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!seen.insert(b).second) {
+            ICD_ERROR("vkBindBufferMemory2: buffer appears more than once in "
+                      "the same call");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
@@ -40526,29 +41324,84 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
     VkDevice device, uint32_t bindInfoCount,
     const VkBindImageMemoryInfo* pBindInfos) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    if (bindInfoCount > 0 && !pBindInfos)
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!device_has_bind_memory2(d)) {
+        ICD_ERROR("vkBindImageMemory2: requires Vulkan 1.1 or "
+                  "VK_KHR_bind_memory2");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (bindInfoCount == 0 || !pBindInfos) {
+        ICD_ERROR("vkBindImageMemory2: bindInfoCount must be non-zero and "
+                  "pBindInfos non-null");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::set<VkImage_T*> seen;
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindImageMemoryInfo& bi = pBindInfos[i];
         if (bi.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO) {
             ICD_ERROR("vkBindImageMemory2: bind info %u has bad sType", i);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (bi.pNext) {
-            std::string err;
-            if (!validate_bind_device_group_pnext(bi.pNext, true, &err)) {
-                ICD_ERROR("vkBindImageMemory2: bind info %u pNext: %s", i,
-                          err.c_str());
+        bool group_seen = false;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(bi.pNext);
+             b; b = b->pNext) {
+            if (b->sType !=
+                VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_DEVICE_GROUP_INFO) {
+                ICD_ERROR("vkBindImageMemory2: bind info %u has unsupported "
+                          "pNext sType %u", i,
+                          static_cast<unsigned>(b->sType));
                 return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (group_seen) {
+                ICD_ERROR("vkBindImageMemory2: duplicate "
+                          "VkBindImageMemoryDeviceGroupInfo in bind info %u",
+                          i);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            group_seen = true;
+            const auto* gi = reinterpret_cast<
+                const VkBindImageMemoryDeviceGroupInfo*>(b);
+            if (!device_has_device_group(d)) {
+                ICD_ERROR("vkBindImageMemory2: device group bind info "
+                          "requires Vulkan 1.1 or VK_KHR_device_group");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (gi->splitInstanceBindRegionCount != 0) {
+                ICD_ERROR("vkBindImageMemory2: split instance bind "
+                          "regions (count %u) are not supported by the "
+                          "bounded single-device image model",
+                          gi->splitInstanceBindRegionCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (gi->deviceIndexCount > 1) {
+                ICD_ERROR("vkBindImageMemory2: multi-device bind "
+                          "deviceIndexCount %u is not supported by the "
+                          "single-device group", gi->deviceIndexCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (gi->deviceIndexCount == 1) {
+                if (!gi->pDeviceIndices ||
+                    !valid_device_index(gi->pDeviceIndices[0])) {
+                    ICD_ERROR("vkBindImageMemory2: bind info %u device index "
+                              "array is null or outside the single-device "
+                              "group", i);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
         }
         VkImage_T* img = reinterpret_cast<VkImage_T*>(bi.image);
         VkDeviceMemory_T* m =
             reinterpret_cast<VkDeviceMemory_T*>(bi.memory);
-        if (!is_obj(&img->h, ObjType::Image) ||
-            !is_obj(&m->h, ObjType::DeviceMemory)) {
+        if (!is_obj(&img->h, ObjType::Image) || img->device != d ||
+            !is_obj(&m->h, ObjType::DeviceMemory) || m->device != d) {
             ICD_ERROR("vkBindImageMemory2: bind info %u has invalid handles",
                       i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!seen.insert(img).second) {
+            ICD_ERROR("vkBindImageMemory2: image appears more than once in "
+                      "the same call");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
@@ -40683,6 +41536,11 @@ vkGetDeviceImageSparseMemoryRequirements(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkTrimCommandPool(
     VkDevice device, VkCommandPool commandPool, VkCommandPoolTrimFlags flags) {
     if (!valid_device(device) || !commandPool) return;
+    if (!device_has_maintenance1(reinterpret_cast<VkDevice_T*>(device))) {
+        ICD_ERROR("vkTrimCommandPool: requires Vulkan 1.1 or "
+                  "VK_KHR_maintenance1");
+        return;
+    }
     VkCommandPool_T* p = reinterpret_cast<VkCommandPool_T*>(commandPool);
     if (!is_obj(&p->h, ObjType::CommandPool)) {
         ICD_ERROR("vkTrimCommandPool: invalid command pool handle");
@@ -41261,10 +42119,43 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupport(
         ICD_ERROR("vkGetDescriptorSetLayoutSupport: bad device or pCreateInfo");
         return;
     }
+    if (!device_has_maintenance3(
+            reinterpret_cast<VkDevice_T*>(device))) {
+        ICD_ERROR("vkGetDescriptorSetLayoutSupport: requires Vulkan 1.1 or "
+                  "VK_KHR_maintenance3");
+        return;
+    }
+    if (pSupport->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_SUPPORT) {
+        ICD_ERROR("vkGetDescriptorSetLayoutSupport: bad pSupport sType %u",
+                  static_cast<unsigned>(pSupport->sType));
+        return;
+    }
     if (pCreateInfo->sType !=
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO) {
         ICD_ERROR("vkGetDescriptorSetLayoutSupport: bad pCreateInfo sType");
         return;
+    }
+    {
+        bool seen_var_support = false;
+        for (const VkBaseInStructure* b =
+                 reinterpret_cast<const VkBaseInStructure*>(
+                     pSupport->pNext);
+             b; b = b->pNext) {
+            if (b->sType !=
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_LAYOUT_SUPPORT) {
+                ICD_ERROR("vkGetDescriptorSetLayoutSupport: unsupported "
+                          "pSupport pNext structure sType %u",
+                          static_cast<unsigned>(b->sType));
+                return;
+            }
+            if (seen_var_support) {
+                ICD_ERROR("vkGetDescriptorSetLayoutSupport: duplicate "
+                          "VkDescriptorSetVariableDescriptorCountLayoutSupport "
+                          "in pSupport pNext");
+                return;
+            }
+            seen_var_support = true;
+        }
     }
     // VkDescriptorSetVariableDescriptorCountLayoutSupport: a variable-sized
     // binding with descriptorCount == 0 is treated as having a requested
@@ -41473,9 +42364,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(
     VkCommandBuffer commandBuffer, uint32_t deviceMask) {
     if (!check_recording(commandBuffer, "vkCmdSetDeviceMask")) return;
-    if (deviceMask != 1u) {
+    if (!commandBuffer->device ||
+        !device_has_device_group(commandBuffer->device)) {
+        ICD_ERROR("vkCmdSetDeviceMask: Vulkan 1.1 or VK_KHR_device_group is "
+                  "required");
+        return;
+    }
+    if (!valid_device_mask(deviceMask) ||
+        (deviceMask & ~commandBuffer->initial_device_mask) != 0 ||
+        (commandBuffer->active_render_pass &&
+         (deviceMask & ~commandBuffer->active_render_pass_device_mask) != 0)) {
         ICD_ERROR("vkCmdSetDeviceMask: device mask 0x%x is invalid for the "
-                  "single-device group (only bit 0 is available)", deviceMask);
+                  "single-device group (initial mask 0x%x, render-pass mask "
+                  "0x%x; only bit 0 is available)", deviceMask,
+                  commandBuffer->initial_device_mask,
+                  commandBuffer->active_render_pass_device_mask);
         return;
     }
     commandBuffer->active_device_mask = deviceMask;
@@ -41486,9 +42389,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(
     uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
     uint32_t groupCountZ) {
     if (!check_recording(commandBuffer, "vkCmdDispatchBase")) return;
+    if (!commandBuffer->device ||
+        !device_has_device_group(commandBuffer->device)) {
+        ICD_ERROR("vkCmdDispatchBase: Vulkan 1.1 or VK_KHR_device_group is "
+                  "required");
+        return;
+    }
+    if (!commandBuffer->compute_pipeline ||
+        commandBuffer->compute_pipeline->kind != PipelineKind::Compute) {
+        ICD_ERROR("vkCmdDispatchBase: no compute pipeline is bound");
+        return;
+    }
+    const VkPhysicalDeviceLimits& limits = physical_device()->props.limits;
+    if (baseGroupX >= limits.maxComputeWorkGroupCount[0] ||
+        baseGroupY >= limits.maxComputeWorkGroupCount[1] ||
+        baseGroupZ >= limits.maxComputeWorkGroupCount[2] ||
+        groupCountX > limits.maxComputeWorkGroupCount[0] - baseGroupX ||
+        groupCountY > limits.maxComputeWorkGroupCount[1] - baseGroupY ||
+        groupCountZ > limits.maxComputeWorkGroupCount[2] - baseGroupZ) {
+        ICD_ERROR("vkCmdDispatchBase: base (%u, %u, %u) + count (%u, %u, %u) "
+                  "exceeds maxComputeWorkGroupCount",
+                  baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
+                  groupCountZ);
+        return;
+    }
     if (baseGroupX != 0 || baseGroupY != 0 || baseGroupZ != 0) {
         ICD_ERROR("vkCmdDispatchBase: non-zero base group (%u, %u, %u) is "
-                  "not supported by the AISA compute dispatch path",
+                  "not supported by the bounded AISA hardware dispatch path",
                   baseGroupX, baseGroupY, baseGroupZ);
         return;
     }
@@ -42387,7 +43314,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
 }
 
 // ---------------------------------------------------------------------------
-// Vulkan 1.1 promoted KHR aliases for capability/external-memory queries.
+// Vulkan 1.1 promoted-extension KHR aliases
 // ---------------------------------------------------------------------------
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2KHR(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
@@ -42400,25 +43327,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2KHR(
     vkGetPhysicalDeviceProperties2(physicalDevice, pProperties);
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL
-vkGetPhysicalDeviceQueueFamilyProperties2KHR(
-    VkPhysicalDevice physicalDevice, uint32_t* pCount,
-    VkQueueFamilyProperties2* pProps) {
-    vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pCount, pProps);
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL
-vkGetPhysicalDeviceMemoryProperties2KHR(
-    VkPhysicalDevice physicalDevice,
-    VkPhysicalDeviceMemoryProperties2* pProps) {
-    vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pProps);
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL
-vkGetPhysicalDeviceFormatProperties2KHR(VkPhysicalDevice physicalDevice,
-                                        VkFormat format,
-                                        VkFormatProperties2* pProps) {
-    vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, pProps);
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2KHR(
+    VkPhysicalDevice physicalDevice, VkFormat format,
+    VkFormatProperties2* pProperties) {
+    vkGetPhysicalDeviceFormatProperties2(physicalDevice, format, pProperties);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -42428,6 +43340,79 @@ vkGetPhysicalDeviceImageFormatProperties2KHR(
     VkImageFormatProperties2* pImageFormatProperties) {
     return vkGetPhysicalDeviceImageFormatProperties2(
         physicalDevice, pImageFormatInfo, pImageFormatProperties);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceQueueFamilyProperties2KHR(
+    VkPhysicalDevice physicalDevice, uint32_t* pCount,
+    VkQueueFamilyProperties2* pProps) {
+    vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, pCount, pProps);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceMemoryProperties2KHR(
+    VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pProps) {
+    vkGetPhysicalDeviceMemoryProperties2(physicalDevice, pProps);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeaturesKHR(
+    VkDevice device, uint32_t heapIndex, uint32_t localDeviceIndex,
+    uint32_t remoteDeviceIndex, VkPeerMemoryFeatureFlags* pPeerMemoryFeatures) {
+    vkGetDeviceGroupPeerMemoryFeatures(device, heapIndex, localDeviceIndex,
+                                       remoteDeviceIndex,
+                                       pPeerMemoryFeatures);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMaskKHR(
+    VkCommandBuffer commandBuffer, uint32_t deviceMask) {
+    vkCmdSetDeviceMask(commandBuffer, deviceMask);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBaseKHR(
+    VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
+    uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
+    uint32_t groupCountZ) {
+    vkCmdDispatchBase(commandBuffer, baseGroupX, baseGroupY, baseGroupZ,
+                      groupCountX, groupCountY, groupCountZ);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory2KHR(
+    VkDevice device, uint32_t bindInfoCount,
+    const VkBindBufferMemoryInfo* pBindInfos) {
+    return vkBindBufferMemory2(device, bindInfoCount, pBindInfos);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2KHR(
+    VkDevice device, uint32_t bindInfoCount,
+    const VkBindImageMemoryInfo* pBindInfos) {
+    return vkBindImageMemory2(device, bindInfoCount, pBindInfos);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements2KHR(
+    VkDevice device, const VkImageMemoryRequirementsInfo2* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    vkGetImageMemoryRequirements2(device, pInfo, pMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements2KHR(
+    VkDevice device, const VkBufferMemoryRequirementsInfo2* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    vkGetBufferMemoryRequirements2(device, pInfo, pMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSparseMemoryRequirements2KHR(
+    VkDevice device, const VkImageSparseMemoryRequirementsInfo2* pInfo,
+    uint32_t* pSparseMemoryRequirementCount,
+    VkSparseImageMemoryRequirements2* pSparseMemoryRequirements) {
+    vkGetImageSparseMemoryRequirements2(device, pInfo,
+                                        pSparseMemoryRequirementCount,
+                                        pSparseMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupportKHR(
+    VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
+    VkDescriptorSetLayoutSupport* pSupport) {
+    vkGetDescriptorSetLayoutSupport(device, pCreateInfo, pSupport);
 }
 
 // ---------------------------------------------------------------------------

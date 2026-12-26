@@ -1010,7 +1010,7 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
         fl.deviceMask = 2;
         ai.pNext = &fl;
         EXPECT_RESULT(vkAllocateMemory(devA.device, &ai, nullptr, &mem),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      VK_ERROR_INITIALIZATION_FAILED,
                       "multi-device mask rejected");
         fl.deviceMask = 1;
         EXPECT_RESULT(vkAllocateMemory(devA.device, &ai, nullptr, &mem),
@@ -1204,7 +1204,7 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
         dg.deviceIndexCount = 1;
         idx_pb[0] = 1;
         EXPECT_RESULT(vkBindBufferMemory2(devA.device, 1, &bi),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      VK_ERROR_INITIALIZATION_FAILED,
                       "non-zero bind device index rejected");
         idx_pb[0] = 0;
         EXPECT_RESULT(vkBindBufferMemory2(devA.device, 1, &bi), VK_SUCCESS,

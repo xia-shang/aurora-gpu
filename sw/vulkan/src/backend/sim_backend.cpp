@@ -1329,10 +1329,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "aligned int32 inside the vertex output record");
         }
         for (const RtlViewportSlot& v : job.viewports) {
-            if (v.width <= 0 || v.height <= 0) {
+            if (v.width <= 0 || v.height == 0) {
                 return failure(FaultCode::IllegalInstruction,
-                               "multiViewport viewport extents must be "
-                               "positive");
+                               "multiViewport width must be positive and "
+                               "height non-zero (negative height flips Y)");
             }
         }
     } else if (job.assemble && job.per_triangle_scissor) {
