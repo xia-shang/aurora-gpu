@@ -322,7 +322,9 @@ VkRenderPass make_rp_color(VkDevice dev, VkFormat format = VK_FORMAT_R8G8B8A8_UN
     att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att[0].initialLayout = load == VK_ATTACHMENT_LOAD_OP_LOAD
+                               ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                               : VK_IMAGE_LAYOUT_UNDEFINED;
     att[0].finalLayout = resolve ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                                  : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     uint32_t count = 1;
@@ -975,13 +977,15 @@ bool test_negative_create_and_begin(Ctx& c) {
     }
 
     // Images/views for begin-time negatives.
-    Image good_img, srgb_img, extra_usage_img, small_img;
+    Image good_img, srgb_img, extra_usage_img, missing_usage_img, small_img;
     create_image(c, &good_img, fmt, kW, kH, 1, usage);
     create_image(c, &srgb_img, VK_FORMAT_R8G8B8A8_SRGB, kW, kH, 1,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
     create_image(c, &extra_usage_img, fmt, kW, kH, 1,
                  usage | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    create_image(c, &missing_usage_img, fmt, kW, kH, 1,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     create_image(c, &small_img, fmt, kW - 2, kH, 1, usage);
     VkRenderPass rp2 = make_rp_color(c.device);
     VkRenderPass rp_mrt2 = make_rp_mrt(c.device, 2);
@@ -1047,11 +1051,11 @@ bool test_negative_create_and_begin(Ctx& c) {
     srgb_abi.pAttachments = srgb_views;
     expect_begin_fail("begin view format mismatch rejected", rp, fb,
                       &srgb_abi);
-    VkImageView extra_usage_views[1] = {extra_usage_img.view};
-    VkRenderPassAttachmentBeginInfo extra_abi = abi;
-    extra_abi.pAttachments = extra_usage_views;
-    expect_begin_fail("begin view usage mismatch rejected", rp, fb,
-                      &extra_abi);
+    VkImageView missing_usage_views[1] = {missing_usage_img.view};
+    VkRenderPassAttachmentBeginInfo missing_abi = abi;
+    missing_abi.pAttachments = missing_usage_views;
+    expect_begin_fail("begin view missing imageless image-info usage rejected",
+                      rp, fb, &missing_abi);
     VkImageView small_views[1] = {small_img.view};
     VkRenderPassAttachmentBeginInfo small_abi = abi;
     small_abi.pAttachments = small_views;
@@ -1177,6 +1181,7 @@ bool test_negative_create_and_begin(Ctx& c) {
     std::printf("imageless framebuffer create/begin negative matrix PASS\n");
     vkDestroyFramebuffer(c.device, fb_mrt2, nullptr);
     destroy_image(c, &small_img);
+    destroy_image(c, &missing_usage_img);
     destroy_image(c, &extra_usage_img);
     destroy_image(c, &srgb_img);
     destroy_image(c, &good_img);

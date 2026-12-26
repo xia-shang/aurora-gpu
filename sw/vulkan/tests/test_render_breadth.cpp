@@ -772,6 +772,35 @@ bool test_render_area_and_formats(Ctx& ctx) {
         EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
                "overflowing render-pass renderArea rejected");
         reset_cb(ctx);
+        vkBeginCommandBuffer(ctx.cb, &bi);
+        bad = rbi;
+        bad.renderArea.extent.width = 0;
+        vkCmdBeginRenderPass(ctx.cb, &bad, VK_SUBPASS_CONTENTS_INLINE);
+        EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
+               "zero-width render-pass renderArea rejected");
+        reset_cb(ctx);
+        vkBeginCommandBuffer(ctx.cb, &bi);
+        bad = rbi;
+        bad.renderArea.extent.height = 0;
+        vkCmdBeginRenderPass(ctx.cb, &bad, VK_SUBPASS_CONTENTS_INLINE);
+        EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
+               "zero-height render-pass renderArea rejected");
+        reset_cb(ctx);
+        vkBeginCommandBuffer(ctx.cb, &bi);
+        bad = rbi;
+        bad.renderArea = {{1, 1}, {4, 2}};
+        vkCmdBeginRenderPass(ctx.cb, &bad, VK_SUBPASS_CONTENTS_INLINE);
+        VkClearAttachment bad_clear{};
+        bad_clear.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        bad_clear.colorAttachment = 0;
+        VkClearRect bad_rect{};
+        bad_rect.rect = {{0, 0}, {2, 2}};
+        bad_rect.layerCount = 1;
+        vkCmdClearAttachments(ctx.cb, 1, &bad_clear, 1, &bad_rect);
+        vkCmdEndRenderPass(ctx.cb);
+        EXPECT(vkEndCommandBuffer(ctx.cb) == VK_SUCCESS,
+               "clear rect outside the renderArea origin rejected");
+        reset_cb(ctx);
     }
     vkDestroyPipeline(ctx.device, pipe, nullptr);
     vkDestroyPipeline(ctx.device, rp_pipe, nullptr);

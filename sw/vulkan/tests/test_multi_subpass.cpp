@@ -3,10 +3,10 @@
 //
 // Implements the bounded increment on top of G6.9g single-subpass render-pass
 // secondary command buffers:
-//   * render passes with 1..4 subpasses, per-subpass colour/depth references,
-//     resolve attachments on the last subpass, input attachments referencing
-//     earlier 1x RGBA8_UNORM colour attachments, preserve attachment lists and
-//     bounded ordered subpass dependencies;
+//   * render passes with 1..4 subpasses, arbitrary attachment order, per-subpass
+//     colour/depth references, per-subpass resolve attachments, input
+//     attachments referencing 1x RGBA8_UNORM colour/resolve attachments,
+//     unused/preserve attachments and bounded ordered subpass dependencies;
 //   * framebuffer/descriptor/pipeline validation for input attachments
 //     (VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT + InputAttachmentIndex SPIR-V
 //     lowering to an exact per-pixel texel read);
@@ -291,7 +291,9 @@ VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
                                   uint32_t subpass, const char* frag_name,
                                   VkPipelineLayout layout,
                                   uint32_t color_count, bool depth_test,
-                                  VkPipeline* out) {
+                                  VkPipeline* out,
+                                  VkSampleCountFlagBits samples =
+                                      VK_SAMPLE_COUNT_1_BIT) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -338,7 +340,7 @@ VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = samples;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
@@ -470,7 +472,9 @@ struct MultiPass {
 bool create_multipass(GfxContext& ctx, MultiPass* m) {
     for (int i = 0; i < 3; ++i)
         if (!create_image(ctx, &m->att[i], VK_FORMAT_R8G8B8A8_UNORM, 1,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              (i == 0 ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                                      : 0)))
             return false;
     if (!create_image(ctx, &m->depth, VK_FORMAT_D32_SFLOAT, 1,
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
@@ -824,7 +828,9 @@ void chain_seed_pixels(std::vector<uint8_t>* bytes) {
 bool create_chain_pass(GfxContext& ctx, ChainPass* m) {
     for (int i = 0; i < 4; ++i)
         if (!create_image(ctx, &m->att[i], VK_FORMAT_R8G8B8A8_UNORM, 1,
-                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              (i < 2 ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
+                                     : 0)))
             return false;
 
     // Exercise vkCreateRenderPass2 + VkSubpassDependency2 validation for the
@@ -1200,6 +1206,190 @@ bool test_dependency_attachment_breadth(GfxContext& ctx) {
     return true;
 }
 
+// Arbitrary attachment ordering + per-subpass resolve readable as input:
+// subpass 0 renders 4x MSAA into attachment 0 and resolves into attachment 1;
+// subpass 1 samples attachment 1 as an input attachment and writes attachment
+// 2; attachment 3 is declared but unused and must retain its seeded bytes.
+bool test_resolve_input_unused(GfxContext& ctx) {
+    Image att[4];
+    const VkImageUsageFlags usages[4] = {
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+    const uint32_t samples[4] = {4, 1, 1, 1};
+    for (int i = 0; i < 4; ++i)
+        if (!create_image(ctx, &att[i], VK_FORMAT_R8G8B8A8_UNORM,
+                          samples[i], usages[i]))
+            return false;
+    std::vector<uint8_t> seed(kColorBytes, 0xAB);
+    if (!write_image_bytes(ctx, att[3], seed)) return false;
+
+    VkAttachmentDescription ad[4];
+    for (int i = 0; i < 4; ++i)
+        ad[i] = color_attachment(VK_FORMAT_R8G8B8A8_UNORM,
+                                 i == 0 ? VK_SAMPLE_COUNT_4_BIT
+                                        : VK_SAMPLE_COUNT_1_BIT);
+    VkAttachmentReference c0{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference res0{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference in1{
+        1, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkAttachmentReference c2{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subs[2]{};
+    subs[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subs[0].colorAttachmentCount = 1;
+    subs[0].pColorAttachments = &c0;
+    subs[0].pResolveAttachments = &res0;
+    subs[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subs[1].colorAttachmentCount = 1;
+    subs[1].pColorAttachments = &c2;
+    subs[1].inputAttachmentCount = 1;
+    subs[1].pInputAttachments = &in1;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 4;
+    rpi.pAttachments = ad;
+    rpi.subpassCount = 2;
+    rpi.pSubpasses = subs;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp));
+    VkImageView views[4] = {att[0].view, att[1].view, att[2].view,
+                            att[3].view};
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 4;
+    fbi.pAttachments = views;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
+
+    VkPipelineLayout layout0 = create_pipeline_layout(ctx, VK_NULL_HANDLE);
+    VkDescriptorSetLayout dsl =
+        create_input_layout(ctx, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT);
+    VkPipelineLayout layout1 = create_pipeline_layout(ctx, dsl);
+    VkPipeline pipe0 = VK_NULL_HANDLE, pipe1 = VK_NULL_HANDLE;
+    VK_CHECK(create_graphics_pipeline(ctx, rp, 0, "depth_tri.frag.spv",
+                                      layout0, 1, false, &pipe0,
+                                      VK_SAMPLE_COUNT_4_BIT));
+    VK_CHECK(create_graphics_pipeline(ctx, rp, 1, "subpass_input.frag.spv",
+                                      layout1, 1, false, &pipe1));
+
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 1};
+    VkDescriptorPoolCreateInfo dpci{};
+    dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpci.maxSets = 1;
+    dpci.poolSizeCount = 1;
+    dpci.pPoolSizes = &ps;
+    VkDescriptorPool dpool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpci, nullptr, &dpool));
+    VkDescriptorSetAllocateInfo dai{};
+    dai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dai.descriptorPool = dpool;
+    dai.descriptorSetCount = 1;
+    dai.pSetLayouts = &dsl;
+    VkDescriptorSet dset = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dai, &dset));
+    VkDescriptorImageInfo dii{VK_NULL_HANDLE, att[1].view,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet wds{};
+    wds.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    wds.dstSet = dset;
+    wds.dstBinding = 1;
+    wds.descriptorCount = 1;
+    wds.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+    wds.pImageInfo = &dii;
+    vkUpdateDescriptorSets(ctx.device, 1, &wds, 0, nullptr);
+
+    VertexBuffer vb;
+    if (!create_vertex_buffer(ctx, &vb)) return false;
+    {
+        Vertex3 verts[kQuadVerts];
+        static const float pos[kQuadVerts][3] = {
+            {-1, -1, 0.5f}, {1, -1, 0.5f}, {1, 1, 0.5f},
+            {-1, -1, 0.5f}, {1, 1, 0.5f},  {-1, 1, 0.5f}};
+        for (int i = 0; i < kQuadVerts; ++i) {
+            for (int j = 0; j < 3; ++j) verts[i].pos[j] = pos[i][j];
+            verts[i].color[0] = 0.25f;
+            verts[i].color[1] = 0.50f;
+            verts[i].color[2] = 0.75f;
+        }
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb.memory, 0, sizeof verts, 0,
+                             &mapped));
+        std::memcpy(mapped, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb.memory);
+    }
+    if (!begin_primary(ctx)) return false;
+    VkClearValue clears[4]{};
+    for (int i = 0; i < 4; ++i)
+        clears[i].color.float32[3] = 1.0f;
+    clears[0].color.float32[0] = 0.1f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 4;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkDeviceSize off = 0;
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe0);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdNextSubpass(ctx.cb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe1);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout1,
+                            0, 1, &dset, 0, nullptr);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(ctx.cb, kQuadVerts, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit_primary(ctx)) return false;
+
+    std::vector<uint8_t> resolved, out, unused;
+    if (!read_image(ctx, att[1], &resolved) ||
+        !read_image(ctx, att[2], &out) || !read_image(ctx, att[3], &unused))
+        return false;
+    // 4x MSAA resolves the full-quad colour, then subpass 1 swaps R/B.
+    auto check_px = [&](const std::vector<uint8_t>& buf, const char* what,
+                        int r, int g, int b, int a) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                const uint8_t* p = buf.data() + (y * kW + x) * 4;
+                EXPECT(std::abs(int(p[0]) - r) <= 2 &&
+                           std::abs(int(p[1]) - g) <= 2 &&
+                           std::abs(int(p[2]) - b) <= 2 &&
+                           std::abs(int(p[3]) - a) <= 2,
+                       what);
+            }
+    };
+    check_px(resolved, "per-subpass resolve output", 64, 128, 191, 255);
+    check_px(out, "input-from-resolve subpass output", 191, 128, 64, 255);
+    for (uint8_t v : unused) EXPECT(v == 0xAB, "unused attachment preserved");
+    write_dump("rpc_resolve.bin", resolved);
+    write_dump("rpc_input_from_resolve.bin", out);
+    write_dump("rpc_unused.bin", unused);
+    vkDestroyPipeline(ctx.device, pipe0, nullptr);
+    vkDestroyPipeline(ctx.device, pipe1, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout0, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout1, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    vkDestroyDescriptorPool(ctx.device, dpool, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyRenderPass(ctx.device, rp, nullptr);
+    vkDestroyBuffer(ctx.device, vb.buffer, nullptr);
+    vkFreeMemory(ctx.device, vb.memory, nullptr);
+    for (int i = 0; i < 4; ++i) {
+        vkDestroyImageView(ctx.device, att[i].view, nullptr);
+        vkDestroyImage(ctx.device, att[i].image, nullptr);
+        vkFreeMemory(ctx.device, att[i].memory, nullptr);
+    }
+    return true;
+}
+
 bool test_validation(GfxContext& ctx) {
     MultiPass m;
     if (!create_multipass(ctx, &m)) return false;
@@ -1245,14 +1435,26 @@ bool test_validation(GfxContext& ctx) {
         rpi.pSubpasses = subs17;
         expect_rp_fail(ctx, rpi, "17 subpasses rejected");
     }
-    // Zero colour attachments in a subpass rejected.
+    // Zero colour attachments are valid for a depth-only subpass; an
+    // attachment whose first use is input-only still rejects loadOp CLEAR
+    // (VUID-VkSubpassDescription-loadOp-00846).
+    {
+        VkSubpassDescription depth_only{};
+        depth_only.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        depth_only.pDepthStencilAttachment = &dref;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &depth_only;
+        expect_rp_ok(ctx, rpi, "zero-colour depth-only subpass accepted");
+    }
     {
         VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
         subs[0].colorAttachmentCount = 0;
         rpi.attachmentCount = 4;
         rpi.subpassCount = 2;
         rpi.pSubpasses = subs;
-        expect_rp_fail(ctx, rpi, "subpass with zero colour attachments rejected");
+        expect_rp_fail(ctx, rpi,
+                       "input-only first use with loadOp CLEAR rejected");
     }
     // Duplicate colour attachment in a subpass rejected.
     {
@@ -1293,8 +1495,19 @@ bool test_validation(GfxContext& ctx) {
         expect_rp_ok(ctx, rpi,
                      "input attachment sharing colour index accepted");
     }
-    // Input attachment loaded from pre-initialised / external contents does
-    // not need to be written by an earlier colour subpass.
+    // Conflicting layouts for the same attachment in one subpass rejected.
+    {
+        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        subs[1].pColorAttachments = &c0;
+        rpi.attachmentCount = 4;
+        rpi.subpassCount = 2;
+        rpi.pSubpasses = subs;
+        expect_rp_fail(ctx, rpi,
+                       "input attachment colour-slot layout conflict rejected");
+    }
+    // Input attachments do not need an earlier subpass writer: with loadOp
+    // LOAD an input-only attachment can be consumed in subpass 0 or a later
+    // subpass (with loadOp CLEAR the same layout is covered above).
     {
         VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
         VkAttachmentReference bad_c2 = c2;
@@ -1304,11 +1517,35 @@ bool test_validation(GfxContext& ctx) {
         subs[0].pColorAttachments = &c0;
         subs[1].pColorAttachments = &bad_c2;
         subs[1].pInputAttachments = &bad_in;
+        VkAttachmentDescription preinit_atts[4] = {atts[0], atts[1], atts[2],
+                                                   atts[3]};
+        preinit_atts[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         rpi.attachmentCount = 4;
+        rpi.pAttachments = preinit_atts;
         rpi.subpassCount = 2;
         rpi.pSubpasses = subs;
         expect_rp_ok(ctx, rpi,
                      "input attachment not written earlier accepted");
+        rpi.pAttachments = atts;
+    }
+    {
+        VkAttachmentDescription load_atts[4] = {atts[0], atts[1], atts[2],
+                                                atts[3]};
+        load_atts[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        load_atts[0].initialLayout =
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &c2;
+        sub.inputAttachmentCount = 1;
+        sub.pInputAttachments = &in0;
+        rpi.attachmentCount = 4;
+        rpi.pAttachments = load_atts;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        expect_rp_ok(ctx, rpi, "loadOp LOAD input attachment on subpass 0 accepted");
+        rpi.pAttachments = atts;
     }
     // Input attachment on subpass 0 (no earlier subpass) is a legal external
     // input read when loadOp preserves the pre-initialised contents.  Attach 0
@@ -1454,7 +1691,9 @@ bool test_validation(GfxContext& ctx) {
         // Unsupported dependency flags.
         d.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         d.dependencyFlags = VK_DEPENDENCY_VIEW_LOCAL_BIT;
-        expect_rp_fail(ctx, rpi, "VIEW_LOCAL dependency flag rejected");
+        expect_rp_ok(ctx, rpi,
+                     "legacy VIEW_LOCAL dependency without multiview info "
+                     "accepted");
         d.dependencyFlags = VK_DEPENDENCY_DEVICE_GROUP_BIT;
         expect_rp_fail(ctx, rpi, "DEVICE_GROUP dependency flag rejected");
         d.dependencyFlags = 0;
@@ -1665,16 +1904,34 @@ bool test_validation(GfxContext& ctx) {
         rp2_fail("render pass2 render-pass pNext rejected");
         rpi2.pNext = nullptr;
     }
-    // Resolve attachments on a non-last subpass rejected.
+    // Resolve attachments are valid on any subpass (including a non-last
+    // subpass); the resolve pair still has to match formats/sample counts.
     {
-        VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
+        VkAttachmentDescription rp_atts[4] = {atts[0], atts[1], atts[2],
+                                              atts[3]};
+        rp_atts[0].samples = VK_SAMPLE_COUNT_4_BIT;
         VkAttachmentReference res[1] = {
             2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference c0r{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription subs[2]{};
+        subs[0].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subs[0].colorAttachmentCount = 1;
+        subs[0].pColorAttachments = &c0r;
         subs[0].pResolveAttachments = res;
+        subs[1].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subs[1].colorAttachmentCount = 1;
+        subs[1].pColorAttachments = &c1;
         rpi.attachmentCount = 4;
+        rpi.pAttachments = rp_atts;
         rpi.subpassCount = 2;
         rpi.pSubpasses = subs;
-        expect_rp_fail(ctx, rpi, "resolve on non-last subpass rejected");
+        expect_rp_ok(ctx, rpi, "resolve on non-last subpass accepted");
+        rp_atts[2].format = VK_FORMAT_R8G8_UNORM;
+        expect_rp_fail(ctx, rpi, "resolve format mismatch rejected");
+        rp_atts[2].format = VK_FORMAT_R8G8B8A8_UNORM;
+        rp_atts[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        expect_rp_fail(ctx, rpi, "1x colour resolve rejected");
+        rpi.pAttachments = atts;
     }
 
     // Pipeline creation: subpass out of range, input index out of range and
@@ -1947,6 +2204,7 @@ int main() {
     if (!ctx.init()) return 1;
     if (!test_positive_and_dumps(ctx)) return 1;
     if (!test_dependency_attachment_breadth(ctx)) return 1;
+    if (!test_resolve_input_unused(ctx)) return 1;
     if (!test_validation(ctx)) return 1;
     if (g_failures != 0) {
         std::fprintf(stderr, "test_multi_subpass: %d failure(s)\n",

@@ -1979,8 +1979,8 @@ bool test_pipelines(Ctx& ctx) {
             VkRenderPass mrp = VK_NULL_HANDLE;
             EXPECT_RESULT(vkCreateRenderPass(ctx.device, &mrpi, nullptr,
                                              &mrp),
-                          VK_ERROR_FEATURE_NOT_PRESENT,
-                          "mixed used/unused colour slots rejected loudly");
+                          VK_SUCCESS,
+                          "mixed used/unused colour slots accepted");
             if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
             VkAttachmentReference oob{
                 1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};

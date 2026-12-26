@@ -1281,8 +1281,9 @@ void test_validation(GfxContext& ctx) {
                        "accepted (stencil preserved)");
     expect_pass_create(4, VK_FORMAT_D32_SFLOAT,
                        VK_RESOLVE_MODE_AVERAGE_BIT,
-                       VK_RESOLVE_MODE_MAX_BIT, false,
-                       "stencil mode on depth-only D32 rejected");
+                       VK_RESOLVE_MODE_MAX_BIT, true,
+                       "stencil mode on depth-only D32 accepted (no stencil "
+                       "aspect, stencil resolve ignored)");
     expect_pass_create(1, VK_FORMAT_D32_SFLOAT,
                        VK_RESOLVE_MODE_AVERAGE_BIT, VK_RESOLVE_MODE_NONE,
                        false, "depth resolve on 1x depth attachment rejected");

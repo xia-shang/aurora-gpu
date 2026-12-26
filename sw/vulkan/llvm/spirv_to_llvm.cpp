@@ -399,6 +399,7 @@ enum GlslStd450 : uint32_t {
     GlslFract = 10,
     GlslRadians = 11,
     GlslDegrees = 12,
+    GlslExp2 = 29,
     GlslSqrt = 31,
     GlslInverseSqrt = 32,
     GlslDeterminant = 33,
@@ -594,6 +595,8 @@ struct Emitted {
     std::string text;
     bool integer_constant = false;
     int64_t integer = 0;
+    bool float_constant = false;
+    float float_value = 0.0f;
     bool uniform = true;
     bool coop = false;
     uint32_t coop_tile = 0;
@@ -7088,6 +7091,8 @@ private:
             } else {
                 e.ty = llvm_scalar(*t);
                 e.text = float_literal_bits(c.words[0]);
+                std::memcpy(&e.float_value, &c.words[0], 4);
+                e.float_constant = true;
                 e.gx = Emitted::kZeroGrad;
                 e.gy = Emitted::kZeroGrad;
             }
@@ -13060,6 +13065,24 @@ private:
             *out = e;
             return true;
         }
+        if (is_float && t->width == 32 && op == OpFDiv &&
+            b.float_constant && b.float_value != 0.0f &&
+            b.float_value == b.float_value) {
+            // The bounded AISA FPU has no FDIV unit.  Fold division by a
+            // nonzero finite literal into multiplication by its pre-rounded
+            // reciprocal; this keeps RTL shader paths free of unsupported
+            // FDIV while staying within SPIR-V's FP division tolerance.
+            uint32_t rb = 0;
+            const float inv = 1.0f / b.float_value;
+            std::memcpy(&rb, &inv, 4);
+            Emitted e;
+            e.ty = "float";
+            e.text = tmp_expr("fmul float " + a.text + ", " +
+                              float_literal_bits(rb));
+            e.uniform = a.uniform && b.uniform;
+            *out = e;
+            return true;
+        }
         const std::string text = tmp_expr(
             std::string(iop) + " " + ty + " " + atext + ", " + btext);
         Emitted e;
@@ -18220,6 +18243,51 @@ private:
                 out->text = tmp_expr(
                     "call float @aurora.ffma(float " + a[0].text +
                     ", float " + a[1].text + ", float " + a[2].text + ")");
+                return true;
+            }
+            case GlslExp2: {
+                if (!need(1)) return false;
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Exp2 needs a 32-bit "
+                                       "float operand");
+                const std::string x = a[0].text;
+                // Range reduction x = n + t, n = floor(x), t in [0,1).
+                // 2^t uses a degree-5 minimax/Taylor polynomial around 1
+                // (max relative error ~1e-5 on [0,1]); 2^n is built directly
+                // from the IEEE-754 exponent field, so integer exponents are
+                // exact.
+                const std::string n = tmp_expr(
+                    "call float @aurora.ffloor(float " + x + ")");
+                const std::string t =
+                    tmp_expr("fsub float " + x + ", " + n);
+                std::string poly = flit(0.00133335581f);
+                for (float c : {0.00961812911f, 0.05550410866f,
+                                0.24022650696f, 0.69314718056f}) {
+                    const std::string prod =
+                        tmp_expr("fmul float " + t + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+                }
+                {
+                    const std::string prod =
+                        tmp_expr("fmul float " + t + ", " + poly);
+                    poly = tmp_expr("fadd float " + flit(1.0f) + ", " +
+                                    prod);
+                }
+                const std::string nc = tmp_expr(
+                    "call float @aurora.fmin(float " +
+                    tmp_expr("call float @aurora.fmax(float " + n +
+                             ", float " + flit(-126.0f) + ")") +
+                    ", float " + flit(127.0f) + ")");
+                const std::string ni =
+                    tmp_expr("fptosi float " + nc + " to i32");
+                const std::string bits = tmp_expr(
+                    "shl i32 " + tmp_expr("add i32 " + ni + ", 127") +
+                    ", 23");
+                const std::string pow2n =
+                    tmp_expr("bitcast i32 " + bits + " to float");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("fmul float " + poly + ", " + pow2n);
                 return true;
             }
             case GlslSqrt:

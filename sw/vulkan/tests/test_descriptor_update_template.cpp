@@ -1038,6 +1038,7 @@ bool test_all_descriptor_types(Ctx& ctx) {
                         &storage));
     BOOL_CHECK(make_image(ctx, 8, 8, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
                             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                         &input));
     VkSampler sampler = VK_NULL_HANDLE;

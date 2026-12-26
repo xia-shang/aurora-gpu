@@ -2,7 +2,8 @@
 """Vulkan/ICD pixel differential for G6.5 sample-rate shading.
 
 Runs ``test_sample_shading`` once on the host RefBackend and once on the RTL
-SimBackend (4x and 8x, per-sample shading, sample mask in/out, non-sample-shaded
+SimBackend (4x and 8x, per-sample shading, implicit SampleId/SamplePosition
+shading with sampleShadingEnable false, sample mask in/out, non-sample-shaded
 regression) and compares every colour, depth and resolve dump byte for byte.
 The test itself also checks every sample against an independent model.
 
@@ -18,7 +19,7 @@ import subprocess
 import sys
 
 TIMEOUT = 7200
-EXPECTED_FILES = 16
+EXPECTED_FILES = 22
 
 
 def skip(message: str) -> "None":

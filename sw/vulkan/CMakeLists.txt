@@ -672,7 +672,7 @@ foreach(pair "vert:vertex" "frag:fragment")
 endforeach()
 # G6.5 sample-rate shading builtins (gl_SampleID/gl_SamplePosition and
 # gl_SampleMask/gl_SampleMaskIn).
-foreach(shader sample_shade sample_mask)
+foreach(shader sample_shade sample_mask sample_plain)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -2518,7 +2518,8 @@ target_link_libraries(test_sample_shading PRIVATE vulkan_aurora)
 target_compile_definitions(test_sample_shading PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sample_shading shader_triangle_vert shader_depth_tri_vert
-  shader_depth_tri_frag shader_sample_shade_frag shader_sample_mask_frag)
+  shader_depth_tri_frag shader_sample_shade_frag shader_sample_mask_frag
+  shader_sample_plain_frag)
 add_test(NAME sample_shading_host COMMAND test_sample_shading)
 
 # G6.5h alpha-to-coverage and alpha-to-one (host + RTL byte differential).

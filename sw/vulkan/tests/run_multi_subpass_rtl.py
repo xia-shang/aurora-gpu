@@ -9,8 +9,11 @@ input-attachment draw sampling attachment 0 (swapping red/blue into attachment
 three-subpass dependency/attachment-breadth pass over four 1x RGBA8 colour
 attachments exercising external/internal dependency edges, LOAD/CLEAR/
 DONT_CARE load and STORE combinations, multiple preserve lists and chained
-input attachments.  Both use bounded subpass dependencies and per-subpass
-secondary command buffers.  Inline/secondary dumps must match byte-for-byte on
+input attachments and (c) a per-subpass 4x MSAA resolve into a 1x attachment
+consumed by a later input-attachment subpass, with attachment 0..3 in arbitrary
+declaration order and an unused declared attachment retaining its seeded bytes.
+Both use bounded subpass dependencies and per-subpass secondary command
+buffers where applicable.  Inline/secondary dumps must match byte-for-byte on
 each backend and every RefBackend dump must match the RTL dump byte-for-byte
 (the original depth dump allows at most one 24-bit step for the fixed-point
 RTL vs host path; all colour dumps are bit-exact).
@@ -28,7 +31,7 @@ import subprocess
 import sys
 
 TIMEOUT = 3600
-EXPECTED_FILES = 16
+EXPECTED_FILES = 19
 PAIRS = (
     ("msp_att0_inline.bin", "msp_att0_secondary.bin"),
     ("msp_att1_inline.bin", "msp_att1_secondary.bin"),

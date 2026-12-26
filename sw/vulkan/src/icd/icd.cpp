@@ -59,6 +59,10 @@
 #include "storage16.hpp"
 #include "ycbcr_format.hpp"
 #include "extension_metadata.hpp"
+#include "renderpass_core.hpp"
+
+using aurora_renderpass::input_attachment_tex_format;
+using aurora_renderpass::is_supported_input_layout;
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -492,16 +496,41 @@ struct VkImageView_T {
     uint32_t ycbcr_plane = 0;
 };
 
+enum RenderAttachmentRole : uint8_t {
+    kAttColor = 1u << 0,
+    kAttInput = 1u << 1,
+    kAttResolve = 1u << 2,
+    kAttDepth = 1u << 3,
+    kAttDsResolve = 1u << 4,
+    kAttPreserve = 1u << 5,
+};
+
+struct VkRenderPassAttachment {
+    VkAttachmentDescription desc{};
+    uint32_t roles = 0;
+    uint32_t first_use = UINT32_MAX;  // UINT32_MAX = unused by every subpass
+    uint32_t last_use = UINT32_MAX;
+};
+
+// Per-subpass VkSubpassDescriptionDepthStencilResolve state (render pass 2).
+struct SubpassDsResolve {
+    bool enabled = false;
+    VkAttachmentReference attachment{};  // resolved target (may be UNUSED)
+    uint32_t depth_mode = 0;             // ROP encoding 0..4
+    uint32_t stencil_mode = 0;           // ROP encoding 0..4
+};
+
 struct VkRenderSubpassDesc {
-    // G6.9g.2 bounded multi-subpass description: colour references are
-    // subpass slot -> global attachment index; input attachments must refer to
-    // earlier colour attachments; preserve entries stay untouched through the
-    // subpass.
+    // Colour attachment references in subpass slot order.  Entries whose
+    // attachment is VK_ATTACHMENT_UNUSED are retained so slot indices match
+    // pColorAttachments, pipeline blend state and vkCmdClearAttachments.
     std::vector<VkAttachmentReference> colors;
-    // Declared colour attachment reference count (includes slots whose
-    // reference is VK_ATTACHMENT_UNUSED; colors holds only active slots).
+    // Declared colour attachment reference count (equals colors.size()).
     uint32_t declared_color_count = 0;
+    bool has_resolves = false;  // pResolveAttachments was non-null
     std::vector<VkAttachmentReference> resolves;
+    // Input attachment references in InputAttachmentIndex order; UNUSED slots
+    // are retained.
     std::vector<VkAttachmentReference> inputs;
     // Parallel to inputs: aspect mask of each input attachment selected by
     // VkRenderPassInputAttachmentAspectCreateInfo (or the full present aspect
@@ -510,6 +539,9 @@ struct VkRenderSubpassDesc {
     std::vector<uint32_t> preserves;
     bool has_depth = false;
     VkAttachmentReference depth{};
+    // Sample count of the subpass colour/depth attachments (1, 4 or 8).
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    SubpassDsResolve ds_resolve;
     // Core Vulkan 1.1 multiview view mask for this subpass (0 = multiview
     // disabled for the render pass).  Legacy VkRenderPassMultiviewCreateInfo
     // and VkSubpassDescription2::viewMask both populate this field.
@@ -530,12 +562,9 @@ struct VkExtraInputAttachment {
 struct VkRenderPass_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
-    VkFormat format = VK_FORMAT_UNDEFINED;
-    // Colour/depth attachment sample count (1 or 4).
-    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
-    // G6.9.2: one entry per render-pass subpass (1..4, single-subpass legacy
-    // paths alias subpass 0).  All attachment properties below describe the
-    // canonical colour/depth/resolve attachment list shared by the subpasses.
+    // All attachments in declaration order (VkRenderPassCreateInfo order).
+    std::vector<VkRenderPassAttachment> attachments;
+    // G6.9.2: one entry per render-pass subpass (1..16).
     std::vector<VkRenderSubpassDesc> subpasses;
     // G6.9g.4: validated bounded subpass dependency chain in declaration
     // order, including VK_SUBPASS_EXTERNAL source/destination edges.
@@ -544,48 +573,45 @@ struct VkRenderPass_T {
     // mask; all_view_mask is the union of the subpass masks.
     bool multiview = false;
     uint32_t all_view_mask = 0;
-    uint32_t attachment_count = 0;
-    std::vector<VkExtraInputAttachment> extra_inputs;
-    // G6.9: one entry per colour attachment (1..4). The scalar fields below
-    // remain the target-0 aliases used by older paths.
-    std::vector<VkFormat> color_formats;
-    std::vector<VkAttachmentLoadOp> color_load_ops;
-    std::vector<VkAttachmentStoreOp> color_store_ops;
-    std::vector<VkImageLayout> color_initial_layouts;
-    std::vector<VkImageLayout> color_final_layouts;
-    VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE;
-    VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImageLayout final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    // Optional per-attachment 1x colour resolve attachments (after the
-    // colour/depth attachments), resolved automatically at
-    // vkCmdEndRenderPass. One entry per colour attachment when present.
-    bool has_resolve = false;
-    std::vector<VkFormat> resolve_formats;
-    std::vector<VkImageLayout> resolve_initial_layouts;
-    std::vector<VkImageLayout> resolve_final_layouts;
-    // Optional depth attachment (VK_FORMAT_D32_SFLOAT) at attachment index 1.
+    bool has_color = false;
     bool has_depth = false;
-    VkFormat depth_format = VK_FORMAT_UNDEFINED;
-    VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    // G6.8: stencil load/store for D24S8 / D32_S8 attachments.
-    VkAttachmentLoadOp stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    VkAttachmentStoreOp stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    VkImageLayout depth_initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImageLayout depth_final_layout =
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    // G6.5 depth/stencil resolve attachment via
-    // VkSubpassDescriptionDepthStencilResolve: one 1x matching-format image
-    // appended after the colour/depth/resolve attachments.
+    bool has_resolve = false;
     bool has_ds_resolve = false;
-    VkFormat ds_resolve_format = VK_FORMAT_UNDEFINED;
-    VkImageLayout ds_resolve_initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
-    VkImageLayout ds_resolve_final_layout =
-        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    uint32_t depth_resolve_mode = 0;    // ROP encoding 0..4
-    uint32_t stencil_resolve_mode = 0;  // ROP encoding 0..4 (2 unsupported)
 };
+
+// Per-attachment requirement for framebuffer/imageless-framebuffer
+// validation, parallel to VkRenderPass_T::attachments.
+struct ExpectedAttachmentInfo {
+    const char* role = "";
+    uint32_t index = 0;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    VkImageUsageFlags required_usage = 0;
+    uint32_t min_layers = 1;
+};
+
+static bool attachment_used_by_subpass(const VkRenderSubpassDesc& sub,
+                                       uint32_t att, uint32_t role) {
+    if (role & kAttColor) {
+        for (const VkAttachmentReference& r : sub.colors)
+            if (r.attachment == att) return true;
+    }
+    if (role & kAttInput) {
+        for (const VkAttachmentReference& r : sub.inputs)
+            if (r.attachment == att) return true;
+    }
+    if (role & kAttResolve) {
+        for (const VkAttachmentReference& r : sub.resolves)
+            if (r.attachment == att) return true;
+    }
+    if ((role & kAttDepth) && sub.has_depth &&
+        sub.depth.attachment == att)
+        return true;
+    if ((role & kAttDsResolve) && sub.ds_resolve.enabled &&
+        sub.ds_resolve.attachment.attachment == att)
+        return true;
+    return false;
+}
 
 // Stored copy of one VkFramebufferAttachmentImageInfo for an imageless
 // framebuffer.  The ICD's bounded image model supports a single view format
@@ -605,6 +631,9 @@ struct AttachmentImageInfo {
 // VkRenderPassAttachmentBeginInfo at vkCmdBeginRenderPass(2) and snapshots it
 // on every command of that pass instance.
 struct FramebufferViewSet {
+    // Image views in render-pass attachment index order (all attachments).
+    std::vector<VkImageView_T*> attachments;
+    // Legacy role-specific aliases (kept for the bounded canonical paths).
     std::vector<VkImageView_T*> color_views;
     VkImageView_T* color_view = nullptr;  // alias of color_views[0]
     VkImageView_T* depth_view = nullptr;
@@ -628,6 +657,7 @@ struct VkFramebuffer_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     VkRenderPass_T* render_pass = nullptr;
+    std::vector<VkImageView_T*> attachments;  // render-pass attachment order
     std::vector<VkImageView_T*> color_views;
     VkImageView_T* color_view = nullptr;  // alias of color_views[0]
     VkImageView_T* depth_view = nullptr;
@@ -644,6 +674,7 @@ struct VkFramebuffer_T {
 inline FramebufferViewSet framebuffer_view_set(const VkFramebuffer_T* fb) {
     FramebufferViewSet v;
     if (!fb) return v;
+    v.attachments = fb->attachments;
     v.color_views = fb->color_views;
     v.color_view = fb->color_view;
     v.depth_view = fb->depth_view;
@@ -3772,6 +3803,7 @@ bool is_supported_image_layout(VkImageLayout layout) {
     return is_supported_color_layout(layout) ||
            is_supported_depth_layout(layout);
 }
+
 
 // G6.9g.4 bounded subpass-dependency validation.  The synchronous host/RTL
 // render-pass path supports graphics stages that can take part in the bounded
@@ -8163,16 +8195,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          " is outside the active subpass input attachments";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const VkAttachmentReference& input_ref =
+            const VkAttachmentReference& iref =
                 sub.inputs[b.input_attachment_index];
-            const uint32_t att = input_ref.attachment;
+            if (iref.attachment == VK_ATTACHMENT_UNUSED) {
+                *error = "shader input attachment index " +
+                         std::to_string(b.input_attachment_index) +
+                         " is VK_ATTACHMENT_UNUSED in the active subpass";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t att = iref.attachment;
             VkImageView_T* expect_view = nullptr;
             if (cmd.has_fb_views) {
-                expect_view = framebuffer_attachment_view(cmd.fb_views, att);
-            } else if (cmd.framebuffer) {
-                FramebufferViewSet fb_views =
-                    framebuffer_view_set(cmd.framebuffer);
-                expect_view = framebuffer_attachment_view(fb_views, att);
+                if (att < cmd.fb_views.attachments.size())
+                    expect_view = cmd.fb_views.attachments[att];
+            } else if (cmd.framebuffer &&
+                       att < cmd.framebuffer->attachments.size()) {
+                expect_view = cmd.framebuffer->attachments[att];
             }
             if (!expect_view) {
                 *error = "active framebuffer has no input attachment view for "
@@ -8195,27 +8233,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 VkImageView_T* in_view = img.view;
                 const VkFormat in_fmt =
                     in_view ? in_view->format : VK_FORMAT_UNDEFINED;
-                const bool in_color_fmt =
-                    in_fmt == VK_FORMAT_R8G8B8A8_UNORM ||
-                    in_fmt == VK_FORMAT_B8G8R8A8_UNORM ||
-                    in_fmt == VK_FORMAT_R8G8B8A8_SRGB;
                 const bool ok =
                     found && img.valid &&
                     img.type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT &&
-                    in_view == expect_view && in_view && in_view->image &&
-                    in_view->image->bound && in_color_fmt &&
-                    img.layout == input_ref.layout &&
-                    in_view->image->layout == input_ref.layout &&
-                    (input_ref.layout ==
-                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
-                     input_ref.layout == VK_IMAGE_LAYOUT_GENERAL);
+                    img.view == expect_view && img.view && img.view->image &&
+                    img.view->image->bound &&
+                    input_attachment_tex_format(img.view->format, nullptr) &&
+                    is_supported_input_layout(img.layout) &&
+                    img.layout == iref.layout &&
+                    img.view->image->layout == iref.layout;
                 if (!ok) {
                     *error = "descriptor set " + std::to_string(b.set) +
                              " binding " + std::to_string(b.binding) +
                              " element " + std::to_string(e) +
-                             " is not a matching colour input attachment for "
-                             "subpass " + std::to_string(cmd.subpass) +
-                             (in_view && is_depth_image_format(in_fmt)
+                             " is not a matching input attachment for subpass " +
+                             std::to_string(cmd.subpass) +
+                             (img.view && is_depth_image_format(img.view->format)
                                   ? " (depth/stencil input-attachment reads "
                                     "are not implemented)"
                                   : " (descriptor/subpass layout must match)");
@@ -8252,10 +8285,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 const uint32_t height = vg_in.height;
                 const uint32_t row_pitch =
                     static_cast<uint32_t>(vg_in.row_pitch);
-                const uint32_t format =
-                    in_fmt == VK_FORMAT_R8G8B8A8_SRGB
-                        ? aurora::abi::TEXTURE_FORMAT_RGBA8_SRGB
-                        : aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
+                uint32_t format = 0;
+                if (!input_attachment_tex_format(img.view->format, &format)) {
+                    *error = "input attachment format " +
+                             std::to_string(
+                                 static_cast<int>(img.view->format)) +
+                             " has no bounded TEX read encoding";
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
                 const uint32_t mip_word = 1u;  // one level, no layers
                 const uint32_t flags = 0;      // nearest, clamp, no compare
                 uint8_t* d = constants->data() + tex;
@@ -10342,17 +10379,18 @@ VkResult execute_resolve_depth_stencil(VkDevice_T* device, VkImage_T* src,
         *error = "depth/stencil resolve: source and destination extents differ";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    const bool has_stencil = is_stencil_image_format(src->info.format);
     if (depth_mode > 4) {
         *error = "depth/stencil resolve: invalid depth resolve mode";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (stencil_mode > 4 || stencil_mode == 2 ||
-        (!has_stencil && stencil_mode != 0)) {
+    if (stencil_mode > 4 || stencil_mode == 2) {
         *error = "depth/stencil resolve: unsupported stencil resolve mode "
-                 "(SAMPLE_ZERO/MIN/MAX only; depth-only formats need NONE)";
+                 "(SAMPLE_ZERO/MIN/MAX only; AVERAGE is not supported)";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    // Formats without a stencil aspect ignore stencilResolveMode (the
+    // extension permits a supported mode to be specified for a depth-only
+    // resolve attachment; it simply has no stored stencil to resolve).
     if (depth_mode == 0 && stencil_mode == 0) {
         *error = "depth/stencil resolve: at least one aspect must have a "
                  "non-NONE resolve mode";
@@ -12705,9 +12743,12 @@ void record_graphics_pipeline_stats(QueryExecuteState* q,
 // One draw target: either the render-pass framebuffer or the attachments of
 // the active VkRenderingInfo.  Both feed the identical RTL/RefBackend path.
 struct RenderTarget {
-    std::vector<VkImage_T*> colors;  // 0..4 colour attachments
+    std::vector<VkImage_T*> colors;  // 0..4 active colour attachments
     std::vector<VkImageView_T*> color_views;  // matching attachment views
     std::vector<VkFormat> color_formats;      // view formats (mutable views)
+    // Colour attachment slot (pColorAttachments index / shader output
+    // location / pipeline blend-state index) for each active colour target.
+    std::vector<uint32_t> color_locations;
     VkImage_T* color = nullptr;      // alias of colors[0]
     VkImage_T* depth = nullptr;
     VkImageView_T* depth_view = nullptr;
@@ -12721,6 +12762,7 @@ struct RenderTarget {
 
 bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
                            std::string* error) {
+    t->color_locations.clear();
     if (cmd.dynamic_rendering) {
         t->colors.clear();
         t->color_formats.clear();
@@ -12752,6 +12794,7 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
             }
             t->colors.push_back(v->image);
             t->color_formats.push_back(v->format);
+            t->color_locations.push_back(static_cast<uint32_t>(i));
         }
         t->color = t->colors.empty() ? nullptr : t->colors[0];
         // Dynamic rendering can bind zero colour attachments: depth/stencil
@@ -12822,14 +12865,17 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
     t->colors.clear();
     t->color_views.clear();
     t->color_formats.clear();
+    t->color_locations.clear();
     FramebufferViewSet fallback_views;
     const FramebufferViewSet* resolved = &cmd.fb_views;
     if (!cmd.has_fb_views) {
         fallback_views = framebuffer_view_set(fb);
         resolved = &fallback_views;
     }
-    const std::vector<VkImageView_T*>& views = resolved->color_views;
-    for (const VkAttachmentReference& ref : sub.colors) {
+    const std::vector<VkImageView_T*>& views = resolved->attachments;
+    for (uint32_t loc = 0; loc < sub.colors.size(); ++loc) {
+        const VkAttachmentReference& ref = sub.colors[loc];
+        if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
         if (ref.attachment >= views.size()) {
             *error = "vkCmdDraw: framebuffer has no attachment view for "
                      "colour attachment " +
@@ -12843,11 +12889,16 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
                      "bound";
             return false;
         }
+        const ViewGeometry gv = image_view_geometry(v);
+        if (!gv.ok || gv.width < fb->width || gv.height < fb->height) {
+            *error = "vkCmdDraw: framebuffer colour attachment " +
+                     std::to_string(loc) +
+                     " view extent is smaller than the framebuffer";
+            return false;
+        }
         if (!t->colors.empty()) {
-            const ViewGeometry gv = image_view_geometry(v);
             const ViewGeometry gf = image_view_geometry(t->color_views[0]);
-            if (!gv.ok || !gf.ok || gv.width != gf.width ||
-                gv.height != gf.height) {
+            if (!gf.ok || gv.width != gf.width || gv.height != gf.height) {
                 *error = "vkCmdDraw: framebuffer colour attachment extents "
                          "differ";
                 return false;
@@ -12856,23 +12907,31 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
         t->colors.push_back(v->image);
         t->color_views.push_back(v);
         t->color_formats.push_back(v->format);
+        t->color_locations.push_back(loc);
     }
     t->color = t->colors.empty() ? nullptr : t->colors[0];
     t->width = fb->width;
     t->height = fb->height;
-    t->has_depth = sub.has_depth && rp->has_depth;
-    t->depth_view = resolved->depth_view;
-    t->depth_format = (t->has_depth && t->depth_view)
-                          ? t->depth_view->format
-                          : VK_FORMAT_UNDEFINED;
-    if (t->has_depth) {
-        t->depth = resolved->depth_view ? resolved->depth_view->image
-                                        : nullptr;
-        if (!t->depth || !is_obj(&t->depth->h, ObjType::Image) ||
-            !t->depth->bound) {
+    t->has_depth = sub.has_depth;
+    t->depth_view = nullptr;
+    t->depth = nullptr;
+    t->depth_format = VK_FORMAT_UNDEFINED;
+    if (sub.has_depth) {
+        const uint32_t da = sub.depth.attachment;
+        if (da >= views.size()) {
+            *error = "vkCmdDraw: framebuffer has no attachment view for "
+                     "depth/stencil attachment " + std::to_string(da);
+            return false;
+        }
+        t->depth_view = views[da];
+        if (!t->depth_view || !t->depth_view->image ||
+            !is_obj(&t->depth_view->image->h, ObjType::Image) ||
+            !t->depth_view->image->bound) {
             *error = "vkCmdDraw: framebuffer has no bound depth attachment";
             return false;
         }
+        t->depth = t->depth_view->image;
+        t->depth_format = t->depth_view->format;
     }
     t->samples = t->color ? image_sample_count(t->color)
                           : (t->depth ? image_sample_count(t->depth) : 1u);
@@ -12905,12 +12964,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     RenderTarget target;
     if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
-    FramebufferViewSet resolve_fallback_views;
-    const FramebufferViewSet* cmd_fb_views = &cmd.fb_views;
-    if (!cmd.dynamic_rendering && !cmd.has_fb_views && cmd.framebuffer) {
-        resolve_fallback_views = framebuffer_view_set(cmd.framebuffer);
-        cmd_fb_views = &resolve_fallback_views;
-    }
     const uint32_t rtl_view_index = cmd.view_index;
     auto rtl_color_device_addr = [&](uint32_t t) -> uint64_t {
         VkImage_T* img = target.colors[t];
@@ -12932,6 +12985,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     VkImage_T* image = target.color ? target.color : target.depth;
     const uint32_t color_count = static_cast<uint32_t>(target.colors.size());
+    auto color_slot = [&](uint32_t t) -> uint32_t {
+        return t < target.color_locations.size() ? target.color_locations[t]
+                                                 : t;
+    };
     if (color_count > 4) {
         *error = "vkCmdDraw: the RTL graphics backend supports 0..4 colour "
                  "attachments";
@@ -12946,8 +13003,40 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     const uint32_t width = target.width;
     const uint32_t height = target.height;
-    if (width == 0 || height == 0 || width > kRtlMaxDimension ||
-        height > kRtlMaxDimension) {
+    // Attachments may be larger than the framebuffer/render area.  The RTL
+    // ROP assumes a row stride of image_width * bpp, so drive the ROP job
+    // with the attachment extent while the rasterizer stays clipped to the
+    // framebuffer dimensions.  All active attachments must share one extent.
+    uint32_t rop_width = width;
+    uint32_t rop_height = height;
+    if (!target.colors.empty() && target.colors[0]) {
+        rop_width = target.colors[0]->info.extent.width;
+        rop_height = target.colors[0]->info.extent.height;
+        for (size_t c = 1; c < target.colors.size(); ++c) {
+            if (target.colors[c]->info.extent.width != rop_width ||
+                target.colors[c]->info.extent.height != rop_height) {
+                *error = "vkCmdDraw: differing colour attachment extents are "
+                         "not supported on the RTL ROP (the hardware job has "
+                         "one target row stride); use RefBackend for "
+                         "different-size MRT attachments";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (target.has_depth && target.depth &&
+            (target.depth->info.extent.width != rop_width ||
+             target.depth->info.extent.height != rop_height)) {
+            *error = "vkCmdDraw: active colour and depth attachments must "
+                     "share one extent on the RTL backend";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    } else if (target.has_depth && target.depth) {
+        rop_width = target.depth->info.extent.width;
+        rop_height = target.depth->info.extent.height;
+    }
+    if (width == 0 || height == 0 || rop_width == 0 ||
+        rop_height == 0 || width > kRtlMaxDimension ||
+        height > kRtlMaxDimension || rop_width > kRtlMaxDimension ||
+        rop_height > kRtlMaxDimension) {
         *error = "vkCmdDraw: the RTL graphics backend is limited to " +
                  std::to_string(kRtlMaxDimension) + "x" +
                  std::to_string(kRtlMaxDimension) +
@@ -12982,10 +13071,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                 ? target.color_views[i]
                                 : nullptr;
         const ViewGeometry cg = image_view_geometry(cv);
-        if (!cv || !cg.ok || cg.width != width || cg.height != height ||
+        if (!cv || !cg.ok || cg.width < width || cg.height < height ||
             cv->base_mip_level != 0) {
             *error = "vkCmdDraw: colour attachment " + std::to_string(i) +
-                     " view extent differs from the framebuffer";
+                     " view extent is smaller than the framebuffer";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (image_sample_count(ci) != target.samples) {
@@ -13000,11 +13089,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        const uint32_t slot = color_slot(i);
         if (color_bgra_swap(i) &&
-            ((i < p->graphics.blend_enables.size() &&
-              p->graphics.blend_enables[i]) ||
-             (i < p->graphics.blend_generic.size() &&
-              p->graphics.blend_generic[i]) ||
+            ((slot < p->graphics.blend_enables.size() &&
+              p->graphics.blend_enables[slot]) ||
+             (slot < p->graphics.blend_generic.size() &&
+              p->graphics.blend_generic[slot]) ||
              p->graphics.logic_op_enable)) {
             *error = "vkCmdDraw: BGRA/RGBA mutable-view alias colour "
                      "attachment " +
@@ -13012,6 +13102,22 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " supports replace/write-mask only (blend/logicOp are "
                      "unsupported)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (is_narrow_color_attachment_format(color_fmt(i))) {
+            if (image_sample_count(ci) != 1) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) + " is bounded to 1x";
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if ((slot < p->graphics.blend_enables.size() &&
+                 p->graphics.blend_enables[slot]) ||
+                p->graphics.logic_op_enable) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) +
+                         " supports replace/write-mask only (blend/logicOp "
+                         "are unsupported)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
     }
     uint32_t rgba32f_attachments = 0;
@@ -13024,8 +13130,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(i) + " is not supported (4x maximum)";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (i < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[i]) {
+        const uint32_t slot = color_slot(i);
+        if (slot < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[slot]) {
             *error = "vkCmdDraw: RGBA32F colour attachment " +
                      std::to_string(i) +
                      " supports replace-only blending (blendEnable false)";
@@ -13369,8 +13476,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // G6.2e blocks 2/3 occupy a final 64-byte extension line; existing
     // <=2-block strides and the ROP prefix stay unchanged.
     const bool msaa = samples >= 4;
+    // SPIR-V SampleId/SamplePosition imply sample shading with
+    // minSampleShading = 1.0 when the pipeline did not enable sample shading
+    // explicitly; an explicit sampleShadingEnable/minSampleShading keeps its
+    // bounded fractional shading behavior.
+    const bool implicit_sample_shading =
+        !p->graphics.sample_shading &&
+        (fi.uses_sample_id || fi.uses_sample_position);
     const bool force_sample_shading =
-        msaa && !fi.sample_input_locations.empty();
+        msaa && (!fi.sample_input_locations.empty() ||
+                 implicit_sample_shading);
     const bool sample_shading =
         msaa && (p->graphics.sample_shading || force_sample_shading);
     const uint32_t shaded_samples =
@@ -13921,8 +14036,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.count_addr = count_buf.base;
         ez.color_count = color_count;
         ez.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
-        ez.width = width;
-        ez.height = height;
+        ez.width = rop_width;
+        ez.height = rop_height;
         ez.depth_enable = rtl_depth_test;
         ez.depth_write = false;
         ez.depth_func = depth_func;
@@ -14091,8 +14206,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         pre.fragment_base = frag_buf.base;
         pre.count_addr = count_buf.base;
         pre.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
-        pre.width = width;
-        pre.height = height;
+        pre.width = rop_width;
+        pre.height = rop_height;
         pre.depth_enable = depth_test_used && depth_image != nullptr;
         pre.depth_write = depth_test_used && depth_image != nullptr &&
                           rtl_depth_write;
@@ -14673,15 +14788,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // -> words 9..11 (bytes 36/40/44). RGBA16 stays target-0 only and
         // keeps words 7/8 (bytes 28/32).
         for (uint32_t t = 0; t < color_count; ++t) {
+            const uint32_t loc = color_slot(t);
             if (color_fmt(t) ==
                 VK_FORMAT_R32G32B32A32_SFLOAT) {
                 // 128-bit raw float bits occupy fragment record words 12..15
                 // (bytes 48..63); the ROP stores them without any conversion.
-                std::memcpy(dst_rec + 48, crec + 16ull * t, 16);
+                std::memcpy(dst_rec + 48, crec + 16ull * loc, 16);
                 continue;
             }
             float color[4] = {0, 0, 0, 0};
-            std::memcpy(color, crec + 16ull * t, 16);
+            std::memcpy(color, crec + 16ull * loc, 16);
             uint32_t word0 = 0, word1 = 0;
             pack_color_source(color_fmt(t), color, &word0,
                               &word1);
@@ -14725,8 +14841,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.fragment_base = frag_buf.base;
     rj2.count_addr = count_buf.base;
     rj2.color_base = color_count > 0 ? rtl_color_device_addr(0) : 0;
-    rj2.width = width;
-    rj2.height = height;
+    rj2.width = rop_width;
+    rj2.height = rop_height;
     const bool late_tests = !early_tests;
     rj2.depth_enable =
         late_tests && depth_test_used && depth_image != nullptr;
@@ -14752,21 +14868,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.color_format2 = color_count > 2 ? color_formats[2] : 0;
     rj2.color_format3 = color_count > 3 ? color_formats[3] : 0;
     auto gfx_mask = [&](uint32_t t) -> uint32_t {
+        const uint32_t slot = color_slot(t);
         const uint32_t m =
-            t < p->graphics.color_write_masks.size()
-                ? p->graphics.color_write_masks[t]
+            slot < p->graphics.color_write_masks.size()
+                ? p->graphics.color_write_masks[slot]
                 : 0xFu;
         return (t < color_count && color_bgra_swap(t))
                    ? aurora_icd_alias::swap_rb_mask(m)
                    : m;
     };
     auto gfx_blend = [&](uint32_t t) -> uint32_t {
-        if (t >= p->graphics.blend_enables.size()) return 0;
-        if (t < p->graphics.blend_generic.size() &&
-            p->graphics.blend_generic[t])
+        const uint32_t slot = color_slot(t);
+        if (slot >= p->graphics.blend_enables.size()) return 0;
+        if (slot < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[slot])
             return 0;
-        return p->graphics.blend_enables[t] && t < p->graphics.blend_modes.size()
-                   ? p->graphics.blend_modes[t]
+        return p->graphics.blend_enables[slot] &&
+                       slot < p->graphics.blend_modes.size()
+                   ? p->graphics.blend_modes[slot]
                    : 0;
     };
     rj2.write_mask1 = gfx_mask(1);
@@ -14784,19 +14903,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool logic_enable = p->graphics.logic_op_enable;
     const VkLogicOp logic_op = p->graphics.logic_op;
     for (uint32_t t = 0; t < color_count && t < 4; ++t) {
+        const uint32_t slot = color_slot(t);
         const bool generic =
-            t < p->graphics.blend_generic.size() &&
-            p->graphics.blend_generic[t] &&
-            t < p->graphics.blend_attachments.size();
+            slot < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[slot] &&
+            slot < p->graphics.blend_attachments.size();
         const bool blend_enable =
-            t < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[t];
-        if (logic_enable && t < p->graphics.blend_attachments.size()) {
+            slot < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[slot];
+        if (logic_enable && slot < p->graphics.blend_attachments.size()) {
             blend_ext_words[t] = rtl_pack_blend_ext(
-                p->graphics.blend_attachments[t], true, logic_op);
+                p->graphics.blend_attachments[slot], true, logic_op);
         } else if (blend_enable && generic) {
             blend_ext_words[t] = rtl_pack_blend_ext(
-                p->graphics.blend_attachments[t], false, logic_op);
+                p->graphics.blend_attachments[slot], false, logic_op);
         }
     }
     rj2.blend_ext0 = blend_ext_words[0];
@@ -14862,23 +14982,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const std::vector<VkImageView_T*>* resolve_views = nullptr;
     bool partial_resolve = false;
     if (msaa) {
-        if (!cmd.dynamic_rendering && cmd.framebuffer) {
-            const VkRenderPass_T* rp =
-                cmd.render_pass ? cmd.render_pass
-                                : cmd.framebuffer->render_pass;
-            if (rp && rp->has_resolve) {
-                resolve_views = &cmd_fb_views->resolve_views;
-                const VkRenderSubpassDesc& last = rp->subpasses.back();
-                for (const VkAttachmentReference& rr : last.resolves)
-                    if (rr.attachment == VK_ATTACHMENT_UNUSED) {
-                        partial_resolve = true;
-                        break;
-                    }
-                if (last.resolves.size() != last.colors.size())
-                    partial_resolve = true;
-            }
-        } else if (cmd.dynamic_rendering &&
-                   !cmd.color_resolve_views.empty()) {
+        if (cmd.dynamic_rendering && !cmd.color_resolve_views.empty()) {
             resolve_views = &cmd.color_resolve_views;
             for (const VkImageView_T* rv : *resolve_views)
                 if (!rv) partial_resolve = true;
@@ -15885,6 +15989,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             ? target.depth_format
             : (depth_image ? depth_image->info.format : VK_FORMAT_UNDEFINED);
     const uint32_t color_count = static_cast<uint32_t>(target.colors.size());
+    auto color_slot = [&](uint32_t t) -> uint32_t {
+        return t < target.color_locations.size() ? target.color_locations[t]
+                                                 : t;
+    };
     if (color_count > 4) {
         *error = "vkCmdDraw: 0..4 colour attachments are supported";
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -15900,14 +16008,10 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     std::vector<uint32_t> color_formats(color_count, 0);
     for (uint32_t i = 0; i < color_count; ++i) {
         VkImage_T* ci = target.colors[i];
-        VkImageView_T* cv = i < target.color_views.size()
-                                ? target.color_views[i]
-                                : nullptr;
-        const ViewGeometry cg = image_view_geometry(cv);
-        if (!cv || !cg.ok || cg.width != target.width ||
-            cg.height != target.height || cv->base_mip_level != 0) {
+        if (ci->info.extent.width < target.width ||
+            ci->info.extent.height < target.height) {
             *error = "vkCmdDraw: colour attachment " + std::to_string(i) +
-                     " view extent differs from the framebuffer";
+                     " extent is smaller than the framebuffer";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (image_sample_count(ci) != target.samples) {
@@ -15922,17 +16026,42 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        const uint32_t slot = color_slot(i);
         if (color_bgra_swap(i) &&
-            ((i < p->graphics.blend_enables.size() &&
-              p->graphics.blend_enables[i]) ||
-             (i < p->graphics.blend_generic.size() &&
-              p->graphics.blend_generic[i]) ||
+            ((slot < p->graphics.blend_enables.size() &&
+              p->graphics.blend_enables[slot]) ||
+             (slot < p->graphics.blend_generic.size() &&
+              p->graphics.blend_generic[slot]) ||
              p->graphics.logic_op_enable)) {
             *error = "vkCmdDraw: BGRA/RGBA mutable-view alias colour "
                      "attachment " +
                      std::to_string(i) +
                      " supports replace/write-mask only (blend/logicOp are "
                      "unsupported)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (is_narrow_color_attachment_format(color_fmt(i))) {
+            if (image_sample_count(ci) != 1) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) + " is bounded to 1x";
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if ((slot < p->graphics.blend_enables.size() &&
+                 p->graphics.blend_enables[slot]) ||
+                p->graphics.logic_op_enable) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) +
+                         " supports replace/write-mask only (blend/logicOp "
+                         "are unsupported)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (color_fmt(i) == VK_FORMAT_R32G32B32A32_SFLOAT &&
+            slot < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[slot]) {
+            *error = "vkCmdDraw: RGBA32F colour attachment " +
+                     std::to_string(i) +
+                     " supports replace-only blending (blendEnable false)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -16304,8 +16433,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     cfg.max_fragments = 1u << 20;
     cfg.samples = target.samples;
     const bool host_msaa = cfg.samples >= 4;
+    const bool host_implicit_sample_shading =
+        !p->graphics.sample_shading &&
+        (fi.uses_sample_id || fi.uses_sample_position);
     const bool host_force_sample =
-        host_msaa && !fi.sample_input_locations.empty();
+        host_msaa && (!fi.sample_input_locations.empty() ||
+                      host_implicit_sample_shading);
     const bool host_sample_shading =
         host_msaa && (p->graphics.sample_shading || host_force_sample);
     cfg.sample_shading = host_sample_shading;
@@ -16481,6 +16614,35 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         host_depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         host_depth_raw(p->graphics.depth_bounds_max);
+    // host_rop_1x indexes per-target blend state by colour target order;
+    // remap subpass slot-indexed state when VK_ATTACHMENT_UNUSED slots shift
+    // active output locations.
+    GraphicsPipelineState host_gfx = p->graphics;
+    bool gfx_slot_remap = false;
+    for (uint32_t t = 0; t < color_count; ++t)
+        if (color_slot(t) != t) gfx_slot_remap = true;
+    if (gfx_slot_remap) {
+        auto remap_required = [&](const auto& src, const auto& def,
+                                  auto* dst) {
+            dst->clear();
+            for (uint32_t t = 0; t < color_count; ++t) {
+                const uint32_t slot = color_slot(t);
+                dst->push_back(slot < src.size() ? src[slot] : def);
+            }
+        };
+        remap_required(p->graphics.color_write_masks,
+                       static_cast<VkColorComponentFlags>(0xF),
+                       &host_gfx.color_write_masks);
+        remap_required(p->graphics.blend_enables, false,
+                       &host_gfx.blend_enables);
+        remap_required(p->graphics.blend_modes, uint32_t(0),
+                       &host_gfx.blend_modes);
+        remap_required(p->graphics.blend_generic, false,
+                       &host_gfx.blend_generic);
+        remap_required(p->graphics.blend_attachments,
+                       VkPipelineColorBlendAttachmentState{},
+                       &host_gfx.blend_attachments);
+    }
     auto fragment_bias_units = [&](uint32_t fi) -> int32_t {
         double slope_m = 0.0;
         if (fi < sample_info.size())
@@ -16529,7 +16691,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 static_cast<uint32_t>(early_st.failOp),
                 static_cast<uint32_t>(early_st.depthFailOp),
                 static_cast<uint32_t>(early_st.passOp), x, y, depth,
-                reinterpret_cast<uint8_t*>(depth_pixels), &p->graphics,
+                reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
                 0, 0, sample_index, sample_count, &target.color_formats);
         };
         std::vector<uint8_t> kept_fragments;
@@ -16695,27 +16857,33 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                  ": " + err;
                         return VK_ERROR_DEVICE_LOST;
                     }
+                    const uint32_t clayer =
+                        target.color_views[t]
+                            ? target.color_views[t]->base_array_layer +
+                                  cmd.view_index
+                            : cmd.view_index;
                     const uint64_t clayer_off =
                         target.color_views[t]
                             ? image_view_layer_offset(target.color_views[t],
                                                       cmd.view_index)
                             : image_subresource_offset(target.colors[t],
-                                                       cmd.view_index, 0);
+                                                       clayer, 0);
                     color_ptrs.push_back(cbase + clayer_off);
+                    const uint32_t slot = color_slot(t);
                     float c[4] = {0, 0, 0, 0};
-                    std::memcpy(c, out_rec + 16ull * t, 16);
+                    std::memcpy(c, out_rec + 16ull * slot, 16);
                     std::memcpy(color_f32.data() + 4 * t, c, 16);
                     pack_color_source(color_fmt(t), c,
                                       &word0s[t], &word1s[t]);
                     if (color_bgra_swap(t))
                         word0s[t] =
                             aurora_icd_alias::swap_rb_word(word0s[t]);
-                    bmodes[t] = t < p->graphics.blend_enables.size() &&
-                                        p->graphics.blend_enables[t]
-                                    ? p->graphics.blend_modes[t]
+                    bmodes[t] = slot < p->graphics.blend_enables.size() &&
+                                        p->graphics.blend_enables[slot]
+                                    ? p->graphics.blend_modes[slot]
                                     : 0;
-                    if (t < p->graphics.color_write_masks.size())
-                        masks[t] = p->graphics.color_write_masks[t];
+                    if (slot < p->graphics.color_write_masks.size())
+                        masks[t] = p->graphics.color_write_masks[slot];
                     if (color_bgra_swap(t))
                         masks[t] =
                             aurora_icd_alias::swap_rb_mask(masks[t]);
@@ -16747,7 +16915,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     static_cast<uint32_t>(st.failOp),
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
-                    reinterpret_cast<uint8_t*>(depth_pixels), &p->graphics,
+                    reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
                     src1_word0, src1_word1, 0, 1, &target.color_formats);
                 if (passed && !fi.early_fragment_tests) ++query_count;
             } else {
@@ -16799,8 +16967,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                                        cmd.view_index, 0);
                     cp += clayer_off;
                     sample_color_ptrs[t] = cp;
+                    const uint32_t slot = color_slot(t);
                     float c[4] = {0, 0, 0, 0};
-                    std::memcpy(c, out_rec + 16ull * t, 16);
+                    std::memcpy(c, out_rec + 16ull * slot, 16);
                     uint32_t w0 = 0, w1 = 0;
                     pack_color_source(color_fmt(t), c,
                                       &w0, &w1);
@@ -16819,12 +16988,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                             src1_words[t] = aurora_icd_alias::swap_rb_word(
                                 src1_words[t]);
                     }
-                    bmodes[t] = t < p->graphics.blend_enables.size() &&
-                                        p->graphics.blend_enables[t]
-                                    ? p->graphics.blend_modes[t]
+                    bmodes[t] = slot < p->graphics.blend_enables.size() &&
+                                        p->graphics.blend_enables[slot]
+                                    ? p->graphics.blend_modes[slot]
                                     : 0;
-                    if (t < p->graphics.color_write_masks.size())
-                        masks[t] = p->graphics.color_write_masks[t];
+                    if (slot < p->graphics.color_write_masks.size())
+                        masks[t] = p->graphics.color_write_masks[slot];
                     if (color_bgra_swap(t))
                         masks[t] =
                             aurora_icd_alias::swap_rb_mask(masks[t]);
@@ -16955,6 +17124,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     // tests already performed this count before shading.
                     if (!fi.early_fragment_tests) ++query_count;
                     for (uint32_t t = 0; t < color_count; ++t) {
+                        const uint32_t slot = color_slot(t);
                         VkImage_T* ci = target.colors[t];
                         const uint64_t bpp =
                             format_bytes_per_pixel(color_fmt(t));
@@ -16971,9 +17141,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         }
                         const bool logic_enable = p->graphics.logic_op_enable;
                         const bool generic_blend =
-                            t < p->graphics.blend_generic.size() &&
-                            p->graphics.blend_generic[t] &&
-                            t < p->graphics.blend_attachments.size();
+                            slot < p->graphics.blend_generic.size() &&
+                            p->graphics.blend_generic[slot] &&
+                            slot < p->graphics.blend_attachments.size();
                         if (color_formats[t] == 4) {
                             float srcf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                             std::memcpy(srcf, out_rec + 16ull * t, 16);
@@ -16997,7 +17167,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                 host_blend_generic_words16(
                                     src_words[t], src_word1s[t],
                                     src1_words[t], src1_word1s[t], d0, d1,
-                                    p->graphics.blend_attachments[t],
+                                    p->graphics.blend_attachments[slot],
                                     p->graphics.blend_constants, masks[t],
                                     &o0, &o1);
                             } else {
@@ -17018,8 +17188,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                             } else if (generic_blend) {
                                 out = host_blend_generic_word10(
                                     src_words[t],
-                                    t == 0 ? src1_words[t] : 0, dst_word,
-                                    p->graphics.blend_attachments[t],
+                                    slot == 0 ? src1_words[t] : 0, dst_word,
+                                    p->graphics.blend_attachments[slot],
                                     p->graphics.blend_constants, masks[t]);
                             } else {
                                 out = host_blend_word10(
@@ -17038,8 +17208,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                             } else if (generic_blend) {
                                 host_blend_generic_word8(
                                     src_words[t],
-                                    t == 0 ? src1_words[t] : 0, dst_word,
-                                    p->graphics.blend_attachments[t],
+                                    slot == 0 ? src1_words[t] : 0, dst_word,
+                                    p->graphics.blend_attachments[slot],
                                     p->graphics.blend_constants, masks[t],
                                     color_formats[t] == 2, &out);
                             } else {
@@ -17116,91 +17286,217 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
 // load operation applies per view, on the first subpass that uses that view's
 // layer.  pending_* tracks the view bits whose layer still needs clearing and
 // is consumed only for views present in the subpass view mask.
-static VkResult clear_multiview_subpass_attachments(
+static VkResult clear_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp,
     const FramebufferViewSet& views, uint32_t subpass_index,
     const std::vector<VkClearValue>& clear_values, const VkRect2D& area,
-    std::vector<uint32_t>& pending_color,
-    std::vector<uint32_t>& pending_depth, std::string* error) {
+    std::vector<uint32_t>& pending, std::string* error) {
     const VkRenderSubpassDesc& sub = rp->subpasses[subpass_index];
-    const std::vector<VkImageView_T*>& fb_colors = views.color_views;
-    const uint32_t color_count = static_cast<uint32_t>(rp->color_formats.size());
-    for (const VkAttachmentReference& ref : sub.colors) {
-        if (ref.attachment >= color_count ||
-            ref.attachment >= pending_color.size())
+    const uint32_t mask = rp->multiview ? sub.view_mask : 1u;
+    for (uint32_t a = 0; a < rp->attachments.size() && a < pending.size();
+         ++a) {
+        if (!attachment_used_by_subpass(sub, a, rp->attachments[a].roles))
             continue;
-        uint32_t bits = sub.view_mask & pending_color[ref.attachment];
+        uint32_t bits = mask & pending[a];
         if (!bits) continue;
-        if (ref.attachment >= fb_colors.size() || !fb_colors[ref.attachment] ||
-            !fb_colors[ref.attachment]->image)
-            continue;
-        VkImageView_T* view = fb_colors[ref.attachment];
+        VkImageView_T* view =
+            a < views.attachments.size() ? views.attachments[a] : nullptr;
+        if (!view || !view->image) continue;
         VkImage_T* img = view->image;
-        const VkClearColorValue clear =
-            ref.attachment < clear_values.size()
-                ? clear_values[ref.attachment].color
-                : VkClearColorValue{};
+        const VkAttachmentDescription& desc = rp->attachments[a].desc;
+        const VkClearValue cv =
+            a < clear_values.size() ? clear_values[a] : VkClearValue{};
+        const bool depth_format = is_depth_image_format(desc.format);
+        const bool clear_depth =
+            depth_format && format_has_depth_aspect(desc.format) &&
+            desc.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+        const bool clear_stencil =
+            depth_format && format_has_stencil_aspect(desc.format) &&
+            desc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
         while (bits) {
             const uint32_t view_index =
                 static_cast<uint32_t>(__builtin_ctz(bits));
             bits &= bits - 1;
-            const uint32_t layer = view->base_array_layer + view_index;
+            const uint32_t layer =
+                view->base_array_layer + (rp->multiview ? view_index : 0u);
             const bool full_area = rect_is_full_image(img, area);
             VkResult r;
-            if (device->backend->rtl_graphics() && full_area) {
-                r = execute_rtl_clear_color(device, img, clear, error, layer,
-                                            view->format, view);
+            if (!depth_format) {
+                const VkClearColorValue clear = cv.color;
+                if (device->backend->rtl_graphics() && full_area) {
+                    r = execute_rtl_clear_color(device, img, clear, error,
+                                                layer, view->format, view);
+                } else {
+                    r = execute_clear_color_rect(device, img, clear, area,
+                                                 error, layer,
+                                                 view->format, view);
+                }
             } else {
-                r = execute_clear_color_rect(device, img, clear, area, error,
-                                             layer, view->format, view);
-            }
-            if (r != VK_SUCCESS) return r;
-        }
-        pending_color[ref.attachment] &= ~sub.view_mask;
-    }
-    if (sub.has_depth && !pending_depth.empty() && views.depth_view &&
-        views.depth_view->image) {
-        uint32_t bits = sub.view_mask & pending_depth[0];
-        if (bits) {
-            VkImageView_T* view = views.depth_view;
-            VkImage_T* img = view->image;
-            const bool clear_depth =
-                format_has_depth_aspect(view->format) &&
-                rp->depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-            const bool clear_stencil =
-                format_has_stencil_aspect(view->format) &&
-                rp->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR;
-            const VkClearValue cv =
-                color_count < clear_values.size() ? clear_values[color_count]
-                                                  : VkClearValue{};
-            const float depth = cv.depthStencil.depth;
-            const uint8_t stencil =
-                static_cast<uint8_t>(cv.depthStencil.stencil);
-            while (bits) {
-                const uint32_t view_index =
-                    static_cast<uint32_t>(__builtin_ctz(bits));
-                bits &= bits - 1;
-                const uint32_t layer = view->base_array_layer + view_index;
-                const bool full_area = rect_is_full_image(img, area);
-                VkResult r;
+                const float depth = cv.depthStencil.depth;
+                const uint8_t stencil =
+                    static_cast<uint8_t>(cv.depthStencil.stencil);
                 if (device->backend->rtl_graphics() && full_area) {
                     r = execute_rtl_clear_depth(device, img, depth, stencil,
                                                 clear_depth, clear_stencil,
                                                 error, layer, view->format,
                                                 view);
                 } else {
-                    r = execute_clear_depth_rect(
-                        device, img, depth, stencil, clear_depth,
-                        clear_stencil, area, error, layer, view->format, view);
+                    r = execute_clear_depth_rect(device, img, depth, stencil,
+                                                 clear_depth, clear_stencil,
+                                                 area, error, layer,
+                                                 view->format, view);
                 }
-                if (r != VK_SUCCESS) return r;
             }
-            pending_depth[0] &= ~sub.view_mask;
+            if (r != VK_SUCCESS) return r;
         }
+        pending[a] &= ~mask;
     }
     return VK_SUCCESS;
 }
 
+// Execute the fixed-function resolve operations of one subpass (colour
+// resolve attachments and/or VkSubpassDescriptionDepthStencilResolve) at the
+// point the subpass ends (vkCmdNextSubpass or vkCmdEndRenderPass).
+static VkResult resolve_subpass_attachments(
+    VkDevice_T* device, VkRenderPass_T* rp, const FramebufferViewSet& views,
+    uint32_t subpass_index, const VkRect2D& area, std::string* error) {
+    if (!rp || subpass_index >= rp->subpasses.size()) {
+        *error = "resolve: invalid subpass";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkRenderSubpassDesc& sub = rp->subpasses[subpass_index];
+    if (sub.has_resolves) {
+        std::vector<VkImage_T*> srcs;
+        std::vector<VkImage_T*> dsts;
+        std::vector<VkImageView_T*> src_views;
+        std::vector<VkImageView_T*> dst_views;
+        std::vector<VkFormat> src_formats;
+        std::vector<VkFormat> dst_formats;
+        bool all_full = true;
+        for (uint32_t i = 0; i < sub.colors.size(); ++i) {
+            if (i >= sub.resolves.size()) continue;
+            const VkAttachmentReference& rr = sub.resolves[i];
+            const VkAttachmentReference& cr = sub.colors[i];
+            if (rr.attachment == VK_ATTACHMENT_UNUSED) continue;
+            if (cr.attachment == VK_ATTACHMENT_UNUSED) {
+                *error = "render pass resolve: colour slot " +
+                         std::to_string(i) + " is VK_ATTACHMENT_UNUSED";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (cr.attachment >= views.attachments.size() ||
+                rr.attachment >= views.attachments.size() ||
+                !views.attachments[cr.attachment] ||
+                !views.attachments[rr.attachment] ||
+                !views.attachments[cr.attachment]->image ||
+                !views.attachments[rr.attachment]->image) {
+                *error = "render pass resolve: invalid attachment view for "
+                         "slots " + std::to_string(cr.attachment) + "/" +
+                         std::to_string(rr.attachment);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkImageView_T* cv = views.attachments[cr.attachment];
+            VkImageView_T* rv = views.attachments[rr.attachment];
+            VkImage_T* src = cv->image;
+            VkImage_T* dst = rv->image;
+            if (image_sample_count(src) != 4 &&
+                image_sample_count(src) != 8) {
+                *error = "render pass resolve: colour source is not 4x/8x";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image_sample_count(dst) != 1) {
+                *error = "render pass resolve: resolve target is not 1x";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!rect_is_full_image(src, area) ||
+                !rect_is_full_image(dst, area))
+                all_full = false;
+            srcs.push_back(src);
+            dsts.push_back(dst);
+            src_views.push_back(cv);
+            dst_views.push_back(rv);
+            src_formats.push_back(cv->format);
+            dst_formats.push_back(rv->format);
+        }
+        if (!srcs.empty()) {
+            const uint32_t resolve_mask =
+                rp->multiview ? (sub.view_mask ? sub.view_mask : 1u) : 1u;
+            // The multi-target RTL ROP resolve job carries one width/height
+            // and sample count for all targets; fall back to per-target host
+            // resolve when attachment extents or sample counts differ.
+            bool rtl_full = all_full;
+            const uint32_t rtl_samples = image_sample_count(srcs[0]);
+            const uint32_t rtl_w = srcs[0]->info.extent.width;
+            const uint32_t rtl_h = srcs[0]->info.extent.height;
+            for (size_t i = 0; i < srcs.size() && rtl_full; ++i) {
+                if (image_sample_count(srcs[i]) != rtl_samples ||
+                    srcs[i]->info.extent.width != rtl_w ||
+                    srcs[i]->info.extent.height != rtl_h ||
+                    dsts[i]->info.extent.width != rtl_w ||
+                    dsts[i]->info.extent.height != rtl_h)
+                    rtl_full = false;
+            }
+            if (device->backend->rtl_graphics() && rtl_full) {
+                uint32_t bits = resolve_mask;
+                while (bits) {
+                    const uint32_t v =
+                        static_cast<uint32_t>(__builtin_ctz(bits));
+                    bits &= bits - 1;
+                    std::vector<uint32_t> sl(srcs.size()), dl(dsts.size());
+                    for (size_t i = 0; i < srcs.size(); ++i) {
+                        sl[i] = src_views[i]->base_array_layer +
+                                (rp->multiview ? v : 0u);
+                        dl[i] = dst_views[i]->base_array_layer +
+                                (rp->multiview ? v : 0u);
+                    }
+                    VkResult r = execute_rtl_resolve_color_job(
+                        device, srcs, dsts, rtl_samples, error, &src_formats,
+                        &dst_formats, sl, dl);
+                    if (r != VK_SUCCESS) return r;
+                }
+            } else {
+                uint32_t bits = resolve_mask;
+                while (bits) {
+                    const uint32_t v =
+                        static_cast<uint32_t>(__builtin_ctz(bits));
+                    bits &= bits - 1;
+                    for (size_t i = 0; i < srcs.size(); ++i) {
+                        const uint32_t sl =
+                            src_views[i]->base_array_layer +
+                            (rp->multiview ? v : 0u);
+                        const uint32_t dl =
+                            dst_views[i]->base_array_layer +
+                            (rp->multiview ? v : 0u);
+                        VkResult r = execute_resolve_color_rect(
+                            device, srcs[i], dsts[i], area, error,
+                            src_formats[i], dst_formats[i], sl, dl);
+                        if (r != VK_SUCCESS) return r;
+                    }
+                }
+            }
+        }
+    }
+    if (sub.ds_resolve.enabled) {
+        if (!sub.has_depth) {
+            *error = "render pass depth/stencil resolve: no depth attachment";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t sa = sub.depth.attachment;
+        const uint32_t da = sub.ds_resolve.attachment.attachment;
+        if (sa >= views.attachments.size() || da >= views.attachments.size() ||
+            !views.attachments[sa] || !views.attachments[da] ||
+            !views.attachments[sa]->image || !views.attachments[da]->image) {
+            *error = "render pass depth/stencil resolve: invalid attachment "
+                     "views";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        VkResult r = execute_resolve_depth_stencil(
+            device, views.attachments[sa]->image,
+            views.attachments[da]->image, sub.ds_resolve.depth_mode,
+            sub.ds_resolve.stencil_mode, area, error);
+        if (r != VK_SUCCESS) return r;
+    }
+    return VK_SUCCESS;
+}
 
 namespace {
 // Vulkan queue-family ownership transfer rules: a barrier transfers
@@ -17977,6 +18273,14 @@ bool validate_cmd_protection(const VkCommandBuffer_T* cb, const Cmd& c,
     };
     auto check_views = [&](const FramebufferViewSet& views,
                            const std::string& role) -> bool {
+        if (!views.attachments.empty()) {
+            for (size_t i = 0; i < views.attachments.size(); ++i)
+                if (!check_view(views.attachments[i], true,
+                                role + " attachment " +
+                                    std::to_string(i)))
+                    return false;
+            return true;
+        }
         for (size_t i = 0; i < views.color_views.size(); ++i)
             if (!check_view(views.color_views[i], true,
                             role + " colour attachment " +
@@ -18256,12 +18560,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     VkFramebuffer_T* exec_framebuffer = nullptr;
     FramebufferViewSet exec_fb_views;
     uint32_t exec_subpass = 0;
-    bool exec_render_pass_drew = false;
     bool exec_dynamic_rendering = false;
     VkRect2D exec_render_area{};
     std::vector<VkClearValue> exec_clear_values;
-    std::vector<uint32_t> exec_pending_color_clear;
-    std::vector<uint32_t> exec_pending_depth_clear;
+    std::vector<uint32_t> exec_pending_clear;
     auto run_draw_cmd = [&](const Cmd& dc) -> VkResult {
         const uint64_t start = gpu_start();
         if (dc.indirect) {
@@ -19199,9 +19501,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     sub = &rp->subpasses[exec_subpass];
                     view_mask = sub->view_mask;
                 }
-                const std::vector<VkImageView_T*>& fb_colors =
+                const std::vector<VkImageView_T*>& fb_atts =
                     c.dynamic_rendering ? c.color_views
-                                        : c.fb_views.color_views;
+                                        : c.fb_views.attachments;
                 for (const ClearAttachmentRecord& rec : c.clear_attachments) {
                     const VkClearAttachment& a = rec.attachment;
                     const bool color_aspect =
@@ -19209,27 +19511,33 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     VkImageView_T* target = nullptr;
                     if (color_aspect) {
                         if (c.dynamic_rendering) {
-                            if (a.colorAttachment >= c.color_views.size()) {
+                            if (a.colorAttachment >= fb_atts.size()) {
                                 *error = "vkCmdClearAttachments: invalid "
                                          "dynamic colour attachment";
                                 return VK_ERROR_INITIALIZATION_FAILED;
                             }
-                            target = c.color_views[a.colorAttachment];
+                            target = fb_atts[a.colorAttachment];
                         } else {
-                            if (!sub || a.colorAttachment >= sub->colors.size()) {
+                            if (!sub ||
+                                a.colorAttachment >= sub->colors.size()) {
                                 *error = "vkCmdClearAttachments: invalid "
                                          "subpass colour attachment";
                                 return VK_ERROR_INITIALIZATION_FAILED;
                             }
-                            const uint32_t gi =
-                                sub->colors[a.colorAttachment].attachment;
-                            if (gi >= fb_colors.size()) {
+                            const VkAttachmentReference& ref =
+                                sub->colors[a.colorAttachment];
+                            if (ref.attachment == VK_ATTACHMENT_UNUSED) {
+                                // Valid no-op: the subpass slot maps to
+                                // VK_ATTACHMENT_UNUSED.
+                                continue;
+                            }
+                            if (ref.attachment >= fb_atts.size()) {
                                 *error = "vkCmdClearAttachments: colour "
                                          "attachment is outside the "
                                          "framebuffer";
                                 return VK_ERROR_INITIALIZATION_FAILED;
                             }
-                            target = fb_colors[gi];
+                            target = fb_atts[ref.attachment];
                         }
                         if (!target || !target->image ||
                             !is_color_attachment_format(target->format)) {
@@ -19238,10 +19546,26 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                     } else {
-                        target = c.dynamic_rendering
-                                     ? (c.depth_view ? c.depth_view
-                                                     : c.stencil_view)
-                                     : c.fb_views.depth_view;
+                        if (c.dynamic_rendering) {
+                            target = c.depth_view ? c.depth_view
+                                                  : c.stencil_view;
+                        } else {
+                            if (!sub) {
+                                *error = "vkCmdClearAttachments: missing "
+                                         "active subpass";
+                                return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                            if (!sub->has_depth)
+                                continue;  // valid no-op (UNUSED/no depth)
+                            const uint32_t da = sub->depth.attachment;
+                            if (da >= fb_atts.size()) {
+                                *error = "vkCmdClearAttachments: depth/"
+                                         "stencil attachment is outside the "
+                                         "framebuffer";
+                                return VK_ERROR_INITIALIZATION_FAILED;
+                            }
+                            target = fb_atts[da];
+                        }
                         if (!target || !target->image ||
                             !is_depth_image_format(target->format)) {
                             *error = "vkCmdClearAttachments: invalid depth/"
@@ -19355,161 +19679,99 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         framebuffer_view_set(c.framebuffer);
                     rp_views = &rp_view_fallback;
                 }
-                const std::vector<VkImageView_T*>& fb_colors =
-                    rp_views->color_views;
-                const uint32_t color_count = static_cast<uint32_t>(
-                    c.render_pass->color_formats.size());
-                const bool rp_multiview = c.render_pass->multiview;
+                VkRenderPass_T* rp = c.render_pass;
+                if (rp_views->attachments.size() != rp->attachments.size()) {
+                    *error = "vkCmdBeginRenderPass: framebuffer attachment "
+                             "count does not match the render pass";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
                 exec_clear_values = c.clear_values;
-                if (rp_multiview) {
-                    exec_pending_color_clear.assign(color_count, 0);
-                    for (uint32_t i = 0; i < color_count; ++i)
-                        if (c.render_pass->color_load_ops[i] ==
-                            VK_ATTACHMENT_LOAD_OP_CLEAR)
-                            exec_pending_color_clear[i] =
-                                c.render_pass->all_view_mask;
-                    exec_pending_depth_clear.assign(
-                        1, c.render_pass->has_depth &&
-                                   (c.render_pass->depth_load_op ==
-                                        VK_ATTACHMENT_LOAD_OP_CLEAR ||
-                                    c.render_pass->stencil_load_op ==
-                                        VK_ATTACHMENT_LOAD_OP_CLEAR)
-                               ? c.render_pass->all_view_mask
-                               : 0u);
-                } else {
-                    exec_pending_color_clear.clear();
-                    exec_pending_depth_clear.clear();
-                }
-                for (uint32_t i = 0; i < color_count; ++i) {
-                    VkImage_T* img = i < fb_colors.size() && fb_colors[i]
-                                         ? fb_colors[i]->image
-                                         : nullptr;
-                    if (!img || !is_obj(&img->h, ObjType::Image) ||
-                        !img->bound) {
-                        *error = "vkCmdBeginRenderPass: colour attachment " +
-                                 std::to_string(i) + " image is not bound";
+                exec_pending_clear.assign(rp->attachments.size(), 0);
+                for (uint32_t a = 0; a < rp->attachments.size(); ++a) {
+                    VkImageView_T* view = rp_views->attachments[a];
+                    if (!view || !is_obj(&view->h, ObjType::ImageView) ||
+                        !view->image ||
+                        !is_obj(&view->image->h, ObjType::Image) ||
+                        !view->image->bound) {
+                        *error = "vkCmdBeginRenderPass: attachment " +
+                                 std::to_string(a) +
+                                 " image is not bound";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    VkImageView_T* color_view =
-                        (i < fb_colors.size()) ? fb_colors[i] : nullptr;
-                    if (!rp_multiview &&
-                        c.render_pass->color_load_ops[i] ==
-                            VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                        const VkClearColorValue clear =
-                            i < c.clear_values.size()
-                                ? c.clear_values[i].color
-                                : c.clear_value.color;
-                        const bool full_area =
-                            rect_is_full_image(img, c.render_area);
-                        VkResult r;
-                        const VkFormat clear_fmt =
-                            color_view ? color_view->format
-                                       : VK_FORMAT_UNDEFINED;
-                        if (device->backend->rtl_graphics() && full_area) {
-                            r = execute_rtl_clear_color(
-                                device, img, clear, error, 0, clear_fmt,
-                                color_view);
-                        } else {
-                            r = execute_clear_color_rect(
-                                device, img, clear, c.render_area, error, 0,
-                                clear_fmt, color_view);
+                    view->image->layout =
+                        rp->attachments[a].desc.initialLayout;
+                    const uint32_t roles = rp->attachments[a].roles;
+                    if (roles != 0) {
+                        const bool clear_color =
+                            (roles & (kAttColor | kAttResolve)) != 0 &&
+                            rp->attachments[a].desc.loadOp ==
+                                VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        const bool depth_format =
+                            is_depth_image_format(
+                                rp->attachments[a].desc.format);
+                        const bool clear_ds =
+                            (roles & (kAttDepth | kAttDsResolve)) != 0 &&
+                            depth_format &&
+                            ((format_has_depth_aspect(
+                                  rp->attachments[a].desc.format) &&
+                              rp->attachments[a].desc.loadOp ==
+                                  VK_ATTACHMENT_LOAD_OP_CLEAR) ||
+                             (format_has_stencil_aspect(
+                                  rp->attachments[a].desc.format) &&
+                              rp->attachments[a].desc.stencilLoadOp ==
+                                  VK_ATTACHMENT_LOAD_OP_CLEAR));
+                        if (clear_color || clear_ds)
+                            exec_pending_clear[a] =
+                                rp->multiview ? rp->all_view_mask : 1u;
+                    }
+                }
+                // Load operations for attachments whose first use is subpass
+                // 0 (others execute at vkCmdNextSubpass when first used).
+                VkResult cr = clear_subpass_attachments(
+                    device, rp, *rp_views, 0, exec_clear_values,
+                    c.render_area, exec_pending_clear, error);
+                if (cr != VK_SUCCESS) return cr;
+                // Transition attachment software layouts into the first
+                // subpass reference layouts.
+                {
+                    const VkRenderSubpassDesc& first = rp->subpasses[0];
+                    for (const VkAttachmentReference& ref : first.colors) {
+                        if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
+                        VkImage_T* img =
+                            rp_views->attachments[ref.attachment]->image;
+                        img->layout = ref.layout;
+                    }
+                    if (first.has_resolves)
+                        for (const VkAttachmentReference& ref :
+                             first.resolves) {
+                            if (ref.attachment == VK_ATTACHMENT_UNUSED)
+                                continue;
+                            rp_views->attachments[ref.attachment]
+                                ->image->layout = ref.layout;
                         }
-                        if (r != VK_SUCCESS) return r;
+                    if (first.has_depth) {
+                        const VkAttachmentReference& dref = first.depth;
+                        rp_views->attachments[dref.attachment]
+                            ->image->layout = dref.layout;
                     }
-                    img->layout = c.render_pass->color_initial_layouts[i];
-                }
-                if (c.render_pass->has_resolve &&
-                    rp_views->resolve_views.size() == color_count) {
-                    for (uint32_t i = 0; i < color_count; ++i) {
-                        VkImageView_T* rv = rp_views->resolve_views[i];
-                        if (rv && rv->image &&
-                            i < c.render_pass->resolve_initial_layouts.size())
-                            rv->image->layout =
-                                c.render_pass->resolve_initial_layouts[i];
+                    if (first.ds_resolve.enabled &&
+                        first.ds_resolve.attachment.attachment !=
+                            VK_ATTACHMENT_UNUSED) {
+                        const VkAttachmentReference& dref =
+                            first.ds_resolve.attachment;
+                        rp_views->attachments[dref.attachment]
+                            ->image->layout = dref.layout;
                     }
-                }
-                if (c.render_pass->has_ds_resolve &&
-                    rp_views->ds_resolve_view &&
-                    rp_views->ds_resolve_view->image) {
-                    rp_views->ds_resolve_view->image->layout =
-                        c.render_pass->ds_resolve_initial_layout;
-                }
-                if (c.render_pass->has_depth) {
-                    VkImage_T* depth_img =
-                        rp_views->depth_view
-                            ? rp_views->depth_view->image
-                            : nullptr;
-                    if (!depth_img || !is_obj(&depth_img->h, ObjType::Image) ||
-                        !depth_img->bound) {
-                        *error = "vkCmdBeginRenderPass: depth attachment "
-                                 "image is not bound";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const VkFormat dview_fmt =
-                        rp_views->depth_view ? rp_views->depth_view->format
-                                             : depth_img->info.format;
-                    const bool clear_depth =
-                        format_has_depth_aspect(dview_fmt) &&
-                        c.render_pass->depth_load_op ==
-                            VK_ATTACHMENT_LOAD_OP_CLEAR;
-                    const bool clear_stencil =
-                        format_has_stencil_aspect(dview_fmt) &&
-                        c.render_pass->stencil_load_op ==
-                            VK_ATTACHMENT_LOAD_OP_CLEAR;
-                    if (!rp_multiview && (clear_depth || clear_stencil)) {
-                        const float depth =
-                            c.depth_clear.depthStencil.depth;
-                        const uint8_t stencil = static_cast<uint8_t>(
-                            c.depth_clear.depthStencil.stencil);
-                        const bool full_area =
-                            rect_is_full_image(depth_img, c.render_area);
-                        VkResult r;
-                        if (device->backend->rtl_graphics() && full_area) {
-                            r = execute_rtl_clear_depth(
-                                device, depth_img, depth, stencil, clear_depth,
-                                clear_stencil, error, 0, dview_fmt,
-                                rp_views->depth_view);
-                        } else {
-                            r = execute_clear_depth_rect(
-                                device, depth_img, depth, stencil, clear_depth,
-                                clear_stencil, c.render_area, error, 0,
-                                dview_fmt, rp_views->depth_view);
-                        }
-                        if (r != VK_SUCCESS) return r;
-                    }
-                    depth_img->layout = c.render_pass->depth_initial_layout;
-                }
-                for (const VkExtraInputAttachment& extra :
-                     c.render_pass->extra_inputs) {
-                    VkImageView_T* iv =
-                        framebuffer_attachment_view(*rp_views, extra.index);
-                    if (iv && iv->image && is_obj(&iv->image->h, ObjType::Image))
-                        iv->image->layout = extra.initial_layout;
-                }
-                if (!c.render_pass->subpasses.empty()) {
-                    for (const VkAttachmentReference& ref :
-                         c.render_pass->subpasses[0].inputs) {
-                        VkImageView_T* iv =
-                            framebuffer_attachment_view(*rp_views,
-                                                        ref.attachment);
-                        if (iv && iv->image &&
-                            is_obj(&iv->image->h, ObjType::Image))
-                            iv->image->layout = ref.layout;
+                    for (const VkAttachmentReference& ref : first.inputs) {
+                        if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
+                        rp_views->attachments[ref.attachment]
+                            ->image->layout = ref.layout;
                     }
                 }
-                if (rp_multiview) {
-                    VkResult cr = clear_multiview_subpass_attachments(
-                        device, c.render_pass, *rp_views, 0,
-                        exec_clear_values, c.render_area,
-                        exec_pending_color_clear, exec_pending_depth_clear,
-                        error);
-                    if (cr != VK_SUCCESS) return cr;
-                }
-                exec_render_pass = c.render_pass;
+                exec_render_pass = rp;
                 exec_framebuffer = c.framebuffer;
                 exec_fb_views = *rp_views;
                 exec_subpass = 0;
-                exec_render_pass_drew = false;
                 exec_render_area = c.render_area;
                 break;
             }
@@ -19528,36 +19790,50 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 // Synchronous backends are already coherent between stages;
                 // issue a real host fence so the subpass dependency has
-                // observable barrier semantics.  Input attachments expose
-                // their subpass SHADER_READ_ONLY_OPTIMAL layout state.
+                // observable barrier semantics.
                 const uint64_t start = gpu_start();
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                const std::vector<VkImageView_T*>& fb_colors =
-                    exec_fb_views.color_views;
+                VkResult rr = resolve_subpass_attachments(
+                    device, exec_render_pass, exec_fb_views, exec_subpass,
+                    exec_render_area, error);
+                if (rr != VK_SUCCESS) return rr;
                 const VkRenderSubpassDesc& next =
                     exec_render_pass->subpasses[c.next_subpass];
-                for (const VkAttachmentReference& ref : next.inputs) {
-                    VkImageView_T* iv =
-                        framebuffer_attachment_view(exec_fb_views,
-                                                    ref.attachment);
-                    if (iv && iv->image) iv->image->layout = ref.layout;
-                }
                 for (const VkAttachmentReference& ref : next.colors) {
-                    VkImageView_T* cv =
-                        framebuffer_attachment_view(exec_fb_views,
-                                                    ref.attachment);
-                    if (cv && cv->image) cv->image->layout = ref.layout;
+                    if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
+                    exec_fb_views.attachments[ref.attachment]
+                        ->image->layout = ref.layout;
                 }
-                (void)fb_colors;
+                if (next.has_resolves)
+                    for (const VkAttachmentReference& ref : next.resolves) {
+                        if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
+                        exec_fb_views.attachments[ref.attachment]
+                            ->image->layout = ref.layout;
+                    }
+                if (next.has_depth) {
+                    const VkAttachmentReference& dref = next.depth;
+                    exec_fb_views.attachments[dref.attachment]
+                        ->image->layout = dref.layout;
+                }
+                if (next.ds_resolve.enabled &&
+                    next.ds_resolve.attachment.attachment !=
+                        VK_ATTACHMENT_UNUSED) {
+                    const VkAttachmentReference& dref =
+                        next.ds_resolve.attachment;
+                    exec_fb_views.attachments[dref.attachment]
+                        ->image->layout = dref.layout;
+                }
+                for (const VkAttachmentReference& ref : next.inputs) {
+                    if (ref.attachment == VK_ATTACHMENT_UNUSED) continue;
+                    exec_fb_views.attachments[ref.attachment]
+                        ->image->layout = ref.layout;
+                }
                 exec_subpass = c.next_subpass;
-                if (exec_render_pass->multiview) {
-                    VkResult cr = clear_multiview_subpass_attachments(
-                        device, exec_render_pass, exec_fb_views,
-                        exec_subpass, exec_clear_values, exec_render_area,
-                        exec_pending_color_clear, exec_pending_depth_clear,
-                        error);
-                    if (cr != VK_SUCCESS) return cr;
-                }
+                VkResult cr = clear_subpass_attachments(
+                    device, exec_render_pass, exec_fb_views, exec_subpass,
+                    exec_clear_values, exec_render_area, exec_pending_clear,
+                    error);
+                if (cr != VK_SUCCESS) return cr;
                 gpu_event("NextSubpass", start,
                           aurora::trace::Args().num("subpass",
                                                     exec_subpass));
@@ -19572,214 +19848,22 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             framebuffer_view_set(c.framebuffer);
                     end_views = &end_view_fallback;
                 }
-                if (c.framebuffer && c.render_pass &&
-                    c.render_pass->has_resolve) {
-                    const std::vector<VkImageView_T*>& fb_colors =
-                        end_views->color_views;
-                    const VkRenderSubpassDesc& last =
-                        c.render_pass->subpasses.back();
-                    const uint32_t resolve_count = static_cast<uint32_t>(
-                        c.render_pass->resolve_formats.size());
-                    const uint32_t color_count = static_cast<uint32_t>(
-                        c.render_pass->color_formats.size());
-                    if (resolve_count != color_count ||
-                        end_views->resolve_views.size() != resolve_count ||
-                        fb_colors.size() < resolve_count ||
-                        last.resolves.size() != last.colors.size()) {
-                        *error = "vkCmdEndRenderPass: invalid resolve "
-                                 "attachments";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    const uint32_t resolve_mask =
-                        c.render_pass->multiview
-                            ? (last.view_mask ? last.view_mask : 1u)
-                            : 1u;
-                    for (size_t i = 0; i < last.colors.size(); ++i) {
-                        if (i >= last.resolves.size() ||
-                            last.resolves[i].attachment ==
-                                VK_ATTACHMENT_UNUSED)
-                            continue;  // P2 partial resolve slot
-                        const uint32_t j = last.colors[i].attachment;
-                        if (j >= resolve_count || j >= fb_colors.size()) {
-                            *error = "vkCmdEndRenderPass: invalid resolve "
-                                     "attachment mapping";
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        VkImageView_T* cv = fb_colors[j];
-                        VkImageView_T* rv = end_views->resolve_views[j];
-                        VkImage_T* color_img = cv ? cv->image : nullptr;
-                        VkImage_T* resolve_img = rv ? rv->image : nullptr;
-                        if (!color_img ||
-                            !is_obj(&color_img->h, ObjType::Image) ||
-                            !resolve_img ||
-                            !is_obj(&resolve_img->h, ObjType::Image)) {
-                            *error = "vkCmdEndRenderPass: invalid resolve "
-                                     "attachment " +
-                                     std::to_string(j);
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        const bool full_area =
-                            rect_is_full_image(color_img, exec_render_area);
-                        if (!device->backend->rtl_graphics() || !full_area) {
-                            uint32_t bits = resolve_mask;
-                            while (bits) {
-                                const uint32_t v =
-                                    static_cast<uint32_t>(
-                                        __builtin_ctz(bits));
-                                bits &= bits - 1;
-                                const uint32_t sl =
-                                    cv->base_array_layer +
-                                    (c.render_pass->multiview ? v : 0u);
-                                const uint32_t dl =
-                                    rv->base_array_layer +
-                                    (c.render_pass->multiview ? v : 0u);
-                                VkResult r = execute_resolve_color_rect(
-                                    device, color_img, resolve_img,
-                                    exec_render_area, error,
-                                    cv ? cv->format : VK_FORMAT_UNDEFINED,
-                                    rv ? rv->format : VK_FORMAT_UNDEFINED,
-                                    sl, dl);
-                                if (r != VK_SUCCESS) return r;
-                            }
-                        }
-                        resolve_img->layout =
-                            c.render_pass->resolve_final_layouts[j];
-                    }
-                }
-                bool partial_rp_resolve = false;
-                if (c.render_pass && c.render_pass->has_resolve) {
-                    const VkRenderSubpassDesc& last_sub =
-                        c.render_pass->subpasses.back();
-                    if (last_sub.resolves.size() != last_sub.colors.size())
-                        partial_rp_resolve = true;
-                    for (const VkAttachmentReference& rr : last_sub.resolves)
-                        if (rr.attachment == VK_ATTACHMENT_UNUSED)
-                            partial_rp_resolve = true;
-                }
-                if (device->backend->rtl_graphics() && c.framebuffer &&
-                    c.render_pass && c.render_pass->has_resolve &&
-                    (!(c.render_pass_drew || exec_render_pass_drew) ||
-                     partial_rp_resolve) &&
-                    rect_is_full_image(
-                        end_views->color_views.empty()
-                            ? nullptr
-                            : (end_views->color_views[0]
-                                   ? end_views->color_views[0]->image
-                                   : nullptr),
-                        exec_render_area)) {
-                    const std::vector<VkImageView_T*>& fb_colors =
-                        end_views->color_views;
-                    const VkRenderSubpassDesc& last =
-                        c.render_pass->subpasses.back();
-                    const uint32_t rc = static_cast<uint32_t>(
-                        c.render_pass->resolve_formats.size());
-                    if ((rc != 0 && rc != fb_colors.size()) ||
-                        end_views->resolve_views.size() != rc ||
-                        last.resolves.size() != last.colors.size()) {
-                        *error = "vkCmdEndRenderPass: invalid resolve "
-                                 "attachments";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    std::vector<VkImage_T*> srcs, dsts;
-                    std::vector<VkFormat> src_formats, dst_formats;
-                    std::vector<uint32_t> src_base, dst_base;
-                    for (size_t i = 0; i < last.colors.size(); ++i) {
-                        if (last.resolves[i].attachment ==
-                            VK_ATTACHMENT_UNUSED)
-                            continue;
-                        const uint32_t j = last.colors[i].attachment;
-                        if (j >= rc || !fb_colors[j] || !fb_colors[j]->image ||
-                            !end_views->resolve_views[j] ||
-                            !end_views->resolve_views[j]->image) {
-                            *error = "vkCmdEndRenderPass: invalid resolve "
-                                     "attachment " + std::to_string(j);
-                            return VK_ERROR_INITIALIZATION_FAILED;
-                        }
-                        srcs.push_back(fb_colors[j]->image);
-                        dsts.push_back(
-                            end_views->resolve_views[j]->image);
-                        src_formats.push_back(fb_colors[j]->format);
-                        dst_formats.push_back(
-                            end_views->resolve_views[j]->format);
-                        src_base.push_back(fb_colors[j]->base_array_layer);
-                        dst_base.push_back(
-                            end_views->resolve_views[j]->base_array_layer);
-                    }
-                    if (!srcs.empty()) {
-                        const uint32_t msaa_samples =
-                            image_sample_count(srcs[0]);
-                        const uint32_t rmask =
-                            c.render_pass->multiview
-                                ? (last.view_mask ? last.view_mask : 1u)
-                                : 1u;
-                        uint32_t bits = rmask;
-                        while (bits) {
-                            const uint32_t v =
-                                static_cast<uint32_t>(__builtin_ctz(bits));
-                            bits &= bits - 1;
-                            std::vector<uint32_t> sl(srcs.size()), dl(dsts.size());
-                            for (size_t k = 0; k < srcs.size(); ++k) {
-                                sl[k] = src_base[k] +
-                                        (c.render_pass->multiview ? v : 0u);
-                                dl[k] = dst_base[k] +
-                                        (c.render_pass->multiview ? v : 0u);
-                            }
-                            VkResult r = execute_rtl_resolve_color_job(
-                                device, srcs, dsts, msaa_samples, error,
-                                &src_formats, &dst_formats, sl, dl);
-                            if (r != VK_SUCCESS) return r;
-                        }
-                    }
-                }
-                if (c.framebuffer && c.render_pass &&
-                    c.render_pass->has_ds_resolve) {
-                    VkImageView_T* dsrc = end_views->depth_view;
-                    VkImageView_T* ddst = end_views->ds_resolve_view;
-                    if (!dsrc || !dsrc->image || !ddst || !ddst->image ||
-                        !is_obj(&dsrc->image->h, ObjType::Image) ||
-                        !is_obj(&ddst->image->h, ObjType::Image)) {
-                        *error = "vkCmdEndRenderPass: invalid depth/stencil "
-                                 "resolve attachment";
-                        return VK_ERROR_INITIALIZATION_FAILED;
-                    }
-                    VkResult r = execute_resolve_depth_stencil(
-                        device, dsrc->image, ddst->image,
-                        c.render_pass->depth_resolve_mode,
-                        c.render_pass->stencil_resolve_mode,
+                if (c.framebuffer && c.render_pass) {
+                    VkRenderPass_T* rp = c.render_pass;
+                    const uint32_t last_subpass = static_cast<uint32_t>(
+                        rp->subpasses.size() - 1);
+                    VkResult rr = resolve_subpass_attachments(
+                        device, rp, *end_views, last_subpass,
                         exec_render_area, error);
-                    if (r != VK_SUCCESS) return r;
-                    ddst->image->layout =
-                        c.render_pass->ds_resolve_final_layout;
-                }
-                if (c.framebuffer && c.render_pass) {
-                    const std::vector<VkImageView_T*>& fb_colors =
-                        end_views->color_views;
-                    for (size_t i = 0; i < fb_colors.size() &&
-                                       i < c.render_pass->color_final_layouts
-                                               .size();
-                         ++i) {
-                        VkImage_T* img =
-                            fb_colors[i] ? fb_colors[i]->image : nullptr;
-                        if (img && is_obj(&img->h, ObjType::Image))
-                            img->layout =
-                                c.render_pass->color_final_layouts[i];
-                    }
-                }
-                if (c.framebuffer && end_views->depth_view &&
-                    end_views->depth_view->image && c.render_pass) {
-                    VkImage_T* dimg = end_views->depth_view->image;
-                    if (is_obj(&dimg->h, ObjType::Image))
-                        dimg->layout = c.render_pass->depth_final_layout;
-                }
-                if (c.framebuffer && c.render_pass) {
-                    for (const VkExtraInputAttachment& extra :
-                         c.render_pass->extra_inputs) {
-                        VkImageView_T* iv =
-                            framebuffer_attachment_view(*end_views,
-                                                        extra.index);
-                        if (iv && iv->image &&
-                            is_obj(&iv->image->h, ObjType::Image))
-                            iv->image->layout = extra.final_layout;
+                    if (rr != VK_SUCCESS) return rr;
+                    for (uint32_t a = 0; a < rp->attachments.size() &&
+                                         a < end_views->attachments.size();
+                         ++a) {
+                        VkImageView_T* v = end_views->attachments[a];
+                        if (v && v->image &&
+                            is_obj(&v->image->h, ObjType::Image))
+                            v->image->layout =
+                                rp->attachments[a].desc.finalLayout;
                     }
                 }
                 // G6.9g.4: VK_SUBPASS_EXTERNAL destination dependencies order
@@ -19798,11 +19882,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 exec_framebuffer = nullptr;
                 exec_fb_views = FramebufferViewSet{};
                 exec_subpass = 0;
-                exec_render_pass_drew = false;
                 exec_render_area = VkRect2D{};
                 exec_clear_values.clear();
-                exec_pending_color_clear.clear();
-                exec_pending_depth_clear.clear();
+                exec_pending_clear.clear();
                 break;
             }
             case Cmd::Kind::BeginRendering: {
@@ -20203,7 +20285,6 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 if (cond_skip) break;
                 VkResult r = run_draw_cmd(c);
                 if (r != VK_SUCCESS) return r;
-                if (c.render_pass) exec_render_pass_drew = true;
                 break;
             }
             case Cmd::Kind::ExecuteCommands: {
@@ -20684,7 +20765,6 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         VkResult r = run_draw_cmd(eff);
                         if (r != VK_SUCCESS) return r;
-                        exec_render_pass_drew = true;
                     }
                 }
                 break;
@@ -21254,47 +21334,48 @@ static VkResult query_image_format_properties_impl(
         }
     }
     out.maxArrayLayers =
-        cube_flags ? 60u
-                   : (array_capable ? kMaxImageArrayLayers : 1u);
-    // 4x/8x images exist only as render-pass attachments: transfer/copy and
-    // sampling paths are single-sample.
-    const bool attachment_only =
-        usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ||
-        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    // Fixed-pattern 4x/8x attachments are advertised for optimal tiling only;
-    // linear tiling reports 1x.  Depth/stencil MSAA is implemented for the
-    // D32_SFLOAT / D24_UNORM_S8_UINT / D32_SFLOAT_S8_UINT depth-attachment
-    // pair only; D16_UNORM, X8_D24_UNORM_PACK32 and S8_UINT are 1x-only, as
-    // are narrow colour attachments.  RGBA32F supports 4x MSAA on colour
-    // attachment images.
+        cube_flags ? 60u : (array_capable ? kMaxImageArrayLayers : 1u);
+    const VkImageUsageFlags msaa_color_allowed =
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+    const VkImageUsageFlags msaa_depth_allowed =
+        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     const auto* depth_info = aurora::depthfmt::info(format);
-    const bool depth_msaa_format =
-        depth_info && depth_info->supports_msaa;
-    const bool depth_optimal_msaa =
+    const bool depth_msaa_format = depth_info && depth_info->supports_msaa;
+    const bool depth_msaa_usage =
         depth_format && depth_msaa_format &&
-        tiling == VK_IMAGE_TILING_OPTIMAL &&
-        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (depth_format) {
+        usage != 0 &&
+        (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0 &&
+        (usage & ~msaa_depth_allowed) == 0;
+    const bool color_msaa_usage =
+        !depth_format && is_color_attachment_format(format) &&
+        !is_narrow_color_attachment_format(format) &&
+        !is_rgba32f_image_format(format) &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        (usage & ~msaa_color_allowed) == 0;
+    if (tiling != VK_IMAGE_TILING_OPTIMAL) {
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    } else if (depth_format) {
+        out.sampleCounts = depth_msaa_usage
+                               ? (VK_SAMPLE_COUNT_1_BIT |
+                                  VK_SAMPLE_COUNT_4_BIT |
+                                  VK_SAMPLE_COUNT_8_BIT)
+                               : VK_SAMPLE_COUNT_1_BIT;
+    } else if (is_rgba32f_image_format(format)) {
         out.sampleCounts =
-            depth_optimal_msaa
-                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
-                   VK_SAMPLE_COUNT_8_BIT)
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
                 : VK_SAMPLE_COUNT_1_BIT;
     } else {
-        out.sampleCounts =
-            (tiling != VK_IMAGE_TILING_OPTIMAL ||
-             is_narrow_color_attachment_format(format))
-                ? VK_SAMPLE_COUNT_1_BIT
-                : (is_rgba32f_image_format(format)
-                       ? (rgba32f_msaa_array
-                              ? (VK_SAMPLE_COUNT_1_BIT |
-                                 VK_SAMPLE_COUNT_4_BIT)
-                              : VK_SAMPLE_COUNT_1_BIT)
-                       : (attachment_only
-                              ? (VK_SAMPLE_COUNT_1_BIT |
-                                 VK_SAMPLE_COUNT_4_BIT |
-                                 VK_SAMPLE_COUNT_8_BIT)
-                              : VK_SAMPLE_COUNT_1_BIT));
+        out.sampleCounts = color_msaa_usage
+                               ? (VK_SAMPLE_COUNT_1_BIT |
+                                  VK_SAMPLE_COUNT_4_BIT |
+                                  VK_SAMPLE_COUNT_8_BIT)
+                               : VK_SAMPLE_COUNT_1_BIT;
     }
     out.maxResourceSize = kMaxImageResourceSize;
     *pImageFormatProperties = out;
@@ -27393,7 +27474,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             !is_narrow_color_attachment_format(pCreateInfo->format);
         const bool msaa_depth =
             pCreateInfo->format == VK_FORMAT_D32_SFLOAT ||
-            is_stencil_image_format(pCreateInfo->format);
+            pCreateInfo->format == VK_FORMAT_D24_UNORM_S8_UINT ||
+            pCreateInfo->format == VK_FORMAT_D32_SFLOAT_S8_UINT;
         if (!msaa_color && !msaa_depth) {
             ICD_ERROR("vkCreateImage: multisample MSAA is implemented only "
                       "for RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16 colour and "
@@ -27403,21 +27485,25 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         const bool depth_msaa = is_depth_image_format(pCreateInfo->format);
-        const VkImageUsageFlags attachment_usage =
-            depth_msaa ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                       : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        // Colour MSAA images support the Vulkan resolve/attachment usage
-        // set: COLOR_ATTACHMENT plus TRANSFER_SRC/DST for vkCmdResolveImage
-        // and INPUT_ATTACHMENT for the bounded multisampled input path.
-        // Depth/stencil MSAA stays attachment-only.
+        // Colour MSAA images support COLOR_ATTACHMENT plus TRANSFER_SRC/DST
+        // and INPUT_ATTACHMENT (resolve/copy/input setup usage).
+        // Depth/stencil MSAA accepts DEPTH_STENCIL_ATTACHMENT plus
+        // TRANSFER_SRC/DST setup usage used by VK_KHR_depth_stencil_resolve.
         const VkImageUsageFlags msaa_color_allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        const VkImageUsageFlags msaa_depth_allowed =
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         const bool msaa_bad =
             depth_msaa
-                ? pCreateInfo->usage != attachment_usage
+                ? (pCreateInfo->usage == 0 ||
+                   (pCreateInfo->usage &
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 ||
+                   (pCreateInfo->usage & ~msaa_depth_allowed) != 0)
                 : (pCreateInfo->usage == 0 ||
                    (pCreateInfo->usage & ~msaa_color_allowed) != 0);
         if (msaa_bad) {
@@ -28202,34 +28288,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
 
 static VkResult create_render_pass_impl(
     VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
-    const VkSubpassDescriptionDepthStencilResolve* ds_resolve_from_rp2,
+    const std::vector<const VkSubpassDescriptionDepthStencilResolve*>&
+        subpass_ds_resolves,
     const std::vector<uint32_t>& subpass_view_masks,
     const std::vector<int32_t>& subpass_view_offsets,
-    VkRenderPass* pRenderPass,
-    const VkRenderPassInputAttachmentAspectCreateInfo* input_aspect_refs =
-        nullptr) {
+    bool view_local_without_multiview, VkRenderPass* pRenderPass,
+    const VkRenderPassInputAttachmentAspectCreateInfo* input_aspect_refs) {
     if (!valid_device(device) || !pCreateInfo || !pRenderPass)
         return VK_ERROR_INITIALIZATION_FAILED;
-    const bool separate_ds =
-        reinterpret_cast<VkDevice_T*>(device)->separate_depth_stencil_layouts;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    const bool separate_ds = dev->separate_depth_stencil_layouts;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO) {
         ICD_ERROR("vkCreateRenderPass: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->attachmentCount > 10) {
-        ICD_ERROR("vkCreateRenderPass: 0..4 colour attachments, an optional "
-                  "depth/stencil attachment, up to four per-attachment 1x "
-                  "colour resolve attachments and an optional depth/stencil "
-                  "resolve attachment are supported (got %u)",
-                  pCreateInfo->attachmentCount);
+    const uint32_t attachment_count = pCreateInfo->attachmentCount;
+    const uint32_t subpass_count = pCreateInfo->subpassCount;
+    if (attachment_count > 64) {
+        ICD_ERROR("vkCreateRenderPass: at most 64 attachments are supported "
+                  "(got %u)", attachment_count);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->subpassCount < 1 || pCreateInfo->subpassCount > 16) {
+    if (subpass_count < 1 || subpass_count > 16) {
         ICD_ERROR("vkCreateRenderPass: 1..16 subpasses are supported (got %u)",
-                  pCreateInfo->subpassCount);
+                  subpass_count);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if ((pCreateInfo->attachmentCount > 0 && !pCreateInfo->pAttachments) ||
+    if ((attachment_count > 0 && !pCreateInfo->pAttachments) ||
         !pCreateInfo->pSubpasses)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->dependencyCount > 0 && !pCreateInfo->pDependencies) {
@@ -28237,10 +28322,9 @@ static VkResult create_render_pass_impl(
                   "%u", pCreateInfo->dependencyCount);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    const uint32_t subpass_count = pCreateInfo->subpassCount;
-    if (subpass_view_masks.size() != subpass_count) {
-        ICD_ERROR("vkCreateRenderPass: internal multiview mask count "
-                  "mismatch");
+    if (subpass_view_masks.size() != subpass_count ||
+        subpass_ds_resolves.size() != subpass_count) {
+        ICD_ERROR("vkCreateRenderPass: internal subpass metadata mismatch");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     // Vulkan 1.1 multiview is all-or-nothing across subpasses: either every
@@ -28267,24 +28351,40 @@ static VkResult create_render_pass_impl(
                   "subpass view mask must be non-zero or all zero");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (any_view_mask) {
-        VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
-        if (!dev->multiview) {
-            ICD_ERROR("vkCreateRenderPass: non-zero subpass view masks "
-                      "require the multiview feature to be enabled at device "
-                      "creation");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+    if (any_view_mask && !dev->multiview) {
+        ICD_ERROR("vkCreateRenderPass: non-zero subpass view masks require "
+                  "the multiview feature to be enabled at device creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    // Validate the basic shape of every subpass and determine the canonical
-    // colour attachment count (highest referenced colour index + 1).
-    uint32_t color_count = 0;
+
+    std::vector<VkRenderPassAttachment> attachments(attachment_count);
+    for (uint32_t i = 0; i < attachment_count; ++i)
+        attachments[i].desc = pCreateInfo->pAttachments[i];
+
+    std::vector<VkRenderSubpassDesc> subpasses(subpass_count);
+    auto mark_use = [&](uint32_t s, uint32_t a, uint32_t role) {
+        attachments[a].roles |= role;
+        if (attachments[a].first_use == UINT32_MAX)
+            attachments[a].first_use = s;
+        attachments[a].last_use = s;
+    };
+
+    // ------------------------------------------------------------------
+    // Parse every subpass reference list and classify attachment roles.
+    // ------------------------------------------------------------------
     for (uint32_t s = 0; s < subpass_count; ++s) {
         const VkSubpassDescription& sp = pCreateInfo->pSubpasses[s];
+        VkRenderSubpassDesc& sub = subpasses[s];
+        sub.view_mask = subpass_view_masks[s];
         if (sp.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
             ICD_ERROR("vkCreateRenderPass: subpass %u is not a graphics "
                       "subpass", s);
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (sp.flags != 0) {
+            ICD_ERROR("vkCreateRenderPass: subpass %u flags 0x%x are not "
+                      "supported", s, static_cast<unsigned>(sp.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (sp.colorAttachmentCount > 4 ||
             (sp.colorAttachmentCount > 0 && !sp.pColorAttachments)) {
@@ -28293,746 +28393,269 @@ static VkResult create_render_pass_impl(
                       sp.colorAttachmentCount);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        sub.declared_color_count = sp.colorAttachmentCount;
+        sub.colors.resize(sp.colorAttachmentCount);
         for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i) {
-            const VkAttachmentReference& r = sp.pColorAttachments[i];
-            if (r.attachment == VK_ATTACHMENT_UNUSED) continue;
-            if (r.attachment >= 16) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u colour reference %u "
-                          "attachment %u is out of range", s, i,
-                          r.attachment);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
+            const VkAttachmentReference r = sp.pColorAttachments[i];
+            if (r.attachment != VK_ATTACHMENT_UNUSED) {
+                if (r.attachment >= attachment_count) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u colour "
+                              "reference %u attachment %u is out of range "
+                              "(attachmentCount %u)", s, i, r.attachment,
+                              attachment_count);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (r.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                    r.layout != VK_IMAGE_LAYOUT_GENERAL) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u colour "
+                              "reference %u must use COLOR_ATTACHMENT_OPTIMAL "
+                              "or GENERAL layout (got %d)", s, i,
+                              static_cast<int>(r.layout));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                for (uint32_t j = 0; j < i; ++j)
+                    if (sub.colors[j].attachment == r.attachment) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                                  "colour attachment %u more than once", s,
+                                  r.attachment);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                mark_use(s, r.attachment, kAttColor);
             }
-            color_count = std::max(color_count, r.attachment + 1);
+            sub.colors[i] = r;
         }
-        if (s + 1 < subpass_count && sp.pResolveAttachments) {
-            ICD_ERROR("vkCreateRenderPass: resolve attachments are only "
-                      "supported on the last subpass (subpass %u)", s);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (sp.pResolveAttachments) {
+            sub.has_resolves = true;
+            sub.resolves.resize(sp.colorAttachmentCount);
+            for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i) {
+                const VkAttachmentReference rr = sp.pResolveAttachments[i];
+                if (rr.attachment == VK_ATTACHMENT_UNUSED) {
+                    sub.resolves[i] = rr;
+                    continue;
+                }
+                if (sub.colors[i].attachment == VK_ATTACHMENT_UNUSED) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "reference %u targets attachment %u but its "
+                              "colour reference is VK_ATTACHMENT_UNUSED", s,
+                              i, rr.attachment);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (rr.attachment >= attachment_count) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "reference %u attachment %u is out of range "
+                              "(attachmentCount %u)", s, i, rr.attachment,
+                              attachment_count);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (rr.layout !=
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+                    rr.layout != VK_IMAGE_LAYOUT_GENERAL) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "reference %u must use COLOR_ATTACHMENT_OPTIMAL "
+                              "or GENERAL layout (got %d)", s, i,
+                              static_cast<int>(rr.layout));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (rr.attachment == sub.colors[i].attachment) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "reference %u aliases its colour attachment %u",
+                              s, i, rr.attachment);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                for (uint32_t j = 0; j < i; ++j)
+                    if (sub.resolves[j].attachment == rr.attachment &&
+                        rr.attachment != VK_ATTACHMENT_UNUSED) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                                  "attachment %u is listed more than once",
+                                  s, rr.attachment);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                mark_use(s, rr.attachment, kAttResolve);
+                sub.resolves[i] = rr;
+            }
         }
         if (sp.inputAttachmentCount > 4 ||
             (sp.inputAttachmentCount > 0 && !sp.pInputAttachments) ||
             (sp.preserveAttachmentCount > 0 && !sp.pPreserveAttachments)) {
             ICD_ERROR("vkCreateRenderPass: subpass %u has malformed input/"
                       "preserve attachment arrays (inputs=%u, preserve=%u)",
-                      s, sp.inputAttachmentCount, sp.preserveAttachmentCount);
+                      s, sp.inputAttachmentCount,
+                      sp.preserveAttachmentCount);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-    }
-    if (color_count > 4) {
-        ICD_ERROR("vkCreateRenderPass: 0..4 colour attachments are supported "
-                  "(got %u)", color_count);
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    const VkSubpassDescription& last_sp =
-        pCreateInfo->pSubpasses[subpass_count - 1];
-    const bool has_resolve = last_sp.pResolveAttachments != nullptr;
-    if (has_resolve && color_count == 0) {
-        ICD_ERROR("vkCreateRenderPass: resolve attachments require colour "
-                  "attachments");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    const VkSubpassDescriptionDepthStencilResolve* ds_resolve =
-        ds_resolve_from_rp2;
-    if (ds_resolve && !ds_resolve->pDepthStencilResolveAttachment) {
-        ICD_ERROR("vkCreateRenderPass: VkSubpassDescriptionDepthStencilResolve "
-                  "has a null pDepthStencilResolveAttachment");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    const bool has_ds_resolve = ds_resolve != nullptr;
-    // Canonical attachment order: colour 0..C-1, then an optional depth
-    // attachment at index C, then optional per-colour 1x resolve attachments,
-    // then the optional depth/stencil resolve attachment.
-    const uint32_t depth_index = color_count;
-    const bool has_depth =
-        pCreateInfo->attachmentCount > color_count &&
-        is_depth_image_format(pCreateInfo->pAttachments[color_count].format);
-    const uint32_t canonical_attachments =
-        color_count + (has_depth ? 1u : 0u) +
-        (has_resolve ? color_count : 0u) + (has_ds_resolve ? 1u : 0u);
-    // Attachments beyond the canonical colour/depth/resolve list are legal
-    // input-only attachments (Vulkan permits attachments referenced only by
-    // pInputAttachments, loaded from pre-initialised image contents).
-    std::vector<uint32_t> extra_input_indices;
-    for (uint32_t i = canonical_attachments;
-         i < pCreateInfo->attachmentCount; ++i) {
-        bool used_as_input = false;
-        for (uint32_t s = 0; s < subpass_count; ++s) {
-            const VkSubpassDescription& sp = pCreateInfo->pSubpasses[s];
-            for (uint32_t k = 0; k < sp.inputAttachmentCount; ++k) {
-                if (sp.pInputAttachments &&
-                    sp.pInputAttachments[k].attachment == i)
-                    used_as_input = true;
-            }
-        }
-        if (!used_as_input) {
-            ICD_ERROR("vkCreateRenderPass: attachment %u is beyond the "
-                      "colour/depth/resolve attachments and is not an input "
-                      "attachment", i);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        extra_input_indices.push_back(i);
-    }
-    if (pCreateInfo->attachmentCount < canonical_attachments) {
-        ICD_ERROR("vkCreateRenderPass: %u attachment(s) are present but the "
-                  "subpasses resolve to %u (colour%s%s%s)",
-                  pCreateInfo->attachmentCount, canonical_attachments,
-                  has_depth ? " + depth" : "",
-                  has_resolve ? " + resolve" : "",
-                  has_ds_resolve ? " + depth/stencil resolve" : "");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    std::vector<VkExtraInputAttachment> extra_inputs;
-    for (uint32_t index : extra_input_indices) {
-        const VkAttachmentDescription& ea =
-            pCreateInfo->pAttachments[index];
-        if (!is_color_attachment_format(ea.format) || ea.flags != 0 ||
-            ea.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateRenderPass: input attachment %u format %d / "
-                      "samples %d / flags 0x%x is not a supported 1x colour "
-                      "input attachment", index, static_cast<int>(ea.format),
-                      static_cast<int>(ea.samples),
-                      static_cast<unsigned>(ea.flags));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (ea.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            ea.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: input-only attachment %u must not "
-                      "use loadOp %d (VUID-VkSubpassDescription-"
-                      "loadOp-00846)", index, static_cast<int>(ea.loadOp));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (ea.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            ea.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on input "
-                      "attachment %u", static_cast<int>(ea.storeOp), index);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!is_supported_color_layout(ea.initialLayout) ||
-            !is_supported_color_layout(ea.finalLayout)) {
-            ICD_ERROR("vkCreateRenderPass: input attachment %u layouts %d -> "
-                      "%d are outside the graphics subset", index,
-                      static_cast<int>(ea.initialLayout),
-                      static_cast<int>(ea.finalLayout));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (color_count > 0 &&
-            ea.samples != pCreateInfo->pAttachments[0].samples) {
-            ICD_ERROR("vkCreateRenderPass: input attachment %u sample count "
-                      "%d must match the colour attachments", index,
-                      static_cast<int>(ea.samples));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        VkExtraInputAttachment extra;
-        extra.index = index;
-        extra.format = ea.format;
-        extra.initial_layout = ea.initialLayout;
-        extra.final_layout = ea.finalLayout;
-        extra_inputs.push_back(extra);
-    }
-    const uint32_t resolve_index =
-        color_count + (has_depth ? 1u : 0u);
-    const VkSampleCountFlagBits color_samples =
-        color_count > 0 ? pCreateInfo->pAttachments[0].samples
-                        : VK_SAMPLE_COUNT_1_BIT;
-    VkSampleCountFlagBits rp_samples = color_samples;
-    for (uint32_t i = 0; i < color_count; ++i) {
-        const VkAttachmentDescription& ca = pCreateInfo->pAttachments[i];
-        if (!is_color_attachment_format(ca.format)) {
-            ICD_ERROR("vkCreateRenderPass: colour attachment %u format %d is "
-                      "not supported (RGBA8_UNORM, "
-                      "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
-                      "R16G16B16A16_UNORM, R32G32B32A32_SFLOAT)",
-                      i, static_cast<int>(ca.format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if ((ca.samples != VK_SAMPLE_COUNT_1_BIT &&
-             ca.samples != VK_SAMPLE_COUNT_4_BIT &&
-             ca.samples != VK_SAMPLE_COUNT_8_BIT) ||
-            ca.flags != 0 || ca.samples != color_samples) {
-            ICD_ERROR("vkCreateRenderPass: colour attachment %u sample count "
-                      "%d is not supported (1x, fixed-pattern 4x/8x), flags "
-                      "must be zero, and all colour attachments must share "
-                      "the sample count",
-                      i, static_cast<int>(ca.samples));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if ((is_narrow_color_attachment_format(ca.format) &&
-             ca.samples != VK_SAMPLE_COUNT_1_BIT) ||
-            (is_rgba32f_image_format(ca.format) &&
-             ca.samples != VK_SAMPLE_COUNT_1_BIT &&
-             ca.samples != VK_SAMPLE_COUNT_4_BIT)) {
-            ICD_ERROR("vkCreateRenderPass: colour attachment %u format %d "
-                      "supports 1x (RGBA32F also 4x; got %d samples)", i,
-                      static_cast<int>(ca.format),
-                      static_cast<int>(ca.samples));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (ca.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            ca.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            ca.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d on colour "
-                      "attachment %u",
-                      static_cast<int>(ca.loadOp), i);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (ca.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            ca.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on colour "
-                      "attachment %u",
-                      static_cast<int>(ca.storeOp), i);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        // Stencil load/store ops are ignored for colour formats (Vulkan
-        // spec); dEQP commonly fills LOAD/STORE even on RGBA8 attachments.
-        if (!is_supported_color_layout(ca.initialLayout) ||
-            !is_supported_color_layout(ca.finalLayout)) {
-            ICD_ERROR("vkCreateRenderPass: colour attachment %u layouts %d -> "
-                      "%d are outside the graphics subset",
-                      i, static_cast<int>(ca.initialLayout),
-                      static_cast<int>(ca.finalLayout));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        // G6.9 MRT keeps RGBA16 at attachment 0 because the batched ROP
-        // fragment record carries one 64-bit source pair; reject a secondary
-        // RGBA16 target loudly at creation time.
-        if (i > 0 && ca.format == VK_FORMAT_R16G16B16A16_UNORM) {
-            ICD_ERROR("vkCreateRenderPass: RGBA16 colour attachment %u is "
-                      "not supported (the batched ROP keeps RGBA16 at "
-                      "attachment 0 only)", i);
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-    }
-    const VkAttachmentDescription* depth_att = nullptr;
-    if (has_depth) {
-        depth_att = &pCreateInfo->pAttachments[depth_index];
-        if (!is_depth_image_format(depth_att->format)) {
-            ICD_ERROR("vkCreateRenderPass: depth attachment format %d is not "
-                      "supported (D16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT, "
-                      "D32_SFLOAT_S8_UINT, X8_D24_UNORM_PACK32, S8_UINT)",
-                      static_cast<int>(depth_att->format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (depth_att->format == VK_FORMAT_D16_UNORM &&
-            depth_att->samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateRenderPass: D16_UNORM depth attachments are "
-                      "1x only (MSAA D16 is not implemented)");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if ((depth_att->samples != VK_SAMPLE_COUNT_1_BIT &&
-             depth_att->samples != VK_SAMPLE_COUNT_4_BIT &&
-             depth_att->samples != VK_SAMPLE_COUNT_8_BIT) ||
-            depth_att->flags != 0 ||
-            (color_count > 0 && depth_att->samples != color_samples)) {
-            ICD_ERROR("vkCreateRenderPass: depth sample count %d is not "
-                      "supported (must be 1x/4x/8x, match colour sample "
-                      "count %d when present, flags zero)",
-                      static_cast<int>(depth_att->samples),
-                      static_cast<int>(color_samples));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if ((is_x8d24_format(depth_att->format) ||
-             is_s8_uint_format(depth_att->format)) &&
-            depth_att->samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateRenderPass: X8_D24_UNORM_PACK32 and S8_UINT "
-                      "depth/stencil attachments are 1x only (got %d)",
-                      static_cast<int>(depth_att->samples));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (color_count == 0) rp_samples = depth_att->samples;
-        if (depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-            depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-            depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: unsupported depth loadOp %d",
-                      static_cast<int>(depth_att->loadOp));
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (depth_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-            depth_att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: unsupported depth storeOp %d",
-                      static_cast<int>(depth_att->storeOp));
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (is_stencil_image_format(depth_att->format)) {
-            if (depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-                depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-                depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-                ICD_ERROR("vkCreateRenderPass: unsupported stencil loadOp %d",
-                          static_cast<int>(depth_att->stencilLoadOp));
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (depth_att->stencilStoreOp !=
-                    VK_ATTACHMENT_STORE_OP_STORE &&
-                depth_att->stencilStoreOp !=
-                    VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-                ICD_ERROR("vkCreateRenderPass: unsupported stencil storeOp %d",
-                          static_cast<int>(depth_att->stencilStoreOp));
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-        } else {
-            // Stencil load/store ops are ignored when the depth format has no
-            // stencil aspect.
-        }
-        if (!is_supported_depth_layout(depth_att->initialLayout, separate_ds) ||
-            !is_supported_depth_layout(depth_att->finalLayout, separate_ds)) {
-            ICD_ERROR("vkCreateRenderPass: depth attachment layouts %d -> %d "
-                      "are outside the supported depth/stencil layouts",
-                      static_cast<int>(depth_att->initialLayout),
-                      static_cast<int>(depth_att->finalLayout));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
-    const uint32_t ds_resolve_index =
-        resolve_index + (has_resolve ? color_count : 0u);
-    uint32_t rp_depth_mode_tmp = 0, rp_stencil_mode_tmp = 0;
-    if (has_ds_resolve) {
-        if (!has_depth || !depth_att) {
-            ICD_ERROR("vkCreateRenderPass: a depth/stencil resolve attachment "
-                      "requires a depth attachment");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (depth_att->format == VK_FORMAT_D16_UNORM) {
-            ICD_ERROR("vkCreateRenderPass: D16_UNORM depth resolve is not "
-                      "supported (depth resolve covers D32_SFLOAT, "
-                      "D24_UNORM_S8_UINT and D32_SFLOAT_S8_UINT)");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (rp_samples != VK_SAMPLE_COUNT_4_BIT &&
-            rp_samples != VK_SAMPLE_COUNT_8_BIT) {
-            ICD_ERROR("vkCreateRenderPass: a depth/stencil resolve attachment "
-                      "requires a 4x or 8x depth attachment");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const VkAttachmentReference2* dref =
-            ds_resolve->pDepthStencilResolveAttachment;
-        const bool dref_layout_ok =
-            dref->layout == VK_IMAGE_LAYOUT_GENERAL ||
-            dref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
-            (separate_ds &&
-             (is_depth_only_layout(dref->layout) ||
-              is_stencil_only_layout(dref->layout) ||
-              dref->layout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
-        bool dref_stencil_ok = true;
-        if (dref->pNext) {
-            const VkBaseInStructure* b =
-                reinterpret_cast<const VkBaseInStructure*>(dref->pNext);
-            if (!separate_ds ||
-                b->sType !=
-                    VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT ||
-                b->pNext) {
-                ICD_ERROR("vkCreateRenderPass: unsupported depth/stencil "
-                          "resolve reference pNext (requires "
-                          "separateDepthStencilLayouts and a single "
-                          "VkAttachmentReferenceStencilLayout)");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            const auto* sl =
-                reinterpret_cast<const VkAttachmentReferenceStencilLayout*>(b);
-            dref_stencil_ok =
-                sl->stencilLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-                is_stencil_aspect_layout(sl->stencilLayout, true);
-            if (!dref_stencil_ok) {
-                ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
-                          "reference stencilLayout %d is not a valid stencil "
-                          "layout", static_cast<int>(sl->stencilLayout));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
-        if (dref->attachment != ds_resolve_index || !dref_layout_ok ||
-            !dref_stencil_ok) {
-            ICD_ERROR("vkCreateRenderPass: depth/stencil resolve reference "
-                      "must point at attachment %u with a valid depth/stencil "
-                      "layout (got %u/%d)",
-                      ds_resolve_index, dref->attachment,
-                      static_cast<int>(dref->layout));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const bool src_has_stencil =
-            is_stencil_image_format(depth_att->format);
-        if (!resolve_mode_code(ds_resolve->depthResolveMode, false,
-                               &rp_depth_mode_tmp)) {
-            ICD_ERROR("vkCreateRenderPass: unsupported depthResolveMode 0x%x",
-                      static_cast<unsigned>(ds_resolve->depthResolveMode));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!resolve_mode_code(ds_resolve->stencilResolveMode, true,
-                               &rp_stencil_mode_tmp)) {
-            ICD_ERROR("vkCreateRenderPass: unsupported stencilResolveMode "
-                      "0x%x (stencil supports SAMPLE_ZERO/MIN/MAX; AVERAGE "
-                      "is rejected loudly)",
-                      static_cast<unsigned>(ds_resolve->stencilResolveMode));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (rp_depth_mode_tmp == 0 && rp_stencil_mode_tmp == 0) {
-            ICD_ERROR("vkCreateRenderPass: depthResolveMode and "
-                      "stencilResolveMode must not both be NONE");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!src_has_stencil && rp_stencil_mode_tmp != 0) {
-            ICD_ERROR("vkCreateRenderPass: stencilResolveMode must be NONE "
-                      "for a depth-only attachment format");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const VkAttachmentDescription& dr =
-            pCreateInfo->pAttachments[ds_resolve_index];
-        if (dr.format != depth_att->format ||
-            dr.samples != VK_SAMPLE_COUNT_1_BIT || dr.flags != 0) {
-            ICD_ERROR("vkCreateRenderPass: depth/stencil resolve attachment %u "
-                      "must be 1x with the matching depth format and no flags "
-                      "(format %d vs %d, samples %d)",
-                      ds_resolve_index, static_cast<int>(dr.format),
-                      static_cast<int>(depth_att->format),
-                      static_cast<int>(dr.samples));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if ((dr.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
-             dr.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-             dr.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD) ||
-            (dr.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-             dr.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE)) {
-            ICD_ERROR("vkCreateRenderPass: unsupported depth/stencil resolve "
-                      "attachment load/store ops");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!is_supported_depth_layout(dr.initialLayout, separate_ds) ||
-            !is_supported_depth_layout(dr.finalLayout, separate_ds)) {
-            ICD_ERROR("vkCreateRenderPass: depth/stencil resolve attachment "
-                      "layouts %d -> %d are outside the supported "
-                      "depth/stencil layouts",
-                      static_cast<int>(dr.initialLayout),
-                      static_cast<int>(dr.finalLayout));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
-    if (has_resolve) {
-        if (rp_samples != VK_SAMPLE_COUNT_4_BIT &&
-            rp_samples != VK_SAMPLE_COUNT_8_BIT) {
-            ICD_ERROR("vkCreateRenderPass: a resolve attachment requires a 4x "
-                      "or 8x colour attachment (colour is 1x)");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        for (uint32_t j = 0; j < color_count; ++j) {
-            const uint32_t ri = resolve_index + j;
-            const VkAttachmentDescription& r =
-                pCreateInfo->pAttachments[ri];
-            if (r.format != pCreateInfo->pAttachments[j].format ||
-                r.samples != VK_SAMPLE_COUNT_1_BIT || r.flags != 0) {
-                ICD_ERROR("vkCreateRenderPass: resolve attachment %u must be "
-                          "1x with the matching colour format and no flags "
-                          "(format %d, samples %d)",
-                          j, static_cast<int>(r.format),
-                          static_cast<int>(r.samples));
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if (r.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
-                r.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
-                r.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
-                ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d on "
-                          "resolve attachment %u",
-                          static_cast<int>(r.loadOp), j);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (r.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
-                r.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-                ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on "
-                          "resolve attachment %u",
-                          static_cast<int>(r.storeOp), j);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (!is_supported_color_layout(r.initialLayout) ||
-                !is_supported_color_layout(r.finalLayout)) {
-                ICD_ERROR("vkCreateRenderPass: resolve attachment %u layouts "
-                          "%d -> %d are outside the graphics subset", j,
-                          static_cast<int>(r.initialLayout),
-                          static_cast<int>(r.finalLayout));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
-    }
-
-    if (any_view_mask && rp_samples == VK_SAMPLE_COUNT_8_BIT) {
-        ICD_ERROR("vkCreateRenderPass: 8x multisampled multiview attachments "
-                  "are not supported (1x and 4x layered MSAA only)");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    // Per-subpass validation (colour/depth/resolve/input/preserve).
-    std::vector<VkRenderSubpassDesc> subpasses;
-    subpasses.reserve(subpass_count);
-    bool any_depth_ref = false;
-    for (uint32_t s = 0; s < subpass_count; ++s) {
-        const VkSubpassDescription& sp = pCreateInfo->pSubpasses[s];
-        VkRenderSubpassDesc sub;
-        sub.view_mask = subpass_view_masks[s];
-        sub.declared_color_count = sp.colorAttachmentCount;
-        std::vector<uint8_t> used_att(pCreateInfo->attachmentCount, 0);
-        std::vector<uint8_t> used_color(color_count, 0);
-        uint32_t active_color_refs = 0, unused_color_refs = 0;
-        for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i) {
-            const VkAttachmentReference& r = sp.pColorAttachments[i];
-            if (r.attachment == VK_ATTACHMENT_UNUSED) {
-                // Vulkan permits unused colour slots; their layout is ignored.
-                ++unused_color_refs;
-                continue;
-            }
-            if (r.attachment >= color_count ||
-                (r.layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-                 r.layout != VK_IMAGE_LAYOUT_GENERAL)) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u colour reference %u "
-                          "must point at colour attachment 0..%u with "
-                          "COLOR_ATTACHMENT_OPTIMAL layout or be "
-                          "VK_ATTACHMENT_UNUSED (got %u/%d)",
-                          s, i, color_count - 1, r.attachment,
-                          static_cast<int>(r.layout));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if (used_color[r.attachment]) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u references colour "
-                          "attachment %u more than once", s, r.attachment);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            used_color[r.attachment] = 1;
-            used_att[r.attachment] = 1;
-            ++active_color_refs;
-            sub.colors.push_back(r);
-        }
-        if (active_color_refs > 0 && unused_color_refs > 0) {
-            ICD_ERROR("vkCreateRenderPass: subpass %u mixes used and "
-                      "VK_ATTACHMENT_UNUSED colour references in one subpass "
-                      "(mixed slots are not supported)", s);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (sp.pDepthStencilAttachment) {
-            const VkAttachmentReference& dr = *sp.pDepthStencilAttachment;
-            if (dr.attachment == VK_ATTACHMENT_UNUSED) {
-                // VK_ATTACHMENT_UNUSED is a legal "no depth/stencil
-                // attachment for this subpass" reference.
-            } else if (!has_depth) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u references a depth "
-                          "attachment but the render pass has none", s);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            } else if (dr.attachment != depth_index ||
-                !(dr.layout == VK_IMAGE_LAYOUT_GENERAL ||
-                  dr.layout ==
-                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
-                  (separate_ds &&
-                   (is_depth_only_layout(dr.layout) ||
-                    is_stencil_only_layout(dr.layout) ||
-                    dr.layout ==
-                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)))) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u depth reference must "
-                          "use attachment index %u with a valid depth/stencil "
-                          "layout (got %u/%d)",
-                          s, depth_index, dr.attachment,
-                          static_cast<int>(dr.layout));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            } else {
-                sub.has_depth = true;
-                sub.depth = dr;
-                used_att[depth_index] = 1;
-                any_depth_ref = true;
-            }
-        }
-        if (sp.pResolveAttachments) {
-            if (s + 1 != subpass_count || !has_resolve) {
-                ICD_ERROR("vkCreateRenderPass: resolve attachments are only "
-                          "supported on the last subpass");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i) {
-                const VkAttachmentReference& rr = sp.pResolveAttachments[i];
-                if (sp.pColorAttachments[i].attachment ==
-                    VK_ATTACHMENT_UNUSED) {
-                    if (rr.attachment != VK_ATTACHMENT_UNUSED) {
-                        ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
-                                  "reference %u must be VK_ATTACHMENT_UNUSED "
-                                  "for an unused colour slot", s, i);
+        sub.inputs.resize(sp.inputAttachmentCount);
+        sub.input_aspects.assign(sp.inputAttachmentCount, 0);
+        for (uint32_t i = 0; i < sp.inputAttachmentCount; ++i) {
+            const VkAttachmentReference ir = sp.pInputAttachments[i];
+            VkImageAspectFlags present = 0;
+            if (ir.attachment != VK_ATTACHMENT_UNUSED) {
+                if (ir.attachment >= attachment_count) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u input "
+                              "attachment %u is out of range (attachmentCount "
+                              "%u)", s, ir.attachment, attachment_count);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const VkAttachmentDescription& ia =
+                    pCreateInfo->pAttachments[ir.attachment];
+                const bool depth_fmt = is_depth_image_format(ia.format);
+                if (!depth_fmt) {
+                    present = VK_IMAGE_ASPECT_COLOR_BIT;
+                    if (ir.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                        ir.layout != VK_IMAGE_LAYOUT_GENERAL) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u colour input "
+                                  "attachment %u must use "
+                                  "SHADER_READ_ONLY_OPTIMAL or GENERAL layout",
+                                  s, i);
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
-                    continue;
+                } else {
+                    present = aurora::vk11::maint::present_aspects_for_format(
+                        false, format_has_depth_aspect(ia.format),
+                        format_has_stencil_aspect(ia.format));
+                    const VkImageLayout l = ir.layout;
+                    const bool input_layout_ok =
+                        l == VK_IMAGE_LAYOUT_GENERAL ||
+                        l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                        l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                        l == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
+                        (separate_ds &&
+                         (l == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+                          l == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
+                    if (!input_layout_ok) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
+                                  "input attachment %u layout %d is not a "
+                                  "read-only depth/stencil or GENERAL layout",
+                                  s, i, static_cast<int>(l));
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
                 }
-                if (rr.attachment == VK_ATTACHMENT_UNUSED) {
-                    // P2: per-colour partial resolve; this colour attachment
-                    // is not resolved while other entries may be.
-                    sub.resolves.push_back(rr);
-                    continue;
-                }
-                const uint32_t want =
-                    resolve_index + sp.pColorAttachments[i].attachment;
-                if (rr.attachment != want ||
-                    rr.layout !=
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
-                              "reference %u must point at attachment %u with "
-                              "COLOR_ATTACHMENT_OPTIMAL layout or be "
-                              "VK_ATTACHMENT_UNUSED (got %u/%d)",
-                              s, i, want, rr.attachment,
-                              static_cast<int>(rr.layout));
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                if (rr.attachment >= pCreateInfo->attachmentCount ||
-                    used_att[rr.attachment]) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u has a duplicate "
-                              "or out-of-range resolve attachment %u", s,
-                              rr.attachment);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                used_att[rr.attachment] = 1;
-                sub.resolves.push_back(rr);
+                for (uint32_t j = 0; j < i; ++j)
+                    if (sub.inputs[j].attachment == ir.attachment) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u lists input "
+                                  "attachment %u twice", s, ir.attachment);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                mark_use(s, ir.attachment, kAttInput);
             }
+            sub.inputs[i] = ir;
+            sub.input_aspects[i] = present;
         }
-        for (uint32_t i = 0; i < sp.inputAttachmentCount; ++i) {
-            const VkAttachmentReference& ir = sp.pInputAttachments[i];
-            const bool depth_input =
-                has_depth && ir.attachment == depth_index;
-            if (ir.attachment >= pCreateInfo->attachmentCount) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u input attachment %u "
-                          "attachment %u is outside the render pass (%u "
-                          "attachment(s))", s, i, ir.attachment,
-                          pCreateInfo->attachmentCount);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            const VkAttachmentDescription& ia =
-                pCreateInfo->pAttachments[ir.attachment];
-            const bool color_input = ir.attachment < color_count;
-            const bool extra_input = !color_input && !depth_input;
-            VkImageAspectFlags present = 0;
-            if (color_input || extra_input) {
-                present = VK_IMAGE_ASPECT_COLOR_BIT;
-                if (ir.layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
-                    ir.layout != VK_IMAGE_LAYOUT_GENERAL) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u colour input "
-                              "attachment %u must use SHADER_READ_ONLY_OPTIMAL "
-                              "or GENERAL layout", s, i);
+        if (sp.pDepthStencilAttachment) {
+            const VkAttachmentReference dr = *sp.pDepthStencilAttachment;
+            sub.depth = dr;
+            if (dr.attachment != VK_ATTACHMENT_UNUSED) {
+                if (dr.attachment >= attachment_count) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
+                              "attachment %u is out of range (attachmentCount "
+                              "%u)", s, dr.attachment, attachment_count);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if ((ia.format != VK_FORMAT_R8G8B8A8_UNORM &&
-                     ia.format != VK_FORMAT_B8G8R8A8_UNORM) ||
-                    ia.samples != VK_SAMPLE_COUNT_1_BIT) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u input attachment "
-                              "%u must be a 1x RGBA8_UNORM/BGRA8_UNORM colour "
-                              "attachment (format %d, samples %d)",
-                              s, i, static_cast<int>(ia.format),
-                              static_cast<int>(ia.samples));
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-            } else {
-                present = aurora::vk11::maint::present_aspects_for_format(
-                    false, format_has_depth_aspect(ia.format),
-                    format_has_stencil_aspect(ia.format));
-                const bool layout_ok =
-                    ir.layout == VK_IMAGE_LAYOUT_GENERAL ||
-                    ir.layout ==
+                const bool depth_layout_ok =
+                    dr.layout == VK_IMAGE_LAYOUT_GENERAL ||
+                    dr.layout ==
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                    dr.layout ==
                         VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
-                    ir.layout ==
-                        VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
-                    ir.layout ==
-                        VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL ||
                     (separate_ds &&
-                     (ir.layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
-                      ir.layout == VK_IMAGE_LAYOUT_STENCIL_READ_ONLY_OPTIMAL));
-                if (!layout_ok) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
-                              "input attachment %u layout %d is not a "
-                              "read-only depth/stencil or GENERAL layout",
-                              s, i, static_cast<int>(ir.layout));
+                     (is_depth_only_layout(dr.layout) ||
+                      is_stencil_only_layout(dr.layout)));
+                if (!depth_layout_ok) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u depth "
+                              "reference must use a valid depth/stencil layout "
+                              "(got %d)", s, static_cast<int>(dr.layout));
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (ia.samples != VK_SAMPLE_COUNT_1_BIT) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
-                              "input attachment %u must be 1x (samples %d)",
-                              s, i, static_cast<int>(ia.samples));
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                for (const VkAttachmentReference& cr : sub.colors)
+                    if (cr.attachment == dr.attachment) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                                  "attachment %u as both colour and "
+                                  "depth/stencil", s, dr.attachment);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                for (uint32_t j = 0; j < sub.resolves.size(); ++j)
+                    if (sub.resolves[j].attachment == dr.attachment) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                                  "attachment %u as both depth/stencil and "
+                                  "resolve", s, dr.attachment);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                sub.has_depth = true;
+                mark_use(s, dr.attachment, kAttDepth);
             }
-            // Vulkan permits one attachment index to be used as an input
-            // attachment and as the same subpass's colour attachment;
-            // resolve and preserve overlap remains rejected below.
-            if (used_att[ir.attachment] &&
-                !(ir.attachment < used_color.size() &&
-                  used_color[ir.attachment])) {
-                ICD_ERROR("vkCreateRenderPass: subpass %u input attachment %u "
-                          "overlaps a colour/depth/resolve reference of the "
-                          "same subpass", s, i);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            (void)present;
-            // If the same attachment is also referenced by this subpass as
-            // colour/depth/resolve, both references must use the same layout
-            // (VUID-VkSubpassDescription-layout-02519).  Sharing an attachment
-            // as input and attachment in one subpass is allowed for feedback
-            // loops with matching layouts.
-            auto require_same_layout = [&](const VkAttachmentReference& r,
-                                           const char* role) -> bool {
-                if (r.attachment == ir.attachment &&
-                    r.attachment != VK_ATTACHMENT_UNUSED &&
-                    r.layout != ir.layout) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u input "
-                              "attachment %u and %s reference attachment %u "
-                              "with different layouts (%d vs %d)",
-                              s, i, role, ir.attachment,
-                              static_cast<int>(ir.layout),
-                              static_cast<int>(r.layout));
-                    return false;
-                }
-                return true;
-            };
-            for (const VkAttachmentReference& prev : sub.inputs) {
-                if (prev.attachment == ir.attachment) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u lists input "
-                              "attachment %u twice", s, ir.attachment);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-            }
-            bool same_subpass_color = false;
-            for (const VkAttachmentReference& cr : sub.colors) {
-                if (!require_same_layout(cr, "colour"))
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                if (cr.attachment == ir.attachment) same_subpass_color = true;
-            }
-            // Input attachments may read pre-initialised contents (e.g. an
-            // external input attachment with loadOp LOAD in subpass 0);
-            // they need not be written by an earlier colour subpass.
-            used_att[ir.attachment] = 1;
-            sub.inputs.push_back(ir);
-            sub.input_aspects.push_back(present);
         }
         for (uint32_t i = 0; i < sp.preserveAttachmentCount; ++i) {
             const uint32_t pa = sp.pPreserveAttachments[i];
-            if (pa >= pCreateInfo->attachmentCount) {
+            if (pa >= attachment_count) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u preserve attachment "
                           "%u is outside the render pass", s, pa);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            if (used_att[pa]) {
+            bool used_here = false;
+            for (const VkAttachmentReference& cr : sub.colors)
+                if (cr.attachment == pa) used_here = true;
+            for (const VkAttachmentReference& ir : sub.inputs)
+                if (ir.attachment == pa) used_here = true;
+            for (const VkAttachmentReference& rr : sub.resolves)
+                if (rr.attachment == pa) used_here = true;
+            if (sub.has_depth && sub.depth.attachment == pa) used_here = true;
+            if (used_here) {
                 ICD_ERROR("vkCreateRenderPass: subpass %u preserve attachment "
                           "%u is also used by the subpass", s, pa);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            for (uint32_t prev : sub.preserves) {
+            for (uint32_t prev : sub.preserves)
                 if (prev == pa) {
                     ICD_ERROR("vkCreateRenderPass: subpass %u lists preserve "
                               "attachment %u twice", s, pa);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-            }
+            attachments[pa].roles |= kAttPreserve;
             sub.preserves.push_back(pa);
         }
-        if (sub.has_depth) {
-            // VUID: an attachment used by multiple references in the same
-            // subpass must have the same layout across all of them.
-            for (const VkAttachmentReference& ir : sub.inputs) {
-                if (ir.attachment == sub.depth.attachment &&
-                    ir.layout != sub.depth.layout) {
-                    ICD_ERROR("vkCreateRenderPass: subpass %u input and "
-                              "depth/stencil references to attachment %u use "
-                              "different layouts (%d vs %d)", s,
-                              ir.attachment, static_cast<int>(ir.layout),
-                              static_cast<int>(sub.depth.layout));
+        // A subpass cannot give one attachment two different layouts.
+        for (uint32_t a = 0; a < attachment_count; ++a) {
+            bool have_layout = false;
+            VkImageLayout seen = VK_IMAGE_LAYOUT_UNDEFINED;
+            auto check_layout = [&](VkImageLayout l) -> bool {
+                if (!have_layout) {
+                    have_layout = true;
+                    seen = l;
+                    return true;
+                }
+                return l == seen;
+            };
+            for (const VkAttachmentReference& cr : sub.colors)
+                if (cr.attachment == a && !check_layout(cr.layout)) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                              "attachment %u with conflicting colour layout",
+                              s, a);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+            if (sub.has_resolves)
+                for (const VkAttachmentReference& rr : sub.resolves)
+                    if (rr.attachment == a && !check_layout(rr.layout)) {
+                        ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                                  "attachment %u with conflicting resolve "
+                                  "layout", s, a);
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+            for (const VkAttachmentReference& ir : sub.inputs)
+                if (ir.attachment == a && !check_layout(ir.layout)) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                              "attachment %u with conflicting input layout",
+                              s, a);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            if (sub.has_depth && sub.depth.attachment == a &&
+                !check_layout(sub.depth.layout)) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u references "
+                          "attachment %u with conflicting depth/stencil "
+                          "layout", s, a);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
-        subpasses.push_back(sub);
     }
+
     if (input_aspect_refs) {
         for (uint32_t i = 0; i < input_aspect_refs->aspectReferenceCount;
              ++i) {
@@ -29050,15 +28673,486 @@ static VkResult create_render_pass_impl(
                 ref.aspectMask;
         }
     }
-    if (has_depth && !any_depth_ref) {
-        ICD_ERROR("vkCreateRenderPass: depth attachment %u is described but "
-                  "no subpass has a pDepthStencilAttachment", depth_index);
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+
+    // ------------------------------------------------------------------
+    // Attachment description validation (format, samples, load/store ops,
+    // layouts, and initial-layout rules).
+    // ------------------------------------------------------------------
+    auto attachment_samples_ok = [](VkFormat format,
+                                    VkSampleCountFlagBits samples) {
+        if (samples != VK_SAMPLE_COUNT_1_BIT &&
+            samples != VK_SAMPLE_COUNT_4_BIT &&
+            samples != VK_SAMPLE_COUNT_8_BIT)
+            return false;
+        if (is_color_attachment_format(format)) {
+            if (is_narrow_color_attachment_format(format))
+                return samples == VK_SAMPLE_COUNT_1_BIT;
+            if (is_rgba32f_image_format(format))
+                return samples == VK_SAMPLE_COUNT_1_BIT ||
+                       samples == VK_SAMPLE_COUNT_4_BIT;
+            return true;
+        }
+        if (is_depth_image_format(format)) {
+            if (samples != VK_SAMPLE_COUNT_1_BIT &&
+                (format == VK_FORMAT_D16_UNORM ||
+                 is_x8d24_format(format) || is_s8_uint_format(format)))
+                return false;
+            return true;
+        }
+        return false;
+    };
+    for (uint32_t i = 0; i < attachment_count; ++i) {
+        const VkAttachmentDescription& a = attachments[i].desc;
+        const uint32_t roles = attachments[i].roles;
+        if (a.flags != 0) {
+            ICD_ERROR("vkCreateRenderPass: attachment %u flags 0x%x are not "
+                      "supported (attachment aliasing flags are outside the "
+                      "bounded subset)", i, static_cast<unsigned>(a.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const bool is_color = is_color_attachment_format(a.format);
+        const bool is_depth = is_depth_image_format(a.format);
+        if (!is_color && !is_depth) {
+            // An attachment declared by the render pass but never referenced
+            // by any subpass may use any supported image format; no
+            // load/store/render operation executes for it.
+            if (roles != 0 || !is_supported_image_format(a.format) ||
+                a.samples != VK_SAMPLE_COUNT_1_BIT) {
+                ICD_ERROR("vkCreateRenderPass: attachment %u format %d is not "
+                          "a supported colour or depth/stencil attachment "
+                          "format", i, static_cast<int>(a.format));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+        } else if (!attachment_samples_ok(a.format, a.samples)) {
+            ICD_ERROR("vkCreateRenderPass: attachment %u format %d with "
+                      "sample count %d is not supported", i,
+                      static_cast<int>(a.format), static_cast<int>(a.samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((roles & kAttColor) && !is_color) {
+            ICD_ERROR("vkCreateRenderPass: attachment %u format %d is not a "
+                      "colour attachment format", i,
+                      static_cast<int>(a.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((roles & kAttResolve) && !is_color) {
+            ICD_ERROR("vkCreateRenderPass: resolve attachment %u format %d is "
+                      "not a colour attachment format", i,
+                      static_cast<int>(a.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((roles & kAttResolve) && a.samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("vkCreateRenderPass: resolve attachment %u must be 1x "
+                      "(got %d)", i, static_cast<int>(a.samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((roles & kAttDepth) && !is_depth) {
+            ICD_ERROR("vkCreateRenderPass: depth/stencil attachment %u format "
+                      "%d is not a depth/stencil format", i,
+                      static_cast<int>(a.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((roles & kAttDsResolve) && !is_depth) {
+            ICD_ERROR("vkCreateRenderPass: depth/stencil resolve attachment %u "
+                      "format %d is not a depth/stencil format", i,
+                      static_cast<int>(a.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((roles & kAttDsResolve) && a.samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("vkCreateRenderPass: depth/stencil resolve attachment %u "
+                      "must be 1x (got %d)", i,
+                      static_cast<int>(a.samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((roles & kAttInput) && a.samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("vkCreateRenderPass: input attachment %u must be 1x in "
+                      "the bounded subset (got %d)", i,
+                      static_cast<int>(a.samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((roles & kAttInput) &&
+            !input_attachment_tex_format(a.format, nullptr) &&
+            !is_depth_image_format(a.format)) {
+            ICD_ERROR("vkCreateRenderPass: input attachment %u format %d has "
+                      "no bounded input-attachment read encoding", i,
+                      static_cast<int>(a.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (a.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            a.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            a.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d on "
+                      "attachment %u", static_cast<int>(a.loadOp), i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (a.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            a.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d on "
+                      "attachment %u", static_cast<int>(a.storeOp), i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported stencilLoadOp %d on "
+                      "attachment %u", static_cast<int>(a.stencilLoadOp), i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported stencilStoreOp %d on "
+                      "attachment %u", static_cast<int>(a.stencilStoreOp), i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (is_depth) {
+            if (!is_supported_depth_layout(a.initialLayout, separate_ds) ||
+                !is_supported_depth_layout(a.finalLayout, separate_ds) ||
+                a.initialLayout ==
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+                a.finalLayout ==
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+                ICD_ERROR("vkCreateRenderPass: depth attachment %u layouts %d "
+                          "-> %d are outside the supported depth/stencil "
+                          "layouts", i, static_cast<int>(a.initialLayout),
+                          static_cast<int>(a.finalLayout));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else {
+            if (!is_supported_color_layout(a.initialLayout) ||
+                !is_supported_color_layout(a.finalLayout)) {
+                ICD_ERROR("vkCreateRenderPass: colour attachment %u layouts %d "
+                          "-> %d are outside the graphics subset", i,
+                          static_cast<int>(a.initialLayout),
+                          static_cast<int>(a.finalLayout));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (roles == 0) {
+            // An attachment declared but never referenced by a subpass is
+            // legal; no load/store operations execute for it.
+        }
     }
-    // G6.9g.4 bounded subpass dependency chain: ordered edges (internal
-    // src <= dst, self-dependencies with the BY_REGION/framebuffer rule),
-    // VK_SUBPASS_EXTERNAL source/destination validation, bounded stage/access
-    // masks and only NONE/BY_REGION dependency flags.
+
+    // ------------------------------------------------------------------
+    // Per-subpass semantic validation: sample counts, resolves, input
+    // attachments, depth/stencil resolve, and load-op layout rules.
+    // ------------------------------------------------------------------
+    bool has_color = false, has_depth = false, has_resolve = false;
+    bool has_ds_resolve = false;
+    for (uint32_t s = 0; s < subpass_count; ++s) {
+        VkRenderSubpassDesc& sub = subpasses[s];
+        VkSampleCountFlagBits sub_samples = VK_SAMPLE_COUNT_1_BIT;
+        bool samples_set = false;
+        for (uint32_t i = 0; i < sub.colors.size(); ++i) {
+            if (sub.colors[i].attachment == VK_ATTACHMENT_UNUSED) continue;
+            const uint32_t a = sub.colors[i].attachment;
+            const VkAttachmentDescription& d = attachments[a].desc;
+            if (i > 0 && d.format == VK_FORMAT_R16G16B16A16_UNORM) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u colour attachment %u "
+                          "RGBA16_UNORM is only supported at colour slot 0", s,
+                          i);
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if (!samples_set) {
+                sub_samples = d.samples;
+                samples_set = true;
+            } else if (d.samples != sub_samples) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u colour attachments "
+                          "must share one sample count (got %d and %d)", s,
+                          static_cast<int>(sub_samples),
+                          static_cast<int>(d.samples));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (sub.has_resolves && i < sub.resolves.size() &&
+                sub.resolves[i].attachment != VK_ATTACHMENT_UNUSED) {
+                const uint32_t ra = sub.resolves[i].attachment;
+                const VkAttachmentDescription& rd = attachments[ra].desc;
+                if (d.samples == VK_SAMPLE_COUNT_1_BIT) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve slot %u "
+                              "requires a multisampled colour attachment", s,
+                              i);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (rd.samples != VK_SAMPLE_COUNT_1_BIT) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "attachment %u must be 1x", s, ra);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (rd.format != d.format) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u resolve "
+                              "attachment %u format %d must match colour "
+                              "attachment %u format %d", s, ra,
+                              static_cast<int>(rd.format), a,
+                              static_cast<int>(d.format));
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                has_resolve = true;
+            }
+        }
+        if (sub.has_depth) {
+            const uint32_t da = sub.depth.attachment;
+            const VkAttachmentDescription& dd = attachments[da].desc;
+            if (!samples_set) {
+                sub_samples = dd.samples;
+                samples_set = true;
+            } else if (dd.samples != sub_samples) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u depth attachment %u "
+                          "sample count %d does not match colour sample count "
+                          "%d", s, da, static_cast<int>(dd.samples),
+                          static_cast<int>(sub_samples));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        sub.samples = samples_set ? sub_samples : VK_SAMPLE_COUNT_1_BIT;
+
+        // Input attachments must be colour or depth/stencil attachment
+        // formats.  loadOp CLEAR is invalid when the first use of an
+        // attachment is input-only in this subpass (VUID 00846).
+        for (uint32_t i = 0; i < sub.inputs.size(); ++i) {
+            if (sub.inputs[i].attachment == VK_ATTACHMENT_UNUSED) continue;
+            const uint32_t a = sub.inputs[i].attachment;
+            const VkAttachmentDescription& d = attachments[a].desc;
+            if (!is_color_attachment_format(d.format) &&
+                !is_depth_image_format(d.format)) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u input attachment %u "
+                          "format %d is not a colour or depth/stencil format",
+                          s, a, static_cast<int>(d.format));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            // VUID-VkSubpassDescription-loadOp-00846.
+            if (attachments[a].first_use == s &&
+                d.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                bool also_color_or_depth = false;
+                for (const VkAttachmentReference& cr : sub.colors)
+                    if (cr.attachment == a) also_color_or_depth = true;
+                if (sub.has_depth && sub.depth.attachment == a)
+                    also_color_or_depth = true;
+                if (!also_color_or_depth) {
+                    ICD_ERROR("vkCreateRenderPass: attachment %u has loadOp "
+                              "CLEAR but its first use in subpass %u is as an "
+                              "input attachment only", a, s);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
+
+        // VUID clear-load-op first use layout restriction and input-only
+        // loadOp CLEAR are also checked for colour/depth refs via the first
+        // use layout helper below.
+
+        // Depth/stencil resolve (render pass 2 pNext).
+        const VkSubpassDescriptionDepthStencilResolve* dsr =
+            subpass_ds_resolves[s];
+        if (dsr) {
+            if (dsr->sType !=
+                VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
+                          "resolve has a bad sType", s);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!dsr->pDepthStencilResolveAttachment) {
+                ICD_ERROR("vkCreateRenderPass: subpass %u "
+                          "VkSubpassDescriptionDepthStencilResolve has a null "
+                          "pDepthStencilResolveAttachment", s);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const VkAttachmentReference2* dref2 =
+                dsr->pDepthStencilResolveAttachment;
+            const VkAttachmentReference dref{dref2->attachment,
+                                             dref2->layout};
+            if (dref.attachment != VK_ATTACHMENT_UNUSED) {
+                if (!sub.has_depth) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u has a "
+                              "depth/stencil resolve attachment but no active "
+                              "depth/stencil attachment", s);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dref.attachment >= attachment_count) {
+                    ICD_ERROR("vkCreateRenderPass: subpass %u depth/stencil "
+                              "resolve attachment %u is out of range", s,
+                              dref.attachment);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const uint32_t da = sub.depth.attachment;
+                const VkAttachmentDescription& dd = attachments[da].desc;
+                const VkAttachmentDescription& rd =
+                    attachments[dref.attachment].desc;
+                if (dd.format == VK_FORMAT_D16_UNORM) {
+                    ICD_ERROR("vkCreateRenderPass: D16_UNORM depth resolve is "
+                              "not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (sub.samples != VK_SAMPLE_COUNT_4_BIT &&
+                    sub.samples != VK_SAMPLE_COUNT_8_BIT) {
+                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                              "requires a 4x or 8x depth attachment");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dref.attachment == da) {
+                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                              "attachment must not alias the depth attachment");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool layout_ok =
+                    dref.layout == VK_IMAGE_LAYOUT_GENERAL ||
+                    dref.layout ==
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+                    (separate_ds &&
+                     (is_depth_only_layout(dref.layout) ||
+                      is_stencil_only_layout(dref.layout) ||
+                      dref.layout ==
+                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL));
+                if (!layout_ok) {
+                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                              "reference layout %d is invalid",
+                              static_cast<int>(dref.layout));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dref2->pNext) {
+                    const VkBaseInStructure* b =
+                        reinterpret_cast<const VkBaseInStructure*>(
+                            dref2->pNext);
+                    if (!separate_ds ||
+                        b->sType != VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_STENCIL_LAYOUT ||
+                        b->pNext) {
+                        ICD_ERROR("vkCreateRenderPass: unsupported "
+                                  "depth/stencil resolve reference pNext "
+                                  "(requires separateDepthStencilLayouts and "
+                                  "one VkAttachmentReferenceStencilLayout)");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    const auto* sl =
+                        reinterpret_cast<
+                            const VkAttachmentReferenceStencilLayout*>(b);
+                    if (sl->stencilLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                        !is_stencil_aspect_layout(sl->stencilLayout, true)) {
+                        ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                                  "stencilLayout %d is invalid",
+                                  static_cast<int>(sl->stencilLayout));
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                if (rd.format != dd.format ||
+                    rd.samples != VK_SAMPLE_COUNT_1_BIT) {
+                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                              "attachment %u must be 1x with the matching "
+                              "depth format (format %d vs %d, samples %d)",
+                              dref.attachment, static_cast<int>(rd.format),
+                              static_cast<int>(dd.format),
+                              static_cast<int>(rd.samples));
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                uint32_t dmode = 0, smode = 0;
+                if (!resolve_mode_code(dsr->depthResolveMode, false, &dmode)) {
+                    ICD_ERROR("vkCreateRenderPass: unsupported depthResolveMode "
+                              "0x%x",
+                              static_cast<unsigned>(dsr->depthResolveMode));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (!resolve_mode_code(dsr->stencilResolveMode, true,
+                                       &smode)) {
+                    ICD_ERROR("vkCreateRenderPass: unsupported stencilResolve"
+                              "Mode 0x%x (stencil supports SAMPLE_ZERO/MIN/MAX; "
+                              "AVERAGE is rejected loudly)",
+                              static_cast<unsigned>(
+                                  dsr->stencilResolveMode));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dmode == 0 && smode == 0) {
+                    ICD_ERROR("vkCreateRenderPass: depthResolveMode and "
+                              "stencilResolveMode must not both be NONE");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                sub.ds_resolve.enabled = true;
+                sub.ds_resolve.attachment = dref;
+                sub.ds_resolve.depth_mode = dmode;
+                sub.ds_resolve.stencil_mode = smode;
+                mark_use(s, dref.attachment, kAttDsResolve);
+                has_ds_resolve = true;
+            } else {
+                uint32_t dmode = 0, smode = 0;
+                if (!resolve_mode_code(dsr->depthResolveMode, false, &dmode) ||
+                    !resolve_mode_code(dsr->stencilResolveMode, true, &smode)) {
+                    ICD_ERROR("vkCreateRenderPass: unsupported depth/stencil "
+                              "resolve mode 0x%x/0x%x",
+                              static_cast<unsigned>(dsr->depthResolveMode),
+                              static_cast<unsigned>(dsr->stencilResolveMode));
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (dmode != 0 || smode != 0) {
+                    ICD_ERROR("vkCreateRenderPass: depth/stencil resolve "
+                              "modes must be NONE when the resolve attachment "
+                              "is VK_ATTACHMENT_UNUSED");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
+    }
+
+    // Validate loadOp/stencilLoadOp CLEAR first-use layouts for every
+    // attachment used by at least one subpass.
+    for (uint32_t a = 0; a < attachment_count; ++a) {
+        const VkRenderPassAttachment& att = attachments[a];
+        if (att.first_use == UINT32_MAX) continue;
+        const VkSubpassDescription& sp = pCreateInfo->pSubpasses[att.first_use];
+        auto first_use_layout_bad = [&](VkImageLayout l) {
+            return l == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
+                   l == VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL ||
+                   l ==
+                       VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL ||
+                   l ==
+                       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL;
+        };
+        if (att.desc.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+            att.desc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+            bool bad = false;
+            for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i)
+                if (sp.pColorAttachments[i].attachment == a &&
+                    first_use_layout_bad(sp.pColorAttachments[i].layout))
+                    bad = true;
+            for (uint32_t i = 0; i < sp.inputAttachmentCount; ++i)
+                if (sp.pInputAttachments[i].attachment == a &&
+                    first_use_layout_bad(sp.pInputAttachments[i].layout))
+                    bad = true;
+            if (sp.pResolveAttachments)
+                for (uint32_t i = 0; i < sp.colorAttachmentCount; ++i)
+                    if (sp.pResolveAttachments[i].attachment == a &&
+                        first_use_layout_bad(sp.pResolveAttachments[i].layout))
+                        bad = true;
+            if (sp.pDepthStencilAttachment &&
+                sp.pDepthStencilAttachment->attachment == a &&
+                first_use_layout_bad(sp.pDepthStencilAttachment->layout))
+                bad = true;
+            if (subpasses[att.first_use].ds_resolve.enabled &&
+                subpasses[att.first_use].ds_resolve.attachment.attachment == a &&
+                first_use_layout_bad(
+                    subpasses[att.first_use].ds_resolve.attachment.layout))
+                bad = true;
+            if (bad) {
+                ICD_ERROR("vkCreateRenderPass: attachment %u has loadOp CLEAR "
+                          "but its first use in subpass %u specifies a "
+                          "read-only layout", a, att.first_use);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+    }
+
+    for (uint32_t a = 0; a < attachment_count; ++a) {
+        if (attachments[a].roles & kAttColor) has_color = true;
+        if (attachments[a].roles & (kAttDepth | kAttDsResolve))
+            has_depth = true;
+    }
+    if (any_view_mask) {
+        for (const VkRenderSubpassDesc& sub : subpasses) {
+            if (sub.samples == VK_SAMPLE_COUNT_8_BIT) {
+                ICD_ERROR("vkCreateRenderPass: 8x multisampled multiview "
+                          "attachments are not supported (1x/4x layered MSAA "
+                          "only)");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+    }
+
     if (!subpass_view_offsets.empty() &&
         subpass_view_offsets.size() != pCreateInfo->dependencyCount) {
         ICD_ERROR("vkCreateRenderPass: internal view-offset count mismatch");
@@ -29067,9 +29161,9 @@ static VkResult create_render_pass_impl(
     for (uint32_t i = 0; i < pCreateInfo->dependencyCount; ++i) {
         const VkSubpassDependency& d = pCreateInfo->pDependencies[i];
         std::string derr;
-        if (!validate_subpass_dependency(d, subpass_count, i,
-                                         "vkCreateRenderPass", any_view_mask,
-                                         &derr)) {
+        if (!validate_subpass_dependency(
+                d, subpass_count, i, "vkCreateRenderPass",
+                any_view_mask || view_local_without_multiview, &derr)) {
             ICD_ERROR("%s", derr.c_str());
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -29101,68 +29195,26 @@ static VkResult create_render_pass_impl(
             }
         }
     }
+
     VkRenderPass_T* rp = new_obj<VkRenderPass_T>();
     rp->h.type = ObjType::RenderPass;
-    rp->device = reinterpret_cast<VkDevice_T*>(device);
+    rp->device = dev;
+    rp->attachments = std::move(attachments);
     rp->subpasses = std::move(subpasses);
     rp->multiview = any_view_mask;
     rp->all_view_mask = all_view_mask;
-    rp->attachment_count = pCreateInfo->attachmentCount;
-    rp->extra_inputs = extra_inputs;
+    rp->has_color = has_color;
+    rp->has_depth = has_depth;
+    rp->has_resolve = has_resolve;
+    rp->has_ds_resolve = has_ds_resolve;
     if (pCreateInfo->dependencyCount)
         rp->dependencies.assign(
             pCreateInfo->pDependencies,
             pCreateInfo->pDependencies + pCreateInfo->dependencyCount);
-    for (uint32_t i = 0; i < color_count; ++i) {
-        const VkAttachmentDescription& ca = pCreateInfo->pAttachments[i];
-        rp->color_formats.push_back(ca.format);
-        rp->color_load_ops.push_back(ca.loadOp);
-        rp->color_store_ops.push_back(ca.storeOp);
-        rp->color_initial_layouts.push_back(ca.initialLayout);
-        rp->color_final_layouts.push_back(ca.finalLayout);
-    }
-    if (color_count > 0) {
-        const VkAttachmentDescription& a = pCreateInfo->pAttachments[0];
-        rp->format = a.format;
-        rp->load_op = a.loadOp;
-        rp->store_op = a.storeOp;
-        rp->initial_layout = a.initialLayout;
-        rp->final_layout = a.finalLayout;
-    }
-    rp->samples = rp_samples;
-    rp->has_depth = has_depth;
-    rp->has_resolve = has_resolve;
-    if (has_resolve) {
-        for (uint32_t i = 0; i < color_count; ++i) {
-            const VkAttachmentDescription& r =
-                pCreateInfo->pAttachments[resolve_index + i];
-            rp->resolve_formats.push_back(r.format);
-            rp->resolve_initial_layouts.push_back(r.initialLayout);
-            rp->resolve_final_layouts.push_back(r.finalLayout);
-        }
-    }
-    if (has_depth) {
-        rp->depth_format = depth_att->format;
-        rp->depth_load_op = depth_att->loadOp;
-        rp->depth_store_op = depth_att->storeOp;
-        rp->stencil_load_op = depth_att->stencilLoadOp;
-        rp->stencil_store_op = depth_att->stencilStoreOp;
-        rp->depth_initial_layout = depth_att->initialLayout;
-        rp->depth_final_layout = depth_att->finalLayout;
-    }
-    if (has_ds_resolve) {
-        const VkAttachmentDescription& dr =
-            pCreateInfo->pAttachments[ds_resolve_index];
-        rp->has_ds_resolve = true;
-        rp->ds_resolve_format = dr.format;
-        rp->ds_resolve_initial_layout = dr.initialLayout;
-        rp->ds_resolve_final_layout = dr.finalLayout;
-        rp->depth_resolve_mode = rp_depth_mode_tmp;
-        rp->stencil_resolve_mode = rp_stencil_mode_tmp;
-    }
     *pRenderPass = reinterpret_cast<VkRenderPass>(rp);
     return VK_SUCCESS;
 }
+
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
@@ -29344,8 +29396,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
             }
         }
     }
-    return create_render_pass_impl(device, pCreateInfo, nullptr, view_masks,
-                                   view_offsets, pRenderPass, ia_aspects);
+    std::vector<const VkSubpassDescriptionDepthStencilResolve*> no_ds_resolve(
+        subpass_count, nullptr);
+    // Legacy vkCreateRenderPass without VkRenderPassMultiviewCreateInfo has
+    // no view masks and no VUID forbidding VIEW_LOCAL_BIT; keep it accepted
+    // (the synchronous backend trivially satisfies one-view ordering).  When
+    // a multiview create-info is present with all-zero masks, 02514 rejects it
+    // through any_view_mask == false and view_local_without_multiview == false.
+    return create_render_pass_impl(device, pCreateInfo, no_ds_resolve,
+                                   view_masks, view_offsets, mv == nullptr,
+                                   pRenderPass, ia_aspects);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
@@ -29360,13 +29420,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
         ICD_ERROR("vkCreateRenderPass2: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->pNext) {
-        ICD_ERROR("vkCreateRenderPass2: render-pass pNext chains are not "
-                  "supported");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
+    const VkRenderPassInputAttachmentAspectCreateInfo* rp2_ia_aspects =
+        nullptr;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType ==
+            VK_STRUCTURE_TYPE_RENDER_PASS_INPUT_ATTACHMENT_ASPECT_CREATE_INFO) {
+            if (rp2_ia_aspects) {
+                ICD_ERROR("vkCreateRenderPass2: duplicate "
+                          "VkRenderPassInputAttachmentAspectCreateInfo in "
+                          "pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            rp2_ia_aspects =
+                reinterpret_cast<const VkRenderPassInputAttachmentAspectCreateInfo*>(
+                    b);
+        } else {
+            ICD_ERROR("vkCreateRenderPass2: unsupported pNext structure sType "
+                      "%u", static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
-    if (pCreateInfo->attachmentCount > 10) {
-        ICD_ERROR("vkCreateRenderPass2: 0..10 attachments are supported "
+    if (pCreateInfo->attachmentCount > 64) {
+        ICD_ERROR("vkCreateRenderPass2: at most 64 attachments are supported "
                   "(got %u)", pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -29378,6 +29455,64 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     if ((pCreateInfo->attachmentCount > 0 && !pCreateInfo->pAttachments) ||
         !pCreateInfo->pSubpasses)
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (rp2_ia_aspects) {
+        if (!device_has_maintenance2(reinterpret_cast<VkDevice_T*>(device))) {
+            ICD_ERROR("vkCreateRenderPass2: "
+                      "VkRenderPassInputAttachmentAspectCreateInfo requires "
+                      "Vulkan 1.1 or VK_KHR_maintenance2");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (rp2_ia_aspects->aspectReferenceCount == 0 ||
+            !rp2_ia_aspects->pAspectReferences) {
+            ICD_ERROR("vkCreateRenderPass2: "
+                      "VkRenderPassInputAttachmentAspectCreateInfo requires a "
+                      "non-zero aspectReferenceCount and non-null "
+                      "pAspectReferences");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t i = 0; i < rp2_ia_aspects->aspectReferenceCount; ++i) {
+            const VkInputAttachmentAspectReference& ref =
+                rp2_ia_aspects->pAspectReferences[i];
+            if (ref.subpass >= pCreateInfo->subpassCount) {
+                ICD_ERROR("vkCreateRenderPass2: input attachment aspect "
+                          "reference %u subpass %u is outside the render pass",
+                          i, ref.subpass);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkSubpassDescription2& sp =
+                pCreateInfo->pSubpasses[ref.subpass];
+            if (ref.inputAttachmentIndex >= sp.inputAttachmentCount ||
+                !sp.pInputAttachments) {
+                ICD_ERROR("vkCreateRenderPass2: input attachment aspect "
+                          "reference %u index %u is outside subpass %u's "
+                          "inputAttachmentCount %u", i,
+                          ref.inputAttachmentIndex, ref.subpass,
+                          sp.inputAttachmentCount);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkAttachmentReference2& ir =
+                sp.pInputAttachments[ref.inputAttachmentIndex];
+            if (ir.attachment == VK_ATTACHMENT_UNUSED ||
+                ir.attachment >= pCreateInfo->attachmentCount) {
+                ICD_ERROR("vkCreateRenderPass2: input attachment aspect "
+                          "reference %u targets an unused or out-of-range "
+                          "attachment", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            const VkFormat fmt =
+                pCreateInfo->pAttachments[ir.attachment].format;
+            if (ref.aspectMask == 0 ||
+                (ref.aspectMask & ~VK_IMAGE_ASPECT_COLOR_BIT) != 0 ||
+                !is_color_attachment_format(fmt)) {
+                ICD_ERROR("vkCreateRenderPass2: input attachment aspect "
+                          "reference %u aspectMask 0x%x is not a supported "
+                          "colour aspect for attachment %u format %d", i,
+                          static_cast<unsigned>(ref.aspectMask),
+                          ir.attachment, static_cast<int>(fmt));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+    }
     if (pCreateInfo->correlatedViewMaskCount != 0) {
         if (!pCreateInfo->pCorrelatedViewMasks) {
             ICD_ERROR("vkCreateRenderPass2: correlatedViewMaskCount %u with "
@@ -29473,7 +29608,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
         subpass_count);
     std::vector<std::vector<uint32_t>> preserve_storage(subpass_count);
     std::vector<VkAttachmentReference> depth_storage(subpass_count);
-    const VkSubpassDescriptionDepthStencilResolve* ds_resolve = nullptr;
+    std::vector<const VkSubpassDescriptionDepthStencilResolve*> ds_resolves(
+        subpass_count, nullptr);
     for (uint32_t s = 0; s < subpass_count; ++s) {
         const VkSubpassDescription2& sp2 = pCreateInfo->pSubpasses[s];
         if (sp2.sType != VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2) {
@@ -29491,21 +29627,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
              b; b = b->pNext) {
             if (b->sType ==
                 VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) {
-                if (s + 1 != subpass_count) {
-                    ICD_ERROR("vkCreateRenderPass2: depth/stencil resolve is "
-                              "only supported on the last subpass");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                if (ds_resolve) {
+                if (ds_resolves[s]) {
                     ICD_ERROR("vkCreateRenderPass2: duplicate "
                               "VkSubpassDescriptionDepthStencilResolve in "
                               "subpass %u pNext", s);
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                ds_resolve = reinterpret_cast<
+                ds_resolves[s] = reinterpret_cast<
                     const VkSubpassDescriptionDepthStencilResolve*>(b);
-            } else if (b->sType !=
-                       VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_DEPTH_STENCIL_RESOLVE) {
+            } else {
                 ICD_ERROR("vkCreateRenderPass2: unsupported subpass pNext "
                           "structure type %u",
                           static_cast<unsigned>(b->sType));
@@ -29615,11 +29745,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
                                        ? nullptr
                                        : preserve_storage[s].data();
     }
-    if (ds_resolve && !ds_resolve->pDepthStencilResolveAttachment) {
-        ICD_ERROR("vkCreateRenderPass2: VkSubpassDescriptionDepthStencilResolve "
-                  "has a null pDepthStencilResolveAttachment");
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
     std::vector<VkSubpassDependency> deps;
     std::vector<int32_t> view_offsets;
     if (pCreateInfo->dependencyCount && !pCreateInfo->pDependencies) {
@@ -29669,8 +29794,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     rpi.pSubpasses = subs.data();
     rpi.dependencyCount = static_cast<uint32_t>(deps.size());
     rpi.pDependencies = deps.empty() ? nullptr : deps.data();
-    return create_render_pass_impl(device, &rpi, ds_resolve, view_masks,
-                                   view_offsets, pRenderPass);
+    // VUID-VkRenderPassCreateInfo2-viewMask-03059: all-zero view masks may
+    // not carry VK_DEPENDENCY_VIEW_LOCAL_BIT on render pass 2.
+    return create_render_pass_impl(device, &rpi, ds_resolves, view_masks,
+                                   view_offsets, false, pRenderPass,
+                                   rp2_ia_aspects);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(
@@ -29682,14 +29810,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(
     if (is_obj(&rp->h, ObjType::RenderPass)) free_obj(rp);
 }
 
-struct ExpectedAttachmentInfo {
-    const char* role;
-    uint32_t index;
-    VkFormat format;
-    VkImageUsageFlags required_usage;
-    uint32_t min_layers;
-};
-
 static uint32_t fb_view_mask_layers(uint32_t mask) {
     if (mask == 0) return 1u;
     uint32_t layers = 0;
@@ -29700,112 +29820,87 @@ static uint32_t fb_view_mask_layers(uint32_t mask) {
     return layers;
 }
 
-// Canonical attachment list shared by the non-imageless and imageless paths:
-// colour 0..C-1, optional depth at C, optional per-colour 1x resolves, then
-// optional depth/stencil resolve.  Mirrors vkCreateRenderPass(2).
+
+// Attachment requirements in render-pass attachment order (shared by the
+// ordinary and imageless framebuffer paths).
 static std::vector<ExpectedAttachmentInfo> expected_render_pass_attachments(
     const VkRenderPass_T* rp) {
     std::vector<ExpectedAttachmentInfo> expected;
-    const uint32_t color_count =
-        static_cast<uint32_t>(rp->color_formats.size());
-    const uint32_t resolve_index =
-        color_count + (rp->has_depth ? 1u : 0u);
-    auto required_color_layers = [&](uint32_t att) -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-            bool used = false;
-            for (const VkAttachmentReference& r : sub.colors)
-                if (r.attachment == att) used = true;
-            for (const VkAttachmentReference& r : sub.inputs)
-                if (r.attachment == att) used = true;
-            if (used)
-                need = std::max(need,
-                                fb_view_mask_layers(sub.view_mask));
+    expected.reserve(rp->attachments.size());
+    for (uint32_t i = 0; i < rp->attachments.size(); ++i) {
+        const VkRenderPassAttachment& att = rp->attachments[i];
+        VkImageUsageFlags need = 0;
+        const char* role = "unused";
+        if (att.roles & kAttColor) {
+            need |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            role = "colour";
         }
-        return need;
-    };
-    auto required_depth_layers = [&]() -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses)
-            if (sub.has_depth)
-                need = std::max(need,
-                                fb_view_mask_layers(sub.view_mask));
-        return need;
-    };
-    auto required_resolve_layers = [&](uint32_t att) -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-            bool used = false;
-            for (const VkAttachmentReference& r : sub.resolves)
-                if (r.attachment == att) used = true;
-            if (used)
-                need = std::max(need,
-                                fb_view_mask_layers(sub.view_mask));
+        if (att.roles & kAttResolve) {
+            need |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            if (!(att.roles & kAttColor)) role = "resolve";
         }
-        return need;
-    };
-    for (uint32_t i = 0; i < color_count; ++i) {
-        bool used_as_input = false;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses)
-            for (const VkAttachmentReference& r : sub.inputs)
-                if (r.attachment == i) used_as_input = true;
-        VkImageUsageFlags need = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        if (used_as_input) need |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-        expected.push_back({"colour", i, rp->color_formats[i], need,
-                            required_color_layers(i)});
-    }
-    if (rp->has_depth) {
-        bool depth_used_as_input = false;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses)
-            for (const VkAttachmentReference& r : sub.inputs)
-                if (r.attachment == color_count) depth_used_as_input = true;
-        VkImageUsageFlags depth_need =
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
-        if (depth_used_as_input)
-            depth_need |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-        expected.push_back({"depth/stencil", 0, rp->depth_format,
-                            depth_need, required_depth_layers()});
-    }
-    if (rp->has_resolve) {
-        for (uint32_t i = 0; i < color_count; ++i) {
-            expected.push_back(
-                {"resolve", i, rp->resolve_formats[i],
-                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                 required_resolve_layers(resolve_index + i)});
+        if (att.roles & (kAttDepth | kAttDsResolve)) {
+            need |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+            if (att.roles & kAttDepth) role = "depth/stencil";
+            else if (!(att.roles & kAttColor)) {
+                role = "depth/stencil resolve";
+            }
         }
-    }
-    if (rp->has_ds_resolve) {
-        expected.push_back(
-            {"depth/stencil resolve", 0, rp->ds_resolve_format,
-             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-             rp->multiview
-                 ? fb_view_mask_layers(rp->subpasses.back().view_mask)
-                 : 1u});
-    }
-    auto required_input_layers = [&](uint32_t att) -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-            bool used = false;
-            for (const VkAttachmentReference& r : sub.inputs)
-                if (r.attachment == att) used = true;
-            if (used)
-                need = std::max(need,
-                                fb_view_mask_layers(sub.view_mask));
+        if (att.roles & kAttInput) {
+            need |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            if (!(att.roles &
+                  (kAttColor | kAttResolve | kAttDepth | kAttDsResolve)))
+                role = "input";
         }
-        return need;
-    };
-    for (const VkExtraInputAttachment& extra : rp->extra_inputs) {
-        expected.push_back({"input", extra.index, extra.format,
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                            required_input_layers(extra.index)});
+        uint32_t min_layers = 1;
+        if (rp->multiview) {
+            for (const VkRenderSubpassDesc& sub : rp->subpasses) {
+                if (attachment_used_by_subpass(sub, i, att.roles))
+                    min_layers = std::max(
+                        min_layers, fb_view_mask_layers(sub.view_mask));
+            }
+        }
+        expected.push_back({role, i, att.desc.format, att.desc.samples,
+                            need, min_layers});
     }
     return expected;
 }
 
+// Two attachment views alias when they reference the same image and their
+// selected array-layer ranges overlap (distinct disjoint layers are legal in
+// a layered attachment framebuffer).
+static bool attachment_views_overlap(const VkImageView_T* a,
+                                     const VkImageView_T* b) {
+    if (!a || !b || a->image != b->image) return false;
+    const uint32_t a0 = a->base_array_layer;
+    const uint32_t a1 = a0 + std::max(1u, a->layer_count);
+    const uint32_t b0 = b->base_array_layer;
+    const uint32_t b1 = b0 + std::max(1u, b->layer_count);
+    return a0 < b1 && b0 < a1;
+}
+
+static void populate_legacy_view_aliases(const VkRenderPass_T* rp,
+                                         const std::vector<VkImageView_T*>& views,
+                                         FramebufferViewSet* out) {
+    out->all_views = views;
+    out->color_views.clear();
+    out->resolve_views.clear();
+    out->depth_view = nullptr;
+    out->ds_resolve_view = nullptr;
+    for (uint32_t i = 0; i < views.size() && i < rp->attachments.size(); ++i) {
+        const uint32_t roles = rp->attachments[i].roles;
+        if (roles & kAttColor) out->color_views.push_back(views[i]);
+        if (roles & kAttResolve) out->resolve_views.push_back(views[i]);
+        if ((roles & kAttDepth) && !out->depth_view)
+            out->depth_view = views[i];
+        if ((roles & kAttDsResolve) && !out->ds_resolve_view)
+            out->ds_resolve_view = views[i];
+    }
+    out->color_view =
+        out->color_views.empty() ? nullptr : out->color_views[0];
+    out->resolve_view =
+        out->resolve_views.empty() ? nullptr : out->resolve_views[0];
+}
 
 // Validate the VkFramebufferAttachmentImageInfo array of an imageless
 // framebuffer against the render pass attachment roles, usage, dimensions,
@@ -29850,17 +29945,23 @@ static VkResult validate_imageless_attachment_infos(
                       static_cast<unsigned>(info.usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((info.usage & e.required_usage) != e.required_usage) {
+        // Attachment image info usage carries the attach/clear capabilities;
+        // input-attachment read usage is checked on the actual view at
+        // vkCmdBeginRenderPass.  Accept a render pass where an attachment is
+        // both colour and input without requiring the info to repeat INPUT.
+        const VkImageUsageFlags info_required =
+            e.required_usage & ~static_cast<VkImageUsageFlags>(
+                                   VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+        if ((info.usage & info_required) != info_required) {
             ICD_ERROR("%s: %s attachment %u usage 0x%x does not include the "
                       "required 0x%x", what, e.role, e.index,
                       static_cast<unsigned>(info.usage),
-                      static_cast<unsigned>(e.required_usage));
+                      static_cast<unsigned>(info_required));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (info.width != width || info.height != height) {
-            ICD_ERROR("%s: %s attachment %u image info extent %ux%u does "
-                      "not match the framebuffer extent %ux%u (the bounded "
-                      "path requires exact dimensions)",
+        if (info.width < width || info.height < height) {
+            ICD_ERROR("%s: %s attachment %u image info extent %ux%u is "
+                      "smaller than the framebuffer extent %ux%u",
                       what, e.role, e.index, info.width, info.height, width,
                       height);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -29996,17 +30097,17 @@ static VkResult resolve_imageless_framebuffer_views(
                       static_cast<unsigned>(info.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (v->image->info.usage != info.usage) {
-            ICD_ERROR("%s: %s attachment %u image usage 0x%x does not equal "
+        if ((v->image->info.usage & info.usage) != info.usage) {
+            ICD_ERROR("%s: %s attachment %u image usage 0x%x does not include "
                       "the imageless framebuffer image info usage 0x%x",
                       what, e.role, e.index,
                       static_cast<unsigned>(v->image->info.usage),
                       static_cast<unsigned>(info.usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((v->usage & ~info.usage) != 0) {
-            ICD_ERROR("%s: %s attachment %u view usage 0x%x is not a subset "
-                      "of the imageless framebuffer image info usage 0x%x",
+        if ((v->usage & info.usage) != info.usage) {
+            ICD_ERROR("%s: %s attachment %u view usage 0x%x does not include "
+                      "the imageless framebuffer image info usage 0x%x",
                       what, e.role, e.index,
                       static_cast<unsigned>(v->usage),
                       static_cast<unsigned>(info.usage));
@@ -30015,11 +30116,12 @@ static VkResult resolve_imageless_framebuffer_views(
         const uint32_t view_w = image_view_effective_width(v);
         const uint32_t view_h = image_view_effective_height(v);
         if (view_w != info.width || view_h != info.height ||
-            view_w != fb->width || view_h != fb->height) {
+            view_w < fb->width || view_h < fb->height) {
             ICD_ERROR("%s: %s attachment %u image view extent %ux%u does not "
-                      "match the imageless framebuffer image info/framebuffer "
-                      "extent %ux%u", what, e.role, e.index,
-                      view_w, view_h, fb->width, fb->height);
+                      "match the imageless framebuffer image info %ux%u "
+                      "(framebuffer %ux%u)", what, e.role, e.index,
+                      view_w, view_h, info.width, info.height,
+                      fb->width, fb->height);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (v->mip_levels != 1) {
@@ -30062,16 +30164,11 @@ static VkResult resolve_imageless_framebuffer_views(
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (!multiview_sample_ok(v, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        bool is_resolve = std::strcmp(e.role, "resolve") == 0 ||
-                          std::strcmp(e.role, "depth/stencil resolve") == 0;
-        const VkSampleCountFlagBits want_samples =
-            is_resolve ? VK_SAMPLE_COUNT_1_BIT : rp->samples;
-        if (v->image->info.samples != want_samples) {
-            ICD_ERROR("%s: %s attachment %u image is %dx but %s expects %dx",
-                      what, e.role, e.index,
+        if (v->image->info.samples != e.samples) {
+            ICD_ERROR("%s: %s attachment %u image is %dx but the render pass "
+                      "declares %dx", what, e.role, e.index,
                       static_cast<int>(v->image->info.samples),
-                      is_resolve ? "a resolve attachment" : "the render pass",
-                      static_cast<int>(want_samples));
+                      static_cast<int>(e.samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         all_views.push_back(v);
@@ -30080,34 +30177,17 @@ static VkResult resolve_imageless_framebuffer_views(
     for (size_t a = 0; a < all_views.size(); ++a) {
         for (size_t b = a + 1; b < all_views.size(); ++b) {
             if (all_views[a] && all_views[b] &&
-                all_views[a]->image == all_views[b]->image) {
+                attachment_views_overlap(all_views[a], all_views[b])) {
                 ICD_ERROR("%s: attachment slots %zu and %zu alias the same "
-                          "image (attachment aliasing is rejected)", what, a,
-                          b);
+                          "image subresource (attachment aliasing is "
+                          "rejected)", what, a, b);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
     }
-    const uint32_t color_count =
-        static_cast<uint32_t>(rp->color_formats.size());
-    const uint32_t resolve_index =
-        color_count + (rp->has_depth ? 1u : 0u);
-    const uint32_t ds_resolve_index =
-        resolve_index + (rp->has_resolve ? color_count : 0u);
+    out->attachments = all_views;
     out->all_views = all_views;
-    out->color_views.assign(all_views.begin(),
-                            all_views.begin() + color_count);
-    out->color_view =
-        out->color_views.empty() ? nullptr : out->color_views[0];
-    out->depth_view = rp->has_depth ? all_views[color_count] : nullptr;
-    if (rp->has_resolve) {
-        out->resolve_views.assign(all_views.begin() + resolve_index,
-                                  all_views.begin() + resolve_index +
-                                      color_count);
-        out->resolve_view = out->resolve_views[0];
-    }
-    out->ds_resolve_view =
-        rp->has_ds_resolve ? all_views[ds_resolve_index] : nullptr;
+    populate_legacy_view_aliases(rp, all_views, out);
     return VK_SUCCESS;
 }
 
@@ -30178,33 +30258,38 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         ICD_ERROR("vkCreateFramebuffer: invalid render pass");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    const uint32_t color_count = static_cast<uint32_t>(rp->color_formats.size());
+    if (rp->device != dev) {
+        ICD_ERROR("vkCreateFramebuffer: render pass belongs to a different "
+                  "device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const uint32_t expected_attachments =
-        color_count + (rp->has_depth ? 1u : 0u) +
-        (rp->has_resolve ? color_count : 0u) +
-        (rp->has_ds_resolve ? 1u : 0u) +
-        static_cast<uint32_t>(rp->extra_inputs.size());
+        static_cast<uint32_t>(rp->attachments.size());
     if (pCreateInfo->attachmentCount != expected_attachments ||
         (!imageless && expected_attachments > 0 &&
          !pCreateInfo->pAttachments)) {
         ICD_ERROR("vkCreateFramebuffer: the render pass expects %u "
-                  "attachment(s) (%u colour%s), got %u",
-                  expected_attachments, color_count,
-                  rp->has_depth ? " + depth" : "",
+                  "attachment(s), got %u", expected_attachments,
                   pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (pCreateInfo->width == 0 || pCreateInfo->height == 0) {
+        ICD_ERROR("vkCreateFramebuffer: width and height must be non-zero "
+                  "(got %ux%u)", pCreateInfo->width, pCreateInfo->height);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->layers != 1) {
+        ICD_ERROR("vkCreateFramebuffer: layers must be 1%s",
+                  rp->multiview ? " (multiview selects layers via the view "
+                                  "mask)" : "");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (imageless) {
-        // Validate the imageless attachment descriptions (flags, usage,
-        // subresource/layer counts and view formats) against the render pass
-        // before allocating the framebuffer.  No views are stored at creation
-        // time; VkRenderPassAttachmentBeginInfo supplies them at begin.
         if (attachments_ci->attachmentImageInfoCount != expected_attachments) {
             ICD_ERROR("vkCreateFramebuffer: "
                       "VkFramebufferAttachmentsCreateInfo "
                       "attachmentImageInfoCount %u must equal attachmentCount "
-                      "%u",
-                      attachments_ci->attachmentImageInfoCount,
+                      "%u", attachments_ci->attachmentImageInfoCount,
                       expected_attachments);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -30264,54 +30349,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
         return VK_SUCCESS;
     }
-    // Vulkan 1.1 multiview: each attachment used by a subpass must expose
-    // layers greater than the most-significant view-mask bit of the subpasses
-    // that use it; framebuffer layers must be 1.
-    const uint32_t resolve_index =
-        color_count + (rp->has_depth ? 1u : 0u);
-    auto view_mask_layers = [](uint32_t mask) -> uint32_t {
-        if (mask == 0) return 1u;
-        uint32_t layers = 0;
-        while (mask) {
-            ++layers;
-            mask >>= 1;
-        }
-        return layers;
-    };
-    auto required_color_layers = [&](uint32_t att) -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-            bool used = false;
-            for (const VkAttachmentReference& r : sub.colors)
-                if (r.attachment == att) used = true;
-            for (const VkAttachmentReference& r : sub.inputs)
-                if (r.attachment == att) used = true;
-            if (used)
-                need = std::max(need, view_mask_layers(sub.view_mask));
-        }
-        return need;
-    };
-    auto required_depth_layers = [&]() -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses)
-            if (sub.has_depth)
-                need = std::max(need, view_mask_layers(sub.view_mask));
-        return need;
-    };
-    auto required_resolve_layers = [&](uint32_t att) -> uint32_t {
-        if (!rp->multiview) return 1u;
-        uint32_t need = 1u;
-        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-            bool used = false;
-            for (const VkAttachmentReference& r : sub.resolves)
-                if (r.attachment == att) used = true;
-            if (used)
-                need = std::max(need, view_mask_layers(sub.view_mask));
-        }
-        return need;
-    };
+    const std::vector<ExpectedAttachmentInfo> expected =
+        expected_render_pass_attachments(rp);
     auto layer_view_ok = [&](VkImageView_T* iv, uint32_t required,
                              const char* role, uint32_t index) -> bool {
         if (!rp->multiview) {
@@ -30352,398 +30391,96 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         }
         return true;
     };
-    VkImageView_T* view = nullptr;
-    std::vector<VkImageView_T*> color_views;
-    for (uint32_t i = 0; i < color_count; ++i) {
-        VkImageView_T* cv = reinterpret_cast<VkImageView_T*>(
+    std::vector<VkImageView_T*> views(expected_attachments, nullptr);
+    for (uint32_t i = 0; i < expected_attachments; ++i) {
+        const ExpectedAttachmentInfo& e = expected[i];
+        VkImageView_T* v = reinterpret_cast<VkImageView_T*>(
             pCreateInfo->pAttachments[i]);
-        if (!is_obj(&cv->h, ObjType::ImageView) || !cv->image ||
-            !is_obj(&cv->image->h, ObjType::Image)) {
-            ICD_ERROR("vkCreateFramebuffer: invalid colour attachment %u "
-                      "image view", i);
+        if (!v || !is_obj(&v->h, ObjType::ImageView) || !v->image ||
+            !is_obj(&v->image->h, ObjType::Image)) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u is an invalid "
+                      "image view", e.role, e.index);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!cv->image->bound) {
-            ICD_ERROR("vkCreateFramebuffer: colour attachment %u image is "
-                      "not bound to memory", i);
+        if (v->device != dev || v->image->device != dev) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u belongs to a "
+                      "different device", e.role, e.index);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (!(cv->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-            ICD_ERROR("vkCreateFramebuffer: colour attachment %u view usage "
-                      "0x%x does not include COLOR_ATTACHMENT usage", i,
-                      static_cast<unsigned>(cv->usage));
+        if (!v->image->bound) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u image is not "
+                      "bound to memory", e.role, e.index);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((e.required_usage != 0 &&
+             (v->usage & e.required_usage) != e.required_usage)) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u view usage 0x%x "
+                      "does not include the required usage 0x%x", e.role,
+                      e.index, static_cast<unsigned>(v->usage),
+                      static_cast<unsigned>(e.required_usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (!layer_view_ok(cv, required_color_layers(i), "colour", i))
+        if (!layer_view_ok(v, e.min_layers, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (!multiview_sample_ok(cv, "colour", i))
+        if (!multiview_sample_ok(v, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (cv->format != rp->color_formats[i]) {
-            ICD_ERROR("vkCreateFramebuffer: colour view %u format %d does not "
-                      "match the render pass colour format %d", i,
-                      static_cast<int>(cv->format),
-                      static_cast<int>(rp->color_formats[i]));
+        if (v->format != e.format) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u view format %d "
+                      "does not match the render pass format %d", e.role,
+                      e.index, static_cast<int>(v->format),
+                      static_cast<int>(e.format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        if (cv->image->info.samples != rp->samples) {
-            ICD_ERROR("vkCreateFramebuffer: colour attachment %u is %dx but "
-                      "the render pass expects %dx", i,
-                      static_cast<int>(cv->image->info.samples),
-                      static_cast<int>(rp->samples));
+        if (v->image->info.samples != e.samples) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u image has %d "
+                      "samples but the render pass declares %d", e.role,
+                      e.index, static_cast<int>(v->image->info.samples),
+                      static_cast<int>(e.samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (!color_views.empty() &&
-            (image_view_effective_width(cv) !=
-                 image_view_effective_width(color_views[0]) ||
-             image_view_effective_height(cv) !=
-                 image_view_effective_height(color_views[0]))) {
-            ICD_ERROR("vkCreateFramebuffer: colour attachment %u extent does "
-                      "not match attachment 0", i);
+        if (v->mip_levels != 1) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u view must select "
+                      "a single mip level (got %u)", e.role, e.index,
+                      v->mip_levels);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        color_views.push_back(cv);
+        if (v->image->info.extent.width < pCreateInfo->width ||
+            v->image->info.extent.height < pCreateInfo->height) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u extent %ux%u is "
+                      "smaller than the framebuffer %ux%u", e.role, e.index,
+                      v->image->info.extent.width,
+                      v->image->info.extent.height, pCreateInfo->width,
+                      pCreateInfo->height);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        views[i] = v;
     }
-    view = color_views.empty() ? nullptr : color_views[0];
-    VkImageView_T* depth_view = nullptr;
-    if (rp->has_depth) {
-        depth_view = reinterpret_cast<VkImageView_T*>(
-            pCreateInfo->pAttachments[color_count]);
-        if (!is_obj(&depth_view->h, ObjType::ImageView) ||
-            !depth_view->image ||
-            !is_obj(&depth_view->image->h, ObjType::Image)) {
-            ICD_ERROR("vkCreateFramebuffer: invalid depth attachment image "
-                      "view");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!depth_view->image->bound) {
-            ICD_ERROR("vkCreateFramebuffer: depth attachment image is not "
-                      "bound to memory");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!(depth_view->usage &
-              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-            ICD_ERROR("vkCreateFramebuffer: depth attachment view usage 0x%x "
-                      "does not include DEPTH_STENCIL_ATTACHMENT usage",
-                      static_cast<unsigned>(depth_view->usage));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!layer_view_ok(depth_view, required_depth_layers(), "depth",
-                           0))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (!multiview_sample_ok(depth_view, "depth", 0))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (depth_view->format != rp->depth_format) {
-            ICD_ERROR("vkCreateFramebuffer: depth view format %d does not "
-                      "match the render pass depth format %d",
-                      static_cast<int>(depth_view->format),
-                      static_cast<int>(rp->depth_format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (depth_view->image->info.samples != rp->samples) {
-            ICD_ERROR("vkCreateFramebuffer: depth attachment is %dx but the "
-                      "render pass expects %dx",
-                      static_cast<int>(depth_view->image->info.samples),
-                      static_cast<int>(rp->samples));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!color_views.empty() &&
-            (image_view_effective_width(depth_view) !=
-                 image_view_effective_width(color_views[0]) ||
-             image_view_effective_height(depth_view) !=
-                 image_view_effective_height(color_views[0]))) {
-            ICD_ERROR("vkCreateFramebuffer: depth attachment extent does not "
-                      "match the colour attachment");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
-    std::vector<VkImageView_T*> resolve_views;
-    if (rp->has_resolve) {
-        for (uint32_t i = 0; i < color_count; ++i) {
-            VkImageView_T* resolve_view =
-                reinterpret_cast<VkImageView_T*>(
-                    pCreateInfo->pAttachments[resolve_index + i]);
-            if (!is_obj(&resolve_view->h, ObjType::ImageView) ||
-                !resolve_view->image ||
-                !is_obj(&resolve_view->image->h, ObjType::Image)) {
-                ICD_ERROR("vkCreateFramebuffer: invalid resolve attachment %u "
-                          "image view", i);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (!resolve_view->image->bound) {
-                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u image "
-                          "is not bound to memory", i);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (!(resolve_view->usage &
-                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
-                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u view "
-                          "usage 0x%x does not include COLOR_ATTACHMENT usage",
-                          i, static_cast<unsigned>(resolve_view->usage));
+    // Bounded path: no two attachment slots may alias the same image.
+    for (size_t a = 0; a < views.size(); ++a) {
+        for (size_t b = a + 1; b < views.size(); ++b) {
+            if (views[a] && views[b] &&
+                attachment_views_overlap(views[a], views[b])) {
+                ICD_ERROR("vkCreateFramebuffer: attachment slots %zu and %zu "
+                          "alias the same image subresource (attachment "
+                          "aliasing is rejected)", a, b);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if (!layer_view_ok(resolve_view,
-                               required_resolve_layers(resolve_index + i),
-                               "resolve", i))
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            if (!multiview_sample_ok(resolve_view, "resolve", i))
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            if (resolve_view->format != rp->resolve_formats[i]) {
-                ICD_ERROR("vkCreateFramebuffer: resolve view %u format %d does "
-                          "not match the render pass resolve format %d", i,
-                          static_cast<int>(resolve_view->format),
-                          static_cast<int>(rp->resolve_formats[i]));
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if (resolve_view->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u must be "
-                          "1x", i);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if (image_view_effective_width(resolve_view) !=
-                    image_view_effective_width(color_views[0]) ||
-                image_view_effective_height(resolve_view) !=
-                    image_view_effective_height(color_views[0])) {
-                ICD_ERROR("vkCreateFramebuffer: resolve attachment %u extent "
-                          "does not match the colour attachment", i);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            resolve_views.push_back(resolve_view);
-        }
-    }
-    VkImageView_T* ds_resolve_view = nullptr;
-    if (rp->has_ds_resolve) {
-        const uint32_t ds_index =
-            color_count + (rp->has_depth ? 1u : 0u) +
-            (rp->has_resolve ? color_count : 0u);
-        ds_resolve_view = reinterpret_cast<VkImageView_T*>(
-            pCreateInfo->pAttachments[ds_index]);
-        if (!is_obj(&ds_resolve_view->h, ObjType::ImageView) ||
-            !ds_resolve_view->image ||
-            !is_obj(&ds_resolve_view->image->h, ObjType::Image)) {
-            ICD_ERROR("vkCreateFramebuffer: invalid depth/stencil resolve "
-                      "attachment image view");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!ds_resolve_view->image->bound) {
-            ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
-                      "image is not bound to memory");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!(ds_resolve_view->usage &
-              VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) {
-            ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
-                      "view usage 0x%x does not include "
-                      "DEPTH_STENCIL_ATTACHMENT usage",
-                      static_cast<unsigned>(ds_resolve_view->usage));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const uint32_t ds_required =
-            rp->multiview
-                ? view_mask_layers(rp->subpasses.back().view_mask)
-                : 1u;
-        if (!layer_view_ok(ds_resolve_view, ds_required,
-                           "depth/stencil resolve", 0))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (!multiview_sample_ok(ds_resolve_view, "depth/stencil resolve",
-                                 0))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (ds_resolve_view->format != rp->ds_resolve_format) {
-            ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve view format "
-                      "%d does not match the render pass resolve format %d",
-                      static_cast<int>(ds_resolve_view->format),
-                      static_cast<int>(rp->ds_resolve_format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (ds_resolve_view->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
-                      "must be 1x");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const VkImageView_T* ref_extent_view =
-            color_views.empty()
-                ? (depth_view ? depth_view : nullptr)
-                : color_views[0];
-        if (ref_extent_view &&
-            (image_view_effective_width(ds_resolve_view) !=
-                 image_view_effective_width(ref_extent_view) ||
-             image_view_effective_height(ds_resolve_view) !=
-                 image_view_effective_height(ref_extent_view))) {
-            ICD_ERROR("vkCreateFramebuffer: depth/stencil resolve attachment "
-                      "extent does not match the colour attachment");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
-    std::vector<VkImageView_T*> extra_input_views;
-    for (const VkExtraInputAttachment& extra : rp->extra_inputs) {
-        VkImageView_T* iv = reinterpret_cast<VkImageView_T*>(
-            pCreateInfo->pAttachments[extra.index]);
-        if (!is_obj(&iv->h, ObjType::ImageView) || !iv->image ||
-            !is_obj(&iv->image->h, ObjType::Image)) {
-            ICD_ERROR("vkCreateFramebuffer: invalid input attachment %u "
-                      "image view", extra.index);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!iv->image->bound) {
-            ICD_ERROR("vkCreateFramebuffer: input attachment %u image is not "
-                      "bound to memory", extra.index);
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        if (!(iv->usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) {
-            ICD_ERROR("vkCreateFramebuffer: input attachment %u view usage "
-                      "0x%x does not include INPUT_ATTACHMENT usage",
-                      extra.index, static_cast<unsigned>(iv->usage));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        uint32_t need_layers = 1u;
-        if (rp->multiview) {
-            for (const VkRenderSubpassDesc& sub : rp->subpasses) {
-                bool used = false;
-                for (const VkAttachmentReference& r : sub.inputs)
-                    if (r.attachment == extra.index) used = true;
-                if (used)
-                    need_layers = std::max(need_layers,
-                                           view_mask_layers(sub.view_mask));
-            }
-        }
-        if (!layer_view_ok(iv, need_layers, "input", extra.index))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (!multiview_sample_ok(iv, "input", extra.index))
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        if (iv->format != extra.format) {
-            ICD_ERROR("vkCreateFramebuffer: input view %u format %d does not "
-                      "match the render pass input format %d", extra.index,
-                      static_cast<int>(iv->format),
-                      static_cast<int>(extra.format));
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (iv->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateFramebuffer: input attachment %u must be 1x",
-                      extra.index);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        const VkImage_T* ref = !color_views.empty()
-                                   ? color_views[0]->image
-                                   : (depth_view ? depth_view->image
-                                                 : nullptr);
-        if (ref &&
-            (iv->image->info.extent.width != ref->info.extent.width ||
-             iv->image->info.extent.height != ref->info.extent.height)) {
-            ICD_ERROR("vkCreateFramebuffer: input attachment %u extent does "
-                      "not match the render-pass attachment extent",
-                      extra.index);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        extra_input_views.push_back(iv);
-    }
-    std::vector<VkImageView_T*> all_views(rp->attachment_count, nullptr);
-    for (uint32_t i = 0; i < color_count; ++i)
-        if (i < color_views.size()) all_views[i] = color_views[i];
-    if (rp->has_depth && color_count < all_views.size())
-        all_views[color_count] = depth_view;
-    if (rp->has_resolve) {
-        for (uint32_t i = 0; i < color_count; ++i)
-            if (resolve_index + i < all_views.size())
-                all_views[resolve_index + i] =
-                    i < resolve_views.size() ? resolve_views[i] : nullptr;
-    }
-    if (rp->has_ds_resolve) {
-        const uint32_t ds_index =
-            resolve_index + (rp->has_resolve ? color_count : 0u);
-        if (ds_index < all_views.size()) all_views[ds_index] = ds_resolve_view;
-    }
-    for (size_t k = 0; k < rp->extra_inputs.size(); ++k) {
-        const uint32_t idx = rp->extra_inputs[k].index;
-        if (idx < all_views.size()) all_views[idx] = extra_input_views[k];
-    }
-    // G6.9g.4: every attachment slot must refer to a distinct image; using
-    // the same image for two slots (even through distinct views) is rejected
-    // loudly instead of silently corrupting aliased rendering/resolve.
-    {
-        std::vector<VkImageView_T*> slots = color_views;
-        if (depth_view) slots.push_back(depth_view);
-        for (VkImageView_T* rv : resolve_views) slots.push_back(rv);
-        if (ds_resolve_view) slots.push_back(ds_resolve_view);
-        for (VkImageView_T* iv : extra_input_views) slots.push_back(iv);
-        for (size_t a = 0; a < slots.size(); ++a) {
-            for (size_t b = a + 1; b < slots.size(); ++b) {
-                if (slots[a] && slots[b] && slots[a]->image &&
-                    slots[a]->image == slots[b]->image) {
-                    ICD_ERROR("vkCreateFramebuffer: attachment slots %zu and "
-                              "%zu alias the same image (attachment aliasing "
-                              "is rejected)", a, b);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-            }
-        }
-    }
-    if (pCreateInfo->layers != 1) {
-        ICD_ERROR("vkCreateFramebuffer: layers must be 1%s",
-                  rp->multiview ? " (multiview selects layers via the view "
-                                  "mask)" : "");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    const VkImageView_T* extent_view =
-        !color_views.empty() ? color_views[0]
-        : (depth_view ? depth_view
-                      : (extra_input_views.empty() ? nullptr
-                                                   : extra_input_views[0]));
-    if (extent_view) {
-        const uint32_t ew = image_view_effective_width(extent_view);
-        const uint32_t eh = image_view_effective_height(extent_view);
-        if (pCreateInfo->width != ew || pCreateInfo->height != eh) {
-            ICD_ERROR("vkCreateFramebuffer: extent %ux%u does not match the "
-                      "attachment %ux%u",
-                      pCreateInfo->width, pCreateInfo->height, ew, eh);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    } else if (pCreateInfo->width == 0 || pCreateInfo->height == 0) {
-        ICD_ERROR("vkCreateFramebuffer: zero-sized attachment-less "
-                  "framebuffer");
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    // G6.9g.4: the bounded render-pass/framebuffer path does not support
-    // aliased attachment storage.  Reject any two attachment slots backed by
-    // the same image (even through distinct views) loudly at creation time.
-    {
-        struct Slot {
-            VkImageView_T* view;
-            const char* role;
-            uint32_t index;
-        };
-        std::vector<Slot> slots;
-        for (uint32_t i = 0; i < color_views.size(); ++i)
-            slots.push_back({color_views[i], "colour", i});
-        if (depth_view) slots.push_back({depth_view, "depth/stencil", 0});
-        for (uint32_t i = 0; i < resolve_views.size(); ++i)
-            slots.push_back({resolve_views[i], "resolve", i});
-        if (ds_resolve_view)
-            slots.push_back({ds_resolve_view, "depth/stencil resolve", 0});
-        for (size_t i = 0; i < rp->extra_inputs.size(); ++i)
-            slots.push_back({extra_input_views[i], "input",
-                             rp->extra_inputs[i].index});
-        for (size_t a = 0; a < slots.size(); ++a) {
-            for (size_t b = a + 1; b < slots.size(); ++b) {
-                if (slots[a].view->image == slots[b].view->image) {
-                    ICD_ERROR("vkCreateFramebuffer: attachment storage alias "
-                              "is not supported (%s %u and %s %u share an "
-                              "image)", slots[a].role, slots[a].index,
-                              slots[b].role, slots[b].index);
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
             }
         }
     }
     VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
     fb->h.type = ObjType::Framebuffer;
-    fb->device = reinterpret_cast<VkDevice_T*>(device);
+    fb->device = dev;
     fb->render_pass = rp;
-    fb->color_views = color_views;
-    fb->color_view = view;
-    fb->depth_view = depth_view;
-    fb->resolve_views = resolve_views;
-    fb->resolve_view = resolve_views.empty() ? nullptr : resolve_views[0];
-    fb->ds_resolve_view = ds_resolve_view;
-    fb->all_views = all_views;
+    fb->attachments = views;
+    fb->all_views = views;
+    FramebufferViewSet legacy;
+    populate_legacy_view_aliases(rp, views, &legacy);
+    fb->color_views = legacy.color_views;
+    fb->color_view = legacy.color_view;
+    fb->depth_view = legacy.depth_view;
+    fb->resolve_views = legacy.resolve_views;
+    fb->resolve_view = legacy.resolve_view;
+    fb->ds_resolve_view = legacy.ds_resolve_view;
     fb->width = pCreateInfo->width;
     fb->height = pCreateInfo->height;
     *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
@@ -32676,8 +32413,7 @@ bool apply_descriptor_write(
                 // multiview and with an aspect selected in the render
                 // pass's VkRenderPassInputAttachmentAspectCreateInfo.
                 const bool color_input_fmt =
-                    v->format == VK_FORMAT_R8G8B8A8_UNORM ||
-                    v->format == VK_FORMAT_B8G8R8A8_UNORM;
+                    input_attachment_tex_format(v->format, nullptr);
                 const bool depth_input_fmt =
                     is_depth_image_format(v->format);
                 const bool view_ok =
@@ -33880,10 +33616,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             pipeline_subpass = ci.subpass;
-            subpass_declared_colors =
-                rp->subpasses[ci.subpass].declared_color_count;
-            subpass_active_colors = static_cast<uint32_t>(
-                rp->subpasses[ci.subpass].colors.size());
+            const VkRenderSubpassDesc& psub = rp->subpasses[ci.subpass];
+            subpass_declared_colors = psub.declared_color_count;
+            for (const VkAttachmentReference& cr : psub.colors)
+                if (cr.attachment != VK_ATTACHMENT_UNUSED)
+                    ++subpass_active_colors;
         }
         std::vector<VkFormat> pipeline_color_formats;
         VkFormat pipeline_depth_format = VK_FORMAT_UNDEFINED;
@@ -34082,13 +33819,27 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            if (subpass_active_colors > 0)
-                pipeline_color_formats = rp->color_formats;
-            pipeline_depth_format = rp->depth_format;
-            pipeline_has_depth = rp->has_depth &&
-                format_has_depth_aspect(rp->depth_format);
-            if (rp->has_depth && is_stencil_image_format(rp->depth_format))
-                pipeline_stencil_format = rp->depth_format;
+            if (subpass_active_colors > 0) {
+                const VkRenderSubpassDesc& psub = rp->subpasses[ci.subpass];
+                pipeline_color_formats.resize(psub.colors.size(),
+                                              VK_FORMAT_UNDEFINED);
+                for (uint32_t c = 0; c < psub.colors.size(); ++c) {
+                    if (psub.colors[c].attachment != VK_ATTACHMENT_UNUSED)
+                        pipeline_color_formats[c] =
+                            rp->attachments[psub.colors[c].attachment]
+                                .desc.format;
+                }
+            }
+            if (rp->subpasses[ci.subpass].has_depth) {
+                const VkFormat df =
+                    rp->attachments[rp->subpasses[ci.subpass]
+                                        .depth.attachment]
+                        .desc.format;
+                pipeline_has_depth = format_has_depth_aspect(df);
+                if (pipeline_has_depth) pipeline_depth_format = df;
+                if (is_stencil_image_format(df))
+                    pipeline_stencil_format = df;
+            }
         }
         if (!is_obj(&layout->h, ObjType::PipelineLayout)) {
             ICD_ERROR("vkCreateGraphicsPipelines: invalid pipeline layout");
@@ -35191,17 +34942,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (!dynamic_pipeline && pipeline_samples != rp->samples) {
+        const bool subpass_has_attachments =
+            !dynamic_pipeline &&
+            (subpass_active_colors > 0 ||
+             rp->subpasses[pipeline_subpass].has_depth);
+        if (!dynamic_pipeline && subpass_has_attachments &&
+            pipeline_samples != rp->subpasses[pipeline_subpass].samples) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d "
-                      "does not match the render pass sample count %d",
+                      "does not match the subpass sample count %d",
                       static_cast<int>(pipeline_samples),
-                      static_cast<int>(rp->samples));
+                      static_cast<int>(
+                          rp->subpasses[pipeline_subpass].samples));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT) {
             bool msaa_formats_ok = true;
             for (uint32_t c = 0; c < pipeline_color_formats.size(); ++c) {
+                if (pipeline_color_formats[c] == VK_FORMAT_UNDEFINED)
+                    continue;
                 if (!is_color_attachment_format(
                         pipeline_color_formats[c]) ||
                     is_narrow_color_attachment_format(
@@ -37502,45 +37261,90 @@ bool render_passes_compatible(const VkRenderPass_T* a,
                               const VkRenderPass_T* b) {
     if (a == b) return true;
     if (!a || !b) return false;
-    if (a->samples != b->samples) return false;
-    if (a->has_depth != b->has_depth) return false;
-    if (a->has_depth && a->depth_format != b->depth_format) return false;
-    if (a->color_formats != b->color_formats) return false;
-    if (a->has_resolve != b->has_resolve) return false;
-    if (a->has_resolve && a->resolve_formats != b->resolve_formats)
-        return false;
-    if (a->has_ds_resolve != b->has_ds_resolve) return false;
-    if (a->has_ds_resolve && a->ds_resolve_format != b->ds_resolve_format)
-        return false;
-    if (a->extra_inputs.size() != b->extra_inputs.size()) return false;
-    for (size_t i = 0; i < a->extra_inputs.size(); ++i)
-        if (a->extra_inputs[i].index != b->extra_inputs[i].index ||
-            a->extra_inputs[i].format != b->extra_inputs[i].format)
+    if (a->attachments.size() != b->attachments.size()) return false;
+    for (size_t i = 0; i < a->attachments.size(); ++i) {
+        const VkAttachmentDescription& da = a->attachments[i].desc;
+        const VkAttachmentDescription& db = b->attachments[i].desc;
+        if (da.format != db.format || da.samples != db.samples)
             return false;
+    }
     if (a->subpasses.size() != b->subpasses.size()) return false;
+    const bool single_subpass = a->subpasses.size() == 1;
+    auto ref_fmt_samples = [](const VkRenderPass_T* rp,
+                              const VkAttachmentReference& ref,
+                              VkFormat* fmt, VkSampleCountFlagBits* samples) {
+        if (ref.attachment == VK_ATTACHMENT_UNUSED ||
+            ref.attachment >= rp->attachments.size())
+            return false;
+        *fmt = rp->attachments[ref.attachment].desc.format;
+        *samples = rp->attachments[ref.attachment].desc.samples;
+        return true;
+    };
+    auto arrays_compatible = [&](const VkRenderPass_T* ra,
+                                 const std::vector<VkAttachmentReference>& xa,
+                                 const VkRenderPass_T* rb,
+                                 const std::vector<VkAttachmentReference>& xb) {
+        const size_t n = std::max(xa.size(), xb.size());
+        for (size_t i = 0; i < n; ++i) {
+            const bool ua = i >= xa.size() ||
+                            xa[i].attachment == VK_ATTACHMENT_UNUSED;
+            const bool ub = i >= xb.size() ||
+                            xb[i].attachment == VK_ATTACHMENT_UNUSED;
+            if (ua || ub) {
+                if (ua != ub) return false;
+                continue;
+            }
+            VkFormat fa = VK_FORMAT_UNDEFINED, fb = VK_FORMAT_UNDEFINED;
+            VkSampleCountFlagBits sa = VK_SAMPLE_COUNT_1_BIT,
+                                  sb = VK_SAMPLE_COUNT_1_BIT;
+            if (!ref_fmt_samples(ra, xa[i], &fa, &sa) ||
+                !ref_fmt_samples(rb, xb[i], &fb, &sb))
+                return false;
+            if (fa != fb || sa != sb) return false;
+        }
+        return true;
+    };
+    auto depth_compatible = [&](const VkRenderPass_T* ra,
+                                const VkRenderSubpassDesc& xa,
+                                const VkRenderPass_T* rb,
+                                const VkRenderSubpassDesc& xb) {
+        if (!xa.has_depth || !xb.has_depth) return !xa.has_depth && !xb.has_depth;
+        VkFormat fa = VK_FORMAT_UNDEFINED, fb = VK_FORMAT_UNDEFINED;
+        VkSampleCountFlagBits sa = VK_SAMPLE_COUNT_1_BIT,
+                              sb = VK_SAMPLE_COUNT_1_BIT;
+        if (!ref_fmt_samples(ra, xa.depth, &fa, &sa) ||
+            !ref_fmt_samples(rb, xb.depth, &fb, &sb))
+            return false;
+        return fa == fb && sa == sb;
+    };
+    (void)ref_fmt_samples;
     for (size_t i = 0; i < a->subpasses.size(); ++i) {
         const VkRenderSubpassDesc& sa = a->subpasses[i];
         const VkRenderSubpassDesc& sb = b->subpasses[i];
-        if (sa.view_mask != sb.view_mask ||
-            sa.has_depth != sb.has_depth || sa.preserves != sb.preserves)
-            return false;
-        auto refs_equal = [](const std::vector<VkAttachmentReference>& x,
-                             const std::vector<VkAttachmentReference>& y) {
-            if (x.size() != y.size()) return false;
-            for (size_t k = 0; k < x.size(); ++k)
-                if (x[k].attachment != y[k].attachment ||
-                    x[k].layout != y[k].layout)
+        if (sa.view_mask != sb.view_mask) return false;
+        if (sa.preserves != sb.preserves) return false;
+        if (!arrays_compatible(a, sa.colors, b, sb.colors)) return false;
+        if (!arrays_compatible(a, sa.inputs, b, sb.inputs)) return false;
+        if (!depth_compatible(a, sa, b, sb)) return false;
+        if (!single_subpass) {
+            if (!arrays_compatible(a, sa.resolves, b, sb.resolves))
+                return false;
+            if (sa.ds_resolve.enabled != sb.ds_resolve.enabled) return false;
+            if (sa.ds_resolve.enabled) {
+                if (sa.ds_resolve.depth_mode != sb.ds_resolve.depth_mode ||
+                    sa.ds_resolve.stencil_mode != sb.ds_resolve.stencil_mode)
                     return false;
-            return true;
-        };
-        if (!refs_equal(sa.colors, sb.colors) ||
-            !refs_equal(sa.resolves, sb.resolves) ||
-            !refs_equal(sa.inputs, sb.inputs))
-            return false;
-        if (sa.has_depth &&
-            (sa.depth.attachment != sb.depth.attachment ||
-             sa.depth.layout != sb.depth.layout))
-            return false;
+            }
+        } else {
+            // Single-subpass special case: resolve attachment reference and
+            // depth/stencil resolve mode compatibility requirements are
+            // ignored.
+            if (sa.ds_resolve.enabled && sb.ds_resolve.enabled &&
+                sa.ds_resolve.attachment.attachment !=
+                    sb.ds_resolve.attachment.attachment) {
+                // ignored by the single-subpass exception
+            }
+        }
     }
     return true;
 }
@@ -38441,8 +38245,15 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                        ? p->dynamic_color_formats[i]
                        : VK_FORMAT_UNDEFINED;
         }
-        if (p->render_pass && i < p->render_pass->color_formats.size())
-            return p->render_pass->color_formats[i];
+        if (p->render_pass && p->subpass < p->render_pass->subpasses.size()) {
+            const VkRenderSubpassDesc& sub =
+                p->render_pass->subpasses[p->subpass];
+            if (i < sub.colors.size() &&
+                sub.colors[i].attachment != VK_ATTACHMENT_UNUSED)
+                return p->render_pass
+                    ->attachments[sub.colors[i].attachment]
+                    .desc.format;
+        }
         return VK_FORMAT_UNDEFINED;
     };
     const bool rtl_graphics_path =
@@ -40907,6 +40718,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         !validate_render_area("vkCmdBeginRenderPass", pBeginInfo->renderArea,
                               fb->width, fb->height))
         return;
+    if ((!group_begin || group_begin->deviceRenderAreaCount == 0) &&
+        (pBeginInfo->renderArea.extent.width == 0 ||
+         pBeginInfo->renderArea.extent.height == 0)) {
+        ICD_ERROR("vkCmdBeginRenderPass: renderArea extent must be non-zero "
+                  "(%ux%u)", pBeginInfo->renderArea.extent.width,
+                  pBeginInfo->renderArea.extent.height);
+        return;
+    }
     const VkRect2D rp_area = effective_render_area;
     Cmd c;
     c.kind = Cmd::Kind::BeginRenderPass;
@@ -40917,17 +40736,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     c.has_render_area = true;
     c.render_area = effective_render_area;
     const uint32_t color_count =
-        static_cast<uint32_t>(rp->color_formats.size());
+        static_cast<uint32_t>(rp->attachments.size());
     // Vulkan clearValueCount must cover the highest attachment index that
-    // uses loadOp CLEAR (depth/stencil is at index color_count).
+    // uses loadOp (or stencilLoadOp) CLEAR.
     uint32_t needed_clears = 0;
-    for (uint32_t i = 0; i < color_count; ++i)
-        if (rp->color_load_ops[i] == VK_ATTACHMENT_LOAD_OP_CLEAR)
-            needed_clears = i + 1;
-    if (rp->has_depth &&
-        (rp->depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
-         rp->stencil_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR))
-        needed_clears = color_count + 1;
+    for (uint32_t i = 0; i < color_count; ++i) {
+        const VkAttachmentDescription& ad = rp->attachments[i].desc;
+        const bool clear =
+            ad.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+            (format_has_stencil_aspect(ad.format) &&
+             ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+        if (clear) needed_clears = i + 1;
+    }
     if (pBeginInfo->clearValueCount < needed_clears) {
         ICD_ERROR("vkCmdBeginRenderPass: loadOp CLEAR requires %u clear "
                   "value(s), got %u",
@@ -40944,9 +40764,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
             c.clear_values.push_back(pBeginInfo->pClearValues[i]);
         c.clear_value = c.clear_values[0];
     }
-    if (rp->has_depth && pBeginInfo->clearValueCount > color_count &&
-        pBeginInfo->pClearValues)
-        c.depth_clear = pBeginInfo->pClearValues[color_count];
     if (!validate_protected_record(commandBuffer, c, "vkCmdBeginRenderPass"))
         return;
     commandBuffer->active_render_pass = rp;
@@ -47609,17 +47426,30 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                           a.colorAttachment, commandBuffer->active_subpass);
                 return;
             }
-        } else {
-            const bool has_ds =
-                dynamic ? (commandBuffer->active_has_depth ||
-                           commandBuffer->active_has_stencil)
-                        : (sub && sub->has_depth);
-            if (!has_ds) {
+        } else if (dynamic) {
+            if (!(commandBuffer->active_has_depth ||
+                  commandBuffer->active_has_stencil)) {
                 ICD_ERROR("vkCmdClearAttachments: depth/stencil clear requires "
                           "an active depth/stencil attachment");
                 return;
             }
+        } else if (sub && sub->has_depth) {
+            const VkFormat df =
+                rp->attachments[sub->depth.attachment].desc.format;
+            if (((a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                 !format_has_depth_aspect(df)) ||
+                ((a.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                 !format_has_stencil_aspect(df))) {
+                ICD_ERROR("vkCmdClearAttachments: aspectMask 0x%x is not "
+                          "present in the active depth/stencil attachment "
+                          "format %d", static_cast<unsigned>(a.aspectMask),
+                          static_cast<int>(df));
+                return;
+            }
         }
+        // In a render pass, a depth/stencil clear with no active
+        // depth/stencil attachment (including VK_ATTACHMENT_UNUSED) is a
+        // valid no-op.
     }
     const VkRect2D active_area = commandBuffer->active_render_area;
     for (uint32_t r = 0; r < rectCount; ++r) {
@@ -47631,7 +47461,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
             return;
         }
         if (commandBuffer->active_render_area_valid &&
-            (static_cast<int64_t>(cr.rect.offset.x) +
+            (cr.rect.offset.x < active_area.offset.x ||
+             cr.rect.offset.y < active_area.offset.y ||
+             static_cast<int64_t>(cr.rect.offset.x) +
                      cr.rect.extent.width >
                  static_cast<int64_t>(active_area.offset.x) +
                      active_area.extent.width ||
@@ -47833,6 +47665,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2(
         return;
     }
     vkCmdEndRenderPass(commandBuffer);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2KHR(
+    VkDevice device, const VkRenderPassCreateInfo2* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
+    return vkCreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2KHR(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin,
+    const VkSubpassBeginInfo* pSubpassBeginInfo) {
+    vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdNextSubpass2KHR(
+    VkCommandBuffer commandBuffer, const VkSubpassBeginInfo* pSubpassBeginInfo,
+    const VkSubpassEndInfo* pSubpassEndInfo) {
+    vkCmdNextSubpass2(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2KHR(
+    VkCommandBuffer commandBuffer, const VkSubpassEndInfo* pSubpassEndInfo) {
+    vkCmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
 }
 
 extern "C" VKAPI_ATTR uint64_t VKAPI_CALL vkGetBufferOpaqueCaptureAddress(
@@ -48839,29 +48694,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateDataEXT(
     VkDevice device, VkObjectType objectType, uint64_t objectHandle,
     VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
     vkGetPrivateData(device, objectType, objectHandle, privateDataSlot, pData);
-}
-
-extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2KHR(
-    VkDevice device, const VkRenderPassCreateInfo2* pCreateInfo,
-    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
-    return vkCreateRenderPass2(device, pCreateInfo, pAllocator, pRenderPass);
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2KHR(
-    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pRenderPassBegin,
-    const VkSubpassBeginInfo* pSubpassBeginInfo) {
-    vkCmdBeginRenderPass2(commandBuffer, pRenderPassBegin, pSubpassBeginInfo);
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdNextSubpass2KHR(
-    VkCommandBuffer commandBuffer, const VkSubpassBeginInfo* pSubpassBeginInfo,
-    const VkSubpassEndInfo* pSubpassEndInfo) {
-    vkCmdNextSubpass2(commandBuffer, pSubpassBeginInfo, pSubpassEndInfo);
-}
-
-extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass2KHR(
-    VkCommandBuffer commandBuffer, const VkSubpassEndInfo* pSubpassEndInfo) {
-    vkCmdEndRenderPass2(commandBuffer, pSubpassEndInfo);
 }
 
 // ---------------------------------------------------------------------------

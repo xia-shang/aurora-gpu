@@ -689,7 +689,8 @@ uint32_t tri_mask_v2(const Vertex2* vb, uint32_t tri, uint32_t x, uint32_t y,
 // depth LESS/WRITE, either sample-shaded (per-sample colors) or pixel-shaded
 // (one center evaluation written to every covered sample).
 bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
-                    const std::string& tag, const std::string& outdir) {
+                    const std::string& tag, const std::string& outdir,
+                    bool implicit_sample_id = false) {
     PipelineOptions po;
     po.pos3 = true;
     po.samples = samples;
@@ -697,7 +698,11 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
     po.min_sample_shading = 1.0f;
     po.depth_test = true;
     po.depth_write = true;
-    po.frag = "sample_shade.frag.spv";
+    // SampleId/SamplePosition in the shader interface imply sample shading
+    // with minSampleShading 1.0 even when sampleShadingEnable is false.
+    const bool effective_sample_shading = sample_shading || implicit_sample_id;
+    po.frag = effective_sample_shading ? "sample_shade.frag.spv"
+                                       : "sample_plain.frag.spv";
     std::vector<uint8_t> vb(2 * sizeof(kFarRect) + 2 * sizeof(kNearRect));
     std::memcpy(vb.data(), kFarRect, sizeof(kFarRect));
     std::memcpy(vb.data() + sizeof(kFarRect), kFarRect2, sizeof(kFarRect2));
@@ -735,7 +740,7 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
                 std::memcpy(want_depth.data() + off, &clear_depth, 4);
             }
             // Far full-screen pass.
-            if (sample_shading) {
+            if (effective_sample_shading) {
                 for (uint32_t s = 0; s < samples; ++s) {
                     float ox, oy;
                     sample_pos(samples, s, &ox, &oy);
@@ -763,7 +768,7 @@ bool run_depth_case(GfxContext& ctx, uint32_t samples, bool sample_shading,
             }
             // Near left rect (screen x < kEdgeScreen) covers a subset of samples at
             // column 8 and all samples at columns 0..7.
-            if (sample_shading) {
+            if (effective_sample_shading) {
                 for (uint32_t s = 0; s < samples; ++s) {
                     float ox, oy;
                     sample_pos(samples, s, &ox, &oy);
@@ -1056,6 +1061,10 @@ int main() {
     ok = ok && run_depth_case(ctx, 8, true, "s8_shaded", outdir);
     ok = ok && run_depth_case(ctx, 4, false, "s4_nonshaded", outdir);
     ok = ok && run_depth_case(ctx, 8, false, "s8_nonshaded", outdir);
+    ok = ok && run_depth_case(ctx, 4, false, "s4_implicit_sampleid", outdir,
+                              true);
+    ok = ok && run_depth_case(ctx, 8, false, "s8_implicit_sampleid", outdir,
+                              true);
     ok = ok && run_mask_case(ctx, 4, false, "s4_mask", outdir);
     ok = ok && run_mask_case(ctx, 8, false, "s8_mask", outdir);
     ok = ok && run_pipeline_mask_case(ctx, 4, "s4_pipemask", outdir);
