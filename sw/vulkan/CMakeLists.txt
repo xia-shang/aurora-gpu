@@ -1725,6 +1725,20 @@ add_dependencies(test_inherited_queries shader_depth_tri_vert
   shader_depth_tri_frag shader_vecadd)
 add_test(NAME inherited_queries_host COMMAND test_inherited_queries)
 
+# Bounded concurrent queries: concurrently active occlusion and
+# pipeline-statistics queries from distinct types/pools, independent timestamp
+# writes, secondary-local and inherited query concurrency, reset/reuse/copy and
+# the loud same-pool/same-type/malformed negative matrix on RefBackend.
+add_executable(test_concurrent_queries tests/test_concurrent_queries.cpp)
+target_include_directories(test_concurrent_queries PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_concurrent_queries PRIVATE vulkan_aurora)
+target_compile_definitions(test_concurrent_queries PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_concurrent_queries shader_depth_tri_vert
+  shader_depth_tri_frag)
+add_test(NAME concurrent_queries_host COMMAND test_concurrent_queries)
+
 # G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit
 # device-memory predicate, inverted flag, occlusion-query gating and compute
 # dispatch on the host reference backend.
@@ -4049,6 +4063,19 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_SIM_BIN}"
             "$<TARGET_FILE:test_inherited_queries>" smoke)
   set_tests_properties(inherited_queries_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Bounded concurrent queries: RefBackend-vs-RTL deterministic result dump,
+  # primary/secondary occlusion+pipeline-statistics concurrency, inherited
+  # cross-type query execution and real CP/PipelineStats/RTL draw evidence.
+  add_test(NAME concurrent_queries_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_concurrent_queries_rtl.py"
+            "$<TARGET_FILE:test_concurrent_queries>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/concurrent_queries_rtl")
+  set_tests_properties(concurrent_queries_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

@@ -1592,10 +1592,10 @@ bool test_secondary_local_queries(Ctx& ctx, const Scene& sc) {
                        "same-type conflict secondary local query not run");
     expect_pixels(ctx, sc, false, "same-type conflict drew nothing");
 
-    // Primary active pipeline-statistics query plus secondary-local occlusion
-    // begin (different type).  The secondary declares a covering
-    // pipelineStatistics inheritance mask so only the overlapping local query
-    // begin causes rejection (outside the bounded single-active-query path).
+    // Primary active pipeline-statistics query plus a secondary-local
+    // occlusion query (different type) is legal and runs concurrently: the
+    // draw is counted by both the inherited stats query and the local
+    // occlusion query.
     VkCommandBuffer sec_local_occ_stats = ctx.alloc_secondary();
     SecondaryBeginOptions o_stats_cover = o_rp;
     o_stats_cover.pipeline_statistics = draw_stat_mask();
@@ -1614,12 +1614,11 @@ bool test_secondary_local_queries(Ctx& ctx, const Scene& sc) {
     vkCmdEndQuery(ctx.cb, stats, 5);
     vkCmdEndRenderPass(ctx.cb);
     if (!submit_primary(ctx)) return false;
-    expect_stats_values(ctx, stats, 5,
-                        std::vector<uint64_t>(expected_draw_stats().size(), 0),
-                        "different-type local overlap rejected");
-    expect_unavailable(ctx, occ, 8,
-                       "different-type conflict local query not run");
-    expect_pixels(ctx, sc, false, "different-type conflict drew nothing");
+    expect_stats_values(ctx, stats, 5, expected_draw_stats(),
+                        "different-type local overlap counted by stats");
+    expect_query_value(ctx, occ, 8, kPixels,
+                       "different-type local occlusion counted");
+    expect_pixels(ctx, sc, true, "different-type concurrent overlap drew");
 
     // Dynamic-rendering secondary rejects reset/copy (outside render pass).
     VkCommandBuffer sec_dyn_neg = ctx.alloc_secondary();
