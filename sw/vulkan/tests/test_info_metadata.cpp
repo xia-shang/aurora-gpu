@@ -868,7 +868,7 @@ void test_profile11() {
              "VK_KHR_index_type_uint8", "VK_KHR_maintenance4",
              "VK_KHR_shader_terminate_invocation",
              "VK_KHR_zero_initialize_workgroup_memory",
-             "VK_KHR_separate_depth_stencil_layouts"})
+             "VK_EXT_pipeline_creation_cache_control"})
         EXPECT(!has_ext(dexts, hidden), hidden);
     EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
@@ -986,22 +986,28 @@ void test_profile11() {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
         VkPhysicalDeviceDynamicRenderingFeatures dr{};
         dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        VkPhysicalDevicePipelineCreationCacheControlFeatures pcc{};
+        pcc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
         s2.pNext = &m4;
         m4.pNext = &sds;
         sds.pNext = &dot;
         dot.pNext = &coop;
         coop.pNext = &dr;
+        dr.pNext = &pcc;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &s2;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(s2.synchronization2 == VK_FALSE &&
                    m4.maintenance4 == VK_FALSE &&
-                   sds.separateDepthStencilLayouts == VK_FALSE &&
+                   sds.separateDepthStencilLayouts == VK_TRUE &&
                    dot.shaderIntegerDotProduct == VK_FALSE &&
                    coop.cooperativeMatrix == VK_FALSE &&
-                   dr.dynamicRendering == VK_FALSE,
-               "hidden post-1.1 extension features report false at 1.1");
+                   dr.dynamicRendering == VK_FALSE &&
+                   pcc.pipelineCreationCacheControl == VK_FALSE,
+               "hidden post-1.1 extension features report false and visible "
+               "separate-depth-stencil-layouts reports true at 1.1");
     }
     // Features2/Properties2 consistency also holds under the 1.1 profile.
     test_features_properties2_consistency(phys, false);

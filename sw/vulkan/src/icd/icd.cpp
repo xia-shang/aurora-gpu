@@ -21847,7 +21847,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
-                f->pipelineCreationCacheControl = VK_TRUE;
+                f->pipelineCreationCacheControl =
+                    find_device_extension(
+                        "VK_EXT_pipeline_creation_cache_control")
+                        ? VK_TRUE
+                        : VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
