@@ -424,10 +424,14 @@ def primitive_slots(
     if indices is None:
         raise ValueError("primitive restart needs an index list")
     reset = index_reset_value(index_format)
+    # Work on the draw's firstIndex-relative index stream: returned positions
+    # match topology_positions()/the RTL slot cursor and are relative to
+    # first_index.
+    seq = indices[first_index:]
     slots: list[tuple[int, int, int]] = []
-    begin = first_index
-    for i in range(first_index, len(indices) + 1):
-        if i != len(indices) and indices[i] != reset:
+    begin = 0
+    for i in range(len(seq) + 1):
+        if i != len(seq) and seq[i] != reset:
             continue
         length = i - begin
         if topology == "line_strip":
@@ -1001,11 +1005,12 @@ class TestTopology(unittest.TestCase):
             "strip", indices=[0, 1, 2, 0xFFFFFFFF, 3, 4],
             restart=True, index_format=1)
         self.assertEqual(len(u32_split), 1)
-        # firstIndex offsets every returned slot; leading entries are ignored.
+        # firstIndex makes leading entries invisible; returned slots stay
+        # relative to the first drawn index like topology_positions.
         shifted = primitive_slots(
             "strip", indices=[9, 9, 0, 1, 2, 3, 0xFFFF, 4, 5],
             first_index=2, restart=True)
-        self.assertEqual(shifted, [(2, 3, 4), (4, 3, 5)])
+        self.assertEqual(shifted, [(0, 1, 2), (2, 1, 3)])
 
     def test_restart_fan_and_provoking(self) -> None:
         verts = [(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
@@ -1064,6 +1069,130 @@ class TestTopology(unittest.TestCase):
             primitive_slots("strip", indices=[0, 1, 2, 0xFFFF, 3, 4],
                             restart=True, index_format=0),
             [(0, 1, 2)])
+
+    def test_restart_disabled_reset_values_are_ordinary_indices(self) -> None:
+        # The format reset value is only special while primitiveRestartEnable
+        # is true. With restart disabled it must be fetched, staged, and
+        # rasterized like any other index for every topology/index format.
+        verts = [(-0.7, -0.5, 0.5, 1.0), (0.0, -0.5, 0.5, 1.0),
+                 (-0.7, 0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0),
+                 (0.7, -0.5, 0.5, 1.0), (0.7, 0.5, 0.5, 1.0)]
+        payloads = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+        cases = [
+            # (topology, index_format, raw indices, offset, base, expected
+            #  primitive count)
+            ("list", 2, [0xFE, 0xFF, 0xFC, 0xFD, 0xFE, 0xFB],
+             -0xFB, 0, 2),
+            ("strip", 2, [0xFC, 0xFD, 0xFE, 0xFF], -0xFC, 0, 2),
+            ("fan", 2, [0xFC, 0xFD, 0xFE, 0xFF], -0xFC, 0, 2),
+            ("line_list", 2, [0xFE, 0xFF, 0xFC, 0xFD], -0xFC, 0, 2),
+            ("line_strip", 2, [0xFC, 0xFD, 0xFE, 0xFF], -0xFC, 0, 3),
+            ("point", 2, [0xFE, 0xFF, 0xFC], -0xFC, 0, 3),
+            ("strip", 0, [0xFFFC, 0xFFFD, 0xFFFE, 0xFFFF],
+             -0xFFFC, 0, 2),
+            ("fan", 0, [0xFFFC, 0xFFFD, 0xFFFE, 0xFFFF],
+             -0xFFFC, 0, 2),
+            ("line_strip", 0, [0xFFFC, 0xFFFD, 0xFFFE, 0xFFFF],
+             -0xFFFC, 0, 3),
+            ("strip", 1, [0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFE,
+                          0xFFFFFFFF], 0, 0xFFFFFFFC, 2),
+            ("fan", 1, [0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFE,
+                        0xFFFFFFFF], 0, 0xFFFFFFFC, 2),
+            ("line_strip", 1, [0xFFFFFFFC, 0xFFFFFFFD, 0xFFFFFFFE,
+                               0xFFFFFFFF], 0, 0xFFFFFFFC, 3),
+        ]
+        for topology, fmt, raw, offset, base, count in cases:
+            with self.subTest(topology=topology, fmt=fmt):
+                model = assemble(
+                    verts, topology=topology, indices=raw,
+                    vertex_offset=offset, vertex_base_index=base,
+                    payloads=payloads, restart=False, index_format=fmt)
+                self.assertEqual(len(model.triangles), count)
+                # Restart-disabled slots are the ordinary topology windows.
+                self.assertEqual(
+                    primitive_slots(topology, indices=raw, restart=False,
+                                    index_format=fmt),
+                    [topology_positions(topology, t)
+                     for t in range(count)])
+        # UINT8 0xFF inside a strip segment remains one connected strip.
+        resets = primitive_slots("strip", indices=[0, 1, 2, 0xFF],
+                                 restart=False, index_format=2)
+        self.assertEqual(resets, [(0, 1, 2), (2, 1, 3)])
+        # UINT16 restart=True does not treat 0xFF as a reset marker.
+        self.assertEqual(
+            primitive_slots("strip", indices=[0, 1, 2, 0xFF, 3, 4],
+                            restart=True, index_format=0),
+            [(0, 1, 2), (2, 1, 3), (2, 3, 4), (4, 3, 5)])
+
+    def test_restart_boundaries_formats_and_empty_segments(self) -> None:
+        resets = {2: 0xFF, 0: 0xFFFF, 1: 0xFFFFFFFF}
+        for fmt, reset in resets.items():
+            # Reset at start, middle, consecutive, and end. The reset value is
+            # outside the vertex array so any attempt to fetch it as a vertex
+            # would fail; short/empty segments contribute no primitives.
+            verts = [(-0.7, -0.5, 0.5, 1.0), (0.0, -0.5, 0.5, 1.0),
+                     (-0.7, 0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0),
+                     (0.7, -0.5, 0.5, 1.0), (0.7, 0.5, 0.5, 1.0)]
+            payloads = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66]
+            strip = [reset, reset, 0, 1, 2, 3, reset, reset,
+                     reset, 4, 5, reset]
+            slots = primitive_slots("strip", indices=strip, restart=True,
+                                    index_format=fmt)
+            # First segment has 4 vertices (2 triangles) starting at slot 2;
+            # the trailing segment has 2 vertices (no triangle).
+            self.assertEqual(slots, [(2, 3, 4), (4, 3, 5)])
+            model = assemble(verts, topology="strip", indices=strip,
+                             payloads=payloads, restart=True,
+                             index_format=fmt)
+            self.assertEqual(model.primitive_ids, [0, 1])
+            self.assertEqual([t[0].payload for t in model.triangles],
+                             [0x33, 0x44])
+            fan = [reset, 0, 1, 2, 3, reset, 4, 5, reset]
+            fan_slots = primitive_slots("fan", indices=fan, restart=True,
+                                        index_format=fmt)
+            # Two complete fan segments of 4 vertices each, with the first
+            # segment starting after the leading reset.
+            self.assertEqual(fan_slots, [(1, 2, 3), (1, 3, 4)])
+            line = [reset, 0, 1, reset, reset, 2, 3, reset, 4]
+            self.assertEqual(
+                primitive_slots("line_strip", indices=line, restart=True,
+                                index_format=fmt),
+                [(1, 2, 2), (5, 6, 6)])
+
+    def test_restart_list_topologies_rejected(self) -> None:
+        for topology in ("list", "point", "line_list",
+                         "line_list_adjacency", "triangle_list_adjacency"):
+            with self.subTest(topology=topology):
+                with self.assertRaises(ValueError):
+                    primitive_slots(topology, indices=[0, 1, 2, 0xFFFF],
+                                    restart=True, index_format=0)
+
+    def test_restart_first_index_and_vertex_offset(self) -> None:
+        # firstIndex shifts the segment slots; an effective vertex offset /
+        # base still maps the fetched non-reset indices to staged records.
+        indices = [0xDEAD, 0xFFFF, 0, 1, 2, 0xFFFF, 3, 0xFFFF]
+        slots = primitive_slots("strip", indices=indices, first_index=2,
+                                restart=True, index_format=0)
+        self.assertEqual(slots, [(0, 1, 2)])
+        verts = [(-0.7, -0.5, 0.5, 1.0), (0.0, -0.5, 0.5, 1.0),
+                 (-0.7, 0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0)]
+        model = assemble(verts, topology="strip", indices=indices,
+                         first_index=2, restart=True, index_format=0,
+                         payloads=[0x11, 0x22, 0x33, 0x44])
+        self.assertEqual(len(model.triangles), 1)
+        self.assertEqual(model.triangles[0][0].payload, 0x33)
+        # vertexOffset/vertexBaseIndex apply only after the restart split.
+        shifted_verts = [(-0.7, -0.5, 0.5, 1.0), (0.0, -0.5, 0.5, 1.0),
+                         (-0.7, 0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0)]
+        shifted = assemble(
+            shifted_verts, topology="strip",
+            indices=[0xEE, 0, 1, 2, 0xFF],
+            first_index=1, vertex_offset=1, vertex_base_index=1,
+            restart=True, index_format=2,
+            payloads=[0x11, 0x22, 0x33, 0x44])
+        self.assertEqual(len(shifted.triangles), 1)
+        self.assertEqual(shifted.primitive_ids, [0])
+        self.assertEqual(shifted.triangles[0][0].payload, 0x33)
 
 
 class TestMultiViewport(unittest.TestCase):

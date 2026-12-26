@@ -1959,6 +1959,18 @@ add_dependencies(test_index_type_uint8 shader_core_rast_vert
   shader_core_rast_frag shader_uint8_index_instanced_vert)
 add_test(NAME index_type_uint8_host COMMAND test_index_type_uint8)
 
+# Primitive-restart and indexed index semantics across UINT8/UINT16/UINT32,
+# all primitive families, direct/indirect paths and the loud negative matrix.
+add_executable(test_primitive_restart tests/test_primitive_restart.cpp)
+target_include_directories(test_primitive_restart PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_primitive_restart PRIVATE vulkan_aurora)
+target_compile_definitions(test_primitive_restart PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_primitive_restart shader_core_rast_vert
+  shader_core_rast_frag)
+add_test(NAME primitive_restart_host COMMAND test_primitive_restart)
+
 # VK_EXT_provoking_vertex host contract, FIRST/LAST draws across
 # list/strip/fan/adjacency/line/polygon/dynamic/per-pipeline modes and loud
 # negative feature/extension/enum matrix.
@@ -2629,6 +2641,21 @@ add_test(NAME index_type_uint8_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/index_type_uint8_rtl")
 set_tests_properties(index_type_uint8_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Primitive-restart semantics RefBackend-vs-RTL differential: compact positive
+# subset (UINT8/UINT16 restart-disabled reset values as ordinary indices,
+# UINT32 restart-enabled segments, indexed-indirect restart on/off) plus the
+# full negative matrix, byte-exact colour dumps.
+add_test(NAME primitive_restart_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_primitive_restart_rtl.py"
+          "$<TARGET_FILE:test_primitive_restart>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/primitive_restart_rtl")
+set_tests_properties(primitive_restart_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
@@ -3521,6 +3548,12 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME assembler_rtl
     COMMAND Python3::Interpreter
             "${AURORA_ROOT}/tests/graphics/run_assembler.py")
+  # Index format/primitive-restart RTL differential: reset values as ordinary
+  # indices when restart is disabled, boundary segmentation when enabled, and
+  # loud RTL faults for unsupported/out-of-range configurations.
+  add_test(NAME index_restart_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_index_restart.py")
   add_test(NAME cull_rtl
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cull_rtl.py"
@@ -4291,7 +4324,7 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
-  set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
+  set_tests_properties(assembler_rtl index_restart_rtl cull_rtl raster_rules_rtl
                        primitives_rtl wide_lines_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl earlyz_stencil_rtl

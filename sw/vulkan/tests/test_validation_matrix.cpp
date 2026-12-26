@@ -341,8 +341,9 @@ bool test_device_and_queries(Ctx& ctx) {
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         EXPECT(fp.linearTilingFeatures == rgba32f_features &&
                    fp.optimalTilingFeatures == rgba32f_features &&
-                   fp.bufferFeatures == 0,
-               "RGBA32F reports colour-attachment and transfer features only");
+                   fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
+               "RGBA32F reports colour-attachment/transfer and vertex-buffer "
+               "features");
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_R8G8B8A8_UNORM, &fp);
         EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&

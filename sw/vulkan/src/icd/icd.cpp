@@ -16518,6 +16518,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     (void)physicalDevice;
     if (!pFormatProperties) return;
     std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
+    // Every VkFormat accepted by the vertex attribute fetch path advertises
+    // VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT. This is independent of image
+    // format support (e.g. R32G32B32_SFLOAT is a valid vertex buffer format
+    // with no image role; R32G32B32A32_SFLOAT has both roles).
+    if (vertex_format_components(format) != 0)
+        pFormatProperties->bufferFeatures |=
+            VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     if (!is_supported_image_format(format)) return;
     if (is_uniform_texel_buffer_format(format))
         pFormatProperties->bufferFeatures |=

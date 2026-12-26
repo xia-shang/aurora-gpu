@@ -818,9 +818,8 @@ const VkFormat kUnsupported[] = {
     VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK,
     VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
-    VK_FORMAT_R32G32_SFLOAT,
     VK_FORMAT_R8G8_UINT,
-    VK_FORMAT_R16G16_UNORM, VK_FORMAT_R32G32_SINT,
+    VK_FORMAT_R16G16_UNORM,
 };
 
 bool test_limits_and_features(Ctx& ctx) {
@@ -1357,6 +1356,8 @@ bool test_format_matrix(Ctx& ctx) {
         VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
     const VkFormatFeatureFlags kMinmax =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
+    const VkFormatFeatureFlags kVertexBuffer =
+        VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
     auto expect = [&](VkFormat fmt, VkFormatFeatureFlags want,
                       const char* label,
                       VkFormatFeatureFlags want_buffer = 0) {
@@ -1387,7 +1388,15 @@ bool test_format_matrix(Ctx& ctx) {
     expect(VK_FORMAT_R16G16B16A16_UNORM, kColorAttach,
            "RGBA16_UNORM feature matrix");
     expect(VK_FORMAT_R32G32B32A32_SFLOAT, kColorAttach | kTransfer,
-           "RGBA32F feature matrix");
+           "RGBA32F feature matrix", kVertexBuffer);
+    // Vertex-only 32-bit float/int vector formats have no image role but
+    // still advertise vertex-buffer support (Vulkan format requirements).
+    expect(VK_FORMAT_R32G32B32_SFLOAT, 0,
+           "R32G32B32_SFLOAT vertex-only feature matrix", kVertexBuffer);
+    expect(VK_FORMAT_R32G32_SFLOAT, 0,
+           "R32G32_SFLOAT vertex-only feature matrix", kVertexBuffer);
+    expect(VK_FORMAT_R32G32_SINT, 0,
+           "R32G32_SINT vertex-only feature matrix", kVertexBuffer);
     expect(VK_FORMAT_R8G8B8A8_UINT, kStorage | kTransfer | kSampled | kMinmax,
            "RGBA8_UINT feature matrix");
     expect(VK_FORMAT_R8G8B8A8_SINT, kStorage | kTransfer | kSampled | kMinmax,
@@ -1395,16 +1404,16 @@ bool test_format_matrix(Ctx& ctx) {
     expect(VK_FORMAT_R32_UINT,
            kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
            "R32_UINT feature matrix",
-           kUniformTexel | kStorageTexel | kTexelAtomic);
+           kUniformTexel | kStorageTexel | kTexelAtomic | kVertexBuffer);
     expect(VK_FORMAT_R32_SINT,
            kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
            "R32_SINT feature matrix",
-           kUniformTexel | kStorageTexel | kTexelAtomic);
+           kUniformTexel | kStorageTexel | kTexelAtomic | kVertexBuffer);
     expect(VK_FORMAT_R16G16B16A16_SFLOAT, kStorage | kTransfer,
            "RGBA16F storage feature matrix", kStorageTexel);
     expect(VK_FORMAT_R32_SFLOAT, kStorage | kTransfer,
            "R32_SFLOAT storage feature matrix",
-           kUniformTexel | kStorageTexel);
+           kUniformTexel | kStorageTexel | kVertexBuffer);
     for (VkFormat f : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
                        VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
                        VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_UINT,
