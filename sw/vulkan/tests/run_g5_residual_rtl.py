@@ -23,7 +23,7 @@ MARKERS = (
     "storage residual: 8 new formats + guards/query/format negatives exact",
     "storage shader/bound format mismatch rejected",
     "push residual: 8/16-bit/f16-bits push constants exact",
-    "push negative: storageInputOutput16 rejected",
+    "feature: storageInputOutput16 accepted",
     "subgroup residual: 8/16-bit extended types exact",
     "subgroup negative: 64-bit forms rejected",
     "subgroup negative: clustered forms rejected",

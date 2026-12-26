@@ -302,9 +302,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
                f2.features.vertexPipelineStoresAndAtomics == VK_TRUE,
            "graphics-stage storage/atomic features advertised");
     EXPECT(s16.storagePushConstant16 == VK_TRUE &&
-               s16.storageInputOutput16 == VK_FALSE &&
+               s16.storageInputOutput16 == VK_TRUE &&
                s8.storagePushConstant8 == VK_TRUE,
-           "16/8-bit push-constant features true, stage I/O false");
+           "16/8-bit storage and stage I/O features advertised");
     EXPECT(subsg.shaderSubgroupExtendedTypes == VK_TRUE,
            "flat subgroup extended types feature true");
     EXPECT(r2.nullDescriptor == VK_TRUE &&

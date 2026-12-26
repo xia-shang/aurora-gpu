@@ -1941,6 +1941,146 @@ void test_draw_parameters() {
     std::printf("  draw_parameters: metadata + 16 negative declarations ok\n");
 }
 
+// Vulkan 1.1 StorageInputOutput16: 16-bit vertex outputs / fragment inputs
+// metadata and the loud negative matrix.
+void test_storage_input_output_16() {
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_flat.vert.spv");
+        CHECK(cr.ok, ("io16_flat.vert: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Vertex,
+                  "io16_flat.vert stage");
+            CHECK(cr.graphics.output_stride == 176,
+                  "io16_flat.vert 16-byte location slots keep output stride");
+            CHECK(cr.graphics.vertex_outputs.size() == 10,
+                  "io16_flat.vert records 10 16-bit outputs");
+            struct Want { uint32_t loc, comps; aurora::StageScalar s; };
+            const Want want[] = {
+                {0, 4, aurora::StageScalar::Float16},
+                {1, 3, aurora::StageScalar::Float16},
+                {2, 2, aurora::StageScalar::Float16},
+                {3, 1, aurora::StageScalar::Float16},
+                {4, 4, aurora::StageScalar::SInt16},
+                {5, 2, aurora::StageScalar::SInt16},
+                {6, 1, aurora::StageScalar::SInt16},
+                {7, 4, aurora::StageScalar::UInt16},
+                {8, 2, aurora::StageScalar::UInt16},
+                {9, 1, aurora::StageScalar::UInt16},
+            };
+            for (size_t i = 0; i < cr.graphics.vertex_outputs.size() && i < 10;
+                 ++i) {
+                const aurora::StageVarying& v = cr.graphics.vertex_outputs[i];
+                CHECK(v.location == want[i].loc &&
+                          v.components == want[i].comps &&
+                          v.scalar == want[i].s && v.is_16bit(),
+                      "io16_flat.vert varying metadata");
+            }
+            CHECK(cr.listing.find("STG.U16") != std::string::npos,
+                  "io16_flat.vert emits 16-bit stage stores");
+            CHECK(cr.listing.find("F2F") == std::string::npos,
+                  "io16_flat.vert avoids the RTL-absent F2F unit");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_flat.frag.spv");
+        CHECK(cr.ok, ("io16_flat.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "io16_flat.frag stage");
+            CHECK(cr.graphics.input_stride == 192,
+                  "io16_flat.frag packed slots keep 16-byte location stride");
+            CHECK(cr.graphics.fragment_inputs.size() == 10 &&
+                      cr.graphics.flat_input_locations.size() == 10,
+                  "io16_flat.frag flat metadata");
+            CHECK(cr.graphics.push_constant_access_offset == 0 &&
+                      cr.graphics.push_constant_access_end == 4,
+                  "io16_flat.frag mode push constant span");
+            CHECK(cr.listing.find("LDG.U16") != std::string::npos,
+                  "io16_flat.frag emits 16-bit stage loads");
+            CHECK(cr.listing.find("F2F") == std::string::npos &&
+                      cr.listing.find("FDIV") == std::string::npos,
+                  "io16_flat.frag executes on the RTL FPU subset");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_smooth.vert.spv");
+        CHECK(cr.ok, ("io16_smooth.vert: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.output_stride == 96,
+                  "io16_smooth.vert output stride");
+            CHECK(cr.graphics.vertex_outputs.size() == 5,
+                  "io16_smooth.vert five 16-bit outputs");
+            for (const aurora::StageVarying& v :
+                 cr.graphics.vertex_outputs)
+                CHECK(v.is_float16(), "io16_smooth.vert outputs are float16");
+            CHECK(cr.listing.find("F2F") == std::string::npos,
+                  "io16_smooth.vert expands f16 conversion without F2F");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_smooth.frag.spv");
+        CHECK(cr.ok, ("io16_smooth.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.input_stride == 112,
+                  "io16_smooth.frag input stride");
+            CHECK(cr.graphics.fragment_inputs.size() == 5 &&
+                      cr.graphics.flat_input_locations.size() == 1 &&
+                      cr.graphics.flat_input_locations[0] == 4,
+                  "io16_smooth.frag flat input metadata");
+            CHECK(cr.graphics.noperspective_input_locations.size() == 2 &&
+                      cr.graphics.noperspective_input_locations[0] == 1 &&
+                      cr.graphics.noperspective_input_locations[1] == 3,
+                  "io16_smooth.frag noperspective input metadata");
+            CHECK(!cr.graphics.has_derivatives,
+                  "io16_smooth.frag has no derivative area");
+            CHECK(cr.listing.find("F2F") == std::string::npos &&
+                      cr.listing.find("FDIV") == std::string::npos,
+                  "io16_smooth.frag executes on the RTL FPU subset");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_match_bad.frag.spv");
+        CHECK(cr.ok, "io16_match_bad.frag compiles individually");
+    }
+    struct Neg {
+        const char* file;
+        const char* needle;
+        const char* label;
+    };
+    const Neg kNeg[] = {
+        {"io16_bad_vertex_in.vert.spv",
+         "16-bit vertex shader inputs are not supported",
+         "16-bit vertex input rejected"},
+        {"io16_bad_frag_out.frag.spv",
+         "16-bit fragment shader outputs are not supported",
+         "16-bit fragment output rejected"},
+        {"io16_bad_matrix.vert.spv", "16-bit matrix or array",
+         "16-bit matrix output rejected"},
+        {"io16_bad_array.vert.spv", "16-bit matrix or array",
+         "16-bit array output rejected"},
+        {"io16_bad_nonflat_int.frag.spv",
+         "must use a flat interpolation qualifier",
+         "non-flat 16-bit integer fragment input rejected"},
+        {"io16_bad_builtin.frag.spv", "16-bit builtin input",
+         "16-bit builtin rejected"},
+        {"io16_bad_nocap.vert.spv", "StorageInputOutput16 capability",
+         "missing StorageInputOutput16 capability rejected"},
+    };
+    for (const Neg& n : kNeg) {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/" + n.file);
+        CHECK(!cr.ok, n.label);
+        CHECK(cr.error.find(n.needle) != std::string::npos,
+              (std::string(n.label) + ": " + cr.error).c_str());
+    }
+    std::printf("  storage_input_output_16: metadata/layout + negatives ok\n");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
@@ -1958,6 +2098,7 @@ int main() {
     test_viewport_index();
     test_primitive_id();
     test_draw_parameters();
+    test_storage_input_output_16();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

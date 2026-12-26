@@ -165,8 +165,8 @@ int main() {
         EXPECT(s16.uniformAndStorageBuffer16BitAccess == VK_TRUE,
                "uniformAndStorageBuffer16BitAccess advertised");
         EXPECT(s16.storagePushConstant16 == VK_TRUE &&
-                   s16.storageInputOutput16 == VK_FALSE,
-               "storagePushConstant16 claimed, stage I/O rejected");
+                   s16.storageInputOutput16 == VK_TRUE,
+               "storagePushConstant16 and storageInputOutput16 advertised");
         EXPECT(s8.storageBuffer8BitAccess == VK_TRUE,
                "storageBuffer8BitAccess advertised");
         EXPECT(s8.uniformAndStorageBuffer8BitAccess == VK_TRUE,

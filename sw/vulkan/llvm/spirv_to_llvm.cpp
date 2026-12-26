@@ -823,6 +823,12 @@ public:
                                               input_locations_.end());
             r.graphics.output_locations.assign(output_locations_.begin(),
                                                output_locations_.end());
+            r.graphics.vertex_outputs.reserve(vertex_outputs_.size());
+            for (const auto& kv : vertex_outputs_)
+                r.graphics.vertex_outputs.push_back(kv.second);
+            r.graphics.fragment_inputs.reserve(fragment_inputs_.size());
+            for (const auto& kv : fragment_inputs_)
+                r.graphics.fragment_inputs.push_back(kv.second);
             r.graphics.flat_input_locations.assign(
                 flat_input_locations_.begin(), flat_input_locations_.end());
             r.graphics.noperspective_input_locations.assign(
@@ -944,6 +950,8 @@ private:
                     uses_logical_pointer_values_ = true;
                     return true;
                 }
+                if (a[0] == 4436)
+                    storage_input_output_16_capability_ = true;
                 return true;
             }
             case OpMemoryModel:
@@ -4041,27 +4049,107 @@ private:
         return true;
     }
 
-    bool check_stage_vector(const Type* pt, const std::string& what,
-                            const std::string& label, std::string* error) {
-        if (pt->kind == Type::Int || pt->kind == Type::Float) {
-            if (pt->width != 32)
-                return fail(error, what + " '" + label +
-                                       "' must be 32-bit");
-            return true;
+    // Recursively detect 16-bit scalar components in a type.  Used to reject
+    // 16-bit builtins, matrices, arrays and output-block members loudly.
+    bool type_contains_16bit(uint32_t type_id, int depth = 0) const {
+        if (depth > 8) return false;
+        const Type* t = type_of(type_id);
+        if (!t) return false;
+        switch (t->kind) {
+            case Type::Int:
+            case Type::Float:
+                return t->width == 16;
+            case Type::Vector:
+            case Type::Matrix:
+                return type_contains_16bit(t->elem, depth + 1);
+            case Type::Array:
+            case Type::RuntimeArray:
+                return type_contains_16bit(t->elem, depth + 1);
+            case Type::Struct:
+                for (uint32_t m : t->members)
+                    if (type_contains_16bit(m, depth + 1)) return true;
+                return false;
+            default:
+                return false;
         }
-        if (pt->kind != Type::Vector || pt->count < 1 || pt->count > 4)
+    }
+
+    // Parse a location-decorated graphics varying type.  The 32-bit scalar
+    // and vec1..4 forms keep the legacy ABI; with allow16 the Vulkan 1.1
+    // StorageInputOutput16 scalar/vec2..4 float16/int16/uint16 forms are
+    // accepted (requiring the capability).  Matrices, arrays and structs are
+    // always rejected, with a specific 16-bit diagnostic when relevant.
+    bool classify_stage_varying(const Type* pt, const std::string& what,
+                                const std::string& label, bool allow16,
+                                const std::string& reject16_msg,
+                                StageScalar* scalar, uint32_t* components,
+                                std::string* error) {
+        if (!pt) return fail(error, what + " '" + label +
+                                       "' has an unknown type");
+        const Type* elem = nullptr;
+        uint32_t comps = 1;
+        if (pt->kind == Type::Int || pt->kind == Type::Float) {
+            elem = pt;
+        } else if (pt->kind == Type::Vector) {
+            if (pt->count < 1 || pt->count > 4)
+                return fail(error, what + " '" + label +
+                                       "' must be a scalar or 1-4 component "
+                                       "vector");
+            elem = type_of(pt->elem);
+            comps = pt->count;
+        } else if (pt->kind == Type::Matrix || pt->kind == Type::Array ||
+                   pt->kind == Type::RuntimeArray) {
+            if (type_contains_16bit(pt->elem) ||
+                (pt->kind == Type::Matrix && type_contains_16bit(pt->elem))) {
+                return fail(error, what + " '" + label +
+                                       "' uses a 16-bit matrix or array, "
+                                       "which is not supported by the "
+                                       "bounded StorageInputOutput16 subset");
+            }
             return fail(error, what + " '" + label +
                                    "' must be a scalar or 1-4 component "
                                    "vector");
-        const Type* elem = type_of(pt->elem);
-        const bool ok_float =
-            elem && elem->kind == Type::Float && elem->width == 32;
-        const bool ok_int =
-            elem && elem->kind == Type::Int && elem->width == 32;
-        if (!ok_float && !ok_int)
+        } else {
+            return fail(error, what + " '" + label +
+                                   "' must be a scalar or 1-4 component "
+                                   "vector");
+        }
+        if (!elem) return fail(error, what + " '" + label +
+                                       "' has an unknown component type");
+        bool is16 = false;
+        if (elem->kind == Type::Float && elem->width == 16) {
+            is16 = true;
+            *scalar = StageScalar::Float16;
+        } else if (elem->kind == Type::Float && elem->width == 32) {
+            *scalar = StageScalar::Float32;
+        } else if (elem->kind == Type::Int && elem->width == 16) {
+            is16 = true;
+            *scalar = elem->is_signed ? StageScalar::SInt16
+                                      : StageScalar::UInt16;
+        } else if (elem->kind == Type::Int && elem->width == 32) {
+            *scalar = elem->is_signed ? StageScalar::SInt32
+                                      : StageScalar::UInt32;
+        } else {
+            if (elem->kind == Type::Float || elem->kind == Type::Int)
+                return fail(error, what + " '" + label +
+                                       "' has unsupported " +
+                                       std::to_string(elem->width) +
+                                       "-bit components (only 16-bit "
+                                       "StorageInputOutput16 and 32-bit "
+                                       "float/integer stage I/O are "
+                                       "supported)");
             return fail(error, what + " '" + label +
                                    "' must have 32-bit float or integer "
                                    "components");
+        }
+        if (is16 && !allow16)
+            return fail(error, what + " '" + label + "' " + reject16_msg);
+        if (is16 && !storage_input_output_16_capability_)
+            return fail(error, what + " '" + label +
+                                   "' uses 16-bit components but the module "
+                                   "does not declare the SPIR-V "
+                                   "StorageInputOutput16 capability");
+        if (components) *components = comps;
         return true;
     }
 
@@ -4095,6 +4183,16 @@ private:
                        const std::string& label, std::string* error) {
         if (dec && dec->has_builtin) {
             const uint32_t builtin = dec->builtin;
+            // Builtins keep their 32-bit interface types; a 16-bit builtin
+            // is outside the bounded StorageInputOutput16 location-varying
+            // subset and is rejected loudly.
+            const Type* bst = pt ? scalar_of(pt) : nullptr;
+            if (bst && (bst->kind == Type::Float || bst->kind == Type::Int) &&
+                bst->width == 16) {
+                return fail(error, "16-bit builtin input '" + label +
+                                       "' is not supported by the bounded "
+                                       "StorageInputOutput16 subset");
+            }
             if (builtin == BuiltInGlobalInvocationId ||
                 builtin == BuiltInLocalInvocationId ||
                 builtin == BuiltInWorkgroupId ||
@@ -4361,13 +4459,20 @@ private:
         if (!dec || !dec->has_location)
             return fail(error, "graphics input '" + label +
                                    "' is missing a Location decoration");
-        if (!check_stage_vector(pt, "graphics input", label, error))
+        const bool frag_in = exec_model_ == ExecutionModelFragment;
+        StageScalar in_scalar = StageScalar::Float32;
+        uint32_t in_components = 1;
+        if (!classify_stage_varying(
+                pt, "graphics input", label, frag_in,
+                "uses 16-bit components, but 16-bit vertex shader inputs are "
+                "not supported by the bounded StorageInputOutput16 subset",
+                &in_scalar, &in_components, error))
             return false;
         if (dec->location >= 16)
             return fail(error, "graphics input location " +
                                    std::to_string(dec->location) +
                                    " is outside the 0..15 subset");
-        if (exec_model_ == ExecutionModelFragment) {
+        if (frag_in) {
             if (stage_is_int(pt) && !dec->has_flat)
                 return fail(error, "integer fragment input '" + label +
                                        "' must use a flat interpolation "
@@ -4386,6 +4491,11 @@ private:
                 if (dec->has_sample)
                     sample_input_locations_.insert(dec->location);
             }
+            StageVarying sv;
+            sv.location = dec->location;
+            sv.components = in_components;
+            sv.scalar = in_scalar;
+            fragment_inputs_[dec->location] = sv;
         }
         input_locations_.insert(dec->location);
         max_in_location_ = std::max(max_in_location_, dec->location);
@@ -4476,6 +4586,13 @@ private:
             if (exec_model_ != ExecutionModelVertex)
                 return fail(error, "fragment outputs must be "
                                    "location-decorated vectors, not structs");
+            for (size_t m = 0; m < pt->members.size(); ++m) {
+                if (type_contains_16bit(pt->members[m]))
+                    return fail(error,
+                                "16-bit vertex output block member types on '" +
+                                    label + "' are not supported by the "
+                                    "bounded StorageInputOutput16 subset");
+            }
             auto sdit = decorations_.find(vt_pointee);
             const bool has_position =
                 sdit != decorations_.end() &&
@@ -4484,6 +4601,18 @@ private:
             if (!has_position)
                 return fail(error, "vertex output structs must carry "
                                    "gl_Position (BuiltIn Position) at member 0");
+            const Type* pos_t =
+                pt->members.empty() ? nullptr : type_of(pt->members[0]);
+            if (!pos_t || pos_t->kind != Type::Vector || pos_t->count != 4) {
+                return fail(error,
+                            "gl_Position must be a vec4 of 32-bit floats");
+            }
+            const Type* pos_e = type_of(pos_t->elem);
+            if (!pos_e || pos_e->kind != Type::Float ||
+                pos_e->width != 32) {
+                return fail(error,
+                            "gl_Position must be a vec4 of 32-bit floats");
+            }
             if (has_position_)
                 return fail(error, "multiple gl_Position outputs");
             has_position_ = true;
@@ -4511,10 +4640,18 @@ private:
         if (!dec || !dec->has_location)
             return fail(error, "graphics output '" + label +
                                    "' is missing a Location decoration");
-        if (!check_stage_vector(pt, "graphics output", label, error))
+        const bool vert_out = exec_model_ == ExecutionModelVertex;
+        StageScalar out_scalar = StageScalar::Float32;
+        uint32_t out_components = 1;
+        if (!classify_stage_varying(
+                pt, "graphics output", label, vert_out,
+                "uses 16-bit components, but 16-bit fragment shader outputs "
+                "are not supported by the bounded StorageInputOutput16 "
+                "subset",
+                &out_scalar, &out_components, error))
             return false;
         if (exec_model_ == ExecutionModelFragment &&
-            (dec->location > 3 || pt->count != 4))
+            (dec->location > 3 || out_components != 4))
             return fail(error, "fragment outputs support only locations 0..3 "
                                "as vec4 colours");
         const bool dual_index = dec->has_index && dec->index != 0;
@@ -4542,6 +4679,13 @@ private:
             return fail(error, "graphics output location " +
                                    std::to_string(dec->location) +
                                    " is outside the 0..15 subset");
+        if (vert_out) {
+            StageVarying sv;
+            sv.location = dec->location;
+            sv.components = out_components;
+            sv.scalar = out_scalar;
+            vertex_outputs_[dec->location] = sv;
+        }
         output_locations_.insert(dec->location);
         max_out_location_ = std::max(max_out_location_, dec->location);
         return true;
@@ -10897,10 +11041,8 @@ private:
             return fail(error, "logical operations on bool values are not "
                                "supported (compare and branch instead)");
         if (t->kind == Type::Float && t->width == 16) {
-            const std::string fa =
-                tmp_expr("call float @aurora.f16_to_f32(i16 " + a.text + ")");
-            const std::string fb =
-                tmp_expr("call float @aurora.f16_to_f32(i16 " + b.text + ")");
+            const std::string fa = f16_to_f32_value(a.text);
+            const std::string fb = f16_to_f32_value(b.text);
             const char* fop = nullptr;
             switch (op) {
                 case OpFAdd: fop = "fadd"; break;
@@ -10916,7 +11058,7 @@ private:
                 tmp_expr(std::string(fop) + " float " + fa + ", " + fb);
             Emitted e;
             e.ty = "i16";
-            e.text = tmp_expr("call i16 @aurora.f32_to_f16(float " + r + ")");
+            e.text = f32_to_f16_value(r);
             e.uniform = a.uniform && b.uniform;
             *out = e;
             return true;
@@ -11213,10 +11355,8 @@ private:
             std::string at = ca.text, bt = cb.text;
             std::string aty = ca.ty;
             if (is_float && aty == "i16") {
-                at = tmp_expr("call float @aurora.f16_to_f32(i16 " +
-                              ca.text + ")");
-                bt = tmp_expr("call float @aurora.f16_to_f32(i16 " +
-                              cb.text + ")");
+                at = f16_to_f32_value(ca.text);
+                bt = f16_to_f32_value(cb.text);
                 aty = "float";
             }
             std::string expr;
@@ -11285,8 +11425,7 @@ private:
                                    "operands");
             std::string f = in.text;
             if (in.ty == "i16")
-                f = tmp_expr("call float @aurora.f16_to_f32(i16 " + in.text +
-                             ")");
+                f = f16_to_f32_value(in.text);
             // IEEE-754 binary32 classification from the exponent/mantissa
             // fields (avoids a magnitude mask that LLVM folds into FP fabs).
             const std::string bits =
@@ -11472,15 +11611,12 @@ private:
                        Emitted* out, std::string* error) {
         if (c.ty != "i1") return fail(error, "select condition must be i1");
         if (a.ty == "i16" && b.ty == "i16") {
-            const std::string fa =
-                tmp_expr("call float @aurora.f16_to_f32(i16 " + a.text + ")");
-            const std::string fb =
-                tmp_expr("call float @aurora.f16_to_f32(i16 " + b.text + ")");
+            const std::string fa = f16_to_f32_value(a.text);
+            const std::string fb = f16_to_f32_value(b.text);
             const std::string r = tmp_expr("select i1 " + c.text +
                                            ", float " + fa + ", float " + fb);
             out->ty = "i16";
-            out->text =
-                tmp_expr("call i16 @aurora.f32_to_f16(float " + r + ")");
+            out->text = f32_to_f16_value(r);
             return true;
         }
         Emitted e;
@@ -11777,15 +11913,13 @@ private:
                 if (a.ty == "i16" && t->kind == Type::Float &&
                     t->width == 32) {
                     out->ty = "float";
-                    out->text = tmp_expr(
-                        "call float @aurora.f16_to_f32(i16 " + a.text + ")");
+                    out->text = f16_to_f32_value(a.text);
                     return true;
                 }
                 if (a.ty == "float" && t->kind == Type::Float &&
                     t->width == 16) {
                     out->ty = "i16";
-                    out->text = tmp_expr(
-                        "call i16 @aurora.f32_to_f16(float " + a.text + ")");
+                    out->text = f32_to_f16_value(a.text);
                     return true;
                 }
                 if (a.ty == "float") {
@@ -11820,8 +11954,7 @@ private:
                     }
                     if (t->width == 16) {
                         out->ty = "i16";
-                        out->text = tmp_expr(
-                            "call i16 @aurora.f32_to_f16(float " + f32 + ")");
+                        out->text = f32_to_f16_value(f32);
                     } else {
                         out->ty = "float";
                         out->text = f32;
@@ -11843,8 +11976,7 @@ private:
                     Emitted f;
                     f.ty = "float";
                     f.uniform = a.uniform;
-                    f.text = tmp_expr(
-                        "call float @aurora.f16_to_f32(i16 " + a.text + ")");
+                    f.text = f16_to_f32_value(a.text);
                     return convert_scalar(op, type_id, f, out, error);
                 }
                 if (t->width == 64)
@@ -13394,6 +13526,31 @@ private:
             "select i1 " + exp_ff + ", i32 " + spec_body + ", i32 " +
             overflow);
         return tmp_expr("and i32 " + special + ", 65535");
+    }
+
+    // f16<->f32 conversion value helpers.  Compute shaders keep the legacy
+    // @aurora.f16_to_f32 / @aurora.f32_to_f16 intrinsics (which lower to the
+    // F2F.F16/F2F.F32 instruction pair), while graphics shaders expand the
+    // exact same round-to-nearest-even conversion as integer ALU operations
+    // (the RTL build has no FP16 conversion unit), so real RTL vertex and
+    // fragment shaders execute 16-bit stage I/O exactly like RefBackend.
+    std::string f16_to_f32_value(const std::string& i16_text) {
+        if (!graphics_)
+            return tmp_expr("call float @aurora.f16_to_f32(i16 " + i16_text +
+                            ")");
+        const std::string h32 =
+            tmp_expr("zext i16 " + i16_text + " to i32");
+        const std::string bits = storage_f16_to_f32_bits(h32);
+        return tmp_expr("bitcast i32 " + bits + " to float");
+    }
+    std::string f32_to_f16_value(const std::string& f32_text) {
+        if (!graphics_)
+            return tmp_expr("call i16 @aurora.f32_to_f16(float " + f32_text +
+                            ")");
+        const std::string bits =
+            tmp_expr("bitcast float " + f32_text + " to i32");
+        const std::string h32 = storage_f32_to_f16_bits(bits);
+        return tmp_expr("trunc i32 " + h32 + " to i16");
     }
 
     bool storage_r32_int_result_type(uint32_t type_id, bool is_signed,
@@ -15339,9 +15496,7 @@ private:
             for (uint32_t c = 0; c < count; ++c) {
                 std::string part;
                 if (half) {
-                    const std::string h = tmp_expr(
-                        "call i16 @aurora.f32_to_f16(float " +
-                        a.comp(c).text + ")");
+                    const std::string h = f32_to_f16_value(a.comp(c).text);
                     part = tmp_expr("zext i16 " + h + " to i32");
                 } else {
                     std::string x = a.comp(c).text;
@@ -15438,7 +15593,7 @@ private:
             if (half) {
                 const std::string h =
                     tmp_expr("trunc i32 " + raw + " to i16");
-                f = tmp_expr("call float @aurora.f16_to_f32(i16 " + h + ")");
+                f = f16_to_f32_value(h);
             } else if (snorm) {
                 const std::string sh = std::to_string(32 - width);
                 const std::string sx = tmp_expr(
@@ -16103,6 +16258,11 @@ private:
         const bool ddy = ins.op == OpDPdy || ins.op == OpDPdyFine ||
                          ins.op == OpDPdyCoarse;
         auto scalar = [&](const Emitted& c, Emitted* out) -> bool {
+            if (c.ty == "i16")
+                return fail(error,
+                            "dFdx/dFdy/fwidth of 16-bit fragment inputs is "
+                            "not supported by the bounded "
+                            "StorageInputOutput16 subset");
             if (c.ty != "float")
                 return fail(error,
                             "dFdx/dFdy/fwidth operands must be 32-bit floats");
@@ -17191,6 +17351,9 @@ private:
     std::set<uint32_t> centroid_input_locations_;
     std::set<uint32_t> sample_input_locations_;
     std::set<uint32_t> derivative_locations_;
+    bool storage_input_output_16_capability_ = false;
+    std::map<uint32_t, StageVarying> vertex_outputs_;
+    std::map<uint32_t, StageVarying> fragment_inputs_;
 
     uint32_t smem_bytes_ = 0;
     uint32_t next_coop_tile_ = 0;

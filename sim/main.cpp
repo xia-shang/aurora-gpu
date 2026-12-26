@@ -70,7 +70,9 @@ static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
 static constexpr uint16_t REG_ASM_ATTR3_OFF = 0x208c;
 static constexpr uint16_t REG_ASM_ATTR4_OFF = 0x2090;
 static constexpr uint16_t REG_ASM_POINTSIZE_OFF = 0x2094;
-static constexpr uint16_t REG_ASM_INPUT_COUNT = 0x2098;static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
+static constexpr uint16_t REG_ASM_INPUT_COUNT = 0x2098;
+static constexpr uint16_t REG_ASM_ATTR16 = 0x209c;
+static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
 static constexpr uint16_t REG_ASM_PRIM_TOTAL = 0x2060;
 static constexpr uint16_t REG_ASM_INDEXED = 0x2064;
 static constexpr uint16_t REG_ASM_INDEX_BASE = 0x2068;
@@ -5100,6 +5102,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       std::string attr;
       uint32_t asm_interp_bits = 0;
+      uint32_t asm_attr16 = 0;
       if (ss >> attr) {
         const uint32_t attr_off =
             (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
@@ -5168,10 +5171,21 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             attr4_off =
                 (uint32_t)std::strtoul(a4.c_str(), nullptr, 0) & 0xFFFFu;
           }
+          ss >> std::ws;
+          if (ss.peek() == 'H') {
+            std::string htag, hval;
+            if (!(ss >> htag >> hval)) {
+              fprintf(stderr, "script %d: bad A H\n", lineno);
+              return false;
+            }
+            asm_attr16 =
+                (uint32_t)std::strtoul(hval.c_str(), nullptr, 0) & 0xFu;
+          }
         }
         host_write(REG_ASM_ATTR2_OFF, attr2_off);
         host_write(REG_ASM_ATTR3_OFF, attr3_off);
         host_write(REG_ASM_ATTR4_OFF, attr4_off);
+        host_write(REG_ASM_ATTR16, asm_attr16);
         asm_interp_bits =
             (attr_off != 0 ? 1u : 0u) |
             (attr2_off != 0 ? 2u : 0u) |
@@ -5195,6 +5209,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_ASM_ATTR2_OFF, 0);
         host_write(REG_ASM_ATTR3_OFF, 0);
         host_write(REG_ASM_ATTR4_OFF, 0);
+        host_write(REG_ASM_ATTR16, 0);
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);

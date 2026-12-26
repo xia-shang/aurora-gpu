@@ -88,6 +88,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // requires the preceding offset to be non-zero.
   val attr3Offset = Input(UInt(16.W))
   val attr4Offset = Input(UInt(16.W))
+  // StorageInputOutput16 per-block format flags: bit i selects packed
+  // binary16 components (first 8 bytes of the 16-byte slot) for block i
+  // instead of the legacy four binary32 words.
+  val attr16 = Input(UInt(4.W))
   // Byte offset of the vertex shader's gl_PointSize float (0 = absent). When
   // non-zero the assembler reads and quantises it per vertex to Q16.16
   // (1.0..64.0, 1/16-pixel steps) and appends a 64-byte point-size line to
@@ -334,6 +338,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val attr2Offset = RegInit(0.U(16.W))
   val attr3Offset = RegInit(0.U(16.W))
   val attr4Offset = RegInit(0.U(16.W))
+  val attr16 = RegInit(0.U(4.W))
   val pointSizeOffset = RegInit(0.U(16.W))
   val hasPointSizeLine = pointSizeOffset =/= 0.U
   val viewportIndexOffset = RegInit(0.U(16.W))
@@ -494,6 +499,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
        (io.attr4Offset === io.attrOffset) ||
        (io.attr4Offset === io.attr2Offset) ||
        (io.attr4Offset === io.attr3Offset))) ||
+    ((io.attr16(0) && io.attrOffset === 0.U) ||
+     (io.attr16(1) && io.attr2Offset === 0.U) ||
+     (io.attr16(2) && io.attr3Offset === 0.U) ||
+     (io.attr16(3) && io.attr4Offset === 0.U)) ||
     // gl_PointSize is one 4-byte word inside one 64-byte input line.
     (io.pointSizeOffset =/= 0.U &&
       ((io.pointSizeOffset(1, 0) =/= 0.U) ||
@@ -552,6 +561,39 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val q = (f32ToQ32(f)._1 >> 8).asSInt
     clampToS32(q)
   }
+
+  /** Convert one packed IEEE-754 binary16 varying component to signed Q8.24.
+    *
+    * Every finite binary16 value with magnitude below 128 is exactly
+    * representable in Q8.24 (including binary16 subnormals at 2^-24 = 1 LSB).
+    * Larger magnitudes saturate like the binary32 helper above; infinities
+    * and NaNs saturate to the signed Q8.24 endpoint.
+    */
+  def f16ToQ24(f: UInt): SInt = {
+    val sign = f(15)
+    val exp = f(14, 10)
+    val frac = f(9, 0)
+    val maxQ = "h7fffffff".U(48.W)
+    val mag = Wire(UInt(48.W))
+    mag := 0.U
+    when(exp === 0.U) {
+      mag := frac.pad(48)
+    }.elsewhen(exp === 31.U) {
+      mag := maxQ
+    }.otherwise {
+      val sig = Cat(1.U(1.W), frac).pad(48)
+      val shift = exp - 1.U
+      mag := sig << shift
+    }
+    val sat = mag > maxQ
+    val mag32 = Mux(sat, "h7fffffff".U(32.W), mag(31, 0))
+    val pos = mag32.asSInt
+    val neg = (0.U(32.W) - mag32).asSInt
+    Mux(sign, neg, pos)
+  }
+
+  def extractHalf(bits: UInt, off: UInt): UInt =
+    (bits >> (off << 3))(15, 0)
 
   /** gl_PointSize float -> clamped, quantised Q16.16 (1.0..64.0 in 1/16-pixel
     * steps); NaN/inf and out-of-range values clamp to the Vulkan range.
@@ -860,6 +902,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         attr2Offset := io.attr2Offset
         attr3Offset := io.attr3Offset
         attr4Offset := io.attr4Offset
+        attr16 := io.attr16
         pointSizeOffset := io.pointSizeOffset
         viewportIndexOffset := io.viewportIndexOffset
         viewportCount := io.viewportCount
@@ -1024,10 +1067,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sAttrWait) {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
-        inV(vfetch).attr0 := f32ToQ24(extractWord(line, attrOff))
-        inV(vfetch).attr1 := f32ToQ24(extractWord(line, attrOff + 4.U))
-        inV(vfetch).attr2 := f32ToQ24(extractWord(line, attrOff + 8.U))
-        inV(vfetch).attr3 := f32ToQ24(extractWord(line, attrOff + 12.U))
+        when(attr16(0)) {
+          inV(vfetch).attr0 := f16ToQ24(extractHalf(line, attrOff))
+          inV(vfetch).attr1 := f16ToQ24(extractHalf(line, attrOff + 2.U))
+          inV(vfetch).attr2 := f16ToQ24(extractHalf(line, attrOff + 4.U))
+          inV(vfetch).attr3 := f16ToQ24(extractHalf(line, attrOff + 6.U))
+        }.otherwise {
+          inV(vfetch).attr0 := f32ToQ24(extractWord(line, attrOff))
+          inV(vfetch).attr1 := f32ToQ24(extractWord(line, attrOff + 4.U))
+          inV(vfetch).attr2 := f32ToQ24(extractWord(line, attrOff + 8.U))
+          inV(vfetch).attr3 := f32ToQ24(extractWord(line, attrOff + 12.U))
+        }
         when(attr2Offset =/= 0.U) { state := sAttr2Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
@@ -1044,10 +1094,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sAttr2Wait) {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
-        inV(vfetch).attr2_0 := f32ToQ24(extractWord(line, attr2Off))
-        inV(vfetch).attr2_1 := f32ToQ24(extractWord(line, attr2Off + 4.U))
-        inV(vfetch).attr2_2 := f32ToQ24(extractWord(line, attr2Off + 8.U))
-        inV(vfetch).attr2_3 := f32ToQ24(extractWord(line, attr2Off + 12.U))
+        when(attr16(1)) {
+          inV(vfetch).attr2_0 := f16ToQ24(extractHalf(line, attr2Off))
+          inV(vfetch).attr2_1 := f16ToQ24(extractHalf(line, attr2Off + 2.U))
+          inV(vfetch).attr2_2 := f16ToQ24(extractHalf(line, attr2Off + 4.U))
+          inV(vfetch).attr2_3 := f16ToQ24(extractHalf(line, attr2Off + 6.U))
+        }.otherwise {
+          inV(vfetch).attr2_0 := f32ToQ24(extractWord(line, attr2Off))
+          inV(vfetch).attr2_1 := f32ToQ24(extractWord(line, attr2Off + 4.U))
+          inV(vfetch).attr2_2 := f32ToQ24(extractWord(line, attr2Off + 8.U))
+          inV(vfetch).attr2_3 := f32ToQ24(extractWord(line, attr2Off + 12.U))
+        }
         when(attr3Offset =/= 0.U) { state := sAttr3Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
@@ -1064,10 +1121,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sAttr3Wait) {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
-        inV(vfetch).attr3_0 := f32ToQ24(extractWord(line, attr3Off))
-        inV(vfetch).attr3_1 := f32ToQ24(extractWord(line, attr3Off + 4.U))
-        inV(vfetch).attr3_2 := f32ToQ24(extractWord(line, attr3Off + 8.U))
-        inV(vfetch).attr3_3 := f32ToQ24(extractWord(line, attr3Off + 12.U))
+        when(attr16(2)) {
+          inV(vfetch).attr3_0 := f16ToQ24(extractHalf(line, attr3Off))
+          inV(vfetch).attr3_1 := f16ToQ24(extractHalf(line, attr3Off + 2.U))
+          inV(vfetch).attr3_2 := f16ToQ24(extractHalf(line, attr3Off + 4.U))
+          inV(vfetch).attr3_3 := f16ToQ24(extractHalf(line, attr3Off + 6.U))
+        }.otherwise {
+          inV(vfetch).attr3_0 := f32ToQ24(extractWord(line, attr3Off))
+          inV(vfetch).attr3_1 := f32ToQ24(extractWord(line, attr3Off + 4.U))
+          inV(vfetch).attr3_2 := f32ToQ24(extractWord(line, attr3Off + 8.U))
+          inV(vfetch).attr3_3 := f32ToQ24(extractWord(line, attr3Off + 12.U))
+        }
         when(attr4Offset =/= 0.U) { state := sAttr4Req }
           .elsewhen(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
@@ -1084,10 +1148,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sAttr4Wait) {
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
-        inV(vfetch).attr4_0 := f32ToQ24(extractWord(line, attr4Off))
-        inV(vfetch).attr4_1 := f32ToQ24(extractWord(line, attr4Off + 4.U))
-        inV(vfetch).attr4_2 := f32ToQ24(extractWord(line, attr4Off + 8.U))
-        inV(vfetch).attr4_3 := f32ToQ24(extractWord(line, attr4Off + 12.U))
+        when(attr16(3)) {
+          inV(vfetch).attr4_0 := f16ToQ24(extractHalf(line, attr4Off))
+          inV(vfetch).attr4_1 := f16ToQ24(extractHalf(line, attr4Off + 2.U))
+          inV(vfetch).attr4_2 := f16ToQ24(extractHalf(line, attr4Off + 4.U))
+          inV(vfetch).attr4_3 := f16ToQ24(extractHalf(line, attr4Off + 6.U))
+        }.otherwise {
+          inV(vfetch).attr4_0 := f32ToQ24(extractWord(line, attr4Off))
+          inV(vfetch).attr4_1 := f32ToQ24(extractWord(line, attr4Off + 4.U))
+          inV(vfetch).attr4_2 := f32ToQ24(extractWord(line, attr4Off + 8.U))
+          inV(vfetch).attr4_3 := f32ToQ24(extractWord(line, attr4Off + 12.U))
+        }
         when(pointSizeOffset =/= 0.U) { state := sPsReq }
           .elsewhen(viewportIndexOffset =/= 0.U) { state := sVpReq }
           .otherwise { state := sNextVert }

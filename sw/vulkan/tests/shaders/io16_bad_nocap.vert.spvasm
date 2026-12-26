@@ -1,0 +1,39 @@
+; Negative SPIR-V: 16-bit vertex output without StorageInputOutput16.
+               OpCapability Shader
+               OpCapability Float16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %_ %outv
+               OpMemberDecorate %gl_PerVertex 0 BuiltIn Position
+               OpMemberDecorate %gl_PerVertex 1 BuiltIn PointSize
+               OpMemberDecorate %gl_PerVertex 2 BuiltIn ClipDistance
+               OpMemberDecorate %gl_PerVertex 3 BuiltIn CullDistance
+               OpDecorate %gl_PerVertex Block
+               OpDecorate %outv Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+       %half = OpTypeFloat 16
+       %v4h = OpTypeVector %half 4
+       %uint = OpTypeInt 32 0
+     %uint_1 = OpConstant %uint 1
+        %arr = OpTypeArray %float %uint_1
+ %gl_PerVertex = OpTypeStruct %v4float %float %arr %arr
+%ptr_out_pv = OpTypePointer Output %gl_PerVertex
+          %_ = OpVariable %ptr_out_pv Output
+        %int = OpTypeInt 32 1
+       %int_0 = OpConstant %int 0
+   %ptr_out_v4 = OpTypePointer Output %v4float
+        %pos = OpAccessChain %ptr_out_v4 %_ %int_0
+    %ptr_out_h = OpTypePointer Output %v4h
+       %outv = OpVariable %ptr_out_h Output
+       %zero = OpConstant %float 0
+      %vzero = OpConstantComposite %v4float %zero %zero %zero %zero
+      %hzero = OpConstant %half 0x0p+0
+     %hvzero = OpConstantComposite %v4h %hzero %hzero %hzero %hzero
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+               OpStore %pos %vzero
+               OpStore %outv %hvzero
+               OpReturn
+               OpFunctionEnd

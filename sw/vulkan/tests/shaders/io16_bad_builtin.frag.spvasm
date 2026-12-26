@@ -1,0 +1,27 @@
+; Negative SPIR-V: 16-bit BuiltIn FragCoord input.
+               OpCapability Shader
+               OpCapability Float16
+               OpCapability StorageInputOutput16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %fc %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %fc BuiltIn FragCoord
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %half = OpTypeFloat 16
+       %v4h  = OpTypeVector %half 4
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+    %ptr_fc = OpTypePointer Input %v4h
+  %ptr_output = OpTypePointer Output %v4float
+         %fc = OpVariable %ptr_fc Input
+        %out = OpVariable %ptr_output Output
+       %zero = OpConstant %float 0
+      %vzero = OpConstantComposite %v4float %zero %zero %zero %zero
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+         %val = OpLoad %v4h %fc
+               OpStore %out %vzero
+               OpReturn
+               OpFunctionEnd

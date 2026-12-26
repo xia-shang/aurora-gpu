@@ -184,6 +184,82 @@ bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
 
 }  // namespace
 
+// IEEE-754 binary16 <-> binary32/binary64 helpers.  These mirror the AISA
+// half-conversion semantics used by the reference emulator and the RTL stub:
+// round-to-nearest-even, subnormals preserved, overflow to infinity, NaN
+// quieted.  They are used by the host rasterizer for 16-bit varyings and by
+// the ICD's RTL fragment-record packing glue.
+float f16_bits_to_float(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) |
+                   (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant ? 0x00400000u : 0u) |
+               (mant << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+double f16_bits_to_double(uint16_t h) {
+    return static_cast<double>(f16_bits_to_float(h));
+}
+
+uint16_t f16_from_double(double value) {
+    const bool neg = std::signbit(value);
+    const uint16_t sign = neg ? 0x8000u : 0u;
+    const double a = std::fabs(value);
+    if (std::isnan(a)) return static_cast<uint16_t>(sign | 0x7E00u);
+    if (std::isinf(a) || a >= 65520.0)
+        return static_cast<uint16_t>(sign | 0x7C00u);
+    if (a == 0.0) return sign;
+    if (a < 6.103515625e-05) {  // < 2^-14: binary16 subnormal
+        const double scaled = a * 16777216.0;  // 2^24
+        double fl = std::floor(scaled);
+        double frac = scaled - fl;
+        uint32_t m = static_cast<uint32_t>(fl);
+        if (frac > 0.5 || (frac == 0.5 && (m & 1u))) ++m;
+        if (m == 0) return sign;
+        if (m >= 1024u) return static_cast<uint16_t>(sign | 0x0400u);
+        return static_cast<uint16_t>(sign | m);
+    }
+    int e = 0;
+    const double f = std::frexp(a, &e);  // a = f * 2^e, f in [0.5, 1)
+    int he = e + 14;                     // biased half exponent
+    if (he >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    const double frac = std::ldexp(f, 11) - 1024.0;  // [0, 1024)
+    double fl = std::floor(frac);
+    double rem = frac - fl;
+    uint32_t m = static_cast<uint32_t>(fl);
+    if (rem > 0.5 || (rem == 0.5 && (m & 1u))) {
+        ++m;
+        if (m == 1024u) {
+            m = 0;
+            ++he;
+            if (he >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint16_t>(he) << 10) |
+                                 static_cast<uint16_t>(m));
+}
+
 const float kRasterSamplePositions4[4][2] = {
     {kSamplePositions4[0][0], kSamplePositions4[0][1]},
     {kSamplePositions4[1][0], kSamplePositions4[1][1]},
@@ -337,6 +413,35 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
     auto varying_mode = [&](uint32_t v) -> uint8_t {
         return config.varying_mode.empty() ? 0 : config.varying_mode[v];
     };
+    if (!config.varying_format.empty() &&
+        config.varying_format.size() != varying_offsets.size()) {
+        *error = "varying formats must match the varying count";
+        return false;
+    }
+    auto varying_format = [&](uint32_t v) -> uint8_t {
+        const uint8_t fmt = config.varying_format.empty()
+                                ? 0
+                                : config.varying_format[v];
+        return fmt;
+    };
+    for (uint32_t v = 0; v < varying_count; ++v) {
+        const uint8_t fmt = varying_format(v);
+        if (fmt > 3) {
+            *error = "varying format " + std::to_string(fmt) +
+                     " is not supported (0..3 only)";
+            return false;
+        }
+        if ((fmt == 2 || fmt == 3) && varying_mode(v) != 1) {
+            *error = "16-bit integer fragment inputs must use flat "
+                     "interpolation";
+            return false;
+        }
+        if (fmt != 0 && !config.varying_deriv_offsets.empty() &&
+            config.varying_deriv_offsets[v] != 0) {
+            *error = "derivatives of 16-bit varyings are not supported";
+            return false;
+        }
+    }
     if (!config.varying_deriv_offsets.empty() &&
         config.varying_deriv_offsets.size() != varying_offsets.size()) {
         *error = "varying derivative offsets must match the varying count";
@@ -436,6 +541,50 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         // all instances in the supplied vertex stream.
         const uint32_t id = prim % config.primitives_per_instance;
         std::memcpy(rec + config.primitive_id_offset, &id, 4);
+    };
+    // Pack one varying component into the fragment record according to its
+    // declared format.  16-bit components are packed little-endian at the
+    // start of the existing 16-byte per-location slot; the rest of the slot
+    // remains zero from record initialisation.
+    auto store_varying = [&](uint8_t* rec, uint32_t v, uint32_t c,
+                             double value) {
+        const uint8_t fmt = varying_format(v);
+        if (fmt == 0) {
+            const float f = static_cast<float>(value);
+            std::memcpy(rec + varying_offsets[v] + 4u * c, &f, 4);
+        } else if (fmt == 1) {
+            // Non-flat binary16 varyings use the same signed Q8.24
+            // interpolation result domain as the RTL fixed-function
+            // rasterizer before the final RNE pack to binary16 (flat
+            // forwarding keeps the exact source half bit pattern).
+            double vq = value;
+            if (varying_mode(v) != 1) {
+                if (std::isnan(vq)) {
+                    vq = std::signbit(vq)
+                             ? -2147483647.0 / 16777216.0
+                             : 2147483647.0 / 16777216.0;
+                } else {
+                    double q = std::trunc(vq * 16777216.0);
+                    if (q > 2147483647.0) q = 2147483647.0;
+                    if (q < -2147483648.0) q = -2147483648.0;
+                    vq = q / 16777216.0;
+                }
+            }
+            const uint16_t h = f16_from_double(vq);
+            std::memcpy(rec + varying_offsets[v] + 2u * c, &h, 2);
+        } else if (fmt == 2) {
+            long long iv = std::llround(value);
+            if (iv < -32768) iv = -32768;
+            if (iv > 32767) iv = 32767;
+            const int16_t s = static_cast<int16_t>(iv);
+            std::memcpy(rec + varying_offsets[v] + 2u * c, &s, 2);
+        } else {
+            long long iv = std::llround(value);
+            if (iv < 0) iv = 0;
+            if (iv > 65535) iv = 65535;
+            const uint16_t u = static_cast<uint16_t>(iv);
+            std::memcpy(rec + varying_offsets[v] + 2u * c, &u, 2);
+        }
     };
 
     const int64_t fbw = static_cast<int64_t>(config.target_width);
@@ -552,10 +701,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 std::memcpy(rec + 16, &facing, 4);
                 for (uint32_t v = 0; v < varying_count; ++v) {
                     for (uint32_t c = 0; c < 4; ++c) {
-                        const float value = static_cast<float>(
-                            vary[4 * v + c]);
-                        std::memcpy(rec + varying_offsets[v] + 4 * c,
-                                    &value, 4);
+                        store_varying(rec, v, c, vary[4 * v + c]);
                     }
                 }
                 write_primitive_id(rec, t);
@@ -869,8 +1015,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             // same expression evaluates covered pixels and helper neighbours
             // for derivatives (a neighbour outside the triangle simply
             // extrapolates the interpolation plane).
-            auto varying_value = [&](uint32_t v, uint32_t c, double qx,
-                                     double qy) -> float {
+            auto varying_value_d = [&](uint32_t v, uint32_t c, double qx,
+                                       double qy) -> double {
                 const uint8_t mode = varying_mode(v);
                 if (mode == 1)
                     return poly_in[prov_slot].vary[4 * v + c];
@@ -884,19 +1030,21 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 const double ql1 = qe1 / area2;
                 const double ql2 = qe2 / area2;
                 if (mode == 2) {
-                    return static_cast<float>(
-                        ql0 * sv[0].vary[4 * v + c] +
-                        ql1 * sv[1].vary[4 * v + c] +
-                        ql2 * sv[2].vary[4 * v + c]);
+                    return ql0 * sv[0].vary[4 * v + c] +
+                           ql1 * sv[1].vary[4 * v + c] +
+                           ql2 * sv[2].vary[4 * v + c];
                 }
                 const double qden =
                     ql0 * invw0 + ql1 * invw1 + ql2 * invw2;
-                if (std::fabs(qden) < 1e-12) return 0.0f;
-                return static_cast<float>(
-                    (ql0 * invw0 * sv[0].vary[4 * v + c] +
-                     ql1 * invw1 * sv[1].vary[4 * v + c] +
-                     ql2 * invw2 * sv[2].vary[4 * v + c]) /
-                    qden);
+                if (std::fabs(qden) < 1e-12) return 0.0;
+                return (ql0 * invw0 * sv[0].vary[4 * v + c] +
+                        ql1 * invw1 * sv[1].vary[4 * v + c] +
+                        ql2 * invw2 * sv[2].vary[4 * v + c]) /
+                       qden;
+            };
+            auto varying_value = [&](uint32_t v, uint32_t c, double qx,
+                                     double qy) -> float {
+                return static_cast<float>(varying_value_d(v, c, qx, qy));
             };
             if (config.polygon_mode != 0) {
                 // Vulkan polygon mode LINE/POINT: the surviving clipped and
@@ -927,10 +1075,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::memcpy(rec + 16, &ff, 4);
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         for (uint32_t c = 0; c < 4; ++c) {
-                            const float value =
-                                static_cast<float>(vary[4 * v + c]);
-                            std::memcpy(rec + varying_offsets[v] + 4 * c,
-                                        &value, 4);
+                            store_varying(rec, v, c, vary[4 * v + c]);
                         }
                     }
                     if (config.sample_builtins_offset != 0) {
@@ -1242,11 +1387,9 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                         ? 0
                                         : config.varying_deriv_offsets[v];
                                 for (uint32_t c = 0; c < 4; ++c) {
-                                    const float value =
-                                        varying_value(v, c, qx, qy);
-                                    std::memcpy(rec + varying_offsets[v] +
-                                                    4 * c,
-                                                &value, 4);
+                                    const double vd =
+                                        varying_value_d(v, c, qx, qy);
+                                    store_varying(rec, v, c, vd);
                                     if (deriv_off != 0) {
                                         // G6.5i MSAA derivative: forward
                                         // difference of the unqualified
@@ -1254,6 +1397,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                         // sample anchor; helper neighbour is
                                         // the same sample offset one pixel
                                         // right/below.
+                                        const float value =
+                                            static_cast<float>(vd);
                                         float ddx = 0.0f;
                                         float ddy = 0.0f;
                                         if (mode != 1) {
@@ -1363,10 +1508,9 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         const double eval_y =
                             use_centroid ? centroid_y : dy;
                         for (uint32_t c = 0; c < 4; ++c) {
-                            const float value =
-                                varying_value(v, c, eval_x, eval_y);
-                            std::memcpy(rec + varying_offsets[v] + 4 * c,
-                                        &value, 4);
+                            const double vd =
+                                varying_value_d(v, c, eval_x, eval_y);
+                            store_varying(rec, v, c, vd);
                             if (deriv_off != 0) {
                                 // G6.2d/G6.5i forward difference of the
                                 // unqualified interpolation plane at the

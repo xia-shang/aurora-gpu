@@ -1813,6 +1813,11 @@ struct VkDevice_T {
     bool shader_zero_initialize_workgroup_memory = false;
     // Core Vulkan 1.1 multiview feature enabled at device creation.
     bool multiview = false;
+    // Vulkan 1.1 StorageInputOutput16 feature plus the shader scalar type
+    // features gating 16-bit vertex outputs / fragment inputs.
+    bool storage_input_output_16 = false;
+    bool shader_float16 = false;
+    bool shader_int16 = false;
     // Core Vulkan 1.2 shaderOutputViewportIndex feature enabled at device
     // creation.  VK_EXT_shader_viewport_index_layer is not advertised because
     // the extension exposes both ViewportIndex and Layer outputs and Layer is
@@ -8130,6 +8135,106 @@ uint32_t vertex_varying_base(const aurora::GraphicsInfo& vi) {
            (vi.has_viewport_index ? 16u : 0u);
 }
 
+const aurora::StageVarying* find_stage_varying(
+    const std::vector<aurora::StageVarying>& varyings, uint32_t location) {
+    for (const aurora::StageVarying& v : varyings)
+        if (v.location == location) return &v;
+    return nullptr;
+}
+
+// Rasterizer/ABI format code for a varying location: 0 = 32-bit float,
+// 1 = binary16, 2 = signed 16-bit integer, 3 = unsigned 16-bit integer.
+uint8_t stage_varying_format_code(const aurora::StageVarying* v) {
+    if (!v) return 0;
+    switch (v->scalar) {
+        case aurora::StageScalar::Float16: return 1;
+        case aurora::StageScalar::SInt16: return 2;
+        case aurora::StageScalar::UInt16: return 3;
+        default: return 0;
+    }
+}
+
+bool graphics_uses_16bit_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_outputs)
+        if (v.is_16bit()) return true;
+    for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_16bit()) return true;
+    return false;
+}
+
+bool graphics_uses_float16_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_outputs)
+        if (v.is_float16()) return true;
+    for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_float16()) return true;
+    return false;
+}
+
+bool graphics_uses_int16_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_outputs)
+        if (v.is_int16()) return true;
+    for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_int16()) return true;
+    return false;
+}
+
+const char* stage_scalar_name(aurora::StageScalar s) {
+    switch (s) {
+        case aurora::StageScalar::Float32: return "float32";
+        case aurora::StageScalar::SInt32: return "int32";
+        case aurora::StageScalar::UInt32: return "uint32";
+        case aurora::StageScalar::Float16: return "float16";
+        case aurora::StageScalar::SInt16: return "int16";
+        case aurora::StageScalar::UInt16: return "uint16";
+    }
+    return "unknown";
+}
+
+// Draw-time defensive validation of the 16-bit varying interface.  Pipeline
+// creation already rejects mismatches; this catches malformed metadata and
+// unsupported interpolation/derivative combinations loudly on both backends.
+bool validate_16bit_varyings(const aurora::GraphicsInfo& vi,
+                             const aurora::GraphicsInfo& fi,
+                             std::string* error) {
+    for (uint32_t loc : fi.input_locations) {
+        const aurora::StageVarying* fin =
+            find_stage_varying(fi.fragment_inputs, loc);
+        const aurora::StageVarying* vout =
+            find_stage_varying(vi.vertex_outputs, loc);
+        const bool fin16 = fin && fin->is_16bit();
+        const bool vout16 = vout && vout->is_16bit();
+        if (!fin16 && !vout16) continue;
+        if (!fin || !vout || fin->is_16bit() != vout->is_16bit() ||
+            fin->scalar != vout->scalar ||
+            fin->components != vout->components) {
+            *error = "vkCmdDraw: 16-bit varying interface mismatch at "
+                     "location " + std::to_string(loc);
+            return false;
+        }
+        if (fin->is_int16()) {
+            const bool flat =
+                std::find(fi.flat_input_locations.begin(),
+                          fi.flat_input_locations.end(),
+                          loc) != fi.flat_input_locations.end();
+            if (!flat) {
+                *error = "vkCmdDraw: 16-bit integer fragment input location " +
+                         std::to_string(loc) + " must be flat";
+                return false;
+            }
+        }
+        if (fin->is_16bit() &&
+            std::find(fi.derivative_input_locations.begin(),
+                      fi.derivative_input_locations.end(),
+                      loc) != fi.derivative_input_locations.end()) {
+            *error = "vkCmdDraw: derivatives of 16-bit fragment input "
+                     "location " + std::to_string(loc) +
+                     " are not supported";
+            return false;
+        }
+    }
+    return true;
+}
+
 EffectiveScissorRect clip_scissor_to_target(const Cmd& cmd, uint32_t width,
                                             uint32_t height,
                                             const VkRect2D& sc) {
@@ -11487,6 +11592,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "record";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (!validate_16bit_varyings(vi, fi, error))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
 
     std::string err;
     DrawInputs din;
@@ -11904,6 +12011,21 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.attr2_offset = rtl_interp2 ? rtl_varying_base + 16u * rtl_locs[1] : 0u;
     rj.attr3_offset = rtl_interp3 ? rtl_varying_base + 16u * rtl_locs[2] : 0u;
     rj.attr4_offset = rtl_interp4 ? rtl_varying_base + 16u * rtl_locs[3] : 0u;
+    // Bit i marks non-flat RTL varying block i as packed binary16 vertex
+    // outputs (the RTL assembler decodes it into Q8.24 for interpolation).
+    uint32_t rtl_attr16 = 0;
+    for (size_t bi = 0; bi < rtl_locs.size() && bi < 4; ++bi) {
+        const aurora::StageVarying* fin =
+            find_stage_varying(fi.fragment_inputs, rtl_locs[bi]);
+        if (fin && fin->is_float16()) rtl_attr16 |= (1u << bi);
+        else if (fin && fin->is_int16()) {
+            *error = "vkCmdDraw: non-flat 16-bit integer fragment input "
+                     "location " + std::to_string(rtl_locs[bi]) +
+                     " is not supported";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    rj.attr16 = rtl_attr16;
     rj.interp_mode =
         (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0])) |
         ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1) |
@@ -12718,18 +12840,53 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                     ? 32u
                     : bi == 1 ? 48u
                               : ext_rec_off + 16u * (bi - 2u);
-                float value[4];
-                for (int c = 0; c < 4; ++c) {
-                    uint32_t q = 0;
-                    std::memcpy(&q, rec + blk_off + 4 * c, 4);
-                    value[c] = static_cast<float>(
-                        static_cast<int32_t>(q) / 16777216.0);
+                const aurora::StageVarying* fin =
+                    find_stage_varying(fi.fragment_inputs, loc);
+                if (fin && fin->is_float16()) {
+                    uint8_t* dst = fin_rec + 32 + 16 * loc;
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t q = 0;
+                        std::memcpy(&q, rec + blk_off + 4 * c, 4);
+                        const uint16_t h = aurora::f16_from_double(
+                            static_cast<int32_t>(q) / 16777216.0);
+                        std::memcpy(dst + 2 * c, &h, 2);
+                    }
+                } else {
+                    float value[4];
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t q = 0;
+                        std::memcpy(&q, rec + blk_off + 4 * c, 4);
+                        value[c] = static_cast<float>(
+                            static_cast<int32_t>(q) / 16777216.0);
+                    }
+                    std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
                 }
-                std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
                 rtl_matched = true;
                 break;
             }
             if (rtl_matched) continue;
+            const aurora::StageVarying* fin_flat =
+                find_stage_varying(fi.fragment_inputs, loc);
+            const uint8_t fin_fmt = stage_varying_format_code(fin_flat);
+            if (fin_fmt != 0) {
+                if (!is_flat(loc)) {
+                    *error = "vkCmdDraw: 16-bit non-flat varying location " +
+                             std::to_string(loc) +
+                             " was not assigned an RTL interpolation block";
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const uint8_t prov_slot =
+                    rj.provoking_last ? din.provoking_last[local_prim]
+                                      : din.provoking_first[local_prim];
+                const size_t pvtx =
+                    static_cast<size_t>(frag_inst) * vpadded +
+                    prim_slot(prov_slot);
+                std::memcpy(fin_rec + 32 + 16 * loc,
+                            vdata.data() + pvtx * out_stride +
+                                rtl_varying_base + 16u * loc,
+                            8);
+                continue;
+            }
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
                 const size_t vtx =
@@ -13944,6 +14101,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         *error = "vkCmdDraw: pipeline stage metadata is missing";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (!validate_16bit_varyings(vi, fi, error))
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     std::string err;
     DrawInputs din;
     VkResult prep = prepare_draw_inputs(device, cmd, p, &din, error);
@@ -14107,8 +14266,44 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                  " is not written by the vertex stage";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    std::memcpy(rv.vary.data() + 4ull * li,
-                                rec + vtx_varying_base + 16ull * loc, 16);
+                    const aurora::StageVarying* fin =
+                        find_stage_varying(fi.fragment_inputs, loc);
+                    const uint8_t* src =
+                        rec + vtx_varying_base + 16ull * loc;
+                    if (fin && fin->is_16bit()) {
+                        const aurora::StageVarying* vout =
+                            find_stage_varying(vi.vertex_outputs, loc);
+                        if (!vout || !vout->is_16bit() ||
+                            vout->scalar != fin->scalar ||
+                            vout->components != fin->components) {
+                            *error = "vkCmdDraw: 16-bit varying location " +
+                                     std::to_string(loc) +
+                                     " does not match the vertex output";
+                            return VK_ERROR_INITIALIZATION_FAILED;
+                        }
+                        for (uint32_t c = 0; c < fin->components && c < 4;
+                             ++c) {
+                            if (fin->scalar == aurora::StageScalar::Float16) {
+                                uint16_t h = 0;
+                                std::memcpy(&h, src + 2ull * c, 2);
+                                rv.vary[4ull * li + c] =
+                                    aurora::f16_bits_to_float(h);
+                            } else if (fin->scalar ==
+                                       aurora::StageScalar::SInt16) {
+                                int16_t v = 0;
+                                std::memcpy(&v, src + 2ull * c, 2);
+                                rv.vary[4ull * li + c] =
+                                    static_cast<float>(v);
+                            } else {
+                                uint16_t v = 0;
+                                std::memcpy(&v, src + 2ull * c, 2);
+                                rv.vary[4ull * li + c] =
+                                    static_cast<float>(v);
+                            }
+                        }
+                    } else {
+                        std::memcpy(rv.vary.data() + 4ull * li, src, 16);
+                    }
                 }
             }
         }
@@ -14219,6 +14414,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     };
     cfg.varying_mode.reserve(frag_locs.size());
     cfg.varying_centroid.reserve(frag_locs.size());
+    cfg.varying_format.reserve(frag_locs.size());
     for (uint32_t loc : frag_locs) {
         const bool flat = host_is_flat(loc);
         if (flat)
@@ -14231,6 +14427,24 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             cfg.varying_mode.push_back(0);
         cfg.varying_centroid.push_back(
             (!flat && host_is_centroid(loc)) ? 1u : 0u);
+        const aurora::StageVarying* fin =
+            find_stage_varying(fi.fragment_inputs, loc);
+        const uint8_t fmt = stage_varying_format_code(fin);
+        if ((fmt == 2 || fmt == 3) && !flat) {
+            *error = "vkCmdDraw: 16-bit integer fragment input location " +
+                     std::to_string(loc) + " must be flat";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (fmt != 0 && !fi.derivative_input_locations.empty() &&
+            std::find(fi.derivative_input_locations.begin(),
+                      fi.derivative_input_locations.end(),
+                      loc) != fi.derivative_input_locations.end()) {
+            *error = "vkCmdDraw: derivatives of 16-bit fragment input "
+                     "location " + std::to_string(loc) +
+                     " are not supported";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        cfg.varying_format.push_back(fmt);
     }
     const uint32_t frag_stride = fi.input_stride;
     if (fi.has_primitive_id &&
@@ -18908,7 +19122,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->storageBuffer16BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
                 f->storagePushConstant16 = VK_TRUE;
-                f->storageInputOutput16 = VK_FALSE;
+                f->storageInputOutput16 = VK_TRUE;
                 f->multiview = VK_TRUE;
                 f->multiviewGeometryShader = VK_FALSE;
                 f->multiviewTessellationShader = VK_FALSE;
@@ -19036,6 +19250,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->storageBuffer16BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
                 f->storagePushConstant16 = VK_TRUE;
+                f->storageInputOutput16 = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
@@ -20631,6 +20846,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool shader_draw_parameters_requested = false;
     bool v11_feature_struct_present = false;
     bool v11_shader_draw_parameters = false;
+    bool storage_input_output_16_requested = false;
+    bool shader_float16_requested = false;
+    bool shader_int16_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.depthClamp == VK_TRUE) depth_clamp_enabled = true;
         if (f.depthBiasClamp == VK_TRUE) depth_bias_clamp_enabled = true;
@@ -20657,6 +20875,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         occlusion_query_precise_requested =
             f.occlusionQueryPrecise == VK_TRUE;
         fragment_stores_enabled = f.fragmentStoresAndAtomics == VK_TRUE;
+        shader_int16_requested = f.shaderInt16 == VK_TRUE;
         capture_raster_features(f);
         // The optional core features that are executed: dynamic indexing of
         // buffer/image descriptor arrays, robust buffer access, precise
@@ -20725,6 +20944,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     allowed_features.occlusionQueryPrecise == VK_TRUE;
                 fragment_stores_enabled =
                     allowed_features.fragmentStoresAndAtomics == VK_TRUE;
+                shader_int16_requested =
+                    allowed_features.shaderInt16 == VK_TRUE;
                 capture_raster_features(allowed_features);
                 allowed_features.robustBufferAccess = VK_FALSE;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
@@ -20765,6 +20986,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.storageBuffer16BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
                 allowed.storagePushConstant16 = VK_TRUE;
+                allowed.storageInputOutput16 = VK_TRUE;
                 allowed.multiview = VK_TRUE;
                 allowed.protectedMemory = VK_TRUE;
                 allowed.variablePointersStorageBuffer = VK_TRUE;
@@ -20794,6 +21016,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     shader_draw_parameters_requested = true;
                     v11_shader_draw_parameters = true;
                 }
+                if (f->storageInputOutput16)
+                    storage_input_output_16_requested = true;
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
                 const auto* ok =
@@ -20827,6 +21051,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->timelineSemaphore) timeline_enabled = true;
                 allowed.shaderFloat16 = VK_TRUE;
                 allowed.shaderInt8 = VK_TRUE;
+                if (f->shaderFloat16) shader_float16_requested = true;
                 allowed.storageBuffer8BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
                 allowed.storagePushConstant8 = VK_TRUE;
@@ -20952,6 +21177,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceShaderFloat16Int8Features*>(s);
+                if (f->shaderFloat16) shader_float16_requested = true;
                 if (f->shaderFloat16 || f->shaderInt8) {
                     // Both are advertised and lowered; nothing to reject.
                 }
@@ -20965,12 +21191,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevice16BitStorageFeatures*>(s);
-                if (f->storageInputOutput16) {
-                    ICD_ERROR("vkCreateDevice: storageInputOutput16 is not "
-                              "supported (16-bit graphics stage I/O remains "
-                              "rejected)");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->storageInputOutput16)
+                    storage_input_output_16_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
@@ -21695,6 +21917,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->shader_zero_initialize_workgroup_memory =
         shader_zero_initialize_enabled;
     dev->multiview = multiview_requested;
+    dev->storage_input_output_16 = storage_input_output_16_requested;
+    dev->shader_float16 = shader_float16_requested;
+    dev->shader_int16 = shader_int16_requested;
     dev->shader_output_viewport_index =
         shader_output_viewport_index_requested;
     dev->external_memory =
@@ -31115,6 +31340,37 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        if (graphics_uses_16bit_stage_io(vcr.graphics) ||
+            (has_fragment &&
+             graphics_uses_16bit_stage_io(fcr.graphics))) {
+            if (!d->storage_input_output_16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: shaders use 16-bit "
+                          "graphics stage I/O but the storageInputOutput16 "
+                          "feature is not enabled");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            const bool need_f16 =
+                graphics_uses_float16_stage_io(vcr.graphics) ||
+                (has_fragment &&
+                 graphics_uses_float16_stage_io(fcr.graphics));
+            const bool need_i16 =
+                graphics_uses_int16_stage_io(vcr.graphics) ||
+                (has_fragment &&
+                 graphics_uses_int16_stage_io(fcr.graphics));
+            if (need_f16 && !d->shader_float16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: 16-bit float stage I/O "
+                          "requires the shaderFloat16 feature");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (need_i16 && !d->shader_int16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: 16-bit integer stage "
+                          "I/O requires the shaderInt16 feature");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         if ((vcr.graphics.uses_view_index ||
              fcr.graphics.uses_view_index) &&
             !d->multiview) {
@@ -31198,6 +31454,29 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     ICD_ERROR("vkCreateGraphicsPipelines: fragment input "
                               "location %u is not written by the vertex stage",
                               loc);
+                    varyings_ok = false;
+                    continue;
+                }
+                const aurora::StageVarying* vo = find_stage_varying(
+                    vcr.graphics.vertex_outputs, loc);
+                const aurora::StageVarying* fi = find_stage_varying(
+                    fcr.graphics.fragment_inputs, loc);
+                const bool vo16 = vo && vo->is_16bit();
+                const bool fi16 = fi && fi->is_16bit();
+                // 16-bit stage I/O requires an exactly matching interface
+                // (width, signedness, component count); 32-bit interfaces
+                // keep their existing legacy validation.
+                if ((vo16 || fi16) &&
+                    (!vo || !fi || vo->scalar != fi->scalar ||
+                     vo->components != fi->components)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: 16-bit varying "
+                              "location %u mismatch between vertex output "
+                              "(%s, %u component(s)) and fragment input "
+                              "(%s, %u component(s))",
+                              loc, vo ? stage_scalar_name(vo->scalar) : "none",
+                              vo ? vo->components : 0u,
+                              fi ? stage_scalar_name(fi->scalar) : "none",
+                              fi ? fi->components : 0u);
                     varyings_ok = false;
                 }
             }

@@ -1117,7 +1117,8 @@ bool test_push_constants(Ctx& ctx, std::vector<uint8_t>* dump) {
     destroy_buffer(ctx, &out);
     destroy_pipeline(ctx, &p);
 
-    // storageInputOutput16 remains rejected loudly at device creation.
+    // storageInputOutput16 is now accepted at device creation (graphics
+    // stage-I/O execution coverage lives in test_io16).
     {
         VkPhysicalDevice16BitStorageFeatures s16{};
         s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
@@ -1144,11 +1145,11 @@ bool test_push_constants(Ctx& ctx, std::vector<uint8_t>* dump) {
         dci.pNext = &f2;
         VkDevice dev = VK_NULL_HANDLE;
         const VkResult r = vkCreateDevice(ctx.phys, &dci, nullptr, &dev);
-        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
-               "storageInputOutput16 remains rejected");
+        EXPECT(r == VK_SUCCESS,
+               "storageInputOutput16 accepted at device creation");
         if (dev) vkDestroyDevice(dev, nullptr);
-        if (r == VK_ERROR_FEATURE_NOT_PRESENT)
-            std::printf("push negative: storageInputOutput16 rejected\n");
+        if (r == VK_SUCCESS)
+            std::printf("feature: storageInputOutput16 accepted\n");
     }
     return dispatched && exact;
 }
@@ -1521,8 +1522,8 @@ bool check_feature_matrix(Ctx& ctx) {
     vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
     EXPECT(s16.storagePushConstant16 == VK_TRUE,
            "storagePushConstant16 advertised");
-    EXPECT(s16.storageInputOutput16 == VK_FALSE,
-           "storageInputOutput16 stays false");
+    EXPECT(s16.storageInputOutput16 == VK_TRUE,
+           "storageInputOutput16 advertised");
     EXPECT(s8.storagePushConstant8 == VK_TRUE,
            "storagePushConstant8 advertised");
     EXPECT(subsg.shaderSubgroupExtendedTypes == VK_TRUE &&

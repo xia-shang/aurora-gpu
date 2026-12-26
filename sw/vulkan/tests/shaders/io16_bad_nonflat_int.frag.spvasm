@@ -1,0 +1,28 @@
+; Negative SPIR-V: 16-bit integer fragment input without Flat.
+               OpCapability Shader
+               OpCapability Int16
+               OpCapability StorageInputOutput16
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %in %out
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %in Location 0
+               OpDecorate %out Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+        %int = OpTypeInt 32 1
+      %short = OpTypeInt 16 1
+     %v2short = OpTypeVector %short 2
+      %float = OpTypeFloat 32
+     %v4float = OpTypeVector %float 4
+   %ptr_input = OpTypePointer Input %v2short
+  %ptr_output = OpTypePointer Output %v4float
+         %in = OpVariable %ptr_input Input
+        %out = OpVariable %ptr_output Output
+       %zero = OpConstant %float 0
+      %vzero = OpConstantComposite %v4float %zero %zero %zero %zero
+       %main = OpFunction %void None %fn
+      %label = OpLabel
+         %val = OpLoad %v2short %in
+               OpStore %out %vzero
+               OpReturn
+               OpFunctionEnd

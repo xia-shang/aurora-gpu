@@ -1232,6 +1232,13 @@ struct RasterJob {
     uint32_t attr2_offset = 0;
     uint32_t attr3_offset = 0;
     uint32_t attr4_offset = 0;
+    // StorageInputOutput16: bit i marks attribute block i (attr_offset,
+    // attr2_offset, attr3_offset, attr4_offset) as four packed little-endian
+    // binary16 components in the first 8 bytes of the vertex output slot
+    // instead of four binary32 words.  The assembler decodes each binary16
+    // component into the same signed Q8.24 interpolation representation; the
+    // default zero keeps the 32-bit record layout/behavior unchanged.
+    uint32_t attr16 = 0;
     uint32_t interp_mode = 0;
     // G6.2d/G6.5i: request ddx/ddy for the first two interpolated blocks.
     // The rasterizer appends a 64-byte derivative line with

@@ -421,6 +421,9 @@ object HostRegs {
   val ASM_INSTANCE_COUNT = 0x2084 // number of instances (0 = no-op draw)
   val ASM_INSTANCE_STRIDE = 0x2088 // bytes between per-instance vertex blocks
   val ASM_INPUT_COUNT = 0x2098    // logical IA vertices/indices (0 = unknown)
+  // StorageInputOutput16: bits 0..3 mark assembler attribute blocks 0..3 as
+  // four packed binary16 components instead of four binary32 words.
+  val ASM_ATTR16 = 0x209c
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

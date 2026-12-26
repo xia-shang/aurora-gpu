@@ -1343,6 +1343,40 @@ foreach(shader robust_descriptor image_arrays runtime_arrays dynamic_offsets
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# Batch-15 StorageInputOutput16 graphics stage I/O shaders (positive
+# flat/smooth probes and the loud negative compiler/pipeline matrix).
+foreach(shader io16_flat.vert io16_flat.frag io16_smooth.vert
+        io16_smooth.frag io16_match_bad.frag io16_bad_vertex_in.vert
+        io16_bad_frag_out.frag io16_bad_matrix.vert io16_bad_array.vert)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}"
+    COMMENT "glslangValidator ${shader} (StorageInputOutput16)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+foreach(shader io16_bad_nonflat_int.frag io16_bad_builtin.frag
+        io16_bad_nocap.vert)
+  if(SPIRV_AS)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+      COMMAND "${SPIRV_AS}" --target-env spv1.5
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+              -o "${DEMO_SPV_DIR}/${shader}.spv"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.spvasm"
+      COMMENT "spirv-as ${shader}.spvasm (StorageInputOutput16 negative)"
+      VERBATIM)
+    add_custom_target(shader_${shader} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+  else()
+    add_custom_target(shader_${shader})
+  endif()
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1454,7 +1488,13 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_primitive_id_bad_dup_deco shader_primitive_id_bad_alias
   shader_primitive_id_bad_uint shader_primitive_id_bad_store
   shader_primitive_id_bad_geom
-  ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
+  ${AURORA_DRAW_PARAMS_SHADER_TARGETS}
+  shader_io16_flat.vert shader_io16_flat.frag shader_io16_smooth.vert
+  shader_io16_smooth.frag shader_io16_match_bad.frag
+  shader_io16_bad_vertex_in.vert shader_io16_bad_frag_out.frag
+  shader_io16_bad_matrix.vert shader_io16_bad_array.vert
+  shader_io16_bad_nonflat_int.frag shader_io16_bad_builtin.frag
+  shader_io16_bad_nocap.vert)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -2574,6 +2614,21 @@ add_dependencies(test_copy_commands2 shader_storage_image_rtl)
 add_test(NAME copy_commands2_host COMMAND test_copy_commands2 positive)
 add_test(NAME copy_commands2_negative_host COMMAND test_copy_commands2 negative)
 
+# Vulkan 1.1 StorageInputOutput16 graphics stage-I/O host draws and
+# RefBackend-vs-RTL byte-exact differential.
+add_executable(test_io16 tests/test_io16.cpp)
+target_include_directories(test_io16 PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_io16 PRIVATE vulkan_aurora)
+target_compile_definitions(test_io16 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_io16 shader_io16_flat.vert shader_io16_flat.frag
+  shader_io16_smooth.vert shader_io16_smooth.frag
+  shader_io16_match_bad.frag shader_io16_bad_vertex_in.vert
+  shader_io16_bad_frag_out.frag shader_io16_bad_matrix.vert
+  shader_io16_bad_array.vert shader_io16_bad_nonflat_int.frag
+  shader_io16_bad_builtin.frag shader_io16_bad_nocap.vert)
+add_test(NAME io16_host COMMAND test_io16)
+
 add_executable(test_geometry_staging tests/test_geometry_staging.cpp)
 target_include_directories(test_geometry_staging PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2785,6 +2840,16 @@ set(AURORA_SIM_TEST_ENV
 if(AURORA_SIM)
   list(APPEND AURORA_SIM_TEST_ENV "AURORA_SIM=${AURORA_SIM}")
 endif()
+add_test(NAME io16_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_io16_rtl.py"
+          "$<TARGET_FILE:test_io16>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/io16_rtl")
+set_tests_properties(io16_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 # Bounded VK_KHR_push_descriptor: extension/property/layout validation,
 # buffer/image/sampler/texel push writes, record-time snapshots, re-record,
 # poison/layout-mismatch/write negatives and an RTL graphics draw.

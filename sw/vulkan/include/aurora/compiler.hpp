@@ -233,6 +233,38 @@ struct CompileOptions {
     bool shader_zero_initialize_workgroup_memory = false;
 };
 
+// Scalar type of a location-decorated graphics varying.  Vulkan 1.1
+// StorageInputOutput16 extends the stage record with 16-bit float/int/uint
+// scalar or 1-4 component vectors for vertex outputs and fragment inputs.
+// 16-bit components are packed little-endian at the start of the existing
+// 16-byte per-location slot (2 * components bytes); the remaining bytes stay
+// zero, so records without 16-bit stage I/O keep the original 32-bit layout.
+enum class StageScalar : uint32_t {
+    Float32 = 0,
+    SInt32 = 1,
+    UInt32 = 2,
+    Float16 = 3,
+    SInt16 = 4,
+    UInt16 = 5,
+};
+
+struct StageVarying {
+    uint32_t location = 0;
+    uint32_t components = 1;  // 1 scalar, 2..4 for vec2..vec4
+    StageScalar scalar = StageScalar::Float32;
+
+    bool is_16bit() const {
+        return scalar == StageScalar::Float16 ||
+               scalar == StageScalar::SInt16 ||
+               scalar == StageScalar::UInt16;
+    }
+    bool is_float16() const { return scalar == StageScalar::Float16; }
+    bool is_int16() const {
+        return scalar == StageScalar::SInt16 ||
+               scalar == StageScalar::UInt16;
+    }
+};
+
 // Graphics-stage metadata.  The staging layout is canonical:
 //   vertex input record:   vec4 attribute at 16 * location
 //   vertex output record:  gl_Position at 0, vec4 at 16 + 16 * location
@@ -244,6 +276,8 @@ struct CompileOptions {
 //                          (present only when has_derivatives; locations not
 //                           used by a derivative are zero-filled)
 //   fragment output record: vec4 colour at 0, discard status at 16 (if used)
+// A 16-bit location still occupies its 16-byte slot; its 1..4 components are
+// packed as little-endian binary16/signed-16/unsigned-16 at the slot start.
 struct GraphicsInfo {
     enum Stage { None = 0, Vertex = 1, Fragment = 2 };
     Stage stage = None;
@@ -251,6 +285,13 @@ struct GraphicsInfo {
     uint32_t output_stride = 0;
     std::vector<uint32_t> input_locations;
     std::vector<uint32_t> output_locations;
+    // Location-decorated varying types for the bounded StorageInputOutput16
+    // interface.  vertex_outputs is populated by a vertex shader and
+    // fragment_inputs by a fragment shader; every location-decorated varying
+    // is recorded (including 32-bit ones) so the ICD can validate matching
+    // types when either side uses 16-bit components.
+    std::vector<StageVarying> vertex_outputs;
+    std::vector<StageVarying> fragment_inputs;
     // Fragment input interpolation.  Flat locations forward the provoking
     // (first) vertex; noperspective locations interpolate without the 1/w
     // correction.  Integer varyings are always flat.

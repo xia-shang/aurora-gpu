@@ -135,6 +135,11 @@ struct RasterConfig {
     // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
     // 2 = noperspective (linear in screen space).  Empty means all smooth.
     std::vector<uint8_t> varying_mode;
+    // Per-varying component format, parallel to `varying_offsets`:
+    // 0 = 32-bit float (legacy 16-byte slot), 1 = binary16 (packed two bytes
+    // per component at the slot start), 2 = signed 16-bit integer (flat only),
+    // 3 = unsigned 16-bit integer (flat only).  Empty means all 32-bit float.
+    std::vector<uint8_t> varying_format;
     // Per-varying centroid qualifier, parallel to `varying_offsets`.  Empty
     // means no centroid interpolation.  When set, the varying is evaluated at
     // the rounded Q16.16 average of the pixel's covered sample positions
@@ -168,6 +173,12 @@ struct RasterVertex {
     // `varying_offsets` to rasterize_triangle_list().
     std::vector<float> vary;
 };
+
+// IEEE-754 binary16 conversion helpers shared by the host rasterizer and the
+// ICD RTL-stage packing glue.  f16_from_double uses round-to-nearest-even.
+float f16_bits_to_float(uint16_t bits);
+double f16_bits_to_double(uint16_t bits);
+uint16_t f16_from_double(double value);
 
 struct RasterStats {
     uint32_t triangles = 0;

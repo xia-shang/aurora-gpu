@@ -1297,6 +1297,21 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "indexed primitive assembly supports UINT8/UINT16/UINT32 "
                        "indices only");
     }
+    if (job.attr16 & ~0xFu) {
+        return failure(FaultCode::IllegalInstruction,
+                       "16-bit varying flags cover blocks 0..3 only");
+    }
+    if (job.attr16) {
+        const uint32_t offsets[4] = {job.attr_offset, job.attr2_offset,
+                                     job.attr3_offset, job.attr4_offset};
+        for (uint32_t i = 0; i < 4; ++i) {
+            if ((job.attr16 & (1u << i)) && offsets[i] == 0) {
+                return failure(FaultCode::IllegalInstruction,
+                               "16-bit varying flag set for an absent "
+                               "attribute block");
+            }
+        }
+    }
     if (job.assemble && job.instance_count == 0) {
         return failure(FaultCode::IllegalInstruction,
                        "primitive assembly needs at least one instance");
@@ -1518,6 +1533,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        ? " V " + std::to_string(job.attr3_offset) + " " +
                              std::to_string(job.attr4_offset)
                        : std::string()) +
+                  " H " + std::to_string(job.attr16) +
                   " K " + std::to_string(job.prim_kind) + " " +
                   std::to_string(job.point_size) + " " +
                   std::to_string(job.line_width) +
