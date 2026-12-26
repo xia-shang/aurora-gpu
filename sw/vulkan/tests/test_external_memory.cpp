@@ -540,8 +540,9 @@ bool test_api_gating() {
                     VkDeviceMemory imported = VK_NULL_HANDLE;
                     EXPECT_RESULT(
                         vkAllocateMemory(d.device, &ai, nullptr, &imported),
-                        VK_ERROR_FEATURE_NOT_PRESENT,
-                        "VkImportMemoryFdInfoKHR gated by device extension");
+                        VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                        "core external memory import validates fd even "
+                        "without VK_KHR_external_memory_fd");
                     vkFreeMemory(d.device, mem, nullptr);
                 }
             }
@@ -1217,6 +1218,54 @@ bool test_queries_and_host(VkInstance inst, VkPhysicalDevice phys,
                       "unknown bind pNext rejected");
         vkFreeMemory(devA.device, gm, nullptr);
         vkDestroyBuffer(devA.device, gb, nullptr);
+    }
+
+    // External handle type compatibility on bind and external image initial
+    // layout validation.
+    {
+        VkBuffer plain_buf = VK_NULL_HANDLE;
+        VkDeviceSize plain_size = 256;
+        VkBufferCreateInfo pbi{};
+        pbi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        pbi.size = plain_size;
+        pbi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        pbi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VK_CHECK(vkCreateBuffer(devA.device, &pbi, nullptr, &plain_buf));
+        VkDeviceMemory ext_mem = VK_NULL_HANDLE;
+        EXPECT_RESULT(allocate_exportable(
+                          devA.device, plain_size,
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, 0, 0,
+                          &ext_mem),
+                      VK_SUCCESS, "external memory for bind compatibility");
+        if (ext_mem) {
+            EXPECT_RESULT(
+                vkBindBufferMemory(devA.device, plain_buf, ext_mem, 0),
+                VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                "external memory cannot bind a non-external buffer");
+            vkFreeMemory(devA.device, ext_mem, nullptr);
+        }
+        vkDestroyBuffer(devA.device, plain_buf, nullptr);
+
+        VkExternalMemoryImageCreateInfo eii{};
+        eii.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
+        eii.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkImageCreateInfo bad_ii{};
+        bad_ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        bad_ii.pNext = &eii;
+        bad_ii.imageType = VK_IMAGE_TYPE_2D;
+        bad_ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        bad_ii.extent = {8, 8, 1};
+        bad_ii.mipLevels = 1;
+        bad_ii.arrayLayers = 1;
+        bad_ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        bad_ii.tiling = VK_IMAGE_TILING_LINEAR;
+        bad_ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        bad_ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        bad_ii.initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkImage bad_img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(devA.device, &bad_ii, nullptr, &bad_img),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "external image requires UNDEFINED initialLayout");
     }
 
     // Cross-device shared backing via a second VkDevice.

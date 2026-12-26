@@ -636,8 +636,42 @@ bool test_contract_and_gating() {
     VK_CHECK(create_device(phys, all_dev_exts, true, &dev));
     for (const char* fn : {"vkImportFenceFdKHR", "vkGetFenceFdKHR",
                            "vkImportSemaphoreFdKHR",
-                           "vkGetSemaphoreFdKHR"})
+                           "vkGetSemaphoreFdKHR",
+                           "vkGetSemaphoreCounterValueKHR",
+                           "vkWaitSemaphoresKHR", "vkSignalSemaphoreKHR"})
         EXPECT(vkGetDeviceProcAddr(dev, fn) != nullptr, fn);
+    // CTS nests VkSemaphoreTypeCreateInfo inside VkExportSemaphoreCreateInfo
+    // in the flattened VkSemaphoreCreateInfo pNext chain.
+    {
+        VkSemaphoreTypeCreateInfo stci{};
+        stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+        VkExportSemaphoreCreateInfo esci{};
+        esci.sType = VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO;
+        esci.pNext = &stci;
+        esci.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkSemaphoreCreateInfo sci{};
+        sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+        sci.pNext = &esci;
+        for (VkSemaphoreType type :
+             {VK_SEMAPHORE_TYPE_BINARY, VK_SEMAPHORE_TYPE_TIMELINE}) {
+            stci.semaphoreType = type;
+            stci.initialValue =
+                type == VK_SEMAPHORE_TYPE_TIMELINE ? 4u : 0u;
+            VkSemaphore nested = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateSemaphore(dev, &sci, nullptr, &nested),
+                          VK_SUCCESS,
+                          "nested export semaphore pNext chain accepted");
+            if (nested) {
+                int nfd = get_sem_fd(dev, nested);
+                EXPECT(nfd >= 0, "nested-pNext semaphore exports opaque fd");
+                if (nfd >= 0) ::close(nfd);
+                if (type == VK_SEMAPHORE_TYPE_TIMELINE)
+                    EXPECT(sem_counter(dev, nested) == 4,
+                           "nested timeline semaphore initial value");
+                vkDestroySemaphore(dev, nested, nullptr);
+            }
+        }
+    }
     vkDestroyDevice(dev, nullptr);
     vkDestroyInstance(inst, nullptr);
 
@@ -691,6 +725,19 @@ bool test_contract_and_gating() {
         vkDestroyInstance(i2, nullptr);
     }
 
+    // Capability instance extensions require
+    // VK_KHR_get_physical_device_properties2 on Vulkan 1.0.
+    for (const char* cap :
+         {"VK_KHR_external_fence_capabilities",
+          "VK_KHR_external_semaphore_capabilities",
+          "VK_KHR_external_memory_capabilities"}) {
+        VkInstance bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_instance(VK_API_VERSION_1_0, {cap}, &bad),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "1.0 capability extension requires properties2");
+        if (bad) vkDestroyInstance(bad, nullptr);
+    }
+
     // Vulkan 1.0 instance: capability query gated by instance extension and
     // export create info / fd ops require the 1.0 extension dependencies.
     {
@@ -726,6 +773,7 @@ bool test_contract_and_gating() {
     {
         VkInstance i10 = VK_NULL_HANDLE;
         std::vector<const char*> exts = {
+            "VK_KHR_get_physical_device_properties2",
             "VK_KHR_external_fence_capabilities",
             "VK_KHR_external_semaphore_capabilities"};
         VK_CHECK(create_instance(VK_API_VERSION_1_0, exts, &i10));
@@ -771,6 +819,50 @@ bool test_contract_and_gating() {
         }
         vkDestroyDevice(d10, nullptr);
         vkDestroyInstance(i10, nullptr);
+    }
+    // Pre-1.2 applications that enable VK_KHR_timeline_semaphore without
+    // chaining VkPhysicalDeviceTimelineSemaphoreFeatures (CTS 1.1 signal-order
+    // and cross-instance devices) can create timeline semaphores.  An explicit
+    // feature declaration of VK_FALSE is still rejected (tested elsewhere).
+    {
+        VkInstance i11 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(VK_API_VERSION_1_1, {}, &i11));
+        VkPhysicalDevice p11 = VK_NULL_HANDLE;
+        uint32_t n = 1;
+        VK_CHECK(vkEnumeratePhysicalDevices(i11, &n, &p11));
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* tl_ext = "VK_KHR_timeline_semaphore";
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = &tl_ext;
+        VkDevice dtl = VK_NULL_HANDLE;
+        VkResult dr = vkCreateDevice(p11, &dci, nullptr, &dtl);
+        EXPECT(dr == VK_SUCCESS,
+               "1.1 device with timeline extension only created");
+        if (dtl) {
+            VkSemaphoreTypeCreateInfo stci{};
+            stci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+            stci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+            VkSemaphoreCreateInfo sci{};
+            sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+            sci.pNext = &stci;
+            VkSemaphore ts = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateSemaphore(dtl, &sci, nullptr, &ts),
+                          VK_SUCCESS,
+                          "timeline extension alone permits timeline semaphore "
+                          "on 1.1");
+            if (ts) vkDestroySemaphore(dtl, ts, nullptr);
+            vkDestroyDevice(dtl, nullptr);
+        }
+        vkDestroyInstance(i11, nullptr);
     }
     std::printf("external sync contract/gating PASS\n");
     return true;
@@ -1219,6 +1311,97 @@ bool test_semaphore_positive() {
         vkDestroySemaphore(dev, tc, nullptr);
         vkDestroySemaphore(dev, tb, nullptr);
         vkDestroySemaphore(dev, ta, nullptr);
+    }
+
+    // Legacy vkCmdWaitEvents on a future event defers queue completion until
+    // vkSetEvent (the pattern CTS uses to inspect unsignaled external payloads).
+    {
+        VkEvent ev = VK_NULL_HANDLE;
+        VkEventCreateInfo eci{};
+        eci.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO;
+        VK_CHECK(vkCreateEvent(dev, &eci, nullptr, &ev));
+        VkSemaphore ds = make_sem(dev, true);
+        VkFence df = make_fence(dev, false, true);
+        EXPECT(ds && df, "deferred wait event/semaphore/fence created");
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        vkCmdWaitEvents(ctx.cb, 1, &ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr, 0,
+                        nullptr, 0, nullptr);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &ds;
+        EXPECT_RESULT(vkQueueSubmit(ctx.queue, 1, &si, df), VK_SUCCESS,
+                      "queue submit with future WaitEvents event accepted");
+        EXPECT(vkGetFenceStatus(dev, df) == VK_NOT_READY,
+               "deferred fence not signaled before event");
+        int dsfd = get_sem_fd(dev, ds);
+        EXPECT(dsfd >= 0 && !fd_readable(dsfd),
+               "deferred semaphore not signaled before event");
+        VK_CHECK(vkSetEvent(dev, ev));
+        EXPECT(vkGetFenceStatus(dev, df) == VK_SUCCESS,
+               "deferred fence signals when event is set");
+        EXPECT(dsfd >= 0 && fd_readable(dsfd),
+               "deferred semaphore signals when event is set");
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        if (dsfd >= 0) ::close(dsfd);
+        vkDestroyFence(dev, df, nullptr);
+        vkDestroySemaphore(dev, ds, nullptr);
+        vkDestroyEvent(dev, ev, nullptr);
+    }
+
+    // An unreached timeline wait queues the submission until host signal; the
+    // queued command buffer and signal chain complete without blocking submit.
+    {
+        VkSemaphore tw = make_sem(dev, false, VK_SEMAPHORE_TYPE_TIMELINE, 0);
+        VkSemaphore ts = make_sem(dev, true, VK_SEMAPHORE_TYPE_TIMELINE, 0);
+        VkFence tf = make_fence(dev, false, false);
+        EXPECT(tw && ts && tf, "timeline pending test objects created");
+        VK_CHECK(vkResetCommandBuffer(ctx.cb, 0));
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        uint64_t waitv = 5, sigv = 7;
+        VkTimelineSemaphoreSubmitInfo tsi{};
+        tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        tsi.waitSemaphoreValueCount = 1;
+        tsi.pWaitSemaphoreValues = &waitv;
+        tsi.signalSemaphoreValueCount = 1;
+        tsi.pSignalSemaphoreValues = &sigv;
+        VkSubmitInfo sub{};
+        sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        sub.pNext = &tsi;
+        sub.waitSemaphoreCount = 1;
+        sub.pWaitSemaphores = &tw;
+        sub.commandBufferCount = 1;
+        sub.pCommandBuffers = &ctx.cb;
+        sub.signalSemaphoreCount = 1;
+        sub.pSignalSemaphores = &ts;
+        EXPECT_RESULT(vkQueueSubmit(ctx.queue, 1, &sub, tf), VK_SUCCESS,
+                      "queue submit with unreached timeline wait queues "
+                      "without blocking");
+        EXPECT(vkGetFenceStatus(dev, tf) == VK_NOT_READY &&
+                   sem_counter(dev, ts) == 0,
+               "queued timeline submission has not completed yet");
+        VkSemaphoreSignalInfo ssi{};
+        ssi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+        ssi.semaphore = tw;
+        ssi.value = waitv;
+        VK_CHECK(vkSignalSemaphore(dev, &ssi));
+        EXPECT(vkGetFenceStatus(dev, tf) == VK_SUCCESS &&
+                   sem_counter(dev, ts) == sigv,
+               "host signal completes queued timeline submission and signal");
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        vkDestroyFence(dev, tf, nullptr);
+        vkDestroySemaphore(dev, ts, nullptr);
+        vkDestroySemaphore(dev, tw, nullptr);
     }
 
     ctx.destroy();
