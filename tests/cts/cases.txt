@@ -710,6 +710,9 @@ dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.re
 dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_triangle_strip
 dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_fan
 dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_disabled_triangle_strip
 
 # Narrow R8/R8G8 image format-property queries, R8G8_UNORM 1x colour-attachment
 # render-pass/render-pass2 clear/load/draw cases, and bounded large-point
