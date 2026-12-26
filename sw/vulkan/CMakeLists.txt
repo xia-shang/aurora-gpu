@@ -762,7 +762,9 @@ foreach(shader cube_sample cube_array_sample cube_lod cube_shadow cube_array_sha
   add_custom_target(shader_${shader}_frag ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
 endforeach()
-foreach(shader array_fetch array_fetch_i array_bad_storage)
+foreach(shader array_fetch array_fetch_i array_bad_storage
+               filter_minmax_2d filter_minmax_mip filter_minmax_aniso
+               filter_minmax_array filter_minmax_cube filter_minmax_volume)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1935,6 +1937,9 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
   shader_integer_sample_i shader_integer_implicit
   shader_array_sample_frag shader_array_fetch shader_array_fetch_i
+  shader_filter_minmax_2d shader_filter_minmax_mip
+  shader_filter_minmax_aniso shader_filter_minmax_array
+  shader_filter_minmax_cube shader_filter_minmax_volume
   shader_cube_sample_frag shader_cube_array_sample_frag
   shader_cube_lod_frag shader_cube_shadow_frag
   shader_cube_shadow_implicit_frag shader_cube_array_shadow_implicit_frag
@@ -1990,6 +1995,11 @@ set_tests_properties(texture_bcpartial_host PROPERTIES
 add_test(NAME texture_1d_host COMMAND test_textures)
 set_tests_properties(texture_1d_host PROPERTIES
   ENVIRONMENT "AURORA_VK_IMAGE1D_ONLY=1")
+# VK_EXT_sampler_filter_minmax / core samplerFilterMinmax host contract,
+# format properties, sampler validation and CPU-reference MIN/MAX semantics.
+add_test(NAME texture_filter_minmax_host COMMAND test_textures)
+set_tests_properties(texture_filter_minmax_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_FILTER_MINMAX_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -4322,6 +4332,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/astc_hdr_rtl")
   set_tests_properties(texture_astc_hdr_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # VK_EXT_sampler_filter_minmax RefBackend-vs-RTL differential: 18 64-lane
+  # compute probes covering 2D nearest/linear, mips/trilinear, anisotropy,
+  # array, cube, volume and integer MIN/MAX, plus sampler/feature negatives.
+  add_test(NAME texture_filter_minmax_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_filter_minmax_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/filter_minmax_rtl")
+  set_tests_properties(texture_filter_minmax_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

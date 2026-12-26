@@ -1945,7 +1945,10 @@ class _Sim:
         G6.6p extends this to volume U/V/W footprints with a capped UV*W
         sub-sample budget and supports compare+anisotropy per tap; cube shadow
         implicit LOD uses TEX.CUBE opcode 9 with the compare reference in rc)
-        are implemented.  G6.6j adds
+        are implemented.  VK_EXT_sampler_filter_minmax MIN/MAX reduction is
+        encoded in flags bits 16..17 when compare is disabled (component-wise
+        reduction over non-zero-weight footprint texels, including mipmap
+        linear and anisotropic footprints; nearest/TLD reduce one texel).  G6.6j adds
         bounded 2D array images (TEXTURE_FLAG_ARRAYED, layer count in the high
         16 bits of MIP_COUNT, layer coordinate in ra+7); G6.6k adds bounded
         cube/cube-array descriptors (flag bit 27; face mapping from direction
@@ -2018,8 +2021,14 @@ class _Sim:
             bw = bh = 4
         depth_fmt = 12 <= fmt <= 15
         bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
-        compare = bool(flags & (1 << 6)) and depth_fmt
-        cmp_op = (flags >> 16) & 7
+        compare_flag = bool(flags & (1 << 6))
+        compare = compare_flag and depth_fmt
+        # Bits 16..17 carry the sampler reduction mode when compare is
+        # disabled; bit 18 is reserved in that case (Vulkan forbids
+        # compareEnable with MIN/MAX, so the compare-op field overlaps).
+        cmp_op = (flags >> 16) & 7 if compare_flag else 0
+        reduction = 0 if compare_flag else ((flags >> 16) & 3)
+        reduction_reserved = (not compare_flag) and bool(flags & (1 << 18))
         aniso_code = (flags >> 4) & 3
         aniso = (1, 2, 4, 8)[aniso_code]
         if (width == 0 or height == 0 or width > 4096 or height > 4096 or
@@ -2078,6 +2087,10 @@ class _Sim:
         if (flags & (1 << 6)) and not depth_fmt:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX compareEnable needs an R8/R16/D16/D32 format")
+        if reduction == 3 or reduction_reserved:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX reduction mode 3 / flag bit 18 is reserved "
+                         "when compare is disabled")
         if aniso_code != 0 and (integer or compressed):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy needs a colour or depth format and "
@@ -2118,9 +2131,10 @@ class _Sim:
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
                          "bits2..3 border colour, 4..5 anisotropy, bit6 "
                          "compare, bit7 arrayed, 8..15 bias, 16..18 compare "
-                         "op, 19..22 minLod, 23..26 maxLod, bit27 cube, "
-                         "bit28 volume, bits29..30 W address mode, bit31 ASTC "
-                         "HDR profile)")
+                         "op (or bits16..17 min/max reduction with compare "
+                         "disabled; bit18 reserved), 19..22 minLod, 23..26 "
+                         "maxLod, bit27 cube, bit28 volume, bits29..30 W "
+                         "address mode, bit31 ASTC HDR profile)")
         if volume:
             if arrayed or cube:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -2199,7 +2213,8 @@ class _Sim:
         srgb_decode = (fmt in (1, 5, 7, 9) or
                        (astc_fmt and (fmt & 1) != 0 and not hdr_profile) or
                        bool(flags & 0x1))
-        trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
+        trilinear = (bool(flags & 0x2) and
+                     (filt == 1 or reduction != 0) and mips > 1)
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
         border_mode = (flags >> 2) & 0x3
 
@@ -2683,6 +2698,17 @@ class _Sim:
                 f, cx, cy = nf, nx, ny
             return f, cx, cy
 
+        def reduce_texels(vals, is_max: bool):
+            out = list(vals[0])
+            for v in vals[1:]:
+                for ch in range(4):
+                    if is_max:
+                        if v[ch] > out[ch]:
+                            out[ch] = v[ch]
+                    elif v[ch] < out[ch]:
+                        out[ch] = v[ch]
+            return tuple(out)
+
         def sample_level(i: int, qu: int, qv: int, lane: int,
                          layer: int, du: int = 0, dv: int = 0,
                          qw: int = 0,
@@ -2714,6 +2740,26 @@ class _Sim:
                 iy1 = clamp_index(y0 + 1, h)
                 iz0 = clamp_index(z0, d)
                 iz1 = clamp_index(z0 + 1, d)
+
+                if reduction != 0:
+                    taps = [
+                        texel(i, ix0, iy0, lane, 0, iz0),
+                    ]
+                    if tx != 0:
+                        taps.append(texel(i, ix1, iy0, lane, 0, iz0))
+                    if ty != 0:
+                        taps.append(texel(i, ix0, iy1, lane, 0, iz0))
+                    if tx != 0 and ty != 0:
+                        taps.append(texel(i, ix1, iy1, lane, 0, iz0))
+                    if tz != 0:
+                        taps.append(texel(i, ix0, iy0, lane, 0, iz1))
+                        if tx != 0:
+                            taps.append(texel(i, ix1, iy0, lane, 0, iz1))
+                        if ty != 0:
+                            taps.append(texel(i, ix0, iy1, lane, 0, iz1))
+                        if tx != 0 and ty != 0:
+                            taps.append(texel(i, ix1, iy1, lane, 0, iz1))
+                    return reduce_texels(taps, reduction == 2)
 
                 def bilin_slice(z: int) -> tuple[int, int, int, int]:
                     if compare:
@@ -2790,6 +2836,15 @@ class _Sim:
                 c10 = fetch(x0 + 1, y0)
                 c01 = fetch(x0, y0 + 1)
                 c11 = fetch(x0 + 1, y0 + 1)
+            if reduction != 0:
+                taps = [c00]
+                if tx != 0:
+                    taps.append(c10)
+                if ty != 0:
+                    taps.append(c01)
+                if tx != 0 and ty != 0:
+                    taps.append(c11)
+                return reduce_texels(taps, reduction == 2)
             out = []
             for ch in range(4):
                 h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
@@ -2813,6 +2868,7 @@ class _Sim:
                         w_n: int = 1,
                         qw: int = 0) -> tuple[int, int, int, int]:
             totals = [0, 0, 0, 0]
+            minmax_vals = []
             for sw in range(w_n):
                 dw = ellipse_offset(w_n, sw) if w_n > 1 else 0
                 for idx in range(uv_n):
@@ -2822,8 +2878,13 @@ class _Sim:
                     else:
                         du, dv = fixed_offset(uv_n, idx), 0
                     s = sample_level(i, qu, qv, lane, layer, du, dv, qw, dw)
-                    for ch in range(4):
-                        totals[ch] += s[ch]
+                    if reduction != 0:
+                        minmax_vals.append(s)
+                    else:
+                        for ch in range(4):
+                            totals[ch] += s[ch]
+            if reduction != 0:
+                return reduce_texels(minmax_vals, reduction == 2)
             n = uv_n * w_n
             return tuple((totals[ch] + n // 2) // n
                          for ch in range(4))  # type: ignore[return-value]
@@ -2984,9 +3045,20 @@ class _Sim:
                         cb = aniso_level(b, qu, qv, lane, layer,
                                          ellipse_en, aniso_cos, aniso_sin,
                                          aniso_uv, aniso_w, qw)
-                        c = tuple(
-                            (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
-                            >> 16 for ch in range(4))  # type: ignore[assignment]
+                        if reduction != 0:
+                            if wgt == 0:
+                                c = ca
+                            elif reduction == 1:
+                                c = tuple(min(ca[ch], cb[ch])
+                                          for ch in range(4))
+                            else:
+                                c = tuple(max(ca[ch], cb[ch])
+                                          for ch in range(4))
+                        else:
+                            c = tuple(
+                                (ca[ch] * (65536 - wgt) + cb[ch] * wgt +
+                                 32768) >> 16
+                                for ch in range(4))  # type: ignore[assignment]
                     else:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
                         c = aniso_level(mip, qu, qv, lane, layer,

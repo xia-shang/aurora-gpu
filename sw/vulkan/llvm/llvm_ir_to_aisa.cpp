@@ -3709,8 +3709,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const bool cube = name == "@aurora.texture_sample_lod_cube" ||
                           name == "@aurora.texture_sample_lod_cube_array";
         const bool cube_arr = name == "@aurora.texture_sample_lod_cube_array";
-        const size_t comp_idx = cube_arr ? 6 : 5;
-        const size_t lod_idx = cube_arr ? 5 : 4;
+        const bool plain2d = !arr && !vol && !cube;
+        // Intrinsic arguments: (desc, u, v, [layer|z], [lod], component).
+        // Plain 2D has no layer/z slot, so Lod/component shift down by one.
+        const size_t comp_idx = cube_arr ? 6 : (plain2d ? 4 : 5);
+        const size_t lod_idx = cube_arr ? 5 : (plain2d ? 3 : 4);
         int64_t comp = 0;
         if (!int_arg(comp_idx, &comp)) return false;
         if (comp < 0 || comp > 3)

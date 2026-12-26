@@ -1127,6 +1127,20 @@ def main() -> int:
         ("nearest repeat", dict(filt=0, wu=1, wv=1), False, 0),
         ("bilinear clamp", dict(filt=1, wu=0, wv=0), False, 0),
         ("bilinear repeat", dict(filt=1, wu=1, wv=1), False, 0),
+        # VK_EXT_sampler_filter_minmax: MIN/MAX reduction in bits 16..17 when
+        # compare is disabled (nearest identity and 2x2 linear footprints).
+        ("nearest MIN reduction", dict(filt=0, wu=0, wv=0,
+                                       flags=1 << 16), False, 0),
+        ("nearest MAX reduction", dict(filt=0, wu=0, wv=0,
+                                       flags=2 << 16), False, 0),
+        ("bilinear MIN reduction", dict(filt=1, wu=2, wv=2,
+                                        flags=1 << 16), False, 0),
+        ("bilinear MAX reduction", dict(filt=1, wu=2, wv=2,
+                                        flags=2 << 16), False, 0),
+        ("sRGB bilinear MIN reduction", dict(filt=1, wu=0, wv=0, fmt=1,
+                                             flags=1 << 16), False, 0),
+        ("RGBA8_UINT nearest MAX reduction",
+         dict(filt=0, wu=0, wv=0, fmt=2, flags=2 << 16), False, 0),
         ("TLD integer fetch", dict(filt=0, wu=0, wv=0), False, 0),
         # G6.6d: address modes and integer formats on the RGBA8 image.
         ("mirrored repeat nearest", dict(filt=0, wu=2, wv=2), False, 0),
@@ -1180,6 +1194,8 @@ def main() -> int:
     bc_cases = [
         ("BC1 nearest", 4, dict(filt=0)),
         ("BC1 bilinear", 4, dict(filt=1)),
+        ("BC1 bilinear MIN reduction", 4, dict(filt=1, flags=1 << 16)),
+        ("BC1 bilinear MAX reduction", 4, dict(filt=1, flags=2 << 16)),
         ("BC1 sRGB nearest", 5, dict(filt=0)),
         ("BC2 nearest", 6, dict(filt=0)),
         ("BC2 bilinear", 6, dict(filt=1)),
@@ -1344,6 +1360,22 @@ def main() -> int:
                                     flags=2 | (1 << 4))),
         ("aniso 4x trilinear", dict(filt=1, mip_count=4,
                                     flags=2 | (2 << 4))),
+        # MIN/MAX reduction with mip selection and linear mipmap blending
+        # (including nearest-filter footprints across mip levels).
+        ("mip nearest MIN reduction", dict(filt=0, mip_count=4,
+                                           flags=1 << 16)),
+        ("mip nearest MAX reduction", dict(filt=0, mip_count=4,
+                                           flags=2 << 16)),
+        ("mip trilinear MIN reduction", dict(filt=1, mip_count=4,
+                                             flags=2 | (1 << 16))),
+        ("mip trilinear MAX reduction", dict(filt=1, mip_count=4,
+                                             flags=2 | (2 << 16))),
+        ("mip nearest-filter linear-mip MIN",
+         dict(filt=0, mip_count=4, flags=2 | (1 << 16))),
+        ("aniso 4x linear MIN reduction",
+         dict(filt=1, mip_count=1, wu=0, wv=0, flags=(2 << 4) | (1 << 16))),
+        ("aniso 4x linear MAX reduction",
+         dict(filt=1, mip_count=1, wu=0, wv=0, flags=(2 << 4) | (2 << 16))),
     ]
     for name, desc in mip_cases:
         image = bytearray(mbase_image)
@@ -1478,6 +1510,14 @@ def main() -> int:
          dict(filt=1, wu=0, wv=0,
               mip_count=4, flags=2 | (2 << 4) | (15 << 23)),
          ANISO_DERIVS, None, 3.0),
+        ("aniso 8x linear MIN reduction",
+         dict(filt=1, wu=0, wv=0,
+              flags=(3 << 4) | (15 << 23) | (1 << 16)),
+         ANISO_DERIVS, None, 1.0),
+        ("aniso 8x linear MAX reduction",
+         dict(filt=1, wu=0, wv=0,
+              flags=(3 << 4) | (15 << 23) | (2 << 16)),
+         ANISO_DERIVS, None, 1.0),
     ]
     for cname, desc, derivs, uvs, scale in aniso_cases:
         image = bytearray(abase_image)
@@ -1739,6 +1779,9 @@ def main() -> int:
         ("format 92 outside bounded subset", dict(filt=0, fmt=92)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
         ("reserved descriptor flags", dict(filt=0, flags=1 << 27)),
+        ("reserved reduction mode 3 faults", dict(filt=0, flags=3 << 16)),
+        ("reserved flag bit 18 without compare faults",
+         dict(filt=0, flags=1 << 18)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
     ]
     for name, desc in bad_mip:
@@ -1822,6 +1865,18 @@ def main() -> int:
                                           layer_count=4, base=ARRAY_TEX,
                                           flags=(1 << 7) | (2 << 2) |
                                                 (15 << 23))),
+        ("array rgba8 linear MIN reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=ARRAY_TEX,
+              flags=(1 << 7) | (15 << 23) | (1 << 16))),
+        ("array rgba8 linear MAX reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=ARRAY_TEX,
+              flags=(1 << 7) | (15 << 23) | (2 << 16))),
+        ("array rgba8 trilinear MIN reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=ARRAY_TEX,
+              flags=(1 << 7) | 2 | (15 << 23) | (1 << 16))),
     ]
     array_cycles = 0
     for cname, desc in array_cases:
@@ -2030,6 +2085,18 @@ def main() -> int:
          dict(filt=0, wu=0, wv=0, width=8, height=8, pitch=32,
               mip_count=3, layer_count=4, base=VOLUME_TEX,
               flags=(1 << 28) | (3 << 29) | (2 << 2) | (15 << 23))),
+        ("volume rgba8 linear MIN reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (15 << 23) | (1 << 16))),
+        ("volume rgba8 linear MAX reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | (15 << 23) | (2 << 16))),
+        ("volume rgba8 trilinear MIN reduction",
+         dict(filt=1, wu=0, wv=0, width=8, height=8, pitch=32,
+              mip_count=3, layer_count=4, base=VOLUME_TEX,
+              flags=(1 << 28) | 2 | (15 << 23) | (1 << 16))),
     ]
     w_clamp = [0.0, 0.24, 0.25, 0.49, 0.51, 0.75, 0.99, 1.0,
                0.13, 0.37, 0.61, 0.84, 0.22, 0.48, 0.71, 0.93]
@@ -2332,6 +2399,16 @@ def main() -> int:
         ("cube array rgba8 linear", array_linear, "cube"),
         ("cube array rgba8 trilinear", array_trilinear, "cube"),
         ("cube array rgba8 grad aniso", array_aniso, "cube"),
+        ("cube rgba8 linear MIN reduction",
+         cube_desc(filt=1, flags=CUBE_FLAG | (15 << 23) | (1 << 16)),
+         "cube"),
+        ("cube rgba8 linear MAX reduction",
+         cube_desc(filt=1, flags=CUBE_FLAG | (15 << 23) | (2 << 16)),
+         "cube"),
+        ("cube rgba8 trilinear MIN reduction",
+         cube_desc(filt=1,
+                   flags=CUBE_FLAG | 2 | (15 << 23) | (1 << 16)),
+         "cube"),
         ("cube BC1 nearest", cube_desc(
             filt=0, width=8, height=8, pitch=16, fmt=4, mip_count=1,
             base=CUBE_BC, flags=CUBE_FLAG), "basic"),

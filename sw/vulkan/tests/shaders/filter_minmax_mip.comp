@@ -1,0 +1,18 @@
+#version 450
+// VK_EXT_sampler_filter_minmax mip/trilinear probe: even lanes request
+// Lod 0.5 (mip0/mip1 blend) and odd lanes Lod 1.5 (mip1/mip2 blend).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float ox = 0.5 + 0.25 * float(x & 1);
+    float oy = 0.5 - 0.25 * float(y & 1);
+    vec2 uv = vec2((float(x) + ox) * 0.125, (float(y) + oy) * 0.125);
+    float lod = 0.5 + float(i & 1u);
+    data[i] = textureLod(uTex, uv, lod);
+}

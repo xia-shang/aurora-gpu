@@ -324,7 +324,18 @@ constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
 constexpr uint32_t TEXTURE_ANISO_MAX = 8;
 // Bit 6: depth compare enable (needs format 12..15); compare may be combined
 // with anisotropy for per-tap compare/PCF ellipse/W averaging (G6.6p).
+// Vulkan forbids VkSamplerReductionMode MIN/MAX with compareEnable, so the
+// compare-op field below and the min/max reduction field share bits 16..18.
 constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
+// Bits 16..17: sampler reduction mode when bit 6 is clear:
+// 0 = WEIGHTED_AVERAGE (default), 1 = MIN, 2 = MAX, 3 = reserved (fault).
+// Bit 18 must be zero when bit 6 is clear; when bit 6 is set bits 16..18 are
+// the VkCompareOp and the reduction mode is weighted average.
+constexpr uint32_t TEXTURE_REDUCTION_SHIFT = 16;
+constexpr uint32_t TEXTURE_REDUCTION_MASK = 0x3u;
+constexpr uint32_t TEXTURE_REDUCTION_WEIGHTED_AVERAGE = 0;
+constexpr uint32_t TEXTURE_REDUCTION_MIN = 1;
+constexpr uint32_t TEXTURE_REDUCTION_MAX = 2;
 // Bit 7: arrayed descriptor coordinate.  For a 2D descriptor this is a 2D
 // array sampler with a per-lane layer coordinate in ra+7; for a cube
 // descriptor (bit 27) it selects cube-array mode with a per-lane cube index in

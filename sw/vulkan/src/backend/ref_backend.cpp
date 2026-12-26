@@ -1672,8 +1672,19 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                    : 4;
     const bool compare =
         depth_fmt && (flags & abi::TEXTURE_FLAG_COMPARE) != 0;
-    const uint32_t cmp_op =
-        (flags >> abi::TEXTURE_COMPARE_OP_SHIFT) & 0x7u;
+    const uint32_t cmp_op = compare
+                                ? (flags >> abi::TEXTURE_COMPARE_OP_SHIFT) &
+                                      0x7u
+                                : 0u;
+    // Bits 16..17 carry the sampler reduction mode when compare is disabled;
+    // bit 18 is reserved in that case (Vulkan forbids compareEnable with the
+    // MIN/MAX reduction modes, so the compare-op field is free).
+    const uint32_t reduction =
+        compare ? 0u
+                : ((flags >> abi::TEXTURE_REDUCTION_SHIFT) &
+                   abi::TEXTURE_REDUCTION_MASK);
+    const bool reduction_reserved_bit =
+        !compare && (((flags >> 18) & 1u) != 0);
     const uint32_t aniso_code =
         (flags >> abi::TEXTURE_ANISO_SHIFT) & abi::TEXTURE_ANISO_MASK;
     const uint32_t aniso = aniso_code == 1   ? 2u
@@ -1893,6 +1904,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX descriptor flags use reserved bits");
     }
+    if (reduction > abi::TEXTURE_REDUCTION_MAX || reduction_reserved_bit) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX reduction mode 3 / flag bit 18 is reserved when "
+                     "compare is disabled");
+    }
     const uint32_t border_mode =
         (flags >> abi::TEXTURE_BORDER_SHIFT) & abi::TEXTURE_BORDER_MASK;
     if (border_mode > 2) {
@@ -1915,8 +1931,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                       format == abi::TEXTURE_FORMAT_BC3_SRGB ||
                       (astc_fmt && (format & 1u) != 0) ||
                       (flags & abi::TEXTURE_FLAG_SRGB) != 0;
+    // Mipmap LINEAR blends the two mip levels after per-level filtering.  The
+    // historical weighted-average path keeps its linear-filter gate; MIN/MAX
+    // reduction also blends nearest-filter footprints across mips.
     const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
-                           filter == 1 && mips > 1;
+                           (filter == 1 || reduction != 0) && mips > 1;
     const int8_t bias_q44 =
         static_cast<int8_t>((flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
 
@@ -2211,6 +2230,20 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (static_cast<uint64_t>(i) >= n) i = n - 1;
             return static_cast<uint32_t>(i);
         };
+        auto reduce_tap = [&](std::array<uint8_t, 4>& acc, bool& have,
+                              const std::array<uint8_t, 4>& v) {
+            if (!have) {
+                acc = v;
+                have = true;
+                return;
+            }
+            for (int c = 0; c < 4; ++c) {
+                if (reduction == abi::TEXTURE_REDUCTION_MIN)
+                    acc[c] = std::min(acc[c], v[c]);
+                else
+                    acc[c] = std::max(acc[c], v[c]);
+            }
+        };
         if (volume) {
             const uint32_t ld = level_depth(level);
             auto tap_at = [&](uint32_t x, uint32_t y, uint32_t z) {
@@ -2250,6 +2283,26 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                            iy1 = clamp_index(y0 + 1, lh);
             const uint32_t iz0 = clamp_index(z0, ld),
                            iz1 = clamp_index(z0 + 1, ld);
+            if (reduction != 0) {
+                // Component-wise MIN/MAX over the 2x2x2 filter footprint,
+                // excluding taps with a zero bilinear weight (fraction 0).
+                std::array<uint8_t, 4> acc{};
+                bool have = false;
+                auto add = [&](uint32_t ix, uint32_t iy, uint32_t iz,
+                               bool valid) {
+                    if (!valid) return;
+                    reduce_tap(acc, have, tap_at(ix, iy, iz));
+                };
+                add(ix0, iy0, iz0, true);
+                add(ix1, iy0, iz0, tx != 0);
+                add(ix0, iy1, iz0, ty != 0);
+                add(ix1, iy1, iz0, tx != 0 && ty != 0);
+                add(ix0, iy0, iz1, tz != 0);
+                add(ix1, iy0, iz1, tz != 0 && tx != 0);
+                add(ix0, iy1, iz1, tz != 0 && ty != 0);
+                add(ix1, iy1, iz1, tz != 0 && tx != 0 && ty != 0);
+                return acc;
+            }
             const int64_t invx = 65536 - tx, invy = 65536 - ty;
             auto bilin = [&](uint32_t iz) {
                 const auto c00 = tap_at(ix0, iy0, iz);
@@ -2339,6 +2392,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         };
         const auto c00 = tap(x0, y0), c10 = tap(x0 + 1, y0);
         const auto c01 = tap(x0, y0 + 1), c11 = tap(x0 + 1, y0 + 1);
+        if (reduction != 0) {
+            // Component-wise MIN/MAX over the 2x2 footprint with non-zero
+            // linear weights (x1/y1 taps drop out at exact texel edges).
+            std::array<uint8_t, 4> acc = c00;
+            auto add = [&](const std::array<uint8_t, 4>& v, bool valid) {
+                if (!valid) return;
+                for (int c = 0; c < 4; ++c) {
+                    if (reduction == abi::TEXTURE_REDUCTION_MIN)
+                        acc[c] = std::min(acc[c], v[c]);
+                    else
+                        acc[c] = std::max(acc[c], v[c]);
+                }
+            };
+            add(c10, tx != 0);
+            add(c01, ty != 0);
+            add(c11, tx != 0 && ty != 0);
+            return acc;
+        }
         std::array<uint8_t, 4> out{};
         const int64_t invx = 65536 - tx, invy = 65536 - ty;
         for (int c = 0; c < 4; ++c) {
@@ -2363,6 +2434,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                            uint32_t qw = 0) -> std::array<uint8_t, 4> {
         uint32_t sum[4] = {0, 0, 0, 0};
         const uint32_t subsamples = uv_taps * w_taps;
+        std::array<uint8_t, 4> mm{};
+        bool have_mm = false;
         for (uint32_t sw = 0; sw < w_taps; ++sw) {
             const int32_t off_w = w_taps > 1
                                       ? abi::texture_aniso_ellipse_offset(
@@ -2380,9 +2453,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 }
                 const auto c = exact_level(level, qu, qv, off_u, off_v, lane,
                                            layer, ref_bits, qw, off_w);
+                if (reduction != 0) {
+                    if (!have_mm) {
+                        mm = c;
+                        have_mm = true;
+                    } else {
+                        for (int ch = 0; ch < 4; ++ch) {
+                            if (reduction == abi::TEXTURE_REDUCTION_MIN)
+                                mm[ch] = std::min(mm[ch], c[ch]);
+                            else
+                                mm[ch] = std::max(mm[ch], c[ch]);
+                        }
+                    }
+                    continue;
+                }
                 for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
             }
         }
+        if (reduction != 0) return mm;
         std::array<uint8_t, 4> out{};
         for (int ch = 0; ch < 4; ++ch)
             out[ch] = static_cast<uint8_t>(
@@ -2610,7 +2698,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
             const bool exact = compare || aniso > 1 || arrayed || cube ||
-                               volume || grad_op || integer_fmt;
+                               volume || grad_op || integer_fmt ||
+                               reduction != 0;
             const uint32_t qu = cube ? cube_coord.s_q16
                                      : q16_coord(raw_u, wrap_u);
             const uint32_t qv = cube ? cube_coord.t_q16
@@ -2714,10 +2803,24 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                                 ellipse, ecos, esin,
                                                 eff_uv_taps, eff_w_taps,
                                                 ref_bits, qw);
-                    for (int n = 0; n < 4; ++n)
-                        c[n] = static_cast<uint8_t>(
-                            (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
-                            16);
+                    if (reduction != 0) {
+                        for (int n = 0; n < 4; ++n) {
+                            if (wgt == 0) {
+                                c[n] = ca[n];
+                            } else if (reduction ==
+                                       abi::TEXTURE_REDUCTION_MIN) {
+                                c[n] = std::min(ca[n], cb[n]);
+                            } else {
+                                c[n] = std::max(ca[n], cb[n]);
+                            }
+                        }
+                    } else {
+                        for (int n = 0; n < 4; ++n)
+                            c[n] = static_cast<uint8_t>(
+                                (ca[n] * (65536 - wgt) + cb[n] * wgt +
+                                 32768) >>
+                                16);
+                    }
                 } else {
                     uint8_t ca[4], cb[4];
                     if (!filtered8(a, u, v, lane, layer, ca) ||

@@ -769,6 +769,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
     * from the derivative covariance, while TEX/TXL keep the fixed U axis. */
   val texCompare = RegInit(false.B)
   val texCmpOp = RegInit(0.U(3.W))
+  /** Sampler reduction mode when compare is disabled: 0 weighted average,
+    * 1 component-wise MIN, 2 component-wise MAX (bits 16..17 of FLAGS). */
+  val texReduction = RegInit(0.U(2.W))
   val texAniso = RegInit(1.U(4.W))
   /** G6.6j: bounded 2D array descriptors (flag bit 7) carry their layer
     * count in the high 16 bits of MIP_COUNT. */
@@ -1853,7 +1856,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val mipB: UInt = Mux(mipA === maxMipU, maxMipU, mipA + 1.U)
   val nearestMip: UInt = Mux(lodQ + 0x8000.U > maxLodU, maxMipU,
     ((lodQ + 0x8000.U) >> 16)(3, 0))
-  val isTri: Bool = texTrilinear && !reqReg.tld && texMips > 1.U
+  val isTri: Bool = texTrilinear && !reqReg.tld && texMips > 1.U &&
+    (texFilter || texReduction =/= 0.U)
   val selA: UInt = Mux(isTri, mipA, nearestMip)
   val selB: UInt = Mux(isTri, mipB, nearestMip)
   val mipFracUse: UInt = Mux(isTri && mipA =/= mipB, lodQ(15, 0), 0.U(16.W))
@@ -2163,8 +2167,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
       // G6.6e depth/shadow formats: 12 R8_UNORM, 13 R16_UNORM,
       // 14 D16_UNORM, 15 D32_SFLOAT.
       val depth = format >= 12.U && format <= 15.U
-      val compare = flags(6) && depth
+      val compareFlag = flags(6)
+      val compare = compareFlag && depth
       val cmpOp = flags(18, 16)
+      // Bits 16..17 carry the sampler MIN/MAX reduction when compare is
+      // disabled; bit 18 is reserved in that case.  Vulkan forbids
+      // compareEnable with MIN/MAX, so the compare-op field is reused.
+      val reduction = Mux(compareFlag, 0.U(2.W), flags(17, 16))
+      val reductionReserved = !compareFlag && flags(18)
       val anisoCode = flags(5, 4)
       val aniso = MuxLookup(anisoCode, 1.U(4.W))(Seq(
         0.U -> 1.U(4.W), 1.U -> 2.U(4.W), 2.U -> 4.U(4.W),
@@ -2298,6 +2308,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (!volume && flags(30, 28) =/= 0.U) ||
         flags(3, 2) > 2.U ||
         flags(22, 19) > flags(26, 23) ||
+        reduction === 3.U || reductionReserved ||
         (cube && width =/= height) ||
         (cube && reqReg.tld) ||
         extBad || texMmuFmtBad
@@ -2324,12 +2335,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texMipStride := mipStride
       texSrgb := format === 1.U || format === 5.U || format === 7.U ||
         format === 9.U || (astcFmt && format(0) && !astcHdr) || flags(0)
-      texTrilinear := flags(1) && filter(0) && mips > 1.U
+      // Keep the raw mipmapSize-linear flag here; isTri below gates the
+      // weighted-average path on linear filtering while MIN/MAX reduction
+      // also blends nearest-filter mip footprints.
+      texTrilinear := flags(1)
       texLodBias := flags(15, 8).asSInt
       texMinLod := flags(22, 19)
       texMaxLod := flags(26, 23)
       texCompare := flags(6)
       texCmpOp := cmpOp
+      texReduction := reduction
       texAniso := aniso
       texArrayed := arrayed
       texLayerCount := Mux(cube, layerCountRaw,
@@ -2549,7 +2564,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         val vol = ((lo * (65536.U - tw) + hi * tw + 32768.U) >> 16)(7, 0)
         Mux(isBilinear, Mux(texVolume, vol, lo), get(g.U(5.W)))
       }
-      def combine(get: UInt => UInt): UInt = {
+      def combineAvg(get: UInt => UInt): UInt = {
         val vals = (0 until 8).map(g => groupVal(get, g).pad(12))
         val sum = vals.zipWithIndex.map { case (v, g) =>
           Mux(g.U(4.W) < laneTaps, v, 0.U(12.W))
@@ -2560,6 +2575,50 @@ class TextureUnit(c: AuroraConfig) extends Module {
           2.U -> 1.U(2.W), 4.U -> 2.U(2.W), 8.U -> 3.U(2.W)))
         ((sum + half) >> sh)(7, 0)
       }
+      // VK_EXT_sampler_filter_minmax: component-wise MIN/MAX over the filter
+      // footprint texels with non-zero linear weights (2x2 per sub-sample for
+      // 2D/array/cube, 2x2x2 for volumes), reduced across the anisotropic
+      // sub-samples too.  Nearest/TLD footprints are a single texel.
+      val isMinMax = texReduction =/= 0.U
+      val isMax = texReduction === 2.U
+      def mm(a: UInt, b: UInt): UInt =
+        Mux(isMax, Mux(a > b, a, b), Mux(a < b, a, b))
+      def combineMinMax(get: UInt => UInt): UInt = {
+        def groupMM(g: Int): UInt = {
+          val txv = tapTx(g)
+          val tyv = tapTy(g)
+          val tzv = tapTw(g)
+          val vx = txv =/= 0.U
+          val vy = tyv =/= 0.U
+          // Non-volume linear taps live at 4*g..4*g+3.
+          val nBase = (4 * g).U(5.W)
+          val n0 = get(nBase)
+          val n1 = Mux(vx, mm(n0, get(nBase + 1.U)), n0)
+          val n2 = Mux(vy, mm(n1, get(nBase + 2.U)), n1)
+          val n3 = Mux(vx && vy, mm(n2, get(nBase + 3.U)), n2)
+          // Volume linear taps live at 8*g..8*g+7 (low z slice, then high z
+          // slice); g >= 4 is masked by laneTaps (linear volume budget <= 4).
+          val vBase = (if (g >= 4) 0 else 8 * g).U(5.W)
+          val l0 = get(vBase)
+          val l1 = Mux(vx, mm(l0, get(vBase + 1.U)), l0)
+          val l2 = Mux(vy, mm(l1, get(vBase + 2.U)), l1)
+          val l3 = Mux(vx && vy, mm(l2, get(vBase + 3.U)), l2)
+          val h0 = get(vBase + 4.U)
+          val h1 = Mux(vx, mm(h0, get(vBase + 5.U)), h0)
+          val h2 = Mux(vy, mm(h1, get(vBase + 6.U)), h1)
+          val h3 = Mux(vx && vy, mm(h2, get(vBase + 7.U)), h2)
+          val vol = Mux(tzv =/= 0.U, mm(l3, h3), l3)
+          val bil = Mux(texVolume, vol, n3)
+          Mux(isBilinear, bil, get(g.U(5.W)))
+        }
+        var acc: UInt = groupMM(0)
+        for (g <- 1 until 8) {
+          acc = Mux(g.U(4.W) < laneTaps, mm(acc, groupMM(g)), acc)
+        }
+        acc
+      }
+      def combine(get: UInt => UInt): UInt =
+        Mux(isMinMax, combineMinMax(get), combineAvg(get))
       val r = combine((idx: UInt) => cR(idx))
       val g = combine((idx: UInt) => cG(idx))
       val b = combine((idx: UInt) => cB(idx))
@@ -2589,7 +2648,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
                   else sTapAddr)
       }.otherwise {
         def mipBlend(c0: UInt, c1: UInt): UInt =
-          ((c0 * (65536.U - mipFrac) + c1 * mipFrac + 32768.U) >> 16)(7, 0)
+          Mux(isMinMax,
+              Mux(mipFrac === 0.U, c0, mm(c0, c1)),
+              ((c0 * (65536.U - mipFrac) + c1 * mipFrac + 32768.U) >> 16)(7, 0))
         val fr = Mux(passIdx === 1.U, mipBlend(firstR, r), r)
         val fg = Mux(passIdx === 1.U, mipBlend(firstG, g), g)
         val fb = Mux(passIdx === 1.U, mipBlend(firstB, b), b)

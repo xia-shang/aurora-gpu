@@ -1,0 +1,397 @@
+"""Python model/emulator tests for VK_EXT_sampler_filter_minmax.
+
+The reference sampler below is an independent fixed-point Mini/Max footprint
+model: it reads texels straight out of the flat image, excludes zero-weight
+linear taps, blends mipmap-linear results with component-wise MIN/MAX, and
+checks the RTL/emulator shared descriptor encoding (bits 16..17 when compare
+is disabled, bit 18 reserved).  It is compared against the AISA reference
+emulator for 2D nearest/linear, mip/trilinear, integer nearest and anisotropic
+TEX.GRAD descriptors; the raw full-RTL differential (tests/run_tex_sim.py)
+reuses the same emulator contract against aurora_sim.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import struct
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "sw"))
+sys.path.insert(0, str(TESTS))
+
+from aurora_asm import emu  # noqa: E402
+from texmmu import model as tm  # noqa: E402
+
+try:
+    import run_tex_sim as rts  # noqa: E402
+except Exception:  # pragma: no cover - surfaced by the tests that need it
+    rts = None
+
+
+def f32_bits(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", x))[0]
+
+
+def bits_f32(b: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", b & 0xFFFFFFFF))[0]
+
+
+def q16_clamped(bits: int) -> int:
+    x = bits_f32(bits)
+    if math.isnan(x):
+        return 0
+    if x <= 0.0:
+        return 0
+    if x >= 1.0:
+        return 1 << 16
+    return int(math.floor(x * 65536.0))
+
+
+def q16_frac(bits: int) -> int:
+    x = bits_f32(bits)
+    if math.isnan(x) or math.isinf(x):
+        return 0
+    f = x - math.floor(x)
+    return int(math.floor(f * 65536.0)) & 0xFFFF
+
+
+def coord_q16(bits: int, wrap: int) -> int:
+    if wrap == 1:
+        return q16_frac(bits)
+    if wrap == 2:
+        x = bits_f32(bits)
+        if math.isnan(x) or math.isinf(x):
+            return 0
+        frac = q16_frac(bits)
+        return (65536 - frac) if (math.floor(x) & 1) else frac
+    return q16_clamped(bits)
+
+
+def clamp_index(i: int, n: int) -> int:
+    return 0 if i < 0 else (n - 1 if i >= n else i)
+
+
+def reduce_minmax(vals, is_max: bool):
+    out = list(vals[0])
+    for v in vals[1:]:
+        for c in range(4):
+            out[c] = max(out[c], v[c]) if is_max else min(out[c], v[c])
+    return tuple(out)
+
+
+class RefTex:
+    """Reads RGBA8 texels from a flat descriptor-addressed image."""
+
+    def __init__(self, image: bytes, base: int, width: int, height: int,
+                 pitch: int, mips: int = 1, depth: int = 1,
+                 layers: int = 1, volume: bool = False):
+        self.image = image
+        self.base = base
+        self.width = width
+        self.height = height
+        self.pitch = pitch
+        self.mips = mips
+        self.depth = depth
+        self.layers = layers
+        self.volume = volume
+        self.layer_stride = self._packed_size()
+
+    def dims(self, mip: int) -> tuple[int, int, int]:
+        w = max(1, self.width >> mip)
+        h = max(1, self.height >> mip)
+        d = max(1, self.depth >> mip) if self.volume else 1
+        return w, h, d
+
+    def level_pitch(self, mip: int) -> int:
+        return self.pitch if mip == 0 else self.dims(mip)[0] * 4
+
+    def level_offset(self, mip: int) -> int:
+        off = 0
+        for m in range(mip):
+            w, h, d = self.dims(m)
+            off += self.level_pitch(m) * h * d
+        return off
+
+    def _packed_size(self) -> int:
+        total = 0
+        for m in range(self.mips):
+            _w, h, d = self.dims(m)
+            total += self.level_pitch(m) * h * d
+        return total
+
+    def fetch(self, layer: int, mip: int, x: int, y: int, z: int,
+              c: int) -> int:
+        w, h, d = self.dims(mip)
+        x = clamp_index(x, w)
+        y = clamp_index(y, h)
+        z = clamp_index(z, d)
+        addr = (self.base + layer * self.layer_stride +
+                self.level_offset(mip) +
+                z * self.level_pitch(mip) * h +
+                y * self.level_pitch(mip) + x * 4 + c)
+        return self.image[addr]
+
+
+def sample_level(tex: RefTex, level: int, qu: int, qv: int, qw: int,
+                 layer: int, du: int, dv: int, dw: int, linear: bool,
+                 is_max: bool) -> tuple[int, int, int, int]:
+    w, h, d = tex.dims(level)
+    if not linear:
+        x = clamp_index((qu * w + du) >> 16, w)
+        y = clamp_index((qv * h + dv) >> 16, h)
+        z = clamp_index((qw * d + dw) >> 16, d) if tex.volume else 0
+        return tuple(tex.fetch(layer, level, x, y, z, c) for c in range(4))
+    sx = qu * w + du
+    sy = qv * h + dv
+    fxs = sx - 32768
+    fys = sy - 32768
+    x0 = fxs >> 16
+    y0 = fys >> 16
+    tx = fxs & 0xFFFF
+    ty = fys & 0xFFFF
+    if tex.volume:
+        sz = qw * d + dw
+        fzs = sz - 32768
+        z0 = fzs >> 16
+        tz = fzs & 0xFFFF
+        taps = [tuple(tex.fetch(layer, level, x0, y0, z0, c)
+                      for c in range(4))]
+        for xx, yy, zz, ok in (
+                (x0 + 1, y0, z0, tx != 0),
+                (x0, y0 + 1, z0, ty != 0),
+                (x0 + 1, y0 + 1, z0, tx != 0 and ty != 0),
+                (x0, y0, z0 + 1, tz != 0),
+                (x0 + 1, y0, z0 + 1, tz != 0 and tx != 0),
+                (x0, y0 + 1, z0 + 1, tz != 0 and ty != 0),
+                (x0 + 1, y0 + 1, z0 + 1, tz != 0 and tx != 0 and ty != 0)):
+            if ok:
+                taps.append(tuple(tex.fetch(layer, level, xx, yy, zz, c)
+                                  for c in range(4)))
+        return reduce_minmax(taps, is_max)
+    taps = [tuple(tex.fetch(layer, level, x0, y0, 0, c) for c in range(4))]
+    if tx != 0:
+        taps.append(tuple(tex.fetch(layer, level, x0 + 1, y0, 0, c)
+                          for c in range(4)))
+    if ty != 0:
+        taps.append(tuple(tex.fetch(layer, level, x0, y0 + 1, 0, c)
+                          for c in range(4)))
+    if tx != 0 and ty != 0:
+        taps.append(tuple(tex.fetch(layer, level, x0 + 1, y0 + 1, 0, c)
+                          for c in range(4)))
+    return reduce_minmax(taps, is_max)
+
+
+def sample_mip(tex: RefTex, qu: int, qv: int, qw: int, layer: int,
+               lod: float, linear: bool, is_max: bool, trilinear: bool,
+               du: int = 0, dv: int = 0, dw: int = 0):
+    lq = int(math.floor(lod * 65536.0))
+    lq = min(max(lq, 0), (tex.mips - 1) << 16)
+    if trilinear and tex.mips > 1:
+        a = lq >> 16
+        wgt = lq & 0xFFFF
+        b = min(a + 1, tex.mips - 1)
+        if a == b:
+            wgt = 0
+        ca = sample_level(tex, a, qu, qv, qw, layer, du, dv, dw, linear,
+                          is_max)
+        if wgt == 0:
+            return ca
+        cb = sample_level(tex, b, qu, qv, qw, layer, du, dv, dw, linear,
+                          is_max)
+        return tuple(max(ca[c], cb[c]) if is_max else min(ca[c], cb[c])
+                     for c in range(4))
+    mip = min((lq + 0x8000) >> 16, tex.mips - 1)
+    return sample_level(tex, mip, qu, qv, qw, layer, du, dv, dw, linear,
+                        is_max)
+
+
+def words_of_bytes(rgba) -> tuple[int, int, int, int]:
+    return tuple(f32_bits(v / 255.0) for v in rgba)
+
+
+class EmulatorMinMaxTests(unittest.TestCase):
+    def setUp(self):
+        if rts is None:
+            self.skipTest("run_tex_sim helper module unavailable")
+
+    def _run(self, prog, image: bytes, bank: bytearray):
+        return rts.run_emulator(prog, image, bank, expect_fault=False,
+                                tld_oob=False)
+
+    def test_2d_nearest_linear_min_max_matches_reference(self):
+        prog, base_image, base_bank = rts.build_data()
+        tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32)
+        cases = [
+            (dict(filt=0, wu=0, wv=0, flags=1 << 16), False, False, 0),
+            (dict(filt=0, wu=0, wv=0, flags=2 << 16), False, True, 0),
+            (dict(filt=1, wu=0, wv=0, flags=1 << 16), True, False, 0),
+            (dict(filt=1, wu=2, wv=2, flags=2 << 16), True, True, 2),
+        ]
+        for desc, linear, is_max, wrap in cases:
+            image = bytearray(base_image)
+            bank = bytearray(base_bank)
+            rts.put_desc(image, bank, **desc)
+            ref = self._run(prog, bytes(image), bank)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
+                qu = coord_q16(ub, wrap)
+                qv = coord_q16(vb, wrap)
+                want = words_of_bytes(
+                    sample_level(tex, 0, qu, qv, 0, 0, 0, 0, 0, linear,
+                                 is_max))
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.OUT_TEX + lane * 16)
+                self.assertEqual(got, want, f"{desc} lane {lane}")
+
+    def test_2d_integer_min_max_identity(self):
+        prog, base_image, base_bank = rts.build_data()
+        for flag in (1 << 16, 2 << 16):
+            image = bytearray(base_image)
+            bank = bytearray(base_bank)
+            rts.put_desc(image, bank, filt=0, wu=0, wv=0, fmt=2,
+                         flags=flag)
+            ref = self._run(prog, bytes(image), bank)
+            tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
+                want = sample_level(tex, 0, q16_clamped(ub), q16_clamped(vb),
+                                    0, 0, 0, 0, 0, False, bool(flag & (2 << 16)))
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.OUT_TEX + lane * 16)
+                self.assertEqual(got, tuple(want), f"flag {flag:#x} lane {lane}")
+
+    def test_mip_trilinear_min_max_matches_reference(self):
+        prog, base_image, base_bank = rts.build_mip_data()
+        tex = RefTex(base_image, rts.TEX_ADDR, 8, 8, 32, mips=4)
+        cases = [
+            (dict(filt=0, mip_count=4, wu=0, wv=0, flags=1 << 16),
+             False, False),
+            (dict(filt=0, mip_count=4, wu=0, wv=0, flags=2 << 16),
+             False, True),
+            (dict(filt=1, mip_count=4, wu=0, wv=0,
+                  flags=2 | (1 << 16)), True, False),
+            (dict(filt=1, mip_count=4, wu=0, wv=0,
+                  flags=2 | (2 << 16)), True, True),
+            (dict(filt=0, mip_count=4, wu=0, wv=0,
+                  flags=2 | (1 << 16)), False, False),
+        ]
+        for desc, linear, is_max in cases:
+            image = bytearray(base_image)
+            bank = bytearray(base_bank)
+            rts.put_desc(image, bank, **desc)
+            ref = self._run(prog, bytes(image), bank)
+            tri = bool(desc["flags"] & 2)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", image, 0x1100 + lane * 8)
+                lod = bits_f32(struct.unpack_from(
+                    "<I", image, rts.LOD_ADDR + lane * 8)[0])
+                want = words_of_bytes(
+                    sample_mip(tex, q16_clamped(ub), q16_clamped(vb), 0, 0,
+                               lod, linear, is_max, tri))
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.OUT_TLD + lane * 16)
+                self.assertEqual(got, want, f"{desc} lane {lane}")
+
+    def test_aniso_min_max_matches_reference(self):
+        prog, base_image, base_bank = rts.build_aniso_data()
+        tex = RefTex(base_image, rts.GRAD_TEX, 8, 8, 32, mips=4)
+        for flag, is_max in ((1 << 16, False), (2 << 16, True)):
+            image = bytearray(base_image)
+            bank = bytearray(base_bank)
+            rts.fill_aniso_lanes(image, rts.ANISO_DERIVS)
+            rts.put_desc(image, bank, filt=1, wu=0, wv=0, width=8, height=8,
+                         pitch=32, mip_count=4, base=rts.GRAD_TEX,
+                         flags=(3 << 4) | (15 << 23) | flag)
+            ref = self._run(prog, bytes(image), bank)
+            for lane in range(32):
+                ub, vb = struct.unpack_from("<II", image,
+                                            rts.GRAD_UV + lane * 8)
+                dxu, dxv = struct.unpack_from("<II", image,
+                                              rts.GRAD_DX + lane * 8)
+                dyu, dyv = struct.unpack_from("<II", image,
+                                              rts.GRAD_DY + lane * 8)
+                qu = q16_clamped(ub)
+                qv = q16_clamped(vb)
+                a = rts._ref_scaled_signed(dxu, 8)
+                b = rts._ref_scaled_signed(dxv, 8)
+                c = rts._ref_scaled_signed(dyu, 8)
+                d = rts._ref_scaled_signed(dyv, 8)
+                taps, cos_q, sin_q, minor_len = rts._ref_ellipse(
+                    a, b, c, d, 8)
+                lq = min(rts._ref_lod_from_rho(minor_len), 3 << 16)
+                mip = min((lq + 0x8000) >> 16, 3)
+                vals = []
+                for s in range(taps):
+                    off = ((2 * s + 1 - taps) * 32768
+                           if taps > 1 else 0)
+                    du = (cos_q * off) >> 16
+                    dv = (sin_q * off) >> 16
+                    vals.append(sample_level(tex, mip, qu, qv, 0, 0, du, dv,
+                                             0, True, is_max))
+                want = words_of_bytes(reduce_minmax(vals, is_max))
+                got = struct.unpack_from("<IIII", ref.memory,
+                                         rts.ANISO_OUT + lane * 16)
+                self.assertEqual(got, want, f"flag {flag:#x} lane {lane}")
+
+    def test_reserved_reduction_bits_fault(self):
+        prog, base_image, base_bank = rts.build_data()
+        for flags in (3 << 16, 1 << 18):
+            image = bytearray(base_image)
+            bank = bytearray(base_bank)
+            rts.put_desc(image, bank, filt=0, wu=0, wv=0, flags=flags)
+            mem = bytearray(0x8000)
+            mem[:len(image)] = image
+            result = emu.run(prog, grid=(1, 1, 1), block=(32, 1, 1),
+                             memory=mem, const=bytes(bank), load_image=False)
+            self.assertFalse(result.ok)
+            self.assertEqual(result.fault.code, 1)
+
+
+class TexMmuModelMinMaxTests(unittest.TestCase):
+    def test_descriptor_reduction_parse_and_negative(self):
+        for code in (0, 1, 2):
+            raw = tm.make_descriptor(0x1000, 8, 8, 32, flags=code << 16)
+            ok, reason, desc = tm.parse_descriptor(raw, tex_mmu=False)
+            self.assertTrue(ok, reason)
+            self.assertEqual(desc["reduction"], code)
+        for flags in (3 << 16, 1 << 18):
+            raw = tm.make_descriptor(0x1000, 8, 8, 32, flags=flags)
+            ok, reason, _desc = tm.parse_descriptor(raw, tex_mmu=False)
+            self.assertFalse(ok)
+            self.assertEqual(reason, "reduction")
+        # Compare descriptors keep bits 16..18 as VkCompareOp (bits 16..17
+        # are not interpreted as a reduction mode when compare is enabled).
+        raw = tm.make_descriptor(0x1000, 8, 8, 32, fmt=12, flags=(1 << 6) | 3 << 16)
+        ok, reason, desc = tm.parse_descriptor(raw, tex_mmu=False)
+        self.assertTrue(ok, reason)
+        self.assertEqual(desc["reduction"], 0)
+
+    def test_nearest_minmax_identity(self):
+        mem = bytearray(0x3000)
+        base = 0x1000
+        for y in range(4):
+            for x in range(4):
+                mem[base + y * 16 + x * 4:base + y * 16 + x * 4 + 4] = bytes(
+                    ((x * 37) & 0xFF, (y * 51) & 0xFF, (x + y) * 17 & 0xFF,
+                     (x * y * 13) & 0xFF))
+        for code in (0, 1, 2):
+            raw = tm.make_descriptor(base, 4, 4, 16, filt=0, wu=1, wv=1,
+                                     flags=code << 16)
+            ok, reason, desc = tm.parse_descriptor(raw, tex_mmu=False)
+            self.assertTrue(ok, reason)
+            for u, v in ((0.1, 0.2), (0.5, 0.5), (0.9, 0.75)):
+                got = tm.sample_tex(mem, None, desc, f32_bits(u), f32_bits(v))
+                x = min(3, int((coord_q16(f32_bits(u), 1) * 4) >> 16))
+                y = min(3, int((coord_q16(f32_bits(v), 1) * 4) >> 16))
+                want = tuple(mem[base + y * 16 + x * 4 + c]
+                             for c in range(4))
+                self.assertEqual(got, want)
+
+
+if __name__ == "__main__":
+    unittest.main()

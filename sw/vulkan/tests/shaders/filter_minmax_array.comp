@@ -1,0 +1,17 @@
+#version 450
+// VK_EXT_sampler_filter_minmax 2D array probe: 64 lanes over an 8x8x2 array.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform sampler2DArray uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int((i >> 3) & 7u);
+    float ox = 0.5 + 0.25 * float(x & 1);
+    float oy = 0.5 - 0.25 * float(y & 1);
+    float layer = float((x + y) & 1);
+    vec3 uvw = vec3((float(x) + ox) * 0.125, (float(y) + oy) * 0.125, layer);
+    data[i] = textureLod(uTex, uvw, 0.0);
+}

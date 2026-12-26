@@ -394,6 +394,8 @@ struct VkSampler_T {
     bool compare_enable = false;
     VkCompareOp compare_op = VK_COMPARE_OP_NEVER;
     uint32_t max_anisotropy = 1;
+    VkSamplerReductionMode reduction_mode =
+        VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
 };
 
 // One resolved image-sampler descriptor binding.  The TEX unit only supports
@@ -1367,6 +1369,10 @@ struct VkDevice_T {
     bool dual_src_blend = false;
     bool logic_op = false;
     bool multi_viewport = false;
+    // Core Vulkan 1.2 samplerFilterMinmax feature (VK_EXT_sampler_filter_minmax
+    // is the promoted extension alias).  Non-weighted sampler reduction modes
+    // are rejected unless this feature was enabled at device creation.
+    bool sampler_filter_minmax = false;
     // Lazy 64-byte zero-load and discard-store scratch allocations backing
     // guarded buffer accesses, plus a 4 KiB zero texture backing null
     // sampled image descriptors.  Released in vkDestroyDevice.
@@ -2016,6 +2022,18 @@ bool is_storage_image_layout(VkImageLayout layout) {
 bool is_shadow_sample_format(VkFormat format) {
     return format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R16_UNORM ||
            format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT;
+}
+
+// Formats that truthfully support VK_SAMPLER_REDUCTION_MODE_MIN/MAX: every
+// sampled colour/compressed/integer/ASTC-HDR format whose sampling path takes
+// the TMU 8-bit/raw value path (or nearest-only identity footprint).  Shadow
+// depth/R8/R16 formats stay compare-only (Vulkan forbids compareEnable with
+// MIN/MAX), so they do not advertise the min/max feature bit.
+bool is_minmax_filter_format(VkFormat format) {
+    if (is_shadow_sample_format(format)) return false;
+    return is_sampled_color_format(format) ||
+           is_astc_hdr_image_format(format) ||
+           is_integer_sampled_format(format);
 }
 
 // G6.6l/G6.6r.4: bounded 3D/volume sampled formats.  Supported are
@@ -3022,6 +3040,9 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_cooperative_matrix", 2},
     // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
     {"VK_EXT_texture_compression_astc_hdr", 1},
+    // Bounded sampler min/max reduction (promoted to core Vulkan 1.2
+    // VkPhysicalDeviceVulkan12Features::samplerFilterMinmax).
+    {"VK_EXT_sampler_filter_minmax", 2},
     // Bounded UINT8 index buffers (0xFF primitive restart); EXT and KHR are
     // alias names for the same extension/feature structure.
     {"VK_EXT_index_type_uint8", 1},
@@ -4658,6 +4679,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 is_astc_hdr_image_format(image->info.format);
             const bool compare_on =
                 img.sampler && img.sampler->compare_enable;
+            const VkSamplerReductionMode reduction_mode =
+                img.sampler ? img.sampler->reduction_mode
+                            : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
             if (compare_on && !shadow_image) {
                 *error = "sampler compareEnable requires an R8/R16/D16/D32 "
                          "sampled image";
@@ -4675,6 +4699,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 *error = "sampled image must be RGBA8 UNORM/SRGB/UINT/SINT, "
                          "BC1/BC2/BC3/BC4/BC5, an ASTC LDR/HDR RGBA16F 2D "
                          "footprint or a shadow R8/R16/D16/D32 format";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (reduction_mode !=
+                    VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+                !is_minmax_filter_format(image->info.format)) {
+                *error = "sampler reductionMode MIN/MAX requires a sampled "
+                         "format advertising "
+                         "VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT "
+                         "(shadow/compare formats are excluded)";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (compare_on &&
+                reduction_mode !=
+                    VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+                *error = "compareEnable requires "
+                         "VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             // The SPIR-V sampled type must match the image format class:
@@ -5044,6 +5084,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 flags |= aurora::abi::TEXTURE_FLAG_COMPARE;
                 flags |= static_cast<uint32_t>(img.sampler->compare_op)
                          << aurora::abi::TEXTURE_COMPARE_OP_SHIFT;
+            } else if (reduction_mode !=
+                       VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+                const uint32_t code =
+                    reduction_mode == VK_SAMPLER_REDUCTION_MODE_MIN
+                        ? aurora::abi::TEXTURE_REDUCTION_MIN
+                        : aurora::abi::TEXTURE_REDUCTION_MAX;
+                flags |= code << aurora::abi::TEXTURE_REDUCTION_SHIFT;
             }
             if (wrap_u == aurora::abi::TEXTURE_ADDRESS_BORDER ||
                 wrap_v == aurora::abi::TEXTURE_ADDRESS_BORDER) {
@@ -16056,7 +16103,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
         if (is_integer_sampled_format(format)) {
             // RGBA8_UINT/SINT also keep the sampled integer path.
             pFormatProperties->linearTilingFeatures |=
-                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
         }
         pFormatProperties->optimalTilingFeatures =
             pFormatProperties->linearTilingFeatures;
@@ -16087,21 +16135,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     } else if (is_astc_hdr_image_format(format)) {
         // Nearest-only bounded HDR RGBA16F surface: no linear-filter feature.
+        // Nearest min/max reduction is the identity footprint and works.
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     } else if (is_compressed_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     } else if (is_integer_sampled_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT |
             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     } else if (is_rgba32f_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
@@ -16117,7 +16169,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     } else {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
@@ -16128,7 +16181,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     }
     pFormatProperties->optimalTilingFeatures =
         pFormatProperties->linearTilingFeatures;
@@ -16357,6 +16411,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // advertised; 64-bit/clustered subgroup operations stay loud
                 // compile rejections.
                 f->shaderSubgroupExtendedTypes = VK_TRUE;
+                // VK_EXT_sampler_filter_minmax promoted feature: bounded
+                // WEIGHTED_AVERAGE/MIN/MAX sampler reduction on the formats
+                // advertising VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT.
+                f->samplerFilterMinmax = VK_TRUE;
                 // Vulkan 1.2 promoted features implemented by the ICD:
                 // separate depth/stencil layouts and host-side query reset.
                 f->separateDepthStencilLayouts = VK_TRUE;
@@ -17015,6 +17073,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VkPhysicalDeviceSamplerFilterMinmaxProperties*>(s);
                 std::memset(p, 0, sizeof *p);
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_FILTER_MINMAX_PROPERTIES;
+                // The bounded min/max subset does not guarantee the minimum
+                // single-component format set (depth/R8/R16 sampling stays
+                // compare-only) and image views support identity/RGBA
+                // component mappings only.
+                p->filterMinmaxSingleComponentFormats = VK_FALSE;
+                p->filterMinmaxImageComponentMapping = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_PROPERTIES: {
@@ -17416,6 +17480,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inherited_conditional_requested = false;
     bool bda_requested = false;
     bool pipeline_stats_requested = false;
+    bool sampler_filter_minmax_requested = false;
     bool inherited_queries_requested = false;
     bool occlusion_query_precise_requested = false;
     bool index_type_uint8_requested = false;
@@ -17606,6 +17671,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 if (f->bufferDeviceAddress) bda_requested = true;
                 allowed.subgroupBroadcastDynamicId = VK_TRUE;
                 allowed.shaderSubgroupExtendedTypes = VK_TRUE;
+                allowed.samplerFilterMinmax = VK_TRUE;
+                if (f->samplerFilterMinmax)
+                    sampler_filter_minmax_requested = true;
                 allowed.separateDepthStencilLayouts = VK_TRUE;
                 if (f->separateDepthStencilLayouts)
                     separate_ds_layouts_requested = true;
@@ -18173,6 +18241,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->descriptor_binding_inline_uniform_block_update_after_bind =
         inline_block_uab_requested;
     dev->pipeline_statistics = pipeline_stats_requested;
+    dev->sampler_filter_minmax = sampler_filter_minmax_requested;
     dev->inherited_queries = inherited_queries_requested;
     dev->occlusion_query_precise = occlusion_query_precise_requested;
     dev->index_type_uint8 = index_type_uint8_requested;
@@ -21543,9 +21612,40 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateSampler: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->flags != 0 || pCreateInfo->pNext != nullptr) {
-        ICD_ERROR("vkCreateSampler: sampler flags/pNext are not supported");
+    if (pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateSampler: sampler flags are not supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkSamplerReductionModeCreateInfo* reduction_info = nullptr;
+    for (const VkBaseInStructure* s = reinterpret_cast<const VkBaseInStructure*>(
+             pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType == VK_STRUCTURE_TYPE_SAMPLER_REDUCTION_MODE_CREATE_INFO) {
+            if (reduction_info) {
+                ICD_ERROR("vkCreateSampler: duplicate "
+                          "VkSamplerReductionModeCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            reduction_info =
+                reinterpret_cast<const VkSamplerReductionModeCreateInfo*>(s);
+        } else {
+            ICD_ERROR("vkCreateSampler: unsupported pNext structure sType %u",
+                      static_cast<unsigned>(s->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
+    VkSamplerReductionMode reduction_mode =
+        VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+    if (reduction_info) {
+        reduction_mode = reduction_info->reductionMode;
+        if (reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE &&
+            reduction_mode != VK_SAMPLER_REDUCTION_MODE_MIN &&
+            reduction_mode != VK_SAMPLER_REDUCTION_MODE_MAX) {
+            ICD_ERROR("vkCreateSampler: unsupported reductionMode %d "
+                      "(only WEIGHTED_AVERAGE, MIN and MAX are supported)",
+                      static_cast<int>(reduction_mode));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (pCreateInfo->anisotropyEnable != VK_FALSE) {
         if (!(pCreateInfo->maxAnisotropy >= 1.0f &&
@@ -21635,6 +21735,20 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->compareOp));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (reduction_mode != VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE) {
+        const VkDevice_T* dev = reinterpret_cast<const VkDevice_T*>(device);
+        if (!dev->sampler_filter_minmax) {
+            ICD_ERROR("vkCreateSampler: reductionMode MIN/MAX requires the "
+                      "samplerFilterMinmax feature (VkPhysicalDeviceVulkan"
+                      "12Features::samplerFilterMinmax)");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->compareEnable != VK_FALSE) {
+            ICD_ERROR("vkCreateSampler: compareEnable requires "
+                      "VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (!(pCreateInfo->maxLod >= pCreateInfo->minLod)) {
         ICD_ERROR("vkCreateSampler: maxLod must be >= minLod");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -21661,6 +21775,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     s->compare_enable = pCreateInfo->compareEnable != VK_FALSE;
     s->compare_op = pCreateInfo->compareOp;
     s->max_anisotropy = max_aniso;
+    s->reduction_mode = reduction_mode;
     *pSampler = reinterpret_cast<VkSampler>(s);
     return VK_SUCCESS;
 }

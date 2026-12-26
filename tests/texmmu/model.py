@@ -4,7 +4,9 @@
 This module is intentionally self-contained and does not import the RTL or the
 existing emulator: it models the Sv39 walker/TLB/PWC with descriptor-provided
 root/ASID/VMID tags, the 16-byte descriptor paging extension and the bounded
-fixed-point texture-address/sampling contract used by tests/texmmu.
+fixed-point texture-address/sampling contract used by tests/texmmu.  The
+descriptor parser also validates the VK_EXT_sampler_filter_minmax reduction
+bits (flags 16..17 when compare is disabled; bit 18 reserved).
 """
 from __future__ import annotations
 
@@ -412,6 +414,10 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
         return False, "mipStride", {}
     if (not volume) and (((flags >> 28) & 0x7) != 0):
         return False, "reserved-flags", {}
+    compare_flag = bool((flags >> 6) & 1)
+    reduction = 0 if compare_flag else ((flags >> 16) & 0x3)
+    if (not compare_flag) and (((flags >> 18) & 1) != 0 or reduction == 3):
+        return False, "reduction", {}
     if cube and width != height:
         return False, "cube-nonsquare", {}
     if (not volume) and (not cube) and (not arrayed) and layer_count != 0:
@@ -438,6 +444,7 @@ def parse_descriptor(raw: bytes, *, tex_mmu: bool = True,
         "base": base, "width": width, "height": height, "pitch": pitch,
         "filter": filt, "wrap_u": wu, "wrap_v": wv, "format": fmt,
         "mips": mips, "mip_stride": mip_stride, "flags": flags,
+        "reduction": reduction,
         "layer_count": layer_count, "arrayed": arrayed, "cube": cube,
         "volume": volume, "compressed": compressed, "translate": translate,
         "root_ppn": root_ppn, "asid": asid, "vmid": vmid,
@@ -575,7 +582,11 @@ def _fetch_texel(mem: bytearray, tlb: TexMmu | None, desc: dict,
 def sample_tex(mem: bytearray, tlb: TexMmu | None, desc: dict,
                u_bits: int, v_bits: int, *, op: str = "tex",
                x: int = 0, y: int = 0, lod_bits: int = 0):
-    """Return raw RGBA8 bytes for TEX/TLD/TXL nearest (RGBA8 family)."""
+    """Return raw RGBA8 bytes for TEX/TLD/TXL nearest (RGBA8 family).
+
+    The nearest footprint is a single texel, so MIN/MAX reduction (bits 16..17
+    when compare is disabled) returns the same texel as weighted average.
+    """
     if desc["compressed"]:
         raise ValueError("model supports uncompressed RGBA8 family")
     if op in ("tex", "txl") and desc["filter"] != 0:
