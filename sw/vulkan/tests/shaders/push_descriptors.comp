@@ -1,0 +1,64 @@
+// Bounded VK_KHR_push_descriptor compute kernel.
+//
+// All eight bindings live in descriptor set 1, which is supplied exclusively
+// through vkCmdPushDescriptorSetKHR (no allocated descriptor set exists):
+//   binding 0: std140 uniform buffer (scale/add)
+//   binding 1: storage buffer input
+//   binding 2: storage buffer output
+//   binding 3: combined image sampler (2D texelFetch)
+//   binding 4: storage image input (RGBA8)
+//   binding 5: storage image output (RGBA8 rotated channels)
+//   binding 6: uniform texel buffer (R32_SFLOAT)
+//   binding 7: storage texel buffer (R32_UINT imageBuffer)
+//
+// One 32-lane warp writes its per-type results to the output buffer; the
+// storage-image destination is also read back by the host test.  The shader
+// is 1-D so the same SPIR-V executes on the host RefBackend and the RTL
+// SimBackend.
+#version 450
+
+layout(local_size_x = 32) in;
+
+layout(set = 1, binding = 0, std140) uniform Params {
+    vec4 scale;
+    uint add;
+    uint pad[3];
+} params;
+
+layout(std430, set = 1, binding = 1) readonly buffer InputA {
+    float a[64];
+} inb;
+
+layout(std430, set = 1, binding = 2) buffer Output {
+    uint words[384];
+} outb;
+
+layout(set = 1, binding = 3) uniform sampler2D uTex;
+layout(rgba8, set = 1, binding = 4) uniform readonly image2D srcImage;
+layout(rgba8, set = 1, binding = 5) uniform writeonly image2D dstImage;
+layout(set = 1, binding = 6) uniform samplerBuffer uTexelF;
+layout(r32ui, set = 1, binding = 7) uniform uimageBuffer uStore;
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    uint base = lane * 12u;
+    ivec2 p = ivec2(int(lane) & 3, int(lane) >> 2);
+    outb.words[base + 0u] = floatBitsToUint(inb.a[lane] * params.scale.x +
+                                            float(params.add));
+    vec4 tex = texelFetch(uTex, p, 0);
+    outb.words[base + 1u] = floatBitsToUint(tex.x);
+    outb.words[base + 2u] = floatBitsToUint(tex.y);
+    outb.words[base + 3u] = floatBitsToUint(tex.z);
+    outb.words[base + 4u] = floatBitsToUint(tex.w);
+    vec4 src = imageLoad(srcImage, p);
+    outb.words[base + 5u] = floatBitsToUint(src.x);
+    outb.words[base + 6u] = floatBitsToUint(src.y);
+    outb.words[base + 7u] = floatBitsToUint(src.z);
+    outb.words[base + 8u] = floatBitsToUint(src.w);
+    imageStore(dstImage, p, vec4(src.y, src.z, src.w, src.x));
+    outb.words[base + 9u] =
+        floatBitsToUint(texelFetch(uTexelF, int(lane)).x);
+    uvec4 sv = imageLoad(uStore, int(lane));
+    outb.words[base + 10u] = sv.x;
+    outb.words[base + 11u] = params.add;
+}

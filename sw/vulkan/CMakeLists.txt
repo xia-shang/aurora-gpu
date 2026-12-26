@@ -227,6 +227,18 @@ add_custom_command(
 add_custom_target(shader_shared_rotate ALL
   DEPENDS "${DEMO_SPV_DIR}/shared_rotate.spv")
 
+# VK_KHR_push_descriptor compute kernel covering all pushed descriptor types.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/push_descriptors.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/push_descriptors.comp"
+          -o "${DEMO_SPV_DIR}/push_descriptors.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/push_descriptors.comp"
+  COMMENT "glslangValidator push_descriptors.comp"
+  VERBATIM)
+add_custom_target(shader_push_descriptors ALL
+  DEPENDS "${DEMO_SPV_DIR}/push_descriptors.spv")
+
 # SPIR-V feature kernels: 16/8-bit storage, fp16 arithmetic, int8 packed dot.
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/llm_features.spv"
@@ -2505,6 +2517,29 @@ set(AURORA_SIM_TEST_ENV
 if(AURORA_SIM)
   list(APPEND AURORA_SIM_TEST_ENV "AURORA_SIM=${AURORA_SIM}")
 endif()
+# Bounded VK_KHR_push_descriptor: extension/property/layout validation,
+# buffer/image/sampler/texel push writes, record-time snapshots, re-record,
+# poison/layout-mismatch/write negatives and an RTL graphics draw.
+add_executable(test_push_descriptors tests/test_push_descriptors.cpp)
+target_include_directories(test_push_descriptors PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_push_descriptors PRIVATE vulkan_aurora)
+target_compile_definitions(test_push_descriptors PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_push_descriptors shader_push_descriptors
+  shader_texture_vert shader_texture_sample_frag)
+add_test(NAME push_descriptors_host COMMAND test_push_descriptors)
+add_test(NAME push_descriptors_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_push_descriptors_rtl.py"
+          "$<TARGET_FILE:test_push_descriptors>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/push_descriptors_rtl")
+set_tests_properties(push_descriptors_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
 set_tests_properties(demo_vecadd_sim demo_saxpy_sim demo_matmul_sim PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
