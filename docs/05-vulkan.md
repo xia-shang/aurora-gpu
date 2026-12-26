@@ -1403,6 +1403,8 @@ or RTL ABI is added.
 
 **Shader draw parameters.** Bounded Vulkan 1.1 `VK_KHR_shader_draw_parameters` / `shaderDrawParameters` is implemented (`docs/06` §68): vertex-stage signed int32 `BaseVertex`, `BaseInstance` and `DrawIndex` lowered via the shared launch constant bank with real values from direct/indirect/count/multi-draw and secondary command buffers on host RefBackend and RTL SimBackend, plus loud negative rejection of unsupported stages/types/decorations.
 
+**Vulkan 1.1 core API / maintenance breadth.** Bounded Vulkan 1.1 core API surface is implemented (`docs/06` §69): single-device-group enumeration and validation, device-group submit/bind/memory queries and KHR aliases, bind-memory2/get-memory-requirements2 families, `vkTrimCommandPool`, descriptor-set-layout support and sparse-image-format-properties2; maintenance1 negative/zero viewport height and ALL_CLIP_PLANES point clipping on host+RTL, maintenance2 view-usage/input-attachment checks, and maintenance3 limits. Multi-device groups, split image bindings and non-zero `vkCmdDispatchBase` base groups remain loud bounded gaps.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
