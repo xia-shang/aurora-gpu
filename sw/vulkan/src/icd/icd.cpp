@@ -9396,9 +9396,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         depth_image && format_has_depth_aspect(depth_image->info.format);
     const bool stencil_aspect =
         depth_image && format_has_stencil_aspect(depth_image->info.format);
-    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect) {
+    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect &&
+        (p->graphics.depth_bias_constant != 0.0f ||
+         p->graphics.depth_bias_slope != 0.0f)) {
         *error = "vkCmdDraw: depth bias requires a depth aspect; "
-                 "S8_UINT stencil-only attachments reject depth bias";
+                 "S8_UINT stencil-only attachments reject non-zero depth bias";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const bool rtl_depth_test =
@@ -11796,9 +11798,11 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         depth_image && format_has_depth_aspect(depth_image->info.format);
     const bool stencil_aspect =
         depth_image && format_has_stencil_aspect(depth_image->info.format);
-    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect) {
+    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect &&
+        (p->graphics.depth_bias_constant != 0.0f ||
+         p->graphics.depth_bias_slope != 0.0f)) {
         *error = "vkCmdDraw: depth bias requires a depth aspect; "
-                 "S8_UINT stencil-only attachments reject depth bias";
+                 "S8_UINT stencil-only attachments reject non-zero depth bias";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const bool effective_depth_test =
@@ -24843,9 +24847,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                    VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
                ias.topology ==
                    VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY));
+        const bool bias_effective =
+            rs.depthBiasConstantFactor != 0.0f ||
+            rs.depthBiasSlopeFactor != 0.0f;
         const bool bias_s8_ok =
             !(static_depth_bias_active && !pipeline_has_depth &&
-              pipeline_stencil_format == VK_FORMAT_S8_UINT);
+              pipeline_stencil_format == VK_FORMAT_S8_UINT && bias_effective);
         if (!bias_valid || !bias_slope_topology_ok || !bias_s8_ok ||
             (!dyn_depth_bias && rs.depthBiasClamp != 0.0f &&
              !d->depth_bias_clamp) ||
