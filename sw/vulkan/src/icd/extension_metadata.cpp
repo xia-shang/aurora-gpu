@@ -58,7 +58,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_EXT_extended_dynamic_state3", 2},
     {"VK_EXT_color_write_enable", 1},
     {"VK_EXT_provoking_vertex", 1},
-    {"VK_KHR_push_descriptor", 1},
+    {"VK_KHR_push_descriptor", 2},
     {"VK_KHR_separate_depth_stencil_layouts", 1},
     {"VK_EXT_private_data", 1},
     {"VK_EXT_pipeline_creation_cache_control", 3},

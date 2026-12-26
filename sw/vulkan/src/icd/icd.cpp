@@ -28460,7 +28460,8 @@ static VkResult create_render_pass_impl(
                       i, static_cast<int>(ca.samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (is_narrow_color_attachment_format(ca.format) ||
+        if ((is_narrow_color_attachment_format(ca.format) &&
+             ca.samples != VK_SAMPLE_COUNT_1_BIT) ||
             (is_rgba32f_image_format(ca.format) &&
              ca.samples != VK_SAMPLE_COUNT_1_BIT &&
              ca.samples != VK_SAMPLE_COUNT_4_BIT)) {
@@ -41804,11 +41805,13 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "only)", i);
             return;
         }
-        if ((is_rgba32f_image_format(color_view->format) ||
-             is_narrow_color_attachment_format(color_view->format)) &&
-            color_image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCmdBeginRendering: colour attachment %u format %d is "
-                      "bounded to 1x", i,
+        if ((is_narrow_color_attachment_format(color_view->format) &&
+             color_image->info.samples != VK_SAMPLE_COUNT_1_BIT) ||
+            (is_rgba32f_image_format(color_view->format) &&
+             color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
+             color_image->info.samples != VK_SAMPLE_COUNT_4_BIT)) {
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u format %d "
+                      "supports 1x (RGBA32F also 4x)", i,
                       static_cast<int>(color_view->format));
             return;
         }
