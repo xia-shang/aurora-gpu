@@ -2391,7 +2391,7 @@ Status: **PASS on host positive/negative matrices, cross-process/loader checks, 
 
 ## 65. Vulkan 1.1 protectedMemory bounded model
 
-Status: **PASS on host positive/negative matrix, protected RTL compute/graphics differential and related host regressions; no RTL/ABI change; no conformance claim.** Commit `1109732a` adds `protected_memory_host` and `protected_memory_rtl`, moving the configured matrix to **339 rows / 197 `SKIP_RETURN_CODE` properties** (Python unchanged at **1,350 tests / 5 skipped**, non-legacy **1,321**).
+Status: **PASS on host positive/negative matrix, protected RTL compute/graphics differential and related host regressions; no RTL/ABI change; no conformance claim.** Commit `fba78846` adds `protected_memory_host` and `protected_memory_rtl`, moving the configured matrix to **339 rows / 197 `SKIP_RETURN_CODE` properties** (Python unchanged at **1,350 tests / 5 skipped**, non-legacy **1,321**).
 
 | Slice | Result |
 |---|---|

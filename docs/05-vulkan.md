@@ -1395,6 +1395,8 @@ or RTL ABI is added.
 
 **External memory.** Bounded Vulkan 1.1 `VK_KHR_external_memory*` `OPAQUE_FD` sharing is implemented on host RefBackend and RTL SimBackend (`docs/06` §64): capability/image/buffer properties, export/import FD allocations with memfd/`MAP_SHARED` backing, dedicated allocation checks, stable UUIDs, cross-process/fork+SCM_RIGHTS sharing and RTL simulator placement of aliased shared buffers; DMA_BUF/Win32/other handle types reject loudly.
 
+**Protected memory.** Bounded Vulkan 1.1 `protectedMemory` model is implemented (`docs/06` §65): protected memory type, protected queue selection, binding/usage/mapping rules, protected submit bits and command-buffer/resource access validation on host RefBackend and RTL SimBackend, with explicit model-level (not physical MMU/cryptographic) isolation limits and no protected swapchain.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
