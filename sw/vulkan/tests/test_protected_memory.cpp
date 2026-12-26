@@ -395,6 +395,25 @@ bool test_feature_queries(VkPhysicalDevice phys) {
     return true;
 }
 
+bool test_instance_extensions(VkInstance inst) {
+    uint32_t n = 0;
+    vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
+    std::vector<VkExtensionProperties> exts(n);
+    if (n) vkEnumerateInstanceExtensionProperties(nullptr, &n, exts.data());
+    for (const auto& e : exts) {
+        EXPECT(std::strcmp(e.extensionName, "VK_KHR_surface") != 0,
+               "VK_KHR_surface not advertised (no WSI)");
+        EXPECT(std::strcmp(e.extensionName, "VK_KHR_swapchain") != 0,
+               "VK_KHR_swapchain not advertised (no protected swapchain)");
+        EXPECT(std::strcmp(e.extensionName,
+                           "VK_KHR_surface_protected_capabilities") != 0,
+               "VK_KHR_surface_protected_capabilities not advertised");
+    }
+    (void)inst;
+    std::printf("protected WSI absence: OK\n");
+    return true;
+}
+
 bool test_feature_gating(VkPhysicalDevice phys) {
     VkDevice dev = VK_NULL_HANDLE;
     // Device without protectedMemory feature.
@@ -461,6 +480,44 @@ bool test_feature_gating(VkPhysicalDevice phys) {
                   VK_ERROR_FEATURE_NOT_PRESENT,
                   "protected queue requires protectedMemory feature");
     if (dev) vkDestroyDevice(dev, nullptr);
+
+    // Duplicate queue create infos with identical protection flags are
+    // rejected (VUID-VkDeviceCreateInfo-queueFamilyIndex-02802); sharing the
+    // family is allowed only for one protected and one unprotected list.
+    {
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qs[2]{};
+        for (int i = 0; i < 2; ++i) {
+            qs[i].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+            qs[i].queueFamilyIndex = 0;
+            qs[i].queueCount = 1;
+            qs[i].pQueuePriorities = &prio;
+            qs[i].flags = 0;
+        }
+        VkPhysicalDeviceProtectedMemoryFeatures pmg{};
+        pmg.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+        pmg.protectedMemory = VK_TRUE;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &pmg;
+        dci.queueCreateInfoCount = 2;
+        dci.pQueueCreateInfos = qs;
+        VkDevice duplicate = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &duplicate),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate unprotected queue create infos rejected");
+        if (duplicate) vkDestroyDevice(duplicate, nullptr);
+        qs[0].flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+        qs[1].flags = VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT;
+        EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &duplicate),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate protected queue create infos rejected");
+        if (duplicate) vkDestroyDevice(duplicate, nullptr);
+        qs[1].flags = 0;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &duplicate));
+        vkDestroyDevice(duplicate, nullptr);
+    }
 
     // Standalone ProtectedMemoryFeatures form is accepted.
     VK_CHECK(create_device_impl(phys, {0}, true, true, false, false, nullptr,
@@ -548,7 +605,7 @@ bool test_queue_selection(VkPhysicalDevice phys, MainCtx& ctx) {
     return true;
 }
 
-bool test_alloc_and_bind(VkDevice dev) {
+bool test_alloc_and_bind(VkPhysicalDevice phys, VkDevice dev) {
     // Protected allocation lifecycle and host map denial.
     VkBufferCreateInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -609,6 +666,13 @@ bool test_alloc_and_bind(VkDevice dev) {
                    "unprotected buffer memoryTypeBits select unprotected");
             EXPECT(vkBindBufferMemory(dev, ub, mem, 0) != VK_SUCCESS,
                    "unprotected buffer cannot bind protected memory");
+            VkBindBufferMemoryInfo bind2{};
+            bind2.sType = VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO;
+            bind2.buffer = ub;
+            bind2.memory = mem;
+            EXPECT_RESULT(vkBindBufferMemory2(dev, 1, &bind2),
+                          VK_ERROR_INITIALIZATION_FAILED,
+                          "bind memory2 rejects protection mismatch");
             vkDestroyBuffer(dev, ub, nullptr);
         }
         vkFreeMemory(dev, mem, nullptr);
@@ -627,6 +691,101 @@ bool test_alloc_and_bind(VkDevice dev) {
         EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &mem),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "capture-replay allocation flag rejected");
+        if (mem) vkFreeMemory(dev, mem, nullptr);
+    }
+    // Protected memory cannot be exported or imported through external
+    // memory (the host must never be able to observe it).
+    {
+        VkExportMemoryAllocateInfo exp{};
+        exp.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+        exp.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = preq.size;
+        ai.memoryTypeIndex = g_protected_type;
+        ai.pNext = &exp;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &mem),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "protected memory export rejected");
+        if (mem) vkFreeMemory(dev, mem, nullptr);
+        VkImportMemoryFdInfoKHR imp{};
+        imp.sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        imp.fd = -1;
+        ai.pNext = &imp;
+        EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &mem),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "protected memory import rejected");
+        if (mem) vkFreeMemory(dev, mem, nullptr);
+    }
+    // Direct vkGetMemoryFdKHR on protected memory must be rejected even when
+    // VK_KHR_external_memory_fd is enabled: protected memory must never be
+    // exported to the host.  RefBackend also has no external fd path, so this
+    // negative is pure ICD contract validation.
+    {
+        VkPhysicalDeviceProtectedMemoryFeatures pmf{};
+        pmf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+        pmf.protectedMemory = VK_TRUE;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        const char* exts[] = {"VK_KHR_external_memory_fd"};
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &pmf;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
+        VkDevice edev = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &edev));
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = preq.size;
+        ai.memoryTypeIndex = g_protected_type;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(edev, &ai, nullptr, &mem));
+        VkMemoryGetFdInfoKHR gfi{};
+        gfi.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
+        gfi.memory = mem;
+        gfi.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT;
+        int fd = -123;
+        EXPECT_RESULT(vkGetMemoryFdKHR(edev, &gfi, &fd),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "vkGetMemoryFdKHR rejects protected memory");
+        EXPECT(fd == -123, "rejected protected export leaves fd untouched");
+        vkFreeMemory(edev, mem, nullptr);
+        vkDestroyDevice(edev, nullptr);
+    }
+    // Protected allocation with a valid single-device group mask is allowed;
+    // zero/invalid masks still fail loudly.
+    {
+        VkMemoryAllocateFlagsInfo fi{};
+        fi.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        fi.flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT;
+        fi.deviceMask = 1;
+        VkMemoryAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        ai.allocationSize = preq.size;
+        ai.memoryTypeIndex = g_protected_type;
+        ai.pNext = &fi;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(dev, &ai, nullptr, &mem));
+        vkFreeMemory(dev, mem, nullptr);
+        fi.deviceMask = 0;
+        EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &mem),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "protected allocation deviceMask 0 rejected");
+        if (mem) vkFreeMemory(dev, mem, nullptr);
+        fi.deviceMask = 2;
+        EXPECT_RESULT(vkAllocateMemory(dev, &ai, nullptr, &mem),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "protected allocation deviceMask 2 rejected");
         if (mem) vkFreeMemory(dev, mem, nullptr);
     }
     // Protected buffer bind to unprotected memory rejected.
@@ -780,6 +939,19 @@ bool test_submission_matrix(MainCtx& ctx) {
     si.pNext = &psi;
     EXPECT_RESULT(vkQueueSubmit(ctx.pq, 1, &si, VK_NULL_HANDLE), VK_SUCCESS,
                   "protected cb on protected queue with protectedSubmit ok");
+    // Duplicate VkProtectedSubmitInfo in one pNext chain rejected.
+    {
+        one = ctx.pcb;
+        EXPECT(prep(one), "prep protected cb duplicate");
+        VkProtectedSubmitInfo psi_dup = psi;
+        psi.pNext = &psi_dup;
+        si.pCommandBuffers = &one;
+        si.pNext = &psi;
+        EXPECT_RESULT(vkQueueSubmit(ctx.pq, 1, &si, VK_NULL_HANDLE),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "duplicate VkProtectedSubmitInfo rejected");
+        psi.pNext = nullptr;
+    }
     // protectedSubmit on unprotected queue rejected.
     one = ctx.pcb;
     EXPECT(prep(one), "prep protected cb 3");
@@ -1456,6 +1628,17 @@ bool test_protected_draw(MainCtx& ctx, std::vector<uint8_t>& dump) {
     rpbi.framebuffer = pfb;
     vkCmdBeginRenderPass(ctx.pcb, &rpbi, VK_SUBPASS_CONTENTS_INLINE);
     vkCmdBindPipeline(ctx.pcb, VK_PIPELINE_BIND_POINT_GRAPHICS, gpipe);
+    {
+        VkClearAttachment ca{};
+        ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        ca.colorAttachment = 0;
+        ca.clearValue = clear;
+        VkClearRect cr{};
+        cr.rect = {{0, 0}, {W, H}};
+        cr.baseArrayLayer = 0;
+        cr.layerCount = 1;
+        vkCmdClearAttachments(ctx.pcb, 1, &ca, 1, &cr);
+    }
     VkDeviceSize voff = 0;
     vkCmdBindVertexBuffers(ctx.pcb, 0, 1, &vbuf.buffer, &voff);
     vkCmdDraw(ctx.pcb, 3, 1, 0, 0);
@@ -1701,6 +1884,7 @@ int main() {
         std::fprintf(stderr, "FAIL: vkCreateInstance\n");
         return 1;
     }
+    test_instance_extensions(inst);
     uint32_t count = 1;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
     if (vkEnumeratePhysicalDevices(inst, &count, &phys) != VK_SUCCESS ||
@@ -1717,7 +1901,7 @@ int main() {
     std::vector<uint8_t> dump;
     bool ok = true;
     if (test_queue_selection(phys, ctx)) {
-        test_alloc_and_bind(ctx.dev);
+        test_alloc_and_bind(phys, ctx.dev);
         test_submission_matrix(ctx);
         ok = test_protected_compute(ctx, dump) && ok;
         ok = test_protected_draw(ctx, dump) && ok;

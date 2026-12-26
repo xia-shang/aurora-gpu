@@ -283,6 +283,22 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val psArbSlot = vaiommuArbSlot + (if (c.vaiommu) 1 else 0)
   val arbPorts = psArbSlot + 1
   val arb = Module(new MemArbiter(c, arbPorts))
+  // Top-only hardware protected-device-memory filter (window 0x2f00..0x2f3f).
+  // Disabled at reset: combinational pass-through keeps every default cycle
+  // contract unchanged.  When enabled it checks each arbiter request against
+  // the configured protected ranges and blocks illegal accesses with a
+  // zeroed response plus fault evidence.
+  val memPath = Module(new ProtectedMemory(c))
+  arb.io.out <> memPath.io.up
+  memPath.io.reqOwner :=
+    (if (log2Ceil(arbPorts) <= 8) arb.io.reqOwner.pad(8)
+     else arb.io.reqOwner(7, 0))
+  memPath.io.ctxId := cp.io.activeCtx.pad(8)
+  val pmemWindowSel = io.host.addr >= HostRegs.PMEM_BASE.U(16.W) &&
+    io.host.addr < HostRegs.PMEM_END.U(16.W)
+  memPath.io.hostWr := io.host.valid && io.host.write && pmemWindowSel
+  memPath.io.hostAddr := io.host.addr
+  memPath.io.hostWdata := io.host.wdata
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -484,9 +500,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // `AuroraConfig.memCtl` is true and connects directly to `io.mem` otherwise.
   val extMem = Wire(new AuroraMemPort(c))
   l2.foreach { m =>
-    m.io.in.req.valid := arb.io.out.req.valid && l2En
-    m.io.in.req.bits := arb.io.out.req.bits
-    m.io.in.resp.ready := arb.io.out.resp.ready
+    m.io.in.req.valid := memPath.io.down.req.valid && l2En
+    m.io.in.req.bits := memPath.io.down.req.bits
+    m.io.in.resp.ready := memPath.io.down.resp.ready
     if (c.l2CompBacking) {
       val cb = compBackingOpt.get
       cb.io.in.req.valid := m.io.mem.req.valid
@@ -495,25 +511,25 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       cb.io.in.resp.ready := m.io.mem.resp.ready
       m.io.mem.resp.valid := cb.io.in.resp.valid
       m.io.mem.resp.bits := cb.io.in.resp.bits
-      extMem.req.valid := Mux(l2En, cb.io.out.req.valid, arb.io.out.req.valid)
-      extMem.req.bits := Mux(l2En, cb.io.out.req.bits, arb.io.out.req.bits)
+      extMem.req.valid := Mux(l2En, cb.io.out.req.valid, memPath.io.down.req.valid)
+      extMem.req.bits := Mux(l2En, cb.io.out.req.bits, memPath.io.down.req.bits)
       cb.io.out.req.ready := l2En && extMem.req.ready
-      arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
-      extMem.resp.ready := Mux(l2En, cb.io.out.resp.ready, arb.io.out.resp.ready)
+      memPath.io.down.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
+      extMem.resp.ready := Mux(l2En, cb.io.out.resp.ready, memPath.io.down.resp.ready)
       cb.io.out.resp.valid := extMem.resp.valid && l2En
       cb.io.out.resp.bits := extMem.resp.bits
-      arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
-      arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
+      memPath.io.down.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
+      memPath.io.down.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
     } else {
       m.io.mem.resp.valid := extMem.resp.valid
       m.io.mem.resp.bits := extMem.resp.bits
-      extMem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
-      extMem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
+      extMem.req.valid := Mux(l2En, m.io.mem.req.valid, memPath.io.down.req.valid)
+      extMem.req.bits := Mux(l2En, m.io.mem.req.bits, memPath.io.down.req.bits)
       m.io.mem.req.ready := extMem.req.ready
-      arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
-      extMem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
-      arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
-      arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
+      memPath.io.down.req.ready := Mux(l2En, m.io.in.req.ready, extMem.req.ready)
+      extMem.resp.ready := Mux(l2En, m.io.mem.resp.ready, memPath.io.down.resp.ready)
+      memPath.io.down.resp.valid := Mux(l2En, m.io.in.resp.valid, extMem.resp.valid)
+      memPath.io.down.resp.bits := Mux(l2En, m.io.in.resp.bits, extMem.resp.bits)
     }
     m.io.coh.valid := Mux(fabricSnoopOwnsW, l2En, io.coh.valid && l2En)
     m.io.coh.addr := Mux(fabricSnoopOwnsW, fabricSnoopAddrW, io.coh.addr)
@@ -544,7 +560,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cb.io.metaFaultClear := fabricMetaFaultClear
   }
   if (!c.useL2) {
-    extMem <> arb.io.out
+    extMem <> memPath.io.down
   }
   memCtlOpt match {
     case Some(mc) =>
@@ -1705,8 +1721,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL1tCohPrev = RegInit(false.B)
   sharedL1tCohPrev := io.coh.valid
   val sharedL1tHostLineInv = io.coh.valid && !sharedL1tCohPrev
-  val sharedL1tWriteSnoop = arb.io.out.req.valid &&
-    arb.io.out.req.ready && arb.io.out.req.bits.write
+  val sharedL1tWriteSnoop = memPath.io.down.req.valid &&
+    memPath.io.down.req.ready && memPath.io.down.req.bits.write
   val texMmuShootdown = if (c.textureMmu)
     anyMmuFlush || shAppliedFlush || extNonSharedAll || cuFlushAsidPulse
   else false.B
@@ -1715,7 +1731,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   sharedTexOpt.foreach { st =>
     st.io.invalidate := sharedL1tGlobalInv
     st.io.invalidateAddr :=
-      Mux(sharedL1tHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+      Mux(sharedL1tHostLineInv, io.coh.addr, memPath.io.down.req.bits.addr)
     st.io.invalidateAddrValid := sharedL1tHostLineInv || sharedL1tWriteSnoop
     st.io.invalidateAddrKind :=
       Mux(sharedL1tHostLineInv, 1.U(2.W), 2.U(2.W))
@@ -1725,7 +1741,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     l0.io.invalidate := sharedL1tGlobalInv
     l0.io.invalidateLocal := sharedL0tCtlInvalidate && !sharedL1tGlobalInv
     l0.io.invalidateAddr :=
-      Mux(sharedL1tHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+      Mux(sharedL1tHostLineInv, io.coh.addr, memPath.io.down.req.bits.addr)
     l0.io.invalidateAddrValid := sharedL1tHostLineInv || sharedL1tWriteSnoop
     l0.io.invalidateAddrKind :=
       Mux(sharedL1tHostLineInv, 1.U(2.W), 2.U(2.W))
@@ -1798,12 +1814,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val sharedL0iCohPrev = RegInit(false.B)
   sharedL0iCohPrev := io.coh.valid
   val sharedL0iHostLineInv = io.coh.valid && !sharedL0iCohPrev
-  val sharedL0iWriteSnoop = arb.io.out.req.valid &&
-    arb.io.out.req.ready && arb.io.out.req.bits.write
+  val sharedL0iWriteSnoop = memPath.io.down.req.valid &&
+    memPath.io.down.req.ready && memPath.io.down.req.bits.write
   val sharedL0iGlobalInv = l2HostInvalidate || sharedL0iCtlGlobal
   val sharedL0iLocalInv = sharedL0iCtlLocal && !sharedL0iGlobalInv
   val sharedL0iLineInvAddr =
-    Mux(sharedL0iHostLineInv, io.coh.addr, arb.io.out.req.bits.addr)
+    Mux(sharedL0iHostLineInv, io.coh.addr, memPath.io.down.req.bits.addr)
   val sharedL0iLineInvValid = sharedL0iHostLineInv || sharedL0iWriteSnoop
   val sharedL0iLineInvKind =
     Mux(sharedL0iHostLineInv, 1.U(2.W), 2.U(2.W))
@@ -5210,12 +5226,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cohIoRdata = cohIoOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val atsPriRdata = atsPriOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
   val vaiRdata = vaiOpt.map(_.io.hostRdata).getOrElse(0.U(32.W))
-  io.host.rdata := Mux(texMmuInGlobal, texMmuRdata,
-    Mux(vaiWindowSel, vaiRdata,
-      Mux(atsPriWindowSel, atsPriRdata,
-        Mux(cohIoWindowSel, cohIoRdata,
-          Mux(fabricInWindow, fabricRdata,
-          Mux(dtiWindowSel, dtiRdata, hostRdataMux()))))))
+  io.host.rdata := Mux(pmemWindowSel, memPath.io.hostRdata,
+    Mux(texMmuInGlobal, texMmuRdata,
+      Mux(vaiWindowSel, vaiRdata,
+        Mux(atsPriWindowSel, atsPriRdata,
+          Mux(cohIoWindowSel, cohIoRdata,
+            Mux(fabricInWindow, fabricRdata,
+            Mux(dtiWindowSel, dtiRdata, hostRdataMux())))))))
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
   // diagnostics; the ring path uses the CP status ports below.

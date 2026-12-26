@@ -35,6 +35,8 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
     val dbgBusy = Output(Bool())
     val dbgOwner = Output(UInt(log2Ceil(n).W))
     val dbgRespValid = Output(UInt(n.W))
+    /** Combinational owner index of the request currently presented on out. */
+    val reqOwner = Output(UInt(log2Ceil(n).W))
   })
 
   val reqs = VecInit(io.in.map(_.req.valid))
@@ -57,6 +59,7 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
     when(rrReqs(i) && !later) { sel := idx }
   }
 
+  io.reqOwner := sel
   if (c.l2Pipe) {
     val depth = 8
     val slotBits = log2Ceil(depth)

@@ -195,6 +195,7 @@ private:
         uint32_t workgroup = 0;
         uint32_t num_warps = 0;
         uint64_t instructions = 0;
+        bool protected_operation = false;
         Fault fault;
     };
 
@@ -307,7 +308,8 @@ uint64_t Memory::choose_base_for_allocation(void* ptr, size_t bytes,
     return base;
 }
 
-uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error) {
+uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error,
+                           bool protected_memory, bool internal) {
     if (bytes == 0) {
         if (error) *error = "zero-sized device allocation";
         return 0;
@@ -330,10 +332,54 @@ uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error) {
         std::free(ptr);
         return 0;
     }
-    regions_[base] = Region{bytes, 0};
+    regions_[base] = Region{bytes, 0, protected_memory, internal};
     blocks_[base] = Block{ptr, bytes, -1, false, 0};
     live_bytes_ += bytes;
     return base;
+}
+
+void Memory::mark_protected(uint64_t base, bool protected_memory) {
+    auto it = regions_.find(base);
+    if (it != regions_.end()) it->second.protected_memory = protected_memory;
+}
+
+void Memory::mark_internal(uint64_t base, bool internal) {
+    auto it = regions_.find(base);
+    if (it != regions_.end()) it->second.internal = internal;
+}
+
+bool Memory::check_protected_access(uint64_t addr, size_t bytes, bool write,
+                                    bool protected_operation,
+                                    std::string* error) const {
+    if (bytes == 0) return true;
+    const uint64_t end = addr + bytes;
+    if (end < addr) {
+        if (error) *error = "invalid device access range";
+        return false;
+    }
+    auto it = regions_.upper_bound(addr);
+    if (it != regions_.begin()) --it;
+    for (; it != regions_.end() && it->first < end; ++it) {
+        const uint64_t rbase = it->first;
+        const Region& r = it->second;
+        if (rbase + r.size <= addr) continue;
+        if (!protected_operation && r.protected_memory) {
+            if (error)
+                *error = "unprotected operation accesses protected device "
+                         "memory at " + to_hex(addr) + "+" +
+                         std::to_string(bytes);
+            return false;
+        }
+        if (protected_operation && write &&
+            !(r.protected_memory || r.internal)) {
+            if (error)
+                *error = "protected operation writes unprotected device "
+                         "memory at " + to_hex(addr) + "+" +
+                         std::to_string(bytes);
+            return false;
+        }
+    }
+    return true;
 }
 
 uint64_t Memory::allocate_shared(size_t bytes, size_t alignment,
@@ -397,7 +443,7 @@ uint64_t Memory::allocate_shared(size_t bytes, size_t alignment,
         (void)close(fd);
         return 0;
     }
-    regions_[base] = Region{bytes, 0};
+    regions_[base] = Region{bytes, 0, false, false};
     blocks_[base] = Block{ptr, bytes, fd, true, alias_key};
     live_bytes_ += bytes;
     return base;
@@ -482,7 +528,7 @@ uint64_t Memory::allocate_imported(int fd, size_t bytes, size_t alignment,
         return 0;
     }
     (void)close(fd);
-    regions_[base] = Region{bytes, 0};
+    regions_[base] = Region{bytes, 0, false, false};
     blocks_[base] = Block{ptr, bytes, owned, true, alias_key};
     live_bytes_ += bytes;
     return base;
@@ -597,7 +643,8 @@ std::vector<Memory::RegionInfo> Memory::regions() const {
         const auto bit = blocks_.find(kv.first);
         const uint64_t alias_key =
             bit == blocks_.end() ? 0 : bit->second.alias_key;
-        out.push_back({kv.first, kv.second.size, alias_key});
+        out.push_back({kv.first, kv.second.size, alias_key,
+                       kv.second.protected_memory, kv.second.internal});
     }
     return out;
 }
@@ -670,6 +717,8 @@ const char* fault_name(FaultCode code) {
             return "TRAP";
         case FaultCode::WatchdogTimeout:
             return "WATCHDOG_TIMEOUT";
+        case FaultCode::ProtectedMemory:
+            return "PROTECTED_MEMORY";
     }
     return "UNKNOWN";
 }
@@ -747,6 +796,10 @@ bool RefBackendImpl::read_mem(Ctx& ctx, const Warp& w, uint32_t pc,
     }
     uint8_t buf[16] = {0};
     std::string err;
+    if (!ctx.memory->check_protected_access(
+            addr, width, false, ctx.protected_operation, &err)) {
+        return fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+    }
     if (!ctx.memory->read(addr, buf, width, &err)) {
         return fault(ctx, w, pc, FaultCode::PageFault, lane, err);
     }
@@ -787,6 +840,10 @@ bool RefBackendImpl::write_mem(Ctx& ctx, const Warp& w, uint32_t pc,
     const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
     for (size_t n = 0; n < nwords; ++n) std::memcpy(buf + 4 * n, &value[n], 4);
     std::string err;
+    if (!ctx.memory->check_protected_access(
+            addr, width, true, ctx.protected_operation, &err)) {
+        return fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+    }
     if (!ctx.memory->write(addr, buf, width, &err)) {
         return fault(ctx, w, pc, FaultCode::PageFault, lane, err);
     }
@@ -1943,6 +2000,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 const uint64_t addr = base +
                     static_cast<uint64_t>(y) * row_pitch + x;
                 std::string err;
+                if (!ctx.memory->check_protected_access(
+                        addr, 1, false, ctx.protected_operation, &err)) {
+                    fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+                    return false;
+                }
                 if (!ctx.memory->read(addr, out, 1, &err)) {
                     fault(ctx, w, pc, FaultCode::PageFault, lane,
                           "YCbCr luma read: " + err);
@@ -1991,6 +2053,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     static_cast<uint64_t>(x) * 2;
                 uint8_t pair[2] = {0, 0};
                 std::string err;
+                if (!ctx.memory->check_protected_access(
+                        addr, 2, false, ctx.protected_operation, &err)) {
+                    fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+                    return false;
+                }
                 if (!ctx.memory->read(addr, pair, 2, &err)) {
                     fault(ctx, w, pc, FaultCode::PageFault, lane,
                           "YCbCr chroma read: " + err);
@@ -2440,6 +2507,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         std::string err;
         if (compressed) {
             uint8_t block[16] = {0};
+            if (!ctx.memory->check_protected_access(
+                    addr, block_bytes, false, ctx.protected_operation, &err)) {
+                fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+                return false;
+            }
             if (!ctx.memory->read(addr, block, block_bytes, &err)) {
                 fault(ctx, w, pc, FaultCode::PageFault, lane,
                       "TEX block read: " + err);
@@ -2467,6 +2539,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             out[3] = c.a;
             return true;
         }
+        if (!ctx.memory->check_protected_access(
+                addr, 4, false, ctx.protected_operation, &err)) {
+            fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+            return false;
+        }
         if (!ctx.memory->read(addr, out, 4, &err)) {
             fault(ctx, w, pc, FaultCode::PageFault, lane,
                   "TEX texel read: " + err);
@@ -2485,6 +2562,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             static_cast<uint64_t>(x / block_w) * block_bytes;
         uint8_t block[16] = {0};
         std::string err;
+        if (!ctx.memory->check_protected_access(
+                addr, 16, false, ctx.protected_operation, &err)) {
+            fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+            return false;
+        }
         if (!ctx.memory->read(addr, block, 16, &err)) {
             fault(ctx, w, pc, FaultCode::PageFault, lane,
                   "TEX block read: " + err);
@@ -2520,6 +2602,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                               static_cast<uint64_t>(x) * bpp;
         uint8_t bytes[4] = {0};
         std::string err;
+        if (!ctx.memory->check_protected_access(
+                addr, bpp, false, ctx.protected_operation, &err)) {
+            fault(ctx, w, pc, FaultCode::ProtectedMemory, lane, err);
+            return false;
+        }
         if (!ctx.memory->read(addr, bytes, bpp, &err)) {
             fault(ctx, w, pc, FaultCode::PageFault, lane,
                   "TEX depth read: " + err);
@@ -4038,6 +4125,7 @@ DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     Ctx ctx;
     ctx.kernel = &k;
     ctx.memory = &memory;
+    ctx.protected_operation = k.protected_operation;
     for (int n = 0; n < 3; ++n) {
         ctx.grid[n] = k.launch.grid[n];
         ctx.block[n] = k.launch.block[n];

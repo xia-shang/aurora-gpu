@@ -3240,6 +3240,33 @@ set_tests_properties(protected_memory_rtl PROPERTIES
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
+# Direct backend protected-memory enforcement matrix (RefBackend and the RTL
+# hardware ProtectedMemory filter via SimBackend).
+add_executable(test_protected_memory_backend
+  tests/test_protected_memory_backend.cpp)
+target_link_libraries(test_protected_memory_backend PRIVATE
+  aurora_backend aurora_aisa)
+add_test(NAME protected_memory_backend_host
+  COMMAND test_protected_memory_backend)
+add_test(NAME protected_memory_backend_rtl
+  COMMAND test_protected_memory_backend --rtl)
+set_tests_properties(protected_memory_backend_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 1200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Directed full-RTL differential for the hardware ProtectedMemory MMIO
+# range-table/filter engine against the independent Python reference model
+# (configuration defaults/fault matrix, all 64 ranges, W1P clear, readback).
+add_test(NAME protected_memory_hw_rtl
+  COMMAND Python3::Interpreter
+          "${AURORA_ROOT}/tests/run_protected_memory_hw_sim.py"
+          --sim "${AURORA_SIM_BIN}")
+set_tests_properties(protected_memory_hw_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
 # Bounded Vulkan 1.1 variablePointersStorageBuffer / variablePointers
 # RefBackend-vs-RTL differential.
 add_test(NAME variable_pointers_rtl

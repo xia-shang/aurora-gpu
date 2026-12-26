@@ -2387,6 +2387,33 @@ object HostRegs {
   val PS_STATUS = 0x2c14          // RO bit0 busy, bit1 done, bit2 fault
   val PS_END = 0x2c18
 
+  // Hardware protected-device-memory range table and access filter window
+  // (0x2f00..0x2f3f, 16 registers). The top-only ProtectedMemory module sits
+  // between the memory arbiter and the L2/external path; it is combinational
+  // pass-through while CTL.bit0 is clear (reset default), so all default
+  // cycle/ABI contracts are unchanged.
+  val PMEM_BASE = 0x2f00
+  val PMEM_CAP = 0x2f00           // RO "PM" | ranges 64 | version 1
+  val PMEM_CTL = 0x2f04           // RW bit0 enable, bit1 force protected,
+                                  //    bit2 CP ctx-mask mode, bit3 W1P clear
+  val PMEM_STATUS = 0x2f08        // RO enable/force/ctx/fault/valid-range count
+  val PMEM_FAULTS = 0x2f0c        // RO cumulative config + access faults
+  val PMEM_LAST_FAULT = 0x2f10    // RO [7:0] code, [15:8] source,
+                                  //    bit16 write, [23:17] detail
+  val PMEM_FAULT_ADDR_LO = 0x2f14 // RO faulting line address [31:0]
+  val PMEM_FAULT_ADDR_HI = 0x2f18 // RO faulting line address [63:32]
+  val PMEM_FAULT_DATA = 0x2f1c    // RO raw config write data
+  val PMEM_RANGE_SEL = 0x2f20     // RW selected range 0..63
+  val PMEM_RANGE_BASE_LO = 0x2f24 // RW selected range base [31:0] (staged)
+  val PMEM_RANGE_BASE_HI = 0x2f28 // RW selected range base [63:32] (staged)
+  val PMEM_RANGE_SIZE = 0x2f2c    // RW selected range size bytes (staged)
+  val PMEM_RANGE_CMD = 0x2f30     // W bit0 commit, bit1 clear (read 0)
+  val PMEM_RANGE_STATE = 0x2f34   // RO selected range valid
+  val PMEM_CTX_PROT_MASK = 0x2f38 // RW protected CP context bitmask
+  val PMEM_RESERVED = 0x2f3c      // RO 0, writes ignored
+  val PMEM_END = 0x2f40
+  val PMEM_CAP_VALUE = 0x504d4001L
+
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000
   val PERF_CU_WARPS_ACTIVE = 0x0004

@@ -402,6 +402,8 @@ bool last_status(const std::string& text, uint32_t* out) {
 struct Placement {
     uint64_t image_offset = 0;
     size_t size = 0;
+    bool protected_memory = false;
+    bool internal = false;
 };
 
 // Snapshot of the live device allocations placed in the simulator image.
@@ -485,6 +487,16 @@ private:
     // and copies every live allocation back into device memory.
     bool run_script(Memory& memory, Relocated* rel, const std::string& script,
                     FaultCode* code, std::string* log, std::string* error);
+    // Programs the RTL top-level ProtectedMemory range table/filter for the
+    // current invocation (protected application allocations plus internal
+    // staging for protected operations, or protected allocations alone for
+    // unprotected operations).  Returns false loudly when the table budget is
+    // exceeded or a range cannot be represented.
+    bool protected_prelude(const Relocated& rel, bool protected_operation,
+                           std::string* out, bool* active,
+                           std::string* error) const;
+    static std::string protected_postlude();
+    bool check_protected_faults(const std::string& log, std::string* error) const;
 
     SimPaths p_;
     // Each simulator invocation starts its CP cycle counter at zero, but the
@@ -639,6 +651,8 @@ bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
         const bool aliased =
             r.alias_key != 0 && alias_offsets.count(r.alias_key) != 0;
         Placement p;
+        p.protected_memory = r.protected_memory;
+        p.internal = r.internal;
         if (direct_image) {
             // G5.xb: allocations already carry deterministic image addresses,
             // so buffer device addresses taken through vkGetBufferDeviceAddress
@@ -696,6 +710,112 @@ bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
                     host, r.size);
     }
     return true;
+}
+
+bool SimBackendImpl::protected_prelude(const Relocated& rel,
+                                        bool protected_operation,
+                                        std::string* out, bool* active,
+                                        std::string* error) const {
+    *active = false;
+    out->clear();
+    struct Range {
+        uint64_t start;
+        uint64_t end;
+    };
+    std::vector<Range> ranges;
+    for (const auto& kv : rel.placements) {
+        const Placement& p = kv.second;
+        if (!(p.protected_memory ||
+              (protected_operation && p.internal)))
+            continue;
+        if (p.size == 0) continue;
+        if (p.image_offset + p.size < p.image_offset) {
+            if (error)
+                *error = "protected range image offset overflow";
+            return false;
+        }
+        uint64_t start = p.image_offset & ~63ull;
+        uint64_t raw_end = p.image_offset + p.size;
+        uint64_t end = (raw_end + 63ull) & ~63ull;
+        if (end < raw_end) {
+            if (error) *error = "protected range image end overflow";
+            return false;
+        }
+        if (start < 0x10000ull || end > kImageBytes ||
+            end - start > 0xFFFFFFFFull || end <= start) {
+            if (error)
+                *error = "protected range is outside the simulator image or "
+                         "exceeds the 32-bit hardware size field";
+            return false;
+        }
+        ranges.push_back({start, end});
+    }
+    std::sort(ranges.begin(), ranges.end(),
+              [](const Range& a, const Range& b) {
+                  return a.start < b.start || (a.start == b.start && a.end < b.end);
+              });
+    std::vector<Range> merged;
+    for (const Range& r : ranges) {
+        if (!merged.empty() && r.start <= merged.back().end) {
+            if (r.end > merged.back().end) merged.back().end = r.end;
+        } else {
+            merged.push_back(r);
+        }
+    }
+    if (merged.size() > 64) {
+        if (error)
+            *error = "the RTL ProtectedMemory engine has 64 ranges but the "
+                     "invocation needs " + std::to_string(merged.size());
+        return false;
+    }
+    if (!protected_operation && merged.empty()) return true; // engine stays disabled
+    *active = true;
+    for (size_t i = 0; i < merged.size(); ++i) {
+        const uint64_t base = merged[i].start;
+        const uint64_t size = merged[i].end - merged[i].start;
+        *out += "W 0x2f20 " + hex64(i) + "\n";
+        *out += "W 0x2f24 " + hex64(base & 0xFFFFFFFFull) + "\n";
+        *out += "W 0x2f28 " + hex64(base >> 32) + "\n";
+        *out += "W 0x2f2c " + hex64(size) + "\n";
+        *out += "W 0x2f30 1\n";
+    }
+    const uint64_t ctl = 1ull | (protected_operation ? 2ull : 0ull);
+    *out += "W 0x2f04 " + hex64(ctl) + "\n";
+    return true;
+}
+
+std::string SimBackendImpl::protected_postlude() {
+    return "RG 0x2f0c\nRG 0x2f10\nRG 0x2f14\n";
+}
+
+bool SimBackendImpl::check_protected_faults(const std::string& log,
+                                            std::string* error) const {
+    const std::string needle = "reg[0x2f0c]=0x";
+    const size_t pos = log.rfind(needle);
+    if (pos == std::string::npos) {
+        if (error)
+            *error = "RTL ProtectedMemory fault count was not reported";
+        return false;
+    }
+    const uint64_t faults =
+        std::strtoull(log.c_str() + pos + needle.size(), nullptr, 16);
+    if (faults == 0) return true;
+    uint64_t last = 0, addr = 0;
+    const std::string last_needle = "reg[0x2f10]=0x";
+    if (const size_t lp = log.rfind(last_needle);
+        lp != std::string::npos)
+        last = std::strtoull(log.c_str() + lp + last_needle.size(), nullptr,
+                             16);
+    const std::string addr_needle = "reg[0x2f14]=0x";
+    if (const size_t ap = log.rfind(addr_needle);
+        ap != std::string::npos)
+        addr = std::strtoull(log.c_str() + ap + addr_needle.size(), nullptr,
+                             16);
+    if (error)
+        *error = "RTL ProtectedMemory access violation: faults=" +
+                 std::to_string(faults) + " last_fault=" + hex64(last) +
+                 " fault_addr_lo=" + hex64(addr);
+    return false;
 }
 
 bool SimBackendImpl::map_address(const Relocated& rel, uint64_t addr,
@@ -1109,6 +1229,11 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     std::memcpy(rel.image.data() + kCodeBase, kernel.code.data(),
                 static_cast<size_t>(code_bytes));
 
+    std::string prot_pre;
+    bool prot_active = false;
+    if (!protected_prelude(rel, kernel.protected_operation, &prot_pre,
+                           &prot_active, &err))
+        return failure(FaultCode::ProtectedMemory, err);
     std::string stats_pre, stats_post;
     if (kernel.pipeline_stats_addr != 0 && kernel.pipeline_stats_mask != 0) {
         uint64_t simg = 0;
@@ -1133,7 +1258,7 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
                      "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
                      hex64(kPsMask) + " 0\n";
     }
-    std::string script = stats_pre;
+    std::string script = prot_pre + stats_pre;
     if (grid[1] == 1 && grid[2] == 1 && block[1] == 1 && block[2] == 1) {
         script += "L " + hex64(kCodeBase) + " " +
                   std::to_string(grid[0]) + " " +
@@ -1148,6 +1273,7 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
                   " " + std::to_string(kernel.entry_pc) + "\n";
     }
     script += stats_post;
+    if (prot_active) script += protected_postlude();
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
@@ -1189,6 +1315,11 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
                 return failure(diag_code, diag_err);
         }
         return failure(run_code, err);
+    }
+    if (prot_active) {
+        std::string perr;
+        if (!check_protected_faults(log, &perr))
+            return failure(FaultCode::ProtectedMemory, perr);
     }
 
     uint64_t cycles = 0;
@@ -1488,6 +1619,11 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     const uint64_t exit_word = aisa::make_exit().encode();
     std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
 
+    std::string prot_pre;
+    bool prot_active = false;
+    if (!protected_prelude(rel, job.protected_operation, &prot_pre,
+                           &prot_active, &err))
+        return failure(FaultCode::ProtectedMemory, err);
     std::string rstats_pre, rstats_post;
     if (job.pipeline_stats_addr != 0 && job.pipeline_stats_mask != 0) {
         uint64_t simg = 0;
@@ -1508,8 +1644,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                       "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
                       hex64(kPsMask) + " 0\n";
     }
-    std::string script = rstats_pre + "L " + hex64(kCodeBase) + " 1 1 " +
-                         hex64(kConstBase) + " 0\n";
+    std::string script = prot_pre + rstats_pre + "L " + hex64(kCodeBase) +
+                         " 1 1 " + hex64(kConstBase) + " 0\n";
     if (job.assemble) {
         script += "A " + hex64(vb) + " " + std::to_string(job.vertex_count) +
                   " " + std::to_string(job.in_stride) + " " + hex64(tri) + " " +
@@ -1610,10 +1746,16 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   "\n";
     }
     script += rstats_post;
+    if (prot_active) script += protected_postlude();
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
         return failure(run_code, err);
+    if (prot_active) {
+        std::string perr;
+        if (!check_protected_faults(log, &perr))
+            return failure(FaultCode::ProtectedMemory, perr);
+    }
 
     if (job.assemble) {
         if (!memory.read(job.triangle_count_addr, &assembled, 4, &err))
@@ -1712,6 +1854,11 @@ DispatchResult SimBackendImpl::shade(const ShadeJob& job, Memory& memory) {
         return failure(FaultCode::PageFault, "fragment output staging: " + err);
     }
 
+    std::string prot_pre;
+    bool prot_active = false;
+    if (!protected_prelude(rel, job.protected_operation, &prot_pre,
+                           &prot_active, &err))
+        return failure(FaultCode::ProtectedMemory, err);
     std::string stats_pre, stats_post;
     if (job.fragment.pipeline_stats_addr != 0 &&
         job.fragment.pipeline_stats_mask != 0) {
@@ -1735,14 +1882,21 @@ DispatchResult SimBackendImpl::shade(const ShadeJob& job, Memory& memory) {
                      "W 0x1300 3\nC 5\nX 0x1304 2 0\n" + "W " +
                      hex64(kPsMask) + " 0\n";
     }
-    const std::string script =
-        stats_pre + "L " + hex64(kCodeBase) + " " + std::to_string(grid) + " " +
-        std::to_string(job.block) + " " + hex64(kConstBase) + " " +
-        std::to_string(job.fragment.entry_pc) + "\n" + stats_post;
+    std::string script =
+        prot_pre + stats_pre + "L " + hex64(kCodeBase) + " " +
+        std::to_string(grid) + " " + std::to_string(job.block) + " " +
+        hex64(kConstBase) + " " + std::to_string(job.fragment.entry_pc) +
+        "\n" + stats_post;
+    if (prot_active) script += protected_postlude();
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
         return failure(run_code, err);
+    if (prot_active) {
+        std::string perr;
+        if (!check_protected_faults(log, &perr))
+            return failure(FaultCode::ProtectedMemory, perr);
+    }
 
     uint64_t cycles = 0;
     (void)find_u64_after(log, "kernel done in ", &cycles);
@@ -1914,9 +2068,14 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     const uint64_t exit_word = aisa::make_exit().encode();
     std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
 
-    const std::string script =
-        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
-        "O " + hex64(frag_img) + " " + hex64(color_img) + " " +
+    std::string prot_pre;
+    bool prot_active = false;
+    if (!protected_prelude(rel, job.protected_operation, &prot_pre,
+                           &prot_active, &err))
+        return failure(FaultCode::ProtectedMemory, err);
+    std::string script =
+        prot_pre + "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) +
+        " 0\n" + "O " + hex64(frag_img) + " " + hex64(color_img) + " " +
         hex64(depth_img) + " " + hex64(count_img) + " " +
         std::to_string(job.width) + " " + std::to_string(job.height) + " " +
         (job.depth_enable ? "1" : "0") + " " + (job.depth_write ? "1" : "0") +
@@ -1993,10 +2152,16 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.blend_ext3) + " " +
         ((job.blend_ext0 | job.blend_ext1 | job.blend_ext2 |
           job.blend_ext3) ? "1" : "0") + "\n";
+    if (prot_active) script += protected_postlude();
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
         return failure(run_code, err);
+    if (prot_active) {
+        std::string perr;
+        if (!check_protected_faults(log, &perr))
+            return failure(FaultCode::ProtectedMemory, perr);
+    }
 
     uint64_t cycles = 0, passed = 0, total = 0;
     (void)find_u64_after(log, "rop done in ", &cycles);

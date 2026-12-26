@@ -31,8 +31,12 @@ public:
     Memory& operator=(const Memory&) = delete;
 
     // Allocates zeroed memory with the requested alignment (>= 16) and returns
-    // its device virtual address, or 0 with *error set.
-    uint64_t allocate(size_t bytes, size_t alignment, std::string* error);
+    // its device virtual address, or 0 with *error set. `protected_memory`
+    // marks the allocation as protected device memory (used by the host and
+    // RTL hardware protection checks); `internal` marks implementation-private
+    // staging/scratch allocations that are not application resources.
+    uint64_t allocate(size_t bytes, size_t alignment, std::string* error,
+                      bool protected_memory = false, bool internal = false);
     // Allocates a zeroed shared backing object (Linux memfd, mmap MAP_SHARED).
     // The returned allocation can be exported with export_fd() and imported
     // by another Aurora device/process through the same file descriptor.
@@ -80,13 +84,31 @@ public:
         // (memfd/regular file). Regions with the same key alias the same
         // payload and are placed at one common address by the simulator.
         uint64_t alias_key = 0;
+        bool protected_memory = false;
+        bool internal = false;
     };
     std::vector<RegionInfo> regions() const;
+
+    // Marks an existing allocation as protected device memory or as internal
+    // implementation staging. Marking is by allocation base address.
+    void mark_protected(uint64_t base, bool protected_memory);
+    void mark_internal(uint64_t base, bool internal);
+
+    // Checks the bounded protected-memory access contract for a device
+    // operation over [addr, addr + bytes): an unprotected operation may not
+    // access protected memory, and a protected operation may not write
+    // unprotected application memory (internal staging is treated as
+    // protected). Returns false with *error set on violation.
+    bool check_protected_access(uint64_t addr, size_t bytes, bool write,
+                                bool protected_operation,
+                                std::string* error) const;
 
 private:
     struct Region {
         size_t size;
         size_t offset;  // offset into its backing block
+        bool protected_memory = false;
+        bool internal = false;
     };
     struct Block {
         void* ptr = nullptr;
@@ -146,7 +168,11 @@ struct Kernel {
     uint64_t pipeline_stats_addr = 0;
     uint32_t pipeline_stats_mask = 0;
     uint32_t pipeline_stats_kind = 0;
+    // Vulkan 1.1 protectedMemory: execute as a protected queue operation.
+    // Hardware/RefBackend memory checks enforce the protected access rules.
+    bool protected_operation = false;
 };
+
 
 // Layout of the Aurora Vulkan constant bank.  The SPIR-V compiler emits LDC
 // instructions against these offsets; the ICD fills the bank at dispatch time.
@@ -1218,6 +1244,7 @@ enum class FaultCode : uint32_t {
     BarrierDeadlock = 5,
     Trap = 6,
     WatchdogTimeout = 7,
+    ProtectedMemory = 8,
 };
 
 const char* fault_name(FaultCode code);
@@ -1466,6 +1493,7 @@ struct RasterJob {
     // hardware counter flush (0 disables).
     uint64_t pipeline_stats_addr = 0;
     uint32_t pipeline_stats_mask = 0;
+    bool protected_operation = false;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid
@@ -1481,6 +1509,7 @@ struct ShadeJob {
     uint32_t out_stride = 0;
     uint32_t invocations = 0;     // padded to a whole number of blocks
     uint32_t block = 32;
+    bool protected_operation = false;
 };
 
 // One RTL ROP job: depth test/write and the colour write mask over
@@ -1601,6 +1630,7 @@ struct RopJob {
     bool alpha_to_coverage = false;
     bool alpha_to_one = false;
     uint64_t resolve_stencil_base = 0;
+    bool protected_operation = false;
 };
 
 struct AuroraBackend {

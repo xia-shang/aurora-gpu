@@ -73,6 +73,20 @@ void icd_log(const char* level, const char* fmt, ...) {
 #define ICD_INFO(...) icd_log("info", __VA_ARGS__)
 
 constexpr uint32_t kMagic = 0x4155524Fu;  // "AURO"
+// Thread-local protected queue-operation flag latched while executing a
+// command from a protected command buffer. Backend jobs (compute/vertex/
+// fragment/raster/ROP) snapshot it into their protected_operation field so
+// both RefBackend and the RTL SimBackend/hardware path enforce the Vulkan 1.1
+// protected-memory access rules at the memory-operation boundary too.
+thread_local bool g_protected_operation = false;
+struct ProtectedOperationScope {
+    bool previous;
+    explicit ProtectedOperationScope(bool value)
+        : previous(g_protected_operation) {
+        g_protected_operation = value;
+    }
+    ~ProtectedOperationScope() { g_protected_operation = previous; }
+};
 constexpr uint32_t kMaxPushConstantBytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
 // Vulkan 1.3 inline uniform block limits.  Each block is copied into the
 // constant-bank inline table; the advertised per-set total (4 KiB) times the
@@ -1852,6 +1866,12 @@ struct VkDevice_T {
     bool maintenance1_available = false;
     bool maintenance2_available = false;
     std::vector<VkDescriptorUpdateTemplate_T*> descriptor_update_templates;
+    // Pipeline layouts are needed by descriptor/protected-memory validation
+    // at command execution time, but Vulkan lets applications destroy a
+    // VkPipelineLayout once pipeline creation is complete.  Retain the
+    // storage (with live-object accounting already retired) until device
+    // destruction so pipelines never dereference freed layout storage.
+    std::vector<VkPipelineLayout_T*> retired_pipeline_layouts;
     // Live descriptor layouts/sets on this device, used by the template
     // entry points to reject stale/destroyed handles before dereferencing.
     // Descriptor object create/destroy entry points are externally
@@ -6671,7 +6691,7 @@ bool ensure_robust_scratch(VkDevice_T* device, std::string* error) {
         std::string err;
         device->robust_load_addr =
             device->memory.allocate(aurora::abi::ROBUST_NULL_SCRATCH_BYTES, 64,
-                                    &err);
+                                    &err, false, true);
         if (!device->robust_load_addr) {
             *error = "robust buffer scratch allocation failed: " + err;
             return false;
@@ -6681,7 +6701,7 @@ bool ensure_robust_scratch(VkDevice_T* device, std::string* error) {
         std::string err;
         device->robust_store_addr =
             device->memory.allocate(aurora::abi::ROBUST_NULL_SCRATCH_BYTES, 64,
-                                    &err);
+                                    &err, false, true);
         if (!device->robust_store_addr) {
             *error = "robust buffer scratch allocation failed: " + err;
             return false;
@@ -6693,7 +6713,7 @@ bool ensure_robust_scratch(VkDevice_T* device, std::string* error) {
 uint64_t ensure_zero_texel(VkDevice_T* device, std::string* error) {
     if (device->zero_texel_addr) return device->zero_texel_addr;
     std::string err;
-    const uint64_t base = device->memory.allocate(4096, 64, &err);
+    const uint64_t base = device->memory.allocate(4096, 64, &err, false, true);
     if (!base) {
         *error = "null sampled-image descriptor allocation failed: " + err;
         return 0;
@@ -8359,6 +8379,7 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
     }
     VkPipeline_T* p = cmd.pipeline;
     aurora::Kernel kernel = p->kernel;
+    kernel.protected_operation = g_protected_operation;
     kernel.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
     auto put_u32 = [&](uint32_t off, uint32_t v) {
         std::memcpy(kernel.constants.data() + off, &v, 4);
@@ -8827,7 +8848,7 @@ struct ScratchAllocation {
     bool alloc(aurora::Memory* m, size_t bytes, std::string* error,
                size_t alignment = 16) {
         memory = m;
-        base = m->allocate(bytes, alignment, error);
+        base = m->allocate(bytes, alignment, error, false, true);
         return base != 0;
     }
 };
@@ -9449,6 +9470,7 @@ VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
     job.resolve_stencil_mode = stencil_mode;
     job.resolve_depth_base = depth_out.base;
     job.resolve_stencil_base = stencil_out.base;
+    job.protected_operation = g_protected_operation;
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -9546,6 +9568,7 @@ VkResult execute_rtl_resolve_color_job(
         job.resolve_base3 = resolves[3]->device_address;
     }
     job.resolve_enable = true;
+    job.protected_operation = g_protected_operation;
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -9648,6 +9671,7 @@ VkResult execute_rtl_resolve_color_regions(
     }
     job.fragment_base = frag_alloc.base;
     job.count_addr = frag_alloc.base + 128;
+    job.protected_operation = g_protected_operation;
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -10455,6 +10479,7 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 uint32_t draw_index = 0) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
+    kernel.protected_operation = g_protected_operation;
     kernel.pipeline_stats_addr = stats_addr;
     kernel.pipeline_stats_mask = stats_mask;
     kernel.pipeline_stats_kind = stats_kind;
@@ -10917,6 +10942,7 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
         job.clear_color0 = w0;
         job.clear_color1 = w1;
     }
+    job.protected_operation = g_protected_operation;
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -10978,6 +11004,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         // top stencil byte for D24S8 when clear_stencil is set).
         job.depth_base = image->device_address + layer_offset;
         job.clear_depth = depth24_from_float(value);
+        job.protected_operation = g_protected_operation;
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
@@ -10992,6 +11019,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         // by the ROP's format-3 16-bit clear pattern.
         job.depth_base = image->device_address + layer_offset;
         job.clear_depth = depth16_from_float(value) & 0xFFFFu;
+        job.protected_operation = g_protected_operation;
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
@@ -11006,6 +11034,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         job.stencil_base = image->device_address + layer_offset;
         job.depth_base = 0;
         job.clear_mask = 4;
+        job.protected_operation = g_protected_operation;
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
@@ -11029,6 +11058,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         }
         job.depth_base = scratch.base;
         job.clear_depth = depth24_from_float(value);
+        job.protected_operation = g_protected_operation;
         const aurora::DispatchResult result =
             device->backend->rop(job, device->memory);
         if (!result.ok) {
@@ -11087,6 +11117,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
     job.depth_base = depth_scratch.base;
     job.stencil_base = stencil_scratch.base;
     job.clear_depth = depth32_from_float(value);
+    job.protected_operation = g_protected_operation;
     const aurora::DispatchResult result =
         device->backend->rop(job, device->memory);
     if (!result.ok) {
@@ -12702,6 +12733,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "fragment output record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    rj.protected_operation = g_protected_operation;
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -13024,6 +13056,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "aurora-gfx-rtl: Hi-Z deferred for non-monotone "
                          "depth compare %u; using the exact per-fragment/"
                          "per-sample early-Z test\n", depth_func);
+        ez.protected_operation = g_protected_operation;
         const aurora::DispatchResult ez_result =
             device->backend->rop(ez, device->memory);
         if (!ez_result.ok) {
@@ -13205,6 +13238,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             pre.stencil_zfail = static_cast<uint32_t>(st.depthFailOp);
             pre.stencil_zpass = static_cast<uint32_t>(st.passOp);
         }
+        pre.protected_operation = g_protected_operation;
         const aurora::DispatchResult pre_result =
             device->backend->rop(pre, device->memory);
         if (!pre_result.ok) {
@@ -13633,6 +13667,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     sj.fragment.pipeline_stats_addr = stats_addr;
     sj.fragment.pipeline_stats_mask = stats_mask;
     sj.fragment.pipeline_stats_kind = 3;  // fragment
+    sj.protected_operation = g_protected_operation;
     const aurora::DispatchResult shade_result =
         device->backend->shade(sj, device->memory);
     if (!shade_result.ok) {
@@ -13942,6 +13977,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         rj2.resolve_base3 = resolve_bases[3];
         rj2.resolve_enable = true;
     }
+    rj2.protected_operation = g_protected_operation;
     const aurora::DispatchResult rop_result =
         device->backend->rop(rj2, device->memory);
     if (!rop_result.ok) {
@@ -17044,6 +17080,17 @@ bool validate_cmd_protection(const VkCommandBuffer_T* cb, const Cmd& c,
                     return false;
             return check_cmd_attachments(c, "vkCmdClearAttachments");
         }
+        case Cmd::Kind::ClearAttachments: {
+            if (c.has_fb_views) {
+                if (!check_views(c.fb_views, "vkCmdClearAttachments render pass"))
+                    return false;
+            } else if (c.framebuffer) {
+                if (!check_views(framebuffer_view_set(c.framebuffer),
+                                 "vkCmdClearAttachments render pass"))
+                    return false;
+            }
+            return check_cmd_attachments(c, "vkCmdClearAttachments");
+        }
         case Cmd::Kind::CopyImageToBuffer:
             return check_img(c.image, false, "vkCmdCopyImageToBuffer source") &&
                    check_buf(c.image_buffer, true,
@@ -17855,6 +17902,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
+        ProtectedOperationScope protected_scope(cb->protected_cmdbuf);
         switch (c.kind) {
             case Cmd::Kind::Barrier:
                 // Apply deferred layout transitions at their command-stream
@@ -21910,6 +21958,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     std::vector<VkDeviceQueueCreateFlags> requested_queue_flags;
     requested_queue_flags.reserve(2);
     bool queue_protected_requested = false;
+    bool queue_create_unprotected_seen = false;
+    bool queue_create_protected_seen = false;
     for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
         const VkDeviceQueueCreateInfo& q = pCreateInfo->pQueueCreateInfos[i];
         if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO) {
@@ -21935,6 +21985,21 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             ICD_ERROR("vkCreateDevice: queue create info %u requests zero "
                       "queues", i);
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        {
+            const bool ci_protected =
+                (q.flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) != 0;
+            bool& seen = ci_protected ? queue_create_protected_seen
+                                      : queue_create_unprotected_seen;
+            if (seen) {
+                ICD_ERROR("vkCreateDevice: queueFamilyIndex 0 appears more "
+                          "than once in pQueueCreateInfos with the same "
+                          "protection flags (VUID-VkDeviceCreateInfo-"
+                          "queueFamilyIndex-02802 allows at most one "
+                          "protected and one unprotected entry)");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            seen = true;
         }
         if (q.queueCount >
             g_physical.queue_family.queueCount - requested_queue_flags.size()) {
@@ -23367,6 +23432,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     return VK_SUCCESS;
 }
 
+void release_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout);
+
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
@@ -23395,6 +23462,13 @@ vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
         }
         d->descriptor_update_templates.clear();
     }
+    for (VkPipelineLayout_T* l : d->retired_pipeline_layouts) {
+        for (VkDescriptorSetLayout_T* sl : l->set_layouts)
+            release_descriptor_set_layout_ref(sl);
+        l->set_layouts.clear();
+        delete l;
+    }
+    d->retired_pipeline_layouts.clear();
     free_obj(d);
 }
 
@@ -24855,6 +24929,12 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                 }
                 const auto* e =
                     reinterpret_cast<const VkExportMemoryAllocateInfo*>(s);
+                if (protected_alloc && e->handleTypes != 0) {
+                    ICD_ERROR("vkAllocateMemory: protected device memory "
+                              "cannot be exported through external memory "
+                              "(it must never be visible to the host)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 if (e->handleTypes != 0 &&
                     !external_handle_flags_supported(e->handleTypes)) {
                     ICD_ERROR("vkAllocateMemory: unsupported export handle "
@@ -24880,6 +24960,12 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                 const auto* im =
                     reinterpret_cast<const VkImportMemoryFdInfoKHR*>(s);
                 import_struct_seen = true;
+                if (protected_alloc && im->handleType != 0) {
+                    ICD_ERROR("vkAllocateMemory: protected device memory "
+                              "cannot be imported through external memory "
+                              "(it must never be visible to the host)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
                 if (im->handleType != 0) {
                     if (!external_handle_type_supported(im->handleType)) {
                         ICD_ERROR("vkAllocateMemory: unsupported import "
@@ -24983,13 +25069,6 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                 }
-                if (protected_alloc &&
-                    (fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
-                    ICD_ERROR("vkAllocateMemory: protected memory allocations "
-                              "cannot use VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT on "
-                              "the single-device subset");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
                 has_allocate_flags = true;
                 break;
             }
@@ -25065,7 +25144,8 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
         }
     } else {
         base = d->memory.allocate(
-            static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err);
+            static_cast<size_t>(pAllocateInfo->allocationSize), 4096, &err,
+            protected_alloc, false);
         if (!base) {
             ICD_ERROR("vkAllocateMemory: %s", err.c_str());
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -25221,6 +25301,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetMemoryFdKHR(
     if (!m || !is_obj(&m->h, ObjType::DeviceMemory) || m->device != d) {
         ICD_ERROR("vkGetMemoryFdKHR: invalid device memory handle");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    }
+    if (m->protected_memory) {
+        ICD_ERROR("vkGetMemoryFdKHR: protected device memory cannot be "
+                  "exported (it must never be visible to the host)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!external_handle_type_supported(pGetFdInfo->handleType)) {
         ICD_ERROR("vkGetMemoryFdKHR: unsupported handle type 0x%x (only "
@@ -31855,10 +31940,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
                   "device");
         return;
     }
-    for (VkDescriptorSetLayout_T* sl : l->set_layouts)
-        release_descriptor_set_layout_ref(sl);
-    l->set_layouts.clear();
-    free_obj(l);
+    // Pipelines keep raw pipeline-layout pointers for runtime descriptor and
+    // protected-memory validation; retire the object until device teardown
+    // while preserving its descriptor-set-layout keep-alive references.
+    l->h.magic = 0;
+    --g_live_objects;
+    dev->retired_pipeline_layouts.push_back(l);
 }
 
 namespace {
@@ -37928,6 +38015,7 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
         c.image_copy_regions = regions;
         c.copy_src_layout = src_layout;
         c.copy_dst_layout = dst_layout;
+        if (!validate_protected_record(cb, c, what)) return false;
         cb->cmds.push_back(std::move(c));
         return true;
     }
@@ -43988,7 +44076,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
     }
     std::string err;
     const uint64_t base = d->memory.allocate(static_cast<size_t>(bytes), 16,
-                                             &err);
+                                             &err, false, true);
     if (!base) {
         ICD_ERROR("vkCreateQueryPool: %s", err.c_str());
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -45960,6 +46048,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         c.fb_views = commandBuffer->active_fb_views;
         c.has_fb_views = commandBuffer->active_fb_views_valid;
     }
+    if (!validate_protected_record(commandBuffer, c,
+                                   "vkCmdClearAttachments"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
