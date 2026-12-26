@@ -1167,12 +1167,17 @@ bool test_query_consistency_breadth(Ctx& ctx) {
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
         auto create_with = [&](VkPhysicalDeviceFeatures2* f2,
-                               VkDevice* out) {
+                               VkDevice* out, bool enable_imageless_ext) {
             VkDeviceCreateInfo dci{};
             dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
             dci.queueCreateInfoCount = 1;
             dci.pQueueCreateInfos = &qci;
             dci.pNext = f2;
+            const char* ext_name = "VK_KHR_imageless_framebuffer";
+            if (enable_imageless_ext) {
+                dci.enabledExtensionCount = 1;
+                dci.ppEnabledExtensionNames = &ext_name;
+            }
             return vkCreateDevice(ctx.phys, &dci, nullptr, out);
         };
         // Vulkan 1.1 promoted extension structs (all unsupported bits false).
@@ -1208,7 +1213,8 @@ bool test_query_consistency_breadth(Ctx& ctx) {
             f2.pNext = &b16;
             vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
             VkDevice d = VK_NULL_HANDLE;
-            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+            EXPECT(create_with(&f2, &d, false) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
                    "promoted Vulkan 1.1 feature chain accepted");
             if (d) vkDestroyDevice(d, nullptr);
         }
@@ -1273,7 +1279,8 @@ bool test_query_consistency_breadth(Ctx& ctx) {
             f2.pNext = &b8;
             vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
             VkDevice d = VK_NULL_HANDLE;
-            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+            EXPECT(create_with(&f2, &d, true) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
                    "promoted Vulkan 1.2 feature chain accepted");
             if (d) vkDestroyDevice(d, nullptr);
         }
@@ -1339,7 +1346,8 @@ bool test_query_consistency_breadth(Ctx& ctx) {
             f2.pNext = &term;
             vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
             VkDevice d = VK_NULL_HANDLE;
-            EXPECT(create_with(&f2, &d) == VK_SUCCESS && d != VK_NULL_HANDLE,
+            EXPECT(create_with(&f2, &d, false) == VK_SUCCESS &&
+                       d != VK_NULL_HANDLE,
                    "promoted Vulkan 1.3 feature chain accepted");
             if (d) vkDestroyDevice(d, nullptr);
         }

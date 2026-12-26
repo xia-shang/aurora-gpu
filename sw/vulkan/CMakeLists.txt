@@ -2021,6 +2021,21 @@ add_dependencies(test_descriptor_update_template shader_conformance_update
   shader_storage_image shader_integer_sample_u shader_texel_buffer_uniform)
 add_test(NAME descriptor_update_template_host
   COMMAND test_descriptor_update_template)
+# VK_KHR_imageless_framebuffer / core 1.2 imagelessFramebuffer host contract,
+# create/begin validation matrix and positive rendering across reuse, secondaries,
+# MRT, depth/stencil, 4x/8x MSAA resolve, render area and dynamic rendering.
+add_executable(test_imageless_framebuffer
+  tests/test_imageless_framebuffer.cpp)
+target_include_directories(test_imageless_framebuffer PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_imageless_framebuffer PRIVATE vulkan_aurora)
+target_compile_definitions(test_imageless_framebuffer PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_imageless_framebuffer shader_triangle_vert
+  shader_triangle_frag shader_depth_tri_vert shader_depth_tri_frag
+  shader_mrt_frag)
+add_test(NAME imageless_framebuffer_host
+  COMMAND test_imageless_framebuffer)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
@@ -2734,6 +2749,20 @@ add_test(NAME descriptor_update_template_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/descriptor_update_template_rtl")
 set_tests_properties(descriptor_update_template_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# VK_KHR_imageless_framebuffer RefBackend-vs-RTL differential: same imageless
+# framebuffer reused with two view sets, secondaries, MRT, depth/stencil,
+# 4x/8x MSAA resolve, render area, dynamic rendering; byte-exact dumps and
+# real RTL draw/raster/shade/ROP evidence.
+add_test(NAME imageless_framebuffer_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_imageless_framebuffer_rtl.py"
+          "$<TARGET_FILE:test_imageless_framebuffer>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/imageless_framebuffer_rtl")
+set_tests_properties(imageless_framebuffer_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

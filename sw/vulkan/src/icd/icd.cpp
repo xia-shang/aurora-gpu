@@ -381,6 +381,32 @@ struct VkRenderPass_T {
     uint32_t stencil_resolve_mode = 0;  // ROP encoding 0..4 (2 unsupported)
 };
 
+// Stored copy of one VkFramebufferAttachmentImageInfo for an imageless
+// framebuffer.  The ICD's bounded image model supports a single view format
+// (the image format) per attachment, so the view-format list is retained for
+// validation but no mutable-format images are created.
+struct AttachmentImageInfo {
+    VkImageCreateFlags flags = 0;
+    VkImageUsageFlags usage = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t layer_count = 0;
+    std::vector<VkFormat> view_formats;
+};
+
+// Resolved render-pass attachment views.  Ordinary framebuffers derive this
+// set at creation time; an imageless framebuffer resolves it from
+// VkRenderPassAttachmentBeginInfo at vkCmdBeginRenderPass(2) and snapshots it
+// on every command of that pass instance.
+struct FramebufferViewSet {
+    std::vector<VkImageView_T*> color_views;
+    VkImageView_T* color_view = nullptr;  // alias of color_views[0]
+    VkImageView_T* depth_view = nullptr;
+    std::vector<VkImageView_T*> resolve_views;
+    VkImageView_T* resolve_view = nullptr;  // alias of resolve_views[0]
+    VkImageView_T* ds_resolve_view = nullptr;
+};
+
 struct VkFramebuffer_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -391,9 +417,23 @@ struct VkFramebuffer_T {
     std::vector<VkImageView_T*> resolve_views;
     VkImageView_T* resolve_view = nullptr;  // alias of resolve_views[0]
     VkImageView_T* ds_resolve_view = nullptr;  // optional depth/stencil resolve
+    bool imageless = false;
+    std::vector<AttachmentImageInfo> attachment_infos;
     uint32_t width = 0;
     uint32_t height = 0;
 };
+
+inline FramebufferViewSet framebuffer_view_set(const VkFramebuffer_T* fb) {
+    FramebufferViewSet v;
+    if (!fb) return v;
+    v.color_views = fb->color_views;
+    v.color_view = fb->color_view;
+    v.depth_view = fb->depth_view;
+    v.resolve_views = fb->resolve_views;
+    v.resolve_view = fb->resolve_view;
+    v.ds_resolve_view = fb->ds_resolve_view;
+    return v;
+}
 
 struct VkSampler_T {
     ObjHeader h;
@@ -913,6 +953,12 @@ struct Cmd {
     // Render pass / dynamic rendering / draw.
     VkRenderPass_T* render_pass = nullptr;
     VkFramebuffer_T* framebuffer = nullptr;
+    // Resolved render-pass attachment views for this command.  Ordinary
+    // framebuffers mirror their immutable view set; imageless framebuffers
+    // snapshot the views supplied by VkRenderPassAttachmentBeginInfo so the
+    // same framebuffer can be reused with different views.
+    FramebufferViewSet fb_views;
+    bool has_fb_views = false;
     // Dynamic rendering (VkRenderingInfo): the attachments replace the
     // render-pass/framebuffer pair and are validated against the same backend
     // subset.  has_depth also covers a pipeline-created depth attachment.
@@ -1119,6 +1165,11 @@ struct VkCommandBuffer_T {
     VkRect2D active_render_area{};
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
+    // Resolved attachment views for the active render-pass instance.  For
+    // imageless framebuffers these come from VkRenderPassAttachmentBeginInfo
+    // and are snapshotted onto every recorded command in the pass.
+    FramebufferViewSet active_fb_views;
+    bool active_fb_views_valid = false;
     uint32_t active_subpass = 0;
     bool active_render_pass_drew = false;
     bool active_secondary_contents = false;
@@ -1489,6 +1540,10 @@ struct VkDevice_T {
     bool extended_dynamic_state = false;
     bool extended_dynamic_state2 = false;
     bool extended_dynamic_state2_logic_op = false;
+    // Core/VK_KHR_imageless_framebuffer feature.  Imageless framebuffer
+    // creation and vkCmdBeginRenderPass attachment-view resolution require the
+    // feature (and its VK_KHR_imageless_framebuffer extension) to be enabled.
+    bool imageless_framebuffer = false;
     // VK_EXT_provoking_vertex feature (provokingVertexLast).  Pipeline
     // VkPipelineRasterizationProvokingVertexStateCreateInfoEXT mode LAST and
     // dynamic vkCmdSetProvokingVertexModeEXT(LAST) require this feature;
@@ -3196,6 +3251,8 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
     {"VK_KHR_copy_commands2", 1},
+    // Imageless framebuffers (promoted to core Vulkan 1.2: imagelessFramebuffer).
+    {"VK_KHR_imageless_framebuffer", 1},
     // Batch-15 residual R4: bounded 8/16-bit subgroup extended result types
     // (wave32 compute only; 64-bit/clustered forms remain loud rejections).
     {"VK_KHR_shader_subgroup_extended_types", 1},
@@ -5780,12 +5837,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const uint32_t att =
                 sub.inputs[b.input_attachment_index].attachment;
             VkImageView_T* expect_view = nullptr;
-            if (cmd.framebuffer && att < cmd.framebuffer->color_views.size())
+            if (cmd.has_fb_views) {
+                if (att < cmd.fb_views.color_views.size())
+                    expect_view = cmd.fb_views.color_views[att];
+            } else if (cmd.framebuffer &&
+                       att < cmd.framebuffer->color_views.size()) {
                 expect_view = cmd.framebuffer->color_views[att];
-            if (expect_view &&
-                (att == 0 && !cmd.framebuffer->color_view &&
-                 !cmd.framebuffer->color_views.empty()))
-                expect_view = cmd.framebuffer->color_views[0];
+            }
             if (!expect_view) {
                 *error = "active framebuffer has no input attachment view for "
                          "attachment " + std::to_string(att);
@@ -9536,10 +9594,13 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
     const VkRenderSubpassDesc& sub = rp->subpasses[cmd.subpass];
     t->colors.clear();
     t->color_views.clear();
-    const std::vector<VkImageView_T*>& views =
-        fb->color_views.empty()
-            ? std::vector<VkImageView_T*>{fb->color_view}
-            : fb->color_views;
+    FramebufferViewSet fallback_views;
+    const FramebufferViewSet* resolved = &cmd.fb_views;
+    if (!cmd.has_fb_views) {
+        fallback_views = framebuffer_view_set(fb);
+        resolved = &fallback_views;
+    }
+    const std::vector<VkImageView_T*>& views = resolved->color_views;
     for (const VkAttachmentReference& ref : sub.colors) {
         if (ref.attachment >= views.size()) {
             *error = "vkCmdDraw: framebuffer has no attachment view for "
@@ -9569,9 +9630,10 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
     t->width = fb->width;
     t->height = fb->height;
     t->has_depth = sub.has_depth && rp->has_depth;
-    t->depth_view = fb->depth_view;
+    t->depth_view = resolved->depth_view;
     if (t->has_depth) {
-        t->depth = fb->depth_view ? fb->depth_view->image : nullptr;
+        t->depth = resolved->depth_view ? resolved->depth_view->image
+                                        : nullptr;
         if (!t->depth || !is_obj(&t->depth->h, ObjType::Image) ||
             !t->depth->bound) {
             *error = "vkCmdDraw: framebuffer has no bound depth attachment";
@@ -9609,6 +9671,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     RenderTarget target;
     if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
+    FramebufferViewSet resolve_fallback_views;
+    const FramebufferViewSet* cmd_fb_views = &cmd.fb_views;
+    if (!cmd.dynamic_rendering && !cmd.has_fb_views && cmd.framebuffer) {
+        resolve_fallback_views = framebuffer_view_set(cmd.framebuffer);
+        cmd_fb_views = &resolve_fallback_views;
+    }
     const uint32_t rtl_view_index = cmd.view_index;
     auto rtl_color_layer = [&](uint32_t t) -> uint32_t {
         return (t < target.color_views.size() && target.color_views[t]
@@ -11453,19 +11521,21 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const std::vector<VkImageView_T*>* resolve_views = nullptr;
     bool partial_resolve = false;
     if (msaa) {
-        if (!cmd.dynamic_rendering && cmd.framebuffer &&
-            cmd.framebuffer->render_pass &&
-            cmd.framebuffer->render_pass->has_resolve) {
-            resolve_views = &cmd.framebuffer->resolve_views;
-            const VkRenderPass_T* rp = cmd.framebuffer->render_pass;
-            const VkRenderSubpassDesc& last = rp->subpasses.back();
-            for (const VkAttachmentReference& rr : last.resolves)
-                if (rr.attachment == VK_ATTACHMENT_UNUSED) {
+        if (!cmd.dynamic_rendering && cmd.framebuffer) {
+            const VkRenderPass_T* rp =
+                cmd.render_pass ? cmd.render_pass
+                                : cmd.framebuffer->render_pass;
+            if (rp && rp->has_resolve) {
+                resolve_views = &cmd_fb_views->resolve_views;
+                const VkRenderSubpassDesc& last = rp->subpasses.back();
+                for (const VkAttachmentReference& rr : last.resolves)
+                    if (rr.attachment == VK_ATTACHMENT_UNUSED) {
+                        partial_resolve = true;
+                        break;
+                    }
+                if (last.resolves.size() != last.colors.size())
                     partial_resolve = true;
-                    break;
-                }
-            if (last.resolves.size() != last.colors.size())
-                partial_resolve = true;
+            }
         } else if (cmd.dynamic_rendering &&
                    !cmd.color_resolve_views.empty()) {
             resolve_views = &cmd.color_resolve_views;
@@ -13226,14 +13296,13 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
 // layer.  pending_* tracks the view bits whose layer still needs clearing and
 // is consumed only for views present in the subpass view mask.
 static VkResult clear_multiview_subpass_attachments(
-    VkDevice_T* device, VkRenderPass_T* rp, VkFramebuffer_T* fb,
-    uint32_t subpass_index, const std::vector<VkClearValue>& clear_values,
-    const VkRect2D& area, std::vector<uint32_t>& pending_color,
+    VkDevice_T* device, VkRenderPass_T* rp,
+    const FramebufferViewSet& views, uint32_t subpass_index,
+    const std::vector<VkClearValue>& clear_values, const VkRect2D& area,
+    std::vector<uint32_t>& pending_color,
     std::vector<uint32_t>& pending_depth, std::string* error) {
     const VkRenderSubpassDesc& sub = rp->subpasses[subpass_index];
-    const std::vector<VkImageView_T*>& fb_colors =
-        fb->color_views.empty() ? std::vector<VkImageView_T*>{fb->color_view}
-                                : fb->color_views;
+    const std::vector<VkImageView_T*>& fb_colors = views.color_views;
     const uint32_t color_count = static_cast<uint32_t>(rp->color_formats.size());
     for (const VkAttachmentReference& ref : sub.colors) {
         if (ref.attachment >= color_count ||
@@ -13267,11 +13336,11 @@ static VkResult clear_multiview_subpass_attachments(
         }
         pending_color[ref.attachment] &= ~sub.view_mask;
     }
-    if (sub.has_depth && !pending_depth.empty() && fb->depth_view &&
-        fb->depth_view->image) {
+    if (sub.has_depth && !pending_depth.empty() && views.depth_view &&
+        views.depth_view->image) {
         uint32_t bits = sub.view_mask & pending_depth[0];
         if (bits) {
-            VkImageView_T* view = fb->depth_view;
+            VkImageView_T* view = views.depth_view;
             VkImage_T* img = view->image;
             const bool clear_depth =
                 format_has_depth_aspect(img->info.format) &&
@@ -14031,6 +14100,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     bool cond_skip = false;
     VkRenderPass_T* exec_render_pass = nullptr;
     VkFramebuffer_T* exec_framebuffer = nullptr;
+    FramebufferViewSet exec_fb_views;
     uint32_t exec_subpass = 0;
     bool exec_render_pass_drew = false;
     bool exec_dynamic_rendering = false;
@@ -14932,8 +15002,6 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 VkRenderPass_T* rp = c.dynamic_rendering ? nullptr
                                                          : exec_render_pass;
-                VkFramebuffer_T* fb = c.dynamic_rendering ? nullptr
-                                                          : exec_framebuffer;
                 uint32_t view_mask = 0;
                 const VkRenderSubpassDesc* sub = nullptr;
                 if (c.dynamic_rendering) {
@@ -14947,10 +15015,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     view_mask = sub->view_mask;
                 }
                 const std::vector<VkImageView_T*>& fb_colors =
-                    fb ? (fb->color_views.empty()
-                              ? std::vector<VkImageView_T*>{fb->color_view}
-                              : fb->color_views)
-                       : c.color_views;
+                    c.dynamic_rendering ? c.color_views
+                                        : c.fb_views.color_views;
                 for (const ClearAttachmentRecord& rec : c.clear_attachments) {
                     const VkClearAttachment& a = rec.attachment;
                     const bool color_aspect =
@@ -14991,7 +15057,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         target = c.dynamic_rendering
                                      ? (c.depth_view ? c.depth_view
                                                      : c.stencil_view)
-                                     : (fb ? fb->depth_view : nullptr);
+                                     : c.fb_views.depth_view;
                         if (!target || !target->image ||
                             !is_depth_image_format(
                                 target->image->info.format)) {
@@ -15097,11 +15163,15 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         break;
                     }
                 }
+                FramebufferViewSet rp_view_fallback;
+                const FramebufferViewSet* rp_views = &c.fb_views;
+                if (!c.has_fb_views) {
+                    rp_view_fallback =
+                        framebuffer_view_set(c.framebuffer);
+                    rp_views = &rp_view_fallback;
+                }
                 const std::vector<VkImageView_T*>& fb_colors =
-                    c.framebuffer->color_views.empty()
-                        ? std::vector<VkImageView_T*>{
-                              c.framebuffer->color_view}
-                        : c.framebuffer->color_views;
+                    rp_views->color_views;
                 const uint32_t color_count = static_cast<uint32_t>(
                     c.render_pass->color_formats.size());
                 const bool rp_multiview = c.render_pass->multiview;
@@ -15157,9 +15227,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     img->layout = c.render_pass->color_initial_layouts[i];
                 }
                 if (c.render_pass->has_resolve &&
-                    c.framebuffer->resolve_views.size() == color_count) {
+                    rp_views->resolve_views.size() == color_count) {
                     for (uint32_t i = 0; i < color_count; ++i) {
-                        VkImageView_T* rv = c.framebuffer->resolve_views[i];
+                        VkImageView_T* rv = rp_views->resolve_views[i];
                         if (rv && rv->image &&
                             i < c.render_pass->resolve_initial_layouts.size())
                             rv->image->layout =
@@ -15167,15 +15237,15 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     }
                 }
                 if (c.render_pass->has_ds_resolve &&
-                    c.framebuffer->ds_resolve_view &&
-                    c.framebuffer->ds_resolve_view->image) {
-                    c.framebuffer->ds_resolve_view->image->layout =
+                    rp_views->ds_resolve_view &&
+                    rp_views->ds_resolve_view->image) {
+                    rp_views->ds_resolve_view->image->layout =
                         c.render_pass->ds_resolve_initial_layout;
                 }
                 if (c.render_pass->has_depth) {
                     VkImage_T* depth_img =
-                        c.framebuffer->depth_view
-                            ? c.framebuffer->depth_view->image
+                        rp_views->depth_view
+                            ? rp_views->depth_view->image
                             : nullptr;
                     if (!depth_img || !is_obj(&depth_img->h, ObjType::Image) ||
                         !depth_img->bound) {
@@ -15214,7 +15284,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 if (rp_multiview) {
                     VkResult cr = clear_multiview_subpass_attachments(
-                        device, c.render_pass, c.framebuffer, 0,
+                        device, c.render_pass, *rp_views, 0,
                         exec_clear_values, c.render_area,
                         exec_pending_color_clear, exec_pending_depth_clear,
                         error);
@@ -15222,6 +15292,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 exec_render_pass = c.render_pass;
                 exec_framebuffer = c.framebuffer;
+                exec_fb_views = *rp_views;
                 exec_subpass = 0;
                 exec_render_pass_drew = false;
                 exec_render_area = c.render_area;
@@ -15247,10 +15318,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 const uint64_t start = gpu_start();
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 const std::vector<VkImageView_T*>& fb_colors =
-                    exec_framebuffer->color_views.empty()
-                        ? std::vector<VkImageView_T*>{
-                              exec_framebuffer->color_view}
-                        : exec_framebuffer->color_views;
+                    exec_fb_views.color_views;
                 const VkRenderSubpassDesc& next =
                     exec_render_pass->subpasses[c.next_subpass];
                 for (const VkAttachmentReference& ref : next.inputs) {
@@ -15266,7 +15334,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 exec_subpass = c.next_subpass;
                 if (exec_render_pass->multiview) {
                     VkResult cr = clear_multiview_subpass_attachments(
-                        device, exec_render_pass, exec_framebuffer,
+                        device, exec_render_pass, exec_fb_views,
                         exec_subpass, exec_clear_values, exec_render_area,
                         exec_pending_color_clear, exec_pending_depth_clear,
                         error);
@@ -15278,13 +15346,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::EndRenderPass: {
+                FramebufferViewSet end_view_fallback;
+                const FramebufferViewSet* end_views = &c.fb_views;
+                if (!c.has_fb_views) {
+                    if (c.framebuffer)
+                        end_view_fallback =
+                            framebuffer_view_set(c.framebuffer);
+                    end_views = &end_view_fallback;
+                }
                 if (c.framebuffer && c.render_pass &&
                     c.render_pass->has_resolve) {
                     const std::vector<VkImageView_T*>& fb_colors =
-                        c.framebuffer->color_views.empty()
-                            ? std::vector<VkImageView_T*>{
-                                  c.framebuffer->color_view}
-                            : c.framebuffer->color_views;
+                        end_views->color_views;
                     const VkRenderSubpassDesc& last =
                         c.render_pass->subpasses.back();
                     const uint32_t resolve_count = static_cast<uint32_t>(
@@ -15292,7 +15365,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     const uint32_t color_count = static_cast<uint32_t>(
                         c.render_pass->color_formats.size());
                     if (resolve_count != color_count ||
-                        c.framebuffer->resolve_views.size() != resolve_count ||
+                        end_views->resolve_views.size() != resolve_count ||
                         fb_colors.size() < resolve_count ||
                         last.resolves.size() != last.colors.size()) {
                         *error = "vkCmdEndRenderPass: invalid resolve "
@@ -15310,7 +15383,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                      "attachment mapping";
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
-                        VkImageView_T* rv = c.framebuffer->resolve_views[j];
+                        VkImageView_T* rv = end_views->resolve_views[j];
                         VkImage_T* color_img =
                             fb_colors[j] ? fb_colors[j]->image : nullptr;
                         VkImage_T* resolve_img = rv ? rv->image : nullptr;
@@ -15350,25 +15423,20 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     (!(c.render_pass_drew || exec_render_pass_drew) ||
                      partial_rp_resolve) &&
                     rect_is_full_image(
-                        c.framebuffer->color_views.empty()
-                            ? (c.framebuffer->color_view
-                                   ? c.framebuffer->color_view->image
-                                   : nullptr)
-                            : (c.framebuffer->color_views[0]
-                                   ? c.framebuffer->color_views[0]->image
+                        end_views->color_views.empty()
+                            ? nullptr
+                            : (end_views->color_views[0]
+                                   ? end_views->color_views[0]->image
                                    : nullptr),
                         exec_render_area)) {
                     const std::vector<VkImageView_T*>& fb_colors =
-                        c.framebuffer->color_views.empty()
-                            ? std::vector<VkImageView_T*>{
-                                  c.framebuffer->color_view}
-                            : c.framebuffer->color_views;
+                        end_views->color_views;
                     const VkRenderSubpassDesc& last =
                         c.render_pass->subpasses.back();
                     const uint32_t rc = static_cast<uint32_t>(
                         c.render_pass->resolve_formats.size());
                     if ((rc != 0 && rc != fb_colors.size()) ||
-                        c.framebuffer->resolve_views.size() != rc ||
+                        end_views->resolve_views.size() != rc ||
                         last.resolves.size() != last.colors.size()) {
                         *error = "vkCmdEndRenderPass: invalid resolve "
                                  "attachments";
@@ -15381,15 +15449,15 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             continue;
                         const uint32_t j = last.colors[i].attachment;
                         if (j >= rc || !fb_colors[j] || !fb_colors[j]->image ||
-                            !c.framebuffer->resolve_views[j] ||
-                            !c.framebuffer->resolve_views[j]->image) {
+                            !end_views->resolve_views[j] ||
+                            !end_views->resolve_views[j]->image) {
                             *error = "vkCmdEndRenderPass: invalid resolve "
                                      "attachment " + std::to_string(j);
                             return VK_ERROR_INITIALIZATION_FAILED;
                         }
                         srcs.push_back(fb_colors[j]->image);
                         dsts.push_back(
-                            c.framebuffer->resolve_views[j]->image);
+                            end_views->resolve_views[j]->image);
                     }
                     if (!srcs.empty()) {
                         const uint32_t msaa_samples =
@@ -15401,9 +15469,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 if (c.framebuffer && c.render_pass &&
                     c.render_pass->has_ds_resolve) {
-                    VkImageView_T* dsrc = c.framebuffer->depth_view;
-                    VkImageView_T* ddst =
-                        c.framebuffer->ds_resolve_view;
+                    VkImageView_T* dsrc = end_views->depth_view;
+                    VkImageView_T* ddst = end_views->ds_resolve_view;
                     if (!dsrc || !dsrc->image || !ddst || !ddst->image ||
                         !is_obj(&dsrc->image->h, ObjType::Image) ||
                         !is_obj(&ddst->image->h, ObjType::Image)) {
@@ -15422,10 +15489,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 if (c.framebuffer && c.render_pass) {
                     const std::vector<VkImageView_T*>& fb_colors =
-                        c.framebuffer->color_views.empty()
-                            ? std::vector<VkImageView_T*>{
-                                  c.framebuffer->color_view}
-                            : c.framebuffer->color_views;
+                        end_views->color_views;
                     for (size_t i = 0; i < fb_colors.size() &&
                                        i < c.render_pass->color_final_layouts
                                                .size();
@@ -15437,9 +15501,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 c.render_pass->color_final_layouts[i];
                     }
                 }
-                if (c.framebuffer && c.framebuffer->depth_view &&
-                    c.framebuffer->depth_view->image && c.render_pass) {
-                    VkImage_T* dimg = c.framebuffer->depth_view->image;
+                if (c.framebuffer && end_views->depth_view &&
+                    end_views->depth_view->image && c.render_pass) {
+                    VkImage_T* dimg = end_views->depth_view->image;
                     if (is_obj(&dimg->h, ObjType::Image))
                         dimg->layout = c.render_pass->depth_final_layout;
                 }
@@ -15457,6 +15521,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 exec_render_pass = nullptr;
                 exec_framebuffer = nullptr;
+                exec_fb_views = FramebufferViewSet{};
                 exec_subpass = 0;
                 exec_render_pass_drew = false;
                 exec_render_area = VkRect2D{};
@@ -16309,6 +16374,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         if (cond_skip) continue;
                         Cmd eff = sc;
                         if (!eff.framebuffer) eff.framebuffer = exec_framebuffer;
+                        // The active render pass instance owns the resolved
+                        // attachment views; this is essential for imageless
+                        // framebuffers reused with different view sets.
+                        eff.fb_views = exec_fb_views;
+                        eff.has_fb_views = true;
                         if (c.has_render_area) {
                             eff.has_render_area = true;
                             eff.render_area = c.render_area;
@@ -16922,6 +16992,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // separate depth/stencil layouts and host-side query reset.
                 f->separateDepthStencilLayouts = VK_TRUE;
                 f->hostQueryReset = VK_TRUE;
+                // VK_KHR_imageless_framebuffer (core 1.2) is implemented for
+                // host and RTL render-pass/framebuffer attachment resolution.
+                f->imagelessFramebuffer = VK_TRUE;
                 // S4: explicit SPIR-V block offsets/strides are honored for
                 // scalar and std430 uniform-buffer layouts.
                 f->scalarBlockLayout = VK_TRUE;
@@ -17230,6 +17303,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceImagelessFramebufferFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+                f->imagelessFramebuffer = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
@@ -18025,6 +18099,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
     bool provoking_vertex_last_requested = false;
+    bool imageless_framebuffer_requested = false;
     bool fragment_stores_enabled = false;
     bool scalar_block_layout_enabled = false;
     bool uniform_buffer_standard_layout_enabled = false;
@@ -18220,11 +18295,27 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.scalarBlockLayout = VK_TRUE;
                 allowed.uniformBufferStandardLayout = VK_TRUE;
                 allowed.shaderOutputViewportIndex = VK_TRUE;
+                allowed.imagelessFramebuffer = VK_TRUE;
                 if (f->scalarBlockLayout) scalar_block_layout_enabled = true;
                 if (f->uniformBufferStandardLayout)
                     uniform_buffer_standard_layout_enabled = true;
                 if (f->shaderOutputViewportIndex)
                     shader_output_viewport_index_requested = true;
+                if (f->imagelessFramebuffer) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_KHR_imageless_framebuffer") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: imagelessFramebuffer "
+                                  "requires the VK_KHR_imageless_framebuffer "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    imageless_framebuffer_requested = true;
+                }
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -18512,10 +18603,20 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceImagelessFramebufferFeatures*>(s);
-                if (nonzero(&f->imagelessFramebuffer,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceImagelessFramebufferFeatures, imagelessFramebuffer))) {
-                    ICD_ERROR("vkCreateDevice: imageless framebuffer is not supported");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                if (f->imagelessFramebuffer) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_KHR_imageless_framebuffer") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: imagelessFramebuffer "
+                                  "requires the VK_KHR_imageless_framebuffer "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    imageless_framebuffer_requested = true;
                 }
                 break;
             }
@@ -18814,6 +18915,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->extended_dynamic_state2_logic_op =
         extended_dynamic_state2_logic_op_requested;
     dev->provoking_vertex_last = provoking_vertex_last_requested;
+    dev->imageless_framebuffer = imageless_framebuffer_requested;
     (void)fragment_stores_enabled;
     dev->scalar_block_layout = scalar_block_layout_enabled;
     dev->uniform_buffer_standard_layout =
@@ -21758,6 +21860,405 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(
     if (is_obj(&rp->h, ObjType::RenderPass)) free_obj(rp);
 }
 
+struct ExpectedAttachmentInfo {
+    const char* role;
+    uint32_t index;
+    VkFormat format;
+    VkImageUsageFlags required_usage;
+    uint32_t min_layers;
+};
+
+static uint32_t fb_view_mask_layers(uint32_t mask) {
+    if (mask == 0) return 1u;
+    uint32_t layers = 0;
+    while (mask) {
+        ++layers;
+        mask >>= 1;
+    }
+    return layers;
+}
+
+// Canonical attachment list shared by the non-imageless and imageless paths:
+// colour 0..C-1, optional depth at C, optional per-colour 1x resolves, then
+// optional depth/stencil resolve.  Mirrors vkCreateRenderPass(2).
+static std::vector<ExpectedAttachmentInfo> expected_render_pass_attachments(
+    const VkRenderPass_T* rp) {
+    std::vector<ExpectedAttachmentInfo> expected;
+    const uint32_t color_count =
+        static_cast<uint32_t>(rp->color_formats.size());
+    const uint32_t resolve_index =
+        color_count + (rp->has_depth ? 1u : 0u);
+    auto required_color_layers = [&](uint32_t att) -> uint32_t {
+        if (!rp->multiview) return 1u;
+        uint32_t need = 1u;
+        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
+            bool used = false;
+            for (const VkAttachmentReference& r : sub.colors)
+                if (r.attachment == att) used = true;
+            for (const VkAttachmentReference& r : sub.inputs)
+                if (r.attachment == att) used = true;
+            if (used)
+                need = std::max(need,
+                                fb_view_mask_layers(sub.view_mask));
+        }
+        return need;
+    };
+    auto required_depth_layers = [&]() -> uint32_t {
+        if (!rp->multiview) return 1u;
+        uint32_t need = 1u;
+        for (const VkRenderSubpassDesc& sub : rp->subpasses)
+            if (sub.has_depth)
+                need = std::max(need,
+                                fb_view_mask_layers(sub.view_mask));
+        return need;
+    };
+    auto required_resolve_layers = [&](uint32_t att) -> uint32_t {
+        if (!rp->multiview) return 1u;
+        uint32_t need = 1u;
+        for (const VkRenderSubpassDesc& sub : rp->subpasses) {
+            bool used = false;
+            for (const VkAttachmentReference& r : sub.resolves)
+                if (r.attachment == att) used = true;
+            if (used)
+                need = std::max(need,
+                                fb_view_mask_layers(sub.view_mask));
+        }
+        return need;
+    };
+    for (uint32_t i = 0; i < color_count; ++i) {
+        bool used_as_input = false;
+        for (const VkRenderSubpassDesc& sub : rp->subpasses)
+            for (const VkAttachmentReference& r : sub.inputs)
+                if (r.attachment == i) used_as_input = true;
+        VkImageUsageFlags need = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        if (used_as_input) need |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        expected.push_back({"colour", i, rp->color_formats[i], need,
+                            required_color_layers(i)});
+    }
+    if (rp->has_depth) {
+        expected.push_back({"depth/stencil", 0, rp->depth_format,
+                            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                            required_depth_layers()});
+    }
+    if (rp->has_resolve) {
+        for (uint32_t i = 0; i < color_count; ++i) {
+            expected.push_back(
+                {"resolve", i, rp->resolve_formats[i],
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                 required_resolve_layers(resolve_index + i)});
+        }
+    }
+    if (rp->has_ds_resolve) {
+        expected.push_back(
+            {"depth/stencil resolve", 0, rp->ds_resolve_format,
+             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+             rp->multiview
+                 ? fb_view_mask_layers(rp->subpasses.back().view_mask)
+                 : 1u});
+    }
+    return expected;
+}
+
+static const VkImageUsageFlags kKnownImageUsageBits =
+    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
+    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT |
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+
+// Validate the VkFramebufferAttachmentImageInfo array of an imageless
+// framebuffer against the render pass attachment roles, usage, dimensions,
+// layer count and view formats.
+static VkResult validate_imageless_attachment_infos(
+    const VkRenderPass_T* rp, uint32_t width, uint32_t height,
+    uint32_t layers, const std::vector<AttachmentImageInfo>& infos,
+    const char* what) {
+    const std::vector<ExpectedAttachmentInfo> expected =
+        expected_render_pass_attachments(rp);
+    if (infos.size() != expected.size()) {
+        ICD_ERROR("%s: imageless framebuffer attachment image info count %zu "
+                  "does not match the render pass attachment count %zu",
+                  what, infos.size(), expected.size());
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (width == 0 || height == 0) {
+        ICD_ERROR("%s: imageless framebuffer extent must be non-zero",
+                  what);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (layers != 1) {
+        ICD_ERROR("%s: imageless framebuffer layers must be 1%s", what,
+                  rp->multiview ? " (multiview selects layers via the view "
+                                  "mask)" : "");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const ExpectedAttachmentInfo& e = expected[i];
+        const AttachmentImageInfo& info = infos[i];
+        if (info.flags != 0) {
+            ICD_ERROR("%s: %s attachment %u image flags 0x%x are not "
+                      "supported (only flags=0 attachment images)",
+                      what, e.role, e.index,
+                      static_cast<unsigned>(info.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (info.usage == 0 ||
+            (info.usage & ~kKnownImageUsageBits) != 0) {
+            ICD_ERROR("%s: %s attachment %u has empty or unsupported usage "
+                      "0x%x", what, e.role, e.index,
+                      static_cast<unsigned>(info.usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((info.usage & e.required_usage) != e.required_usage) {
+            ICD_ERROR("%s: %s attachment %u usage 0x%x does not include the "
+                      "required 0x%x", what, e.role, e.index,
+                      static_cast<unsigned>(info.usage),
+                      static_cast<unsigned>(e.required_usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (info.width != width || info.height != height) {
+            ICD_ERROR("%s: %s attachment %u image info extent %ux%u does "
+                      "not match the framebuffer extent %ux%u (the bounded "
+                      "path requires exact dimensions)",
+                      what, e.role, e.index, info.width, info.height, width,
+                      height);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!rp->multiview) {
+            if (info.layer_count != 1) {
+                ICD_ERROR("%s: non-multiview %s attachment %u image info "
+                          "layerCount must be 1 (got %u)", what, e.role,
+                          e.index, info.layer_count);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else {
+            if (info.layer_count < e.min_layers ||
+                info.layer_count > 64) {
+                ICD_ERROR("%s: multiview %s attachment %u image info "
+                          "layerCount %u is outside %u..64", what, e.role,
+                          e.index, info.layer_count, e.min_layers);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (info.view_formats.empty()) {
+            ICD_ERROR("%s: %s attachment %u image info has no view formats",
+                      what, e.role, e.index);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        bool has_pass_format = false;
+        for (VkFormat vf : info.view_formats) {
+            if (vf == VK_FORMAT_UNDEFINED ||
+                !is_supported_image_format(vf)) {
+                ICD_ERROR("%s: %s attachment %u has unsupported view format "
+                          "%d", what, e.role, e.index,
+                          static_cast<int>(vf));
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if (vf == e.format) has_pass_format = true;
+        }
+        if (!has_pass_format) {
+            ICD_ERROR("%s: %s attachment %u view-format list does not "
+                      "include the render pass format %d", what, e.role,
+                      e.index, static_cast<int>(e.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
+    return VK_SUCCESS;
+}
+
+// Resolve and validate VkRenderPassAttachmentBeginInfo views for an imageless
+// framebuffer at vkCmdBeginRenderPass(2).  All validation happens before the
+// caller mutates command-buffer state.
+static VkResult resolve_imageless_framebuffer_views(
+    VkFramebuffer_T* fb, const std::vector<VkImageView_T*>& raw_views,
+    FramebufferViewSet* out, const char* what) {
+    *out = FramebufferViewSet{};
+    VkRenderPass_T* rp = fb->render_pass;
+    const std::vector<ExpectedAttachmentInfo> expected =
+        expected_render_pass_attachments(rp);
+    if (raw_views.size() != expected.size() ||
+        fb->attachment_infos.size() != expected.size()) {
+        ICD_ERROR("%s: imageless framebuffer expects %zu attachment view(s) "
+                  "and %zu image info record(s), got %zu view(s)",
+                  what, expected.size(), fb->attachment_infos.size(),
+                  raw_views.size());
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    auto layer_view_ok = [&](VkImageView_T* iv, uint32_t required,
+                             const char* role, uint32_t index) -> bool {
+        if (!rp->multiview) {
+            if ((iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_1D) ||
+                iv->image->info.arrayLayers != 1) {
+                ICD_ERROR("%s: %s attachment %u must be a non-arrayed 2D or "
+                          "1D view", what, role, index);
+                return false;
+            }
+            return true;
+        }
+        if (iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
+            iv->view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY) {
+            ICD_ERROR("%s: multiview %s attachment %u must be a 2D or "
+                      "2D_ARRAY view", what, role, index);
+            return false;
+        }
+        if (iv->layer_count < required) {
+            ICD_ERROR("%s: multiview %s attachment %u view layerCount %u is "
+                      "smaller than the %u layer(s) required by the subpass "
+                      "view masks", what, role, index, iv->layer_count,
+                      required);
+            return false;
+        }
+        return true;
+    };
+    auto multiview_sample_ok = [&](VkImageView_T* iv, const char* role,
+                                   uint32_t index) -> bool {
+        if (rp->multiview &&
+            iv->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+            ICD_ERROR("%s: multisampled multiview %s attachment %u is not "
+                      "supported (1x array attachments only)", what, role,
+                      index);
+            return false;
+        }
+        return true;
+    };
+    std::vector<VkImageView_T*> all_views;
+    all_views.reserve(raw_views.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        const ExpectedAttachmentInfo& e = expected[i];
+        const AttachmentImageInfo& info = fb->attachment_infos[i];
+        VkImageView_T* v = raw_views[i];
+        if (!v || !is_obj(&v->h, ObjType::ImageView) || !v->image ||
+            !is_obj(&v->image->h, ObjType::Image)) {
+            ICD_ERROR("%s: %s attachment %u has a null or invalid image view",
+                      what, e.role, e.index);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (v->device != fb->device || v->image->device != fb->device) {
+            ICD_ERROR("%s: %s attachment %u image view belongs to a "
+                      "different device", what, e.role, e.index);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!v->image->bound) {
+            ICD_ERROR("%s: %s attachment %u image is not bound to memory",
+                      what, e.role, e.index);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (v->image->info.flags != info.flags) {
+            ICD_ERROR("%s: %s attachment %u image flags 0x%x do not match "
+                      "the imageless framebuffer image info flags 0x%x",
+                      what, e.role, e.index,
+                      static_cast<unsigned>(v->image->info.flags),
+                      static_cast<unsigned>(info.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (v->image->info.usage != info.usage) {
+            ICD_ERROR("%s: %s attachment %u image usage 0x%x does not equal "
+                      "the imageless framebuffer image info usage 0x%x",
+                      what, e.role, e.index,
+                      static_cast<unsigned>(v->image->info.usage),
+                      static_cast<unsigned>(info.usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (v->image->info.extent.width != info.width ||
+            v->image->info.extent.height != info.height ||
+            v->image->info.extent.width != fb->width ||
+            v->image->info.extent.height != fb->height) {
+            ICD_ERROR("%s: %s attachment %u image extent %ux%u does not "
+                      "match the imageless framebuffer image info/framebuffer "
+                      "extent %ux%u", what, e.role, e.index,
+                      v->image->info.extent.width,
+                      v->image->info.extent.height, fb->width, fb->height);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (v->mip_levels != 1) {
+            ICD_ERROR("%s: %s attachment %u view must select a single mip "
+                      "level (got %u)", what, e.role, e.index,
+                      v->mip_levels);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (v->layer_count != info.layer_count) {
+            ICD_ERROR("%s: %s attachment %u view layerCount %u does not "
+                      "equal the imageless framebuffer image info layerCount "
+                      "%u", what, e.role, e.index, v->layer_count,
+                      info.layer_count);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (v->format != e.format) {
+            ICD_ERROR("%s: %s attachment %u view format %d does not match "
+                      "the render pass format %d", what, e.role, e.index,
+                      static_cast<int>(v->format),
+                      static_cast<int>(e.format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        bool format_in_info = false;
+        for (VkFormat vf : info.view_formats)
+            if (vf == v->format) format_in_info = true;
+        if (!format_in_info) {
+            ICD_ERROR("%s: %s attachment %u view format %d is not in the "
+                      "imageless framebuffer view-format list", what, e.role,
+                      e.index, static_cast<int>(v->format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((v->image->info.usage & e.required_usage) != e.required_usage) {
+            ICD_ERROR("%s: %s attachment %u image was not created with the "
+                      "required usage 0x%x", what, e.role, e.index,
+                      static_cast<unsigned>(e.required_usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!layer_view_ok(v, e.min_layers, e.role, e.index))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!multiview_sample_ok(v, e.role, e.index))
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        bool is_resolve = std::strcmp(e.role, "resolve") == 0 ||
+                          std::strcmp(e.role, "depth/stencil resolve") == 0;
+        const VkSampleCountFlagBits want_samples =
+            is_resolve ? VK_SAMPLE_COUNT_1_BIT : rp->samples;
+        if (v->image->info.samples != want_samples) {
+            ICD_ERROR("%s: %s attachment %u image is %dx but %s expects %dx",
+                      what, e.role, e.index,
+                      static_cast<int>(v->image->info.samples),
+                      is_resolve ? "a resolve attachment" : "the render pass",
+                      static_cast<int>(want_samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        all_views.push_back(v);
+    }
+    // Bounded path: no two attachment slots may alias the same image.
+    for (size_t a = 0; a < all_views.size(); ++a) {
+        for (size_t b = a + 1; b < all_views.size(); ++b) {
+            if (all_views[a] && all_views[b] &&
+                all_views[a]->image == all_views[b]->image) {
+                ICD_ERROR("%s: attachment slots %zu and %zu alias the same "
+                          "image (attachment aliasing is rejected)", what, a,
+                          b);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+    }
+    const uint32_t color_count =
+        static_cast<uint32_t>(rp->color_formats.size());
+    const uint32_t resolve_index =
+        color_count + (rp->has_depth ? 1u : 0u);
+    const uint32_t ds_resolve_index =
+        resolve_index + (rp->has_resolve ? color_count : 0u);
+    out->color_views.assign(all_views.begin(),
+                            all_views.begin() + color_count);
+    out->color_view =
+        out->color_views.empty() ? nullptr : out->color_views[0];
+    out->depth_view = rp->has_depth ? all_views[color_count] : nullptr;
+    if (rp->has_resolve) {
+        out->resolve_views.assign(all_views.begin() + resolve_index,
+                                  all_views.begin() + resolve_index +
+                                      color_count);
+        out->resolve_view = out->resolve_views[0];
+    }
+    out->ds_resolve_view =
+        rp->has_ds_resolve ? all_views[ds_resolve_index] : nullptr;
+    return VK_SUCCESS;
+}
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer) {
@@ -21768,14 +22269,59 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         ICD_ERROR("vkCreateFramebuffer: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->flags != 0 || pCreateInfo->pNext != nullptr) {
-        ICD_ERROR("vkCreateFramebuffer: framebuffer flags/pNext are not "
-                  "supported");
+    const bool imageless =
+        (pCreateInfo->flags & VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0;
+    if ((pCreateInfo->flags & ~VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT) != 0) {
+        ICD_ERROR("vkCreateFramebuffer: unsupported framebuffer flags 0x%x",
+                  static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (imageless &&
+        (!dev->imageless_framebuffer ||
+         !dev->enabled_extensions.count("VK_KHR_imageless_framebuffer"))) {
+        ICD_ERROR("vkCreateFramebuffer: VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT "
+                  "requires the imagelessFramebuffer feature and the "
+                  "VK_KHR_imageless_framebuffer extension to be enabled at "
+                  "device creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkFramebufferAttachmentsCreateInfo* attachments_ci = nullptr;
+    if (!imageless) {
+        if (pCreateInfo->pNext != nullptr) {
+            ICD_ERROR("vkCreateFramebuffer: framebuffer pNext is not "
+                      "supported without VK_FRAMEBUFFER_CREATE_IMAGELESS_BIT");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    } else {
+        for (const VkBaseInStructure* s =
+                 reinterpret_cast<const VkBaseInStructure*>(
+                     pCreateInfo->pNext);
+             s; s = s->pNext) {
+            if (s->sType !=
+                VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENTS_CREATE_INFO) {
+                ICD_ERROR("vkCreateFramebuffer: unsupported pNext structure "
+                          "sType %u for an imageless framebuffer",
+                          static_cast<unsigned>(s->sType));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (attachments_ci) {
+                ICD_ERROR("vkCreateFramebuffer: duplicate "
+                          "VkFramebufferAttachmentsCreateInfo in pNext");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            attachments_ci = reinterpret_cast<
+                const VkFramebufferAttachmentsCreateInfo*>(s);
+        }
+        if (!attachments_ci) {
+            ICD_ERROR("vkCreateFramebuffer: an imageless framebuffer requires "
+                      "VkFramebufferAttachmentsCreateInfo in the pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
     }
     VkRenderPass_T* rp =
         reinterpret_cast<VkRenderPass_T*>(pCreateInfo->renderPass);
-    if (!is_obj(&rp->h, ObjType::RenderPass)) {
+    if (!rp || !is_obj(&rp->h, ObjType::RenderPass)) {
         ICD_ERROR("vkCreateFramebuffer: invalid render pass");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
@@ -21785,13 +22331,84 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         (rp->has_resolve ? color_count : 0u) +
         (rp->has_ds_resolve ? 1u : 0u);
     if (pCreateInfo->attachmentCount != expected_attachments ||
-        (expected_attachments > 0 && !pCreateInfo->pAttachments)) {
+        (!imageless && expected_attachments > 0 &&
+         !pCreateInfo->pAttachments)) {
         ICD_ERROR("vkCreateFramebuffer: the render pass expects %u "
                   "attachment(s) (%u colour%s), got %u",
                   expected_attachments, color_count,
                   rp->has_depth ? " + depth" : "",
                   pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (imageless) {
+        // Validate the imageless attachment descriptions (flags, usage,
+        // subresource/layer counts and view formats) against the render pass
+        // before allocating the framebuffer.  No views are stored at creation
+        // time; VkRenderPassAttachmentBeginInfo supplies them at begin.
+        if (attachments_ci->attachmentImageInfoCount != expected_attachments) {
+            ICD_ERROR("vkCreateFramebuffer: "
+                      "VkFramebufferAttachmentsCreateInfo "
+                      "attachmentImageInfoCount %u must equal attachmentCount "
+                      "%u",
+                      attachments_ci->attachmentImageInfoCount,
+                      expected_attachments);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (expected_attachments > 0 &&
+            !attachments_ci->pAttachmentImageInfos) {
+            ICD_ERROR("vkCreateFramebuffer: null pAttachmentImageInfos with "
+                      "attachmentImageInfoCount %u",
+                      attachments_ci->attachmentImageInfoCount);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::vector<AttachmentImageInfo> infos;
+        infos.reserve(expected_attachments);
+        for (uint32_t i = 0; i < expected_attachments; ++i) {
+            const VkFramebufferAttachmentImageInfo& ii =
+                attachments_ci->pAttachmentImageInfos[i];
+            if (ii.sType !=
+                VK_STRUCTURE_TYPE_FRAMEBUFFER_ATTACHMENT_IMAGE_INFO) {
+                ICD_ERROR("vkCreateFramebuffer: attachment image info %u has "
+                          "bad sType %u", i,
+                          static_cast<unsigned>(ii.sType));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (ii.pNext != nullptr) {
+                ICD_ERROR("vkCreateFramebuffer: attachment image info %u "
+                          "pNext is not supported", i);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (ii.viewFormatCount > 0 && !ii.pViewFormats) {
+                ICD_ERROR("vkCreateFramebuffer: attachment image info %u has "
+                          "viewFormatCount %u with null pViewFormats", i,
+                          ii.viewFormatCount);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            AttachmentImageInfo ai;
+            ai.flags = ii.flags;
+            ai.usage = ii.usage;
+            ai.width = ii.width;
+            ai.height = ii.height;
+            ai.layer_count = ii.layerCount;
+            if (ii.viewFormatCount > 0)
+                ai.view_formats.assign(
+                    ii.pViewFormats, ii.pViewFormats + ii.viewFormatCount);
+            infos.push_back(std::move(ai));
+        }
+        VkResult vr = validate_imageless_attachment_infos(
+            rp, pCreateInfo->width, pCreateInfo->height, pCreateInfo->layers,
+            infos, "vkCreateFramebuffer");
+        if (vr != VK_SUCCESS) return vr;
+        VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
+        fb->h.type = ObjType::Framebuffer;
+        fb->device = dev;
+        fb->render_pass = rp;
+        fb->imageless = true;
+        fb->attachment_infos = std::move(infos);
+        fb->width = pCreateInfo->width;
+        fb->height = pCreateInfo->height;
+        *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
+        return VK_SUCCESS;
     }
     // Vulkan 1.1 multiview: each attachment used by a subpass must expose
     // layers greater than the most-significant view-mask bit of the subpasses
@@ -26711,6 +27328,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
+        cb->active_fb_views = FramebufferViewSet{};
+        cb->active_fb_views_valid = false;
         cb->active_subpass = 0;
         cb->active_render_pass_drew = false;
         cb->active_secondary_contents = false;
@@ -27183,6 +27802,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_fb_views = FramebufferViewSet{};
+    cb->active_fb_views_valid = false;
     cb->active_subpass = 0;
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
@@ -27347,6 +27968,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_fb_views = FramebufferViewSet{};
+    cb->active_fb_views_valid = false;
     cb->active_subpass = 0;
     cb->active_render_pass_drew = false;
     cb->active_secondary_contents = false;
@@ -28021,6 +28644,17 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->color_resolve_views = cb->active_color_resolve_views;
     c->color_resolve_layouts = cb->active_color_resolve_layouts;
     c->depth_view = cb->active_depth_view;
+    if (!c->dynamic_rendering) {
+        if (cb->active_render_pass && cb->active_fb_views_valid) {
+            c->fb_views = cb->active_fb_views;
+            c->has_fb_views = true;
+        } else if (VkFramebuffer_T* fb = recording_framebuffer(cb)) {
+            if (!fb->imageless) {
+                c->fb_views = framebuffer_view_set(fb);
+                c->has_fb_views = true;
+            }
+        }
+    }
     c->has_render_area = cb->active_render_area_valid;
     c->render_area = cb->active_render_area;
     c->has_depth = cb->active_has_depth;
@@ -30285,9 +30919,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         reinterpret_cast<VkRenderPass_T*>(pBeginInfo->renderPass);
     VkFramebuffer_T* fb =
         reinterpret_cast<VkFramebuffer_T*>(pBeginInfo->framebuffer);
-    if (!is_obj(&rp->h, ObjType::RenderPass) ||
+    if (!rp || !is_obj(&rp->h, ObjType::RenderPass) || !fb ||
         !is_obj(&fb->h, ObjType::Framebuffer)) {
         ICD_ERROR("vkCmdBeginRenderPass: invalid render pass or framebuffer");
+        return;
+    }
+    if (fb->render_pass != rp) {
+        ICD_ERROR("vkCmdBeginRenderPass: the framebuffer was not created for "
+                  "this render pass");
         return;
     }
     if (commandBuffer->active_render_pass ||
@@ -30310,6 +30949,65 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   static_cast<int>(contents));
         return;
     }
+    const VkRenderPassAttachmentBeginInfo* begin_attachments = nullptr;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pBeginInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType !=
+            VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
+            ICD_ERROR("vkCmdBeginRenderPass: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(s->sType));
+            return;
+        }
+        if (begin_attachments) {
+            ICD_ERROR("vkCmdBeginRenderPass: duplicate "
+                      "VkRenderPassAttachmentBeginInfo in pNext");
+            return;
+        }
+        begin_attachments = reinterpret_cast<
+            const VkRenderPassAttachmentBeginInfo*>(s);
+    }
+    FramebufferViewSet resolved_views;
+    if (fb->imageless) {
+        if (!begin_attachments) {
+            ICD_ERROR("vkCmdBeginRenderPass: the imageless framebuffer "
+                      "requires VkRenderPassAttachmentBeginInfo in the "
+                      "pBeginInfo pNext chain");
+            return;
+        }
+        if (begin_attachments->attachmentCount !=
+            fb->attachment_infos.size()) {
+            ICD_ERROR("vkCmdBeginRenderPass: VkRenderPassAttachmentBeginInfo "
+                      "attachmentCount %u does not match the imageless "
+                      "framebuffer attachment count %zu",
+                      begin_attachments->attachmentCount,
+                      fb->attachment_infos.size());
+            return;
+        }
+        if (begin_attachments->attachmentCount > 0 &&
+            !begin_attachments->pAttachments) {
+            ICD_ERROR("vkCmdBeginRenderPass: null pAttachments with "
+                      "attachmentCount %u",
+                      begin_attachments->attachmentCount);
+            return;
+        }
+        std::vector<VkImageView_T*> views;
+        views.reserve(begin_attachments->attachmentCount);
+        for (uint32_t i = 0; i < begin_attachments->attachmentCount; ++i)
+            views.push_back(reinterpret_cast<VkImageView_T*>(
+                begin_attachments->pAttachments[i]));
+        VkResult vrv = resolve_imageless_framebuffer_views(
+            fb, views, &resolved_views, "vkCmdBeginRenderPass");
+        if (vrv != VK_SUCCESS) return;
+    } else {
+        if (begin_attachments && begin_attachments->attachmentCount != 0) {
+            ICD_ERROR("vkCmdBeginRenderPass: VkRenderPassAttachmentBeginInfo "
+                      "with attachmentCount %u requires an imageless "
+                      "framebuffer", begin_attachments->attachmentCount);
+            return;
+        }
+        resolved_views = framebuffer_view_set(fb);
+    }
     if (!validate_render_area("vkCmdBeginRenderPass", pBeginInfo->renderArea,
                               fb->width, fb->height))
         return;
@@ -30318,6 +31016,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     c.kind = Cmd::Kind::BeginRenderPass;
     c.render_pass = rp;
     c.framebuffer = fb;
+    c.fb_views = resolved_views;
+    c.has_fb_views = true;
     c.has_render_area = true;
     c.render_area = pBeginInfo->renderArea;
     const uint32_t color_count =
@@ -30353,6 +31053,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         c.depth_clear = pBeginInfo->pClearValues[color_count];
     commandBuffer->active_render_pass = rp;
     commandBuffer->active_framebuffer = fb;
+    commandBuffer->active_fb_views = resolved_views;
+    commandBuffer->active_fb_views_valid = true;
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_render_area_valid = true;
@@ -30400,10 +31102,14 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     c.kind = Cmd::Kind::EndRenderPass;
     c.render_pass = commandBuffer->active_render_pass;
     c.framebuffer = commandBuffer->active_framebuffer;
+    c.fb_views = commandBuffer->active_fb_views;
+    c.has_fb_views = commandBuffer->active_fb_views_valid;
     c.render_pass_drew = commandBuffer->active_render_pass_drew;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_render_pass = nullptr;
     commandBuffer->active_framebuffer = nullptr;
+    commandBuffer->active_fb_views = FramebufferViewSet{};
+    commandBuffer->active_fb_views_valid = false;
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_secondary_contents = false;
@@ -30451,6 +31157,8 @@ static void record_next_subpass(VkCommandBuffer_T* cb,
     c.kind = Cmd::Kind::NextSubpass;
     c.render_pass = cb->active_render_pass;
     c.framebuffer = cb->active_framebuffer;
+    c.fb_views = cb->active_fb_views;
+    c.has_fb_views = cb->active_fb_views_valid;
     c.subpass = cb->active_subpass;
     c.next_subpass = cb->active_subpass + 1;
     cb->cmds.push_back(std::move(c));
@@ -30917,6 +31625,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         c.depth_format = cb->active_depth_format;
         c.view_mask = cb->active_view_mask;
         c.layer_count = cb->active_layer_count;
+    } else if (cb->active_render_pass) {
+        c.fb_views = cb->active_fb_views;
+        c.has_fb_views = cb->active_fb_views_valid;
     }
     c.secondary_cmds = std::move(secondary);
     cb->cmds.push_back(std::move(c));
@@ -36033,6 +36744,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         c.has_stencil = commandBuffer->active_has_stencil;
         c.has_render_area = commandBuffer->active_render_area_valid;
         c.render_area = commandBuffer->active_render_area;
+    } else {
+        c.fb_views = commandBuffer->active_fb_views;
+        c.has_fb_views = commandBuffer->active_fb_views_valid;
     }
     commandBuffer->cmds.push_back(std::move(c));
 }
@@ -36073,10 +36787,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2(
         ICD_ERROR("vkCmdBeginRenderPass2: bad or null render-pass begin info");
         return;
     }
-    if (pRenderPassBegin->pNext || pSubpassBeginInfo->pNext) {
-        ICD_ERROR("vkCmdBeginRenderPass2: pNext chains are not supported");
+    if (pSubpassBeginInfo->pNext) {
+        ICD_ERROR("vkCmdBeginRenderPass2: subpass begin pNext chain is not "
+                  "supported");
         return;
     }
+    // The render-pass begin pNext chain is validated by vkCmdBeginRenderPass
+    // (VkRenderPassAttachmentBeginInfo for imageless framebuffers).
     vkCmdBeginRenderPass(commandBuffer, pRenderPassBegin,
                          pSubpassBeginInfo->contents);
 }
