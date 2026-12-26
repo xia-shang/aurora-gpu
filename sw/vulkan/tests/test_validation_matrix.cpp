@@ -1081,6 +1081,7 @@ bool test_layout_descriptors(Ctx& ctx) {
         b = bind;
         VkSampler dummy = VK_NULL_HANDLE;
         b.pImmutableSamplers = &dummy;
+        l = VK_NULL_HANDLE;
         // pImmutableSamplers is ignored for non-sampler descriptor types.
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
                       VK_SUCCESS,

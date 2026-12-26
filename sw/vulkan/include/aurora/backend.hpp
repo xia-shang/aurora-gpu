@@ -291,6 +291,12 @@ constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;
 constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
 constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*
+// Mutable-format BGRA8/RGBA8 view alias flags, one u32 per sampled-image
+// descriptor slot (0 = identity, bit 0 = swap R/B components of the sampled
+// result).  Sized for TEXTURE_DESCRIPTOR_MAX slots and placed in the free
+// constant-bank window after BDA validation fields.
+constexpr uint32_t TEXTURE_ALIAS_FLAGS_TABLE = 0x1c20;
+constexpr uint32_t TEXTURE_ALIAS_FLAG_RB_SWAP = 1u << 0;
 
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_UNORM = 0;
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_SRGB = 1;
@@ -1193,7 +1199,11 @@ constexpr uint32_t STORAGE_IMAGE_WIDTH = 0x08;      // u32
 constexpr uint32_t STORAGE_IMAGE_HEIGHT = 0x0c;     // u32
 constexpr uint32_t STORAGE_IMAGE_ROW_PITCH = 0x10;  // u32 bytes/row (mip 0)
 constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 see FORMAT_* below
-constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;      // u32 reserved, must be 0
+// u32 flags: bit 0 selects R/B byte-swap alias access for a mutable-format
+// BGRA8/RGBA8 view; the compiler wraps 4-byte storage loads/stores with the
+// byte permute when set.  Bits 1..31 reserved (must be zero).
+constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;
+constexpr uint32_t STORAGE_IMAGE_FLAG_RB_SWAP = 1u << 0;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
 // Formats the storage-image path deliberately rejects: RGBA32F and the
 // remaining matrix stay encoded as unsupported format IDs.

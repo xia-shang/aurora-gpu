@@ -2367,7 +2367,8 @@ add_test(NAME formats_layout_compiler
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relaxed_layout.py"
           "$<TARGET_FILE:spirv2aisa>"
           "${DEMO_SPV_DIR}"
-          "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_compiler")
+          "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_compiler"
+          "${SPIRV_AS}")
 
 add_executable(test_depth_formats tests/test_depth_formats.cpp)
 target_include_directories(test_depth_formats PRIVATE

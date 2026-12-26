@@ -263,7 +263,8 @@ struct Image {
 VkResult try_create_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
                           VkImageUsageFlags usage, VkImageCreateFlags flags,
                           const std::vector<VkFormat>& list,
-                          VkImageLayout initial, Image* out) {
+                          VkImageLayout initial, Image* out,
+                          uint32_t samples = 1) {
     *out = Image{};
     VkImageFormatListCreateInfo fl{};
     fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
@@ -278,7 +279,9 @@ VkResult try_create_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
     ci.extent = {w, h, 1};
     ci.mipLevels = 1;
     ci.arrayLayers = 1;
-    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.samples = samples >= 8   ? VK_SAMPLE_COUNT_8_BIT
+                 : samples >= 4 ? VK_SAMPLE_COUNT_4_BIT
+                                : VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_LINEAR;
     ci.usage = usage;
     ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -495,21 +498,132 @@ VkSampler make_sampler(Ctx& c) {
     return s;
 }
 
+bool clear_format_matches(Ctx& c, const char* name, VkFormat fmt,
+                          uint32_t w, uint32_t h,
+                          const VkClearColorValue& clear,
+                          const std::vector<uint8_t>& texel,
+                          VkImageUsageFlags extra_usage = 0) {
+    Image im{};
+    const VkResult ir = try_create_image(
+        c, fmt, w, h,
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            extra_usage,
+        0, {}, VK_IMAGE_LAYOUT_UNDEFINED, &im);
+    if (ir != VK_SUCCESS) {
+        std::fprintf(stderr, "FAIL: %s create -> %d\n", name,
+                     static_cast<int>(ir));
+        ++g_failures;
+        return false;
+    }
+    const uint64_t bpp = texel.size();
+    Buffer dst = make_buffer(c, static_cast<VkDeviceSize>(w) * h * bpp,
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    c.begin();
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.image = im.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+    vkCmdClearColorImage(c.cb, im.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
+                         &range);
+    VkImageMemoryBarrier b2 = b;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b2.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b2.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b2);
+    VkBufferImageCopy cp{};
+    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    cp.imageExtent = {w, h, 1};
+    vkCmdCopyImageToBuffer(c.cb, im.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.buffer,
+                           1, &cp);
+    c.submit();
+    std::vector<uint8_t> got =
+        read_buffer(c, dst, static_cast<size_t>(w) * h * bpp);
+    int bad = 0;
+    for (uint32_t i = 0; i < w * h; ++i) {
+        if (std::memcmp(got.data() + i * bpp, texel.data(), bpp) != 0) {
+            if (bad == 0) {
+                std::fprintf(stderr, "FAIL: %s texel %u mismatch:", name, i);
+                for (uint64_t k = 0; k < bpp; ++k)
+                    std::fprintf(stderr, " %02x/%02x",
+                                 got[i * bpp + k], texel[k]);
+                std::fprintf(stderr, "\n");
+            }
+            ++bad;
+        }
+    }
+    if (bad != 0) ++g_failures;
+    destroy_buffer(c, dst);
+    destroy_image(c, im);
+    return bad == 0;
+}
+
+void clear_image_full(Ctx& c, Image& im, const VkClearColorValue& clear,
+                      VkImageLayout final_layout) {
+    c.begin();
+    VkImageMemoryBarrier b{};
+    b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    b.image = im.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                         nullptr, 1, &b);
+    const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                        1};
+    vkCmdClearColorImage(c.cb, im.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
+                         &range);
+    VkImageMemoryBarrier b2 = b;
+    b2.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b2.newLayout = final_layout;
+    b2.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT |
+                       VK_ACCESS_SHADER_WRITE_BIT |
+                       VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &b2);
+    c.submit();
+}
+
 std::vector<uint8_t> sample_image(Ctx& c, const Image& img, VkFormat vfmt,
                                   bool with_usage,
-                                  VkImageUsageFlags view_usage) {
+                                  VkImageUsageFlags view_usage,
+                                  VkSampler immutable_sampler =
+                                      VK_NULL_HANDLE) {
     VkImageView view =
         make_view(c, img, vfmt, with_usage, view_usage);
-    VkSampler sampler = make_sampler(c);
+    VkSampler sampler = immutable_sampler ? immutable_sampler
+                                          : make_sampler(c);
     Buffer out = make_buffer(c, 64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::vector<VkDescriptorSetLayoutBinding> binds = {
+        binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                VK_SHADER_STAGE_COMPUTE_BIT),
+        binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                VK_SHADER_STAGE_COMPUTE_BIT)};
+    if (immutable_sampler)
+        binds[0].pImmutableSamplers = &immutable_sampler;
     Compute cu;
-    cu.create(c, "format_list_sample.spv",
-              {binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                       VK_SHADER_STAGE_COMPUTE_BIT),
-               binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                       VK_SHADER_STAGE_COMPUTE_BIT)});
+    cu.create(c, "format_list_sample.spv", binds);
     VkDescriptorImageInfo ii{};
-    ii.sampler = sampler;
+    ii.sampler = immutable_sampler ? VK_NULL_HANDLE : sampler;
     ii.imageView = view;
     ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkDescriptorBufferInfo bi{};
@@ -540,7 +654,8 @@ std::vector<uint8_t> sample_image(Ctx& c, const Image& img, VkFormat vfmt,
     c.submit();
     std::vector<uint8_t> bytes = read_buffer(c, out, 64 * 16);
     destroy_buffer(c, out);
-    vkDestroySampler(c.device, sampler, nullptr);
+    if (!immutable_sampler)
+        vkDestroySampler(c.device, sampler, nullptr);
     vkDestroyImageView(c.device, view, nullptr);
     cu.destroy(c);
     return bytes;
@@ -1198,7 +1313,120 @@ int main() {
         destroy_image(c, with_list);
         destroy_image(c, plain);
     }
+    {
+        VkSampler null_s = VK_NULL_HANDLE;
+        VkDescriptorSetLayoutBinding b =
+            binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                    VK_SHADER_STAGE_COMPUTE_BIT);
+        b.pImmutableSamplers = &null_s;
+        VkDescriptorSetLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount = 1;
+        li.pBindings = &b;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        CHECK(vkCreateDescriptorSetLayout(c.device, &li, nullptr, &dsl) !=
+                  VK_SUCCESS,
+              "null immutable sampler rejected loudly");
+        VkSampler s = make_sampler(c);
+        b.pImmutableSamplers = &s;
+        CHECK(vkCreateDescriptorSetLayout(c.device, &li, nullptr, &dsl) ==
+                  VK_SUCCESS,
+              "immutable sampler descriptor layout accepted");
+        if (dsl) vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+        vkDestroySampler(c.device, s, nullptr);
+    }
     std::printf("formats_layout mutable view/extended usage validation PASS\n");
+
+    // ---- clear-value conversion matrix across every clearable family -----
+    {
+        VkClearColorValue cf{}, cu{}, cs{};
+        auto chk = [&](const char* name, VkFormat fmt,
+                       const VkClearColorValue& clear,
+                       std::vector<uint8_t> want,
+                       VkImageUsageFlags extra = 0) {
+            CHECK(clear_format_matches(c, name, fmt, 2, 2, clear, want,
+                                       extra),
+                  name);
+        };
+        cf.float32[0] = 0.5f; cf.float32[1] = cf.float32[2] =
+            cf.float32[3] = 0.0f;
+        chk("clear R8_UNORM float", VK_FORMAT_R8_UNORM, cf, {0x80});
+        cu.uint32[0] = 0xAB;
+        chk("clear R8_UINT", VK_FORMAT_R8_UINT, cu, {0xAB});
+        cs.int32[0] = -2;
+        chk("clear R8_SINT", VK_FORMAT_R8_SINT, cs, {0xFE});
+        cf.float32[0] = 0.25f; cf.float32[1] = 0.75f;
+        chk("clear R8G8_UNORM", VK_FORMAT_R8G8_UNORM, cf, {0x40, 0xBF});
+        cf.float32[0] = 0.5f;
+        chk("clear R16_UNORM", VK_FORMAT_R16_UNORM, cf, {0x00, 0x80});
+        cu.uint32[0] = 0x1234;
+        chk("clear R16_UINT", VK_FORMAT_R16_UINT, cu, {0x34, 0x12});
+        cs.int32[0] = -2;
+        chk("clear R16_SINT", VK_FORMAT_R16_SINT, cs, {0xFE, 0xFF});
+        cf.float32[0] = 1.5f;
+        chk("clear R16_SFLOAT", VK_FORMAT_R16_SFLOAT, cf, {0x00, 0x3E});
+        cf.float32[0] = 1.0f; cf.float32[1] = 2.0f;
+        chk("clear R16G16_SFLOAT", VK_FORMAT_R16G16_SFLOAT, cf,
+            {0x00, 0x3C, 0x00, 0x40});
+        cu.uint32[0] = 0x1234; cu.uint32[1] = 0xABCD;
+        chk("clear R16G16_UINT", VK_FORMAT_R16G16_UINT, cu,
+            {0x34, 0x12, 0xCD, 0xAB});
+        cs.int32[0] = -1; cs.int32[1] = -2;
+        chk("clear R16G16_SINT", VK_FORMAT_R16G16_SINT, cs,
+            {0xFF, 0xFF, 0xFE, 0xFF});
+        cf.float32[0] = 0.5f; cf.float32[1] = 0.25f;
+        cf.float32[2] = 0.75f; cf.float32[3] = 1.0f;
+        chk("clear RGBA16_UNORM storage family",
+            VK_FORMAT_R16G16B16A16_SFLOAT, cf,
+            {0x00, 0x38, 0x00, 0x34, 0x00, 0x3A, 0x00, 0x3C});
+        cf.float32[0] = 1.0f; cf.float32[1] = 2.0f;
+        cf.float32[2] = 3.0f; cf.float32[3] = 4.0f;
+        chk("clear RGBA16_SFLOAT",
+            VK_FORMAT_R16G16B16A16_SFLOAT, cf,
+            {0x00, 0x3C, 0x00, 0x40, 0x00, 0x42, 0x00, 0x44});
+        cu.uint32[0] = 1; cu.uint32[1] = 2;
+        cu.uint32[2] = 3; cu.uint32[3] = 4;
+        chk("clear RGBA16_UINT", VK_FORMAT_R16G16B16A16_UINT, cu,
+            {1, 0, 2, 0, 3, 0, 4, 0});
+        cs.int32[0] = -1; cs.int32[1] = -2;
+        cs.int32[2] = -3; cs.int32[3] = -4;
+        chk("clear RGBA16_SINT", VK_FORMAT_R16G16B16A16_SINT, cs,
+            {0xFF, 0xFF, 0xFE, 0xFF, 0xFD, 0xFF, 0xFC, 0xFF});
+        cu.uint32[0] = 0xDEADBEEFu;
+        chk("clear R32_UINT", VK_FORMAT_R32_UINT, cu,
+            {0xEF, 0xBE, 0xAD, 0xDE});
+        cs.int32[0] = -5;
+        chk("clear R32_SINT", VK_FORMAT_R32_SINT, cs,
+            {0xFB, 0xFF, 0xFF, 0xFF});
+        cf.float32[0] = 3.5f;
+        chk("clear R32_SFLOAT", VK_FORMAT_R32_SFLOAT, cf,
+            {0x00, 0x00, 0x60, 0x40});
+        cf.float32[0] = 0.25f; cf.float32[1] = 0.5f;
+        cf.float32[2] = 0.75f; cf.float32[3] = 1.0f;
+        chk("clear RGBA8_UNORM", VK_FORMAT_R8G8B8A8_UNORM, cf,
+            {0x40, 0x80, 0xBF, 0xFF});
+        chk("clear BGRA8_UNORM external order", VK_FORMAT_B8G8R8A8_UNORM,
+            cf, {0xBF, 0x80, 0x40, 0xFF});
+        cf.float32[0] = 0.0f; cf.float32[1] = 1.0f;
+        cf.float32[2] = 0.0f; cf.float32[3] = 0.5f;
+        chk("clear RGBA8_SRGB", VK_FORMAT_R8G8B8A8_SRGB, cf,
+            {0x00, 0xFF, 0x00, 0x80});
+        cu.uint32[0] = 1; cu.uint32[1] = 2;
+        cu.uint32[2] = 3; cu.uint32[3] = 4;
+        chk("clear RGBA8_UINT", VK_FORMAT_R8G8B8A8_UINT, cu,
+            {1, 2, 3, 4});
+        cs.int32[0] = -1; cs.int32[1] = -2;
+        cs.int32[2] = -3; cs.int32[3] = -4;
+        chk("clear RGBA8_SINT", VK_FORMAT_R8G8B8A8_SINT, cs,
+            {0xFF, 0xFE, 0xFD, 0xFC});
+        cf.float32[0] = 1.25f; cf.float32[1] = -2.5f;
+        cf.float32[2] = 0.5f; cf.float32[3] = 1.0f;
+        chk("clear RGBA32F", VK_FORMAT_R32G32B32A32_SFLOAT, cf,
+            {0x00, 0x00, 0xA0, 0x3F, 0x00, 0x00, 0x20, 0xC0,
+             0x00, 0x00, 0x00, 0x3F, 0x00, 0x00, 0x80, 0x3F},
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    }
+    std::printf("formats_layout clear format matrix PASS\n");
 
     // ---- mutable-format sampling compute --------------------------------
     {
@@ -1244,6 +1472,14 @@ int main() {
         std::memcpy(unorm0, out_unorm_mut.data(), sizeof unorm0);
         CHECK(std::fabs(unorm0[0] - 128.0f / 255.0f) < 1e-4f,
               "UNORM view sampled value is linear");
+        {
+            VkSampler imm = make_sampler(c);
+            std::vector<uint8_t> out_imm = sample_image(
+                c, mut_img, VK_FORMAT_R8G8B8A8_UNORM, false, 0, imm);
+            vkDestroySampler(c.device, imm, nullptr);
+            CHECK(out_imm == out_unorm_mut,
+                  "immutable sampler output matches bound sampler");
+        }
         write_dump(dump_dir, "sample_srgb_mutable.bin", out_srgb_mut);
         write_dump(dump_dir, "sample_srgb_native.bin", out_srgb_native);
         write_dump(dump_dir, "sample_unorm_mutable.bin", out_unorm_mut);
@@ -1251,6 +1487,55 @@ int main() {
         destroy_image(c, mut_img);
     }
     std::printf("formats_layout mutable sampling compute PASS\n");
+
+    // ---- mutable BGRA8/RGBA8 alias sampling and storage views -----------
+    {
+        VkClearColorValue clr{};
+        clr.float32[0] = 0.25f;
+        clr.float32[1] = 0.5f;
+        clr.float32[2] = 0.75f;
+        clr.float32[3] = 1.0f;
+        Image bgra_img = make_image(
+            c, VK_FORMAT_B8G8R8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM});
+        clear_image_full(c, bgra_img, clr,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        std::vector<uint8_t> out = sample_image(
+            c, bgra_img, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_SAMPLED_BIT);
+        float lane0[4] = {};
+        std::memcpy(lane0, out.data(), sizeof lane0);
+        CHECK(std::fabs(lane0[0] - 191.0f / 255.0f) < 1e-4f &&
+                  std::fabs(lane0[1] - 128.0f / 255.0f) < 1e-4f &&
+                  std::fabs(lane0[2] - 64.0f / 255.0f) < 1e-4f &&
+                  std::fabs(lane0[3] - 1.0f) < 1e-4f,
+              "BGRA8 image sampled through RGBA8 view swaps R/B");
+        write_dump(dump_dir, "sample_bgra_rgba_mutable.bin", out);
+        destroy_image(c, bgra_img);
+
+        std::vector<uint8_t> raw(64 * 4);
+        for (uint32_t i = 0; i < raw.size(); ++i)
+            raw[i] = static_cast<uint8_t>((i * 53u + 7u) & 0xFFu);
+        Image bgra_store = make_image(
+            c, VK_FORMAT_B8G8R8A8_UNORM, 8, 8,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+                VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM},
+            VK_IMAGE_LAYOUT_GENERAL);
+        upload_image(c, bgra_store, raw, VK_IMAGE_LAYOUT_GENERAL);
+        std::vector<uint8_t> sraw = storage_rgba8_copy(
+            c, bgra_store, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_STORAGE_BIT);
+        CHECK(sraw == raw,
+              "BGRA8 storage view R/B alias round-trips raw bytes");
+        write_dump(dump_dir, "storage_bgra_rgba_alias.bin", sraw);
+        destroy_image(c, bgra_store);
+    }
+    std::printf("formats_layout mutable BGRA/RGBA alias PASS\n");
 
     // ---- mutable-format storage image view (R32_UINT of RGBA8_UNORM) ----
     {
@@ -1343,6 +1628,10 @@ int main() {
             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
                 VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
             {VK_FORMAT_R32_UINT, VK_FORMAT_R8G8B8A8_UNORM});
+        Image bgra_draw = make_image(
+            c, VK_FORMAT_B8G8R8A8_UNORM, 8, 8, draw_usage,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM});
 
         DrawResult rs = draw_to_image(c, native_srgb, VK_FORMAT_R8G8B8A8_SRGB,
                                       false, 0);
@@ -1356,14 +1645,21 @@ int main() {
             c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, true,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-        CHECK(rs.ok && ru.ok && rm.ok && re.ok, "all draws completed");
-        if (rs.ok && ru.ok && rm.ok && re.ok) {
+        DrawResult rb = draw_to_image(
+            c, bgra_draw, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        CHECK(rs.ok && ru.ok && rm.ok && re.ok && rb.ok,
+              "all draws completed");
+        if (rs.ok && ru.ok && rm.ok && re.ok && rb.ok) {
             CHECK(rm.bytes == rs.bytes,
                   "mutable sRGB view draw matches native sRGB draw");
             CHECK(rm.bytes != ru.bytes,
                   "mutable sRGB view draw differs from UNORM draw");
             CHECK(re.bytes == ru.bytes,
                   "extended-usage RGBA8 view draw matches native UNORM draw");
+            CHECK(rb.bytes == ru.bytes,
+                  "BGRA8 base/RGBA8 view draw matches native RGBA8 draw");
             // Exact linear/sRGB encoding for the constant fragment colour.
             uint32_t px_u = 0, px_s = 0;
             std::memcpy(&px_u, ru.bytes.data(), 4);
@@ -1377,13 +1673,119 @@ int main() {
             write_dump(dump_dir, "draw_unorm_native.bin", ru.bytes);
             write_dump(dump_dir, "draw_srgb_mutable.bin", rm.bytes);
             write_dump(dump_dir, "draw_ext_usage.bin", re.bytes);
+            write_dump(dump_dir, "draw_bgra_alias.bin", rb.bytes);
         }
+        destroy_image(c, bgra_draw);
         destroy_image(c, ext_img);
         destroy_image(c, mut);
         destroy_image(c, native_unorm);
         destroy_image(c, native_srgb);
     }
     std::printf("formats_layout mutable-format draw PASS\n");
+
+    // ---- mutable MSAA resolve across BGRA8/RGBA8 base formats -----------
+    {
+        const uint32_t w = 4, h = 4;
+        Image src{};
+        CHECK(try_create_image(c, VK_FORMAT_R8G8B8A8_UNORM, w, h,
+                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, {},
+                               VK_IMAGE_LAYOUT_UNDEFINED, &src, 4) ==
+                  VK_SUCCESS,
+              "create 4x RGBA8 resolve source");
+        Image dst = make_image(
+            c, VK_FORMAT_B8G8R8A8_UNORM, w, h,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+            VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM});
+        VkImageView src_view = make_view(
+            c, src, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        VkImageView dst_view = make_view(
+            c, dst, VK_FORMAT_R8G8B8A8_UNORM, true,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkAttachmentDescription att[2]{};
+        att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
+        att[0].samples = VK_SAMPLE_COUNT_4_BIT;
+        att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att[1] = att[0];
+        att[1].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[1].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        VkAttachmentReference cref{
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference rref{
+            1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 1;
+        sub.pColorAttachments = &cref;
+        sub.pResolveAttachments = &rref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass rp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+        VkImageView fb_views[2] = {src_view, dst_view};
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 2;
+        fbi.pAttachments = fb_views;
+        fbi.width = w;
+        fbi.height = h;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+        Buffer out_buf = make_buffer(c, w * h * 4,
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        c.begin();
+        VkClearValue cv{};
+        cv.color.float32[0] = 0.25f;
+        cv.color.float32[1] = 0.5f;
+        cv.color.float32[2] = 0.75f;
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {w, h}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &cv;
+        vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        VkBufferImageCopy cp{};
+        cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.imageExtent = {w, h, 1};
+        vkCmdCopyImageToBuffer(c.cb, dst.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               out_buf.buffer, 1, &cp);
+        c.submit();
+        std::vector<uint8_t> got = read_buffer(c, out_buf, w * h * 4);
+        bool exact = true;
+        const uint8_t want[4] = {64, 128, 191, 255};
+        for (uint32_t i = 0; i < w * h; ++i)
+            if (std::memcmp(got.data() + i * 4, want, 4) != 0) exact = false;
+        CHECK(exact, "BGRA8/RGBA8 mutable resolve alias bytes exact");
+        write_dump(dump_dir, "resolve_bgra_alias.bin", got);
+        destroy_buffer(c, out_buf);
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        vkDestroyImageView(c.device, src_view, nullptr);
+        vkDestroyImageView(c.device, dst_view, nullptr);
+        destroy_image(c, dst);
+        destroy_image(c, src);
+    }
+    std::printf("formats_layout mutable resolve alias PASS\n");
     std::printf("test_formats_layout: %s\n",
                 g_failures == 0 ? "PASS" : "FAIL");
 

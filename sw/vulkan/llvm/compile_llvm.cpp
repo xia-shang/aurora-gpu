@@ -15,9 +15,13 @@ namespace {
 // OpFunctionCall) into @main because AISA has no call instruction; instcombine
 // and simplifycfg canonicalise the address arithmetic before the AISA emitter
 // consumes it.  LOOP-VECTORIZE/SLP are not run because the AISA backend
-// consumes scalarised IR on purpose.
+// consumes scalarised IR on purpose.  InstCombine's outer fixpoint loop is
+// bounded to one iteration by default in LLVM 18, which aborts on the small
+// set of generated shaders whose first round still exposes another combine
+// opportunity; allow a few iterations so those reach a fixpoint.
 constexpr const char* kOptPasses =
-    "verify,always-inline,globaldce,sroa,mem2reg,instcombine,simplifycfg";
+    "verify,always-inline,globaldce,sroa,mem2reg,instcombine<max-iterations=8>,"
+    "simplifycfg";
 
 }  // namespace
 

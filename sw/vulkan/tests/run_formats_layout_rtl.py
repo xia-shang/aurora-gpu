@@ -32,16 +32,23 @@ CASES = {
     "draw_unorm_native.bin": 8 * 8 * 4,
     "draw_srgb_mutable.bin": 8 * 8 * 4,
     "draw_ext_usage.bin": 8 * 8 * 4,
+    "draw_bgra_alias.bin": 8 * 8 * 4,
+    "sample_bgra_rgba_mutable.bin": 64 * 16,
+    "storage_bgra_rgba_alias.bin": 64 * 4,
+    "resolve_bgra_alias.bin": 4 * 4 * 4,
 }
 MARKERS = (
     "formats_layout extension/feature contract PASS",
     "formats_layout image format list/query validation PASS",
     "formats_layout mutable view/extended usage validation PASS",
+    "formats_layout clear format matrix PASS",
     "formats_layout mutable sampling compute PASS",
+    "formats_layout mutable BGRA/RGBA alias PASS",
     "formats_layout mutable storage compute PASS",
     "formats_layout extended usage compute PASS",
     "formats_layout relaxed layout compute PASS",
     "formats_layout mutable-format draw PASS",
+    "formats_layout mutable resolve alias PASS",
     "test_formats_layout: PASS",
 )
 
@@ -102,11 +109,11 @@ def main() -> int:
         r"cycles=(\d+)", rtl_log)
     draws = rtl_log.count("aurora-gfx-rtl: draw")
     print(f"info: RTL compute dispatches={len(kernels)}, draws={draws}")
-    if len(kernels) < 6:
+    if len(kernels) < 9:
         failures.append(f"RTL executed only {len(kernels)} compute dispatches, "
-                        "expected >= 6")
-    if draws < 4:
-        failures.append(f"RTL executed only {draws} draws, expected >= 4")
+                        "expected >= 9")
+    if draws < 5:
+        failures.append(f"RTL executed only {draws} draws, expected >= 5")
     if "aurora-rtl: raster" not in rtl_log or "aurora-rtl: rop" not in rtl_log:
         failures.append("RTL draws did not execute rasterizer/ROP")
 

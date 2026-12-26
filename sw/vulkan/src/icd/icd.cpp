@@ -54,6 +54,7 @@
 #include "maintenance.hpp"
 #include "descriptor_rules.hpp"
 #include "query_support.hpp"
+#include "format_view_alias.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -6788,6 +6789,15 @@ bool fill_null_sampled_descriptor(VkDevice_T* device,
     return true;
 }
 
+// True when a view whose format differs in BGRA8 component order from the
+// image's creation format observes the raw mutable-format memory with R/B
+// swapped relative to the canonical RGBA8 internal byte order.
+bool format_view_rb_alias_swap(VkFormat view_format, VkFormat image_format) {
+    return format_bytes_per_pixel(view_format) == 4 &&
+           is_bgra8_image_format(view_format) !=
+               is_bgra8_image_format(image_format);
+}
+
 VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                    const VkPipeline_T* p,
                                    std::vector<uint8_t>* constants,
@@ -6824,12 +6834,24 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
         }
     }
     const uint64_t zero = 0;
+    std::memset(constants->data() + aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE, 0,
+                aurora::abi::TEXTURE_DESCRIPTOR_MAX * sizeof(uint32_t));
 
     auto fill_sampled_valid = [&](uint32_t slot_off,
                                   const aurora::BindingSlot& b,
                                   const AuroraImageDesc& img) -> VkResult {
             VkImage_T* image = img.view->image;
             const VkFormat view_format = img.view->format;
+            if (format_view_rb_alias_swap(view_format, image->info.format) &&
+                (b.count > 1 || b.runtime_array)) {
+                *error = "sampled image descriptor array for set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) +
+                         " cannot use a BGRA8/RGBA8 mutable-view alias "
+                         "swap (descriptor arrays are bounded to identity "
+                         "mutable formats)";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             const bool view_cube =
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
@@ -7024,6 +7046,20 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 const uint64_t image_base = image->device_address;
                 std::memcpy(constants->data() + slot_off, &image_base, 8);
                 std::memcpy(constants->data() + slot_off + 8, &image->size, 8);
+                const uint32_t alias_slot =
+                    (slot_off - aurora::abi::DESCRIPTOR_TABLE) /
+                    aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (alias_slot < aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+                    const uint32_t alias =
+                        format_view_rb_alias_swap(view_format,
+                                                  image->info.format)
+                            ? aurora::abi::TEXTURE_ALIAS_FLAG_RB_SWAP
+                            : 0u;
+                    std::memcpy(constants->data() +
+                                    aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE +
+                                    alias_slot * sizeof(uint32_t),
+                                &alias, 4);
+                }
                 return VK_SUCCESS;
             }
             const bool shadow_image =
@@ -7124,25 +7160,15 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              "anisotropy";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                const VkBorderColor bc = img.sampler->border_color;
-                if (bc != VK_BORDER_COLOR_INT_TRANSPARENT_BLACK &&
-                    bc != VK_BORDER_COLOR_INT_OPAQUE_BLACK &&
-                    bc != VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
-                    *error = "integer sampled images require an integer border "
-                             "colour (VK_BORDER_COLOR_INT_*)";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
+                // Vulkan defines the sampled texel as undefined when the
+                // sampler borderColor type does not match an integer image
+                // view, rather than making the descriptor invalid.  Accept
+                // both enum families and map the border colour
+                // deterministically below.
             } else if (!shadow_image) {
-                const VkBorderColor bc =
-                    img.sampler ? img.sampler->border_color
-                                : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-                if (bc == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK ||
-                    bc == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
-                    bc == VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
-                    *error = "non-integer sampled images require a float "
-                             "border colour (VK_BORDER_COLOR_FLOAT_*)";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
+                // Likewise accept integer border colours on non-integer views;
+                // texel input validation makes only the border result
+                // undefined.
             }
             if (hdr_float_image) {
                 if (!img.sampler) {
@@ -7520,6 +7546,20 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         8);
             std::memcpy(constants->data() + slot_off + 8,
                         &image->size, 8);
+            const uint32_t alias_slot =
+                (slot_off - aurora::abi::DESCRIPTOR_TABLE) /
+                aurora::abi::DESCRIPTOR_SLOT_BYTES;
+            if (alias_slot < aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+                const uint32_t alias =
+                    format_view_rb_alias_swap(view_format,
+                                              image->info.format)
+                        ? aurora::abi::TEXTURE_ALIAS_FLAG_RB_SWAP
+                        : 0u;
+                std::memcpy(constants->data() +
+                                aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE +
+                                alias_slot * sizeof(uint32_t),
+                            &alias, 4);
+            }
             return VK_SUCCESS;
     };
 
@@ -7723,6 +7763,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const uint32_t row_pitch =
                 static_cast<uint32_t>(vg.row_pitch);
             const uint32_t zero = 0;
+            const uint32_t flag_word =
+                format_view_rb_alias_swap(view_format, image->info.format)
+                    ? aurora::abi::STORAGE_IMAGE_FLAG_RB_SWAP
+                    : 0u;
             uint8_t* d = constants->data() + desc;
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &view_base, 8);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
@@ -7730,7 +7774,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, &row_pitch,
                         4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
-            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &zero, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &flag_word, 4);
             std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
             // Also publish the whole image range (base of layer 0, not the
             // view's layer offset) in the ordinary descriptor slot so the
@@ -8034,6 +8078,20 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(d + aurora::abi::TEXTURE_MIP_COUNT, &mip_word,
                             4);
                 std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);
+                const uint32_t input_alias_slot =
+                    (slot_off - aurora::abi::DESCRIPTOR_TABLE) /
+                    aurora::abi::DESCRIPTOR_SLOT_BYTES;
+                if (input_alias_slot < aurora::abi::TEXTURE_DESCRIPTOR_MAX) {
+                    const uint32_t alias =
+                        format_view_rb_alias_swap(img.view->format,
+                                                  image->info.format)
+                            ? aurora::abi::TEXTURE_ALIAS_FLAG_RB_SWAP
+                            : 0u;
+                    std::memcpy(constants->data() +
+                                    aurora::abi::TEXTURE_ALIAS_FLAGS_TABLE +
+                                    input_alias_slot * sizeof(uint32_t),
+                                &alias, 4);
+                }
                 std::memcpy(constants->data() + slot_off, &base, 8);
                 std::memcpy(constants->data() + slot_off + 8, &image->size,
                             8);
@@ -8938,6 +8996,8 @@ AttachmentGeometry attachment_geometry(const VkImage_T* image,
     return g;
 }
 
+#include "format_clear.hpp"
+
 VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                   const VkClearColorValue& color,
                                   const VkRect2D& rect, std::string* error,
@@ -8954,10 +9014,13 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
     }
     const AttachmentGeometry ag = attachment_geometry(image, view, layer);
     pixels += ag.offset;
-    if (!is_color_attachment_format(fmt)) {
+    uint8_t texel[16];
+    if (!clear_color_format_supported(fmt) ||
+        !pack_clear_color_value(fmt, color, texel)) {
         *error = "vkCmdClearColorImage: format " +
                  std::to_string(static_cast<int>(fmt)) +
-                 " is not a ROP v2 colour attachment";
+                 " has no implemented clear conversion (compressed/depth/"
+                 "YCbCr formats are rejected)";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -8965,9 +9028,10 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                 &y1))
         return VK_SUCCESS;
     const uint32_t bpp = format_bytes_per_pixel(fmt);
-    const bool rgba32f = is_rgba32f_image_format(fmt);
-    uint32_t w0 = 0, w1 = 0;
-    pack_color_storage(fmt, color.float32, &w0, &w1);
+    if (bpp == 4 &&
+        is_bgra8_image_format(fmt) !=
+            is_bgra8_image_format(image->info.format))
+        aurora_icd_alias::swap_rb_bytes(texel);
     const uint32_t samples = image_sample_count(image);
     for (uint32_t y = y0; y < y1; ++y) {
         uint8_t* row = pixels + static_cast<uint64_t>(y) * ag.row_pitch;
@@ -8975,18 +9039,7 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
             for (uint32_t s = 0; s < samples; ++s) {
                 uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
                                          bpp;
-                if (rgba32f) {
-                    std::memcpy(dst, color.float32, 16);
-                } else if (bpp == 1) {
-                    const uint8_t b = static_cast<uint8_t>(w0 & 0xFFu);
-                    std::memcpy(dst, &b, 1);
-                } else if (bpp == 2) {
-                    const uint16_t h = static_cast<uint16_t>(w0 & 0xFFFFu);
-                    std::memcpy(dst, &h, 2);
-                } else {
-                    std::memcpy(dst, &w0, 4);
-                    if (bpp == 8) std::memcpy(dst + 4, &w1, 4);
-                }
+                std::memcpy(dst, texel, bpp);
             }
         }
     }
@@ -9095,7 +9148,9 @@ VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
 // clear/load value, so edges blend with the background without bleeding.
 VkResult execute_resolve_color_regions(
     VkDevice_T* device, VkImage_T* src, VkImage_T* dst,
-    const std::vector<ImageResolveRegion>& regions, std::string* error) {
+    const std::vector<ImageResolveRegion>& regions, std::string* error,
+    VkFormat view_format = VK_FORMAT_UNDEFINED,
+    VkFormat dst_view_format = VK_FORMAT_UNDEFINED) {
     if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
         !is_obj(&dst->h, ObjType::Image)) {
         *error = "resolve: invalid source/destination image";
@@ -9111,13 +9166,35 @@ VkResult execute_resolve_color_regions(
         *error = "resolve: source must be 4x or 8x and destination 1x";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!is_color_attachment_format(src->info.format) ||
-        is_rgba32f_image_format(src->info.format) ||
-        is_narrow_color_attachment_format(src->info.format) ||
-        src->info.format != dst->info.format) {
+    const VkFormat fmt =
+        view_format == VK_FORMAT_UNDEFINED ? src->info.format : view_format;
+    const VkFormat dst_fmt =
+        dst_view_format != VK_FORMAT_UNDEFINED
+            ? dst_view_format
+            : (view_format != VK_FORMAT_UNDEFINED ? view_format
+                                                  : dst->info.format);
+    const bool formats_match =
+        view_format == VK_FORMAT_UNDEFINED &&
+                dst_view_format == VK_FORMAT_UNDEFINED
+            ? src->info.format == dst->info.format
+            : dst_fmt == fmt;
+    if (!is_color_attachment_format(fmt) ||
+        is_rgba32f_image_format(fmt) ||
+        is_narrow_color_attachment_format(fmt) || !formats_match) {
         *error = "resolve: only matching ROP colour-attachment formats "
                  "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16) are supported; narrow "
                  "R8/R8G8 and RGBA32F targets do not support resolve";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const bool swap_src =
+        format_view_rb_alias_swap(fmt, src->info.format);
+    const bool swap_dst =
+        format_view_rb_alias_swap(dst_fmt, dst->info.format);
+    const bool swap_out = swap_src != swap_dst;
+    if ((swap_src || swap_dst) &&
+        fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+        *error = "resolve: BGRA8/RGBA8 mutable-view alias resolve is not "
+                 "supported with the packed A2B10G10R10 layout";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const uint32_t src_width = src->info.extent.width;
@@ -9148,7 +9225,6 @@ VkResult execute_resolve_color_regions(
         *error = "resolve destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const VkFormat fmt = src->info.format;
     const uint32_t bpp = format_bytes_per_pixel(fmt);
     for (const ImageResolveRegion& rr : regions) {
         for (uint32_t y = 0; y < rr.height; ++y) {
@@ -9202,6 +9278,7 @@ VkResult execute_resolve_color_regions(
                     std::memcpy(drow + 4ull * dx, &out, 4);
                     continue;
                 }
+                uint8_t px[4] = {0, 0, 0, 0};
                 for (int c = 0; c < 4; ++c) {
                     uint32_t sum = 0;
                     for (uint32_t s = 0; s < src_samples; ++s)
@@ -9209,10 +9286,11 @@ VkResult execute_resolve_color_regions(
                             srow[static_cast<uint64_t>(src_samples * sx + s) *
                                      4 +
                                  c]);
-                    drow[4ull * dx + c] =
-                        static_cast<uint8_t>((sum + src_samples / 2) /
-                                             src_samples);
+                    px[c] = static_cast<uint8_t>((sum + src_samples / 2) /
+                                                 src_samples);
                 }
+                if (swap_out) std::swap(px[0], px[2]);
+                std::memcpy(drow + 4ull * dx, px, 4);
             }
         }
     }
@@ -9231,7 +9309,10 @@ VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
 
 VkResult execute_resolve_color_rect(VkDevice_T* device, VkImage_T* src,
                                     VkImage_T* dst, const VkRect2D& rect,
-                                    std::string* error) {
+                                    std::string* error,
+                                    VkFormat view_format = VK_FORMAT_UNDEFINED,
+                                    VkFormat dst_view_format =
+                                        VK_FORMAT_UNDEFINED) {
     std::vector<ImageResolveRegion> regions;
     if (rect.extent.width && rect.extent.height) {
         regions.push_back(ImageResolveRegion{rect.offset.x, rect.offset.y,
@@ -9239,7 +9320,8 @@ VkResult execute_resolve_color_rect(VkDevice_T* device, VkImage_T* src,
                                              rect.extent.width,
                                              rect.extent.height});
     }
-    return execute_resolve_color_regions(device, src, dst, regions, error);
+    return execute_resolve_color_regions(device, src, dst, regions, error,
+                                         view_format, dst_view_format);
 }
 
 // Map a VkResolveModeFlagBits to the bounded ROP mode encoding: 0 NONE,
@@ -9512,7 +9594,9 @@ VkResult execute_resolve_depth_stencil_rtl(VkDevice_T* device, VkImage_T* src,
 VkResult execute_rtl_resolve_color_job(
     VkDevice_T* device, const std::vector<VkImage_T*>& colors,
     const std::vector<VkImage_T*>& resolves, uint32_t samples,
-    std::string* error) {
+    std::string* error,
+    const std::vector<VkFormat>* view_formats = nullptr,
+    const std::vector<VkFormat>* dst_view_formats = nullptr) {
     const uint32_t width = colors[0]->info.extent.width;
     const uint32_t height = colors[0]->info.extent.height;
     std::string err;
@@ -9535,16 +9619,44 @@ VkResult execute_rtl_resolve_color_job(
     job.color_count = static_cast<uint32_t>(colors.size());
     job.fragment_base = frag_alloc.base;
     job.count_addr = frag_alloc.base + 128;
-    for (const VkImage_T* color : colors) {
-        if (is_rgba32f_image_format(color->info.format) ||
-            is_narrow_color_attachment_format(color->info.format)) {
+    auto resolve_view_fmt = [&](size_t i) -> VkFormat {
+        if (view_formats && i < view_formats->size())
+            return (*view_formats)[i];
+        return colors[i]->info.format;
+    };
+    auto resolve_dst_fmt = [&](size_t i) -> VkFormat {
+        if (dst_view_formats && i < dst_view_formats->size())
+            return (*dst_view_formats)[i];
+        return resolves[i]->info.format;
+    };
+    std::vector<bool> swap_out(colors.size(), false);
+    for (size_t i = 0; i < colors.size(); ++i) {
+        const VkFormat fmt = resolve_view_fmt(i);
+        const VkFormat dst_fmt = resolve_dst_fmt(i);
+        if (is_rgba32f_image_format(fmt) ||
+            is_narrow_color_attachment_format(fmt)) {
             *error = "RTL colour resolve: RGBA32F and narrow R8/R8G8 targets "
                      "are 1x replace-only and do not support MSAA resolve";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        const bool swap_src = format_view_rb_alias_swap(fmt, colors[i]->info.format);
+        const bool swap_dst =
+            format_view_rb_alias_swap(dst_fmt, resolves[i]->info.format);
+        if ((swap_src || swap_dst) && fmt != dst_fmt) {
+            *error = "RTL colour resolve: mismatched mutable-view formats";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if ((swap_src || swap_dst) &&
+            fmt == VK_FORMAT_A2B10G10R10_UNORM_PACK32) {
+            *error = "RTL colour resolve: BGRA8/RGBA8 mutable-view alias "
+                     "resolve is not supported with the packed A2B10G10R10 "
+                     "layout";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        swap_out[i] = swap_src != swap_dst;
     }
     uint32_t fmt0 = 0;
-    if (!rtl_color_format(colors[0]->info.format, &fmt0)) {
+    if (!rtl_color_format(resolve_view_fmt(0), &fmt0)) {
         *error = "RTL colour resolve: unsupported format";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -9554,21 +9666,21 @@ VkResult execute_rtl_resolve_color_job(
     if (colors.size() > 1) {
         job.color_base1 = colors[1]->device_address;
         uint32_t f = 0;
-        rtl_color_format(colors[1]->info.format, &f);
+        rtl_color_format(resolve_view_fmt(1), &f);
         job.color_format1 = f;
         job.resolve_base1 = resolves[1]->device_address;
     }
     if (colors.size() > 2) {
         job.color_base2 = colors[2]->device_address;
         uint32_t f = 0;
-        rtl_color_format(colors[2]->info.format, &f);
+        rtl_color_format(resolve_view_fmt(2), &f);
         job.color_format2 = f;
         job.resolve_base2 = resolves[2]->device_address;
     }
     if (colors.size() > 3) {
         job.color_base3 = colors[3]->device_address;
         uint32_t f = 0;
-        rtl_color_format(colors[3]->info.format, &f);
+        rtl_color_format(resolve_view_fmt(3), &f);
         job.color_format3 = f;
         job.resolve_base3 = resolves[3]->device_address;
     }
@@ -9579,6 +9691,19 @@ VkResult execute_rtl_resolve_color_job(
     if (!result.ok) {
         *error = "RTL colour resolve: " + result.fault.message;
         return VK_ERROR_DEVICE_LOST;
+    }
+    for (size_t i = 0; i < resolves.size(); ++i) {
+        if (!swap_out[i]) continue;
+        uint8_t* pixels = image_pixels(device, resolves[i], &err);
+        if (!pixels) {
+            *error = "RTL colour resolve alias swap: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        for (uint32_t y = 0; y < height; ++y) {
+            uint8_t* row =
+                pixels + static_cast<uint64_t>(y) * resolves[i]->row_pitch;
+            aurora_icd_alias::swap_rb_row(row, width);
+        }
     }
     return VK_SUCCESS;
 }
@@ -10913,9 +11038,15 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                                        : format;
     uint32_t color_format = 0;
     if (!rtl_color_format(fmt, &color_format)) {
-        *error = "RTL colour clear: unsupported format " +
-                 std::to_string(static_cast<int>(fmt));
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        // Transfer/clear eligible formats outside the ROP v2 attachment matrix
+        // (for example R32/RGBA16 storage formats and RGBA8 integer views)
+        // are cleared through the same format conversion used by the host
+        // reference backend.
+        const VkRect2D full{{0, 0},
+                            {image->info.extent.width,
+                             image->info.extent.height}};
+        return execute_clear_color_rect(device, image, color, full, error, layer,
+                                        fmt);
     }
     const AttachmentGeometry ag = attachment_geometry(image, view, layer);
     const uint32_t samples = image_sample_count(image);
@@ -10925,6 +11056,10 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
     }
     uint32_t w0 = 0, w1 = 0;
     pack_color_storage(fmt, color.float32, &w0, &w1);
+    if (format_bytes_per_pixel(fmt) == 4 &&
+        is_bgra8_image_format(fmt) !=
+            is_bgra8_image_format(image->info.format))
+        w0 = aurora_icd_alias::swap_rb_word(w0);
     aurora::RopJob job;
     job.width = ag.width;
     job.height = ag.height;
@@ -12061,6 +12196,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                    ? target.color_formats[t]
                    : target.colors[t]->info.format;
     };
+    auto color_bgra_swap = [&](uint32_t t) -> bool {
+        if (t >= target.colors.size()) return false;
+        const VkFormat vf = color_fmt(t);
+        return format_bytes_per_pixel(vf) == 4 &&
+               is_bgra8_image_format(vf) !=
+                   is_bgra8_image_format(target.colors[t]->info.format);
+    };
     const VkFormat depth_fmt =
         target.depth_format != VK_FORMAT_UNDEFINED
             ? target.depth_format
@@ -12107,6 +12249,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                          "are unsupported)";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
+        }
+        if (color_bgra_swap(i) &&
+            ((i < p->graphics.blend_enables.size() &&
+              p->graphics.blend_enables[i]) ||
+             (i < p->graphics.blend_generic.size() &&
+              p->graphics.blend_generic[i]) ||
+             p->graphics.logic_op_enable)) {
+            *error = "vkCmdDraw: BGRA/RGBA mutable-view alias colour "
+                     "attachment " +
+                     std::to_string(i) +
+                     " supports replace/write-mask only (blend/logicOp are "
+                     "unsupported)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
     uint32_t rgba32f_attachments = 0;
@@ -13779,6 +13934,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             uint32_t word0 = 0, word1 = 0;
             pack_color_source(color_fmt(t), color, &word0,
                               &word1);
+            if (color_bgra_swap(t))
+                word0 = aurora_icd_alias::swap_rb_word(word0);
             if (t == 0 && color_formats[0] == 3) {
                 std::memcpy(dst_rec + 28, &word0, 4);
                 std::memcpy(dst_rec + 32, &word1, 4);
@@ -13792,6 +13949,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(s1, crec + fi.dual_source_offset, 16);
             uint32_t sw0 = 0, sw1 = 0;
             pack_color_source(color_fmt(0), s1, &sw0, &sw1);
+            if (color_bgra_swap(0))
+                sw0 = aurora_icd_alias::swap_rb_word(sw0);
             std::memcpy(dst_rec + 48, &sw0, 4);
             std::memcpy(dst_rec + 52, &sw1, 4);
         }
@@ -13823,7 +13982,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.depth_write = late_tests && depth_test_used &&
                       depth_image != nullptr && rtl_depth_write;
     rj2.depth_func = depth_func;
-    rj2.write_mask = p->graphics.color_write_mask;
+    rj2.write_mask =
+        color_bgra_swap(0)
+            ? aurora_icd_alias::swap_rb_mask(
+                  p->graphics.color_write_mask)
+            : p->graphics.color_write_mask;
     rj2.color_format = color_format;
     rj2.color_count = color_count;
     const uint64_t mrt_bases[4] = {
@@ -13838,9 +14001,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.color_format2 = color_count > 2 ? color_formats[2] : 0;
     rj2.color_format3 = color_count > 3 ? color_formats[3] : 0;
     auto gfx_mask = [&](uint32_t t) -> uint32_t {
-        return t < p->graphics.color_write_masks.size()
-                   ? p->graphics.color_write_masks[t]
-                   : 0xF;
+        const uint32_t m =
+            t < p->graphics.color_write_masks.size()
+                ? p->graphics.color_write_masks[t]
+                : 0xFu;
+        return (t < color_count && color_bgra_swap(t))
+                   ? aurora_icd_alias::swap_rb_mask(m)
+                   : m;
     };
     auto gfx_blend = [&](uint32_t t) -> uint32_t {
         if (t >= p->graphics.blend_enables.size()) return 0;
@@ -14625,13 +14792,21 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         });
         return VK_SUCCESS;
     }
-    const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+    const uint32_t src_pitch = image_mip_pitch(src, src_mip);
     const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
     const uint64_t src_slice = image_mip_slice_size(src, src_mip);
     const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
     const uint32_t width = r.extent.width;
     const uint32_t height = r.extent.height;
     const uint64_t row_bytes = static_cast<uint64_t>(width) * bpp;
+    // vkCmdCopyImage copies raw texel-block bytes.  The ICD stores BGRA8 in
+    // canonical internal byte order, so a copy between a BGRA8 and a non-BGRA8
+    // image must swap the two outer color bytes per texel to preserve Vulkan's
+    // raw memory reinterpretation.
+    const bool swap_bgra_alias =
+        samples == 1 && bpp == 4 &&
+        is_bgra8_image_format(src->info.format) !=
+            is_bgra8_image_format(dst->info.format);
     for_each_slice([&](uint32_t sl, uint32_t sz, uint32_t dl, uint32_t dz) {
         const uint64_t src_slice_base =
             image_subresource_offset(src, sl, src_mip) +
@@ -14650,6 +14825,8 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
                 static_cast<uint64_t>(r.dst_offset.x) * bpp;
             std::memmove(dp + dst_off, sp + src_off,
                          static_cast<size_t>(row_bytes));
+            if (swap_bgra_alias)
+                aurora_icd_alias::swap_rb_row(dp + dst_off, width);
         }
     });
     return VK_SUCCESS;
@@ -14870,6 +15047,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                    ? target.color_formats[t]
                    : target.colors[t]->info.format;
     };
+    auto color_bgra_swap = [&](uint32_t t) -> bool {
+        if (t >= target.colors.size()) return false;
+        const VkFormat vf = color_fmt(t);
+        return format_bytes_per_pixel(vf) == 4 &&
+               is_bgra8_image_format(vf) !=
+                   is_bgra8_image_format(target.colors[t]->info.format);
+    };
     const VkFormat depth_fmt =
         target.depth_format != VK_FORMAT_UNDEFINED
             ? target.depth_format
@@ -14934,6 +15118,19 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             *error = "vkCmdDraw: RGBA32F colour attachment " +
                      std::to_string(i) +
                      " supports replace-only blending (blendEnable false)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (color_bgra_swap(i) &&
+            ((i < p->graphics.blend_enables.size() &&
+              p->graphics.blend_enables[i]) ||
+             (i < p->graphics.blend_generic.size() &&
+              p->graphics.blend_generic[i]) ||
+             p->graphics.logic_op_enable)) {
+            *error = "vkCmdDraw: BGRA/RGBA mutable-view alias colour "
+                     "attachment " +
+                     std::to_string(i) +
+                     " supports replace/write-mask only (blend/logicOp are "
+                     "unsupported)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -15708,12 +15905,18 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     std::memcpy(color_f32.data() + 4 * t, c, 16);
                     pack_color_source(color_fmt(t), c,
                                       &word0s[t], &word1s[t]);
+                    if (color_bgra_swap(t))
+                        word0s[t] =
+                            aurora_icd_alias::swap_rb_word(word0s[t]);
                     bmodes[t] = t < p->graphics.blend_enables.size() &&
                                         p->graphics.blend_enables[t]
                                     ? p->graphics.blend_modes[t]
                                     : 0;
                     if (t < p->graphics.color_write_masks.size())
                         masks[t] = p->graphics.color_write_masks[t];
+                    if (color_bgra_swap(t))
+                        masks[t] =
+                            aurora_icd_alias::swap_rb_mask(masks[t]);
                 }
                 uint32_t src1_word0 = 0, src1_word1 = 0;
                 if (fi.has_dual_source && color_count > 0) {
@@ -15721,6 +15924,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     std::memcpy(c1, out_rec + fi.dual_source_offset, 16);
                     pack_color_source(color_fmt(0), c1,
                                       &src1_word0, &src1_word1);
+                    if (color_bgra_swap(0))
+                        src1_word0 =
+                            aurora_icd_alias::swap_rb_word(src1_word0);
                 }
                 const VkStencilOpState& st = p->graphics.stencil;
                 const bool late = !fi.early_fragment_tests;
@@ -15796,6 +16002,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     uint32_t w0 = 0, w1 = 0;
                     pack_color_source(color_fmt(t), c,
                                       &w0, &w1);
+                    if (color_bgra_swap(t))
+                        w0 = aurora_icd_alias::swap_rb_word(w0);
                     if (p->graphics.alpha_to_one)
                         apply_alpha_to_one(color_formats[t], &w0, &w1);
                     src_words[t] = w0;
@@ -15805,6 +16013,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         std::memcpy(c1, out_rec + fi.dual_source_offset, 16);
                         pack_color_source(color_fmt(0), c1,
                                           &src1_words[t], &src1_word1s[t]);
+                        if (color_bgra_swap(0))
+                            src1_words[t] = aurora_icd_alias::swap_rb_word(
+                                src1_words[t]);
                     }
                     bmodes[t] = t < p->graphics.blend_enables.size() &&
                                         p->graphics.blend_enables[t]
@@ -15812,6 +16023,9 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                     : 0;
                     if (t < p->graphics.color_write_masks.size())
                         masks[t] = p->graphics.color_write_masks[t];
+                    if (color_bgra_swap(t))
+                        masks[t] =
+                            aurora_icd_alias::swap_rb_mask(masks[t]);
                 }
                 const bool late = !fi.early_fragment_tests;
                 const bool depth_active =
@@ -16430,8 +16644,14 @@ bool validate_image_barrier_layout_and_range(
     // operations (the storage and mip layout are identical).
     const bool d16_dual =
         img->info.format == VK_FORMAT_D16_UNORM && !depth_image;
-    const bool storage_only = is_storage_only_format(img->info.format) &&
-        !is_integer_sampled_format(img->info.format);
+    // Plain storage-only images keep the storage/transfer layout subset
+    // (e.g. SHADER_READ_ONLY_OPTIMAL stays invalid).  Extended-usage mutable
+    // images may expose compatible colour/sampled views, so they use the
+    // general colour-aspect layout subset below.
+    const bool storage_only =
+        is_storage_only_format(img->info.format) &&
+        !is_integer_sampled_format(img->info.format) &&
+        (img->info.flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) == 0;
     const bool separate_ds =
         cb && reinterpret_cast<VkDevice_T*>(cb->device)
                   ->separate_depth_stencil_layouts;
@@ -18106,10 +18326,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdClearColorImage: image is not bound";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (!is_color_attachment_format(c.image->info.format)) {
-                    *error = "vkCmdClearColorImage: image is not a ROP v2 "
-                             "colour attachment";
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (!clear_color_format_supported(c.image->info.format)) {
+                    *error = "vkCmdClearColorImage: image format is not an "
+                             "uncompressed colour clear format";
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
                 }
                 VkResult r;
                 const VkRect2D full_rect{
@@ -18650,7 +18870,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         if (!device->backend->rtl_graphics() || !full_area) {
                             VkResult r = execute_resolve_color_rect(
                                 device, color_img, resolve_img,
-                                exec_render_area, error);
+                                exec_render_area, error,
+                                fb_colors[j] ? fb_colors[j]->format
+                                             : VK_FORMAT_UNDEFINED,
+                                rv ? rv->format : VK_FORMAT_UNDEFINED);
                             if (r != VK_SUCCESS) return r;
                         }
                         resolve_img->layout =
@@ -18692,6 +18915,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     std::vector<VkImage_T*> srcs, dsts;
+                    std::vector<VkFormat> src_formats, dst_formats;
                     for (size_t i = 0; i < last.colors.size(); ++i) {
                         if (last.resolves[i].attachment ==
                             VK_ATTACHMENT_UNUSED)
@@ -18707,12 +18931,16 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         srcs.push_back(fb_colors[j]->image);
                         dsts.push_back(
                             end_views->resolve_views[j]->image);
+                        src_formats.push_back(fb_colors[j]->format);
+                        dst_formats.push_back(
+                            end_views->resolve_views[j]->format);
                     }
                     if (!srcs.empty()) {
                         const uint32_t msaa_samples =
                             image_sample_count(srcs[0]);
                         VkResult r = execute_rtl_resolve_color_job(
-                            device, srcs, dsts, msaa_samples, error);
+                            device, srcs, dsts, msaa_samples, error,
+                            &src_formats, &dst_formats);
                         if (r != VK_SUCCESS) return r;
                     }
                 }
@@ -18965,6 +19193,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                     std::vector<VkImage_T*> srcs, dsts;
+                    std::vector<VkFormat> src_formats, dst_formats;
                     srcs.reserve(c.color_views.size());
                     dsts.reserve(c.color_views.size());
                     for (size_t i = 0; i < c.color_views.size(); ++i) {
@@ -18991,6 +19220,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         }
                         srcs.push_back(cv->image);
                         dsts.push_back(rv->image);
+                        src_formats.push_back(cv->format);
+                        dst_formats.push_back(rv->format);
                     }
                     if (!srcs.empty()) {
                         const bool full_area =
@@ -19000,13 +19231,14 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             const uint32_t msaa_samples =
                                 image_sample_count(srcs[0]);
                             VkResult r = execute_rtl_resolve_color_job(
-                                device, srcs, dsts, msaa_samples, error);
+                                device, srcs, dsts, msaa_samples, error,
+                                &src_formats, &dst_formats);
                             if (r != VK_SUCCESS) return r;
                         } else {
                             for (size_t i = 0; i < srcs.size(); ++i) {
                                 VkResult r = execute_resolve_color_rect(
                                     device, srcs[i], dsts[i], c.render_area,
-                                    error);
+                                    error, src_formats[i], dst_formats[i]);
                                 if (r != VK_SUCCESS) return r;
                             }
                         }
@@ -40545,11 +40777,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "attachment must be 1x", i);
                 return;
             }
-            if (rv->format != color_formats[i] ||
-                rimg->info.format != color_formats[i]) {
+            if (rv->format != color_formats[i]) {
                 ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
-                          "format %d must match the colour attachment format "
-                          "%d", i, static_cast<int>(rimg->info.format),
+                          "view format %d must match the colour attachment "
+                          "view format %d", i,
+                          static_cast<int>(rv->format),
                           static_cast<int>(color_formats[i]));
                 return;
             }
@@ -42260,9 +42492,33 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
-    if (!is_color_attachment_format(img->info.format)) {
-        ICD_ERROR("vkCmdClearColorImage: image format %d is not a ROP v2 "
-                  "colour attachment format",
+    if (!clear_color_format_supported(img->info.format)) {
+        ICD_ERROR("vkCmdClearColorImage: image format %d is not an "
+                  "uncompressed colour format supported by clear "
+                  "(compressed, depth/stencil and multi-planar formats are "
+                  "rejected)", static_cast<int>(img->info.format));
+        return;
+    }
+    // Multisampled colour attachments are bounded to render-pass/clear use
+    // (the image-creation matrix rejects TRANSFER_* on plain MSAA colour
+    // attachments), so allow an MSAA colour attachment target to be cleared
+    // even though its usage omits TRANSFER_DST.  Single-sampled images keep
+    // the strict TRANSFER_DST usage VUID.
+    const bool msaa_color_clear =
+        image_sample_count(img) > 1 &&
+        (img->info.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        is_color_attachment_format(img->info.format);
+    if ((img->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT) == 0 &&
+        !msaa_color_clear) {
+        ICD_ERROR("vkCmdClearColorImage: image was not created with "
+                  "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
+        return;
+    }
+    VkFormatProperties fp{};
+    compute_format_properties(img->info.format, &fp);
+    if ((fp.linearTilingFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) == 0) {
+        ICD_ERROR("vkCmdClearColorImage: format %d does not support "
+                  "VK_FORMAT_FEATURE_TRANSFER_DST_BIT",
                   static_cast<int>(img->info.format));
         return;
     }
@@ -42270,10 +42526,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: null colour or ranges");
         return;
     }
-    if (imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
-        !is_supported_image_layout(imageLayout)) {
-        ICD_ERROR("vkCmdClearColorImage: layout %d is not usable for clears",
-                  static_cast<int>(imageLayout));
+    if (imageLayout != VK_IMAGE_LAYOUT_GENERAL &&
+        imageLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
+        ICD_ERROR("vkCmdClearColorImage: layout %d must be GENERAL or "
+                  "TRANSFER_DST_OPTIMAL", static_cast<int>(imageLayout));
         return;
     }
     const uint32_t img_mips =

@@ -233,6 +233,9 @@ private:
                        const std::vector<Val>& args, const std::string& lhs);
     bool intrinsic_coop(const std::string& name,
                         const std::vector<Val>& args);
+    bool emit_tex_alias_swap(int out, int rd_base, int64_t comp,
+                             const Val& desc);
+    void emit_rb_word_swap(int reg, int pred);
     bool coop_fill(int tile, uint32_t bits);
     bool coop_copy(int dst, int src);
     bool coop_load(int tile, int slot, int base, int dyn, int stride,
@@ -424,6 +427,62 @@ int Backend::alloc_pred() {
 
 void Backend::free_pred(int p) {
     if (p >= 0 && p < 8) used_preds_[p] = false;
+}
+
+bool Backend::emit_tex_alias_swap(int out, int rd_base, int64_t comp,
+                                  const Val& desc) {
+    // Mutable-format BGRA8/RGBA8 views swap the R and B component registers of
+    // a sampled/fetched RGBA tuple.  Only static single-descriptor offsets are
+    // handled here; the ICD rejects alias-mismatched descriptor arrays.
+    if (comp != 0 && comp != 2) return true;
+    if (desc.kind != Val::ImmInt) return true;
+    const int64_t d = desc.imm;
+    const int64_t table = static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_TABLE);
+    const int64_t stride =
+        static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_BYTES);
+    if (d < table ||
+        d >= table + static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_MAX) *
+                         stride ||
+        ((d - table) % stride) != 0)
+        return true;
+    const uint32_t slot = static_cast<uint32_t>((d - table) / stride);
+    const int32_t flag_off = static_cast<int32_t>(
+        abi::TEXTURE_ALIAS_FLAGS_TABLE + slot * sizeof(uint32_t));
+    b_.emit(aisa::make_ldc(kScratchA, flag_off, aisa::TYP_U32));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchA, kScratchA, 1,
+                               aisa::TYP_U32));
+    PredGuard p(this);
+    if (p.p < 0) return false;
+    b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, p.p, kScratchA, 0,
+                               aisa::TYP_U32));
+    aisa::Instr mv = aisa::make_mov(out, rd_base + (comp == 0 ? 2 : 0));
+    mv.pe = true;
+    mv.pred = static_cast<uint8_t>(p.p);
+    b_.emit(mv);
+    return true;
+}
+
+void Backend::emit_rb_word_swap(int reg, int pred) {
+    // Swap bytes 0 and 2 of a 32-bit RGBA8/BGRA8 alias word when `pred` is
+    // true: t = ((v >> 16) ^ v) & 0xff; v ^= t; v ^= t << 16.
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchA, reg, 16,
+                               aisa::TYP_U32));
+    b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchA, kScratchA, reg,
+                           aisa::TYP_U32));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchA, kScratchA, 0xFF,
+                               aisa::TYP_U32));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchB, kScratchA, 16,
+                               aisa::TYP_U32));
+    aisa::Instr x1 =
+        aisa::make_alu(aisa::alu::XOR, reg, reg, kScratchA, aisa::TYP_U32);
+    x1.pe = true;
+    x1.pred = static_cast<uint8_t>(pred);
+    b_.emit(x1);
+    aisa::Instr x2 =
+        aisa::make_alu(aisa::alu::XOR, reg, reg, kScratchB, aisa::TYP_U32);
+    x2.pe = true;
+    x2.pred = static_cast<uint8_t>(pred);
+    b_.emit(x2);
 }
 
 bool Backend::pred_to_bool(int pred, Val* out) {
@@ -3065,6 +3124,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_store_b16" ||
             name == "@aurora.storage_image_load_b16_array" ||
             name == "@aurora.storage_image_store_b16_array";
+        const bool is_dim = name == "@aurora.storage_image_dim" ||
+                            name == "@aurora.storage_image_dim_array";
         int64_t desc = 0, count = 1;
         if (!int_arg(0, &desc)) return false;
         if (is_array && !int_arg(1, &count)) return false;
@@ -3077,8 +3138,6 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 0x10000)
             return fail(
                 "LLVM backend: storage-image descriptor offset out of range");
-        const bool is_dim = name == "@aurora.storage_image_dim" ||
-                            name == "@aurora.storage_image_dim_array";
         const bool is_store = name == "@aurora.storage_image_store" ||
                               name == "@aurora.storage_image_store_array" ||
                               name == "@aurora.storage_image_store_u32" ||
@@ -3123,13 +3182,30 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int rw = alloc_regs(1);
         const int rh = alloc_regs(1);
         const int rp = alloc_regs(1);
-        auto free_fields = [&]() {
+        // Mutable-format BGRA8/RGBA8 storage views carry a per-descriptor R/B
+        // byte-swap flag.  Only 4-byte load/store paths can observe it.
+        const bool need_alias = !is_b8 && !is_b16 && !is_rgba16f &&
+                                !is_atomic && !is_dim;
+        int rflag = -1;
+        auto free_fields = [&](bool keep_flag = false) {
+            if (!keep_flag && rflag >= 0) {
+                free_regs(rflag, 1);
+                rflag = -1;
+            }
             if (rp >= 0) free_regs(rp, 1);
             if (rh >= 0) free_regs(rh, 1);
             if (rw >= 0) free_regs(rw, 1);
             if (rbase >= 0) free_regs(rbase, 2);
         };
-        if (rbase < 0 || rw < 0 || rh < 0 || rp < 0) {
+        auto free_rflag = [&]() {
+            if (rflag >= 0) {
+                free_regs(rflag, 1);
+                rflag = -1;
+            }
+        };
+        if (need_alias && is_array) rflag = alloc_regs(1);
+        if (rbase < 0 || rw < 0 || rh < 0 || rp < 0 ||
+            (need_alias && is_array && rflag < 0)) {
             free_fields();
             return false;
         }
@@ -3139,6 +3215,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_mov_imm(rw, 0));
             b_.emit(aisa::make_mov_imm(rh, 0));
             b_.emit(aisa::make_mov_imm(rp, 0));
+            if (rflag >= 0) b_.emit(aisa::make_mov_imm(rflag, 0));
             const int pred = alloc_pred();
             if (pred < 0) {
                 free_fields();
@@ -3166,6 +3243,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 select_field(rw, abi::STORAGE_IMAGE_WIDTH);
                 select_field(rh, abi::STORAGE_IMAGE_HEIGHT);
                 select_field(rp, abi::STORAGE_IMAGE_ROW_PITCH);
+                if (rflag >= 0)
+                    select_field(rflag, abi::STORAGE_IMAGE_FLAGS);
             }
             free_pred(pred);
         } else {
@@ -3244,6 +3323,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         PredGuard in_range(this);
         if (in_range.p < 0) {
             free_coords();
+            free_fields();
             return false;
         }
         // In-range predicate: (xo - xc) | (yo - yc) | (width == 0) |
@@ -3277,9 +3357,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_mov(kImplScratch0, rbase));
         b_.emit(aisa::make_mov(kImplScratch1, rbase + 1));
         const bool addr_ok = add_to_pair(kImplScratch0, kScratchF);
-        free_fields();
+        free_fields(true);
         if (!addr_ok) {
             free_coords();
+            free_rflag();
             return false;
         }
         // The address pair is live in kImplScratch0/1 from this point on, so
@@ -3304,6 +3385,27 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 return true;
             }
             return reg_of(v, scratch, out);
+        };
+        auto apply_alias_swap = [&](int reg) -> bool {
+            if (!need_alias) return true;
+            PredGuard p(this);
+            if (p.p < 0) return false;
+            if (rflag >= 0) {
+                b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF, rflag,
+                                           1, aisa::TYP_U32));
+            } else {
+                b_.emit(aisa::make_ldc(
+                    kScratchF,
+                    static_cast<int32_t>(desc +
+                                         abi::STORAGE_IMAGE_FLAGS),
+                    aisa::TYP_U32));
+                b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF,
+                                           kScratchF, 1, aisa::TYP_U32));
+            }
+            b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, p.p, kScratchF,
+                                       0, aisa::TYP_U32));
+            emit_rb_word_swap(reg, p.p);
+            return true;
         };
         if (is_atomic) {
             const bool modern_arity = args.size() == (is_array ? 9u : 7u);
@@ -3409,6 +3511,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             int rd = alloc_regs(1);
             if (rd < 0) {
                 free_coords();
+                free_rflag();
                 return false;
             }
             b_.emit(aisa::make_mov_imm(rd, 0));
@@ -3418,6 +3521,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             ld.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(ld);
             free_coords();
+            if (!apply_alias_swap(rd)) {
+                free_rflag();
+                return false;
+            }
+            free_rflag();
             vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
             return true;
         }
@@ -3499,14 +3607,22 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         int vr = -1;
         if (!safe_reg_arg(varg, kScratchD, &vr)) {
             free_coords();
+            free_rflag();
+            return false;
+        }
+        b_.emit(aisa::make_mov(kScratchC, vr));
+        if (!apply_alias_swap(kScratchC)) {
+            free_coords();
+            free_rflag();
             return false;
         }
         aisa::Instr st =
-            aisa::make_stg(kImplScratch0, vr, 0, aisa::TYP_U32);
+            aisa::make_stg(kImplScratch0, kScratchC, 0, aisa::TYP_U32);
         st.pe = true;
         st.pred = static_cast<uint8_t>(in_range.p);
         b_.emit(st);
         free_coords();
+        free_rflag();
         return true;
     }
     // G6.6j: 2D array sampled-image intrinsics.  The layer coordinate is
@@ -3584,6 +3700,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int out = alloc_regs(1);
         if (out < 0) return false;
         b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3670,6 +3787,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int out = alloc_regs(1);
         if (out < 0) return false;
         b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3700,6 +3818,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int out = alloc_regs(1);
         if (out < 0) return false;
         b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3735,6 +3854,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (out < 0) return false;
         const int src = dref ? kArrRd : kArrRd + static_cast<int>(comp);
         b_.emit(aisa::make_mov(out, src));
+        if (!dref && !emit_tex_alias_swap(out, kArrRd, comp, args[0]))
+            return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3792,6 +3913,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (out < 0) return false;
         const int src = dref ? kArrRd : kArrRd + static_cast<int>(comp);
         b_.emit(aisa::make_mov(out, src));
+        if (!dref && !emit_tex_alias_swap(out, kArrRd, comp, args[0]))
+            return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3832,6 +3955,7 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const int out = alloc_regs(1);
         if (out < 0) return false;
         b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) return false;
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3896,6 +4020,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             return false;
         }
         b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, rd, comp, args[0])) {
+            free_regs(rd, 4);
+            free_regs(desc_reg, 1);
+            free_regs(uv, 2);
+            return false;
+        }
         free_regs(rd, 4);
         free_regs(desc_reg, 1);
         free_regs(uv, 2);
@@ -3954,6 +4084,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 return false;
             }
             b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
+            if (!emit_tex_alias_swap(out, rd, comp, args[0])) {
+                free_regs(rd, 4);
+                free_regs(desc_reg, 1);
+                free_regs(uv, nreg);
+                return false;
+            }
             free_regs(rd, 4);
             vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         }

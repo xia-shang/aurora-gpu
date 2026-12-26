@@ -1931,11 +1931,57 @@ bool test_integer(Ctx& ctx, const char* out_path) {
                             VK_FILTER_NEAREST,
                             VK_SAMPLER_MIPMAP_MODE_LINEAR,
                             VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
-        expect_fresh_reject("integer image with FLOAT border colour",
-                            VK_FORMAT_R8G8B8A8_UINT, "integer_fetch_u.spv",
-                            VK_FILTER_NEAREST,
-                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
-                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+        // Mismatched sampler borderColor type on a view is spec-defined as an
+        // undefined texel result, not an invalid descriptor; the ICD accepts
+        // it and uses the deterministic transparent-black mapping.  Verify the
+        // dispatch still runs and produces the expected in-range fetch.
+        {
+            Ctx n;
+            Image img{};
+            VkSampler smp = VK_NULL_HANDLE;
+            VkDeviceMemory obm = VK_NULL_HANDLE;
+            VkBuffer ob = VK_NULL_HANDLE;
+            IntPipeline p{};
+            bool good = n.init(false) &&
+                        create_image_format(n, &img, kIntTex, kIntTex, usage,
+                                            VK_FORMAT_R8G8B8A8_UINT) &&
+                        upload_scalar(n, img, VK_FORMAT_R8G8B8A8_UINT, texels,
+                                      kIntTex, kIntTex) &&
+                        create_int_sampler(n, VK_FILTER_NEAREST,
+                                           VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                           VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                           &smp);
+            if (good) {
+                ob = make_buffer(n, kOutBytes,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &obm);
+                good = ob != VK_NULL_HANDLE &&
+                       create_int_pipeline(n, "integer_fetch_u.spv", &p);
+            }
+            if (good) {
+                update_int_desc(n, p, img.view, smp, ob, kOutBytes);
+                VkResult sr = VK_SUCCESS;
+                dispatch_int(n, p, &sr);
+                void* mapped = nullptr;
+                good = sr == VK_SUCCESS &&
+                       vkMapMemory(n.device, obm, 0, VK_WHOLE_SIZE, 0,
+                                   &mapped) == VK_SUCCESS &&
+                       mapped != nullptr &&
+                       std::memcmp(mapped, want_u.data(), kOutBytes) == 0;
+                if (mapped) vkUnmapMemory(n.device, obm);
+                EXPECT(good,
+                       "integer image with FLOAT border colour accepted");
+                if (good)
+                    std::printf("ok   integer image with FLOAT border colour "
+                                "accepted (defined in-range fetch)\n");
+            } else {
+                EXPECT(false, "integer image with FLOAT border colour setup");
+            }
+            destroy_int_pipeline(n, &p);
+            destroy_buffer(n, ob, obm);
+            if (smp) vkDestroySampler(n.device, smp, nullptr);
+            destroy_image(n, &img);
+            n.destroy();
+        }
         expect_fresh_reject("usampler2D bound to RGBA8_SINT image",
                             VK_FORMAT_R8G8B8A8_SINT, "integer_fetch_u.spv",
                             VK_FILTER_NEAREST,

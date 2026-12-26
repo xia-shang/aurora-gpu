@@ -1401,9 +1401,21 @@ bool test_copy_breadth_extras(Ctx& ctx) {
         bi.filter = VK_FILTER_NEAREST;
         vkCmdBlitImage2(ctx.cb, &bi);
         c3 = c3 && end_submit(ctx);
+        // vkCmdCopyImage copies raw texel bytes.  The ICD stores BGRA8 images
+        // in canonical RGBA8 byte order internally, so an RGBA8->BGRA8 raw
+        // copy swaps bytes 0/2 in the internal representation; the mapped
+        // linear destination then matches the source's physical BGRA byte
+        // order.
+        bool copy_alias_ok = true;
+        for (size_t i = 0; i < 256; i += 4)
+            if (bgra.mapped[i] != rgba.mapped[i + 2] ||
+                bgra.mapped[i + 1] != rgba.mapped[i + 1] ||
+                bgra.mapped[i + 2] != rgba.mapped[i] ||
+                bgra.mapped[i + 3] != rgba.mapped[i + 3])
+                copy_alias_ok = false;
         const bool alias_ok =
             c1 && c2 && c3 && std::memcmp(u8.mapped, r32.mapped, 256) == 0 &&
-            std::memcmp(rgba.mapped, bgra.mapped, 256) == 0 &&
+            copy_alias_ok &&
             std::memcmp(rgba.mapped, bgra_blit.mapped, 256) == 0;
         EXPECT(alias_ok,
                "size-compatible RGBA8_UINT->R32_UINT and RGBA8/BGRA8 alias "
@@ -2484,17 +2496,25 @@ bool run_negative() {
                 info.pRegions = &region;
                 vkCmdCopyImage2(ctx.cb, &info);
             };
-            // 2D -> 3D and 3D -> 2D type mismatches
-            bad_i2i(ic, [&] {
-                VkCopyImageInfo2 b = ii;
-                b.dstImage = d3d.image;
-                return b;
-            }());
-            bad_i2i(ic, [&] {
-                VkCopyImageInfo2 b = ii;
-                b.srcImage = d3d.image;
-                return b;
-            }());
+            // 2D -> 3D and 3D -> 2D cross-type copies are valid under
+            // Vulkan 1.1 only when extent.depth matches the opposite array
+            // layerCount; depth 2 vs 1 layer is rejected.
+            {
+                VkImageCopy2 r2d_to_3d = ic;
+                r2d_to_3d.extent.depth = 2;
+                bad_i2i(r2d_to_3d, [&] {
+                    VkCopyImageInfo2 b = ii;
+                    b.dstImage = d3d.image;
+                    return b;
+                }());
+                VkImageCopy2 r3d_to_2d = ic;
+                r3d_to_2d.extent.depth = 2;
+                bad_i2i(r3d_to_2d, [&] {
+                    VkCopyImageInfo2 b = ii;
+                    b.srcImage = d3d.image;
+                    return b;
+                }());
+            }
             // format mismatch (sRGB destination)
             bad_i2i(ic, [&] {
                 VkCopyImageInfo2 b = ii;
