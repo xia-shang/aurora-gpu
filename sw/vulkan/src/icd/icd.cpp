@@ -1576,10 +1576,20 @@ bool is_color_attachment_format(VkFormat format) {
         case VK_FORMAT_R8G8B8A8_SRGB:
         case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R8_UNORM:
+        case VK_FORMAT_R8G8_UNORM:
             return true;
         default:
             return false;
     }
+}
+
+// Bounded 1x R8/R8G8 colour targets: linear 2D colour attachment role only
+// (replace/write-mask, no blend/logic/MSAA/resolve). R8_UNORM keeps its
+// existing sampled shadow/transfer role; mixing that role with attachment
+// usage is rejected loudly.
+bool is_narrow_color_attachment_format(VkFormat format) {
+    return format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8G8_UNORM;
 }
 
 bool is_numeric_color_format(VkFormat format) {
@@ -1991,6 +2001,8 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
         case VK_FORMAT_R8_SINT:
         case VK_FORMAT_S8_UINT:
             return 1;
+        case VK_FORMAT_R8G8_UNORM:
+            return 2;
         case VK_FORMAT_R16_UNORM:
         case VK_FORMAT_D16_UNORM:
         case VK_FORMAT_R16_UINT:
@@ -2043,6 +2055,12 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {
             return true;
         case VK_FORMAT_R32G32B32A32_SFLOAT:
             *out = 4;
+            return true;
+        case VK_FORMAT_R8_UNORM:
+            *out = 5;
+            return true;
+        case VK_FORMAT_R8G8_UNORM:
+            *out = 6;
             return true;
         default:
             return false;
@@ -2116,6 +2134,7 @@ bool is_supported_image_format(VkFormat format) {
            is_integer_sampled_format(format) ||
            is_storage_only_format(format) ||
            is_numeric_color_format(format) || is_shadow_sample_format(format) ||
+           is_narrow_color_attachment_format(format) ||
            is_rgba32f_image_format(format) ||
            is_depth_image_format(format);
 }
@@ -2384,6 +2403,28 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         const VkImageUsageFlags transfer_only_allowed =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         return usage != 0 && (usage & ~transfer_only_allowed) == 0;
+    }
+    if (is_narrow_color_attachment_format(format)) {
+        // R8_UNORM keeps its shadow-sampled/transfer role when no colour
+        // attachment usage is requested; R8G8_UNORM is the bounded 1x
+        // replace/write-mask colour target. The attachment role accepts only
+        // COLOR_ATTACHMENT plus transfer, so mixing it with sampled/storage/
+        // input usage rejects loudly instead of silently dropping a role.
+        const bool r8_shadow =
+            format == VK_FORMAT_R8_UNORM &&
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0;
+        if (r8_shadow) {
+            const VkImageUsageFlags allowed =
+                VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            return usage != 0 && (usage & ~allowed) == 0;
+        }
+        const VkImageUsageFlags allowed =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return usage != 0 && (usage & ~allowed) == 0;
     }
     if (is_shadow_sample_format(format) &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
@@ -2665,6 +2706,17 @@ void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
                   (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
             *w1 = 0;
             break;
+        case VK_FORMAT_R8_UNORM:
+            // Low byte is the single stored red channel; absent G/B/A ignored.
+            *w0 = static_cast<uint32_t>(unorm8(rgba[0]));
+            *w1 = 0;
+            break;
+        case VK_FORMAT_R8G8_UNORM:
+            // Low two bytes are stored R then G; absent B/A ignored.
+            *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
+                  (static_cast<uint32_t>(unorm8(rgba[1])) << 8);
+            *w1 = 0;
+            break;
         case VK_FORMAT_R16G16B16A16_UNORM:
             *w0 = static_cast<uint32_t>(unorm16(rgba[0])) |
                   (static_cast<uint32_t>(unorm16(rgba[1])) << 16);
@@ -2704,6 +2756,19 @@ void pack_color_source(VkFormat format, const float rgba[4], uint32_t* w0,
               (static_cast<uint32_t>(unorm8(rgba[1])) << 8) |
               (static_cast<uint32_t>(unorm8(rgba[2])) << 16) |
               (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
+        *w1 = 0;
+        return;
+    }
+    if (format == VK_FORMAT_R8_UNORM) {
+        // The ROP consumes byte 0 of the shaded colour word as R.
+        *w0 = static_cast<uint32_t>(unorm8(rgba[0]));
+        *w1 = 0;
+        return;
+    }
+    if (format == VK_FORMAT_R8G8_UNORM) {
+        // Bytes 0/1 of the shaded colour word are R/G; B/A are ignored.
+        *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
+              (static_cast<uint32_t>(unorm8(rgba[1])) << 8);
         *w1 = 0;
         return;
     }
@@ -5742,6 +5807,12 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                          bpp;
                 if (rgba32f) {
                     std::memcpy(dst, color.float32, 16);
+                } else if (bpp == 1) {
+                    const uint8_t b = static_cast<uint8_t>(w0 & 0xFFu);
+                    std::memcpy(dst, &b, 1);
+                } else if (bpp == 2) {
+                    const uint16_t h = static_cast<uint16_t>(w0 & 0xFFFFu);
+                    std::memcpy(dst, &h, 2);
                 } else {
                     std::memcpy(dst, &w0, 4);
                     if (bpp == 8) std::memcpy(dst + 4, &w1, 4);
@@ -5866,9 +5937,11 @@ VkResult execute_resolve_color_regions(
     }
     if (!is_color_attachment_format(src->info.format) ||
         is_rgba32f_image_format(src->info.format) ||
+        is_narrow_color_attachment_format(src->info.format) ||
         src->info.format != dst->info.format) {
-        *error = "resolve: only matching ROP colour-attachment formats are "
-                 "supported";
+        *error = "resolve: only matching ROP colour-attachment formats "
+                 "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16) are supported; narrow "
+                 "R8/R8G8 and RGBA32F targets do not support resolve";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const uint32_t src_width = src->info.extent.width;
@@ -6286,9 +6359,10 @@ VkResult execute_rtl_resolve_color_job(
     job.fragment_base = frag_alloc.base;
     job.count_addr = frag_alloc.base + 128;
     for (const VkImage_T* color : colors) {
-        if (is_rgba32f_image_format(color->info.format)) {
-            *error = "RTL colour resolve: RGBA32F is a 1x replace-only target "
-                     "and does not support MSAA resolve";
+        if (is_rgba32f_image_format(color->info.format) ||
+            is_narrow_color_attachment_format(color->info.format)) {
+            *error = "RTL colour resolve: RGBA32F and narrow R8/R8G8 targets "
+                     "are 1x replace-only and do not support MSAA resolve";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
     }
@@ -6352,6 +6426,7 @@ VkResult execute_rtl_resolve_color_regions(
     if ((samples != 4 && samples != 8) || image_sample_count(dst) != 1 ||
         !is_color_attachment_format(src->info.format) ||
         is_rgba32f_image_format(src->info.format) ||
+        is_narrow_color_attachment_format(src->info.format) ||
         src->info.format != dst->info.format) {
         *error = "RTL colour resolve: unsupported sample/format combination";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -6965,6 +7040,21 @@ void host_blend_generic_words16(
     *o1 = static_cast<uint32_t>(out >> 32);
 }
 
+// Bounded 1x R8/R8G8 replace/write-mask store: present channels are written
+// from the low bytes of the packed shaded colour word; absent channel bits
+// in the Vulkan write mask are ignored.
+void host_store_narrow_color(VkFormat format, uint8_t* dst, uint32_t src,
+                             uint32_t mask) {
+    if (format == VK_FORMAT_R8_UNORM) {
+        if ((mask & 1u) != 0) dst[0] = static_cast<uint8_t>(src & 0xFFu);
+        return;
+    }
+    if (format == VK_FORMAT_R8G8_UNORM) {
+        if ((mask & 1u) != 0) dst[0] = static_cast<uint8_t>(src & 0xFFu);
+        if ((mask & 2u) != 0) dst[1] = static_cast<uint8_t>((src >> 8) & 0xFFu);
+    }
+}
+
 // One 1x fragment through the reference ROP, writing every colour target from
 // the same depth/stencil decision. `depth_ptr` is the depth attachment base;
 // the format selects the storage (D32 float, packed D24S8, D32 float +
@@ -7114,6 +7204,11 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
         uint8_t* cp = color_pixels[t] +
                       static_cast<uint64_t>(y) * color->row_pitch +
                       static_cast<uint64_t>(x) * color_bpp;
+        if (is_narrow_color_attachment_format(color->info.format)) {
+            host_store_narrow_color(color->info.format, cp, color0[t],
+                                    write_mask);
+            continue;
+        }
         if (color_format == 4) {
             // Host-only RGBA32F attachment: replace-only (blend is rejected
             // at pipeline creation) with per-component write mask.
@@ -7602,6 +7697,11 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const uint32_t samples = image_sample_count(image);
+    if (is_narrow_color_attachment_format(image->info.format) &&
+        samples != 1) {
+        *error = "RTL colour clear: R8/R8G8 colour attachments are 1x only";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     uint32_t w0 = 0, w1 = 0;
     pack_color_storage(image->info.format, color.float32, &w0, &w1);
     aurora::RopJob job;
@@ -8602,6 +8702,22 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        if (is_narrow_color_attachment_format(ci->info.format)) {
+            if (image_sample_count(ci) != 1) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) + " is bounded to 1x";
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if ((i < p->graphics.blend_enables.size() &&
+                 p->graphics.blend_enables[i]) ||
+                p->graphics.logic_op_enable) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) +
+                         " supports replace/write-mask only (blend/logicOp "
+                         "are unsupported)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
     }
     uint32_t rgba32f_attachments = 0;
     for (uint32_t i = 0; i < color_count; ++i) {
@@ -8678,13 +8794,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (!is_color_attachment_format(
                     target.colors[i]->info.format) ||
                 is_rgba32f_image_format(target.colors[i]->info.format) ||
+                is_narrow_color_attachment_format(
+                    target.colors[i]->info.format) ||
                 (i > 0 && target.colors[i]->info.format ==
                               VK_FORMAT_R16G16B16A16_UNORM)) {
                 *error = "vkCmdDraw: RTL MSAA colour attachment " +
                          std::to_string(i) + " format " +
                          std::to_string(static_cast<int>(
                              target.colors[i]->info.format)) +
-                         " is unsupported (RGBA32F is 1x only)";
+                         " is unsupported (RGBA32F/R8/R8G8 are 1x only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
@@ -10900,6 +11018,22 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        if (is_narrow_color_attachment_format(ci->info.format)) {
+            if (image_sample_count(ci) != 1) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) + " is bounded to 1x";
+                return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
+            if ((i < p->graphics.blend_enables.size() &&
+                 p->graphics.blend_enables[i]) ||
+                p->graphics.logic_op_enable) {
+                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
+                         std::to_string(i) +
+                         " supports replace/write-mask only (blend/logicOp "
+                         "are unsupported)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
     }
     uint32_t depth_format = 0;
     if (depth_image &&
@@ -10953,13 +11087,15 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             if (!is_color_attachment_format(
                     target.colors[i]->info.format) ||
                 is_rgba32f_image_format(target.colors[i]->info.format) ||
+                is_narrow_color_attachment_format(
+                    target.colors[i]->info.format) ||
                 (i > 0 && target.colors[i]->info.format ==
                               VK_FORMAT_R16G16B16A16_UNORM)) {
                 *error = "vkCmdDraw: MSAA colour attachment " +
                          std::to_string(i) + " format " +
                          std::to_string(static_cast<int>(
                              target.colors[i]->info.format)) +
-                         " is unsupported";
+                         " is unsupported (RGBA32F/R8/R8G8 are 1x only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
@@ -11789,6 +11925,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                       (static_cast<uint64_t>(x) * samples + s) *
                                           bpp;
                         if (!masks[t]) continue;
+                        if (is_narrow_color_attachment_format(
+                                ci->info.format)) {
+                            host_store_narrow_color(ci->info.format, cp,
+                                                    src_words[t], masks[t]);
+                            continue;
+                        }
                         const bool logic_enable = p->graphics.logic_op_enable;
                         const bool generic_blend =
                             t < p->graphics.blend_generic.size() &&
@@ -14300,7 +14442,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             (is_depth_image_format(format)
                  ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
-                 : 0);
+                 : (format == VK_FORMAT_R8_UNORM
+                        ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
+                        : 0));
+    } else if (format == VK_FORMAT_R8G8_UNORM) {
+        // Bounded 1x colour attachment: replace/write-mask and transfer only
+        // (no blend, blit, sampling or storage role).
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     } else if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
@@ -14424,9 +14575,16 @@ vkGetPhysicalDeviceImageFormatProperties(
     const bool d16_depth_query =
         format == VK_FORMAT_D16_UNORM &&
         (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    // R8/R8G8 colour-attachment images are bounded 2D single-mip/layer 1x.
+    // R8_UNORM without COLOR_ATTACHMENT keeps its legacy shadow-sampled
+    // mip/layer/cube/volume contract.
+    const bool narrow_attachment_role =
+        format == VK_FORMAT_R8G8_UNORM ||
+        (format == VK_FORMAT_R8_UNORM &&
+         (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
     out.maxExtent = {4096, 4096, 1};
     out.maxMipLevels =
-        (d16_depth_query ||
+        (d16_depth_query || narrow_attachment_role ||
          (usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
          is_integer_sampled_format(format) ||
          is_rgba32f_image_format(format) ||
@@ -14435,11 +14593,11 @@ vkGetPhysicalDeviceImageFormatProperties(
             : max_mip_levels_for(4096, 4096);
     // 2D array/cube-compatible images support up to 64 layers (60 face layers
     // for cubes), including colour/depth/input attachment usage for the
-    // multiview path; storage and RGBA32F arrays stay single-layer.  ASTC HDR
-    // and 3D queries returned above.
+    // multiview path; storage, RGBA32F and narrow colour-attachment arrays
+    // stay single-layer.  ASTC HDR and 3D queries returned above.
     const bool array_capable =
         (usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 &&
-        !is_rgba32f_image_format(format);
+        !is_rgba32f_image_format(format) && !narrow_attachment_role;
     const bool cube_query =
         (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0;
     if (cube_query) {
@@ -14464,7 +14622,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     // linear tiling reports 1x; D16 depth and RGBA32F are 1x only.
     out.sampleCounts =
         (d16_depth_query || tiling != VK_IMAGE_TILING_OPTIMAL ||
-         is_rgba32f_image_format(format))
+         is_rgba32f_image_format(format) ||
+         is_narrow_color_attachment_format(format))
             ? VK_SAMPLE_COUNT_1_BIT
             : (attachment_only
                    ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
@@ -17147,13 +17306,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if ((pCreateInfo->format == VK_FORMAT_R8_UNORM ||
-         pCreateInfo->format == VK_FORMAT_R16_UNORM) &&
+    if (pCreateInfo->format == VK_FORMAT_R16_UNORM &&
         (pCreateInfo->usage &
          ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
            VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0) {
-        ICD_ERROR("vkCreateImage: R8/R16_UNORM are shadow-sampled formats "
-                  "only (no attachment usage)");
+        ICD_ERROR("vkCreateImage: R16_UNORM is a shadow-sampled format only "
+                  "(no attachment usage)");
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (!is_supported_image_format(pCreateInfo->format)) {
@@ -17261,6 +17419,24 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: RGBA32F colour attachments are bounded to "
                   "single-layer 2D images (arrayLayers=%u)",
                   pCreateInfo->arrayLayers);
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const bool narrow_attachment_role =
+        is_narrow_color_attachment_format(pCreateInfo->format) &&
+        (pCreateInfo->format == VK_FORMAT_R8G8_UNORM ||
+         (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
+    if (narrow_attachment_role &&
+        (volume_image || pCreateInfo->mipLevels != 1 || array_layers != 1 ||
+         pCreateInfo->flags != 0 ||
+         pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT)) {
+        ICD_ERROR("vkCreateImage: R8/R8G8 colour attachments are bounded to "
+                  "1x single-mip single-layer 2D images (format %d, %u mips, "
+                  "%u layers, samples=%d, flags=0x%x, 3D=%d)",
+                  static_cast<int>(pCreateInfo->format),
+                  pCreateInfo->mipLevels, array_layers,
+                  static_cast<int>(pCreateInfo->samples),
+                  static_cast<unsigned>(pCreateInfo->flags),
+                  volume_image ? 1 : 0);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const bool multisampled =
@@ -17384,7 +17560,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       static_cast<int>(pCreateInfo->samples));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
-        const bool msaa_color = is_color_attachment_format(pCreateInfo->format);
+        const bool msaa_color =
+            is_color_attachment_format(pCreateInfo->format) &&
+            !is_narrow_color_attachment_format(pCreateInfo->format);
         const bool msaa_depth =
             pCreateInfo->format == VK_FORMAT_D32_SFLOAT ||
             is_stencil_image_format(pCreateInfo->format);
@@ -17999,10 +18177,12 @@ static VkResult create_render_pass_impl(
                       i, static_cast<int>(ca.samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (is_rgba32f_image_format(ca.format) &&
+        if ((is_rgba32f_image_format(ca.format) ||
+             is_narrow_color_attachment_format(ca.format)) &&
             ca.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateRenderPass: RGBA32F colour attachment %u is "
+            ICD_ERROR("vkCreateRenderPass: colour attachment %u format %d is "
                       "bounded to 1x (got %d samples)", i,
+                      static_cast<int>(ca.format),
                       static_cast<int>(ca.samples));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
@@ -22330,12 +22510,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 if (!is_color_attachment_format(
                         pipeline_color_formats[c]) ||
                     is_rgba32f_image_format(pipeline_color_formats[c]) ||
+                    is_narrow_color_attachment_format(
+                        pipeline_color_formats[c]) ||
                     (c > 0 && pipeline_color_formats[c] ==
                                   VK_FORMAT_R16G16B16A16_UNORM)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: MSAA colour "
                               "attachment %u format %d is not supported "
                               "(RGBA8/RGB10A2/sRGB8_ALPHA8 plus RGBA16 at "
-                              "attachment 0 only; RGBA32F is 1x only)", c,
+                              "attachment 0 only; RGBA32F/R8/R8G8 are 1x "
+                              "only)", c,
                               static_cast<int>(pipeline_color_formats[c]));
                     overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
                     msaa_formats_ok = false;
@@ -22550,6 +22733,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
                               "differs from attachment 0 but the "
                               "independentBlend feature is not enabled", i);
+                    blend_ok = false;
+                    break;
+                }
+                const bool narrow_attachment =
+                    i < pipeline_color_formats.size() &&
+                    is_narrow_color_attachment_format(
+                        pipeline_color_formats[i]);
+                if (narrow_attachment &&
+                    (cbs.logicOpEnable != VK_FALSE ||
+                     ba.blendEnable != VK_FALSE)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: narrow R8/R8G8 "
+                              "colour attachment %u supports replace with "
+                              "write-mask only (blendEnable and logicOpEnable "
+                              "must be VK_FALSE)", i);
                     blend_ok = false;
                     break;
                 }
@@ -25856,6 +26053,7 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
     }
     if (!is_color_attachment_format(src->info.format) ||
         is_rgba32f_image_format(src->info.format) ||
+        is_narrow_color_attachment_format(src->info.format) ||
         src->info.format != dst->info.format) {
         ICD_ERROR("%s: only matching ROP colour-attachment formats "
                   "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16) are supported; "
@@ -27224,10 +27422,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                       "only)", i);
             return;
         }
-        if (is_rgba32f_image_format(color_image->info.format) &&
+        if ((is_rgba32f_image_format(color_image->info.format) ||
+             is_narrow_color_attachment_format(color_image->info.format)) &&
             color_image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCmdBeginRendering: RGBA32F colour attachment %u is "
-                      "bounded to 1x", i);
+            ICD_ERROR("vkCmdBeginRendering: colour attachment %u format %d is "
+                      "bounded to 1x", i,
+                      static_cast<int>(color_image->info.format));
             return;
         }
         if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&

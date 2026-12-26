@@ -1661,6 +1661,16 @@ add_dependencies(test_core_raster_rop shader_core_rast_vert
   shader_core_rast_frag shader_core_pointsize_vert shader_core_dual_frag)
 add_test(NAME core_raster_rop_host COMMAND test_core_raster_rop)
 
+add_executable(test_narrow_color tests/test_narrow_color.cpp)
+target_include_directories(test_narrow_color PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_narrow_color PRIVATE vulkan_aurora)
+target_compile_definitions(test_narrow_color PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_narrow_color shader_core_rast_vert
+  shader_core_rast_frag shader_core_pointsize_vert shader_mrt_frag)
+add_test(NAME narrow_color_host COMMAND test_narrow_color)
+
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)
 target_include_directories(test_validation_matrix PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -2197,6 +2207,20 @@ add_test(NAME robust_descriptor_rtl
 set_tests_properties(robust_descriptor_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Bounded 1x R8_UNORM/R8G8_UNORM colour-attachment RefBackend-vs-RTL
+# differential (clear/draw, write masks, dynamic rendering, MRT mixing, large
+# points, readback and negative validation matrix).
+add_test(NAME narrow_color_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_narrow_color_rtl.py"
+          "$<TARGET_FILE:test_narrow_color>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/narrow_color_rtl")
+set_tests_properties(narrow_color_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 # G5.xb bounded RTL/narrow-address buffer device address differential.

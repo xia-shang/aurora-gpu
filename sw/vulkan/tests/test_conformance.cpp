@@ -1400,9 +1400,12 @@ bool test_format_matrix(Ctx& ctx) {
                "ASTC LDR feature matrix");
     for (VkFormat f : kAstcHdr)
         expect(f, kTransfer | kSampled, "ASTC HDR feature matrix");
-    for (VkFormat f : {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UNORM})
-        expect(f, kTransfer | kSampled | kLinear,
-               "R8/R16 shadow feature matrix");
+    expect(VK_FORMAT_R8_UNORM, kColorAttach | kTransfer | kSampled | kLinear,
+           "R8_UNORM colour-attachment + shadow sampled feature matrix");
+    expect(VK_FORMAT_R16_UNORM, kTransfer | kSampled | kLinear,
+           "R16_UNORM shadow sampled feature matrix");
+    expect(VK_FORMAT_R8G8_UNORM, kColorAttach | kTransfer,
+           "R8G8_UNORM colour-attachment feature matrix");
     expect(VK_FORMAT_D16_UNORM,
            kTransfer | kSampled | kLinear | kDepthAttach,
            "D16_UNORM shadow+depth feature matrix");

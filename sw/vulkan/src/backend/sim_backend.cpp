@@ -1682,16 +1682,19 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     if (job.color_count > 4)
         return failure(FaultCode::IllegalInstruction,
                        "the RTL ROP accepts 0..4 colour attachments");
-    // G6.8/G6.9/G6.12: colour formats other than RGBA8 are 1x render
-    // targets. RGBA16 stores two u32 words per pixel. At 4x/8x every active
-    // target is N interleaved samples in its own format (4 bytes/sample, or
-    // 8 bytes/sample for RGBA16). Every active attachment is mapped; the ROP
-    // script receives each base address and format.
-    auto msaa_bpp = [&](uint32_t fmt) -> uint64_t {
+    // G6.8/G6.9/G6.12: every active attachment is N interleaved samples in
+    // its own format (4 bytes/sample, 8 for RGBA16, 16 for RGBA32F, and the
+    // bounded 1x narrow targets 1 byte for R8 / 2 for R8G8). Every active
+    // attachment is mapped; the ROP script receives each base address and
+    // format.
+    auto color_bpp_of = [&](uint32_t fmt) -> uint64_t {
         if (fmt == 4u) return 16u;
-        return fmt == 3u ? 8u : 4u;
+        if (fmt == 3u) return 8u;
+        if (fmt == 5u) return 1u;
+        if (fmt == 6u) return 2u;
+        return 4u;
     };
-    const uint64_t color_bpp = msaa_bpp(job.color_format);
+    const uint64_t color_bpp = color_bpp_of(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
     // Early-Z is a test-only depth/stencil compaction pass and never
     // accesses colour attachments, so it needs no colour mappings (MRT
@@ -1704,8 +1707,8 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
     const uint64_t color_bpps[4] = {
-        color_bpp, msaa_bpp(job.color_format1),
-        msaa_bpp(job.color_format2), msaa_bpp(job.color_format3)};
+        color_bpp, color_bpp_of(job.color_format1),
+        color_bpp_of(job.color_format2), color_bpp_of(job.color_format3)};
     const uint64_t color_bases[4] = {job.color_base, job.color_base1,
                                      job.color_base2, job.color_base3};
     uint64_t* color_imgs[4] = {&color_img, &color_img1, &color_img2,
@@ -1769,7 +1772,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                        : (t == 1 ? job.color_format1
                                  : (t == 2 ? job.color_format2
                                            : job.color_format3));
-            const uint64_t rbpp = rfmt == 4u ? 16u : (rfmt == 3u ? 8u : 4u);
+            const uint64_t rbpp = color_bpp_of(rfmt);
             if (!map_address(rel, resolve_bases[t], pixels * rbpp,
                              resolve_imgs[t], &err))
                 return failure(FaultCode::PageFault,

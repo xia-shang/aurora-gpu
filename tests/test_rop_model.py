@@ -176,12 +176,18 @@ COLOR_RGBA8 = 0
 COLOR_RGB10A2 = 1
 COLOR_SRGB8A8 = 2
 COLOR_RGBA16 = 3
+# Codes 4 (RGBA32F) is reserved in this model; 5/6 are the bounded 1x
+# R8/R8G8 colour targets; 7 is reserved (fault 3).
+COLOR_R8_UNORM = 5
+COLOR_R8G8_UNORM = 6
 
 COLOR_FORMAT_NAMES = {
     COLOR_RGBA8: "RGBA8_UNORM",
     COLOR_RGB10A2: "RGB10A2_UNORM",
     COLOR_SRGB8A8: "SRGB8_ALPHA8",
     COLOR_RGBA16: "RGBA16_UNORM",
+    COLOR_R8_UNORM: "R8_UNORM",
+    COLOR_R8G8_UNORM: "R8G8_UNORM",
 }
 
 # Depth/stencil formats (ROP encoding).
@@ -314,7 +320,22 @@ def unpack_rgba16(word: int) -> tuple[int, int, int, int]:
 
 
 def color_stride(fmt: int) -> int:
-    return 8 if fmt == COLOR_RGBA16 else 4
+    if fmt == COLOR_RGBA16:
+        return 8
+    if fmt == COLOR_R8_UNORM:
+        return 1
+    if fmt == COLOR_R8G8_UNORM:
+        return 2
+    return 4
+
+
+def color_present_mask(fmt: int) -> int:
+    """Channel bits present in the storage format (R/G/B/A)."""
+    if fmt == COLOR_R8_UNORM:
+        return 0x1
+    if fmt == COLOR_R8G8_UNORM:
+        return 0x3
+    return 0xF
 
 
 @dataclass(frozen=True)
@@ -837,6 +858,11 @@ def valid_config(cfg: RopConfig) -> bool:
         if fmt == COLOR_RGBA16:
             if base & 0x7:
                 return False
+        elif fmt == COLOR_R8_UNORM:
+            pass  # byte-addressed, any base alignment
+        elif fmt == COLOR_R8G8_UNORM:
+            if base & 0x1:
+                return False
         elif base & 0x3:
             return False
     depth_align_mask = 0x1 if cfg.depth_format == DEPTH_D16 else 0x3
@@ -860,6 +886,11 @@ def valid_config(cfg: RopConfig) -> bool:
             if fmt == COLOR_RGBA16:
                 if rb & 7:
                     return False
+            elif fmt == COLOR_R8_UNORM:
+                pass
+            elif fmt == COLOR_R8G8_UNORM:
+                if rb & 1:
+                    return False
             elif rb & 3:
                 return False
     if getattr(cfg, "atom_mode", 0) == 1 and not _atom_bad(cfg):
@@ -871,6 +902,10 @@ def valid_config(cfg: RopConfig) -> bool:
     if samples >= 4:
         stride_mask = 31 if samples == 8 else 15
         for base, fmt, _mode, _mask in _color_target_list(cfg):
+            # Narrow R8/R8G8 targets reject MSAA/resolve with fault 3 before
+            # any sample-alignment check (matching the RTL mask=0 path).
+            if fmt in (COLOR_R8_UNORM, COLOR_R8G8_UNORM):
+                continue
             color_align = samples * color_stride(fmt) - 1
             if base & color_align:
                 return False
@@ -890,6 +925,11 @@ def unsupported_config(cfg: RopConfig) -> bool:
     if cfg.depth_format not in (DEPTH_D24, DEPTH_D24S8, DEPTH_D32,
                                 DEPTH_D16, DEPTH_X8D24, DEPTH_S8):
         return True
+    targets = _color_target_list(cfg)
+    for _base, fmt, _mode, _mask in targets:
+        if fmt not in (COLOR_RGBA8, COLOR_RGB10A2, COLOR_SRGB8A8,
+                       COLOR_RGBA16, COLOR_R8_UNORM, COLOR_R8G8_UNORM):
+            return True
     if _new_blend_bad(cfg):
         return True
     if getattr(cfg, "color_count", 1) == 0:
@@ -920,6 +960,30 @@ def unsupported_config(cfg: RopConfig) -> bool:
     if getattr(cfg, "color_count", 1) > 1:
         for _base, fmt, _mode, _mask in _color_target_list(cfg)[1:]:
             if fmt == COLOR_RGBA16:
+                return True
+    # Bounded 1x R8/R8G8 colour attachments: render-target replace/mask only
+    # (no blending/logic, MSAA, resolve, alpha-to-* or opt-in grouping),
+    # matching the ICD feature advertisement and the RTL fault-3 matrix.
+    narrow = [(idx, fmt, mode) for idx, (_base, fmt, mode, _mask) in
+              enumerate(targets) if fmt in (COLOR_R8_UNORM,
+                                            COLOR_R8G8_UNORM)]
+    if narrow:
+        samples = getattr(cfg, "samples", 1)
+        d_mode = getattr(cfg, "resolve_depth_mode", 0)
+        s_mode = getattr(cfg, "resolve_stencil_mode", 0)
+        if (samples >= 4 or getattr(cfg, "resolve_enable", False) or
+                d_mode != 0 or s_mode != 0 or
+                getattr(cfg, "alpha_to_coverage", False) or
+                getattr(cfg, "alpha_to_one", False) or
+                getattr(cfg, "ext_blend_enable", False) or
+                getattr(cfg, "full_group_lanes", 0) != 0):
+            return True
+        words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+        for idx, _fmt, mode in narrow:
+            if mode != 0:
+                return True
+            w = words[idx] if idx < len(words) else 0
+            if (w & _M32) != 0:
                 return True
     # G6.5j wide profile selector: mode 1 is semantics-preserving, 2/3
     # reserved. The G6.5j.3 early-Z selector modes 0..2 are semantics-
@@ -1781,19 +1845,32 @@ def get_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int,
                     fmt: int | None = None, base: int | None = None) -> int:
     fmt = cfg.color_format if fmt is None else fmt
     base = cfg.color_base if base is None else base
+    pixel = y * cfg.width + x
     if fmt == COLOR_RGBA16:
-        return _get_u64(mem, base + 8 * (y * cfg.width + x))
-    return _get_u32(mem, base + 4 * (y * cfg.width + x))
+        return _get_u64(mem, base + 8 * pixel)
+    if fmt == COLOR_R8_UNORM:
+        return mem[base + pixel]
+    if fmt == COLOR_R8G8_UNORM:
+        addr = base + 2 * pixel
+        return mem[addr] | (mem[addr + 1] << 8)
+    return _get_u32(mem, base + 4 * pixel)
 
 
 def put_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int,
                     fmt: int | None = None, base: int | None = None) -> None:
     fmt = cfg.color_format if fmt is None else fmt
     base = cfg.color_base if base is None else base
+    pixel = y * cfg.width + x
     if fmt == COLOR_RGBA16:
-        _put_u64(mem, base + 8 * (y * cfg.width + x), value)
+        _put_u64(mem, base + 8 * pixel, value)
+    elif fmt == COLOR_R8_UNORM:
+        mem[base + pixel] = value & 0xFF
+    elif fmt == COLOR_R8G8_UNORM:
+        addr = base + 2 * pixel
+        mem[addr] = value & 0xFF
+        mem[addr + 1] = (value >> 8) & 0xFF
     else:
-        _put_u32(mem, base + 4 * (y * cfg.width + x), value)
+        _put_u32(mem, base + 4 * pixel, value)
 
 
 def get_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
@@ -1980,6 +2057,11 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                     if stride == 8:
                         _put_u32(mem, addr, c0)
                         _put_u32(mem, addr + 4, cfg.clear_color1)
+                    elif stride == 1:
+                        mem[addr] = c0 & 0xFF
+                    elif stride == 2:
+                        mem[addr] = c0 & 0xFF
+                        mem[addr + 1] = (c0 >> 8) & 0xFF
                     else:
                         _put_u32(mem, addr, c0)
             lines += _clear_lines_for(base + off,
@@ -1995,6 +2077,11 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
                         if stride == 8:
                             _put_u32(mem, addr, c0)
                             _put_u32(mem, addr + 4, cfg.clear_color1)
+                        elif stride == 1:
+                            mem[addr] = c0 & 0xFF
+                        elif stride == 2:
+                            mem[addr] = c0 & 0xFF
+                            mem[addr + 1] = (c0 >> 8) & 0xFF
                         else:
                             _put_u32(mem, addr, c0)
                 lines += _clear_lines_for(base + off, row_bytes)
@@ -3117,11 +3204,18 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
 
         for t, (tbase, tfmt, _tmode, tmask) in enumerate(_color_target_list(cfg)):
             color_addr = tbase + color_stride(tfmt) * pixel
+            src_color = _target_source(frag, t, tfmt)
+            if tfmt == COLOR_R8_UNORM or tfmt == COLOR_R8G8_UNORM:
+                eff = tmask & color_present_mask(tfmt)
+                if eff & 1:
+                    mem[color_addr] = src_color & 0xFF
+                if tfmt == COLOR_R8G8_UNORM and (eff & 2):
+                    mem[color_addr + 1] = (src_color >> 8) & 0xFF
+                continue
             if tfmt == COLOR_RGBA16:
                 dst_color = _get_u64(mem, color_addr)
             else:
                 dst_color = _get_u32(mem, color_addr)
-            src_color = _target_source(frag, t, tfmt)
             if getattr(cfg, "alpha_to_one", False):
                 src_color = apply_alpha_to_one(tfmt, src_color)
             out_color = blend_color_ext(cfg, t, src_color, dst_color,
@@ -6603,6 +6697,166 @@ class TestRopBlendDefault(unittest.TestCase):
                                                0, 0), **kw)
             r = run_rop(mem, cfg)
             self.assertEqual(r.fault, FAULT_UNSUPPORTED, str(kw))
+
+
+class TestNarrowColorFormats(unittest.TestCase):
+    """Bounded 1x R8_UNORM / R8G8_UNORM colour targets (format codes 5/6)."""
+
+    def test_stride_clear_bytes_and_guard_bytes(self) -> None:
+        for fmt, stride, c0, want in (
+                (COLOR_R8_UNORM, 1, 0x000000A5, b"\xA5"),
+                (COLOR_R8G8_UNORM, 2, 0x0000C3A5, b"\xA5\xC3")):
+            mem = bytearray(0x4000)
+            for i in range(0x0FE0, 0x1100):
+                mem[i] = 0x7E
+            cfg = RopConfig(frag_base=0, color_base=0x1000,
+                            color_format=fmt, clear_mask=0x1,
+                            clear_color0=c0, width=8, height=16)
+            r = run_rop(mem, cfg)
+            self.assertEqual((r.fault, r.cleared), (FAULT_NONE, 128))
+            bytes_total = 8 * 16 * stride
+            self.assertEqual(_clear_lines_for(0x1000, bytes_total),
+                             r.clear_lines)
+            self.assertEqual(bytes(mem[0x1000:0x1000 + bytes_total]),
+                             want * (8 * 16))
+            self.assertTrue(all(b == 0x7E for b in mem[0x0FE0:0x1000]))
+            self.assertTrue(all(b == 0x7E
+                                for b in mem[0x1000 + bytes_total:0x1100]))
+
+    def test_replace_write_mask_and_present_channels(self) -> None:
+        # R8: only mask bit0 writes the single byte; G/B/A bits are ignored.
+        for mask, want in ((0xE, 0x7E), (0x0, 0x7E), (0x1, 0x11),
+                           (0xD, 0x11)):
+            mem = bytearray(0x4000)
+            mem[0x1000:0x1010] = bytes([0x7E] * 16)
+            cfg = RopConfig(frag_base=0x2000, color_base=0x1000,
+                            width=4, height=2, color_format=COLOR_R8_UNORM,
+                            frag_count=1, write_mask=mask)
+            write_fragments(mem, cfg.frag_base,
+                            [Fragment(1, 0, color=rgba(0x11, 0x22, 0x33,
+                                                       0x44))])
+            r = run_rop(mem, cfg)
+            self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+            self.assertEqual(mem[0x1001], want)
+            self.assertEqual(mem[0x1000], 0x7E)
+            self.assertEqual(mem[0x1002], 0x7E)
+            # Sentinel check after the active region.
+            self.assertEqual(mem[0x100F], 0x7E)
+        # R8G8: independent R/G byte masks; absent B/A bits are ignored.
+        for mask, want in ((0xC, bytes([0x7E, 0x7E])),
+                           (0x1, bytes([0x11, 0x7E])),
+                           (0x2, bytes([0x7E, 0x22])),
+                           (0xF, bytes([0x11, 0x22])),
+                           (0xD, bytes([0x11, 0x7E]))):
+            mem = bytearray(0x4000)
+            mem[0x1000:0x1020] = bytes([0x7E] * 32)
+            cfg = RopConfig(frag_base=0x2000, color_base=0x1000,
+                            width=4, height=2, color_format=COLOR_R8G8_UNORM,
+                            frag_count=1, write_mask=mask)
+            write_fragments(mem, cfg.frag_base,
+                            [Fragment(2, 1, color=rgba(0x11, 0x22, 0x33,
+                                                       0x44))])
+            r = run_rop(mem, cfg)
+            self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+            off = 0x1000 + 2 * (1 * 4 + 2)
+            self.assertEqual(mem[off:off + 2], want)
+            self.assertEqual(mem[off - 1], 0x7E)
+            self.assertEqual(mem[off + 2], 0x7E)
+
+    def test_mrt_narrow_mix_clear_and_write(self) -> None:
+        mem = bytearray(0x6000)
+        mem[0x1000:0x1040] = bytes([0x5A] * 64)
+        mem[0x2000:0x2040] = bytes([0x5A] * 64)
+        clear = RopConfig(frag_base=0, color_base=0x1000,
+                          color_format=COLOR_R8_UNORM, color_count=2,
+                          color_base1=0x2000,
+                          color_format1=COLOR_R8G8_UNORM,
+                          clear_mask=0x1, clear_color0=0x0000007B,
+                          clear_color0_1=0x0000D4C3, width=3, height=2)
+        rc = run_rop(mem, clear)
+        self.assertEqual((rc.fault, rc.cleared), (FAULT_NONE, 6))
+        # Clear values derived from each target's clear word low bytes.
+        self.assertEqual(mem[0x1000:0x1006], bytes([0x7B] * 6))
+        self.assertEqual(mem[0x2000:0x200C], bytes([0xC3, 0xD4] * 6))
+        cfg = RopConfig(frag_base=0, color_base=0x1000,
+                        color_format=COLOR_R8_UNORM, color_count=2,
+                        color_base1=0x2000, color_format1=COLOR_R8G8_UNORM,
+                        width=3, height=2, frag_count=1,
+                        write_mask=0x1, write_mask1=0x3)
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(0x90, 0x80, 0,
+                                                           0xFF),
+                                          color1=rgba(0x30, 0x40, 0,
+                                                      0xFF))])
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        # Draw replaces only the addressed pixel bytes on each target.
+        self.assertEqual(mem[0x1000], 0x90)
+        self.assertEqual(mem[0x1001], 0x7B)
+        self.assertEqual(mem[0x2000:0x2002], bytes([0x30, 0x40]))
+        self.assertEqual(mem[0x2002:0x2004], bytes([0xC3, 0xD4]))
+
+    def test_unaligned_base_and_early_z(self) -> None:
+        # R8 supports byte-addressed bases; R8G8 requires even alignment.
+        mem = bytearray(0x5000)
+        cfg = RopConfig(frag_base=0x2000, color_base=0x1001,
+                        width=4, height=2, color_format=COLOR_R8_UNORM,
+                        frag_count=1, write_mask=0x1)
+        mem[0x1000:0x1010] = bytes([0x66] * 16)
+        write_fragments(mem, 0x2000, [Fragment(2, 1, color=0x000000AB)])
+        r = run_rop(mem, cfg)
+        self.assertEqual((r.fault, r.passed), (FAULT_NONE, 1))
+        self.assertEqual(mem[0x1001 + 2 + 4], 0xAB)
+        self.assertEqual(mem[0x1000], 0x66)
+
+        mem2 = bytearray(0x5000)
+        bad = RopConfig(frag_base=0x2000, color_base=0x1001,
+                        width=4, height=2, color_format=COLOR_R8G8_UNORM,
+                        frag_count=1)
+        before = bytes(mem2)
+        r2 = run_rop(mem2, bad)
+        self.assertEqual(r2.fault, FAULT_BAD_CONFIG)
+        self.assertEqual(bytes(mem2), before)
+
+        # Early-Z is a test-only compaction pass and never writes colour.
+        mem3 = bytearray(0x5000)
+        mem3[0x1000:0x1010] = bytes([0x44] * 16)
+        ez = RopConfig(frag_base=0x2000, color_base=0x1000, depth_base=0x3000,
+                       width=4, height=2, color_format=COLOR_R8_UNORM,
+                       frag_count=2, early_z=True, depth_enable=True,
+                       depth_write=False, depth_func=DEPTH_LESS,
+                       write_mask=0x1, write_mask1=0x1)
+        _put_u32(mem3, 0x3000, 0x000080)
+        write_fragments(mem3, 0x2000, [Fragment(0, 0, depth=0x40),
+                                       Fragment(1, 0, depth=0x100)])
+        r3 = run_rop(mem3, ez)
+        self.assertEqual((r3.fault, r3.passed, r3.z_rejected),
+                         (FAULT_NONE, 1, 1))
+        self.assertEqual(bytes(mem3[0x1000:0x1010]), bytes([0x44] * 16))
+
+    def test_narrow_negative_matrix(self) -> None:
+        base = dict(frag_base=0x2000, color_base=0x1000, width=4, height=2,
+                    frag_count=1, write_mask=0x1)
+        for fmt in (COLOR_R8_UNORM, COLOR_R8G8_UNORM):
+            for kw in (
+                    dict(samples=4), dict(samples=8),
+                    dict(samples=4, resolve_enable=True,
+                         resolve_base=0x3000),
+                    dict(resolve_enable=True, resolve_base=0x3000),
+                    dict(blend_mode=BLEND_NONE + 1),
+                    dict(blend_ext=(pack_blend_ext(sf=6), 0, 0, 0)),
+                    dict(ext_blend_enable=True),
+                    dict(full_group_lanes=1)):
+                mem = bytearray(0x5000)
+                before = bytes(mem)
+                cfg = RopConfig(**dict(base, color_format=fmt, **kw))
+                r = run_rop(mem, cfg)
+                self.assertEqual(r.fault, FAULT_UNSUPPORTED,
+                                 f"{fmt} {kw}")
+                self.assertEqual(bytes(mem), before)
+        # Reserved format code 7 faults as unsupported, not a fallback.
+        mem = bytearray(0x5000)
+        r = run_rop(mem, RopConfig(**dict(base, color_format=7)))
+        self.assertEqual(r.fault, FAULT_UNSUPPORTED)
 
 
 class TestColorlessStencilOnly(unittest.TestCase):
