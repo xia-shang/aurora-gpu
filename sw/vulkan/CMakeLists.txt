@@ -2314,6 +2314,21 @@ add_dependencies(test_bda shader_bda_breadth shader_bda_atomic
   shader_bda_atomics_k3 shader_bda_ptr_ops shader_bda_rowmajor)
 add_test(NAME bda_host COMMAND test_bda)
 
+# Vulkan 1.1 bounded protectedMemory slice: feature/queue/memory gating,
+# protected queue selection, host-map denial, command/pipeline/submit/copy
+# matrix and protected compute+draw execution (host and RTL differential).
+add_executable(test_protected_memory tests/test_protected_memory.cpp)
+target_include_directories(test_protected_memory PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_protected_memory PRIVATE vulkan_aurora)
+target_compile_definitions(test_protected_memory PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_protected_memory shader_vecadd shader_triangle_vert
+  shader_triangle_frag)
+add_test(NAME protected_memory_host COMMAND test_protected_memory)
+set_tests_properties(protected_memory_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_TEST_PROTECTED_READBACK=1")
+
 # Batch-14 K5 descriptor/pipeline/format/feature query conformance matrix.
 add_executable(test_conformance tests/test_conformance.cpp)
 target_include_directories(test_conformance PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -2849,6 +2864,20 @@ add_test(NAME bda_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/bda_rtl" "${AURORA_ROOT}")
 set_tests_properties(bda_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Vulkan 1.1 bounded protectedMemory RefBackend-vs-RTL differential:
+# protected queue/memory/command enforcement plus real protected compute and
+# protected graphics draw, with byte-identical protected output dumps.
+add_test(NAME protected_memory_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_protected_memory_rtl.py"
+          "$<TARGET_FILE:test_protected_memory>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/protected_memory_rtl" "${AURORA_ROOT}")
+set_tests_properties(protected_memory_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

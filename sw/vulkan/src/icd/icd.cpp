@@ -315,6 +315,9 @@ struct AuroraBufferDesc {
     uint64_t buffer_size = 0;
     uint64_t base_offset = 0;
     bool valid = false;
+    // Snapshot of the bound VkBuffer's protected-memory flag, used by the
+    // Vulkan 1.1 protected-memory access rules at dispatch/draw time.
+    bool protected_resource = false;
 };
 
 struct VkDescriptorSet_T;
@@ -340,6 +343,9 @@ struct VkCommandBuffer_T;
 struct VkQueue_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkDeviceQueueCreateFlags flags = 0;
+    uint32_t family = 0;
+    uint32_t queue_index = 0;
 };
 
 struct VkBuffer_T;
@@ -361,6 +367,7 @@ struct VkDeviceMemory_T {
     // these is non-null). Only the associated resource may bind this memory.
     VkBuffer_T* dedicated_buffer = nullptr;
     VkImage_T* dedicated_image = nullptr;
+    bool protected_memory = false;
 };
 
 struct VkBuffer_T {
@@ -370,6 +377,7 @@ struct VkBuffer_T {
     VkBufferUsageFlags usage = 0;
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool bound = false;
+    bool protected_resource = false;
     VkDeviceMemory_T* memory = nullptr;
     VkDeviceSize memory_offset = 0;
     uint64_t device_address = 0;
@@ -383,6 +391,7 @@ struct VkImage_T {
     VkDeviceSize row_pitch = 0;
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool bound = false;
+    bool protected_resource = false;
     VkDeviceMemory_T* memory = nullptr;
     VkDeviceSize memory_offset = 0;
     uint64_t device_address = 0;
@@ -1231,6 +1240,9 @@ struct VkCommandBuffer_T {
     VkCommandPool_T* pool = nullptr;
     bool recording = false;
     bool executable = false;
+    // Vulkan 1.1 protected command buffer (allocated from a pool created with
+    // VK_COMMAND_POOL_CREATE_PROTECTED_BIT).
+    bool protected_cmdbuf = false;
     // G6.9g: secondary command buffers inherit the render pass and (optional)
     // framebuffer from VkCommandBufferInheritanceInfo and may only record
     // graphics-state binds plus draws for that render pass's single subpass.
@@ -1641,7 +1653,10 @@ struct VkDevice_T {
     aurora::Memory memory;
     std::unique_ptr<aurora::AuroraBackend> backend;
     bool lost = false;
-    VkQueue_T queue{};
+    // At most two queues (one protected-capable list and one unprotected list
+    // across the single queue family; g_physical.queue_family.queueCount=2).
+    VkQueue_T queues[2]{};
+    uint32_t queue_count = 0;
     VkPhysicalDeviceProperties props{};
     std::set<std::string> enabled_extensions;
     std::set<std::string> instance_extensions;
@@ -1652,6 +1667,8 @@ struct VkDevice_T {
     // fd import/export entry points.
     bool external_memory = false;
     bool external_memory_fd = false;
+    // Core Vulkan 1.1 protectedMemory feature enabled at device creation.
+    bool protected_memory = false;
     // VK_KHR_descriptor_update_template is core Vulkan 1.1 (it has no
     // feature bit in the promoted VkPhysicalDeviceVulkan11Features).  It is
     // usable with a 1.1+ instance or when the extension was enabled on a
@@ -2493,11 +2510,16 @@ VkPhysicalDevice_T* physical_device() {
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
-        mp.memoryTypeCount = 1;
+        mp.memoryTypeCount = 2;
         mp.memoryTypes[0].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                           VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         mp.memoryTypes[0].heapIndex = 0;
+        // Vulkan 1.1 protected memory type: device-local only; the spec
+        // forbids HOST_VISIBLE/HOST_COHERENT/HOST_CACHED on protected types.
+        mp.memoryTypes[1].propertyFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
+                                          VK_MEMORY_PROPERTY_PROTECTED_BIT;
+        mp.memoryTypes[1].heapIndex = 0;
         mp.memoryHeapCount = 1;
         mp.memoryHeaps[0].size = kHeapSize;
         mp.memoryHeaps[0].flags = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
@@ -2505,8 +2527,10 @@ VkPhysicalDevice_T* physical_device() {
         VkQueueFamilyProperties& q = g_physical.queue_family;
         std::memset(&q, 0, sizeof q);
         q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
-                       VK_QUEUE_TRANSFER_BIT;
-        q.queueCount = 1;
+                       VK_QUEUE_TRANSFER_BIT | VK_QUEUE_PROTECTED_BIT;
+        // One protected-capable and one unprotected queue list can be created
+        // from this family (2 total).
+        q.queueCount = 2;
         // 64-bit CP TIMESTAMP results / host steady-clock nanoseconds.
         q.timestampValidBits = 64;
         q.minImageTransferGranularity = {1, 1, 1};
@@ -5516,6 +5540,7 @@ struct ResolvedDescriptor {
     uint64_t buffer_size = 0;
     uint64_t base_offset = 0;
     bool valid = false;
+    bool protected_resource = false;
 };
 
 bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
@@ -5535,6 +5560,7 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
             out->buffer_size = it->second.buffer_size;
             out->base_offset = it->second.base_offset;
             out->valid = it->second.valid;
+            out->protected_resource = it->second.protected_resource;
             return true;
         }
         VkDescriptorSet_T* ds = bs.descriptor_set;
@@ -5546,6 +5572,7 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
         out->buffer_size = it->second.buffer_size;
         out->base_offset = it->second.base_offset;
         out->valid = it->second.valid;
+        out->protected_resource = it->second.protected_resource;
         auto dit = bs.dynamic_offsets.find(key);
         if (dit != bs.dynamic_offsets.end()) {
             if (has_dynamic_offset) *has_dynamic_offset = true;
@@ -14987,6 +15014,293 @@ bool dependency_host_only_first_scope(const DependencySnapshot& dep) {
         if ((b.src_stage & ~host) != 0) return false;
     return true;
 }
+
+// Vulkan 1.1 protected-memory access enforcement.  The bounded model has no
+// physical MMU/IOMMU protection: protected allocations are identified at the
+// ICD/SoC model boundary, host mapping is denied, and every recorded command
+// is checked against the protected/unprotected rules (protectedNoFault is
+// VK_FALSE, so protected operations may read unprotected resources but may
+// not write them, and unprotected operations may not access protected
+// resources at all).  Used both while recording (so rejected commands are not
+// appended) and during execution (equality with descriptor sets that may be
+// updated after recording).
+bool validate_cmd_protection(const VkCommandBuffer_T* cb, const Cmd& c,
+                             std::string* error) {
+    const bool prot = cb && cb->protected_cmdbuf;
+    auto fail = [&](const std::string& message) {
+        if (error) *error = message;
+        return false;
+    };
+    auto check_buf = [&](const VkBuffer_T* b, bool write,
+                         const std::string& role) -> bool {
+        if (!b) return true;
+        if (!prot && b->protected_resource)
+            return fail(role + " accesses a protected buffer from an "
+                        "unprotected command buffer/queue operation");
+        if (prot && write && !b->protected_resource)
+            return fail(role + " writes an unprotected buffer from a "
+                        "protected command buffer/queue operation "
+                        "(protectedNoFault=VK_FALSE forbids this)");
+        return true;
+    };
+    auto check_img = [&](const VkImage_T* img, bool write,
+                         const std::string& role) -> bool {
+        if (!img) return true;
+        if (!prot && img->protected_resource)
+            return fail(role + " accesses a protected image from an "
+                        "unprotected command buffer/queue operation");
+        if (prot && write && !img->protected_resource)
+            return fail(role + " writes an unprotected image from a "
+                        "protected command buffer/queue operation "
+                        "(protectedNoFault=VK_FALSE forbids this)");
+        return true;
+    };
+    auto check_view = [&](const VkImageView_T* v, bool write,
+                          const std::string& role) -> bool {
+        if (!v) return true;
+        return check_img(v->image, write, role);
+    };
+    auto check_views = [&](const FramebufferViewSet& views,
+                           const std::string& role) -> bool {
+        for (size_t i = 0; i < views.color_views.size(); ++i)
+            if (!check_view(views.color_views[i], true,
+                            role + " colour attachment " +
+                                std::to_string(i)))
+                return false;
+        if (!check_view(views.depth_view, true, role + " depth attachment"))
+            return false;
+        for (size_t i = 0; i < views.resolve_views.size(); ++i)
+            if (!check_view(views.resolve_views[i], true,
+                            role + " colour resolve attachment " +
+                                std::to_string(i)))
+                return false;
+        if (!check_view(views.ds_resolve_view, true,
+                        role + " depth/stencil resolve attachment"))
+            return false;
+        return true;
+    };
+    auto check_descriptors = [&](const VkPipeline_T* p,
+                                 const std::string& role) -> bool {
+        if (!p) return true;
+        for (const aurora::BindingSlot& b : p->used_bindings) {
+            const uint32_t bc = b.count ? b.count : 1;
+            for (uint32_t e = 0; e < bc; ++e) {
+                const std::string where =
+                    role + " descriptor set " + std::to_string(b.set) +
+                    " binding " + std::to_string(b.binding) + " element " +
+                    std::to_string(e);
+                switch (b.kind) {
+                    case aurora::BindingSlot::Kind::UniformBuffer:
+                    case aurora::BindingSlot::Kind::Buffer: {
+                        ResolvedDescriptor d;
+                        if (!resolve_descriptor(c, b.set, b.binding, e, &d) ||
+                            !d.valid)
+                            continue;
+                        const bool write =
+                            b.kind == aurora::BindingSlot::Kind::Buffer;
+                        if (!prot && d.protected_resource)
+                            return fail(where + " accesses a protected "
+                                        "buffer from an unprotected command "
+                                        "buffer/queue operation");
+                        if (prot && write && !d.protected_resource)
+                            return fail(where + " binds an unprotected "
+                                        "storage buffer in a protected "
+                                        "command buffer; protectedNoFault="
+                                        "VK_FALSE forbids unprotected writes");
+                        break;
+                    }
+                    case aurora::BindingSlot::Kind::SampledImage:
+                    case aurora::BindingSlot::Kind::StorageImage:
+                    case aurora::BindingSlot::Kind::InputAttachment: {
+                        AuroraImageDesc img;
+                        if (!resolve_image_descriptor(c, b.set, b.binding, e,
+                                                      &img) ||
+                            !img.valid || !img.view || !img.view->image)
+                            continue;
+                        const bool write =
+                            b.kind == aurora::BindingSlot::Kind::StorageImage;
+                        if (!check_img(img.view->image, write, where))
+                            return false;
+                        break;
+                    }
+                    case aurora::BindingSlot::Kind::UniformTexelBuffer:
+                    case aurora::BindingSlot::Kind::StorageTexelBuffer: {
+                        AuroraTexelDesc td;
+                        if (!resolve_texel_descriptor(c, b.set, b.binding, e,
+                                                      &td) ||
+                            !td.valid || !td.view || !td.view->buffer)
+                            continue;
+                        const bool write =
+                            b.kind ==
+                            aurora::BindingSlot::Kind::StorageTexelBuffer;
+                        if (!check_buf(td.view->buffer, write, where))
+                            return false;
+                        break;
+                    }
+                    default:
+                        break;
+                }
+            }
+        }
+        return true;
+    };
+    auto check_cmd_attachments = [&](const Cmd& dc,
+                                     const std::string& role) -> bool {
+        for (size_t i = 0; i < dc.color_views.size(); ++i)
+            if (!check_view(dc.color_views[i], true,
+                            role + " colour attachment " +
+                                std::to_string(i)))
+                return false;
+        for (size_t i = 0; i < dc.color_resolve_views.size(); ++i)
+            if (!check_view(dc.color_resolve_views[i], true,
+                            role + " colour resolve attachment " +
+                                std::to_string(i)))
+                return false;
+        if (!check_view(dc.depth_view, true, role + " depth attachment"))
+            return false;
+        if (!check_view(dc.stencil_view, true, role + " stencil attachment"))
+            return false;
+        if (!check_view(dc.depth_resolve_view, true,
+                        role + " depth resolve attachment"))
+            return false;
+        if (!check_view(dc.stencil_resolve_view, true,
+                        role + " stencil resolve attachment"))
+            return false;
+        return true;
+    };
+
+    switch (c.kind) {
+        case Cmd::Kind::WriteTimestamp:
+        case Cmd::Kind::ResetQueryPool:
+        case Cmd::Kind::BeginQuery:
+        case Cmd::Kind::EndQuery:
+        case Cmd::Kind::CopyQueryPoolResults:
+            if (prot)
+                return fail("query commands are not allowed in a protected "
+                            "command buffer/queue operation "
+                            "(protectedNoFault=VK_FALSE)");
+            if (c.kind == Cmd::Kind::CopyQueryPoolResults &&
+                !check_buf(c.query_dst, true,
+                           "vkCmdCopyQueryPoolResults destination"))
+                return false;
+            return true;
+        default:
+            break;
+    }
+
+    if (prot && (c.indirect || c.indirect_count))
+        return fail("indirect operations are not allowed in a protected "
+                    "command buffer/queue operation");
+
+    switch (c.kind) {
+        case Cmd::Kind::Dispatch:
+            if (!check_descriptors(c.pipeline, "compute dispatch"))
+                return false;
+            if (c.indirect &&
+                !check_buf(c.indirect_buffer, false,
+                           "compute dispatch indirect arguments"))
+                return false;
+            return true;
+        case Cmd::Kind::CopyBuffer:
+            return check_buf(c.src, false, "vkCmdCopyBuffer source") &&
+                   check_buf(c.dst, true, "vkCmdCopyBuffer destination");
+        case Cmd::Kind::FillBuffer:
+            return check_buf(c.dst, true, "vkCmdFillBuffer destination");
+        case Cmd::Kind::UpdateBuffer:
+            return check_buf(c.dst, true, "vkCmdUpdateBuffer destination");
+        case Cmd::Kind::ClearColorImage:
+        case Cmd::Kind::ClearDepthStencilImage:
+            return check_img(c.image, true, "vkCmdClearImage target");
+        case Cmd::Kind::ClearAttachment: {
+            for (size_t i = 0; i < c.attachment_clears.size(); ++i)
+                if (!check_img(c.attachment_clears[i].image, true,
+                               "vkCmdClearAttachments target " +
+                                   std::to_string(i)))
+                    return false;
+            return check_cmd_attachments(c, "vkCmdClearAttachments");
+        }
+        case Cmd::Kind::CopyImageToBuffer:
+            return check_img(c.image, false, "vkCmdCopyImageToBuffer source") &&
+                   check_buf(c.image_buffer, true,
+                             "vkCmdCopyImageToBuffer destination");
+        case Cmd::Kind::CopyBufferToImage:
+            return check_buf(c.image_buffer, false,
+                             "vkCmdCopyBufferToImage source") &&
+                   check_img(c.image, true, "vkCmdCopyBufferToImage target");
+        case Cmd::Kind::CopyImage:
+        case Cmd::Kind::BlitImage:
+            return check_img(c.copy_src_image, false, "image copy/blit source") &&
+                   check_img(c.copy_dst_image, true, "image copy/blit target");
+        case Cmd::Kind::ResolveImage:
+            return check_img(c.resolve_src, false, "resolve source") &&
+                   check_img(c.resolve_dst, true, "resolve target");
+        case Cmd::Kind::BeginRenderPass:
+        case Cmd::Kind::NextSubpass:
+        case Cmd::Kind::EndRenderPass: {
+            if (c.has_fb_views) {
+                if (!check_views(c.fb_views, "render pass"))
+                    return false;
+            } else if (c.framebuffer) {
+                if (!check_views(framebuffer_view_set(c.framebuffer),
+                                 "render pass"))
+                    return false;
+            }
+            return check_cmd_attachments(c, "render pass");
+        }
+        case Cmd::Kind::BeginRendering:
+        case Cmd::Kind::EndRendering:
+            return check_cmd_attachments(c, "dynamic rendering");
+        case Cmd::Kind::Draw:
+            if (!check_descriptors(c.pipeline, "draw"))
+                return false;
+            for (const auto& kv : c.vertex_buffers)
+                if (!check_buf(kv.second.first, false,
+                               "vertex buffer binding " +
+                                   std::to_string(kv.first)))
+                    return false;
+            if (!check_buf(c.index_buffer, false, "index buffer"))
+                return false;
+            if (c.indirect &&
+                !check_buf(c.indirect_buffer, false,
+                           "indirect draw arguments"))
+                return false;
+            if (c.indirect_count &&
+                !check_buf(c.indirect_count_buffer, false,
+                           "indirect draw count"))
+                return false;
+            if (c.has_fb_views &&
+                !check_views(c.fb_views, "draw render pass"))
+                return false;
+            return check_cmd_attachments(c, "draw");
+        case Cmd::Kind::BeginConditionalRendering:
+            return check_buf(c.cond_buffer, false,
+                             "conditional rendering predicate");
+        case Cmd::Kind::ExecuteCommands: {
+            for (const VkCommandBuffer_T* sec : c.secondary_cmds) {
+                if (!sec || !is_obj(&sec->h, ObjType::CommandBuffer))
+                    return fail("vkCmdExecuteCommands contains an invalid "
+                                "secondary command buffer");
+                if (sec->protected_cmdbuf != prot)
+                    return fail("vkCmdExecuteCommands mixes protected and "
+                                "unprotected secondary command buffers");
+                for (const Cmd& sc : sec->cmds)
+                    if (!validate_cmd_protection(sec, sc, error))
+                        return false;
+            }
+            return true;
+        }
+        default:
+            return true;
+    }
+}
+
+bool validate_protected_record(VkCommandBuffer_T* cb, const Cmd& c,
+                               const char* what) {
+    std::string err;
+    if (validate_cmd_protection(cb, c, &err)) return true;
+    ICD_ERROR("%s: protected memory violation: %s", what, err.c_str());
+    return false;
+}
 }  // namespace
 
 VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
@@ -15674,6 +15988,13 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         return VK_SUCCESS;
     };
     for (const Cmd& c : cb->cmds) {
+        {
+            std::string perr;
+            if (!validate_cmd_protection(cb, c, &perr)) {
+                *error = "protected memory access violation: " + perr;
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
         switch (c.kind) {
             case Cmd::Kind::Barrier:
                 // Apply deferred layout transitions at their command-stream
@@ -17722,7 +18043,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
     VkImageFormatProperties out{};
     const VkImageCreateFlags allowed_flags =
-        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+        VK_IMAGE_CREATE_PROTECTED_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
     const bool one_d_query = type == VK_IMAGE_TYPE_1D;
     if (!is_supported_image_format(format) ||
@@ -17741,7 +18063,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     }
     if (one_d_query) {
         if (!is_1d_image_format(format) ||
-            !is_supported_1d_image_usage(format, usage) || flags != 0) {
+            !is_supported_1d_image_usage(format, usage) ||
+            (flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 1D query "
                      "format %d / usage 0x%x / flags 0x%x is outside the "
                      "bounded uncompressed sampled/transfer/colour-attachment/"
@@ -17774,7 +18097,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     }
     if (is_astc_hdr_image_format(format)) {
         // 2D single-layer single-mip nearest sampled/transfer only.
-        if (type != VK_IMAGE_TYPE_2D || flags != 0) {
+        if (type != VK_IMAGE_TYPE_2D ||
+            (flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: ASTC HDR "
                      "format %d requires a non-arrayed 2D non-cube image",
                      static_cast<int>(format));
@@ -17792,7 +18116,8 @@ vkGetPhysicalDeviceImageFormatProperties(
         const VkImageUsageFlags volume_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        if (!is_volume_image_format(format) || flags != 0 ||
+        if (!is_volume_image_format(format) ||
+            (flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0 ||
             (usage & ~volume_usage) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 3D query "
                      "for format %d / usage 0x%x is outside the bounded "
@@ -17896,6 +18221,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->multiview = VK_TRUE;
                 f->multiviewGeometryShader = VK_FALSE;
                 f->multiviewTessellationShader = VK_FALSE;
+                f->protectedMemory = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
@@ -18277,6 +18603,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceProtectedMemoryFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+                f->protectedMemory = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDevicePipelineProtectedAccessFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT;
+                // VK_EXT_pipeline_protected_access is not advertised; all
+                // core 1.1 pipelines remain usable in both protected and
+                // unprotected command buffers.
+                f->pipelineProtectedAccess = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES: {
@@ -19424,21 +19763,50 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "required");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (!pCreateInfo->pQueueCreateInfos) {
+        ICD_ERROR("vkCreateDevice: null pQueueCreateInfos");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    // Flatten the requested queue list; family 0 advertises queueCount=2 so a
+    // device can own one protected-capable queue list and one unprotected queue
+    // list (with independent queueIndex spaces per flags value).
+    std::vector<VkDeviceQueueCreateFlags> requested_queue_flags;
+    requested_queue_flags.reserve(2);
+    bool queue_protected_requested = false;
     for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; ++i) {
         const VkDeviceQueueCreateInfo& q = pCreateInfo->pQueueCreateInfos[i];
+        if (q.sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO) {
+            ICD_ERROR("vkCreateDevice: queue create info %u has bad sType",
+                      i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         if (q.queueFamilyIndex != 0) {
             ICD_ERROR("vkCreateDevice: queue family %u does not exist",
                       q.queueFamilyIndex);
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (q.queueCount > 1) {
-            ICD_ERROR("vkCreateDevice: queue family 0 has only one queue");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
         if (q.flags & ~(VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)) {
-            ICD_ERROR("vkCreateDevice: unsupported queue create flags");
+            ICD_ERROR("vkCreateDevice: unsupported queue create flags 0x%x",
+                      static_cast<unsigned>(q.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        if (q.queueCount == 0) {
+            ICD_ERROR("vkCreateDevice: queue create info %u requests zero "
+                      "queues", i);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (q.queueCount >
+            g_physical.queue_family.queueCount - requested_queue_flags.size()) {
+            ICD_ERROR("vkCreateDevice: queue family 0 has only %u queues "
+                      "(requested %zu + %u)",
+                      g_physical.queue_family.queueCount,
+                      requested_queue_flags.size(), q.queueCount);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if ((q.flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) != 0)
+            queue_protected_requested = true;
+        for (uint32_t k = 0; k < q.queueCount; ++k)
+            requested_queue_flags.push_back(q.flags);
     }
     const bool core_vk12 =
         reinterpret_cast<VkPhysicalDevice_T*>(physicalDevice)
@@ -19563,6 +19931,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool inline_uniform_block_requested = false;
     bool inline_block_uab_requested = false;
     bool multiview_requested = false;
+    bool protected_memory_requested = false;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -19621,7 +19990,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
                 allowed.storagePushConstant16 = VK_TRUE;
                 allowed.multiview = VK_TRUE;
+                allowed.protectedMemory = VK_TRUE;
                 if (f->multiview) multiview_requested = true;
+                if (f->protectedMemory) protected_memory_requested = true;
                 const auto* want =
                     reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
                 const auto* ok =
@@ -19948,9 +20319,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceProtectedMemoryFeatures*>(s);
-                if (nonzero(&f->protectedMemory,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceProtectedMemoryFeatures, protectedMemory))) {
-                    ICD_ERROR("vkCreateDevice: protected memory is not supported");
+                if (f->protectedMemory) protected_memory_requested = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_PROTECTED_ACCESS_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevicePipelineProtectedAccessFeaturesEXT*>(s);
+                if (f->pipelineProtectedAccess) {
+                    ICD_ERROR("vkCreateDevice: VK_EXT_pipeline_protected_"
+                              "access is not advertised or implemented; all "
+                              "core 1.1 pipelines remain usable in both "
+                              "protected and unprotected command buffers");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
                 break;
@@ -20381,11 +20760,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "samplerMirrorClampToEdge = VK_TRUE");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (queue_protected_requested && !protected_memory_requested) {
+        ICD_ERROR("vkCreateDevice: VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT "
+                  "requires the Vulkan 1.1 protectedMemory feature");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkDevice_T* dev = new_obj<VkDevice_T>();
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
     dev->phys = physical_device();
     dev->props = g_physical.props;
+    dev->protected_memory = protected_memory_requested;
     dev->timeline_semaphore = timeline_enabled;
     dev->synchronization2 = sync2_requested;
     dev->conditional_rendering = conditional_enabled;
@@ -20493,12 +20878,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         dev->instance_api_version >= VK_API_VERSION_1_1 ||
         dev->enabled_extensions.count("VK_KHR_descriptor_update_template") !=
             0;
-    set_loader_magic_value(&dev->queue);
-    dev->queue.h.magic = kMagic;
-    dev->queue.h.type = ObjType::Queue;
-    dev->queue.h.object_id =
-        g_next_object_id.fetch_add(1, std::memory_order_relaxed);
-    dev->queue.device = dev;
+    {
+        uint32_t next_index[2] = {0, 0};
+        for (VkDeviceQueueCreateFlags flags : requested_queue_flags) {
+            const uint32_t slot = dev->queue_count++;
+            VkQueue_T* q = &dev->queues[slot];
+            set_loader_magic_value(q);
+            q->h.magic = kMagic;
+            q->h.type = ObjType::Queue;
+            q->h.object_id =
+                g_next_object_id.fetch_add(1, std::memory_order_relaxed);
+            q->device = dev;
+            q->flags = flags;
+            q->family = 0;
+            const uint32_t list = (flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT)
+                                      ? 1u
+                                      : 0u;
+            q->queue_index = next_index[list]++;
+        }
+    }
     *pDevice = reinterpret_cast<VkDevice>(dev);
     trace_span.arg(aurora::trace::Args()
                        .u64("device", reinterpret_cast<uintptr_t>(dev))
@@ -20554,24 +20952,71 @@ vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     return fn;
 }
 
+namespace {
+VkQueue_T* find_device_queue(VkDevice_T* d, uint32_t family,
+                             VkDeviceQueueCreateFlags flags,
+                             uint32_t queue_index) {
+    if (!d) return nullptr;
+    for (uint32_t i = 0; i < d->queue_count; ++i) {
+        VkQueue_T* q = &d->queues[i];
+        if (q->family == family && q->flags == flags &&
+            q->queue_index == queue_index)
+            return q;
+    }
+    return nullptr;
+}
+}  // namespace
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(
     VkDevice device, uint32_t queueFamilyIndex, uint32_t queueIndex,
     VkQueue* pQueue) {
-    if (!valid_device(device) || !pQueue) return;
-    if (queueFamilyIndex != 0 || queueIndex != 0) {
-        ICD_ERROR("vkGetDeviceQueue: only family 0, queue 0 exists");
+    if (!pQueue) return;
+    if (!valid_device(device)) {
         *pQueue = VK_NULL_HANDLE;
         return;
     }
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
-    *pQueue = reinterpret_cast<VkQueue>(&d->queue);
+    VkQueue_T* q = find_device_queue(d, queueFamilyIndex, 0, queueIndex);
+    if (!q) {
+        ICD_ERROR("vkGetDeviceQueue: no unprotected queue at family %u index "
+                  "%u (use vkGetDeviceQueue2 with "
+                  "VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT for protected queues)",
+                  queueFamilyIndex, queueIndex);
+        *pQueue = VK_NULL_HANDLE;
+        return;
+    }
+    *pQueue = reinterpret_cast<VkQueue>(q);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
     VkDevice device, const VkDeviceQueueInfo2* pQueueInfo, VkQueue* pQueue) {
-    if (!pQueueInfo) return;
-    vkGetDeviceQueue(device, pQueueInfo->queueFamilyIndex,
-                     pQueueInfo->queueIndex, pQueue);
+    if (!pQueue) return;
+    *pQueue = VK_NULL_HANDLE;
+    if (!valid_device(device) || !pQueueInfo) {
+        ICD_ERROR("vkGetDeviceQueue2: invalid device or queue info");
+        return;
+    }
+    if (pQueueInfo->sType != VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2) {
+        ICD_ERROR("vkGetDeviceQueue2: bad sType");
+        return;
+    }
+    if ((pQueueInfo->flags & ~VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) != 0) {
+        ICD_ERROR("vkGetDeviceQueue2: unsupported queue flags 0x%x",
+                  static_cast<unsigned>(pQueueInfo->flags));
+        return;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkQueue_T* q = find_device_queue(
+        d, pQueueInfo->queueFamilyIndex, pQueueInfo->flags,
+        pQueueInfo->queueIndex);
+    if (!q) {
+        ICD_ERROR("vkGetDeviceQueue2: no queue was created for family %u, "
+                  "flags 0x%x, index %u", pQueueInfo->queueFamilyIndex,
+                  static_cast<unsigned>(pQueueInfo->flags),
+                  pQueueInfo->queueIndex);
+        return;
+    }
+    *pQueue = reinterpret_cast<VkQueue>(q);
 }
 
 namespace {
@@ -20700,6 +21145,23 @@ const VkTimelineSemaphoreSubmitInfo* timeline_submit_info(const void* pnext) {
             return reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(b);
     }
     return nullptr;
+}
+
+const VkProtectedSubmitInfo* protected_submit_info(const void* pnext,
+                                                   bool* duplicate) {
+    if (duplicate) *duplicate = false;
+    const VkProtectedSubmitInfo* found = nullptr;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(pnext);
+         b; b = b->pNext) {
+        if (b->sType != VK_STRUCTURE_TYPE_PROTECTED_SUBMIT_INFO) continue;
+        if (found) {
+            if (duplicate) *duplicate = true;
+            return nullptr;
+        }
+        found = reinterpret_cast<const VkProtectedSubmitInfo*>(b);
+    }
+    return found;
 }
 
 VkResult check_semaphore(const VkSemaphore& sem, VkDevice_T* device,
@@ -20833,6 +21295,23 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             ICD_ERROR("vkQueueSubmit: pCommandBuffers is null");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        bool protected_duplicate = false;
+        const VkProtectedSubmitInfo* psi =
+            protected_submit_info(s.pNext, &protected_duplicate);
+        if (protected_duplicate) {
+            ICD_ERROR("vkQueueSubmit: duplicate VkProtectedSubmitInfo in the "
+                      "submit pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const bool protected_batch =
+            psi && psi->protectedSubmit == VK_TRUE;
+        if (protected_batch &&
+            (queue->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) == 0) {
+            ICD_ERROR("vkQueueSubmit: VkProtectedSubmitInfo::protectedSubmit="
+                      "VK_TRUE requires a queue created with "
+                      "VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         const VkTimelineSemaphoreSubmitInfo* tsi =
             timeline_submit_info(s.pNext);
         if (tsi) {
@@ -20912,6 +21391,14 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             }
             if (!cmd->executable) {
                 ICD_ERROR("vkQueueSubmit: command buffer was not ended");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (cmd->protected_cmdbuf != protected_batch) {
+                ICD_ERROR("vkQueueSubmit: %s command buffer with %s submit "
+                          "batch (VkProtectedSubmitInfo::protectedSubmit=%s)",
+                          cmd->protected_cmdbuf ? "protected" : "unprotected",
+                          protected_batch ? "protected" : "unprotected",
+                          protected_batch ? "VK_TRUE" : "VK_FALSE");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
@@ -21102,10 +21589,20 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                       "pNext chain");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (s.flags != 0) {
+        if ((s.flags &
+             ~static_cast<VkSubmitFlags>(VK_SUBMIT_PROTECTED_BIT)) != 0) {
             ICD_ERROR("vkQueueSubmit2: unsupported submit flags 0x%x",
                       static_cast<unsigned>(s.flags));
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        const bool protected_batch =
+            (s.flags & VK_SUBMIT_PROTECTED_BIT) != 0;
+        if (protected_batch &&
+            (queue->flags & VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT) == 0) {
+            ICD_ERROR("vkQueueSubmit2: VK_SUBMIT_PROTECTED_BIT requires a "
+                      "queue created with "
+                      "VK_DEVICE_QUEUE_CREATE_PROTECTED_BIT");
+            return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (s.waitSemaphoreInfoCount > 0 && !s.pWaitSemaphoreInfos) {
             ICD_ERROR("vkQueueSubmit2: pWaitSemaphoreInfos is null");
@@ -21180,6 +21677,14 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
             }
             if (!cmd->executable) {
                 ICD_ERROR("vkQueueSubmit2: command buffer was not ended");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (cmd->protected_cmdbuf != protected_batch) {
+                ICD_ERROR("vkQueueSubmit2: %s command buffer with %s submit "
+                          "batch (VK_SUBMIT_PROTECTED_BIT %s)",
+                          cmd->protected_cmdbuf ? "protected" : "unprotected",
+                          protected_batch ? "protected" : "unprotected",
+                          protected_batch ? "set" : "clear");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
@@ -21312,6 +21817,70 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
         ICD_ERROR("vkAllocateMemory: memory type %u does not exist",
                   pAllocateInfo->memoryTypeIndex);
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkMemoryType& mt =
+        g_physical.memory.memoryTypes[pAllocateInfo->memoryTypeIndex];
+    const bool protected_alloc =
+        (mt.propertyFlags & VK_MEMORY_PROPERTY_PROTECTED_BIT) != 0;
+    if (protected_alloc && !d->protected_memory) {
+        ICD_ERROR("vkAllocateMemory: memory type %u has "
+                  "VK_MEMORY_PROPERTY_PROTECTED_BIT but the Vulkan 1.1 "
+                  "protectedMemory feature was not enabled on this device",
+                  pAllocateInfo->memoryTypeIndex);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    // VkMemoryAllocateInfo::pNext: core 1.1 has no protected-allocation flag;
+    // protected memory is selected solely through the memory type property.
+    // Validate the known allocate-flags structure and reject unsupported
+    // allocation extensions loudly.
+    bool seen_allocate_flags = false;
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(pAllocateInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
+            if (seen_allocate_flags) {
+                ICD_ERROR("vkAllocateMemory: duplicate "
+                          "VkMemoryAllocateFlagsInfo");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            seen_allocate_flags = true;
+            const auto* fi =
+                reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(b);
+            const VkMemoryAllocateFlags allowed =
+                VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT |
+                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+            if ((fi->flags & ~allowed) != 0) {
+                ICD_ERROR("vkAllocateMemory: unsupported memory allocate "
+                          "flags 0x%x (device-address capture replay is not "
+                          "advertised)",
+                          static_cast<unsigned>(fi->flags));
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if ((fi->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0 &&
+                !d->buffer_device_address) {
+                ICD_ERROR("vkAllocateMemory: "
+                          "VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT requires the "
+                          "bufferDeviceAddress feature");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if ((fi->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0 &&
+                fi->deviceMask != 1) {
+                ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is outside the "
+                          "single-device subset", fi->deviceMask);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (protected_alloc &&
+                (fi->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
+                ICD_ERROR("vkAllocateMemory: protected memory allocations "
+                          "cannot use VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT on "
+                          "the single-device subset");
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else {
+            ICD_ERROR("vkAllocateMemory: unsupported pNext structure sType %u",
+                      static_cast<unsigned>(b->sType));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (pAllocateInfo->allocationSize == 0) {
         ICD_ERROR("vkAllocateMemory: zero-sized allocation");
@@ -21545,6 +22114,7 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                    : 0;
     m->dedicated_buffer = dedicated_buffer;
     m->dedicated_image = dedicated_image;
+    m->protected_memory = protected_alloc;
     *pMemory = reinterpret_cast<VkDeviceMemory>(m);
     return VK_SUCCESS;
 }
@@ -21575,6 +22145,13 @@ vkMapMemory(VkDevice device, VkDeviceMemory memory, VkDeviceSize offset,
     VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
     if (!is_obj(&m->h, ObjType::DeviceMemory))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (m->protected_memory) {
+        // Protected device memory must never be visible to the host.
+        ICD_ERROR("vkMapMemory: device memory allocated from a protected "
+                  "memory type cannot be mapped by the host");
+        *ppData = nullptr;
+        return VK_ERROR_MEMORY_MAP_FAILED;
+    }
     if (offset > m->size) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
     if (size == VK_WHOLE_SIZE) size = m->size - offset;
     if (size > m->size - offset) return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -21601,8 +22178,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(
     VkDevice device, uint32_t memoryRangeCount,
     const VkMappedMemoryRange* pMemoryRanges) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    (void)memoryRangeCount;
-    (void)pMemoryRanges;
+    if (memoryRangeCount > 0 && !pMemoryRanges)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < memoryRangeCount; ++i) {
+        VkDeviceMemory_T* m =
+            reinterpret_cast<VkDeviceMemory_T*>(pMemoryRanges[i].memory);
+        if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != device)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (m->protected_memory) {
+            ICD_ERROR("vkFlushMappedMemoryRanges: protected device memory "
+                      "cannot be host-mapped or flushed");
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+    }
     return VK_SUCCESS;  // host-coherent memory
 }
 
@@ -21610,8 +22198,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkInvalidateMappedMemoryRanges(
     VkDevice device, uint32_t memoryRangeCount,
     const VkMappedMemoryRange* pMemoryRanges) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
-    (void)memoryRangeCount;
-    (void)pMemoryRanges;
+    if (memoryRangeCount > 0 && !pMemoryRanges)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    for (uint32_t i = 0; i < memoryRangeCount; ++i) {
+        VkDeviceMemory_T* m =
+            reinterpret_cast<VkDeviceMemory_T*>(pMemoryRanges[i].memory);
+        if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != device)
+            return VK_ERROR_INITIALIZATION_FAILED;
+        if (m->protected_memory) {
+            ICD_ERROR("vkInvalidateMappedMemoryRanges: protected device memory "
+                      "cannot be host-mapped or invalidated");
+            return VK_ERROR_MEMORY_MAP_FAILED;
+        }
+    }
     return VK_SUCCESS;
 }
 
@@ -21734,13 +22333,21 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateBuffer: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->flags != 0) {
-        ICD_ERROR("vkCreateBuffer: buffer flags are not supported "
-                  "(sparseBinding is not advertised; flags 0x%x)",
+    if ((pCreateInfo->flags & ~VK_BUFFER_CREATE_PROTECTED_BIT) != 0) {
+        ICD_ERROR("vkCreateBuffer: buffer flags 0x%x are not supported (only "
+                  "VK_BUFFER_CREATE_PROTECTED_BIT is accepted; sparseBinding "
+                  "is not advertised)",
                   static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    const bool protected_buffer =
+        (pCreateInfo->flags & VK_BUFFER_CREATE_PROTECTED_BIT) != 0;
+    if (protected_buffer && !dev->protected_memory) {
+        ICD_ERROR("vkCreateBuffer: VK_BUFFER_CREATE_PROTECTED_BIT requires "
+                  "the Vulkan 1.1 protectedMemory feature");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool external_info_seen = false;
     int chain_count = 0;
@@ -21791,6 +22398,23 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (protected_buffer) {
+        const VkBufferUsageFlags protected_allowed =
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        if ((pCreateInfo->usage & ~protected_allowed) != 0) {
+            ICD_ERROR("vkCreateBuffer: protected buffer usage 0x%x is "
+                      "outside the protected usage set (vertex/index/"
+                      "indirect/conditional buffers cannot be protected)",
+                      static_cast<unsigned>(pCreateInfo->usage));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (pCreateInfo->size == 0) {
         ICD_ERROR("vkCreateBuffer: zero-sized buffer");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -21804,10 +22428,11 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     }
     VkBuffer_T* b = new_obj<VkBuffer_T>();
     b->h.type = ObjType::Buffer;
-    b->device = reinterpret_cast<VkDevice_T*>(device);
+    b->device = dev;
     b->size = pCreateInfo->size;
     b->usage = pCreateInfo->usage;
     b->external_handle_types = external_handle_types;
+    b->protected_resource = protected_buffer;
     *pBuffer = reinterpret_cast<VkBuffer>(b);
     trace_span.arg(aurora::trace::Args()
                        .u64("buffer", reinterpret_cast<uintptr_t>(b))
@@ -21833,7 +22458,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetBufferMemoryRequirements(
     if (!is_obj(&b->h, ObjType::Buffer)) return;
     pMemoryRequirements->size = b->size;
     pMemoryRequirements->alignment = 16;
-    pMemoryRequirements->memoryTypeBits = 1;
+    pMemoryRequirements->memoryTypeBits =
+        b->protected_resource ? (1u << 1) : (1u << 0);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -21846,6 +22472,18 @@ vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
     if (!is_obj(&b->h, ObjType::Buffer) ||
         !is_obj(&m->h, ObjType::DeviceMemory))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (b->device != reinterpret_cast<VkDevice_T*>(device) ||
+        m->device != reinterpret_cast<VkDevice_T*>(device)) {
+        ICD_ERROR("vkBindBufferMemory: buffer or memory belongs to a "
+                  "different device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (b->protected_resource != m->protected_memory) {
+        ICD_ERROR("vkBindBufferMemory: %s buffer must be bound to %s memory",
+                  b->protected_resource ? "protected" : "unprotected",
+                  b->protected_resource ? "protection-enabled" : "unprotected");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (memoryOffset % 16 != 0) {
         ICD_ERROR("vkBindBufferMemory: offset must be 16-byte aligned");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -21930,6 +22568,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkDevice_T* create_dev = reinterpret_cast<VkDevice_T*>(device);
+    if ((pCreateInfo->flags & VK_IMAGE_CREATE_PROTECTED_BIT) != 0 &&
+        !create_dev->protected_memory) {
+        ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_PROTECTED_BIT requires "
+                  "the Vulkan 1.1 protectedMemory feature");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool protected_image =
+        (pCreateInfo->flags & VK_IMAGE_CREATE_PROTECTED_BIT) != 0;
     VkExternalMemoryHandleTypeFlags external_handle_types = 0;
     bool external_info_seen = false;
     int chain_count = 0;
@@ -22023,10 +22669,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         if (volume_image || pCreateInfo->arrayLayers != 1 ||
             pCreateInfo->mipLevels != 1 ||
             pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
-            pCreateInfo->flags != 0 || pCreateInfo->extent.depth != 1) {
+            (pCreateInfo->flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0 ||
+            pCreateInfo->extent.depth != 1) {
             ICD_ERROR("vkCreateImage: ASTC HDR SFLOAT images are bounded to "
-                      "2D single-layer, single-mip, 1x, flags=0 images "
-                      "(format %d, %u layers, %u mips, samples=%d, flags=0x%x)",
+                      "2D single-layer, single-mip, 1x, flags=0 or PROTECTED "
+                      "images (format %d, %u layers, %u mips, samples=%d, "
+                      "flags=0x%x)",
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->arrayLayers, pCreateInfo->mipLevels,
                       static_cast<int>(pCreateInfo->samples),
@@ -22108,7 +22756,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
          (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
     if (narrow_attachment_role &&
         (one_d_image || volume_image || pCreateInfo->mipLevels != 1 ||
-         array_layers != 1 || pCreateInfo->flags != 0 ||
+         array_layers != 1 ||
+         (pCreateInfo->flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0 ||
          pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT)) {
         ICD_ERROR("vkCreateImage: R8/R8G8 colour attachments are bounded to "
                   "1x single-mip single-layer 2D images (format %d, %u mips, "
@@ -22178,8 +22827,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       static_cast<int>(pCreateInfo->samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (pCreateInfo->flags != 0) {
-            ICD_ERROR("vkCreateImage: 1D images require flags=0 (cube/2D-array "
+        if ((pCreateInfo->flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0) {
+            ICD_ERROR("vkCreateImage: 1D images require flags=0 or "
+                      "VK_IMAGE_CREATE_PROTECTED_BIT (cube/2D-array "
                       "compatibility and other create flags are rejected; "
                       "got 0x%x)",
                       static_cast<unsigned>(pCreateInfo->flags));
@@ -22211,8 +22861,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       static_cast<int>(pCreateInfo->samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (pCreateInfo->flags != 0) {
-            ICD_ERROR("vkCreateImage: 3D images require flags=0 (cube flags, "
+        if ((pCreateInfo->flags & ~VK_IMAGE_CREATE_PROTECTED_BIT) != 0) {
+            ICD_ERROR("vkCreateImage: 3D images require flags=0 or "
+                      "VK_IMAGE_CREATE_PROTECTED_BIT (cube flags, "
                       "2D_ARRAY_COMPATIBLE and other create flags are "
                       "rejected; got 0x%x)",
                       static_cast<unsigned>(pCreateInfo->flags));
@@ -22370,23 +23021,27 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             }
         }
     }
-    if (!volume_image && pCreateInfo->flags != 0) {
-        if (pCreateInfo->flags != VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) {
-            if ((pCreateInfo->flags &
-                 VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0) {
-                ICD_ERROR("vkCreateImage: "
-                          "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT is only "
-                          "meaningful for 3D images, which are not supported; "
-                          "create a 2D image with arrayLayers > 1 for a 2D "
-                          "array");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
-                      "supported (only VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT "
-                      "alone is accepted)",
-                      static_cast<unsigned>(pCreateInfo->flags));
+    if (!volume_image &&
+        (pCreateInfo->flags &
+         ~(VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
+           VK_IMAGE_CREATE_PROTECTED_BIT)) != 0) {
+        if ((pCreateInfo->flags &
+             VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0) {
+            ICD_ERROR("vkCreateImage: "
+                      "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT is only "
+                      "meaningful for 3D images, which are not supported; "
+                      "create a 2D image with arrayLayers > 1 for a 2D "
+                      "array");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
+                  "supported (only VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT and "
+                  "VK_IMAGE_CREATE_PROTECTED_BIT are accepted)",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!volume_image &&
+        (pCreateInfo->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0) {
         // G6.6k: cube-compatible images are 2D images with a face layer count
         // that is a non-zero multiple of 6 up to the bounded 60-layer limit.
         if (array_layers < 6 || array_layers > 60 ||
@@ -22451,6 +23106,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->info.pNext = nullptr;  // do not retain caller-owned chain storage
     img->info.pQueueFamilyIndices = nullptr;
     img->external_handle_types = external_handle_types;
+    img->protected_resource = protected_image;
     const uint32_t samples = multisampled
         ? static_cast<uint32_t>(pCreateInfo->samples)
         : 1u;
@@ -22503,7 +23159,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
     if (!is_obj(&img->h, ObjType::Image)) return;
     pMemoryRequirements->size = img->size;
     pMemoryRequirements->alignment = image_bind_alignment(img);
-    pMemoryRequirements->memoryTypeBits = 1;
+    pMemoryRequirements->memoryTypeBits =
+        img->protected_resource ? (1u << 1) : (1u << 0);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -22516,6 +23173,18 @@ vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
     if (!is_obj(&img->h, ObjType::Image) ||
         !is_obj(&m->h, ObjType::DeviceMemory))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (img->device != reinterpret_cast<VkDevice_T*>(device) ||
+        m->device != reinterpret_cast<VkDevice_T*>(device)) {
+        ICD_ERROR("vkBindImageMemory: image or memory belongs to a different "
+                  "device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (img->protected_resource != m->protected_memory) {
+        ICD_ERROR("vkBindImageMemory: %s image must be bound to %s memory",
+                  img->protected_resource ? "protected" : "unprotected",
+                  img->protected_resource ? "protection-enabled" : "unprotected");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const VkDeviceSize required_alignment = image_bind_alignment(img);
     if (memoryOffset % required_alignment != 0) {
         ICD_ERROR("vkBindImageMemory: offset must be %llu-byte aligned for "
@@ -26455,6 +27124,7 @@ bool apply_descriptor_write(
             d.buffer_size = b->size;
             d.base_offset = bi.offset;
             d.valid = true;
+            d.protected_resource = b->protected_resource;
             buffers[key] = d;
         }
     return ok;
@@ -26841,8 +27511,18 @@ bool validate_pipeline_create_flags(VkDevice_T* d,
     const VkPipelineCreateFlags allowed =
         kPipelineDerivativeFlags | kPipelineCacheControlFlags;
     if ((flags & ~allowed) != 0) {
-        ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
-                  static_cast<unsigned>(flags));
+        if ((flags & (VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT |
+                      VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT)) != 0) {
+            ICD_ERROR("%s: VK_PIPELINE_CREATE_NO_PROTECTED_ACCESS_BIT_EXT/"
+                      "PROTECTED_ACCESS_ONLY_BIT_EXT require "
+                      "VK_EXT_pipeline_protected_access, which is not "
+                      "advertised or implemented (core 1.1 pipelines remain "
+                      "usable in both protected and unprotected command "
+                      "buffers)", api);
+        } else {
+            ICD_ERROR("%s: pipeline create flags 0x%x are not supported", api,
+                      static_cast<unsigned>(flags));
+        }
         *error = VK_ERROR_FEATURE_NOT_PRESENT;
         return false;
     }
@@ -29598,10 +30278,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (pCreateInfo->pNext ||
-        (pCreateInfo->flags & ~(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
-                                VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT)) != 0) {
+        (pCreateInfo->flags &
+         ~(VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+           VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT |
+           VK_COMMAND_POOL_CREATE_PROTECTED_BIT)) != 0) {
         ICD_ERROR("vkCreateCommandPool: unsupported flags 0x%x or pNext",
                   static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if ((pCreateInfo->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) != 0 &&
+        !dev->protected_memory) {
+        ICD_ERROR("vkCreateCommandPool: VK_COMMAND_POOL_CREATE_PROTECTED_BIT "
+                  "requires the Vulkan 1.1 protectedMemory feature");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->queueFamilyIndex != 0) {
@@ -29766,6 +30455,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
         cb->pool = pool;
         cb->is_secondary =
             pAllocateInfo->level == VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+        cb->protected_cmdbuf =
+            (pool->flags & VK_COMMAND_POOL_CREATE_PROTECTED_BIT) != 0;
         pool->buffers.push_back(cb);
         pCommandBuffers[i] = reinterpret_cast<VkCommandBuffer>(cb);
     }
@@ -32151,6 +32842,7 @@ bool record_buffer_copy(VkCommandBuffer_T* cb, VkBuffer_T* src, VkBuffer_T* dst,
         c.src_offset = r.srcOffset;
         c.dst_offset = r.dstOffset;
         c.size = r.size;
+        if (!validate_protected_record(cb, c, what)) return false;
         cb->cmds.push_back(std::move(c));
     }
     return true;
@@ -32464,6 +33156,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
     c.image_buffer = buffer;
     c.regions = regions;
     c.image_layout = layout;
+    if (!validate_protected_record(cb, c, what)) return false;
     cb->cmds.push_back(std::move(c));
     return true;
 }
@@ -32600,6 +33293,7 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.image_copy_regions = regions;
     c.copy_src_layout = src_layout;
     c.copy_dst_layout = dst_layout;
+    if (!validate_protected_record(cb, c, what)) return false;
     cb->cmds.push_back(std::move(c));
     return true;
 }
@@ -32813,6 +33507,7 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.blit_filter = filter;
     c.copy_src_layout = src_layout;
     c.copy_dst_layout = dst_layout;
+    if (!validate_protected_record(cb, c, what)) return false;
     cb->cmds.push_back(std::move(c));
     return true;
 }
@@ -32963,6 +33658,7 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
     c.resolve_regions = std::move(out_regions);
     c.copy_src_layout = src_layout;
     c.copy_dst_layout = dst_layout;
+    if (!validate_protected_record(cb, c, what)) return false;
     cb->cmds.push_back(std::move(c));
     return true;
 }
@@ -33396,6 +34092,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
                        .num("workgroups",
                             static_cast<int64_t>(groupCountX) * groupCountY *
                                 groupCountZ));
+    if (!validate_protected_record(commandBuffer, c, "vkCmdDispatch"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -33436,6 +34134,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
     trace_span.arg(aurora::trace::Args()
                        .str("kernel", c.pipeline->kernel.name.c_str())
                        .num("indirect", 1));
+    if (!validate_protected_record(commandBuffer, c,
+                                   "vkCmdDispatchIndirect"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -33501,6 +34202,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
     c.dst_offset = dstOffset;
     c.size = size;
     c.fill = data;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdFillBuffer"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -33543,6 +34246,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(
     c.update_offset = dstOffset;
     c.update_data.assign(static_cast<const uint8_t*>(pData),
                          static_cast<const uint8_t*>(pData) + dataSize);
+    if (!validate_protected_record(commandBuffer, c, "vkCmdUpdateBuffer"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -33696,6 +34401,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     if (rp->has_depth && pBeginInfo->clearValueCount > color_count &&
         pBeginInfo->pClearValues)
         c.depth_clear = pBeginInfo->pClearValues[color_count];
+    if (!validate_protected_record(commandBuffer, c, "vkCmdBeginRenderPass"))
+        return;
     commandBuffer->active_render_pass = rp;
     commandBuffer->active_framebuffer = fb;
     commandBuffer->active_fb_views = resolved_views;
@@ -33750,6 +34457,8 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     c.fb_views = commandBuffer->active_fb_views;
     c.has_fb_views = commandBuffer->active_fb_views_valid;
     c.render_pass_drew = commandBuffer->active_render_pass_drew;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdEndRenderPass"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_render_pass = nullptr;
     commandBuffer->active_framebuffer = nullptr;
@@ -33806,6 +34515,7 @@ static void record_next_subpass(VkCommandBuffer_T* cb,
     c.has_fb_views = cb->active_fb_views_valid;
     c.subpass = cb->active_subpass;
     c.next_subpass = cb->active_subpass + 1;
+    if (!validate_protected_record(cb, c, what)) return;
     cb->cmds.push_back(std::move(c));
     cb->active_subpass = c.next_subpass;
     cb->active_secondary_contents =
@@ -33996,6 +34706,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         if (sec->device != cb->device) {
             ICD_ERROR("vkCmdExecuteCommands: command buffer %u belongs to a "
                       "different device", i);
+            return;
+        }
+        if (sec->protected_cmdbuf != cb->protected_cmdbuf) {
+            ICD_ERROR("vkCmdExecuteCommands: secondary command buffer %u is "
+                      "%s but the primary command buffer is %s "
+                      "(protectedNoFault=VK_FALSE forbids mixing)", i,
+                      sec->protected_cmdbuf ? "protected" : "unprotected",
+                      cb->protected_cmdbuf ? "protected" : "unprotected");
             return;
         }
         if (!sec->is_secondary) {
@@ -34275,6 +34993,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
         c.has_fb_views = cb->active_fb_views_valid;
     }
     c.secondary_cmds = std::move(secondary);
+    if (!validate_protected_record(cb, c, "vkCmdExecuteCommands")) return;
     cb->cmds.push_back(std::move(c));
     if (any_draw && cb->active_render_pass) cb->active_render_pass_drew = true;
 }
@@ -35238,6 +35957,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.stencil_resolve_mode = stencil_resolve_mode;
     c.view_mask = dynamic_view_mask;
     c.layer_count = dynamic_view_mask ? 1u : pRenderingInfo->layerCount;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdBeginRendering"))
+        return;
     commandBuffer->active_dynamic_rendering = true;
     commandBuffer->active_view_mask = dynamic_view_mask;
     commandBuffer->active_layer_count = c.layer_count;
@@ -35315,6 +36036,8 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     c.stencil_resolve_view = commandBuffer->active_stencil_resolve_view;
     c.stencil_resolve_layout = commandBuffer->active_stencil_resolve_layout;
     c.stencil_resolve_mode = commandBuffer->active_stencil_resolve_mode;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdEndRendering"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_dynamic_rendering = false;
     commandBuffer->active_secondary_contents = false;
@@ -35495,6 +36218,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
+    if (!validate_protected_record(commandBuffer, c, "vkCmdDraw")) return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -35593,6 +36317,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->graphics_pipeline->kernel.name.c_str()));
+    if (!validate_protected_record(commandBuffer, c, "vkCmdDrawIndexed"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -35666,6 +36392,7 @@ void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
         c.index_offset = cb->index_offset;
         c.index_type = cb->index_type;
     }
+    if (!validate_protected_record(cb, c, what)) return;
     cb->cmds.push_back(std::move(c));
 }
 }  // namespace
@@ -36379,6 +37106,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
             c.clear_color = *pColor;
             c.image_layout = imageLayout;
             c.clear_layer = r.baseArrayLayer + l;
+            if (!validate_protected_record(commandBuffer, c,
+                                           "vkCmdClearColorImage"))
+                return;
             commandBuffer->cmds.push_back(std::move(c));
         }
     }
@@ -36452,6 +37182,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
             c.depth_clear.depthStencil.depth = pDepthStencil->depth;
             c.depth_clear.depthStencil.stencil = pDepthStencil->stencil;
             c.image_layout = imageLayout;
+            if (!validate_protected_record(
+                    commandBuffer, c, "vkCmdClearDepthStencilImage"))
+                return;
             commandBuffer->cmds.push_back(std::move(c));
         }
     }
@@ -38463,6 +39196,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
     c.query_pool = q;
     c.query_index = firstQuery;
     c.query_count = queryCount;
+    if (!validate_protected_record(commandBuffer, c,
+                                   "vkCmdResetQueryPool"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -38529,6 +39265,7 @@ bool timestamp_command_common(VkCommandBuffer commandBuffer,
     c.query_index = query;
     c.query_count = 1;
     c.timestamp_stage = stage;
+    if (!validate_protected_record(commandBuffer, c, api)) return false;
     commandBuffer->cmds.push_back(std::move(c));
     return true;
 }
@@ -38609,6 +39346,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     c.query_pool = q;
     c.query_index = query;
     c.query_flags = flags;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdBeginQuery"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
     aq.pool = q;
     aq.index = query;
@@ -38661,6 +39400,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     c.kind = Cmd::Kind::EndQuery;
     c.query_pool = q;
     c.query_index = query;
+    if (!validate_protected_record(commandBuffer, c, "vkCmdEndQuery"))
+        return;
     commandBuffer->cmds.push_back(std::move(c));
     aq = ActiveQueryRecord{};
 }
@@ -38754,6 +39495,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
     c.cond_offset = off;
     c.cond_inverted =
         (flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
+    if (!validate_protected_record(
+            cb, c, "vkCmdBeginConditionalRenderingEXT"))
+        return;
     cb->cmds.push_back(std::move(c));
     cb->active_conditional = true;
 }
@@ -38874,6 +39618,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
     c.query_dst_offset = dstOffset;
     c.query_stride = stride;
     c.query_result_flags = flags;
+    if (!validate_protected_record(
+            cb, c, "vkCmdCopyQueryPoolResults"))
+        return;
     cb->cmds.push_back(std::move(c));
 }
 
@@ -40979,4 +41726,52 @@ vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
 
 extern "C" VKAPI_ATTR int aurora_icd_live_objects(void) {
     return g_live_objects.load();
+}
+
+// Non-Vulkan test-only inspection hook.  Protected device memory is never
+// visible through any Vulkan API (vkMapMemory/vkFlushMappedMemoryRanges/
+// vkInvalidateMappedMemoryRanges all reject protected allocations).  Because
+// this bounded hardware model has no protected swapchain/display path, the
+// RefBackend-vs-RTL differential uses this explicit diagnostic entry point
+// (guarded by AURORA_VK_TEST_PROTECTED_READBACK=1) to compare device-side
+// protected compute/draw outputs between the two backends.
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+aurora_icd_test_read_protected_memory(VkDevice device, VkDeviceMemory memory,
+                                      VkDeviceSize offset, VkDeviceSize size,
+                                      void* out) {
+    const char* enable = std::getenv("AURORA_VK_TEST_PROTECTED_READBACK");
+    if (!enable || std::strcmp(enable, "1") != 0) {
+        ICD_ERROR("aurora_icd_test_read_protected_memory: test hook is "
+                  "disabled (set AURORA_VK_TEST_PROTECTED_READBACK=1)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!valid_device(device) || !memory || !out)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
+    if (!is_obj(&m->h, ObjType::DeviceMemory) || m->device != d) {
+        ICD_ERROR("aurora_icd_test_read_protected_memory: invalid memory "
+                  "handle or wrong device");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!m->protected_memory) {
+        ICD_ERROR("aurora_icd_test_read_protected_memory: memory is not a "
+                  "protected allocation");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (offset > m->size || size > m->size - offset) {
+        ICD_ERROR("aurora_icd_test_read_protected_memory: range [%llu, +%llu) "
+                  "is outside the %llu-byte allocation",
+                  static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(size),
+                  static_cast<unsigned long long>(m->size));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string err;
+    if (!d->memory.read(m->base + offset, out, static_cast<size_t>(size),
+                        &err)) {
+        ICD_ERROR("aurora_icd_test_read_protected_memory: %s", err.c_str());
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    return VK_SUCCESS;
 }
