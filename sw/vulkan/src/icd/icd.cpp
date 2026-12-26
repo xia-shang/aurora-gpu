@@ -1112,6 +1112,8 @@ struct ActiveQueryRecord {
     uint32_t index = 0;
     VkQueryControlFlags flags = 0;
     int scope = 0;
+};
+
 // Per-pipeline-bind-point push descriptor state.  VK_KHR_push_descriptor
 // keeps a separate push bank per pipeline bind point; set_layout identifies
 // the unique push-descriptor layout in the pipeline layout so a push using a
