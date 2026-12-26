@@ -1916,6 +1916,18 @@ target_compile_definitions(test_dynamic_state_ext PRIVATE
 add_dependencies(test_dynamic_state_ext shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME dynamic_state_ext_host COMMAND test_dynamic_state_ext)
+
+# VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable host contract,
+# positive output checks and loud negative/feature-gating matrix.
+add_executable(test_dynamic_state_eds3 tests/test_dynamic_state_eds3.cpp)
+target_include_directories(test_dynamic_state_eds3 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_dynamic_state_eds3 PRIVATE vulkan_aurora)
+target_compile_definitions(test_dynamic_state_eds3 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_dynamic_state_eds3 shader_depth_tri_vert
+  shader_depth_tri_frag shader_alpha_const_frag shader_mrt_frag)
+add_test(NAME dynamic_state_eds3_host COMMAND test_dynamic_state_eds3)
 add_executable(test_depth_bias tests/test_depth_bias.cpp)
 target_include_directories(test_depth_bias PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -4334,6 +4346,18 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/dynamic_state_ext_rtl")
   set_tests_properties(dynamic_state_ext_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable RefBackend-vs-
+  # RTL differential over the compact positive EDS3 state subset.
+  add_test(NAME dynamic_state_eds3_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_dynamic_state_eds3_rtl.py"
+            "$<TARGET_FILE:test_dynamic_state_eds3>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/dynamic_state_eds3_rtl")
+  set_tests_properties(dynamic_state_eds3_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

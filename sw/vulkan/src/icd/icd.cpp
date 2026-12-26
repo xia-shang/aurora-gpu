@@ -629,6 +629,9 @@ struct GraphicsPipelineState {
     // G6.9 per-attachment colour state (attachmentCount 1..4). The scalar
     // fields mirror entry 0 for legacy call sites.
     std::vector<VkColorComponentFlags> color_write_masks{0xF};
+    // VK_EXT_color_write_enable static per-attachment enable state.
+    // Dynamic VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT overrides this at draw.
+    std::vector<bool> color_write_enables{true};
     std::vector<bool> blend_enables{false};
     std::vector<uint32_t> blend_modes{0};
     // Full per-attachment blend state retained for the host ROP generic
@@ -708,6 +711,14 @@ struct GraphicsPipelineState {
     bool dyn_logic_op = false;
     bool dyn_logic_op_enable = false;
     bool dyn_provoking_vertex_mode = false;
+    // EDS3 / color-write-enable dynamic states (bounded subset).
+    bool dyn_sample_mask = false;
+    bool dyn_alpha_to_coverage = false;
+    bool dyn_alpha_to_one = false;
+    bool dyn_color_blend_enable = false;
+    bool dyn_color_blend_equation = false;
+    bool dyn_color_write_mask = false;
+    bool dyn_color_write_enable = false;
     bool depth_bias_enable = false;
     VkSampleCountFlagBits rasterization_samples =
         VK_SAMPLE_COUNT_1_BIT;
@@ -1248,6 +1259,29 @@ struct VkCommandBuffer_T {
     bool dyn_has_provoking_vertex_mode = false;
     VkProvokingVertexModeEXT dyn_provoking_vertex_mode =
         VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    // VK_EXT_extended_dynamic_state3 / VK_EXT_color_write_enable state.
+    // Per-attachment arrays carry an explicit set flag so a missing attachment
+    // update is rejected loudly at draw time instead of silently reusing
+    // stale or static state.
+    bool dyn_has_sample_mask = false;
+    VkSampleCountFlagBits dyn_sample_mask_samples = VK_SAMPLE_COUNT_1_BIT;
+    uint32_t dyn_sample_mask = 0;
+    bool dyn_has_alpha_to_coverage = false;
+    bool dyn_alpha_to_coverage = false;
+    bool dyn_has_alpha_to_one = false;
+    bool dyn_alpha_to_one = false;
+    bool dyn_has_color_blend_enable = false;
+    bool dyn_color_blend_enables[4] = {false, false, false, false};
+    bool dyn_color_blend_enable_set[4] = {false, false, false, false};
+    bool dyn_has_color_blend_equation = false;
+    VkColorBlendEquationEXT dyn_color_blend_equations[4] = {};
+    bool dyn_color_blend_equation_set[4] = {false, false, false, false};
+    bool dyn_has_color_write_mask = false;
+    VkColorComponentFlags dyn_color_write_masks[4] = {0, 0, 0, 0};
+    bool dyn_color_write_mask_set[4] = {false, false, false, false};
+    bool dyn_has_color_write_enable = false;
+    bool dyn_color_write_enables[4] = {false, false, false, false};
+    bool dyn_color_write_enable_set[4] = {false, false, false, false};
     bool dyn_has_line_width = false;
     uint32_t dyn_line_width_fixed = 65536u;
     bool dyn_has_blend_constants = false;
@@ -1544,6 +1578,20 @@ struct VkDevice_T {
     // creation and vkCmdBeginRenderPass attachment-view resolution require the
     // feature (and its VK_KHR_imageless_framebuffer extension) to be enabled.
     bool imageless_framebuffer = false;
+    // VK_EXT_extended_dynamic_state3 bounded feature bits.  Unsupported EDS3
+    // features are never advertised and requesting them fails device creation.
+    bool eds3_depth_clamp_enable = false;
+    bool eds3_polygon_mode = false;
+    bool eds3_sample_mask = false;
+    bool eds3_alpha_to_coverage_enable = false;
+    bool eds3_alpha_to_one_enable = false;
+    bool eds3_logic_op_enable = false;
+    bool eds3_color_blend_enable = false;
+    bool eds3_color_blend_equation = false;
+    bool eds3_color_write_mask = false;
+    bool eds3_provoking_vertex_mode = false;
+    // VK_EXT_color_write_enable feature (separate from EDS3).
+    bool color_write_enable = false;
     // VK_EXT_provoking_vertex feature (provokingVertexLast).  Pipeline
     // VkPipelineRasterizationProvokingVertexStateCreateInfoEXT mode LAST and
     // dynamic vkCmdSetProvokingVertexModeEXT(LAST) require this feature;
@@ -3285,6 +3333,16 @@ const ExtEntry kDeviceExtensions[] = {
     // EDS2 patch-control-points stays unadvertised (no tessellation stages).
     {"VK_EXT_extended_dynamic_state", 1},
     {"VK_EXT_extended_dynamic_state2", 1},
+    // Bounded EDS3 subset: depth clamp, polygon mode, sample mask, alpha-to-
+    // coverage/one, logic-op enable, color blend enable/equation, color write
+    // mask and dynamic provoking-vertex mode.  Unsupported EDS3 feature bits
+    // (tessellation domain origin, rasterization samples, vertex input,
+    // conservative rasterization, extra overestimation, advanced blend, line
+    // rasterization, coverage/representative/shading-rate, etc.) stay false
+    // and are rejected loudly.
+    {"VK_EXT_extended_dynamic_state3", 2},
+    // Bounded per-attachment color write enable (static pNext + dynamic state).
+    {"VK_EXT_color_write_enable", 1},
     // Bounded provoking-vertex mode per pipeline (FIRST/LAST, core default
     // LAST); transform feedback is not advertised.
     {"VK_EXT_provoking_vertex", 1},
@@ -3911,6 +3969,45 @@ VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(VkCommandBuffer,
                                                     VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
     VkCommandBuffer, VkProvokingVertexModeEXT);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleMaskEXT(VkCommandBuffer,
+                                                 VkSampleCountFlagBits,
+                                                 const VkSampleMask*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToCoverageEnableEXT(VkCommandBuffer,
+                                                            VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToOneEnableEXT(VkCommandBuffer,
+                                                       VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEnableEXT(VkCommandBuffer,
+                                                       uint32_t, uint32_t,
+                                                       const VkBool32*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEquationEXT(
+    VkCommandBuffer, uint32_t, uint32_t,
+    const VkColorBlendEquationEXT*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteMaskEXT(
+    VkCommandBuffer, uint32_t, uint32_t, const VkColorComponentFlags*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteEnableEXT(
+    VkCommandBuffer, uint32_t, const VkBool32*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizationSamplesEXT(
+    VkCommandBuffer, VkSampleCountFlagBits);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetTessellationDomainOriginEXT(
+    VkCommandBuffer, VkTessellationDomainOrigin);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizationStreamEXT(VkCommandBuffer,
+                                                           uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetConservativeRasterizationModeEXT(
+    VkCommandBuffer, VkConservativeRasterizationModeEXT);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetExtraPrimitiveOverestimationSizeEXT(
+    VkCommandBuffer, float);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipEnableEXT(VkCommandBuffer,
+                                                      VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleLocationsEnableEXT(VkCommandBuffer,
+                                                            VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendAdvancedEXT(
+    VkCommandBuffer, uint32_t, uint32_t, const VkColorBlendAdvancedEXT*);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLineRasterizationModeEXT(
+    VkCommandBuffer, VkLineRasterizationModeEXT);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetLineStippleEnableEXT(VkCommandBuffer,
+                                                        VkBool32);
+VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClipNegativeOneToOneEXT(
+    VkCommandBuffer, VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirements(
     VkDevice, const VkDeviceBufferMemoryRequirements*,
     VkMemoryRequirements2*);
@@ -4192,6 +4289,24 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetLogicOpEXT),
     AURORA_FN(vkCmdSetLogicOpEnableEXT),
     AURORA_FN(vkCmdSetProvokingVertexModeEXT),
+    AURORA_FN(vkCmdSetSampleMaskEXT),
+    AURORA_FN(vkCmdSetAlphaToCoverageEnableEXT),
+    AURORA_FN(vkCmdSetAlphaToOneEnableEXT),
+    AURORA_FN(vkCmdSetColorBlendEnableEXT),
+    AURORA_FN(vkCmdSetColorBlendEquationEXT),
+    AURORA_FN(vkCmdSetColorWriteMaskEXT),
+    AURORA_FN(vkCmdSetColorWriteEnableEXT),
+    AURORA_FN(vkCmdSetRasterizationSamplesEXT),
+    AURORA_FN(vkCmdSetTessellationDomainOriginEXT),
+    AURORA_FN(vkCmdSetRasterizationStreamEXT),
+    AURORA_FN(vkCmdSetConservativeRasterizationModeEXT),
+    AURORA_FN(vkCmdSetExtraPrimitiveOverestimationSizeEXT),
+    AURORA_FN(vkCmdSetDepthClipEnableEXT),
+    AURORA_FN(vkCmdSetSampleLocationsEnableEXT),
+    AURORA_FN(vkCmdSetColorBlendAdvancedEXT),
+    AURORA_FN(vkCmdSetLineRasterizationModeEXT),
+    AURORA_FN(vkCmdSetLineStippleEnableEXT),
+    AURORA_FN(vkCmdSetDepthClipNegativeOneToOneEXT),
     AURORA_FN(vkGetDeviceBufferMemoryRequirements),
     AURORA_FN(vkGetDeviceImageMemoryRequirements),
     AURORA_FN(vkGetDeviceImageSparseMemoryRequirements),
@@ -9992,6 +10107,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         if (vr != VK_SUCCESS) return vr;
     }
     if (p->graphics.rasterizer_discard) return VK_SUCCESS;
+    // A 1x pipeline with the sole sample bit masked off has zero coverage:
+    // no fragments are rasterized/shaded, matching the ROP's MSAA masking.
+    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0)
+        return VK_SUCCESS;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "RTL vertex output readback: " + err;
@@ -12220,6 +12339,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
+        if (ci->info.format == VK_FORMAT_R32G32B32A32_SFLOAT &&
+            i < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[i]) {
+            *error = "vkCmdDraw: RGBA32F colour attachment " +
+                     std::to_string(i) +
+                     " supports replace-only blending (blendEnable false)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     uint32_t depth_format = 0;
     if (depth_image &&
@@ -12393,6 +12520,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     // rasterizerDiscardEnable discards every primitive after vertex
     // processing: no rasterization, fragment shader or ROP writes occur.
     if (p->graphics.rasterizer_discard) return VK_SUCCESS;
+    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0)
+        return VK_SUCCESS;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "vertex output readback: " + err;
@@ -17152,6 +17281,62 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->extendedDynamicState2PatchControlPoints = VK_FALSE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+                // Only the bounded state set implemented on both the host
+                // RefBackend and the RTL SimBackend is advertised.
+                f->extendedDynamicState3DepthClampEnable = VK_TRUE;
+                f->extendedDynamicState3PolygonMode = VK_TRUE;
+                f->extendedDynamicState3SampleMask = VK_TRUE;
+                f->extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+                f->extendedDynamicState3AlphaToOneEnable = VK_TRUE;
+                f->extendedDynamicState3LogicOpEnable = VK_TRUE;
+                f->extendedDynamicState3ColorBlendEnable = VK_TRUE;
+                f->extendedDynamicState3ColorBlendEquation = VK_TRUE;
+                f->extendedDynamicState3ColorWriteMask = VK_TRUE;
+                f->extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+                // Unsupported feature bits stay honestly false.
+                f->extendedDynamicState3TessellationDomainOrigin = VK_FALSE;
+                f->extendedDynamicState3RasterizationSamples = VK_FALSE;
+                f->extendedDynamicState3RasterizationStream = VK_FALSE;
+                f->extendedDynamicState3ConservativeRasterizationMode =
+                    VK_FALSE;
+                f->extendedDynamicState3ExtraPrimitiveOverestimationSize =
+                    VK_FALSE;
+                f->extendedDynamicState3DepthClipEnable = VK_FALSE;
+                f->extendedDynamicState3SampleLocationsEnable = VK_FALSE;
+                f->extendedDynamicState3ColorBlendAdvanced = VK_FALSE;
+                f->extendedDynamicState3LineRasterizationMode = VK_FALSE;
+                f->extendedDynamicState3LineStippleEnable = VK_FALSE;
+                f->extendedDynamicState3DepthClipNegativeOneToOne =
+                    VK_FALSE;
+                f->extendedDynamicState3ViewportWScalingEnable = VK_FALSE;
+                f->extendedDynamicState3ViewportSwizzle = VK_FALSE;
+                f->extendedDynamicState3CoverageToColorEnable = VK_FALSE;
+                f->extendedDynamicState3CoverageToColorLocation = VK_FALSE;
+                f->extendedDynamicState3CoverageModulationMode = VK_FALSE;
+                f->extendedDynamicState3CoverageModulationTableEnable =
+                    VK_FALSE;
+                f->extendedDynamicState3CoverageModulationTable = VK_FALSE;
+                f->extendedDynamicState3CoverageReductionMode = VK_FALSE;
+                f->extendedDynamicState3RepresentativeFragmentTestEnable =
+                    VK_FALSE;
+                f->extendedDynamicState3ShadingRateImageEnable = VK_FALSE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceColorWriteEnableFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
+                f->colorWriteEnable = VK_TRUE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
@@ -17533,6 +17718,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;
                 p->maxPushDescriptors = kMaxPushDescriptors;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceExtendedDynamicState3PropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_PROPERTIES_EXT;
+                // Dynamic topology stays bounded to the supported non-patch
+                // list/strip/fan/point/line set.
+                p->dynamicPrimitiveTopologyUnrestricted = VK_FALSE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
@@ -18098,6 +18294,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool extended_dynamic_state_requested = false;
     bool extended_dynamic_state2_requested = false;
     bool extended_dynamic_state2_logic_op_requested = false;
+    bool eds3_depth_clamp_enable_requested = false;
+    bool eds3_polygon_mode_requested = false;
+    bool eds3_sample_mask_requested = false;
+    bool eds3_alpha_to_coverage_enable_requested = false;
+    bool eds3_alpha_to_one_enable_requested = false;
+    bool eds3_logic_op_enable_requested = false;
+    bool eds3_color_blend_enable_requested = false;
+    bool eds3_color_blend_equation_requested = false;
+    bool eds3_color_write_mask_requested = false;
+    bool eds3_provoking_vertex_mode_requested = false;
+    bool color_write_enable_requested = false;
     bool provoking_vertex_last_requested = false;
     bool imageless_framebuffer_requested = false;
     bool fragment_stores_enabled = false;
@@ -18795,6 +19002,109 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(s);
+                const bool unsupported =
+                    f->extendedDynamicState3TessellationDomainOrigin ||
+                    f->extendedDynamicState3RasterizationSamples ||
+                    f->extendedDynamicState3RasterizationStream ||
+                    f->extendedDynamicState3ConservativeRasterizationMode ||
+                    f->extendedDynamicState3ExtraPrimitiveOverestimationSize ||
+                    f->extendedDynamicState3DepthClipEnable ||
+                    f->extendedDynamicState3SampleLocationsEnable ||
+                    f->extendedDynamicState3ColorBlendAdvanced ||
+                    f->extendedDynamicState3LineRasterizationMode ||
+                    f->extendedDynamicState3LineStippleEnable ||
+                    f->extendedDynamicState3DepthClipNegativeOneToOne ||
+                    f->extendedDynamicState3ViewportWScalingEnable ||
+                    f->extendedDynamicState3ViewportSwizzle ||
+                    f->extendedDynamicState3CoverageToColorEnable ||
+                    f->extendedDynamicState3CoverageToColorLocation ||
+                    f->extendedDynamicState3CoverageModulationMode ||
+                    f->extendedDynamicState3CoverageModulationTableEnable ||
+                    f->extendedDynamicState3CoverageModulationTable ||
+                    f->extendedDynamicState3CoverageReductionMode ||
+                    f->extendedDynamicState3RepresentativeFragmentTestEnable ||
+                    f->extendedDynamicState3ShadingRateImageEnable;
+                if (unsupported) {
+                    ICD_ERROR("vkCreateDevice: requested an unsupported "
+                              "VK_EXT_extended_dynamic_state3 feature bit "
+                              "(tessellation domain origin / rasterization "
+                              "samples / vertex input / conservative "
+                              "rasterization / extra overestimation / color "
+                              "blend advanced / line / coverage / shading "
+                              "rate features are not supported)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                const bool any_supported =
+                    f->extendedDynamicState3DepthClampEnable ||
+                    f->extendedDynamicState3PolygonMode ||
+                    f->extendedDynamicState3SampleMask ||
+                    f->extendedDynamicState3AlphaToCoverageEnable ||
+                    f->extendedDynamicState3AlphaToOneEnable ||
+                    f->extendedDynamicState3LogicOpEnable ||
+                    f->extendedDynamicState3ColorBlendEnable ||
+                    f->extendedDynamicState3ColorBlendEquation ||
+                    f->extendedDynamicState3ColorWriteMask ||
+                    f->extendedDynamicState3ProvokingVertexMode;
+                if (any_supported) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_extended_dynamic_state3") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: VK_EXT_extended_dynamic_"
+                                  "state3 feature bits require the "
+                                  "VK_EXT_extended_dynamic_state3 extension "
+                                  "to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                if (f->extendedDynamicState3DepthClampEnable)
+                    eds3_depth_clamp_enable_requested = true;
+                if (f->extendedDynamicState3PolygonMode)
+                    eds3_polygon_mode_requested = true;
+                if (f->extendedDynamicState3SampleMask)
+                    eds3_sample_mask_requested = true;
+                if (f->extendedDynamicState3AlphaToCoverageEnable)
+                    eds3_alpha_to_coverage_enable_requested = true;
+                if (f->extendedDynamicState3AlphaToOneEnable)
+                    eds3_alpha_to_one_enable_requested = true;
+                if (f->extendedDynamicState3LogicOpEnable)
+                    eds3_logic_op_enable_requested = true;
+                if (f->extendedDynamicState3ColorBlendEnable)
+                    eds3_color_blend_enable_requested = true;
+                if (f->extendedDynamicState3ColorBlendEquation)
+                    eds3_color_blend_equation_requested = true;
+                if (f->extendedDynamicState3ColorWriteMask)
+                    eds3_color_write_mask_requested = true;
+                if (f->extendedDynamicState3ProvokingVertexMode)
+                    eds3_provoking_vertex_mode_requested = true;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceColorWriteEnableFeaturesEXT*>(s);
+                if (f->colorWriteEnable) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_color_write_enable") == 0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: colorWriteEnable requires "
+                                  "the VK_EXT_color_write_enable extension to "
+                                  "be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    color_write_enable_requested = true;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
@@ -18914,6 +19224,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->extended_dynamic_state2 = extended_dynamic_state2_requested;
     dev->extended_dynamic_state2_logic_op =
         extended_dynamic_state2_logic_op_requested;
+    dev->eds3_depth_clamp_enable = eds3_depth_clamp_enable_requested;
+    dev->eds3_polygon_mode = eds3_polygon_mode_requested;
+    dev->eds3_sample_mask = eds3_sample_mask_requested;
+    dev->eds3_alpha_to_coverage_enable =
+        eds3_alpha_to_coverage_enable_requested;
+    dev->eds3_alpha_to_one_enable = eds3_alpha_to_one_enable_requested;
+    dev->eds3_logic_op_enable = eds3_logic_op_enable_requested;
+    dev->eds3_color_blend_enable = eds3_color_blend_enable_requested;
+    dev->eds3_color_blend_equation = eds3_color_blend_equation_requested;
+    dev->eds3_color_write_mask = eds3_color_write_mask_requested;
+    dev->eds3_provoking_vertex_mode = eds3_provoking_vertex_mode_requested;
+    dev->color_write_enable = color_write_enable_requested;
     dev->provoking_vertex_last = provoking_vertex_last_requested;
     dev->imageless_framebuffer = imageless_framebuffer_requested;
     (void)fragment_stores_enabled;
@@ -25529,6 +25851,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_logic_op = false;
         bool dyn_logic_op_enable = false;
         bool dyn_provoking_vertex_mode = false;
+        bool dyn_sample_mask = false;
+        bool dyn_alpha_to_coverage = false;
+        bool dyn_alpha_to_one = false;
+        bool dyn_color_blend_enable = false;
+        bool dyn_color_blend_equation = false;
+        bool dyn_color_write_mask = false;
+        bool dyn_color_write_enable = false;
         // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
         bool pipeline_provoking_last = true;
         if (ci.pDynamicState) {
@@ -25556,6 +25885,24 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             bool dyn_ok = true;
+            auto require_eds3 = [&](bool feature, const char* feature_name,
+                                    const char* state_name) -> bool {
+                if (!d ||
+                    !d->enabled_extensions.count(
+                        "VK_EXT_extended_dynamic_state3")) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s requires the "
+                              "VK_EXT_extended_dynamic_state3 extension to "
+                              "be enabled", state_name);
+                    return false;
+                }
+                if (!feature) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: %s requires the "
+                              "%s feature to be enabled", state_name,
+                              feature_name);
+                    return false;
+                }
+                return true;
+            };
             for (uint32_t i = 0; i < ci.pDynamicState->dynamicStateCount;
                  ++i) {
                 bool* flag = nullptr;
@@ -25661,12 +26008,60 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         flag = &dyn_rasterizer_discard; break;
                     case VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT:
                         if (dyn_depth_clamp) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_depth_clamp_enable,
+                                "extendedDynamicState3DepthClampEnable",
+                                "VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
                         dyn_depth_clamp = true;
                         flag = &dyn_depth_clamp; break;
                     case VK_DYNAMIC_STATE_POLYGON_MODE_EXT:
                         if (dyn_polygon_mode) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_polygon_mode,
+                                "extendedDynamicState3PolygonMode",
+                                "VK_DYNAMIC_STATE_POLYGON_MODE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
                         dyn_polygon_mode = true;
                         flag = &dyn_polygon_mode; break;
+                    case VK_DYNAMIC_STATE_SAMPLE_MASK_EXT:
+                        if (dyn_sample_mask) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_sample_mask,
+                                "extendedDynamicState3SampleMask",
+                                "VK_DYNAMIC_STATE_SAMPLE_MASK_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_sample_mask = true;
+                        flag = &dyn_sample_mask; break;
+                    case VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT:
+                        if (dyn_alpha_to_coverage) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_alpha_to_coverage_enable,
+                                "extendedDynamicState3AlphaToCoverageEnable",
+                                "VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_"
+                                "EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_alpha_to_coverage = true;
+                        flag = &dyn_alpha_to_coverage; break;
+                    case VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT:
+                        if (dyn_alpha_to_one) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_alpha_to_one_enable,
+                                "extendedDynamicState3AlphaToOneEnable",
+                                "VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_alpha_to_one = true;
+                        flag = &dyn_alpha_to_one; break;
                     case VK_DYNAMIC_STATE_LOGIC_OP_EXT:
                         if (dyn_logic_op) { dyn_ok = false; break; }
                         if (!d || !d->extended_dynamic_state2_logic_op) {
@@ -25682,20 +26077,81 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         flag = &dyn_logic_op; break;
                     case VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT:
                         if (dyn_logic_op_enable) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_logic_op_enable,
+                                "extendedDynamicState3LogicOpEnable",
+                                "VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
                         dyn_logic_op_enable = true;
                         flag = &dyn_logic_op_enable; break;
+                    case VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT:
+                        if (dyn_color_blend_enable) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_color_blend_enable,
+                                "extendedDynamicState3ColorBlendEnable",
+                                "VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_blend_enable = true;
+                        flag = &dyn_color_blend_enable; break;
+                    case VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT:
+                        if (dyn_color_blend_equation) {
+                            dyn_ok = false; break;
+                        }
+                        if (!require_eds3(
+                                d->eds3_color_blend_equation,
+                                "extendedDynamicState3ColorBlendEquation",
+                                "VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_blend_equation = true;
+                        flag = &dyn_color_blend_equation; break;
+                    case VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT:
+                        if (dyn_color_write_mask) { dyn_ok = false; break; }
+                        if (!require_eds3(
+                                d->eds3_color_write_mask,
+                                "extendedDynamicState3ColorWriteMask",
+                                "VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT")) {
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_write_mask = true;
+                        flag = &dyn_color_write_mask; break;
+                    case VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT:
+                        if (dyn_color_write_enable) { dyn_ok = false; break; }
+                        if (!d ||
+                            !d->enabled_extensions.count(
+                                "VK_EXT_color_write_enable")) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_"
+                                      "EXT requires the "
+                                      "VK_EXT_color_write_enable extension to "
+                                      "be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        if (!d->color_write_enable) {
+                            ICD_ERROR("vkCreateGraphicsPipelines: "
+                                      "VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_"
+                                      "EXT requires the colorWriteEnable "
+                                      "feature to be enabled");
+                            dyn_ok = false;
+                            break;
+                        }
+                        dyn_color_write_enable = true;
+                        flag = &dyn_color_write_enable; break;
                     case VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT:
                         if (dyn_provoking_vertex_mode) {
                             dyn_ok = false; break;
                         }
-                        if (!d->enabled_extensions.count(
-                                "VK_EXT_provoking_vertex")) {
-                            ICD_ERROR("vkCreateGraphicsPipelines: "
-                                      "VK_DYNAMIC_STATE_PROVOKING_VERTEX_"
-                                      "MODE_EXT requires the "
-                                      "VK_EXT_provoking_vertex extension to "
-                                      "be enabled");
-                            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                        if (!require_eds3(
+                                d->eds3_provoking_vertex_mode,
+                                "extendedDynamicState3ProvokingVertexMode",
+                                "VK_DYNAMIC_STATE_PROVOKING_VERTEX_MODE_EXT")) {
                             dyn_ok = false;
                             break;
                         }
@@ -25703,11 +26159,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         flag = &dyn_provoking_vertex_mode; break;
                     default:
                         ICD_ERROR("vkCreateGraphicsPipelines: dynamic state %d "
-                                  "is not supported (viewport/scissor count, "
-                                  "line width/blend constants, cull/front "
-                                  "face, depth test/write/compare/bounds/bias, "
-                                  "stencil test/op/masks/reference, "
-                                  "topology/restart, vertex stride only)",
+                                  "is not supported by the bounded EDS1/EDS2/"
+                                  "EDS3 subset (unsupported EDS3 states such "
+                                  "as rasterization samples, tessellation "
+                                  "domain origin, vertex input, conservative "
+                                  "rasterization, extra overestimation, "
+                                  "advanced blend/line/coverage/shading-rate "
+                                  "are rejected loudly)",
                                   static_cast<int>(
                                       ci.pDynamicState->pDynamicStates[i]));
                         dyn_ok = false;
@@ -25833,7 +26291,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         auto state_type_ok = [&](const void* pnext, VkStructureType stype,
                                  const char* name, bool allow_divisor,
-                                 bool allow_line_state = false) {
+                                 bool allow_line_state = false,
+                                 bool allow_color_write = false) {
             if (pnext) {
                 const auto* b =
                     reinterpret_cast<const VkBaseInStructure*>(pnext);
@@ -25863,6 +26322,31 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                               "VK_EXT_line_rasterization/VK_KHR_line_"
                               "rasterization, which is not advertised");
                     return false;
+                }
+                if (allow_color_write &&
+                    b->sType ==
+                        VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) {
+                    if (b->pNext != nullptr) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT must be the final pNext "
+                                  "structure");
+                        return false;
+                    }
+                    if (!d || !d->enabled_extensions.count(
+                                  "VK_EXT_color_write_enable")) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT requires the "
+                                  "VK_EXT_color_write_enable extension to be "
+                                  "enabled");
+                        return false;
+                    }
+                    if (!d->color_write_enable) {
+                        ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColor"
+                                  "WriteCreateInfoEXT requires the "
+                                  "colorWriteEnable feature to be enabled");
+                        return false;
+                    }
+                    return true;
                 }
                 ICD_ERROR("vkCreateGraphicsPipelines: unsupported %s pNext "
                           "structure sType %u", name,
@@ -25900,7 +26384,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                   VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO ||
               !state_type_ok(ci.pColorBlendState->pNext,
                              VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
-                             "colour blend", false)))) {
+                             "colour blend", false, false, true)))) {
             if (ci.pVertexInputState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO ||
                 ci.pInputAssemblyState->sType !=
@@ -26262,7 +26746,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
              (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
               rs.frontFace != VK_FRONT_FACE_CLOCKWISE)) ||
             (dyn_provoking_vertex_mode &&
-             !d->enabled_extensions.count("VK_EXT_provoking_vertex"))) {
+             (!d || !d->enabled_extensions.count(
+                        "VK_EXT_extended_dynamic_state3") ||
+              !d->eds3_provoking_vertex_mode))) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterization state is "
                       "invalid or requires an unenabled feature (polygon mode "
                       "FILL/LINE/POINT needs fillModeNonSolid, non-zero "
@@ -26371,11 +26857,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // format combination is checked when the draw runs (the pipeline
         // object does not retain the render-pass attachment formats).
 
-        if (ms.alphaToCoverageEnable != VK_FALSE ||
-            ms.alphaToOneEnable != VK_FALSE) {
+        const bool static_alpha_to_coverage =
+            !dyn_alpha_to_coverage && ms.alphaToCoverageEnable != VK_FALSE;
+        const bool static_alpha_to_one =
+            !dyn_alpha_to_one && ms.alphaToOneEnable != VK_FALSE;
+        if (static_alpha_to_coverage || static_alpha_to_one) {
             // G6.5h: alpha-to-coverage/alpha-to-one are defined only for the
             // bounded 4x/8x MSAA path; 1x (and any other count) is rejected
-            // loudly rather than silently ignored.
+            // loudly rather than silently ignored.  Dynamic EDS3 alpha states
+            // validate the effective value at draw time.
             if (pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
                 pipeline_samples != VK_SAMPLE_COUNT_8_BIT) {
                 ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
@@ -26557,6 +27047,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         cba.colorWriteMask = 0xF;
         std::vector<uint32_t> blend_modes;
         std::vector<bool> blend_generic;
+        std::vector<bool> color_write_enables;
         if (uses_color_attachments) {
             if (!ci.pColorBlendState) {
                 ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState is "
@@ -26582,7 +27073,47 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
-            if (!dyn_logic_op && cbs.logicOpEnable != VK_FALSE &&
+            const VkPipelineColorWriteCreateInfoEXT* color_write_info = nullptr;
+            if (cbs.pNext) {
+                const auto* b = reinterpret_cast<const VkBaseInStructure*>(
+                    cbs.pNext);
+                if (b->sType !=
+                    VK_STRUCTURE_TYPE_PIPELINE_COLOR_WRITE_CREATE_INFO_EXT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: unsupported colour "
+                              "blend pNext structure sType %u",
+                              static_cast<unsigned>(b->sType));
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                color_write_info =
+                    reinterpret_cast<const VkPipelineColorWriteCreateInfoEXT*>(
+                        b);
+                if (color_write_info->attachmentCount != cbs.attachmentCount) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColorWrite"
+                              "CreateInfoEXT attachmentCount %u must match "
+                              "the colour blend attachmentCount %u",
+                              color_write_info->attachmentCount,
+                              cbs.attachmentCount);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (color_write_info->attachmentCount != 0 &&
+                    !color_write_info->pColorWriteEnables) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: VkPipelineColorWrite"
+                              "CreateInfoEXT has a null pColorWriteEnables "
+                              "array");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
+            }
+            color_write_enables.assign(cbs.attachmentCount, true);
+            if (color_write_info) {
+                for (uint32_t i = 0; i < cbs.attachmentCount; ++i)
+                    color_write_enables[i] =
+                        color_write_info->pColorWriteEnables[i] != VK_FALSE;
+            }
+            if (!dyn_logic_op && !dyn_logic_op_enable &&
+                cbs.logicOpEnable != VK_FALSE &&
                 (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
                  cbs.logicOp > VK_LOGIC_OP_SET)) {
                 ICD_ERROR("vkCreateGraphicsPipelines: logicOp %d is invalid",
@@ -26590,11 +27121,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            if (cbs.logicOpEnable != VK_FALSE && !d->logic_op &&
-                !dyn_logic_op_enable) {
+            if (!dyn_logic_op && cbs.logicOpEnable != VK_FALSE &&
+                !d->logic_op) {
                 ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable requires "
                           "the logicOp feature to be enabled");
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (dyn_logic_op_enable && !dyn_logic_op &&
+                (cbs.logicOp < VK_LOGIC_OP_CLEAR ||
+                 cbs.logicOp > VK_LOGIC_OP_SET)) {
+                // Static logicOp is still used when dynamic logicOpEnable is
+                // turned on; validate it whenever it can become effective.
+                ICD_ERROR("vkCreateGraphicsPipelines: static logicOp %d is "
+                          "invalid for dynamic logicOpEnable",
+                          static_cast<int>(cbs.logicOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
             blend_modes.assign(cbs.attachmentCount, 0);
@@ -26604,7 +27146,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             for (uint32_t i = 0; i < cbs.attachmentCount; ++i) {
                 const VkPipelineColorBlendAttachmentState& ba =
                     cbs.pAttachments[i];
-                if ((ba.colorWriteMask & ~0xFu) != 0) {
+                if (!dyn_color_write_mask &&
+                    (ba.colorWriteMask & ~0xFu) != 0) {
                     ICD_ERROR("vkCreateGraphicsPipelines: colour attachment %u "
                               "write mask 0x%x has bits outside R/G/B/A",
                               i, static_cast<unsigned>(ba.colorWriteMask));
@@ -26619,13 +27162,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     blend_ok = false;
                     break;
                 }
+                const bool static_logic_enable =
+                    !dyn_logic_op_enable &&
+                    cbs.logicOpEnable != VK_FALSE;
+                const bool static_blend_enable =
+                    !dyn_color_blend_enable &&
+                    ba.blendEnable != VK_FALSE;
                 const bool narrow_attachment =
                     i < pipeline_color_formats.size() &&
                     is_narrow_color_attachment_format(
                         pipeline_color_formats[i]);
                 if (narrow_attachment &&
-                    (cbs.logicOpEnable != VK_FALSE ||
-                     ba.blendEnable != VK_FALSE)) {
+                    (static_logic_enable || static_blend_enable)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: narrow R8/R8G8 "
                               "colour attachment %u supports replace with "
                               "write-mask only (blendEnable and logicOpEnable "
@@ -26633,15 +27181,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     blend_ok = false;
                     break;
                 }
-                if (cbs.logicOpEnable != VK_FALSE &&
-                    ba.blendEnable != VK_FALSE) {
+                if (static_logic_enable && static_blend_enable) {
                     ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable "
                               "requires blendEnable VK_FALSE on attachment %u",
                               i);
                     blend_ok = false;
                     break;
                 }
-                if (ba.blendEnable != VK_FALSE && !dyn_logic_op_enable) {
+                const bool static_equation_active =
+                    !dyn_color_blend_equation &&
+                    (ba.blendEnable != VK_FALSE || dyn_color_blend_enable);
+                if (static_equation_active) {
                     if (!valid_blend_factor(ba.srcColorBlendFactor) ||
                         !valid_blend_factor(ba.dstColorBlendFactor) ||
                         !valid_blend_factor(ba.srcAlphaBlendFactor) ||
@@ -26677,9 +27227,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                             break;
                         }
                         uses_src1 = true;
-                        pipeline_uses_dual_source = true;
+                        if (!dyn_color_blend_enable)
+                            pipeline_uses_dual_source = true;
                     }
-                    if (i < pipeline_color_formats.size() &&
+                    if (!dyn_color_blend_enable &&
+                        ba.blendEnable != VK_FALSE &&
+                        i < pipeline_color_formats.size() &&
                         is_rgba32f_image_format(pipeline_color_formats[i])) {
                         ICD_ERROR("vkCreateGraphicsPipelines: RGBA32F colour "
                                   "attachment %u supports replace-only "
@@ -26987,9 +27540,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.dyn_logic_op = dyn_logic_op;
         p->graphics.dyn_logic_op_enable = dyn_logic_op_enable;
         p->graphics.dyn_provoking_vertex_mode = dyn_provoking_vertex_mode;
+        p->graphics.dyn_sample_mask = dyn_sample_mask;
+        p->graphics.dyn_alpha_to_coverage = dyn_alpha_to_coverage;
+        p->graphics.dyn_alpha_to_one = dyn_alpha_to_one;
+        p->graphics.dyn_color_blend_enable = dyn_color_blend_enable;
+        p->graphics.dyn_color_blend_equation = dyn_color_blend_equation;
+        p->graphics.dyn_color_write_mask = dyn_color_write_mask;
+        p->graphics.dyn_color_write_enable = dyn_color_write_enable;
         p->graphics.rasterization_samples = pipeline_samples;
         p->graphics.line_width =
             static_cast<float>(line_width_fixed) / 65536.0f;
+        p->graphics.color_write_enables.clear();
+        if (!color_write_enables.empty()) {
+            p->graphics.color_write_enables = color_write_enables;
+        } else {
+            p->graphics.color_write_enables.assign(1, true);
+        }
         p->graphics.color_write_mask = cba.colorWriteMask;
         p->graphics.blend_enable = cba.blendEnable != VK_FALSE;
         (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
@@ -26998,15 +27564,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.blend_modes.clear();
         for (uint32_t i = 0; i < cbs.attachmentCount; ++i) {
             p->graphics.color_write_masks.push_back(
-                cbs.pAttachments[i].colorWriteMask);
+                p->graphics.color_write_enables[i]
+                    ? cbs.pAttachments[i].colorWriteMask
+                    : 0u);
             p->graphics.blend_enables.push_back(
                 cbs.pAttachments[i].blendEnable != VK_FALSE);
             p->graphics.blend_modes.push_back(blend_modes[i]);
         }
+        if (!p->graphics.color_write_masks.empty())
+            p->graphics.color_write_mask =
+                p->graphics.color_write_masks[0];
         for (int k = 0; k < 4; ++k)
             p->graphics.blend_constants[k] =
                 dyn_blend_constants ? 0.0f : cbs.blendConstants[k];
-        if (ms.pSampleMask) {
+        if (dyn_sample_mask) {
+            p->graphics.sample_mask = 0u;
+        } else if (ms.pSampleMask) {
             p->graphics.sample_mask = ms.pSampleMask[0];
             if (pipeline_samples == VK_SAMPLE_COUNT_8_BIT)
                 p->graphics.sample_mask &= 0xFFu;
@@ -27027,8 +27600,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
              pipeline_samples == VK_SAMPLE_COUNT_8_BIT);
         p->graphics.min_sample_shading = ms.minSampleShading;
         p->graphics.alpha_to_coverage =
-            ms.alphaToCoverageEnable != VK_FALSE;
-        p->graphics.alpha_to_one = ms.alphaToOneEnable != VK_FALSE;
+            !dyn_alpha_to_coverage && ms.alphaToCoverageEnable != VK_FALSE;
+        p->graphics.alpha_to_one =
+            !dyn_alpha_to_one && ms.alphaToOneEnable != VK_FALSE;
         p->graphics.depth_bias_enable =
             !dyn_depth_bias_enable && rs.depthBiasEnable != VK_FALSE;
         p->graphics.depth_bias_constant =
@@ -27360,6 +27934,27 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->has_dynamic_line_width = false;
         cb->dyn_has_blend_constants = false;
         std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
+        cb->dyn_has_sample_mask = false;
+        cb->dyn_sample_mask_samples = VK_SAMPLE_COUNT_1_BIT;
+        cb->dyn_sample_mask = 0;
+        cb->dyn_has_alpha_to_coverage = false;
+        cb->dyn_alpha_to_coverage = false;
+        cb->dyn_has_alpha_to_one = false;
+        cb->dyn_alpha_to_one = false;
+        cb->dyn_has_color_blend_enable = false;
+        cb->dyn_has_color_blend_equation = false;
+        cb->dyn_has_color_write_mask = false;
+        cb->dyn_has_color_write_enable = false;
+        for (int di = 0; di < 4; ++di) {
+            cb->dyn_color_blend_enables[di] = false;
+            cb->dyn_color_blend_enable_set[di] = false;
+            cb->dyn_color_blend_equations[di] = VkColorBlendEquationEXT{};
+            cb->dyn_color_blend_equation_set[di] = false;
+            cb->dyn_color_write_masks[di] = 0;
+            cb->dyn_color_write_mask_set[di] = false;
+            cb->dyn_color_write_enables[di] = false;
+            cb->dyn_color_write_enable_set[di] = false;
+        }
         cb->active_device_mask = 1;
         cb->active_rasterizer_discard = false;
         cb->has_rasterizer_discard = false;
@@ -27866,6 +28461,27 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->dyn_has_line_width = false;
     cb->dyn_has_blend_constants = false;
     std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
+    cb->dyn_has_sample_mask = false;
+    cb->dyn_sample_mask_samples = VK_SAMPLE_COUNT_1_BIT;
+    cb->dyn_sample_mask = 0;
+    cb->dyn_has_alpha_to_coverage = false;
+    cb->dyn_alpha_to_coverage = false;
+    cb->dyn_has_alpha_to_one = false;
+    cb->dyn_alpha_to_one = false;
+    cb->dyn_has_color_blend_enable = false;
+    cb->dyn_has_color_blend_equation = false;
+    cb->dyn_has_color_write_mask = false;
+    cb->dyn_has_color_write_enable = false;
+    for (int di = 0; di < 4; ++di) {
+        cb->dyn_color_blend_enables[di] = false;
+        cb->dyn_color_blend_enable_set[di] = false;
+        cb->dyn_color_blend_equations[di] = VkColorBlendEquationEXT{};
+        cb->dyn_color_blend_equation_set[di] = false;
+        cb->dyn_color_write_masks[di] = 0;
+        cb->dyn_color_write_mask_set[di] = false;
+        cb->dyn_color_write_enables[di] = false;
+        cb->dyn_color_write_enable_set[di] = false;
+    }
     cb->dyn_has_cull_mode = false;
     cb->dyn_has_front_face = false;
     cb->dyn_has_depth_test = false;
@@ -28030,6 +28646,27 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->dyn_has_line_width = false;
     cb->dyn_has_blend_constants = false;
     std::memset(cb->dyn_blend_constants, 0, sizeof cb->dyn_blend_constants);
+    cb->dyn_has_sample_mask = false;
+    cb->dyn_sample_mask_samples = VK_SAMPLE_COUNT_1_BIT;
+    cb->dyn_sample_mask = 0;
+    cb->dyn_has_alpha_to_coverage = false;
+    cb->dyn_alpha_to_coverage = false;
+    cb->dyn_has_alpha_to_one = false;
+    cb->dyn_alpha_to_one = false;
+    cb->dyn_has_color_blend_enable = false;
+    cb->dyn_has_color_blend_equation = false;
+    cb->dyn_has_color_write_mask = false;
+    cb->dyn_has_color_write_enable = false;
+    for (int di = 0; di < 4; ++di) {
+        cb->dyn_color_blend_enables[di] = false;
+        cb->dyn_color_blend_enable_set[di] = false;
+        cb->dyn_color_blend_equations[di] = VkColorBlendEquationEXT{};
+        cb->dyn_color_blend_equation_set[di] = false;
+        cb->dyn_color_write_masks[di] = 0;
+        cb->dyn_color_write_mask_set[di] = false;
+        cb->dyn_color_write_enables[di] = false;
+        cb->dyn_color_write_enable_set[di] = false;
+    }
     cb->dyn_has_cull_mode = false;
     cb->dyn_has_front_face = false;
     cb->dyn_has_depth_test = false;
@@ -28921,6 +29558,225 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         (!cb->device || !cb->device->depth_bias_clamp))
         return reject("non-zero depthBiasClamp requires the depthBiasClamp "
                       "feature to be enabled");
+    // ---- EDS3 / color-write-enable dynamic snapshot ----------------------
+    if (gs->dyn_sample_mask) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_sample_mask)
+            return reject("dynamic sample mask requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3SampleMask feature");
+        if (!cb->dyn_has_sample_mask)
+            return reject("dynamic sample mask was not set before draw");
+        if (cb->dyn_sample_mask_samples != gs->rasterization_samples)
+            return reject("dynamic sample mask sample count differs from the "
+                          "pipeline rasterizationSamples");
+        uint32_t mask = cb->dyn_sample_mask;
+        if (gs->rasterization_samples == VK_SAMPLE_COUNT_8_BIT)
+            mask &= 0xFFu;
+        else if (gs->rasterization_samples == VK_SAMPLE_COUNT_4_BIT)
+            mask &= 0xFu;
+        else
+            mask = (mask & 1u) ? 1u : 0u;
+        gs->sample_mask = mask;
+    }
+    if (gs->dyn_alpha_to_coverage) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_alpha_to_coverage_enable)
+            return reject("dynamic alpha-to-coverage requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3AlphaToCoverageEnable "
+                          "feature");
+        if (!cb->dyn_has_alpha_to_coverage)
+            return reject("dynamic alpha-to-coverage enable was not set "
+                          "before draw");
+        gs->alpha_to_coverage = cb->dyn_alpha_to_coverage;
+    }
+    if (gs->dyn_alpha_to_one) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_alpha_to_one_enable)
+            return reject("dynamic alpha-to-one requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3AlphaToOneEnable feature");
+        if (!cb->dyn_has_alpha_to_one)
+            return reject("dynamic alpha-to-one enable was not set before "
+                          "draw");
+        gs->alpha_to_one = cb->dyn_alpha_to_one;
+    }
+    if (gs->alpha_to_coverage || gs->alpha_to_one) {
+        if (gs->rasterization_samples != VK_SAMPLE_COUNT_4_BIT &&
+            gs->rasterization_samples != VK_SAMPLE_COUNT_8_BIT)
+            return reject("alpha-to-coverage/alpha-to-one require 4x or 8x "
+                          "MSAA");
+        if (gs->color_write_masks.empty())
+            return reject("alpha-to-coverage/alpha-to-one require a colour "
+                          "attachment");
+    }
+    const size_t color_attachment_count = gs->color_write_masks.size();
+    if (gs->dyn_color_blend_equation) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_color_blend_equation)
+            return reject("dynamic color blend equation requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3ColorBlendEquation feature");
+        if (gs->blend_attachments.size() < color_attachment_count)
+            return reject("dynamic color blend equation has no static "
+                          "attachment record");
+        for (size_t i = 0; i < color_attachment_count; ++i) {
+            if (!cb->dyn_color_blend_equation_set[i])
+                return reject("dynamic color blend equation for attachment " +
+                              std::to_string(i) + " was not set before draw");
+            const VkColorBlendEquationEXT& eq =
+                cb->dyn_color_blend_equations[i];
+            if (!valid_blend_factor(eq.srcColorBlendFactor) ||
+                !valid_blend_factor(eq.dstColorBlendFactor) ||
+                !valid_blend_factor(eq.srcAlphaBlendFactor) ||
+                !valid_blend_factor(eq.dstAlphaBlendFactor) ||
+                !valid_blend_op(eq.colorBlendOp) ||
+                !valid_blend_op(eq.alphaBlendOp))
+                return reject("dynamic color blend equation has an invalid "
+                              "factor/op enum");
+            gs->blend_attachments[i].srcColorBlendFactor =
+                eq.srcColorBlendFactor;
+            gs->blend_attachments[i].dstColorBlendFactor =
+                eq.dstColorBlendFactor;
+            gs->blend_attachments[i].colorBlendOp = eq.colorBlendOp;
+            gs->blend_attachments[i].srcAlphaBlendFactor =
+                eq.srcAlphaBlendFactor;
+            gs->blend_attachments[i].dstAlphaBlendFactor =
+                eq.dstAlphaBlendFactor;
+            gs->blend_attachments[i].alphaBlendOp = eq.alphaBlendOp;
+        }
+    }
+    if (gs->dyn_color_blend_enable) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_color_blend_enable)
+            return reject("dynamic color blend enable requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3ColorBlendEnable feature");
+        for (size_t i = 0; i < color_attachment_count; ++i)
+            if (!cb->dyn_color_blend_enable_set[i])
+                return reject("dynamic color blend enable for attachment " +
+                              std::to_string(i) + " was not set before draw");
+    }
+    if (gs->dyn_color_blend_equation || gs->dyn_color_blend_enable) {
+        if (gs->blend_attachments.size() < color_attachment_count)
+            return reject("dynamic color blend state has no static attachment "
+                          "record");
+        gs->blend_enables.resize(color_attachment_count, false);
+        gs->blend_modes.resize(color_attachment_count, 0);
+        gs->blend_generic.resize(color_attachment_count, false);
+        for (size_t i = 0; i < color_attachment_count; ++i) {
+            VkPipelineColorBlendAttachmentState& ba =
+                gs->blend_attachments[i];
+            const bool enable = gs->dyn_color_blend_enable
+                                    ? cb->dyn_color_blend_enables[i]
+                                    : (ba.blendEnable != VK_FALSE);
+            ba.blendEnable = enable ? VK_TRUE : VK_FALSE;
+            gs->blend_enables[i] = enable;
+            uint32_t mode = 0;
+            if (enable && !rtl_blend_mode(ba, &mode)) {
+                gs->blend_modes[i] = 0;
+                gs->blend_generic[i] = true;
+            } else {
+                gs->blend_modes[i] = enable ? mode : 0;
+                gs->blend_generic[i] = false;
+            }
+            if (enable) {
+                if (!valid_blend_factor(ba.srcColorBlendFactor) ||
+                    !valid_blend_factor(ba.dstColorBlendFactor) ||
+                    !valid_blend_factor(ba.srcAlphaBlendFactor) ||
+                    !valid_blend_factor(ba.dstAlphaBlendFactor) ||
+                    !valid_blend_op(ba.colorBlendOp) ||
+                    !valid_blend_op(ba.alphaBlendOp))
+                    return reject("effective blend state has an invalid "
+                                  "factor/op enum");
+                const bool dual =
+                    dual_source_blend_factor(ba.srcColorBlendFactor) ||
+                    dual_source_blend_factor(ba.dstColorBlendFactor) ||
+                    dual_source_blend_factor(ba.srcAlphaBlendFactor) ||
+                    dual_source_blend_factor(ba.dstAlphaBlendFactor);
+                if (dual) {
+                    if (!cb->device || !cb->device->dual_src_blend)
+                        return reject("dual-source blend factors require the "
+                                      "dualSrcBlend feature");
+                    if (i != 0)
+                        return reject("dual-source blend factors are only "
+                                      "valid on attachment 0");
+                    if (!p || !p->fragment_info.has_dual_source)
+                        return reject("dual-source blend factors require a "
+                                      "fragment output at Location 0, Index "
+                                      "1");
+                }
+            }
+        }
+        if (color_attachment_count > 0) {
+            gs->blend_enable = gs->blend_enables[0];
+            gs->blend_mode = gs->blend_modes[0];
+        }
+    }
+    if (gs->dyn_color_write_mask) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_color_write_mask)
+            return reject("dynamic color write mask requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3ColorWriteMask feature");
+        for (size_t i = 0; i < color_attachment_count; ++i) {
+            if (!cb->dyn_color_write_mask_set[i])
+                return reject("dynamic color write mask for attachment " +
+                              std::to_string(i) + " was not set before draw");
+            if ((cb->dyn_color_write_masks[i] & ~0xFu) != 0)
+                return reject("dynamic color write mask has bits outside "
+                              "R/G/B/A");
+        }
+    }
+    if (gs->dyn_color_write_enable) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_color_write_enable") ||
+            !cb->device->color_write_enable)
+            return reject("dynamic color write enable requires the "
+                          "VK_EXT_color_write_enable extension and "
+                          "colorWriteEnable feature");
+        for (size_t i = 0; i < color_attachment_count; ++i) {
+            if (!cb->dyn_color_write_enable_set[i])
+                return reject("dynamic color write enable for attachment " +
+                              std::to_string(i) + " was not set before draw");
+        }
+    }
+    if (gs->dyn_color_write_mask || gs->dyn_color_write_enable) {
+        for (size_t i = 0; i < color_attachment_count; ++i) {
+            VkColorComponentFlags base =
+                gs->dyn_color_write_mask
+                    ? cb->dyn_color_write_masks[i]
+                    : (i < gs->blend_attachments.size()
+                           ? gs->blend_attachments[i].colorWriteMask
+                           : gs->color_write_masks[i]);
+            if ((base & ~0xFu) != 0)
+                return reject("effective color write mask has bits outside "
+                              "R/G/B/A");
+            const bool enable =
+                gs->dyn_color_write_enable
+                    ? cb->dyn_color_write_enables[i]
+                    : (i < gs->color_write_enables.size()
+                           ? gs->color_write_enables[i]
+                           : true);
+            gs->color_write_masks[i] = enable ? base : 0u;
+        }
+        if (color_attachment_count > 0)
+            gs->color_write_mask = gs->color_write_masks[0];
+    }
     if (gs->dyn_rasterizer_discard) {
         if (!cb->dyn_has_rasterizer_discard)
             return reject("dynamic rasterizer discard enable was not set "
@@ -28958,6 +29814,13 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->logic_op = cb->dyn_logic_op;
     }
     if (gs->dyn_logic_op_enable) {
+        if (!cb->device ||
+            !cb->device->enabled_extensions.count(
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_logic_op_enable)
+            return reject("dynamic logic op enable requires the "
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3LogicOpEnable feature");
         if (!cb->dyn_has_logic_op_enable)
             return reject("dynamic logic op enable was not set before draw");
         gs->logic_op_enable = cb->dyn_logic_op_enable;
@@ -28977,9 +29840,11 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                           "draw");
         if (!cb->device ||
             !cb->device->enabled_extensions.count(
-                "VK_EXT_provoking_vertex"))
+                "VK_EXT_extended_dynamic_state3") ||
+            !cb->device->eds3_provoking_vertex_mode)
             return reject("dynamic provoking vertex mode requires the "
-                          "VK_EXT_provoking_vertex extension");
+                          "VK_EXT_extended_dynamic_state3 extension and "
+                          "extendedDynamicState3ProvokingVertexMode feature");
         if (cb->dyn_provoking_vertex_mode !=
                 VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT &&
             cb->dyn_provoking_vertex_mode !=
@@ -28993,6 +29858,33 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
         gs->provoking_last =
             cb->dyn_provoking_vertex_mode ==
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
+    }
+    auto pipeline_color_format = [&](size_t i) -> VkFormat {
+        if (!p) return VK_FORMAT_UNDEFINED;
+        if (p->dynamic_rendering) {
+            return i < p->dynamic_color_formats.size()
+                       ? p->dynamic_color_formats[i]
+                       : VK_FORMAT_UNDEFINED;
+        }
+        if (p->render_pass && i < p->render_pass->color_formats.size())
+            return p->render_pass->color_formats[i];
+        return VK_FORMAT_UNDEFINED;
+    };
+    for (size_t i = 0; i < color_attachment_count; ++i) {
+        const VkFormat fmt = pipeline_color_format(i);
+        if (fmt == VK_FORMAT_UNDEFINED) continue;
+        const bool blend =
+            i < gs->blend_enables.size() && gs->blend_enables[i];
+        if (blend && is_rgba32f_image_format(fmt))
+            return reject("RGBA32F colour attachment " + std::to_string(i) +
+                          " supports replace-only blending (blendEnable must "
+                          "be VK_FALSE)");
+        if ((blend || gs->logic_op_enable) &&
+            is_narrow_color_attachment_format(fmt))
+            return reject("narrow R8/R8G8 colour attachment " +
+                          std::to_string(i) +
+                          " supports replace/write-mask only (blend/logicOp "
+                          "are unsupported)");
     }
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
@@ -37167,17 +38059,51 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(
     commandBuffer->dyn_has_rasterizer_discard = true;
 }
 
+static bool require_eds3_device(const VkCommandBuffer_T* cb, bool feature,
+                                const char* feature_name, const char* what) {
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count(
+            "VK_EXT_extended_dynamic_state3")) {
+        ICD_ERROR("%s: requires the VK_EXT_extended_dynamic_state3 extension "
+                  "to be enabled", what);
+        return false;
+    }
+    if (!feature) {
+        ICD_ERROR("%s: requires the %s feature to be enabled", what,
+                  feature_name);
+        return false;
+    }
+    return true;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(
     VkCommandBuffer commandBuffer, VkBool32 depthClampEnable) {
     if (!check_recording(commandBuffer, "vkCmdSetDepthClampEnableEXT"))
         return;
-    commandBuffer->dyn_depth_clamp = depthClampEnable != VK_FALSE;
-    commandBuffer->dyn_has_depth_clamp = true;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb, cb->device &&
+                                     cb->device->eds3_depth_clamp_enable,
+                             "extendedDynamicState3DepthClampEnable",
+                             "vkCmdSetDepthClampEnableEXT"))
+        return;
+    if (depthClampEnable != VK_FALSE &&
+        (!cb->device || !cb->device->depth_clamp)) {
+        ICD_ERROR("vkCmdSetDepthClampEnableEXT: depthClampEnable TRUE "
+                  "requires the depthClamp feature to be enabled");
+        return;
+    }
+    cb->dyn_depth_clamp = depthClampEnable != VK_FALSE;
+    cb->dyn_has_depth_clamp = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
     VkCommandBuffer commandBuffer, VkPolygonMode polygonMode) {
     if (!check_recording(commandBuffer, "vkCmdSetPolygonModeEXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb, cb->device && cb->device->eds3_polygon_mode,
+                             "extendedDynamicState3PolygonMode",
+                             "vkCmdSetPolygonModeEXT"))
+        return;
     if (polygonMode != VK_POLYGON_MODE_FILL &&
         polygonMode != VK_POLYGON_MODE_LINE &&
         polygonMode != VK_POLYGON_MODE_POINT) {
@@ -37185,8 +38111,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetPolygonModeEXT(
                   static_cast<int>(polygonMode));
         return;
     }
-    commandBuffer->dyn_polygon_mode = polygonMode;
-    commandBuffer->dyn_has_polygon_mode = true;
+    if (polygonMode != VK_POLYGON_MODE_FILL &&
+        (!cb->device || !cb->device->fill_mode_non_solid)) {
+        ICD_ERROR("vkCmdSetPolygonModeEXT: non-fill polygon mode requires the "
+                  "fillModeNonSolid feature to be enabled");
+        return;
+    }
+    cb->dyn_polygon_mode = polygonMode;
+    cb->dyn_has_polygon_mode = true;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(
@@ -37211,9 +38143,293 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEXT(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetLogicOpEnableEXT(
     VkCommandBuffer commandBuffer, VkBool32 logicOpEnable) {
     if (!check_recording(commandBuffer, "vkCmdSetLogicOpEnableEXT")) return;
-    commandBuffer->dyn_logic_op_enable = logicOpEnable != VK_FALSE;
-    commandBuffer->dyn_has_logic_op_enable = true;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb,
+                             cb->device && cb->device->eds3_logic_op_enable,
+                             "extendedDynamicState3LogicOpEnable",
+                             "vkCmdSetLogicOpEnableEXT"))
+        return;
+    if (logicOpEnable != VK_FALSE &&
+        (!cb->device || !cb->device->logic_op)) {
+        ICD_ERROR("vkCmdSetLogicOpEnableEXT: logicOpEnable TRUE requires the "
+                  "logicOp feature to be enabled");
+        return;
+    }
+    cb->dyn_logic_op_enable = logicOpEnable != VK_FALSE;
+    cb->dyn_has_logic_op_enable = true;
 }
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetSampleMaskEXT(
+    VkCommandBuffer commandBuffer, VkSampleCountFlagBits samples,
+    const VkSampleMask* pSampleMask) {
+    if (!check_recording(commandBuffer, "vkCmdSetSampleMaskEXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb, cb->device && cb->device->eds3_sample_mask,
+                             "extendedDynamicState3SampleMask",
+                             "vkCmdSetSampleMaskEXT"))
+        return;
+    if (samples != VK_SAMPLE_COUNT_1_BIT &&
+        samples != VK_SAMPLE_COUNT_4_BIT &&
+        samples != VK_SAMPLE_COUNT_8_BIT) {
+        ICD_ERROR("vkCmdSetSampleMaskEXT: samples %d is outside the 1x/4x/8x "
+                  "subset", static_cast<int>(samples));
+        return;
+    }
+    if (!pSampleMask) {
+        ICD_ERROR("vkCmdSetSampleMaskEXT: pSampleMask is null");
+        return;
+    }
+    cb->dyn_sample_mask = pSampleMask[0];
+    cb->dyn_sample_mask_samples = samples;
+    cb->dyn_has_sample_mask = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToCoverageEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 alphaToCoverageEnable) {
+    if (!check_recording(commandBuffer,
+                         "vkCmdSetAlphaToCoverageEnableEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(
+            cb, cb->device && cb->device->eds3_alpha_to_coverage_enable,
+            "extendedDynamicState3AlphaToCoverageEnable",
+            "vkCmdSetAlphaToCoverageEnableEXT"))
+        return;
+    cb->dyn_alpha_to_coverage = alphaToCoverageEnable != VK_FALSE;
+    cb->dyn_has_alpha_to_coverage = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetAlphaToOneEnableEXT(
+    VkCommandBuffer commandBuffer, VkBool32 alphaToOneEnable) {
+    if (!check_recording(commandBuffer, "vkCmdSetAlphaToOneEnableEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb, cb->device &&
+                                     cb->device->eds3_alpha_to_one_enable,
+                             "extendedDynamicState3AlphaToOneEnable",
+                             "vkCmdSetAlphaToOneEnableEXT"))
+        return;
+    cb->dyn_alpha_to_one = alphaToOneEnable != VK_FALSE;
+    cb->dyn_has_alpha_to_one = true;
+}
+
+static bool color_blend_array_bounds(uint32_t firstAttachment,
+                                     uint32_t attachmentCount, const void* p,
+                                     const char* what) {
+    if (firstAttachment >= 4u ||
+        attachmentCount > 4u - firstAttachment) {
+        ICD_ERROR("%s: attachment range [%u, +%u) is outside the 0..3 "
+                  "maxColorAttachments domain", what, firstAttachment,
+                  attachmentCount);
+        return false;
+    }
+    if (attachmentCount != 0 && !p) {
+        ICD_ERROR("%s: state array is null", what);
+        return false;
+    }
+    return true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEnableEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstAttachment,
+    uint32_t attachmentCount, const VkBool32* pColorBlendEnables) {
+    if (!check_recording(commandBuffer, "vkCmdSetColorBlendEnableEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb,
+                             cb->device && cb->device->eds3_color_blend_enable,
+                             "extendedDynamicState3ColorBlendEnable",
+                             "vkCmdSetColorBlendEnableEXT"))
+        return;
+    if (!color_blend_array_bounds(firstAttachment, attachmentCount,
+                                  pColorBlendEnables,
+                                  "vkCmdSetColorBlendEnableEXT"))
+        return;
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        cb->dyn_color_blend_enables[firstAttachment + i] =
+            pColorBlendEnables[i] != VK_FALSE;
+        cb->dyn_color_blend_enable_set[firstAttachment + i] = true;
+    }
+    if (attachmentCount != 0) cb->dyn_has_color_blend_enable = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorBlendEquationEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstAttachment,
+    uint32_t attachmentCount,
+    const VkColorBlendEquationEXT* pColorBlendEquations) {
+    if (!check_recording(commandBuffer, "vkCmdSetColorBlendEquationEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(
+            cb, cb->device && cb->device->eds3_color_blend_equation,
+            "extendedDynamicState3ColorBlendEquation",
+            "vkCmdSetColorBlendEquationEXT"))
+        return;
+    if (!color_blend_array_bounds(firstAttachment, attachmentCount,
+                                  pColorBlendEquations,
+                                  "vkCmdSetColorBlendEquationEXT"))
+        return;
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        const VkColorBlendEquationEXT& eq = pColorBlendEquations[i];
+        if (!valid_blend_factor(eq.srcColorBlendFactor) ||
+            !valid_blend_factor(eq.dstColorBlendFactor) ||
+            !valid_blend_factor(eq.srcAlphaBlendFactor) ||
+            !valid_blend_factor(eq.dstAlphaBlendFactor) ||
+            !valid_blend_op(eq.colorBlendOp) ||
+            !valid_blend_op(eq.alphaBlendOp)) {
+            ICD_ERROR("vkCmdSetColorBlendEquationEXT: attachment %u has an "
+                      "invalid blend factor/op enum",
+                      firstAttachment + i);
+            return;
+        }
+        const bool dual =
+            dual_source_blend_factor(eq.srcColorBlendFactor) ||
+            dual_source_blend_factor(eq.dstColorBlendFactor) ||
+            dual_source_blend_factor(eq.srcAlphaBlendFactor) ||
+            dual_source_blend_factor(eq.dstAlphaBlendFactor);
+        if (dual) {
+            if (!cb->device || !cb->device->dual_src_blend) {
+                ICD_ERROR("vkCmdSetColorBlendEquationEXT: dual-source blend "
+                          "factors require the dualSrcBlend feature");
+                return;
+            }
+            if (firstAttachment + i != 0) {
+                ICD_ERROR("vkCmdSetColorBlendEquationEXT: dual-source blend "
+                          "factors are only valid on attachment 0");
+                return;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        cb->dyn_color_blend_equations[firstAttachment + i] =
+            pColorBlendEquations[i];
+        cb->dyn_color_blend_equation_set[firstAttachment + i] = true;
+    }
+    if (attachmentCount != 0) cb->dyn_has_color_blend_equation = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteMaskEXT(
+    VkCommandBuffer commandBuffer, uint32_t firstAttachment,
+    uint32_t attachmentCount, const VkColorComponentFlags* pColorWriteMasks) {
+    if (!check_recording(commandBuffer, "vkCmdSetColorWriteMaskEXT")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(cb,
+                             cb->device && cb->device->eds3_color_write_mask,
+                             "extendedDynamicState3ColorWriteMask",
+                             "vkCmdSetColorWriteMaskEXT"))
+        return;
+    if (!color_blend_array_bounds(firstAttachment, attachmentCount,
+                                  pColorWriteMasks,
+                                  "vkCmdSetColorWriteMaskEXT"))
+        return;
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        if ((pColorWriteMasks[i] & ~0xFu) != 0) {
+            ICD_ERROR("vkCmdSetColorWriteMaskEXT: attachment %u mask 0x%x "
+                      "has bits outside R/G/B/A", firstAttachment + i,
+                      static_cast<unsigned>(pColorWriteMasks[i]));
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        cb->dyn_color_write_masks[firstAttachment + i] =
+            pColorWriteMasks[i];
+        cb->dyn_color_write_mask_set[firstAttachment + i] = true;
+    }
+    if (attachmentCount != 0) cb->dyn_has_color_write_mask = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetColorWriteEnableEXT(
+    VkCommandBuffer commandBuffer, uint32_t attachmentCount,
+    const VkBool32* pColorWriteEnables) {
+    if (!check_recording(commandBuffer, "vkCmdSetColorWriteEnableEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device ||
+        !cb->device->enabled_extensions.count("VK_EXT_color_write_enable")) {
+        ICD_ERROR("vkCmdSetColorWriteEnableEXT: requires the "
+                  "VK_EXT_color_write_enable extension to be enabled");
+        return;
+    }
+    if (!cb->device->color_write_enable) {
+        ICD_ERROR("vkCmdSetColorWriteEnableEXT: requires the colorWriteEnable "
+                  "feature to be enabled");
+        return;
+    }
+    if (attachmentCount > 4u) {
+        ICD_ERROR("vkCmdSetColorWriteEnableEXT: attachmentCount %u exceeds "
+                  "maxColorAttachments 4", attachmentCount);
+        return;
+    }
+    if (attachmentCount != 0 && !pColorWriteEnables) {
+        ICD_ERROR("vkCmdSetColorWriteEnableEXT: pColorWriteEnables is null");
+        return;
+    }
+    for (uint32_t i = 0; i < attachmentCount; ++i) {
+        cb->dyn_color_write_enables[i] =
+            pColorWriteEnables[i] != VK_FALSE;
+        cb->dyn_color_write_enable_set[i] = true;
+    }
+    if (attachmentCount != 0) cb->dyn_has_color_write_enable = true;
+}
+
+// Unsupported EDS3 feature commands are present so applications/pNext
+// probes fail loudly without silently accepting unimplemented state.  Their
+// feature bits are advertised VK_FALSE and pipeline creation rejects the
+// corresponding dynamic states as well.
+#define AURORA_EDS3_UNSUPPORTED(NAME, SIG, ARGS, DESC)                    \
+    extern "C" VKAPI_ATTR void VKAPI_CALL NAME SIG {                      \
+        if (!check_recording(commandBuffer, #NAME)) return;               \
+        (void)commandBuffer;                                              \
+        ICD_ERROR("%s: " DESC " is not supported by the bounded EDS3 "    \
+                  "subset", #NAME);                                       \
+    }
+AURORA_EDS3_UNSUPPORTED(vkCmdSetRasterizationSamplesEXT,
+                        (VkCommandBuffer commandBuffer,
+                         VkSampleCountFlagBits rasterizationSamples),
+                        (rasterizationSamples),
+                        "dynamic rasterizationSamples")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetTessellationDomainOriginEXT,
+                        (VkCommandBuffer commandBuffer,
+                         VkTessellationDomainOrigin domainOrigin),
+                        (domainOrigin), "dynamic tessellation domain origin")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetRasterizationStreamEXT,
+                        (VkCommandBuffer commandBuffer,
+                         uint32_t rasterizationStream),
+                        (rasterizationStream),
+                        "dynamic rasterizationStream (transform feedback)")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetConservativeRasterizationModeEXT,
+                        (VkCommandBuffer commandBuffer,
+                         VkConservativeRasterizationModeEXT mode),
+                        (mode), "dynamic conservative rasterization mode")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetExtraPrimitiveOverestimationSizeEXT,
+                        (VkCommandBuffer commandBuffer, float size),
+                        (size),
+                        "dynamic extra primitive overestimation size")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetDepthClipEnableEXT,
+                        (VkCommandBuffer commandBuffer, VkBool32 enable),
+                        (enable), "dynamic depth clip enable")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetSampleLocationsEnableEXT,
+                        (VkCommandBuffer commandBuffer, VkBool32 enable),
+                        (enable), "dynamic sample locations enable")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetColorBlendAdvancedEXT,
+                        (VkCommandBuffer commandBuffer,
+                         uint32_t firstAttachment, uint32_t attachmentCount,
+                         const VkColorBlendAdvancedEXT* pColorBlendAdvanced),
+                        (firstAttachment, attachmentCount,
+                         pColorBlendAdvanced),
+                        "dynamic advanced color blend")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetLineRasterizationModeEXT,
+                        (VkCommandBuffer commandBuffer,
+                         VkLineRasterizationModeEXT mode),
+                        (mode), "dynamic line rasterization mode")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetLineStippleEnableEXT,
+                        (VkCommandBuffer commandBuffer, VkBool32 enable),
+                        (enable), "dynamic line stipple enable")
+AURORA_EDS3_UNSUPPORTED(vkCmdSetDepthClipNegativeOneToOneEXT,
+                        (VkCommandBuffer commandBuffer, VkBool32 enable),
+                        (enable),
+                        "dynamic depth clip negative-one-to-one")
+#undef AURORA_EDS3_UNSUPPORTED
 
 // VK_EXT_extended_dynamic_state / VK_EXT_extended_dynamic_state2 entry point
 // aliases.  Vulkan 1.3 keeps the core spellings; the extension spellings are
@@ -37326,16 +38542,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetProvokingVertexModeEXT(
                   static_cast<int>(provokingVertexMode));
         return;
     }
-    if (!commandBuffer->device ||
-        !commandBuffer->device->enabled_extensions.count(
-            "VK_EXT_provoking_vertex")) {
-        ICD_ERROR("vkCmdSetProvokingVertexModeEXT: requires the "
-                  "VK_EXT_provoking_vertex extension to be enabled");
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!require_eds3_device(
+            cb, cb->device && cb->device->eds3_provoking_vertex_mode,
+            "extendedDynamicState3ProvokingVertexMode",
+            "vkCmdSetProvokingVertexModeEXT"))
         return;
-    }
     if (provokingVertexMode ==
             VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT &&
-        !commandBuffer->device->provoking_vertex_last) {
+        !cb->device->provoking_vertex_last) {
         ICD_ERROR("vkCmdSetProvokingVertexModeEXT: LAST_VERTEX mode "
                   "requires the provokingVertexLast feature to be enabled");
         return;

@@ -513,7 +513,8 @@ bool all_lit_color(const std::vector<uint8_t>& px, Color c,
 
 VkResult create_probe_device(bool ext, bool use_features, bool features2,
                              bool provoking_last, bool xfb,
-                             VkDevice* out) {
+                             VkDevice* out, bool eds3_ext = false,
+                             bool eds3_feature = false) {
     *out = VK_NULL_HANDLE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -521,12 +522,22 @@ VkResult create_probe_device(bool ext, bool use_features, bool features2,
     qci.queueFamilyIndex = 0;
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
-    const char* ext_name = "VK_EXT_provoking_vertex";
+    const char* ext_names[2] = {"VK_EXT_provoking_vertex",
+                                "VK_EXT_extended_dynamic_state3"};
+    uint32_t ext_count = 0;
+    if (ext) ext_names[ext_count++] = "VK_EXT_provoking_vertex";
+    if (eds3_ext) ext_names[ext_count++] = "VK_EXT_extended_dynamic_state3";
     VkPhysicalDeviceProvokingVertexFeaturesEXT feat{};
     feat.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT;
     feat.provokingVertexLast = provoking_last ? VK_TRUE : VK_FALSE;
     feat.transformFeedbackPreservesProvokingVertex = xfb ? VK_TRUE : VK_FALSE;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT ed3{};
+    ed3.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    ed3.extendedDynamicState3ProvokingVertexMode =
+        eds3_feature ? VK_TRUE : VK_FALSE;
+    feat.pNext = eds3_feature ? &ed3 : nullptr;
     VkPhysicalDeviceFeatures2 f2{};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f2.pNext = &feat;
@@ -535,8 +546,8 @@ VkResult create_probe_device(bool ext, bool use_features, bool features2,
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = ext ? 1u : 0u;
-    dci.ppEnabledExtensionNames = ext ? &ext_name : nullptr;
+    dci.enabledExtensionCount = ext_count;
+    dci.ppEnabledExtensionNames = ext_count ? ext_names : nullptr;
     if (use_features) dci.pNext = features2 ? static_cast<void*>(&f2)
                                             : static_cast<void*>(&feat);
     return vkCreateDevice(g_phys, &dci, nullptr, out);
@@ -658,8 +669,8 @@ bool test_negative() {
                "LAST provoking pipeline requires provokingVertexLast");
         pd.use_provoking = false;
         pd.dynamic_provoking = true;
-        EXPECT(probe_pipeline_result(d, true, pd, true),
-               "dynamic provoking pipeline accepted with extension");
+        EXPECT(probe_pipeline_result(d, true, pd, false),
+               "dynamic provoking pipeline requires EDS3 extension/feature");
         vkDestroyDevice(d, nullptr);
         d = VK_NULL_HANDLE;
     }
@@ -690,7 +701,7 @@ bool test_negative() {
 bool test_positive() {
     VkDevice main_dev = VK_NULL_HANDLE;
     VkResult r = create_probe_device(true, true, true, true, false,
-                                     &main_dev);
+                                     &main_dev, true, true);
     EXPECT(r == VK_SUCCESS && main_dev != VK_NULL_HANDLE,
            "main provoking device created");
     if (!main_dev) return false;

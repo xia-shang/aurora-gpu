@@ -51,6 +51,8 @@ constexpr uint32_t kH = 4;
 constexpr size_t kImageBytes = static_cast<size_t>(kW) * kH * 4;
 constexpr const char* kExtEd = "VK_EXT_extended_dynamic_state";
 constexpr const char* kExtEd2 = "VK_EXT_extended_dynamic_state2";
+constexpr const char* kExtEd3 = "VK_EXT_extended_dynamic_state3";
+constexpr const char* kExtCw = "VK_EXT_color_write_enable";
 
 std::vector<uint8_t> read_file(const std::string& path) {
     std::ifstream f(path, std::ios::binary);
@@ -185,28 +187,43 @@ struct Ctx {
             eds2_logic_feature ? VK_TRUE : VK_FALSE;
         ed2.extendedDynamicState2PatchControlPoints =
             eds2_patch_feature ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT ed3{};
+        ed3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+        ed3.extendedDynamicState3DepthClampEnable = VK_TRUE;
+        ed3.extendedDynamicState3PolygonMode = VK_TRUE;
+        ed3.extendedDynamicState3SampleMask = VK_TRUE;
+        ed3.extendedDynamicState3AlphaToCoverageEnable = VK_TRUE;
+        ed3.extendedDynamicState3AlphaToOneEnable = VK_TRUE;
+        ed3.extendedDynamicState3LogicOpEnable = VK_TRUE;
+        ed3.extendedDynamicState3ColorBlendEnable = VK_TRUE;
+        ed3.extendedDynamicState3ColorBlendEquation = VK_TRUE;
+        ed3.extendedDynamicState3ColorWriteMask = VK_TRUE;
+        ed3.extendedDynamicState3ProvokingVertexMode = VK_TRUE;
+        VkPhysicalDeviceColorWriteEnableFeaturesEXT cw{};
+        cw.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
+        cw.colorWriteEnable = VK_TRUE;
         std::vector<const char*> exts;
         if (eds_ext) exts.push_back(kExtEd);
         if (eds2_ext) exts.push_back(kExtEd2);
+        exts.push_back(kExtEd3);
+        exts.push_back(kExtCw);
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
         dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+        ed2.pNext = &ed3;
+        ed3.pNext = &cw;
         if (direct_chain) {
             if (eds1_feature) {
-                ed.pNext = (eds2_feature || eds2_logic_feature ||
-                            eds2_patch_feature)
-                               ? &ed2
-                               : nullptr;
+                ed.pNext = &ed2;
                 dci.pNext = &ed;
-            } else if (eds2_feature || eds2_logic_feature ||
-                       eds2_patch_feature) {
+            } else {
+                ed2.pNext = &ed3;
                 dci.pNext = &ed2;
             }
-            if (eds1_feature)
-                dci.pNext = &ed;
         } else {
             ed.pNext = &ed2;
             f2.pNext = &ed;
@@ -805,12 +822,13 @@ bool test_contract(Ctx& ctx) {
     };
     const auto* e1 = find_ext(kExtEd);
     const auto* e2 = find_ext(kExtEd2);
+    const auto* e3 = find_ext(kExtEd3);
+    const auto* ecw = find_ext(kExtCw);
     EXPECT(e1 && e1->specVersion == 1, "VK_EXT_extended_dynamic_state spec 1");
     EXPECT(e2 && e2->specVersion == 1, "VK_EXT_extended_dynamic_state2 spec 1");
-    EXPECT(!find_ext("VK_EXT_extended_dynamic_state3"),
-           "VK_EXT_extended_dynamic_state3 is not advertised");
-    EXPECT(!find_ext("VK_EXT_color_write_enable"),
-           "VK_EXT_color_write_enable is not advertised");
+    EXPECT(e3 && e3->specVersion == 2, "VK_EXT_extended_dynamic_state3 spec 2");
+    EXPECT(ecw && ecw->specVersion == 1,
+           "VK_EXT_color_write_enable spec 1");
 
     VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{};
     f1.sType =
@@ -822,9 +840,17 @@ bool test_contract(Ctx& ctx) {
     f2.extendedDynamicState2 = VK_FALSE;
     f2.extendedDynamicState2LogicOp = VK_TRUE;
     f2.extendedDynamicState2PatchControlPoints = VK_TRUE;
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{};
+    f3.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+    VkPhysicalDeviceColorWriteEnableFeaturesEXT fcw{};
+    fcw.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COLOR_WRITE_ENABLE_FEATURES_EXT;
     VkPhysicalDeviceFeatures2 q{};
     q.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     f1.pNext = &f2;
+    f2.pNext = &f3;
+    f3.pNext = &fcw;
     q.pNext = &f1;
     vkGetPhysicalDeviceFeatures2(ctx.phys, &q);
     EXPECT(f1.extendedDynamicState == VK_TRUE,
@@ -833,6 +859,29 @@ bool test_contract(Ctx& ctx) {
                f2.extendedDynamicState2LogicOp == VK_TRUE &&
                f2.extendedDynamicState2PatchControlPoints == VK_FALSE,
            "EDS2 feature bits truthful (dynamicState2 + logicOp, no patch)");
+    EXPECT(f3.extendedDynamicState3DepthClampEnable == VK_TRUE &&
+               f3.extendedDynamicState3PolygonMode == VK_TRUE &&
+               f3.extendedDynamicState3SampleMask == VK_TRUE &&
+               f3.extendedDynamicState3AlphaToCoverageEnable == VK_TRUE &&
+               f3.extendedDynamicState3AlphaToOneEnable == VK_TRUE &&
+               f3.extendedDynamicState3LogicOpEnable == VK_TRUE &&
+               f3.extendedDynamicState3ColorBlendEnable == VK_TRUE &&
+               f3.extendedDynamicState3ColorBlendEquation == VK_TRUE &&
+               f3.extendedDynamicState3ColorWriteMask == VK_TRUE &&
+               f3.extendedDynamicState3ProvokingVertexMode == VK_TRUE,
+           "bounded EDS3 feature bits advertised truthfully");
+    EXPECT(f3.extendedDynamicState3TessellationDomainOrigin == VK_FALSE &&
+               f3.extendedDynamicState3RasterizationSamples == VK_FALSE &&
+               f3.extendedDynamicState3ConservativeRasterizationMode ==
+                   VK_FALSE &&
+               f3.extendedDynamicState3ExtraPrimitiveOverestimationSize ==
+                   VK_FALSE &&
+               f3.extendedDynamicState3ColorBlendAdvanced == VK_FALSE &&
+               f3.extendedDynamicState3LineRasterizationMode == VK_FALSE &&
+               f3.extendedDynamicState3ShadingRateImageEnable == VK_FALSE,
+           "unsupported EDS3 features advertised false");
+    EXPECT(fcw.colorWriteEnable == VK_TRUE,
+           "colorWriteEnable feature advertised truthfully");
 
     // All core and EXT entry points are resolvable, including the loud-reject
     // patch-control-points setter; unsupported EDS3/color-write commands are
@@ -858,22 +907,35 @@ bool test_contract(Ctx& ctx) {
         "vkCmdSetPrimitiveRestartEnable",
         "vkCmdSetPrimitiveRestartEnableEXT",
         "vkCmdSetPatchControlPointsEXT",
+        "vkCmdSetDepthClampEnableEXT",
+        "vkCmdSetPolygonModeEXT",
+        "vkCmdSetSampleMaskEXT",
+        "vkCmdSetAlphaToCoverageEnableEXT",
+        "vkCmdSetAlphaToOneEnableEXT",
+        "vkCmdSetLogicOpEnableEXT",
+        "vkCmdSetColorBlendEnableEXT",
+        "vkCmdSetColorBlendEquationEXT",
+        "vkCmdSetColorWriteMaskEXT",
+        "vkCmdSetColorWriteEnableEXT",
+        "vkCmdSetRasterizationSamplesEXT",
+        "vkCmdSetTessellationDomainOriginEXT",
+        "vkCmdSetConservativeRasterizationModeEXT",
+        "vkCmdSetExtraPrimitiveOverestimationSizeEXT",
+        "vkCmdSetDepthClipEnableEXT",
+        "vkCmdSetColorBlendAdvancedEXT",
     };
     for (const char* name : present) {
         EXPECT(vkGetDeviceProcAddr(ctx.device, name) != nullptr,
                (std::string("present entry point: ") + name).c_str());
     }
     const char* absent_fns[] = {
-        "vkCmdSetSampleMaskEXT",
-        "vkCmdSetAlphaToCoverageEnableEXT",
-        "vkCmdSetAlphaToOneEnableEXT",
-        "vkCmdSetColorWriteEnableEXT",
-        "vkCmdSetColorBlendEnableEXT",
-        "vkCmdSetColorWriteMaskEXT",
+        "vkCmdSetVertexInputEXT",
+        "vkCmdSetViewportWScalingEnableNV",
     };
     for (const char* name : absent_fns) {
         EXPECT(vkGetDeviceProcAddr(ctx.device, name) == nullptr,
-               (std::string("EDS3/color-write command unavailable: ") + name)
+               (std::string("unadvertised extension command unavailable: ") +
+                name)
                    .c_str());
     }
 
@@ -928,8 +990,8 @@ bool test_contract(Ctx& ctx) {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
-        const char* bad[] = {"VK_EXT_extended_dynamic_state3",
-                             "VK_EXT_color_write_enable"};
+        const char* bad[] = {"VK_EXT_vertex_input_dynamic_state",
+                             "VK_EXT_conservative_rasterization"};
         for (const char* ext : bad) {
             VkDeviceCreateInfo dci{};
             dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -974,6 +1036,16 @@ const std::vector<VkDynamicState> kAllDynamicStates = {
     VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
     VK_DYNAMIC_STATE_RASTERIZER_DISCARD_ENABLE,
     VK_DYNAMIC_STATE_LOGIC_OP_EXT,
+    VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT,
+    VK_DYNAMIC_STATE_POLYGON_MODE_EXT,
+    VK_DYNAMIC_STATE_SAMPLE_MASK_EXT,
+    VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
+    VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
+    VK_DYNAMIC_STATE_LOGIC_OP_ENABLE_EXT,
+    VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT,
+    VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT,
+    VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
+    VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
 };
 
 bool test_pipeline_matrix(Ctx& ctx) {
@@ -1050,13 +1122,13 @@ bool test_pipeline_matrix(Ctx& ctx) {
     }
     const std::vector<VkDynamicState> unsupported = {
         VK_DYNAMIC_STATE_PATCH_CONTROL_POINTS_EXT,
-        VK_DYNAMIC_STATE_SAMPLE_MASK_EXT,
-        VK_DYNAMIC_STATE_ALPHA_TO_COVERAGE_ENABLE_EXT,
-        VK_DYNAMIC_STATE_ALPHA_TO_ONE_ENABLE_EXT,
-        VK_DYNAMIC_STATE_COLOR_WRITE_ENABLE_EXT,
-        VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT,
         VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT,
+        VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
         VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
+        VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT,
+        VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT,
+        VK_DYNAMIC_STATE_DEPTH_CLIP_ENABLE_EXT,
+        VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT,
     };
     for (VkDynamicState state : unsupported) {
         PipeSpec spec;
@@ -1337,6 +1409,27 @@ void set_equivalence_dynamic_state(Ctx& ctx, Buffer& vb) {
     vkCmdSetPrimitiveRestartEnableEXT(cb, VK_FALSE);
     vkCmdSetRasterizerDiscardEnableEXT(cb, VK_FALSE);
     vkCmdSetLogicOpEXT(cb, VK_LOGIC_OP_COPY);
+    vkCmdSetDepthClampEnableEXT(cb, VK_FALSE);
+    vkCmdSetPolygonModeEXT(cb, VK_POLYGON_MODE_FILL);
+    VkSampleMask sample_mask = 1;
+    vkCmdSetSampleMaskEXT(cb, VK_SAMPLE_COUNT_1_BIT, &sample_mask);
+    vkCmdSetAlphaToCoverageEnableEXT(cb, VK_FALSE);
+    vkCmdSetAlphaToOneEnableEXT(cb, VK_FALSE);
+    vkCmdSetLogicOpEnableEXT(cb, VK_FALSE);
+    VkBool32 blend_enable = VK_FALSE;
+    vkCmdSetColorBlendEnableEXT(cb, 0, 1, &blend_enable);
+    VkColorBlendEquationEXT eq{};
+    eq.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    eq.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    eq.colorBlendOp = VK_BLEND_OP_ADD;
+    eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    eq.alphaBlendOp = VK_BLEND_OP_ADD;
+    vkCmdSetColorBlendEquationEXT(cb, 0, 1, &eq);
+    VkColorComponentFlags write_mask = 0xF;
+    vkCmdSetColorWriteMaskEXT(cb, 0, 1, &write_mask);
+    VkBool32 write_enable = VK_TRUE;
+    vkCmdSetColorWriteEnableEXT(cb, 1, &write_enable);
 }
 
 void inject_invalid_setters(Ctx& ctx, Buffer& vb) {
@@ -1385,6 +1478,32 @@ void inject_invalid_setters(Ctx& ctx, Buffer& vb) {
     vkCmdSetLineWidth(cb, std::nanf(""));
     vkCmdSetBlendConstants(cb, nullptr);
     vkCmdSetLogicOpEXT(cb, static_cast<VkLogicOp>(99));
+    VkSampleMask bad_mask = 0;
+    vkCmdSetSampleMaskEXT(cb, VK_SAMPLE_COUNT_1_BIT, nullptr);
+    vkCmdSetSampleMaskEXT(cb, static_cast<VkSampleCountFlagBits>(0),
+                          &bad_mask);
+    VkPolygonMode bad_poly = static_cast<VkPolygonMode>(99);
+    vkCmdSetPolygonModeEXT(cb, bad_poly);
+    VkBool32 blend_enable = VK_TRUE;
+    vkCmdSetColorBlendEnableEXT(cb, 0, 1, nullptr);
+    vkCmdSetColorBlendEnableEXT(cb, 4, 1, &blend_enable);
+    vkCmdSetColorBlendEnableEXT(cb, 3, 2, &blend_enable);
+    VkColorBlendEquationEXT bad_eq{};
+    bad_eq.srcColorBlendFactor = static_cast<VkBlendFactor>(99);
+    bad_eq.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    bad_eq.colorBlendOp = VK_BLEND_OP_ADD;
+    bad_eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    bad_eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    bad_eq.alphaBlendOp = VK_BLEND_OP_ADD;
+    vkCmdSetColorBlendEquationEXT(cb, 0, 1, &bad_eq);
+    vkCmdSetColorBlendEquationEXT(cb, 0, 1, nullptr);
+    VkColorComponentFlags bad_write_mask = 0x1F;
+    vkCmdSetColorWriteMaskEXT(cb, 0, 1, &bad_write_mask);
+    vkCmdSetColorWriteMaskEXT(cb, 0, 1, nullptr);
+    VkBool32 bad_write_enables[5] = {VK_TRUE, VK_TRUE, VK_TRUE, VK_TRUE,
+                                     VK_TRUE};
+    vkCmdSetColorWriteEnableEXT(cb, 5, bad_write_enables);
+    vkCmdSetColorWriteEnableEXT(cb, 1, nullptr);
     VkRect2D bad_plain_sc = sc;
     bad_plain_sc.offset.x = -1;
     vkCmdSetViewport(cb, 0, 1, &bad_vp);
@@ -2104,19 +2223,18 @@ bool test_topology_restart_stride(Ctx& ctx, Mode mode) {
 }
 
 // -----------------------------------------------------------------------------
-// EDS3 / color-write boundary remains loud
+// Unsupported EDS3 dynamic states remain loud
 // -----------------------------------------------------------------------------
 bool test_eds3_boundary(Ctx& ctx) {
-    // Existing supported EDS3 dynamic states accepted by this bounded ICD are
-    // depth clamp and polygon mode (not advertised as an extension); EDS3
-    // sample-mask/alpha/color-write states remain rejected.
+    // Supported bounded EDS3 dynamic states are accepted (covered in the
+    // matrix above); unsupported EDS3 state enums stay loudly rejected.
     PipeSpec clamp;
     clamp.dyn = {VK_DYNAMIC_STATE_DEPTH_CLAMP_ENABLE_EXT};
     clamp.depth_clamp_enable = true;
     VkPipeline p = VK_NULL_HANDLE;
     EXPECT(create_pipe(ctx, clamp, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
                p != VK_NULL_HANDLE,
-           "existing bounded dynamic depth-clamp state still accepted");
+           "bounded dynamic depth-clamp state accepted with EDS3 feature");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
     PipeSpec poly;
@@ -2124,16 +2242,26 @@ bool test_eds3_boundary(Ctx& ctx) {
     p = VK_NULL_HANDLE;
     EXPECT(create_pipe(ctx, poly, VK_NULL_HANDLE, &p) == VK_SUCCESS &&
                p != VK_NULL_HANDLE,
-           "existing bounded dynamic polygon-mode state still accepted");
+           "bounded dynamic polygon-mode state accepted with EDS3 feature");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
-    PipeSpec sample;
-    sample.dyn = {VK_DYNAMIC_STATE_SAMPLE_MASK_EXT};
-    p = VK_NULL_HANDLE;
-    EXPECT(create_pipe(ctx, sample, VK_NULL_HANDLE, &p) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT &&
-               p == VK_NULL_HANDLE,
-           "dynamic sample mask stays loudly rejected");
+    for (VkDynamicState state :
+         {VK_DYNAMIC_STATE_RASTERIZATION_SAMPLES_EXT,
+          VK_DYNAMIC_STATE_TESSELLATION_DOMAIN_ORIGIN_EXT,
+          VK_DYNAMIC_STATE_VERTEX_INPUT_EXT,
+          VK_DYNAMIC_STATE_CONSERVATIVE_RASTERIZATION_MODE_EXT,
+          VK_DYNAMIC_STATE_EXTRA_PRIMITIVE_OVERESTIMATION_SIZE_EXT,
+          VK_DYNAMIC_STATE_COLOR_BLEND_ADVANCED_EXT}) {
+        PipeSpec bad;
+        bad.dyn = {state};
+        p = VK_NULL_HANDLE;
+        EXPECT(create_pipe(ctx, bad, VK_NULL_HANDLE, &p) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   p == VK_NULL_HANDLE,
+               ("unsupported EDS3 dynamic state rejected: " +
+                std::to_string(static_cast<int>(state)))
+                   .c_str());
+    }
     return true;
 }
 
