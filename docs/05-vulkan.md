@@ -1401,6 +1401,8 @@ or RTL ABI is added.
 
 **Variable pointers.** Bounded Vulkan 1.1 `VK_KHR_variable_pointers` / `VK_KHR_variable_pointers_storage_buffer` compute support is implemented (`docs/06` §67): truthful feature bits and pipeline gating, SPIR-V pointer selection/phi/copy/function-parameter lowering for StorageBuffer/Workgroup pointers with robust LDG/STG/LDS/STS/ATOM guards, and loud rejection of graphics-stage or unsupported pointer forms.
 
+**Shader draw parameters.** Bounded Vulkan 1.1 `VK_KHR_shader_draw_parameters` / `shaderDrawParameters` is implemented (`docs/06` §68): vertex-stage signed int32 `BaseVertex`, `BaseInstance` and `DrawIndex` lowered via the shared launch constant bank with real values from direct/indirect/count/multi-draw and secondary command buffers on host RefBackend and RTL SimBackend, plus loud negative rejection of unsupported stages/types/decorations.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
