@@ -2195,10 +2195,10 @@ class _Sim:
                              f"TEX single-cube descriptor layer count must "
                              f"be 6 (got {layer_count_raw})")
         elif arrayed and not volume:
-            if layer_count_raw < 1 or layer_count_raw > 64:
+            if layer_count_raw < 1 or layer_count_raw > 256:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX array layer count "
-                             f"{layer_count_raw} is outside 1..64")
+                             f"{layer_count_raw} is outside 1..256")
         elif not volume and layer_count_raw != 0:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX layer count must be 0 for a non-arrayed "

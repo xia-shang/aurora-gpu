@@ -58,6 +58,7 @@
 #include "format_view_alias.hpp"
 #include "storage16.hpp"
 #include "ycbcr_format.hpp"
+#include "extension_metadata.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -212,6 +213,8 @@ constexpr uint32_t kMaxDrawIndirectCount = 64;
 // docs/vulkan-rtl-backend.md before any draw is accepted.
 constexpr uint32_t kMaxInstanceCount = 64;
 constexpr uint32_t kMaxVertexAttribDivisor = 32;
+constexpr uint32_t kMaxImageArrayLayers = 256;
+constexpr uint32_t kMaxVertexInputBindings = 16;
 constexpr uint32_t kMaxInstancedVertexRecords = 1u << 20;
 // Core Vulkan 1.1 multiview limits.  maxMultiviewViewCount is bounded to the
 // render-pass subpass maximum (8) and maxMultiviewInstanceIndex reports the
@@ -2576,7 +2579,7 @@ VkPhysicalDevice_T* physical_device() {
         l.maxImageDimension2D = 4096;
         l.maxImageDimension3D = aurora::abi::TEXTURE_MAX_DEPTH;
         l.maxImageDimensionCube = 4096;
-        l.maxImageArrayLayers = 64;
+        l.maxImageArrayLayers = kMaxImageArrayLayers;
         // Bounded texel-buffer element limit: views larger than this (in
         // texels of the view format) are rejected loudly.
         l.maxTexelBufferElements = 1u << 20;
@@ -2584,7 +2587,7 @@ VkPhysicalDevice_T* physical_device() {
         l.maxStorageBufferRange = kHeapSize;
         l.maxPushConstantsSize = kMaxPushConstantBytes;
         l.maxMemoryAllocationCount = 4096;
-        l.maxSamplerAllocationCount = 0;
+        l.maxSamplerAllocationCount = 4000;
         l.bufferImageGranularity = 1;
         l.sparseAddressSpaceSize = 0;
         l.maxBoundDescriptorSets = 8;
@@ -2594,21 +2597,21 @@ VkPhysicalDevice_T* physical_device() {
         l.maxPerStageDescriptorSampledImages = 16;
         l.maxPerStageDescriptorStorageImages = 8;
         l.maxPerStageDescriptorInputAttachments = 4;
-        l.maxPerStageResources = 32;
-        l.maxDescriptorSetSamplers = 32;
+        l.maxPerStageResources = 128;
+        l.maxDescriptorSetSamplers = 64;
         l.maxDescriptorSetUniformBuffers = 64;
         l.maxDescriptorSetUniformBuffersDynamic = 16;
         l.maxDescriptorSetStorageBuffers = 64;
         l.maxDescriptorSetStorageBuffersDynamic = 64;
-        l.maxDescriptorSetSampledImages = 32;
+        l.maxDescriptorSetSampledImages = 64;
         l.maxDescriptorSetStorageImages = 32;
         l.maxDescriptorSetInputAttachments = 4;
         l.maxVertexInputAttributes = 16;
-        l.maxVertexInputBindings = 4;
+        l.maxVertexInputBindings = kMaxVertexInputBindings;
         l.maxVertexInputAttributeOffset = 2047;
         l.maxVertexInputBindingStride = 2048;
-        l.maxVertexOutputComponents = 16;
-        l.maxFragmentInputComponents = 16;
+        l.maxVertexOutputComponents = 64;
+        l.maxFragmentInputComponents = 64;
         l.maxFragmentOutputAttachments = 4;
         l.maxFragmentCombinedOutputResources = 4;
         l.maxComputeSharedMemorySize = 32 * 1024;
@@ -2623,8 +2626,8 @@ VkPhysicalDevice_T* physical_device() {
         l.maxComputeWorkGroupSize[1] = aurora::kAisaMaxWorkgroupSizeAxis;
         l.maxComputeWorkGroupSize[2] = aurora::kAisaMaxWorkgroupSizeAxis;
         l.subPixelPrecisionBits = 4;
-        l.subTexelPrecisionBits = 0;
-        l.mipmapPrecisionBits = 0;
+        l.subTexelPrecisionBits = 4;
+        l.mipmapPrecisionBits = 4;
         // UINT32 indices are supported; the backend stages a contiguous
         // effective vertex range of at most 2^16 entries, which is a range
         // bound, not an index-value bound.
@@ -2644,13 +2647,13 @@ VkPhysicalDevice_T* physical_device() {
         l.minTexelBufferOffsetAlignment = 4;
         l.minUniformBufferOffsetAlignment = 16;
         l.minStorageBufferOffsetAlignment = 16;
-        l.minTexelOffset = 0;
-        l.maxTexelOffset = 0;
-        l.minTexelGatherOffset = 0;
-        l.maxTexelGatherOffset = 0;
-        l.minInterpolationOffset = 0;
-        l.maxInterpolationOffset = 0;
-        l.subPixelInterpolationOffsetBits = 0;
+        l.minTexelOffset = -8;
+        l.maxTexelOffset = 7;
+        l.minTexelGatherOffset = -8;
+        l.maxTexelGatherOffset = 7;
+        l.minInterpolationOffset = -0.5f;
+        l.maxInterpolationOffset = 0.5f;
+        l.subPixelInterpolationOffsetBits = 4;
         l.maxFramebufferWidth = 4096;
         l.maxFramebufferHeight = 4096;
         l.maxFramebufferLayers = 1;
@@ -2661,14 +2664,14 @@ VkPhysicalDevice_T* physical_device() {
         l.framebufferDepthSampleCounts =
             VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
             VK_SAMPLE_COUNT_8_BIT;
-        l.framebufferStencilSampleCounts = 0;
-        l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        l.framebufferStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
         l.maxColorAttachments = 4;
-        l.sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-        l.sampledImageIntegerSampleCounts = 0;
-        l.sampledImageDepthSampleCounts = 0;
-        l.sampledImageStencilSampleCounts = 0;
-        l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        l.sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        l.sampledImageIntegerSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        l.sampledImageDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        l.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+        l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
         l.maxSampleMaskWords = 1;
         // Timestamp queries execute on the graphics/compute queue: the host
         // steady clock on RefBackend and the RTL CP TIMESTAMP counter on the
@@ -2679,7 +2682,7 @@ VkPhysicalDevice_T* physical_device() {
         l.maxClipDistances = 0;
         l.maxCullDistances = 0;
         l.maxCombinedClipAndCullDistances = 0;
-        l.discreteQueuePriorities = 1;
+        l.discreteQueuePriorities = 2;
         // gl_PointSize is carried from the vertex stage to the rasterizer;
         // the bounded range is 1.0..64.0 in 1/16-pixel steps (largePoints).
         l.pointSizeRange[0] = 1.0f;
@@ -4948,136 +4951,6 @@ struct FnEntry {
 
 bool name_is(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
 
-// Device extensions whose behaviour is actually implemented.  Nothing here
-// implies Vulkan conformance; see sw/vulkan/README.md for the exact subset.
-struct ExtEntry {
-    const char* name;
-    uint32_t spec_version;
-};
-const ExtEntry kDeviceExtensions[] = {
-    {"VK_KHR_shader_float16_int8", 1},
-    // Bounded Vulkan 1.1 external memory: OPAQUE_FD export/import over a real
-    // shared memfd backing usable by RefBackend and the RTL SimBackend.
-    // DMA_BUF and Win32 handle types are not advertised.
-    {"VK_KHR_external_memory", 1},
-    {"VK_KHR_external_memory_fd", 1},
-    {"VK_KHR_16bit_storage", 1},
-    {"VK_KHR_8bit_storage", 1},
-    {"VK_KHR_storage_buffer_storage_class", 1},
-    // Core Vulkan 1.1 promoted extensions (excluding the shader-draw-
-    // parameters, variable-pointers, YCbCr and external-* families which stay
-    // unadvertised).
-    {"VK_KHR_multiview", 1},
-    {"VK_KHR_dedicated_allocation", 3},
-    // Core Vulkan 1.1 single-device-group and maintenance promotions.
-    {"VK_KHR_device_group", 4},
-    {"VK_KHR_maintenance1", 2},
-    {"VK_KHR_maintenance2", 1},
-    {"VK_KHR_maintenance3", 1},
-    {"VK_KHR_bind_memory2", 1},
-    {"VK_KHR_get_memory_requirements2", 1},
-    {"VK_KHR_shader_float_controls", 1},
-    {"VK_KHR_shader_integer_dot_product", 1},
-    {"VK_KHR_timeline_semaphore", 1},
-    {"VK_KHR_synchronization2", 1},
-    // Bounded Linux OPAQUE_FD external fence/semaphore synchronization.
-    // Capability queries are Vulkan 1.1 core (KHR aliases below); the
-    // external_fence/external_semaphore extensions are promoted core 1.1
-    // while *_fd remains a device extension.
-    {"VK_KHR_external_fence", 1},
-    {"VK_KHR_external_fence_fd", 1},
-    {"VK_KHR_external_semaphore", 1},
-    {"VK_KHR_external_semaphore_fd", 1},
-    {"VK_KHR_copy_commands2", 1},
-    // Imageless framebuffers (promoted to core Vulkan 1.2: imagelessFramebuffer).
-    {"VK_KHR_imageless_framebuffer", 1},
-    // Batch-15 residual R4: bounded 8/16-bit subgroup extended result types
-    // (wave32 compute only; 64-bit/clustered forms remain loud rejections).
-    {"VK_KHR_shader_subgroup_extended_types", 1},
-    // Bounded: the count is read from a device buffer at submit time and is
-    // clamped against maxDrawIndirectCount (reported as 64).
-    {"VK_KHR_draw_indirect_count", 1},
-    // G6.10: per-instance step rate (divisor) with non-zero firstInstance.
-    {"VK_EXT_vertex_attribute_divisor", 3},
-    {"VK_EXT_descriptor_indexing", 2},
-    // Bounded core Vulkan 1.1 descriptor update templates (promoted KHR
-    // extension; no feature bit in Vulkan 1.1).
-    {"VK_KHR_descriptor_update_template", 1},
-    {"VK_EXT_conditional_rendering", 2},
-    {"VK_EXT_robustness2", 1},
-    {"VK_KHR_buffer_device_address", 1},
-    // Bounded Vulkan 1.1 variable pointers: StorageBuffer/Workgroup pointer
-    // variables, phi/select/copy and direct pointer function parameters.
-    {"VK_KHR_variable_pointers", 1},
-    {"VK_EXT_multi_draw", 1},
-    {"VK_EXT_host_query_reset", 1},
-    {"VK_KHR_cooperative_matrix", 2},
-    // Batch 14 X1: bounded 2D nearest ASTC HDR RGBA16F formats.
-    {"VK_EXT_texture_compression_astc_hdr", 1},
-    // Bounded sampler min/max reduction (promoted to core Vulkan 1.2
-    // VkPhysicalDeviceVulkan12Features::samplerFilterMinmax).
-    {"VK_EXT_sampler_filter_minmax", 2},
-    // Bounded mirror-clamp-to-edge addressing (promoted to core Vulkan 1.2
-    // VkPhysicalDeviceVulkan12Features::samplerMirrorClampToEdge).
-    {"VK_KHR_sampler_mirror_clamp_to_edge", 3},
-    // Bounded Vulkan 1.1 multi-planar 2-plane 4:2:0/4:2:2 Y'CbCr sampling
-    // (promoted to core Vulkan 1.1 samplerYcbcrConversion).
-    {"VK_KHR_sampler_ycbcr_conversion", 14},
-    // Bounded UINT8 index buffers (0xFF primitive restart); EXT and KHR are
-    // alias names for the same extension/feature structure.
-    {"VK_EXT_index_type_uint8", 1},
-    {"VK_KHR_index_type_uint8", 1},
-    // Bounded extended dynamic state: all EDS1 states and the EDS2
-    // rasterizer-discard/depth-bias-enable/primitive-restart/logic-op states.
-    // EDS2 patch-control-points stays unadvertised (no tessellation stages).
-    {"VK_EXT_extended_dynamic_state", 1},
-    {"VK_EXT_extended_dynamic_state2", 1},
-    // Bounded EDS3 subset: depth clamp, polygon mode, sample mask, alpha-to-
-    // coverage/one, logic-op enable, color blend enable/equation, color write
-    // mask and dynamic provoking-vertex mode.  Unsupported EDS3 feature bits
-    // (tessellation domain origin, rasterization samples, vertex input,
-    // conservative rasterization, extra overestimation, advanced blend, line
-    // rasterization, coverage/representative/shading-rate, etc.) stay false
-    // and are rejected loudly.
-    {"VK_EXT_extended_dynamic_state3", 2},
-    // Bounded per-attachment color write enable (static pNext + dynamic state).
-    {"VK_EXT_color_write_enable", 1},
-    // Bounded provoking-vertex mode per pipeline (FIRST/LAST, core default
-    // LAST); transform feedback is not advertised.
-    {"VK_EXT_provoking_vertex", 1},
-    // Bounded push descriptors: layout flag, property and
-    // vkCmdPushDescriptorSetKHR.  Descriptor update templates are stubs in
-    // this ICD, so the WithTemplate entry point rejects loudly; the extension
-    // is advertised at spec version 1 for the implemented command subset.
-    {"VK_KHR_push_descriptor", 2},
-    // Promoted core 1.2/1.3 features implemented by this ICD.  Advertising
-    // the extension names lets applications enable either the extension or
-    // the promoted core feature structure.
-    {"VK_KHR_separate_depth_stencil_layouts", 1},
-    {"VK_EXT_private_data", 1},
-    {"VK_EXT_pipeline_creation_cache_control", 3},
-    {"VK_KHR_maintenance4", 2},
-    // Vulkan 1.3 inline uniform blocks (also core in 1.3).
-    {"VK_EXT_inline_uniform_block", 1},
-    // Vulkan 1.2/1.3 shader layout and invocation-control features.
-    // Core shaderOutputViewportIndex is supported directly; the
-    // VK_EXT_shader_viewport_index_layer extension is intentionally not
-    // advertised because it also requires shaderOutputLayer (unimplemented).
-    {"VK_EXT_scalar_block_layout", 1},
-    {"VK_KHR_uniform_buffer_standard_layout", 1},
-    // Promoted Vulkan 1.1 format/layout and image/view maintenance
-    // extensions implemented by this bounded graphics+compute subset.
-    {"VK_KHR_image_format_list", 1},
-    {"VK_KHR_relaxed_block_layout", 1},
-    {"VK_KHR_maintenance1", 2},
-    {"VK_KHR_maintenance2", 1},
-    {"VK_EXT_shader_demote_to_helper_invocation", 1},
-    {"VK_KHR_shader_terminate_invocation", 1},
-    {"VK_KHR_zero_initialize_workgroup_memory", 1},
-    // Promoted Vulkan 1.1 shaderDrawParameters: vertex-stage BaseVertex,
-    // BaseInstance and DrawIndex inputs on host and RTL.
-    {"VK_KHR_shader_draw_parameters", 1},
-};
 // Subgroup operations executed by the bounded wave32 compiler/backends:
 // one 32-lane wave is one subgroup (compute stage only).  Batch-15 R4
 // advertises VK_KHR_shader_subgroup_extended_types for bounded 8/16-bit
@@ -5090,10 +4963,15 @@ constexpr VkSubgroupFeatureFlags kSubgroupOperations =
     VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
 constexpr VkShaderStageFlags kSubgroupStages = VK_SHADER_STAGE_COMPUTE_BIT;
 
-const ExtEntry* find_device_extension(const char* name) {
-    for (const ExtEntry& e : kDeviceExtensions)
-        if (std::strcmp(e.name, name) == 0) return &e;
-    return nullptr;
+// Extension enumeration, API-profile filtering and dependency metadata live
+// in extension_metadata.{hpp,cpp}.  This convenience wrapper applies the
+// active API profile to device-extension lookups.
+const aurora_icd::ExtensionEntry* find_device_extension(const char* name) {
+    return aurora_icd::find_device_extension(name, effective_api_version());
+}
+
+bool device_extension_advertised(const char* name) {
+    return find_device_extension(name) != nullptr;
 }
 
 bool external_handle_type_supported(
@@ -5505,8 +5383,15 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice, VkSemaphore,
 VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice,
                                                           VkSemaphore,
                                                           uint64_t*);
-VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValueKHR(
-    VkDevice, VkSemaphore, uint64_t*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValueKHR(VkDevice,
+                                                             VkSemaphore,
+                                                             uint64_t*);
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(
+    VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
+VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphoreKHR(
+    VkDevice, const VkSemaphoreSignalInfo*);
+VKAPI_ATTR void VKAPI_CALL vkResetQueryPoolEXT(VkDevice, VkQueryPool,
+                                               uint32_t, uint32_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
     VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(
@@ -5833,6 +5718,23 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirements(
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirements(
     VkDevice, const VkDeviceImageMemoryRequirements*, uint32_t*,
     VkSparseImageMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirementsKHR(
+    VkDevice, const VkDeviceBufferMemoryRequirements*,
+    VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirementsKHR(
+    VkDevice, const VkDeviceImageMemoryRequirements*, VkMemoryRequirements2*);
+VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageSparseMemoryRequirementsKHR(
+    VkDevice, const VkDeviceImageMemoryRequirements*, uint32_t*,
+    VkSparseImageMemoryRequirements2*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlotEXT(
+    VkDevice, const VkPrivateDataSlotCreateInfo*,
+    const VkAllocationCallbacks*, VkPrivateDataSlot*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlotEXT(
+    VkDevice, VkPrivateDataSlot, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateDataEXT(
+    VkDevice, VkObjectType, uint64_t, VkPrivateDataSlot, uint64_t);
+VKAPI_ATTR void VKAPI_CALL vkGetPrivateDataEXT(
+    VkDevice, VkObjectType, uint64_t, VkPrivateDataSlot, uint64_t*);
 // Vulkan 1.1 core + promoted-extension entry points and KHR aliases.
 VKAPI_ATTR VkResult VKAPI_CALL vkEnumeratePhysicalDeviceGroups(
     VkInstance, uint32_t*, VkPhysicalDeviceGroupProperties*);
@@ -5924,7 +5826,6 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceExternalFencePropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceExternalSemaphorePropertiesKHR),
     AURORA_FN(vkGetPhysicalDeviceToolProperties),
-    AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR),
     AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR),
     AURORA_FN(vkEnumerateDeviceExtensionProperties),
     AURORA_FN(vkEnumerateDeviceLayerProperties),
@@ -5933,6 +5834,7 @@ const FnEntry kInstanceFns[] = {
 };
 
 const FnEntry kDeviceFns[] = {
+    AURORA_FN(vkGetDeviceProcAddr),
     AURORA_FN(vkDestroyDevice),
     AURORA_FN(vkGetDeviceQueue),
     AURORA_FN(vkGetDeviceQueue2),
@@ -6178,9 +6080,13 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceMemoryOpaqueCaptureAddress),
     AURORA_FN(vkGetDeviceMemoryOpaqueCaptureAddressKHR),
     AURORA_FN(vkCreatePrivateDataSlot),
+    AURORA_FN(vkCreatePrivateDataSlotEXT),
     AURORA_FN(vkDestroyPrivateDataSlot),
+    AURORA_FN(vkDestroyPrivateDataSlotEXT),
     AURORA_FN(vkSetPrivateData),
+    AURORA_FN(vkSetPrivateDataEXT),
     AURORA_FN(vkGetPrivateData),
+    AURORA_FN(vkGetPrivateDataEXT),
     AURORA_FN(vkCmdWriteTimestamp2),
     AURORA_FN(vkCmdWriteTimestamp2KHR),
     AURORA_FN(vkCmdSetRasterizerDiscardEnable),
@@ -6208,8 +6114,11 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdSetLineStippleEnableEXT),
     AURORA_FN(vkCmdSetDepthClipNegativeOneToOneEXT),
     AURORA_FN(vkGetDeviceBufferMemoryRequirements),
+    AURORA_FN(vkGetDeviceBufferMemoryRequirementsKHR),
     AURORA_FN(vkGetDeviceImageMemoryRequirements),
+    AURORA_FN(vkGetDeviceImageMemoryRequirementsKHR),
     AURORA_FN(vkGetDeviceImageSparseMemoryRequirements),
+    AURORA_FN(vkGetDeviceImageSparseMemoryRequirementsKHR),
 };
 
 PFN_vkVoidFunction find_fn(const FnEntry* table, size_t n, const char* name) {
@@ -6218,14 +6127,27 @@ PFN_vkVoidFunction find_fn(const FnEntry* table, size_t n, const char* name) {
     return nullptr;
 }
 
-PFN_vkVoidFunction lookup_global(const char* name) {
-    if (!name) return nullptr;
+PFN_vkVoidFunction lookup_global_null(const char* name,
+                                      uint32_t implementation_api_version) {
+    if (!aurora_icd::global_command_available(name,
+                                              implementation_api_version))
+        return nullptr;
     return find_fn(kGlobalFns, sizeof(kGlobalFns) / sizeof(kGlobalFns[0]), name);
 }
 
-PFN_vkVoidFunction lookup_instance(const char* name) {
-    if (!name) return nullptr;
-    if (auto f = lookup_global(name)) return f;
+PFN_vkVoidFunction lookup_instance_with(VkInstance_T* inst, const char* name) {
+    if (!inst || !name) return nullptr;
+    // With a non-NULL instance, vkGetInstanceProcAddr resolves dispatchable
+    // commands only; global commands (vkCreateInstance, enumeration commands,
+    // ...) resolve solely in the NULL-instance table.  vkGetInstanceProcAddr
+    // itself is always resolvable with an instance.
+    if (std::strcmp(name, "vkGetInstanceProcAddr") == 0)
+        return find_fn(kGlobalFns, sizeof(kGlobalFns) / sizeof(kGlobalFns[0]),
+                       name);
+    if (!aurora_icd::instance_command_available(
+            name, inst->api_version, inst->enabled_extensions,
+            device_extension_advertised))
+        return nullptr;
     if (auto f = find_fn(kInstanceFns,
                          sizeof(kInstanceFns) / sizeof(kInstanceFns[0]), name))
         return f;
@@ -6233,8 +6155,8 @@ PFN_vkVoidFunction lookup_instance(const char* name) {
                    name);
 }
 
-PFN_vkVoidFunction lookup_physical(const char* name) {
-    if (!name) return nullptr;
+PFN_vkVoidFunction lookup_physical(VkInstance_T* inst, const char* name) {
+    if (!inst || !name) return nullptr;
     static const char* allowed[] = {
         "vkGetPhysicalDeviceFeatures",
         "vkGetPhysicalDeviceProperties",
@@ -6264,21 +6186,28 @@ PFN_vkVoidFunction lookup_physical(const char* name) {
         "vkGetPhysicalDeviceExternalFencePropertiesKHR",
         "vkGetPhysicalDeviceExternalSemaphorePropertiesKHR",
         "vkGetPhysicalDeviceToolProperties",
-        "vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR",
         "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
         "vkEnumerateDeviceExtensionProperties",
         "vkEnumerateDeviceLayerProperties",
         "vkCreateDevice",
     };
+    bool listed = false;
     for (const char* a : allowed)
-        if (name_is(a, name))
-            return find_fn(kInstanceFns,
-                           sizeof(kInstanceFns) / sizeof(kInstanceFns[0]), name);
-    return nullptr;
+        if (name_is(a, name)) listed = true;
+    if (!listed) return nullptr;
+    if (!aurora_icd::instance_command_available(
+            name, inst->api_version, inst->enabled_extensions,
+            device_extension_advertised))
+        return nullptr;
+    return find_fn(kInstanceFns, sizeof(kInstanceFns) / sizeof(kInstanceFns[0]),
+                   name);
 }
 
-PFN_vkVoidFunction lookup_device(const char* name) {
-    if (!name) return nullptr;
+PFN_vkVoidFunction lookup_device(VkDevice_T* d, const char* name) {
+    if (!d || !name) return nullptr;
+    if (!aurora_icd::device_command_available(
+            name, d->instance_api_version, d->enabled_extensions))
+        return nullptr;
     return find_fn(kDeviceFns, sizeof(kDeviceFns) / sizeof(kDeviceFns[0]),
                    name);
 }
@@ -6978,8 +6907,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             }
             if (view_arrayed &&
                 (img.view->layer_count == 0 ||
-                 img.view->layer_count > 64)) {
-                *error = "array view layer count is outside 1..64";
+                 img.view->layer_count > kMaxImageArrayLayers)) {
+                *error = "array view layer count is outside 1.." +
+                         std::to_string(kMaxImageArrayLayers);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (view_cube &&
@@ -20531,18 +20461,19 @@ vk_icdGetInstanceProcAddr(VkInstance instance, const char* pName) {
         std::fprintf(stderr,
                      "aurora-icd-trace: vk_icdGetInstanceProcAddr(%p, %s)\n",
                      static_cast<void*>(instance), pName ? pName : "(null)");
-    if (!instance) return lookup_global(pName);
+    if (!instance) return lookup_global_null(pName, effective_api_version());
     if (!valid_instance(instance)) {
         ICD_ERROR("vk_icdGetInstanceProcAddr called with an invalid instance");
         return nullptr;
     }
-    return lookup_instance(pName);
+    return lookup_instance_with(reinterpret_cast<VkInstance_T*>(instance),
+                                pName);
 }
 
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vk_icdGetPhysicalDeviceProcAddr(VkInstance instance, const char* pName) {
     if (!valid_instance(instance)) return nullptr;
-    return lookup_physical(pName);
+    return lookup_physical(reinterpret_cast<VkInstance_T*>(instance), pName);
 }
 
 // ---------------------------------------------------------------------------
@@ -20558,30 +20489,16 @@ vkEnumerateInstanceVersion(uint32_t* pApiVersion) {
     return VK_SUCCESS;
 }
 
-const ExtEntry kInstanceExtensions[] = {
-    // Core Vulkan 1.1 functionality exposed under its promoted extension
-    // name for applications/CTS builds that still query it.
-    {"VK_KHR_get_physical_device_properties2", 2},
-    // Bounded OPAQUE_FD external synchronization capability queries (core
-    // Vulkan 1.1 vkGetPhysicalDeviceExternal{Fence,Semaphore}Properties).
-    {"VK_KHR_external_fence_capabilities", 1},
-    {"VK_KHR_external_semaphore_capabilities", 1},
-    // Promoted to Vulkan 1.1; provides external buffer/image capability
-    // queries and VkPhysicalDeviceIDProperties (device/driver UUIDs).
-    {"VK_KHR_external_memory_capabilities", 1},
-    // Single-device-group enumeration (promoted to core Vulkan 1.1
-    // vkEnumeratePhysicalDeviceGroups).
-    {"VK_KHR_device_group_creation", 1},
-};
-
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkEnumerateInstanceExtensionProperties(const char* pLayerName,
                                        uint32_t* pPropertyCount,
                                        VkExtensionProperties* pProperties) {
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t count =
-        sizeof(kInstanceExtensions) / sizeof(kInstanceExtensions[0]);
+    const uint32_t api = effective_api_version();
+    const auto extensions =
+        aurora_icd::advertised_instance_extensions(api ? api : kApiVersion);
+    const uint32_t count = static_cast<uint32_t>(extensions.size());
     if (!pProperties) {
         *pPropertyCount = count;
         return VK_SUCCESS;
@@ -20591,8 +20508,8 @@ vkEnumerateInstanceExtensionProperties(const char* pLayerName,
         std::memset(&pProperties[i], 0, sizeof pProperties[i]);
         std::snprintf(pProperties[i].extensionName,
                       sizeof pProperties[i].extensionName, "%s",
-                      kInstanceExtensions[i].name);
-        pProperties[i].specVersion = kInstanceExtensions[i].spec_version;
+                      extensions[i]->name);
+        pProperties[i].specVersion = extensions[i]->spec_version;
     }
     *pPropertyCount = n;
     return n < count ? VK_INCOMPLETE : VK_SUCCESS;
@@ -20637,12 +20554,11 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateInstance: null ppEnabledExtensionNames");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    const uint32_t profile_api = effective_api_version();
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
-        bool known = false;
-        for (const ExtEntry& e : kInstanceExtensions)
-            if (std::strcmp(name, e.name) == 0) known = true;
-        if (!known) {
+        if (!aurora_icd::find_instance_extension(
+                name, profile_api ? profile_api : kApiVersion)) {
             ICD_ERROR("vkCreateInstance: instance extension '%s' is not "
                       "supported", name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
@@ -20678,19 +20594,16 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
             ? effective_api
             : requested;
     const bool core_1_1 = negotiated >= VK_API_VERSION_1_1;
-    if (!core_1_1 &&
-        !instance_extensions.count("VK_KHR_get_physical_device_properties2") &&
-        (instance_extensions.count(
-             "VK_KHR_external_memory_capabilities") ||
-         instance_extensions.count(
-             "VK_KHR_external_fence_capabilities") ||
-         instance_extensions.count(
-             "VK_KHR_external_semaphore_capabilities"))) {
-        ICD_ERROR("vkCreateInstance: external memory/fence/semaphore "
-                  "capabilities extensions require "
-                  "VK_KHR_get_physical_device_properties2 on a Vulkan 1.0 "
-                  "instance");
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    static const std::set<std::string> kNoDeviceExtensions;
+    for (const std::string& ext : instance_extensions) {
+        std::string missing;
+        if (!aurora_icd::extension_dependencies_satisfied(
+                ext.c_str(), negotiated, instance_extensions,
+                kNoDeviceExtensions, &missing)) {
+            ICD_ERROR("vkCreateInstance: instance extension '%s' requires "
+                      "'%s'", ext.c_str(), missing.c_str());
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
     }
     VkInstance_T* inst = new_obj<VkInstance_T>();
     inst->h.type = ObjType::Instance;
@@ -20728,7 +20641,7 @@ vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
         return VK_SUCCESS;
     }
     if (*pPhysicalDeviceCount < 1) {
-        // No entries fit: nothing is written and the output count stays 0.
+        *pPhysicalDeviceCount = 0;
         return VK_INCOMPLETE;
     }
     pPhysicalDevices[0] =
@@ -20756,7 +20669,7 @@ vkEnumeratePhysicalDeviceGroups(VkInstance instance,
         return VK_SUCCESS;
     }
     if (*pPhysicalDeviceGroupCount < 1) {
-        // No entries fit: nothing is written and the output count stays 0.
+        *pPhysicalDeviceGroupCount = 0;
         return VK_INCOMPLETE;
     }
     // Bounded single-device group: one physical device, device index 0 only,
@@ -20809,12 +20722,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(
         *pQueueFamilyPropertyCount = 1;
         return;
     }
-    if (*pQueueFamilyPropertyCount < 1) {
-        // No entry fits: nothing is written and the output count stays 0.
-        return;
-    }
-    pQueueFamilyProperties[0] = g_physical.queue_family;
-    *pQueueFamilyPropertyCount = 1;
+    const uint32_t n = *pQueueFamilyPropertyCount < 1 ? 0u : 1u;
+    if (n == 1) pQueueFamilyProperties[0] = g_physical.queue_family;
+    *pQueueFamilyPropertyCount = n;
     (void)physicalDevice;
 }
 
@@ -20942,7 +20852,9 @@ static VkResult query_image_format_properties_impl(
         out.maxMipLevels =
             one_d_mips_bounded ? 1u : max_mip_levels_for(4096, 1);
         out.maxArrayLayers =
-            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 ? 1u : 64u;
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0
+                ? 1u
+                : kMaxImageArrayLayers;
         out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out.maxResourceSize = kMaxImageResourceSize;
         *pImageFormatProperties = out;
@@ -21040,9 +20952,9 @@ static VkResult query_image_format_properties_impl(
          (is_storage_only_format(format) && !query_block_texel))
             ? 1u
             : max_mip_levels_for(4096, 4096);
-    // 2D array/cube-compatible images support up to 64 layers (60 face layers
-    // for cubes), including colour/depth/input attachment usage for the
-    // multiview path; storage and RGBA32F stay single-layer.
+    // 2D array/cube-compatible images support up to maxImageArrayLayers
+    // (60 face layers for cubes), including colour/depth/input attachment
+    // usage for the multiview path; storage and RGBA32F stay single-layer.
     const bool array_capable =
         ((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 || query_block_texel) &&
         !is_rgba32f_image_format(format) && !narrow_attachment_role;
@@ -21058,7 +20970,8 @@ static VkResult query_image_format_properties_impl(
         }
     }
     out.maxArrayLayers =
-        cube_flags ? 60u : (array_capable ? 64u : 1u);
+        cube_flags ? 60u
+                   : (array_capable ? kMaxImageArrayLayers : 1u);
     // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
     const bool attachment_only =
@@ -21112,6 +21025,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceFeatures2* pFeatures) {
     if (!pFeatures) return;
     pFeatures->features = g_physical.features;
+    // Feature bits backed by extensions that are filtered out for the active
+    // API profile (or by post-1.1 core versions without an advertised
+    // extension) must not be reported as available.
+    const bool case_hidden = !find_device_extension("VK_KHR_shader_integer_dot_product");
+    const bool sync2_hidden = !find_device_extension("VK_KHR_synchronization2");
+    const bool m4_hidden = !find_device_extension("VK_KHR_maintenance4");
+    const bool terminate_hidden =
+        !find_device_extension("VK_KHR_shader_terminate_invocation");
+    const bool zero_init_hidden =
+        !find_device_extension("VK_KHR_zero_initialize_workgroup_memory");
+    const bool coop_hidden = !find_device_extension("VK_KHR_cooperative_matrix");
+    const bool sds_hidden =
+        !find_device_extension("VK_KHR_separate_depth_stencil_layouts");
+    const bool core13_unavailable = effective_api_version() < VK_API_VERSION_1_3;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
          s;) {
@@ -21184,7 +21111,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->samplerMirrorClampToEdge = VK_TRUE;
                 // Vulkan 1.2 promoted features implemented by the ICD:
                 // separate depth/stencil layouts and host-side query reset.
-                f->separateDepthStencilLayouts = VK_TRUE;
+                f->separateDepthStencilLayouts = sds_hidden ? VK_FALSE : VK_TRUE;
                 f->hostQueryReset = VK_TRUE;
                 // VK_KHR_imageless_framebuffer (core 1.2) is implemented for
                 // host and RTL render-pass/framebuffer attachment resolution.
@@ -21205,17 +21132,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
-                f->synchronization2 = VK_TRUE;
-                f->shaderIntegerDotProduct = VK_TRUE;
-                f->dynamicRendering = VK_TRUE;
+                f->synchronization2 = sync2_hidden ? VK_FALSE : VK_TRUE;
+                f->shaderIntegerDotProduct = case_hidden ? VK_FALSE : VK_TRUE;
+                f->dynamicRendering =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
                 // The bounded 2D nearest ASTC HDR RGBA16F path is implemented
                 // as both the core 1.3 feature and VK_EXT_texture_compression_astc_hdr.
                 f->textureCompressionASTC_HDR = VK_TRUE;
                 // S6.4: storage-image out-of-range loads return zero and
                 // writes/atomics are discarded on both backends.
-                f->robustImageAccess = VK_TRUE;
+                f->robustImageAccess = core13_unavailable ? VK_FALSE : VK_TRUE;
                 // Vulkan 1.3 promoted features implemented by the ICD.
-                f->maintenance4 = VK_TRUE;
+                f->maintenance4 = m4_hidden ? VK_FALSE : VK_TRUE;
                 f->privateData = VK_TRUE;
                 f->pipelineCreationCacheControl = VK_TRUE;
                 // Core Vulkan 1.3 inline uniform blocks are implemented via
@@ -21224,8 +21152,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->descriptorBindingInlineUniformBlockUpdateAfterBind = VK_TRUE;
                 // Shader invocation-control and workgroup-memory semantics.
                 f->shaderDemoteToHelperInvocation = VK_TRUE;
-                f->shaderTerminateInvocation = VK_TRUE;
-                f->shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+                f->shaderTerminateInvocation =
+                    terminate_hidden ? VK_FALSE : VK_TRUE;
+                f->shaderZeroInitializeWorkgroupMemory =
+                    zero_init_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -21273,7 +21203,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VkPhysicalDeviceShaderIntegerDotProductFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
-                f->shaderIntegerDotProduct = VK_TRUE;
+                f->shaderIntegerDotProduct =
+                    case_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
@@ -21291,7 +21222,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
-                f->synchronization2 = VK_TRUE;
+                f->synchronization2 = sync2_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: {
@@ -21300,7 +21231,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
-                f->dynamicRendering = VK_TRUE;
+                f->dynamicRendering =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
@@ -21312,8 +21244,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 // The lowering is emulated on the AISA ALU, and every global
                 // access is bounds-checked by the RefBackend, so robust
                 // buffer access is honest too.
-                f->cooperativeMatrix = VK_TRUE;
-                f->cooperativeMatrixRobustBufferAccess = VK_TRUE;
+                f->cooperativeMatrix = coop_hidden ? VK_FALSE : VK_TRUE;
+                f->cooperativeMatrixRobustBufferAccess =
+                    coop_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INDEX_TYPE_UINT8_FEATURES_EXT: {
@@ -21585,7 +21518,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
-                f->separateDepthStencilLayouts = VK_TRUE;
+                f->separateDepthStencilLayouts =
+                    sds_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
@@ -21601,7 +21535,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
-                f->shaderTerminateInvocation = VK_TRUE;
+                f->shaderTerminateInvocation =
+                    terminate_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
@@ -21629,7 +21564,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
-                f->shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+                f->shaderZeroInitializeWorkgroupMemory =
+                    zero_init_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_FEATURES: {
@@ -21650,7 +21586,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceMaintenance4Features*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
-                f->maintenance4 = VK_TRUE;
+                f->maintenance4 = m4_hidden ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXEL_BUFFER_ALIGNMENT_FEATURES_EXT: {
@@ -21665,7 +21601,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
                 // S6.4: out-of-range storage-image accesses are guarded on
                 // both backends, matching VkPhysicalDeviceVulkan13Features.
-                f->robustImageAccess = VK_TRUE;
+                f->robustImageAccess =
+                    core13_unavailable ? VK_FALSE : VK_TRUE;
                 break;
             }
             default:
@@ -22168,12 +22105,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
         *pCount = 1;
         return;
     }
-    if (*pCount < 1) {
-        // No entry fits: nothing is written and the output count stays 0.
-        return;
-    }
-    pProps[0].queueFamilyProperties = g_physical.queue_family;
-    *pCount = 1;
+    const uint32_t n = *pCount < 1 ? 0u : 1u;
+    if (n == 1) pProps[0].queueFamilyProperties = g_physical.queue_family;
+    *pCount = n;
     (void)physicalDevice;
 }
 
@@ -22687,16 +22621,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
     return VK_SUCCESS;
 }
 
-extern "C" VKAPI_ATTR void VKAPI_CALL
-vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR(
-    VkPhysicalDevice physicalDevice,
-    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* pFeatures) {
-    (void)physicalDevice;
-    if (!pFeatures) return;
-    pFeatures->cooperativeMatrix = VK_TRUE;
-    pFeatures->cooperativeMatrixRobustBufferAccess = VK_TRUE;
-}
-
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
     VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
@@ -22740,8 +22664,10 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
     (void)physicalDevice;
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t count =
-        sizeof(kDeviceExtensions) / sizeof(kDeviceExtensions[0]);
+    const uint32_t api = effective_api_version();
+    const auto extensions =
+        aurora_icd::advertised_device_extensions(api ? api : kApiVersion);
+    const uint32_t count = static_cast<uint32_t>(extensions.size());
     if (!pProperties) {
         *pPropertyCount = count;
         return VK_SUCCESS;
@@ -22751,8 +22677,8 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
         std::memset(&pProperties[i], 0, sizeof pProperties[i]);
         std::snprintf(pProperties[i].extensionName,
                       sizeof pProperties[i].extensionName, "%s",
-                      kDeviceExtensions[i].name);
-        pProperties[i].specVersion = kDeviceExtensions[i].spec_version;
+                      extensions[i]->name);
+        pProperties[i].specVersion = extensions[i]->spec_version;
     }
     *pPropertyCount = n;
     return n < count ? VK_INCOMPLETE : VK_SUCCESS;
@@ -22805,6 +22731,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     }
     bool ycbcr_ext_enabled = false;
     bool host_query_reset_ext_enabled = false;
+    std::set<std::string> enabled_ext_names;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -22812,6 +22739,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                       name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        enabled_ext_names.insert(name);
         if (std::strcmp(name, "VK_KHR_sampler_mirror_clamp_to_edge") == 0)
             mirror_clamp_ext_enabled = true;
         if (std::strcmp(name, "VK_KHR_external_memory") == 0)
@@ -22837,6 +22765,20 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "instance requires the VK_KHR_device_group_creation "
                   "instance extension");
         return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
+    // Spec section 55.6: enabling a device extension requires every extension
+    // or core version it depends on to be enabled/supported at device-create
+    // time.  Validate all requested extensions before inspecting their
+    // individual fields so the result is order-independent.
+    for (const std::string& ext : enabled_ext_names) {
+        std::string missing;
+        if (!aurora_icd::extension_dependencies_satisfied(
+                ext.c_str(), instance_api_version,
+                phys_dev->instance_extensions, enabled_ext_names, &missing)) {
+            ICD_ERROR("vkCreateDevice: device extension '%s' requires '%s'",
+                      ext.c_str(), missing.c_str());
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (external_memory_ext_enabled &&
         !phys_dev->external_memory_capabilities) {
@@ -23094,6 +23036,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool multiview_requested = false;
     bool protected_memory_requested = false;
     bool device_group_info_seen = false;
+    auto feature_gating_ok = [&](bool requested, const char* extension,
+                                 uint32_t core_version, const char* name) {
+        if (!requested) return true;
+        if (instance_api_version >= core_version) return true;
+        if (extension && enabled_ext_names.count(extension)) return true;
+        ICD_ERROR("vkCreateDevice: feature %s requires Vulkan %u.%u or the "
+                  "enabled %s extension", name,
+                  VK_API_VERSION_MAJOR(core_version),
+                  VK_API_VERSION_MINOR(core_version),
+                  extension ? extension : "(none)");
+        return false;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -23383,38 +23337,36 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceShaderFloat16Int8Features*>(s);
+                if (!feature_gating_ok(
+                        f->shaderFloat16 || f->shaderInt8,
+                        "VK_KHR_shader_float16_int8", VK_API_VERSION_1_2,
+                        "shaderFloat16/shaderInt8"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderFloat16) shader_float16_requested = true;
-                if (f->shaderFloat16 || f->shaderInt8) {
-                    // Both are advertised and lowered; nothing to reject.
-                }
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES:
-                // shaderSubgroupExtendedTypes (bounded 8/16-bit subgroup
-                // result types) is implemented; 64-bit/clustered ops remain
-                // compile-time rejections.
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures*>(
+                    s);
+                if (!feature_gating_ok(
+                        f->shaderSubgroupExtendedTypes,
+                        "VK_KHR_shader_subgroup_extended_types",
+                        VK_API_VERSION_1_2, "shaderSubgroupExtendedTypes"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDevice16BitStorageFeatures*>(s);
-                const uint32_t api_version =
-                    reinterpret_cast<const VkPhysicalDevice_T*>(
-                        physicalDevice)->instance_api_version;
-                bool ext_enabled = false;
-                for (uint32_t i = 0;
-                     i < pCreateInfo->enabledExtensionCount; ++i)
-                    if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
-                                    "VK_KHR_16bit_storage") == 0)
-                        ext_enabled = true;
-                if (api_version < VK_API_VERSION_1_1 && !ext_enabled &&
-                    (f->storageBuffer16BitAccess ||
-                     f->uniformAndStorageBuffer16BitAccess ||
-                     f->storagePushConstant16 || f->storageInputOutput16)) {
-                    ICD_ERROR("vkCreateDevice: VkPhysicalDevice16BitStorage"
-                              "Features requires Vulkan 1.1 or the "
-                              "VK_KHR_16bit_storage extension to be enabled");
+                if (!feature_gating_ok(
+                        f->storageBuffer16BitAccess ||
+                            f->uniformAndStorageBuffer16BitAccess ||
+                            f->storagePushConstant16 ||
+                            f->storageInputOutput16,
+                        "VK_KHR_16bit_storage", VK_API_VERSION_1_1,
+                        "16-bit storage"))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
                 if (f->storageBuffer16BitAccess)
                     storage_buffer_16bit_access_requested = true;
                 if (f->uniformAndStorageBuffer16BitAccess)
@@ -23425,27 +23377,56 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     storage_input_output_16_requested = true;
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
-                // storagePushConstant8 is advertised and implemented; there
-                // are no other flags in this feature struct.
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevice8BitStorageFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->storageBuffer8BitAccess ||
+                            f->uniformAndStorageBuffer8BitAccess ||
+                            f->storagePushConstant8,
+                        "VK_KHR_8bit_storage", VK_API_VERSION_1_2,
+                        "8-bit storage"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
-                // Exactly one supported flag; any true value is the
-                // advertised dynamicRendering feature.
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDynamicRenderingFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->dynamicRendering != VK_FALSE, nullptr,
+                        VK_API_VERSION_1_3, "dynamicRendering"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
-                // Exactly one supported flag in this struct; any non-zero
-                // value is the advertised feature.
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderIntegerDotProductFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->shaderIntegerDotProduct != VK_FALSE,
+                        "VK_KHR_shader_integer_dot_product",
+                        VK_API_VERSION_1_3, "shaderIntegerDotProduct"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceSynchronization2Features*>(s);
+                if (!feature_gating_ok(
+                        f->synchronization2 != VK_FALSE,
+                        "VK_KHR_synchronization2", VK_API_VERSION_1_3,
+                        "synchronization2"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->synchronization2) sync2_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->timelineSemaphore != VK_FALSE,
+                        "VK_KHR_timeline_semaphore", VK_API_VERSION_1_2,
+                        "timelineSemaphore"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 timeline_feature_specified = true;
                 if (f->timelineSemaphore) timeline_enabled = true;
                 break;
@@ -23515,7 +23496,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const size_t n = sizeof(*f) -
                                  offsetof(VkPhysicalDeviceDescriptorIndexingFeatures,
                                           shaderInputAttachmentArrayDynamicIndexing);
-                for (size_t i = 0; i < n / 4; ++i)
+                bool any_requested = false;
+                for (size_t i = 0; i < n / 4; ++i) {
                     if (want[i] && !ok[i]) {
                         ICD_ERROR("vkCreateDevice: a descriptor-indexing "
                                   "feature in the chain is not supported "
@@ -23525,6 +23507,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                   "count)");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
+                    if (want[i]) any_requested = true;
+                }
+                if (!feature_gating_ok(any_requested,
+                                       "VK_EXT_descriptor_indexing",
+                                       VK_API_VERSION_1_2,
+                                       "descriptor indexing"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderStorageBufferArrayNonUniformIndexing)
                     di_shader_storage_buffer_nonuniform = true;
                 if (f->shaderStorageImageArrayNonUniformIndexing)
@@ -23560,7 +23549,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                               "replay and multi-device are not implemented");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (f->bufferDeviceAddress) bda_requested = true;
+                if (f->bufferDeviceAddress) {
+                    if (!feature_gating_ok(
+                            true, "VK_KHR_buffer_device_address",
+                            VK_API_VERSION_1_2, "bufferDeviceAddress"))
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    bda_requested = true;
+                }
                 break;
             }
             case VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO:
@@ -23592,23 +23587,40 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES:
-                // The bounded 2D nearest ASTC HDR RGBA16F subset is
-                // implemented on both backends; the feature bit is supported.
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceTextureCompressionASTCHDRFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->textureCompressionASTC_HDR != VK_FALSE,
+                        "VK_EXT_texture_compression_astc_hdr",
+                        VK_API_VERSION_1_3,
+                        "textureCompressionASTC_HDR"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceMultiviewFeatures*>(s);
-                if (f->multiview) multiview_requested = true;
                 if (f->multiviewGeometryShader ||
                     f->multiviewTessellationShader) {
                     ICD_ERROR("vkCreateDevice: multiview geometry/tessellation "
                               "shaders are not supported");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (!feature_gating_ok(
+                        f->multiview != VK_FALSE, "VK_KHR_multiview",
+                        VK_API_VERSION_1_1, "multiview"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                if (f->multiview) multiview_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceVariablePointersFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->variablePointers ||
+                            f->variablePointersStorageBuffer,
+                        "VK_KHR_variable_pointers", VK_API_VERSION_1_1,
+                        "variablePointers"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->variablePointers && !f->variablePointersStorageBuffer) {
                     ICD_ERROR("vkCreateDevice: variablePointers requires "
                               "variablePointersStorageBuffer to also be "
@@ -23625,6 +23637,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceProtectedMemoryFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->protectedMemory != VK_FALSE, nullptr,
+                        VK_API_VERSION_1_1, "protectedMemory"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->protectedMemory) protected_memory_requested = true;
                 break;
             }
@@ -23653,6 +23669,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                               "boolean value");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (!feature_gating_ok(
+                        f->shaderDrawParameters != VK_FALSE,
+                        "VK_KHR_shader_draw_parameters", VK_API_VERSION_1_1,
+                        "shaderDrawParameters"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderDrawParameters)
                     shader_draw_parameters_requested = true;
                 break;
@@ -23696,6 +23717,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceScalarBlockLayoutFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->scalarBlockLayout != VK_FALSE,
+                        "VK_EXT_scalar_block_layout", VK_API_VERSION_1_2,
+                        "scalarBlockLayout"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->scalarBlockLayout)
                     scalar_block_layout_enabled = true;
                 break;
@@ -23731,40 +23757,74 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceUniformBufferStandardLayoutFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->uniformBufferStandardLayout != VK_FALSE,
+                        "VK_KHR_uniform_buffer_standard_layout",
+                        VK_API_VERSION_1_2, "uniformBufferStandardLayout"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->uniformBufferStandardLayout)
                     uniform_buffer_standard_layout_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->separateDepthStencilLayouts != VK_FALSE,
+                        "VK_KHR_separate_depth_stencil_layouts",
+                        VK_API_VERSION_1_2, "separateDepthStencilLayouts"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->separateDepthStencilLayouts)
                     separate_ds_layouts_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceHostQueryResetFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->hostQueryReset != VK_FALSE,
+                        "VK_EXT_host_query_reset", VK_API_VERSION_1_2,
+                        "hostQueryReset"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->hostQueryReset) host_query_reset_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderTerminateInvocationFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->shaderTerminateInvocation != VK_FALSE,
+                        "VK_KHR_shader_terminate_invocation",
+                        VK_API_VERSION_1_3, "shaderTerminateInvocation"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderTerminateInvocation)
                     shader_terminate_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->shaderDemoteToHelperInvocation != VK_FALSE,
+                        "VK_EXT_shader_demote_to_helper_invocation",
+                        VK_API_VERSION_1_3, "shaderDemoteToHelperInvocation"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderDemoteToHelperInvocation)
                     shader_demote_enabled = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDevicePrivateDataFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->privateData != VK_FALSE, "VK_EXT_private_data",
+                        VK_API_VERSION_1_3, "privateData"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->privateData) private_data_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDevicePipelineCreationCacheControlFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->pipelineCreationCacheControl != VK_FALSE,
+                        "VK_EXT_pipeline_creation_cache_control",
+                        VK_API_VERSION_1_3, "pipelineCreationCacheControl"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->pipelineCreationCacheControl)
                     pipeline_cache_control_requested = true;
                 break;
@@ -23782,6 +23842,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->shaderZeroInitializeWorkgroupMemory != VK_FALSE,
+                        "VK_KHR_zero_initialize_workgroup_memory",
+                        VK_API_VERSION_1_3,
+                        "shaderZeroInitializeWorkgroupMemory"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->shaderZeroInitializeWorkgroupMemory)
                     shader_zero_initialize_enabled = true;
                 break;
@@ -23809,6 +23875,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                               "Bind requires inlineUniformBlock");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                if (!feature_gating_ok(
+                        f->inlineUniformBlock ||
+                            f->descriptorBindingInlineUniformBlockUpdateAfterBind,
+                        "VK_EXT_inline_uniform_block", VK_API_VERSION_1_3,
+                        "inlineUniformBlock"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->inlineUniformBlock)
                     inline_uniform_block_requested = true;
                 if (f->descriptorBindingInlineUniformBlockUpdateAfterBind)
@@ -23817,6 +23889,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceMaintenance4Features*>(s);
+                if (!feature_gating_ok(
+                        f->maintenance4 != VK_FALSE, "VK_KHR_maintenance4",
+                        VK_API_VERSION_1_3, "maintenance4"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->maintenance4) maintenance4_requested = true;
                 break;
             }
@@ -23831,6 +23907,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceImageRobustnessFeatures*>(s);
+                if (!feature_gating_ok(
+                        f->robustImageAccess != VK_FALSE,
+                        "VK_EXT_image_robustness", VK_API_VERSION_1_3,
+                        "robustImageAccess"))
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
                 if (f->robustImageAccess)
                     robust_image_access_requested = true;
                 break;
@@ -24461,7 +24542,9 @@ vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vkGetDeviceProcAddr(VkDevice device, const char* pName) {
     const bool valid = valid_device(device);
-    PFN_vkVoidFunction fn = valid ? lookup_device(pName) : nullptr;
+    PFN_vkVoidFunction fn =
+        valid ? lookup_device(reinterpret_cast<VkDevice_T*>(device), pName)
+              : nullptr;
     if (fn && valid && pName &&
         (std::strcmp(pName, "vkCmdPushDescriptorSetKHR") == 0 ||
          std::strcmp(pName, "vkCmdPushDescriptorSetWithTemplateKHR") == 0)) {
@@ -26747,9 +26830,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       array_layers);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-    } else if (array_layers == 0 || array_layers > 64) {
-        ICD_ERROR("vkCreateImage: arrayLayers %u is outside 1..64",
-                  array_layers);
+    } else if (array_layers == 0 || array_layers > kMaxImageArrayLayers) {
+        ICD_ERROR("vkCreateImage: arrayLayers %u is outside 1..%u",
+                  array_layers, kMaxImageArrayLayers);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t max_mips = max_mip_levels_for(
@@ -26932,7 +27015,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         // UINT/SINT/SFLOAT, RGBA16F/UINT/SINT and R8/R16/RG16 UINT/SINT/
         // SFLOAT).  2D storage images stay single-layer; 1D storage images
         // map naturally to height-1 (or layer-count) descriptors and admit
-        // 1..64 layers with 1D/1D_ARRAY views.
+        // 1..maxImageArrayLayers layers with 1D/1D_ARRAY views.
         bool storage_format_ok = is_storage_image_format(pCreateInfo->format);
         VkFormat storage_view_format = pCreateInfo->format;
         if (extended_usage) {
@@ -26948,8 +27031,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             }
         }
         const bool storage_layers_ok =
-            one_d_image ? array_layers >= 1 && array_layers <= 64
-                        : array_layers == 1;
+            one_d_image
+                ? array_layers >= 1 && array_layers <= kMaxImageArrayLayers
+                : array_layers == 1;
         // Block-texel views expose a compressed image through an uncompressed
         // view format; each uncompressed view selects one mip level and one
         // array layer (maintenance6 multi-layer block views are not
@@ -26966,8 +27050,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       "image over the bounded storage format matrix "
                       "(RGBA8_UNORM/UINT/SINT, R32_UINT/SINT/SFLOAT, "
                       "RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT); 2D "
-                      "images are single-layer, 1D images allow 1..64 layers "
+                      "images are single-layer, 1D images allow 1..%u layers "
                       "(format %d, %u mips, layers %u, 4x=%d, 1D=%d)",
+                      kMaxImageArrayLayers,
                       static_cast<int>(pCreateInfo->format),
                       pCreateInfo->mipLevels, array_layers,
                       multisampled ? 1 : 0, one_d_image ? 1 : 0);
@@ -29389,10 +29474,11 @@ static VkResult validate_imageless_attachment_infos(
             }
         } else {
             if (info.layer_count < e.min_layers ||
-                info.layer_count > 64) {
+                info.layer_count > kMaxImageArrayLayers) {
                 ICD_ERROR("%s: multiview %s attachment %u image info "
-                          "layerCount %u is outside %u..64", what, e.role,
-                          e.index, info.layer_count, e.min_layers);
+                          "layerCount %u is outside %u..%u", what, e.role,
+                          e.index, info.layer_count, e.min_layers,
+                          kMaxImageArrayLayers);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -34254,7 +34340,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             if (!vertex_state_ok) break;
         }
         if (!vertex_state_ok) continue;
-        if (vis.vertexBindingDescriptionCount > 4 ||
+        if (vis.vertexBindingDescriptionCount > kMaxVertexInputBindings ||
             vis.vertexAttributeDescriptionCount > 16 ||
             (vis.vertexBindingDescriptionCount &&
              !vis.pVertexBindingDescriptions) ||
@@ -42090,6 +42176,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
         ICD_ERROR("vkCmdBindVertexBuffers: null buffer or offset array");
         return;
     }
+    if (bindingCount > 0 &&
+        (firstBinding >= kMaxVertexInputBindings ||
+         bindingCount > kMaxVertexInputBindings - firstBinding)) {
+        ICD_ERROR("vkCmdBindVertexBuffers: bindings %u..%u exceed the %u "
+                  "maxVertexInputBindings slots", firstBinding,
+                  firstBinding + bindingCount, kMaxVertexInputBindings);
+        return;
+    }
     for (uint32_t i = 0; i < bindingCount; ++i) {
         VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pBuffers[i]);
         if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
@@ -42948,15 +43042,16 @@ vkCmdBindVertexBuffers2(VkCommandBuffer commandBuffer, uint32_t firstBinding,
                   "(robust vertex fetch is outside the subset)");
         return;
     }
-    if (bindingCount > 0 && firstBinding >= 4) {
+    if (bindingCount > 0 && firstBinding >= kMaxVertexInputBindings) {
         ICD_ERROR("vkCmdBindVertexBuffers2: firstBinding %u is outside the "
-                  "0..3 maxVertexInputBindings range", firstBinding);
+                  "0..%u maxVertexInputBindings range", firstBinding,
+                  kMaxVertexInputBindings - 1);
         return;
     }
-    if (bindingCount > 4 - firstBinding) {
-        ICD_ERROR("vkCmdBindVertexBuffers2: bindings %u..%u exceed the 4 "
+    if (bindingCount > kMaxVertexInputBindings - firstBinding) {
+        ICD_ERROR("vkCmdBindVertexBuffers2: bindings %u..%u exceed the %u "
                   "maxVertexInputBindings slots", firstBinding,
-                  firstBinding + bindingCount);
+                  firstBinding + bindingCount, kMaxVertexInputBindings);
         return;
     }
     if (bindingCount == 0) return;
@@ -45145,6 +45240,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(
     }
     free_obj(q);
 }
+
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
@@ -48158,15 +48254,67 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDescriptorSetLayoutSupportKHR(
     vkGetDescriptorSetLayoutSupport(device, pCreateInfo, pSupport);
 }
 
+
+// Vulkan 1.3 promoted-extension aliases for maintenance4 and private data.
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceBufferMemoryRequirementsKHR(
+    VkDevice device, const VkDeviceBufferMemoryRequirements* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    vkGetDeviceBufferMemoryRequirements(device, pInfo, pMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceImageMemoryRequirementsKHR(
+    VkDevice device, const VkDeviceImageMemoryRequirements* pInfo,
+    VkMemoryRequirements2* pMemoryRequirements) {
+    vkGetDeviceImageMemoryRequirements(device, pInfo, pMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetDeviceImageSparseMemoryRequirementsKHR(
+    VkDevice device, const VkDeviceImageMemoryRequirements* pInfo,
+    uint32_t* pSparseMemoryRequirementCount,
+    VkSparseImageMemoryRequirements2* pSparseMemoryRequirements) {
+    vkGetDeviceImageSparseMemoryRequirements(
+        device, pInfo, pSparseMemoryRequirementCount,
+        pSparseMemoryRequirements);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlotEXT(
+    VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
+    VkPrivateDataSlot* pPrivateDataSlot) {
+    return vkCreatePrivateDataSlot(device, pCreateInfo, pAllocator,
+                                   pPrivateDataSlot);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPrivateDataSlotEXT(
+    VkDevice device, VkPrivateDataSlot privateDataSlot,
+    const VkAllocationCallbacks* pAllocator) {
+    vkDestroyPrivateDataSlot(device, privateDataSlot, pAllocator);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetPrivateDataEXT(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t data) {
+    return vkSetPrivateData(device, objectType, objectHandle, privateDataSlot,
+                            data);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateDataEXT(
+    VkDevice device, VkObjectType objectType, uint64_t objectHandle,
+    VkPrivateDataSlot privateDataSlot, uint64_t* pData) {
+    vkGetPrivateData(device, objectType, objectHandle, privateDataSlot, pData);
+}
+
 // ---------------------------------------------------------------------------
 // Public instance proc addr and the test hook
 // ---------------------------------------------------------------------------
 
 extern "C" VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
 vkGetInstanceProcAddr(VkInstance instance, const char* pName) {
-    if (!instance) return lookup_global(pName);
+    if (!instance) return lookup_global_null(pName, effective_api_version());
     if (!valid_instance(instance)) return nullptr;
-    return lookup_instance(pName);
+    return lookup_instance_with(reinterpret_cast<VkInstance_T*>(instance),
+                                pName);
 }
 
 extern "C" VKAPI_ATTR int aurora_icd_live_objects(void) {

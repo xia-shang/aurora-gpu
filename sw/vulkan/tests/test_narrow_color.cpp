@@ -576,7 +576,7 @@ bool test_contract(Ctx& c) {
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
             EXPECT(qr == VK_SUCCESS && ifp.maxExtent.width == 4096 &&
                        ifp.maxExtent.height == 4096 && ifp.maxMipLevels == 13 &&
-                       ifp.maxArrayLayers == 64 &&
+                       ifp.maxArrayLayers == 256 &&
                        ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
                    "R8/R8G8 colour query is 2D 1x mip/array capable");
         }
@@ -590,7 +590,7 @@ bool test_contract(Ctx& c) {
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    0, &ifp) == VK_SUCCESS &&
-                   ifp.maxMipLevels == 13 && ifp.maxArrayLayers == 64 &&
+                   ifp.maxMipLevels == 13 && ifp.maxArrayLayers == 256 &&
                    ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
                "R8 sampled/transfer query contract preserved");
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(

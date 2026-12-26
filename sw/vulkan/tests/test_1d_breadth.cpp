@@ -3,7 +3,7 @@
 // Positive coverage (host RefBackend and RTL SimBackend differential):
 //   * 1D storage image creation/query matrix for the bounded storage format
 //     subset (RGBA8 UNORM/UINT/SINT, R32 UINT/SINT/SFLOAT, RGBA16F/UINT/SINT,
-//     R8/R16/RG16 UINT/SINT/SFLOAT), 1..64 layers, layout/row-pitch/layer
+//     R8/R16/RG16 UINT/SINT/SFLOAT), 1..256 layers, layout/row-pitch/layer
 //     stride and 1D/1D_ARRAY view/descriptor validation;
 //   * scalar image1D coordinates and scalar imageSize, ivec2 image1DArray
 //     coordinates and ivec2 imageSize, out-of-range read-zero/write-discard,
@@ -599,9 +599,9 @@ bool test_query_create_layout(Ctx& ctx, std::vector<uint8_t>& dump) {
             storage_usage, 0, &ifp);
         EXPECT(r == VK_SUCCESS && ifp.maxExtent.width == 4096 &&
                    ifp.maxExtent.height == 1 && ifp.maxExtent.depth == 1 &&
-                   ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64 &&
+                   ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256 &&
                    ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-               "1D storage format query succeeds with one mip / 64 layers");
+               "1D storage format query succeeds with one mip / 256 layers");
         if (r != VK_SUCCESS) ok = false;
         Image img{};
         const VkResult cr = create_image_raw(
@@ -631,7 +631,7 @@ bool test_query_create_layout(Ctx& ctx, std::vector<uint8_t>& dump) {
     }
     if (ok)
         std::printf("ok   1D storage query/create/layout: %zu formats, "
-                    "1 mip, 64 layers, 1x\n",
+                    "1 mip, 256 layers, 1x\n",
                     sizeof(storage_formats) / sizeof(storage_formats[0]));
 
     // 1D array storage: 4 layers, width 8, R32_UINT; row/array pitch and
@@ -773,9 +773,9 @@ bool test_query_create_layout(Ctx& ctx, std::vector<uint8_t>& dump) {
     ok = ok && query_bad("1D storage 4x MSAA", VK_FORMAT_R32_UINT,
                          VK_IMAGE_TYPE_1D, storage_usage,
                          0, 16, 1, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, false);
-    ok = ok && query_bad("1D storage arrayLayers=65", VK_FORMAT_R32_UINT,
+    ok = ok && query_bad("1D storage arrayLayers=257", VK_FORMAT_R32_UINT,
                          VK_IMAGE_TYPE_1D, storage_usage, 0, 16, 1, 1, 1,
-                         65, VK_SAMPLE_COUNT_1_BIT, false);
+                         257, VK_SAMPLE_COUNT_1_BIT, false);
     ok = ok && query_bad("2D storage arrayLayers=2", VK_FORMAT_R32_UINT,
                          VK_IMAGE_TYPE_2D,
                          VK_IMAGE_USAGE_STORAGE_BIT |

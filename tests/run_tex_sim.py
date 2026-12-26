@@ -128,7 +128,7 @@ def put_desc(image: bytearray, bank: bytearray, *, filt: int, wu: int, wv: int,
              flags: int = 0, base: int = TEX_ADDR, layer_count: int = 0,
              desc_image: int = DESC_IMAGE, desc_bank: int = DESC_BANK) -> None:
     # Low 16 bits of MIP_COUNT hold the mip count; high 16 bits hold the
-    # additive array layer count (1..64 when flag bit 7 is set).
+    # additive array layer count (1..256 when flag bit 7 is set).
     mip_word = (mip_count & 0xFFFF) | ((layer_count & 0xFFFF) << 16)
     d = bytearray(48)
     struct.pack_into("<QIIIIIIIIII", d, 0, base, width, height, pitch, filt,
@@ -2028,7 +2028,7 @@ def main() -> int:
                      flags=1 << 7)
     bad_desc_cases = [
         ("array layer count 0 faults code 1", dict(layer_count=0)),
-        ("array layer count 65 faults code 1", dict(layer_count=65)),
+        ("array layer count 257 faults code 1", dict(layer_count=257)),
         ("non-array descriptor with layer count faults code 1",
          dict(layer_count=2, flags=0)),
     ]

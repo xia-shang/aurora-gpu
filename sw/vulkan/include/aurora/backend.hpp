@@ -288,7 +288,7 @@ constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_ADDRESS_V = 0x1c;    // u32 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 // u32: low 16 bits = mip count (0/1 = one level, <=13); high 16 bits =
-// array layer count (1..64 when TEXTURE_FLAG_ARRAYED is set, else 0).  Older
+// array layer count (1..256 when TEXTURE_FLAG_ARRAYED is set, else 0).  Older
 // 2D descriptors write 0 here and keep the unchanged non-arrayed contract.
 constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;
 constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
@@ -418,7 +418,7 @@ constexpr uint32_t TEXTURE_REDUCTION_MAX = 2;
 // Bit 7: arrayed descriptor coordinate.  For a 2D descriptor this is a 2D
 // array sampler with a per-lane layer coordinate in ra+7; for a cube
 // descriptor (bit 27) it selects cube-array mode with a per-lane cube index in
-// ra+7.  The high 16 bits of TEXTURE_MIP_COUNT carry the layer count (1..64
+// ra+7.  The high 16 bits of TEXTURE_MIP_COUNT carry the layer count (1..256
 // for 2D arrays, 6..60 faces in multiples of 6 for cubes); each layer holds a
 // complete mip ladder at base + layer * layerStride, where layerStride is
 // mipStride*mipCount for a strided ladder or the packed total of all levels
@@ -428,7 +428,7 @@ constexpr uint32_t TEXTURE_REDUCTION_MAX = 2;
 // undefined/robust case).
 constexpr uint32_t TEXTURE_FLAG_ARRAYED = 1u << 7;
 constexpr uint32_t TEXTURE_LAYER_SHIFT = 16;
-constexpr uint32_t TEXTURE_MAX_LAYERS = 64;
+constexpr uint32_t TEXTURE_MAX_LAYERS = 256;
 // Bit 27: cube descriptor (G6.6k).  The image has six face layers ordered
 // +X, -X, +Y, -Y, +Z, -Z (Vulkan cube view order); a single cube view carries
 // layer count 6 with bit 7 clear, and a cube-array view carries 6*N layers

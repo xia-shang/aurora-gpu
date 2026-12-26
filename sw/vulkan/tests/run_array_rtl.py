@@ -37,7 +37,7 @@ MARKERS = (
     "array layer bands distinct",
     "cube flag with 5 layers rejected loudly",
     "3D image type compressed rejected loudly",
-    "arrayLayers 65 rejected loudly",
+    "arrayLayers 257 rejected loudly",
     "2D_ARRAY view layerCount overrun rejected loudly",
     "sampler2DArray with 2D view rejected",
     "sampler2D with 2D_ARRAY view rejected",

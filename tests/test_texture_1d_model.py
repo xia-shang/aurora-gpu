@@ -5,14 +5,14 @@ an executable specification for the bounded 1D slice:
 
 * 1D images are linear (width 1..4096, height=1, depth=1), 1x, uncompressed
   RGBA8 UNORM/SRGB/UINT/SINT (+ BGRA8 UNORM) or R8/R16/D16/D32 shadow formats,
-  with 1..64 layers, up to 13 mips and SAMPLED/TRANSFER usage (plus a
+  with 1..256 layers, up to 13 mips and SAMPLED/TRANSFER usage (plus a
   single-layer RGBA8 colour-attachment role).
 * The bounded storage-image format matrix (RGBA8 UNORM/UINT/SINT, BGRA8
   UNORM, R32 UINT/SINT/SFLOAT, RGBA16F/UINT/SINT and R8/R16/RG16
   UINT/SINT/SFLOAT) is also valid as 1D/1D_ARRAY storage images with
-  STORAGE|TRANSFER usage, one mip and 1..64 layers; mixing STORAGE with
+  STORAGE|TRANSFER usage, one mip and 1..256 layers; mixing STORAGE with
   SAMPLED/colour-attachment usage, storage-only formats without STORAGE,
-  MSAA, mips, >64 layers, compressed/numeric/depth-attachment formats and
+  MSAA, mips, >256 layers, compressed/numeric/depth-attachment formats and
   create flags are rejected loudly.
 * Layer-major layout: each layer holds a complete packed mip ladder at
   ``layer * layer_size``; level i has width ``max(1, width >> i)``, height 1,
@@ -101,8 +101,8 @@ def validate_1d_image(*, width: int, height: int = 1, depth: int = 1,
             f"{depth})")
     if not 1 <= width <= 4096:
         raise ValueError(f"1D image width {width} is outside 1..4096")
-    if not 1 <= layers <= 64:
-        raise ValueError(f"1D array layers {layers} is outside 1..64")
+    if not 1 <= layers <= 256:
+        raise ValueError(f"1D array layers {layers} is outside 1..256")
     if samples != 1:
         raise ValueError("1D images are 1x only (MSAA rejected)")
     if flags != 0:
@@ -185,8 +185,8 @@ def build_height1_descriptor(*, width: int, format: str, filter: str,
         raise ValueError("1D filter must be NEAREST or LINEAR")
     if wrap_u not in (0, 1, 2, 3):
         raise ValueError("invalid U address mode")
-    if arrayed and not 1 <= layer_count <= 64:
-        raise ValueError("1D_ARRAY descriptor needs 1..64 layers")
+    if arrayed and not 1 <= layer_count <= 256:
+        raise ValueError("1D_ARRAY descriptor needs 1..256 layers")
     if not arrayed and layer_count != 0:
         raise ValueError("non-arrayed 1D descriptor carries no layer count")
     return {
@@ -212,8 +212,8 @@ def build_1d_storage_descriptor(*, width: int, format: str, layers: int,
         raise ValueError(f"format {format} is not a bounded storage format")
     if not 1 <= width <= 4096:
         raise ValueError(f"storage width {width} is outside 1..4096")
-    if not 1 <= layers <= 64:
-        raise ValueError(f"storage layers {layers} is outside 1..64")
+    if not 1 <= layers <= 256:
+        raise ValueError(f"storage layers {layers} is outside 1..256")
     if not 0 <= base_layer < layers:
         raise ValueError("storage view base layer is outside the image")
     if arrayed:
@@ -414,7 +414,7 @@ class Image1DModelTest(unittest.TestCase):
                               usage=("SAMPLED", "TRANSFER_SRC",
                                      "TRANSFER_DST"))
         validate_1d_image(width=4096, format="RGBA8_UNORM", mips=13,
-                          layers=64)
+                          layers=256)
         validate_1d_image(width=8, format="RGBA8_UNORM",
                           usage=("COLOR_ATTACHMENT", "TRANSFER_SRC"))
         validate_1d_image(width=8, format="RGBA8_SRGB",
@@ -455,7 +455,7 @@ class Image1DModelTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_1d_image(width=8, flags=0x10)  # CUBE_COMPATIBLE
         with self.assertRaises(ValueError):
-            validate_1d_image(width=8, layers=65)
+            validate_1d_image(width=8, layers=257)
         with self.assertRaises(ValueError):
             validate_1d_image(width=8, mips=5)
         with self.assertRaises(ValueError):

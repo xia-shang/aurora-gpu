@@ -9,10 +9,15 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 extern "C" int aurora_icd_live_objects(void);
+int run_info_metadata_default();
+int run_info_metadata_profile11();
 
 namespace {
 
@@ -69,8 +74,28 @@ const char* kEnabledExtensions[] = {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "profile11") == 0)
+        return run_info_metadata_profile11();
     EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+    if (run_info_metadata_default() != 0) ++g_failures;
+    {
+        // Exercise the 1.1 enumeration profile in a fresh process so the
+        // lazily initialized physical-device metadata starts clean.
+        const pid_t pid = fork();
+        if (pid == 0) {
+            setenv("AURORA_VK_FORCE_API_VERSION", "1.1", 1);
+            execl(argv[0], argv[0], "profile11", static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        if (pid < 0 || waitpid(pid, &status, 0) != pid ||
+            !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            std::fprintf(stderr,
+                         "FAIL: info metadata 1.1 profile child failed\n");
+            ++g_failures;
+        }
+    }
 
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;

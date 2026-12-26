@@ -2139,10 +2139,10 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                VK_IMAGE_TILING_LINEAR, sampled_usage, 0, &ifp) == VK_SUCCESS &&
                ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 1 &&
                ifp.maxExtent.depth == 1 && ifp.maxMipLevels == 13 &&
-               ifp.maxArrayLayers == 64 &&
+               ifp.maxArrayLayers == 256 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
                ifp.maxResourceSize >= (1ull << 31),
-           "1D format properties advertise 4096x1x1, 13 mips, 64 layers");
+           "1D format properties advertise 4096x1x1, 13 mips, 256 layers");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
@@ -2158,16 +2158,16 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
                &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64 &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256 &&
                ifp.maxExtent.height == 1,
-           "1D storage usage query accepted with one mip and 64 layers");
+           "1D storage usage query accepted with one mip and 256 layers");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR,
                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
                &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
-           "1D storage+SAMPLED usage query accepted with one mip and 64 "
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256,
+           "1D storage+SAMPLED usage query accepted with one mip and 256 "
            "layers");
     if (g_failures == 0)
         std::printf("ok   1D format properties/limits queried\n");
@@ -3437,7 +3437,7 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     ok = ok && expect_image_fail(
                    "1D 2D_ARRAY_COMPATIBLE flag", 8, 1, 1, 1, 1, one,
                    VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, sampled_usage);
-    ok = ok && expect_image_fail("1D arrayLayers 65", 8, 1, 1, 1, 65, one, 0,
+    ok = ok && expect_image_fail("1D arrayLayers 257", 8, 1, 1, 1, 257, one, 0,
                                  sampled_usage);
     ok = ok && expect_image_fail("1D mipLevels 5", 8, 1, 1, 5, 1, one, 0,
                                  sampled_usage);
@@ -8072,8 +8072,8 @@ bool test_array(Ctx& ctx, const char* out_path) {
 
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx.phys, &props);
-    EXPECT(props.limits.maxImageArrayLayers == 64,
-           "maxImageArrayLayers advertises the bounded 64-layer limit");
+    EXPECT(props.limits.maxImageArrayLayers == 256,
+           "maxImageArrayLayers advertises the 256-layer limit");
     VkImageFormatProperties ifp{};
     const VkImageUsageFlags array_usage =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -8082,14 +8082,14 @@ bool test_array(Ctx& ctx, const char* out_path) {
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                VK_IMAGE_TILING_LINEAR, array_usage, 0,
                &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64,
-           "format properties advertise 64 array layers for sampled/transfer");
+               ifp.maxArrayLayers == 256,
+           "format properties advertise 256 array layers for sampled/transfer");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
                &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64,
-           "colour-attachment format properties advertise 64 array layers");
+               ifp.maxArrayLayers == 256,
+           "colour-attachment format properties advertise 256 array layers");
 
     auto pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
                     uint32_t c) -> uint8_t {
@@ -8639,7 +8639,7 @@ bool test_array(Ctx& ctx, const char* out_path) {
                           VK_FORMAT_R8G8B8A8_UNORM);
         expect_image_fail("arrayLayers 0", k2D, 0, VK_SAMPLE_COUNT_1_BIT, 0,
                           base_usage, VK_FORMAT_R8G8B8A8_UNORM);
-        expect_image_fail("arrayLayers 65", k2D, 65, VK_SAMPLE_COUNT_1_BIT, 0,
+        expect_image_fail("arrayLayers 257", k2D, 257, VK_SAMPLE_COUNT_1_BIT, 0,
                           base_usage, VK_FORMAT_R8G8B8A8_UNORM);
         expect_image_fail("multisampled array", k2D, 2,
                           VK_SAMPLE_COUNT_4_BIT, 0, base_usage,
@@ -8806,8 +8806,8 @@ bool test_cube(Ctx& ctx, const char* out_path) {
     vkGetPhysicalDeviceProperties(ctx.phys, &props);
     EXPECT(props.limits.maxImageDimensionCube == 4096,
            "maxImageDimensionCube advertises the 4096 cube limit");
-    EXPECT(props.limits.maxImageArrayLayers == 64,
-           "maxImageArrayLayers remains the bounded 64-layer limit");
+    EXPECT(props.limits.maxImageArrayLayers == 256,
+           "maxImageArrayLayers remains the 256-layer limit");
     VkImageFormatProperties ifp{};
     const VkResult cube_query = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,

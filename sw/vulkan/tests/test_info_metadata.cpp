@@ -1,0 +1,1064 @@
+// Vulkan 1.1 information/metadata/limits/entry-point contract tests.
+//
+// Direct-linked ICD test covering:
+//   * duplicate-free instance/device extension enumeration and 1.1 profile
+//     filtering;
+//   * extension dependency validation at vkCreateInstance/vkCreateDevice,
+//     including promoted-extension dependencies satisfied by core versions;
+//   * vkGetInstanceProcAddr / vkGetPhysicalDeviceProcAddr entry-point gating
+//     for core names, global commands and promoted KHR/EXT aliases;
+//   * spec-minimum physical-device limits and sample-count consistency;
+//   * VkPhysicalDeviceFeatures2 / VkPhysicalDeviceProperties2 consistency
+//     between the aggregate 1.1/1.2/1.3 structures and standalone queries;
+//   * sparse-image-format-properties2 and enumeration count semantics.
+#include <vulkan/vulkan.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", (msg), __FILE__,      \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define EXPECT_RESULT(expr, want, msg)                                      \
+    do {                                                                    \
+        VkResult r_ = (expr);                                               \
+        if (r_ != (want)) {                                                 \
+            std::fprintf(stderr, "FAIL: %s -> %d want %d (%s:%d)\n", #expr, \
+                         static_cast<int>(r_), static_cast<int>(want),      \
+                         __FILE__, __LINE__);                               \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult r_ = (expr);                                               \
+        if (r_ != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(r_), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+bool has_ext(const std::vector<VkExtensionProperties>& exts,
+             const char* name, uint32_t* version = nullptr) {
+    for (const VkExtensionProperties& e : exts) {
+        if (std::strcmp(e.extensionName, name) == 0) {
+            if (version) *version = e.specVersion;
+            return true;
+        }
+    }
+    return false;
+}
+
+std::vector<VkExtensionProperties> enumerate_instance_exts() {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateInstanceExtensionProperties(
+        nullptr, &n, exts.empty() ? nullptr : exts.data()));
+    exts.resize(n);
+    return exts;
+}
+
+std::vector<VkExtensionProperties> enumerate_device_exts(
+    VkPhysicalDevice phys) {
+    uint32_t n = 0;
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n, nullptr));
+    std::vector<VkExtensionProperties> exts(n);
+    VK_CHECK(vkEnumerateDeviceExtensionProperties(
+        phys, nullptr, &n, exts.empty() ? nullptr : exts.data()));
+    exts.resize(n);
+    return exts;
+}
+
+size_t duplicate_extension_count(const std::vector<VkExtensionProperties>& exts) {
+    std::set<std::string> seen;
+    size_t dups = 0;
+    for (const VkExtensionProperties& e : exts)
+        if (!seen.insert(e.extensionName).second) ++dups;
+    return dups;
+}
+
+VkResult create_instance(uint32_t api,
+                         const std::vector<const char*>& exts,
+                         VkInstance* out) {
+    *out = VK_NULL_HANDLE;
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "info_metadata_test";
+    app.applicationVersion = 1;
+    app.pEngineName = "aurora";
+    app.engineVersion = 1;
+    app.apiVersion = api;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    ici.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    ici.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    return vkCreateInstance(&ici, nullptr, out);
+}
+
+VkResult create_device(VkPhysicalDevice phys,
+                       const std::vector<const char*>& exts,
+                       const void* pnext,
+                       VkDevice* out) {
+    *out = VK_NULL_HANDLE;
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.pNext = pnext;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+    dci.ppEnabledExtensionNames = exts.empty() ? nullptr : exts.data();
+    return vkCreateDevice(phys, &dci, nullptr, out);
+}
+
+VkPhysicalDevice get_single_phys(VkInstance inst) {
+    uint32_t n = 1;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkResult r = vkEnumeratePhysicalDevices(inst, &n, &phys);
+    EXPECT(r == VK_SUCCESS && n == 1 && phys != VK_NULL_HANDLE,
+           "one physical device enumerated");
+    return phys;
+}
+
+void test_features_properties2_consistency(VkPhysicalDevice phys,
+                                           bool check_12_13) {
+    // ---- Features2 aggregate vs standalone structures -------------------
+    VkPhysicalDeviceVulkan11Features v11{};
+    v11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    VkPhysicalDevice16BitStorageFeatures s16{};
+    s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceMultiviewFeatures mv{};
+    mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+    VkPhysicalDeviceVariablePointersFeatures vp{};
+    vp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES;
+    VkPhysicalDeviceProtectedMemoryFeatures pm{};
+    pm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+    VkPhysicalDeviceSamplerYcbcrConversionFeatures ycbcr{};
+    ycbcr.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+    VkPhysicalDeviceShaderDrawParametersFeatures sdp{};
+    sdp.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES;
+    VkPhysicalDeviceVulkan12Features v12{};
+    v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+    VkPhysicalDeviceShaderFloat16Int8Features f16{};
+    f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sgext{};
+    sgext.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
+    VkPhysicalDevice8BitStorageFeatures s8{};
+    s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl{};
+    tl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    VkPhysicalDeviceDescriptorIndexingFeatures di{};
+    di.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+    bda.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    VkPhysicalDeviceScalarBlockLayoutFeatures sbl{};
+    sbl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+    VkPhysicalDeviceUniformBufferStandardLayoutFeatures ubsl{};
+    ubsl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFORM_BUFFER_STANDARD_LAYOUT_FEATURES;
+    VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures sd{};
+    sd.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+    VkPhysicalDeviceHostQueryResetFeatures hqr{};
+    hqr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_HOST_QUERY_RESET_FEATURES;
+    VkPhysicalDeviceImagelessFramebufferFeatures ifb{};
+    ifb.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES;
+    VkPhysicalDeviceVulkan13Features v13{};
+    v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+    VkPhysicalDeviceSynchronization2Features sync2{};
+    sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
+    dot.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+    VkPhysicalDeviceDynamicRenderingFeatures dr{};
+    dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+    VkPhysicalDeviceTextureCompressionASTCHDRFeatures astc{};
+    astc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TEXTURE_COMPRESSION_ASTC_HDR_FEATURES;
+    VkPhysicalDeviceImageRobustnessFeatures rob{};
+    rob.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES;
+    VkPhysicalDeviceInlineUniformBlockFeatures iub{};
+    iub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_INLINE_UNIFORM_BLOCK_FEATURES;
+    VkPhysicalDeviceMaintenance4Features m4{};
+    m4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+    VkPhysicalDevicePrivateDataFeatures pd{};
+    pd.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIVATE_DATA_FEATURES;
+    VkPhysicalDevicePipelineCreationCacheControlFeatures pcc{};
+    pcc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_CREATION_CACHE_CONTROL_FEATURES;
+    VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote{};
+    demote.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES;
+    VkPhysicalDeviceShaderTerminateInvocationFeatures term{};
+    term.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_TERMINATE_INVOCATION_FEATURES;
+    VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures zinit{};
+    zinit.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
+
+    v11.pNext = &s16;
+    s16.pNext = &mv;
+    mv.pNext = &vp;
+    vp.pNext = &pm;
+    pm.pNext = &ycbcr;
+    ycbcr.pNext = &sdp;
+    if (check_12_13) {
+        sdp.pNext = &v12;
+        v12.pNext = &f16;
+        f16.pNext = &sgext;
+        sgext.pNext = &s8;
+        s8.pNext = &tl;
+        tl.pNext = &di;
+        di.pNext = &bda;
+        bda.pNext = &sbl;
+        sbl.pNext = &ubsl;
+        ubsl.pNext = &sd;
+        sd.pNext = &hqr;
+        hqr.pNext = &ifb;
+        ifb.pNext = &v13;
+        v13.pNext = &sync2;
+        sync2.pNext = &dot;
+        dot.pNext = &dr;
+        dr.pNext = &astc;
+        astc.pNext = &rob;
+        rob.pNext = &iub;
+        iub.pNext = &m4;
+        m4.pNext = &pd;
+        pd.pNext = &pcc;
+        pcc.pNext = &demote;
+        demote.pNext = &term;
+        term.pNext = &zinit;
+    }
+    VkPhysicalDeviceFeatures2 f2{};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = &v11;
+    vkGetPhysicalDeviceFeatures2(phys, &f2);
+
+    EXPECT(v11.storageBuffer16BitAccess == s16.storageBuffer16BitAccess &&
+               v11.uniformAndStorageBuffer16BitAccess ==
+                   s16.uniformAndStorageBuffer16BitAccess &&
+               v11.storagePushConstant16 == s16.storagePushConstant16 &&
+               v11.storageInputOutput16 == s16.storageInputOutput16,
+           "Vulkan11 16-bit storage features agree with standalone");
+    EXPECT(v11.multiview == mv.multiview &&
+               v11.multiviewGeometryShader == mv.multiviewGeometryShader &&
+               v11.multiviewTessellationShader ==
+                   mv.multiviewTessellationShader,
+           "Vulkan11 multiview features agree with standalone");
+    EXPECT(v11.variablePointers == vp.variablePointers &&
+               v11.variablePointersStorageBuffer ==
+                   vp.variablePointersStorageBuffer,
+           "Vulkan11 variable pointers agree with standalone");
+    EXPECT(v11.protectedMemory == pm.protectedMemory &&
+               v11.samplerYcbcrConversion == ycbcr.samplerYcbcrConversion &&
+               v11.shaderDrawParameters == sdp.shaderDrawParameters,
+           "Vulkan11 protected-memory/YCbCr/draw-parameters features agree");
+
+    if (check_12_13) {
+        EXPECT(v12.timelineSemaphore == tl.timelineSemaphore &&
+                   v12.hostQueryReset == hqr.hostQueryReset &&
+                   v12.shaderFloat16 == f16.shaderFloat16 &&
+                   v12.shaderInt8 == f16.shaderInt8 &&
+                   v12.storageBuffer8BitAccess == s8.storageBuffer8BitAccess &&
+                   v12.uniformAndStorageBuffer8BitAccess ==
+                       s8.uniformAndStorageBuffer8BitAccess &&
+                   v12.storagePushConstant8 == s8.storagePushConstant8 &&
+                   v12.shaderSubgroupExtendedTypes ==
+                       sgext.shaderSubgroupExtendedTypes &&
+                   v12.bufferDeviceAddress == bda.bufferDeviceAddress &&
+                   v12.scalarBlockLayout == sbl.scalarBlockLayout &&
+                   v12.uniformBufferStandardLayout ==
+                       ubsl.uniformBufferStandardLayout &&
+                   v12.separateDepthStencilLayouts ==
+                       sd.separateDepthStencilLayouts &&
+                   v12.imagelessFramebuffer == ifb.imagelessFramebuffer,
+               "Vulkan12 feature fields agree with standalone structures");
+        EXPECT(v12.shaderStorageBufferArrayNonUniformIndexing ==
+                   di.shaderStorageBufferArrayNonUniformIndexing &&
+                   v12.shaderStorageImageArrayNonUniformIndexing ==
+                       di.shaderStorageImageArrayNonUniformIndexing &&
+                   v12.descriptorBindingStorageBufferUpdateAfterBind ==
+                       di.descriptorBindingStorageBufferUpdateAfterBind &&
+                   v12.descriptorBindingSampledImageUpdateAfterBind ==
+                       di.descriptorBindingSampledImageUpdateAfterBind &&
+                   v12.descriptorBindingStorageImageUpdateAfterBind ==
+                       di.descriptorBindingStorageImageUpdateAfterBind &&
+                   v12.descriptorBindingPartiallyBound ==
+                       di.descriptorBindingPartiallyBound &&
+                   v12.descriptorBindingVariableDescriptorCount ==
+                       di.descriptorBindingVariableDescriptorCount &&
+                   v12.runtimeDescriptorArray == di.runtimeDescriptorArray,
+               "Vulkan12 descriptor-indexing fields agree with standalone");
+        EXPECT(v13.synchronization2 == sync2.synchronization2 &&
+                   v13.shaderIntegerDotProduct == dot.shaderIntegerDotProduct &&
+                   v13.dynamicRendering == dr.dynamicRendering &&
+                   v13.textureCompressionASTC_HDR ==
+                       astc.textureCompressionASTC_HDR &&
+                   v13.robustImageAccess == rob.robustImageAccess &&
+                   v13.inlineUniformBlock == iub.inlineUniformBlock &&
+                   v13.descriptorBindingInlineUniformBlockUpdateAfterBind ==
+                       iub.descriptorBindingInlineUniformBlockUpdateAfterBind &&
+                   v13.maintenance4 == m4.maintenance4 &&
+                   v13.privateData == pd.privateData &&
+                   v13.pipelineCreationCacheControl ==
+                       pcc.pipelineCreationCacheControl &&
+                   v13.shaderDemoteToHelperInvocation ==
+                       demote.shaderDemoteToHelperInvocation &&
+                   v13.shaderTerminateInvocation ==
+                       term.shaderTerminateInvocation &&
+                   v13.shaderZeroInitializeWorkgroupMemory ==
+                       zinit.shaderZeroInitializeWorkgroupMemory,
+               "Vulkan13 feature fields agree with standalone structures");
+    }
+
+    // ---- Properties2 aggregate vs standalone structures -----------------
+    VkPhysicalDeviceVulkan11Properties p11{};
+    p11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES;
+    VkPhysicalDeviceSubgroupProperties sub{};
+    sub.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    VkPhysicalDeviceIDProperties id{};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceMaintenance3Properties m3{};
+    m3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES;
+    VkPhysicalDeviceMultiviewProperties mp{};
+    mp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_PROPERTIES;
+    VkPhysicalDevicePointClippingProperties clip{};
+    clip.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_POINT_CLIPPING_PROPERTIES;
+    VkPhysicalDeviceProtectedMemoryProperties pmp{};
+    pmp.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_PROPERTIES;
+    p11.pNext = &sub;
+    sub.pNext = &id;
+    id.pNext = &m3;
+    m3.pNext = &mp;
+    mp.pNext = &clip;
+    clip.pNext = &pmp;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &p11;
+    vkGetPhysicalDeviceProperties2(phys, &props2);
+
+    EXPECT(std::memcmp(p11.deviceUUID, id.deviceUUID, VK_UUID_SIZE) == 0 &&
+               std::memcmp(p11.driverUUID, id.driverUUID, VK_UUID_SIZE) == 0 &&
+               p11.deviceLUIDValid == id.deviceLUIDValid &&
+               p11.subgroupSize == sub.subgroupSize &&
+               p11.subgroupSupportedStages == sub.supportedStages &&
+               p11.subgroupSupportedOperations == sub.supportedOperations &&
+               p11.subgroupQuadOperationsInAllStages ==
+                   sub.quadOperationsInAllStages,
+           "Vulkan11 subgroup/ID properties agree with standalone");
+    EXPECT(p11.pointClippingBehavior == clip.pointClippingBehavior &&
+               p11.maxMultiviewViewCount == mp.maxMultiviewViewCount &&
+               p11.maxMultiviewInstanceIndex == mp.maxMultiviewInstanceIndex &&
+               p11.protectedNoFault == pmp.protectedNoFault &&
+               p11.maxPerSetDescriptors == m3.maxPerSetDescriptors &&
+               p11.maxMemoryAllocationSize == m3.maxMemoryAllocationSize,
+           "Vulkan11 clip/multiview/protected/maintenance3 properties agree");
+
+    // Sparse image properties core and 2 queries agree (count 0: no sparse).
+    VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
+    sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
+    sfi.format = VK_FORMAT_R8G8B8A8_UNORM;
+    sfi.type = VK_IMAGE_TYPE_2D;
+    sfi.samples = VK_SAMPLE_COUNT_1_BIT;
+    sfi.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    sfi.tiling = VK_IMAGE_TILING_OPTIMAL;
+    uint32_t core_sparse = 0xFFFFu, ext_sparse = 0xFFFFu;
+    vkGetPhysicalDeviceSparseImageFormatProperties(
+        phys, sfi.format, sfi.type, sfi.samples, sfi.usage, sfi.tiling,
+        &core_sparse, nullptr);
+    vkGetPhysicalDeviceSparseImageFormatProperties2(phys, &sfi, &ext_sparse,
+                                                    nullptr);
+    EXPECT(core_sparse == 0 && ext_sparse == 0,
+           "sparse image format properties core and 2 counts agree at zero");
+}
+
+void test_default_api13() {
+    // ---- Instance extension enumeration / dependency validation --------
+    VkInstance inst = VK_NULL_HANDLE;
+    VK_CHECK(create_instance(VK_API_VERSION_1_3, {}, &inst));
+    if (!inst) return;
+    const auto iexts = enumerate_instance_exts();
+    EXPECT(!iexts.empty() && duplicate_extension_count(iexts) == 0,
+           "instance extensions are non-empty and duplicate-free");
+    uint32_t props2_ver = 0;
+    EXPECT(has_ext(iexts, "VK_KHR_get_physical_device_properties2",
+                   &props2_ver) &&
+               props2_ver == 2,
+           "instance get_physical_device_properties2 advertised once at v2");
+    EXPECT(has_ext(iexts, "VK_KHR_external_fence_capabilities"),
+           "external fence capabilities advertised");
+    EXPECT(has_ext(iexts, "VK_KHR_external_semaphore_capabilities"),
+           "external semaphore capabilities advertised");
+    EXPECT(has_ext(iexts, "VK_KHR_external_memory_capabilities"),
+           "external memory capabilities advertised");
+    EXPECT(has_ext(iexts, "VK_KHR_device_group_creation"),
+           "device_group_creation advertised");
+
+    const VkPhysicalDevice phys = get_single_phys(inst);
+    const auto dexts = enumerate_device_exts(phys);
+    EXPECT(!dexts.empty() && duplicate_extension_count(dexts) == 0,
+           "device extensions are non-empty and duplicate-free");
+    for (const char* name : {
+             "VK_KHR_shader_float16_int8", "VK_KHR_16bit_storage",
+             "VK_KHR_8bit_storage", "VK_KHR_timeline_semaphore",
+             "VK_KHR_synchronization2", "VK_KHR_copy_commands2",
+             "VK_KHR_maintenance4", "VK_KHR_separate_depth_stencil_layouts",
+             "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
+             "VK_KHR_buffer_device_address",
+             "VK_KHR_cooperative_matrix"})
+        EXPECT(has_ext(dexts, name), name);
+
+    // Proc-addr global table cases for a non-NULL instance.
+    EXPECT(vkGetInstanceProcAddr(inst, "vkCreateInstance") == nullptr,
+           "global vkCreateInstance is null with a non-NULL instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkEnumerateInstanceVersion") ==
+               nullptr,
+           "global vkEnumerateInstanceVersion is null with a non-NULL "
+           "instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkEnumerateInstanceExtensionProperties") ==
+               nullptr,
+           "global instance-extension enumeration is null with an instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkGetInstanceProcAddr") != nullptr,
+           "vkGetInstanceProcAddr resolves with a non-NULL instance");
+    EXPECT(vkGetInstanceProcAddr(nullptr, "vkCreateInstance") != nullptr &&
+               vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion") !=
+                   nullptr &&
+               vkGetInstanceProcAddr(nullptr, "vkGetInstanceProcAddr") !=
+                   nullptr,
+           "global commands resolve with a NULL instance on API 1.3");
+    EXPECT(vkGetInstanceProcAddr(nullptr, "vkGetDeviceProcAddr") == nullptr &&
+               vkGetInstanceProcAddr(nullptr, "vkCreateBuffer") == nullptr,
+           "dispatchable commands do not resolve with a NULL instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2") !=
+               nullptr,
+           "core 1.1 features2 resolves");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceFeatures2KHR") ==
+               nullptr,
+           "KHR features2 alias is null when its instance extension is not "
+           "enabled");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkGetPhysicalDeviceProperties2KHR") ==
+               nullptr,
+           "KHR properties2 alias is null when its instance extension is not "
+           "enabled");
+    EXPECT(vkGetInstanceProcAddr(
+               inst, "vkGetPhysicalDeviceExternalFencePropertiesKHR") ==
+               nullptr,
+           "KHR external fence capability query is null when its extension is "
+           "not enabled");
+    EXPECT(vkGetInstanceProcAddr(
+               inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR") !=
+               nullptr,
+           "available device-extension physical query resolves through the "
+           "instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkCmdPushDescriptorSetKHR") != nullptr,
+           "available device-extension command resolves through the instance");
+    EXPECT(vkGetInstanceProcAddr(inst, "vkSomeName") == nullptr &&
+               vkGetInstanceProcAddr(inst, "vkNonexistingKHR") == nullptr,
+           "unknown entry points resolve to null");
+
+    // ---- Device entry points: core names vs disabled aliases ------------
+    VkDevice dev = VK_NULL_HANDLE;
+    VK_CHECK(create_device(phys, {}, nullptr, &dev));
+    if (dev) {
+        for (const char* name : {
+                 "vkGetDeviceProcAddr", "vkCreateBuffer", "vkBindBufferMemory2",
+                 "vkCmdBindVertexBuffers2", "vkResetQueryPool",
+                 "vkCreatePrivateDataSlot", "vkGetDeviceBufferMemoryRequirements",
+                 "vkCreateRenderPass2", "vkGetSemaphoreCounterValue"})
+            EXPECT(vkGetDeviceProcAddr(dev, name) != nullptr, name);
+        for (const char* name : {
+                 "vkBindBufferMemory2KHR", "vkCreateSamplerYcbcrConversionKHR",
+                 "vkGetSemaphoreCounterValueKHR", "vkResetQueryPoolEXT",
+                 "vkCreatePrivateDataSlotEXT",
+                 "vkGetDeviceBufferMemoryRequirementsKHR",
+                 "vkCmdPushDescriptorSetKHR",
+                 "vkCmdPushDescriptorSetWithTemplateKHR",
+                 "vkTrimCommandPoolKHR"})
+            EXPECT(vkGetDeviceProcAddr(dev, name) == nullptr, name);
+        EXPECT(vkGetDeviceProcAddr(dev, "vkCreateInstance") == nullptr &&
+                   vkGetDeviceProcAddr(dev, "vkGetInstanceProcAddr") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(dev, "vkGetPhysicalDeviceFeatures2") ==
+                       nullptr &&
+                   vkGetDeviceProcAddr(dev, "vkSomeName") == nullptr,
+               "non-device/global/unknown names are null from device proc "
+               "addr");
+        vkDestroyDevice(dev, nullptr);
+    }
+    // Enabling all advertised device extensions satisfies every dependency
+    // and exposes all extension entry points.
+    {
+        std::vector<const char*> all;
+        for (const VkExtensionProperties& e : dexts) all.push_back(e.extensionName);
+        VkDevice all_dev = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, all, nullptr, &all_dev));
+        if (all_dev) {
+            for (const char* name : {
+                     "vkBindBufferMemory2KHR", "vkCreateSamplerYcbcrConversionKHR",
+                     "vkGetSemaphoreCounterValueKHR", "vkResetQueryPoolEXT",
+                     "vkCreatePrivateDataSlotEXT",
+                     "vkGetDeviceBufferMemoryRequirementsKHR",
+                     "vkCmdPushDescriptorSetKHR",
+                     "vkCmdPushDescriptorSetWithTemplateKHR",
+                     "vkTrimCommandPoolKHR", "vkDestroyPrivateDataSlotEXT",
+                     "vkSetPrivateDataEXT", "vkGetPrivateDataEXT",
+                     "vkGetDeviceImageMemoryRequirementsKHR",
+                     "vkGetDeviceImageSparseMemoryRequirementsKHR"})
+                EXPECT(vkGetDeviceProcAddr(all_dev, name) != nullptr, name);
+            vkDestroyDevice(all_dev, nullptr);
+        }
+    }
+    vkDestroyInstance(inst, nullptr);
+
+    // Instance with properties2 extension enabled exposes KHR alias.
+    {
+        VkInstance i = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_3,
+            {"VK_KHR_get_physical_device_properties2",
+             "VK_KHR_external_fence_capabilities"},
+            &i));
+        if (i) {
+            EXPECT(vkGetInstanceProcAddr(i, "vkGetPhysicalDeviceProperties2") !=
+                       nullptr &&
+                       vkGetInstanceProcAddr(
+                           i, "vkGetPhysicalDeviceProperties2KHR") != nullptr,
+                   "properties2 core and enabled KHR alias resolve");
+            EXPECT(vkGetInstanceProcAddr(
+                       i, "vkGetPhysicalDeviceExternalFencePropertiesKHR") !=
+                       nullptr,
+                   "enabled external fence capability alias resolves");
+            vkDestroyInstance(i, nullptr);
+        }
+    }
+
+    // ---- Extension dependency validation --------------------------------
+    {
+        VkInstance bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_instance(
+                          VK_API_VERSION_1_0,
+                          {"VK_KHR_external_memory_capabilities"}, &bad),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "1.0 memory capabilities requires properties2 or 1.1");
+        EXPECT(bad == VK_NULL_HANDLE, "failed instance creation yields null");
+    }
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2",
+             "VK_KHR_external_memory_capabilities"},
+            &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {"VK_KHR_external_memory_fd"},
+                                        nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 external_memory_fd requires external_memory");
+            VkDevice dchain = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10, {"VK_KHR_external_memory", "VK_KHR_external_memory_fd"},
+                nullptr, &dchain));
+            if (dchain) vkDestroyDevice(dchain, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
+    {
+        VkInstance i10 = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_0,
+            {"VK_KHR_get_physical_device_properties2"}, &i10));
+        if (i10) {
+            VkPhysicalDevice p10 = get_single_phys(i10);
+            VkDevice dmiss = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_device(p10, {"VK_KHR_imageless_framebuffer"},
+                                        nullptr, &dmiss),
+                          VK_ERROR_FEATURE_NOT_PRESENT,
+                          "1.0 imageless framebuffer requires maintenance2 and "
+                          "image_format_list");
+            VkDevice dchain = VK_NULL_HANDLE;
+            VK_CHECK(create_device(
+                p10,
+                {"VK_KHR_imageless_framebuffer", "VK_KHR_maintenance2",
+                 "VK_KHR_image_format_list"},
+                nullptr, &dchain));
+            if (dchain) vkDestroyDevice(dchain, nullptr);
+            vkDestroyInstance(i10, nullptr);
+        }
+    }
+
+    // ---- Limits, object-count semantics, Features2/Properties2 ----------
+    VkInstance inst3 = VK_NULL_HANDLE;
+    VK_CHECK(create_instance(VK_API_VERSION_1_3, {}, &inst3));
+    if (inst3) {
+        uint32_t n = 0xFFFFFFFFu;
+        VkPhysicalDevice dummy = VK_NULL_HANDLE;
+        EXPECT(vkEnumeratePhysicalDevices(inst3, &n, nullptr) == VK_SUCCESS &&
+                   n == 1,
+                   "physical device count query reports one device");
+        n = 0;
+        EXPECT_RESULT(vkEnumeratePhysicalDevices(inst3, &n, &dummy),
+                      VK_INCOMPLETE,
+                      "zero-capacity physical device query is incomplete");
+        EXPECT(n == 0, "incomplete physical device query writes count 0");
+        uint32_t gcount = 0;
+        VkPhysicalDeviceGroupProperties gp{};
+        EXPECT_RESULT(vkEnumeratePhysicalDeviceGroups(inst3, &gcount, &gp),
+                      VK_INCOMPLETE,
+                      "zero-capacity physical device group query is "
+                      "incomplete");
+        EXPECT(gcount == 0, "incomplete group query writes count 0");
+        VkPhysicalDevice phys3 = get_single_phys(inst3);
+        if (phys3) {
+            VkQueueFamilyProperties qf{};
+            uint32_t qcount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(phys3, &qcount, &qf);
+            EXPECT(qcount == 0, "zero-capacity queue family query writes 0");
+            VkQueueFamilyProperties2 qf2{};
+            uint32_t qcount2 = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties2(phys3, &qcount2, &qf2);
+            EXPECT(qcount2 == 0,
+                   "zero-capacity queue family properties2 query writes 0");
+            VkPhysicalDeviceProperties p{};
+            vkGetPhysicalDeviceProperties(phys3, &p);
+            const VkPhysicalDeviceLimits& l = p.limits;
+            EXPECT(l.maxImageDimension1D >= 4096 &&
+                       l.maxImageDimension2D >= 4096 &&
+                       l.maxImageDimension3D >= 256 &&
+                       l.maxImageDimensionCube >= 4096 &&
+                       l.maxImageArrayLayers >= 256 &&
+                       l.maxImageArrayLayers == 256,
+                   "image dimension/array-layer minimums advertised");
+            EXPECT(l.maxTexelBufferElements >= 65536 &&
+                       l.maxUniformBufferRange >= 16384 &&
+                       l.maxStorageBufferRange >= (1u << 27) &&
+                       l.maxPushConstantsSize >= 128 &&
+                       l.maxMemoryAllocationCount >= 4096 &&
+                       l.maxSamplerAllocationCount >= 4000 &&
+                       l.bufferImageGranularity >= 1 &&
+                       l.bufferImageGranularity <= 131072,
+                   "buffer/memory/sampler minimum limits advertised");
+            EXPECT(l.maxBoundDescriptorSets >= 4 &&
+                       l.maxPerStageDescriptorSamplers >= 16 &&
+                       l.maxPerStageDescriptorUniformBuffers >= 12 &&
+                       l.maxPerStageDescriptorStorageBuffers >= 4 &&
+                       l.maxPerStageDescriptorSampledImages >= 16 &&
+                       l.maxPerStageDescriptorStorageImages >= 4 &&
+                       l.maxPerStageDescriptorInputAttachments >= 4 &&
+                       l.maxPerStageResources >= 128,
+                   "descriptor minimum limits advertised");
+            EXPECT(l.maxDescriptorSetSamplers >=
+                           3u * l.maxPerStageDescriptorSamplers &&
+                       l.maxDescriptorSetUniformBuffers >=
+                           3u * l.maxPerStageDescriptorUniformBuffers &&
+                       l.maxDescriptorSetStorageBuffers >=
+                           3u * l.maxPerStageDescriptorStorageBuffers &&
+                       l.maxDescriptorSetSampledImages >=
+                           3u * l.maxPerStageDescriptorSampledImages &&
+                       l.maxDescriptorSetStorageImages >=
+                           3u * l.maxPerStageDescriptorStorageImages &&
+                       l.maxDescriptorSetUniformBuffersDynamic >= 8 &&
+                       l.maxDescriptorSetStorageBuffersDynamic >= 4 &&
+                       l.maxDescriptorSetInputAttachments >= 4,
+                   "descriptor set limits satisfy n*per-stage consistency");
+            EXPECT(l.maxVertexInputAttributes >= 16 &&
+                       l.maxVertexInputBindings >= 16 &&
+                       l.maxVertexInputAttributeOffset >= 2047 &&
+                       l.maxVertexInputBindingStride >= 2048 &&
+                       l.maxVertexOutputComponents >= 64 &&
+                       l.maxFragmentInputComponents >= 64 &&
+                       l.maxFragmentOutputAttachments >= 4 &&
+                       l.maxFragmentDualSrcAttachments >= 1 &&
+                       l.maxFragmentCombinedOutputResources >= 4,
+                   "vertex/fragment minimum limits advertised");
+            EXPECT(l.maxComputeSharedMemorySize >= 16384 &&
+                       l.maxComputeWorkGroupCount[0] >= 65535 &&
+                       l.maxComputeWorkGroupCount[1] >= 65535 &&
+                       l.maxComputeWorkGroupCount[2] >= 65535 &&
+                       l.maxComputeWorkGroupInvocations >= 128 &&
+                       l.maxComputeWorkGroupSize[0] >= 128 &&
+                       l.maxComputeWorkGroupSize[1] >= 128 &&
+                       l.maxComputeWorkGroupSize[2] >= 64,
+                   "compute minimum limits advertised");
+            EXPECT(l.subPixelPrecisionBits >= 4 && l.subTexelPrecisionBits >= 4 &&
+                       l.mipmapPrecisionBits >= 4 &&
+                       l.minTexelOffset <= -8 && l.maxTexelOffset >= 7 &&
+                       l.minTexelGatherOffset <= -8 &&
+                       l.maxTexelGatherOffset >= 7 &&
+                       l.minInterpolationOffset <= -0.5f &&
+                       l.maxInterpolationOffset >= 0.5f &&
+                       l.subPixelInterpolationOffsetBits >= 4 &&
+                       l.maxFramebufferWidth >= 4096 &&
+                       l.maxFramebufferHeight >= 4096 &&
+                       l.maxViewports >= 16 &&
+                       l.discreteQueuePriorities >= 2,
+                   "sampling/interpolation/framebuffer minimum limits "
+                   "advertised");
+            EXPECT((l.framebufferColorSampleCounts & VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.framebufferColorSampleCounts &
+                        VK_SAMPLE_COUNT_4_BIT) &&
+                       (l.framebufferDepthSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.framebufferDepthSampleCounts &
+                        VK_SAMPLE_COUNT_4_BIT) &&
+                       (l.framebufferStencilSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.framebufferStencilSampleCounts &
+                        VK_SAMPLE_COUNT_4_BIT) &&
+                       (l.sampledImageColorSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.sampledImageColorSampleCounts &
+                        VK_SAMPLE_COUNT_4_BIT) &&
+                       (l.sampledImageIntegerSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.sampledImageDepthSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.sampledImageStencilSampleCounts &
+                        VK_SAMPLE_COUNT_1_BIT) &&
+                       (l.storageImageSampleCounts & VK_SAMPLE_COUNT_1_BIT),
+                   "sample-count limit bits satisfy core minimums");
+
+            // Query limits mirror the advertised 256-layer image capability.
+            VkImageFormatProperties ifp{};
+            VkResult r = vkGetPhysicalDeviceImageFormatProperties(
+                phys3, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                0, &ifp);
+            EXPECT(r == VK_SUCCESS && ifp.maxArrayLayers == 256,
+                   "2D colour attachment query advertises 256 layers");
+            r = vkGetPhysicalDeviceImageFormatProperties(
+                phys3, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp);
+            EXPECT(r == VK_SUCCESS && ifp.maxArrayLayers == 60,
+                   "cube-compatible query advertises 60 layers");
+            r = vkGetPhysicalDeviceImageFormatProperties(
+                phys3, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_SAMPLED_BIT,
+                0, &ifp);
+            EXPECT(r == VK_SUCCESS && ifp.maxArrayLayers == 1,
+                   "3D image query advertises one array layer");
+
+            // The advertised 256-layer limit is accepted by real creation and
+            // 256 is rejected at the next layer.
+            VkDevice array_dev = VK_NULL_HANDLE;
+            VK_CHECK(create_device(phys3, {}, nullptr, &array_dev));
+            if (array_dev) {
+                VkImageCreateInfo ii{};
+                ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+                ii.imageType = VK_IMAGE_TYPE_2D;
+                ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+                ii.extent = {8, 8, 1};
+                ii.mipLevels = 1;
+                ii.arrayLayers = 256;
+                ii.samples = VK_SAMPLE_COUNT_1_BIT;
+                ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+                ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+                ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                VkImage img = VK_NULL_HANDLE;
+                VK_CHECK(vkCreateImage(array_dev, &ii, nullptr, &img));
+                if (img) {
+                    VkMemoryRequirements mr{};
+                    vkGetImageMemoryRequirements(array_dev, img, &mr);
+                    VkMemoryAllocateInfo mai{};
+                    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+                    mai.allocationSize = mr.size;
+                    mai.memoryTypeIndex = 0;
+                    VkDeviceMemory mem = VK_NULL_HANDLE;
+                    VK_CHECK(vkAllocateMemory(array_dev, &mai, nullptr, &mem));
+                    if (mem) {
+                        VK_CHECK(vkBindImageMemory(array_dev, img, mem, 0));
+                        VkImageViewCreateInfo vi{};
+                        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+                        vi.image = img;
+                        vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+                        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                               1, 0, 256};
+                        VkImageView view = VK_NULL_HANDLE;
+                        VK_CHECK(vkCreateImageView(array_dev, &vi, nullptr,
+                                                   &view));
+                        if (view)
+                            vkDestroyImageView(array_dev, view, nullptr);
+                        vkFreeMemory(array_dev, mem, nullptr);
+                    }
+                    vkDestroyImage(array_dev, img, nullptr);
+                }
+                ii.arrayLayers = 257;
+                VkImage bad = VK_NULL_HANDLE;
+                EXPECT(vkCreateImage(array_dev, &ii, nullptr, &bad) !=
+                               VK_SUCCESS &&
+                           bad == VK_NULL_HANDLE,
+                       "257-layer image is rejected loudly");
+                vkDestroyDevice(array_dev, nullptr);
+            }
+
+            VkPhysicalDeviceFeatures f{};
+            vkGetPhysicalDeviceFeatures(phys3, &f);
+            EXPECT(f.geometryShader == VK_FALSE &&
+                       f.tessellationShader == VK_FALSE &&
+                       f.multiViewport == VK_TRUE,
+                   "no geometry/tessellation advertisement; multiviewport "
+                   "independent");
+            test_features_properties2_consistency(phys3, true);
+        }
+        vkDestroyInstance(inst3, nullptr);
+    }
+}
+
+void test_profile11() {
+    uint32_t api = 0;
+    VK_CHECK(vkEnumerateInstanceVersion(&api));
+    EXPECT(api == VK_API_VERSION_1_1,
+           "forced profile enumerates Vulkan 1.1 instance version");
+    EXPECT(vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion") !=
+               nullptr &&
+               vkGetInstanceProcAddr(nullptr, "vkGetInstanceProcAddr") ==
+                   nullptr,
+           "1.1 global table exposes instance version but not proc addr "
+           "itself");
+    const auto iexts = enumerate_instance_exts();
+    EXPECT(iexts.size() == 5 && duplicate_extension_count(iexts) == 0,
+           "1.1 profile instance extensions are the 5 allowed entries, "
+           "duplicate-free");
+
+    VkInstance inst = VK_NULL_HANDLE;
+    VK_CHECK(create_instance(VK_API_VERSION_1_1, {}, &inst));
+    if (!inst) return;
+    EXPECT(vkGetInstanceProcAddr(inst, "vkGetInstanceProcAddr") != nullptr &&
+               vkGetInstanceProcAddr(inst, "vkCreateInstance") == nullptr,
+           "1.1 instance resolves itself but not global creation");
+    const VkPhysicalDevice phys = get_single_phys(inst);
+    const auto dexts = enumerate_device_exts(phys);
+    EXPECT(duplicate_extension_count(dexts) == 0,
+           "1.1 profile device extensions are duplicate-free");
+    for (const char* hidden : {
+             "VK_KHR_shader_integer_dot_product", "VK_KHR_synchronization2",
+             "VK_KHR_copy_commands2", "VK_KHR_cooperative_matrix",
+             "VK_KHR_index_type_uint8", "VK_KHR_maintenance4",
+             "VK_KHR_shader_terminate_invocation",
+             "VK_KHR_zero_initialize_workgroup_memory",
+             "VK_KHR_separate_depth_stencil_layouts"})
+        EXPECT(!has_ext(dexts, hidden), hidden);
+    EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
+               has_ext(dexts, "VK_EXT_host_query_reset") &&
+               has_ext(dexts, "VK_EXT_inline_uniform_block") &&
+               has_ext(dexts, "VK_EXT_descriptor_indexing"),
+           "1.1 profile advertises pre-1.2 EXT extensions");
+
+    // Hidden post-1.1 KHR extension cannot be enabled at 1.1.
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_synchronization2"}, nullptr,
+                                    &d),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "1.1 profile rejects hidden synchronization2 extension");
+    }
+    // Dependency missing at 1.1: imageless framing needs image_format_list.
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_imageless_framebuffer"},
+                                    nullptr, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.1 imageless framebuffer requires image_format_list");
+        VkDevice ok = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_imageless_framebuffer", "VK_KHR_image_format_list"},
+            nullptr, &ok));
+        if (ok) {
+            vkDestroyDevice(ok, nullptr);
+            // extension alias resolves, core 1.2 name stays absent
+            VkDevice d2 = VK_NULL_HANDLE;
+            VK_CHECK(create_device(phys, {"VK_KHR_image_format_list"}, nullptr,
+                                   &d2));
+            if (d2) {
+                EXPECT(vkGetDeviceProcAddr(d2, "vkBindBufferMemory2") !=
+                           nullptr,
+                       "1.1 core device command resolves");
+                EXPECT(vkGetDeviceProcAddr(d2, "vkBindBufferMemory2KHR") ==
+                           nullptr &&
+                           vkGetDeviceProcAddr(
+                               d2, "vkGetSemaphoreCounterValueKHR") == nullptr,
+                       "disabled extension aliases are null at 1.1");
+                EXPECT(vkGetDeviceProcAddr(
+                           d2, "vkGetSemaphoreCounterValue") == nullptr &&
+                           vkGetDeviceProcAddr(d2, "vkCreateRenderPass2") ==
+                               nullptr,
+                       "core 1.2 names are null on a 1.1 device");
+                vkDestroyDevice(d2, nullptr);
+            }
+        }
+    }
+    // Enabling all advertised 1.1-profile extensions satisfies dependencies.
+    {
+        std::vector<const char*> all;
+        for (const VkExtensionProperties& e : dexts) all.push_back(e.extensionName);
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, all, nullptr, &d));
+        if (d) vkDestroyDevice(d, nullptr);
+    }
+    // Timeline-semaphore extension alias gating at 1.1.
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_KHR_timeline_semaphore"}, nullptr,
+                               &d));
+        if (d) {
+            EXPECT(vkGetDeviceProcAddr(d, "vkGetSemaphoreCounterValueKHR") !=
+                       nullptr &&
+                       vkGetDeviceProcAddr(d, "vkWaitSemaphoresKHR") !=
+                           nullptr &&
+                       vkGetDeviceProcAddr(d, "vkSignalSemaphoreKHR") !=
+                           nullptr,
+                   "enabled timeline semaphore KHR aliases resolve");
+            EXPECT(vkGetDeviceProcAddr(d, "vkGetSemaphoreCounterValue") ==
+                       nullptr,
+                   "core 1.2 timeline name remains null on a 1.1 device");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    // Core 1.1 feature structs accepted without enabling their extensions;
+    // Vulkan 1.2-only feature struct requires its extension on 1.1.
+    {
+        VkPhysicalDeviceMultiviewFeatures mv{};
+        mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
+        mv.multiview = VK_TRUE;
+        VkDevice d = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {}, &mv, &d));
+        if (d) vkDestroyDevice(d, nullptr);
+
+        VkPhysicalDeviceTimelineSemaphoreFeatures tl{};
+        tl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        tl.timelineSemaphore = VK_TRUE;
+        VkDevice bad = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {}, &tl, &bad),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "timeline feature requires 1.2 or KHR extension at 1.1");
+        VkDevice good = VK_NULL_HANDLE;
+        VK_CHECK(create_device(phys, {"VK_KHR_timeline_semaphore"}, &tl,
+                               &good));
+        if (good) vkDestroyDevice(good, nullptr);
+    }
+    // Hidden extension features are not advertised under the active 1.1
+    // profile, so feature queries agree with extension availability.
+    {
+        VkPhysicalDeviceSynchronization2Features s2{};
+        s2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+        VkPhysicalDeviceMaintenance4Features m4{};
+        m4.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_FEATURES;
+        VkPhysicalDeviceSeparateDepthStencilLayoutsFeatures sds{};
+        sds.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SEPARATE_DEPTH_STENCIL_LAYOUTS_FEATURES;
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
+        dot.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{};
+        coop.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        VkPhysicalDeviceDynamicRenderingFeatures dr{};
+        dr.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        s2.pNext = &m4;
+        m4.pNext = &sds;
+        sds.pNext = &dot;
+        dot.pNext = &coop;
+        coop.pNext = &dr;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &s2;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(s2.synchronization2 == VK_FALSE &&
+                   m4.maintenance4 == VK_FALSE &&
+                   sds.separateDepthStencilLayouts == VK_FALSE &&
+                   dot.shaderIntegerDotProduct == VK_FALSE &&
+                   coop.cooperativeMatrix == VK_FALSE &&
+                   dr.dynamicRendering == VK_FALSE,
+               "hidden post-1.1 extension features report false at 1.1");
+    }
+    // Features2/Properties2 consistency also holds under the 1.1 profile.
+    test_features_properties2_consistency(phys, false);
+
+    // Enabling properties2 instance extension exposes KHR alias at 1.1.
+    vkDestroyInstance(inst, nullptr);
+    {
+        VkInstance i = VK_NULL_HANDLE;
+        VK_CHECK(create_instance(
+            VK_API_VERSION_1_1,
+            {"VK_KHR_get_physical_device_properties2"}, &i));
+        if (i) {
+            EXPECT(vkGetInstanceProcAddr(i, "vkGetPhysicalDeviceFeatures2") !=
+                       nullptr &&
+                       vkGetInstanceProcAddr(i,
+                                             "vkGetPhysicalDeviceFeatures2KHR") !=
+                           nullptr,
+                   "1.1 properties2 core and enabled KHR alias resolve");
+            vkDestroyInstance(i, nullptr);
+        }
+    }
+}
+
+}  // namespace
+
+int run_info_metadata_default() {
+    g_failures = 0;
+    test_default_api13();
+    if (g_failures) {
+        std::fprintf(stderr, "test_info_metadata default: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_info_metadata: PASS (default)\n");
+    return 0;
+}
+
+int run_info_metadata_profile11() {
+    g_failures = 0;
+    test_profile11();
+    if (g_failures) {
+        std::fprintf(stderr, "test_info_metadata profile11: %d failure(s)\n",
+                     g_failures);
+        return 1;
+    }
+    std::printf("test_info_metadata: PASS (profile11)\n");
+    return 0;
+}
+
+#ifndef AURORA_INFO_METADATA_NO_MAIN
+int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "default";
+    if (argc > 2 || (mode != "default" && mode != "profile11")) {
+        std::fprintf(stderr, "usage: %s [default|profile11]\n", argv[0]);
+        return 2;
+    }
+    return mode == "profile11" ? run_info_metadata_profile11()
+                               : run_info_metadata_default();
+}
+#endif

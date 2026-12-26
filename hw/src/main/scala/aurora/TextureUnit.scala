@@ -2405,7 +2405,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         Mux(cube,
           Mux(arrayed, cubeArrayOk, layerCountRaw === 6.U),
           Mux(arrayed,
-            layerCountRaw >= 1.U && layerCountRaw <= 64.U,
+            layerCountRaw >= 1.U && layerCountRaw <= 256.U,
             layerCountRaw === 0.U)))
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 59.U

@@ -2873,13 +2873,13 @@ int main(int argc, char **argv) {
                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
                        layerF);
     check(r0.fault && r0.code == 1, "array layer count 0 faults code 1");
-    Desc d65 = da; d65.layerCount = 65;
+    Desc d65 = da; d65.layerCount = 257;
     writeDesc(0x900, d65);
     pulseInvalidate();
     Sample r65 = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
                         nullptr, false, nullptr, nullptr, nullptr, nullptr,
                         layerF);
-    check(r65.fault && r65.code == 1, "array layer count 65 faults code 1");
+    check(r65.fault && r65.code == 1, "array layer count 257 faults code 1");
     Desc dn = da; dn.layerCount = 2; dn.flags = 0;
     writeDesc(0x900, dn);
     pulseInvalidate();
@@ -4381,8 +4381,8 @@ int main(int argc, char **argv) {
       d.flags = 1u << 7; d.layerCount = 0;
       bads.push_back({"array layer count 0", d, false, false});
       d = badBase(); d.width = 4; d.height = 4; d.pitch = 16;
-      d.flags = 1u << 7; d.layerCount = 65;
-      bads.push_back({"array layer count 65", d, false, false});
+      d.flags = 1u << 7; d.layerCount = 257;
+      bads.push_back({"array layer count 257", d, false, false});
       d = badBase(); d.flags = 1u << 29;
       bads.push_back({"reserved flag bit 29 on non-volume", d, false, false});
       d = badBase(); d.wrapU = 5;

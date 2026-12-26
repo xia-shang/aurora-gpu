@@ -503,7 +503,11 @@ uint64_t sem_counter(VkDevice dev, VkSemaphore s) {
 bool test_contract_and_gating() {
     // Instance/device extension advertisement.
     VkInstance inst = VK_NULL_HANDLE;
-    VK_CHECK(create_instance(VK_API_VERSION_1_3, {}, &inst));
+    VK_CHECK(create_instance(
+        VK_API_VERSION_1_3,
+        {"VK_KHR_external_fence_capabilities",
+         "VK_KHR_external_semaphore_capabilities"},
+        &inst));
     uint32_t icount = 0;
     VK_CHECK(vkEnumerateInstanceExtensionProperties(nullptr, &icount,
                                                     nullptr));
@@ -636,9 +640,7 @@ bool test_contract_and_gating() {
     VK_CHECK(create_device(phys, all_dev_exts, true, &dev));
     for (const char* fn : {"vkImportFenceFdKHR", "vkGetFenceFdKHR",
                            "vkImportSemaphoreFdKHR",
-                           "vkGetSemaphoreFdKHR",
-                           "vkGetSemaphoreCounterValueKHR",
-                           "vkWaitSemaphoresKHR", "vkSignalSemaphoreKHR"})
+                           "vkGetSemaphoreFdKHR"})
         EXPECT(vkGetDeviceProcAddr(dev, fn) != nullptr, fn);
     // CTS nests VkSemaphoreTypeCreateInfo inside VkExportSemaphoreCreateInfo
     // in the flattened VkSemaphoreCreateInfo pNext chain.
@@ -754,10 +756,21 @@ bool test_contract_and_gating() {
         vkGetPhysicalDeviceExternalFenceProperties(p10, &fi, &fp);
         EXPECT(fp.externalFenceFeatures == 0,
                "1.0 instance without capability extension reports zero");
+        // Enabling the 1.0 external fence extensions without their
+        // capability instance dependency is rejected at vkCreateDevice.
         VkDevice d10 = VK_NULL_HANDLE;
-        VK_CHECK(create_device(
-            p10, {"VK_KHR_external_fence", "VK_KHR_external_fence_fd"},
-            true, &d10));
+        EXPECT_RESULT(create_device(
+                          p10,
+                          {"VK_KHR_external_fence",
+                           "VK_KHR_external_fence_fd"},
+                          false, &d10),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.0 external fence chain requires capability instance "
+                      "extension");
+        if (d10) vkDestroyDevice(d10, nullptr);
+        // A plain 1.0 device cannot use export fence create info either.
+        VkDevice dplain = VK_NULL_HANDLE;
+        VK_CHECK(create_device(p10, {}, false, &dplain));
         VkFenceCreateInfo fci{};
         fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
         VkExportFenceCreateInfo eci{};
@@ -765,9 +778,9 @@ bool test_contract_and_gating() {
         eci.handleTypes = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
         fci.pNext = &eci;
         VkFence f = VK_NULL_HANDLE;
-        EXPECT_ERROR(vkCreateFence(d10, &fci, nullptr, &f),
+        EXPECT_ERROR(vkCreateFence(dplain, &fci, nullptr, &f),
                      "1.0 export fence requires capability instance ext");
-        vkDestroyDevice(d10, nullptr);
+        vkDestroyDevice(dplain, nullptr);
         vkDestroyInstance(i10, nullptr);
     }
     {
@@ -790,29 +803,23 @@ bool test_contract_and_gating() {
                    (VK_EXTERNAL_FENCE_FEATURE_EXPORTABLE_BIT |
                     VK_EXTERNAL_FENCE_FEATURE_IMPORTABLE_BIT),
                "1.0 capability extension enables the query");
-        // Missing core extension dependency: enabling only *_fd is rejected.
+        // Missing core extension dependency: enabling only *_fd is rejected
+        // loudly at vkCreateDevice on a 1.0 instance.
         VkDevice dmiss = VK_NULL_HANDLE;
-        VK_CHECK(create_device(p10, {"VK_KHR_external_fence_fd"}, true,
-                               &dmiss));
-        VkFence f = make_fence(dmiss, false, false);
-        VkFenceGetFdInfoKHR gi{};
-        gi.sType = VK_STRUCTURE_TYPE_FENCE_GET_FD_INFO_KHR;
-        gi.fence = f;
-        gi.handleType = VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT;
-        int fd = -1;
-        EXPECT_ERROR(vkGetFenceFdKHR(dmiss, &gi, &fd),
-                     "1.0 *_fd requires VK_KHR_external_fence dependency");
-        vkDestroyFence(dmiss, f, nullptr);
-        vkDestroyDevice(dmiss, nullptr);
+        EXPECT_RESULT(create_device(p10, {"VK_KHR_external_fence_fd"}, false,
+                                    &dmiss),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.0 *_fd requires VK_KHR_external_fence dependency");
+        if (dmiss) vkDestroyDevice(dmiss, nullptr);
         // Full 1.0 dependency chain works.
         VkDevice d10 = VK_NULL_HANDLE;
         VK_CHECK(create_device(
             p10, {"VK_KHR_external_fence", "VK_KHR_external_fence_fd"},
-            true, &d10));
+            false, &d10));
         VkFence f2 = make_fence(d10, false, true);
         EXPECT(f2 != VK_NULL_HANDLE, "1.0 full dependency export fence");
         if (f2) {
-            fd = get_fence_fd(d10, f2);
+            int fd = get_fence_fd(d10, f2);
             EXPECT(fd >= 0, "1.0 full dependency get fence fd");
             if (fd >= 0) ::close(fd);
             vkDestroyFence(d10, f2, nullptr);

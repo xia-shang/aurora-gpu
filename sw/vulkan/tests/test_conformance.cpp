@@ -125,8 +125,9 @@ struct Ctx {
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pNext = &f2;
-        const char* exts[] = {"VK_EXT_descriptor_indexing"};
-        dci.enabledExtensionCount = 1;
+        const char* exts[] = {"VK_EXT_descriptor_indexing",
+                              "VK_KHR_buffer_device_address"};
+        dci.enabledExtensionCount = 2;
         dci.ppEnabledExtensionNames = exts;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -834,14 +835,14 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.maxImageDimension2D == 4096 &&
                p.limits.maxImageDimensionCube == 4096 &&
                p.limits.maxImageDimension3D == 256 &&
-               p.limits.maxImageArrayLayers == 64 &&
+               p.limits.maxImageArrayLayers == 256 &&
                p.limits.maxSamplerAnisotropy == 8.0f &&
                p.limits.maxSamplerLodBias == 8.0f &&
                p.limits.maxVertexInputAttributes == 16 &&
-               p.limits.maxVertexInputBindings == 4 &&
+               p.limits.maxVertexInputBindings == 16 &&
                p.limits.maxVertexInputBindingStride == 2048 &&
                p.limits.maxPerStageDescriptorSamplers == 16 &&
-               p.limits.maxDescriptorSetSamplers == 32 &&
+               p.limits.maxDescriptorSetSamplers == 64 &&
                p.limits.maxColorAttachments == 4 &&
                p.limits.maxDrawIndirectCount == 64 &&
                p.limits.maxComputeWorkGroupInvocations == 128 &&
@@ -861,9 +862,10 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.framebufferDepthSampleCounts ==
                    (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
                     VK_SAMPLE_COUNT_8_BIT) &&
-               p.limits.framebufferStencilSampleCounts == 0 &&
+               p.limits.framebufferStencilSampleCounts ==
+                   (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT) &&
                p.limits.sampledImageColorSampleCounts ==
-                   VK_SAMPLE_COUNT_1_BIT,
+                   (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT),
            "sample-count limit matrix exact");
     VkPhysicalDeviceFeatures f{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &f);
@@ -1515,7 +1517,7 @@ bool test_image_query_matrix(Ctx& ctx) {
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
                ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 4096 &&
-               ifp.maxMipLevels == 13 && ifp.maxArrayLayers == 64 &&
+               ifp.maxMipLevels == 13 && ifp.maxArrayLayers == 256 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
                ifp.maxResourceSize >= (1ull << 31),
            "2D sampled RGBA8 query limits");
@@ -1559,13 +1561,13 @@ bool test_image_query_matrix(Ctx& ctx) {
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 13 &&
+               ifp.maxArrayLayers == 256 && ifp.maxMipLevels == 13 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
            "2D linear colour attachment query reports 1x and array layers");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 13 &&
+               ifp.maxArrayLayers == 256 && ifp.maxMipLevels == 13 &&
                ifp.sampleCounts == (VK_SAMPLE_COUNT_1_BIT |
                                     VK_SAMPLE_COUNT_4_BIT |
                                     VK_SAMPLE_COUNT_8_BIT),
@@ -1581,12 +1583,12 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
                  &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64 && ifp.maxMipLevels == 1 &&
+               ifp.maxArrayLayers == 256 && ifp.maxMipLevels == 1 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
            "D16 depth-attachment query is 1x single-mip arrayed");
     EXPECT(query(VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64 && ifp.sampleCounts ==
+               ifp.maxArrayLayers == 256 && ifp.sampleCounts ==
                                               VK_SAMPLE_COUNT_1_BIT,
            "D16 shadow sampled/transfer query preserved");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
@@ -1647,7 +1649,7 @@ bool test_image_query_matrix(Ctx& ctx) {
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
                ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 1 &&
-               ifp.maxExtent.depth == 1 && ifp.maxArrayLayers == 64 &&
+               ifp.maxExtent.depth == 1 && ifp.maxArrayLayers == 256 &&
                ifp.maxMipLevels == 13 &&
                ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
                ifp.maxResourceSize >= (1ull << 31),
@@ -1667,18 +1669,18 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                      VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               ifp.maxArrayLayers == 64,
+               ifp.maxArrayLayers == 256,
            "1D shadow transfer-only query accepted");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
                  &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
-           "1D storage usage query accepted with one mip / 64 layers");
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256,
+           "1D storage usage query accepted with one mip / 256 layers");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
                  &ifp) == VK_SUCCESS &&
-               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256,
            "1D storage+SAMPLED usage query accepted for the mandatory format");
     EXPECT(query(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
@@ -1793,8 +1795,8 @@ bool test_create_negative_matrix(Ctx& ctx) {
     fail("1D cube-compatible flag rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 1, one,
          VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled);
-    fail("1D arrayLayers 65 rejected", VK_IMAGE_TYPE_1D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 65, one, 0, sampled);
+    fail("1D arrayLayers 257 rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 257, one, 0, sampled);
     fail("1D width 4097 rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_R8G8B8A8_UNORM, 4097, 1, 1, 1, 1, one, 0, sampled);
     fail("1D colour attachment array rejected", VK_IMAGE_TYPE_1D,
@@ -1820,8 +1822,8 @@ bool test_create_negative_matrix(Ctx& ctx) {
     }
     fail("arrayLayers 0 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 0, one, 0, sampled);
-    fail("arrayLayers 65 rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 65, one, 0, sampled);
+    fail("arrayLayers 257 rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 257, one, 0, sampled);
     fail("cube layer count 8 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 8, one,
          VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled);

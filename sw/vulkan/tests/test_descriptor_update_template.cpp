@@ -153,12 +153,13 @@ struct Ctx {
         f2.features.shaderStorageImageArrayDynamicIndexing = VK_TRUE;
         f2.pNext = &di;
         const char* exts[] = {"VK_EXT_descriptor_indexing",
-                              "VK_EXT_inline_uniform_block"};
+                              "VK_EXT_inline_uniform_block",
+                              "VK_KHR_descriptor_update_template"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 2;
+        dci.enabledExtensionCount = 3;
         dci.ppEnabledExtensionNames = exts;
         dci.pNext = &f2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));

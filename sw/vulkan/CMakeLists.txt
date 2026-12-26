@@ -161,7 +161,7 @@ add_custom_target(aurora_sim_rtl
 # ----- ICD shared library ---------------------------------------------------
 add_library(vulkan_aurora SHARED src/icd/icd.cpp
   src/icd/descriptor_rules.cpp src/icd/storage16.cpp
-  src/icd/ycbcr_format.cpp src/trace.cpp)
+  src/icd/ycbcr_format.cpp src/icd/extension_metadata.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend
@@ -1777,9 +1777,12 @@ target_compile_definitions(test_icd_lifetime PRIVATE
 add_dependencies(test_icd_lifetime shader_vecadd)
 add_test(NAME icd_lifetime COMMAND test_icd_lifetime)
 
-add_executable(test_extensions tests/test_extensions.cpp)
+add_executable(test_extensions tests/test_extensions.cpp
+  tests/test_info_metadata.cpp)
 target_include_directories(test_extensions PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_extensions PRIVATE vulkan_aurora)
+target_compile_definitions(test_extensions PRIVATE
+  AURORA_INFO_METADATA_NO_MAIN=1)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)
