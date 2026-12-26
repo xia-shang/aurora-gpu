@@ -373,7 +373,7 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
                              uint32_t size = kW, uint32_t samples = 1,
                              VkResult* create_result = nullptr,
                              const std::vector<uint8_t>* frag_override =
-                                 nullptr) {
+                                 nullptr, uint32_t height = 0) {
     out->vs = make_module(ctx,
                           std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
     out->fs = frag_override
@@ -442,9 +442,10 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    const uint32_t vp_height = height ? height : size;
     VkViewport vp{0.0f, 0.0f, static_cast<float>(size),
-                  static_cast<float>(size), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, {size, size}};
+                  static_cast<float>(vp_height), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {size, vp_height}};
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vps.viewportCount = 1;
@@ -598,7 +599,9 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
                    const Image& target, const Image& tex, VkSampler sampler,
                    VkBuffer vb, VkBuffer readback,
                    VkDeviceMemory readback_mem, std::vector<uint8_t>* out,
-                   VkResult* submit_result = nullptr, uint32_t size = kW) {
+                   VkResult* submit_result = nullptr, uint32_t size = kW,
+                   uint32_t height = 0) {
+    const uint32_t draw_h = height ? height : size;
     VkDescriptorImageInfo ii{};
     ii.imageView = tex.view;
     ii.sampler = sampler;
@@ -621,7 +624,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = rp;
     rbi.framebuffer = fb;
-    rbi.renderArea = {{0, 0}, {size, size}};
+    rbi.renderArea = {{0, 0}, {size, draw_h}};
     rbi.clearValueCount = 1;
     rbi.pClearValues = &clear;
     vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -634,7 +637,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
     vkCmdEndRenderPass(ctx.cb);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {size, size, 1};
+    region.imageExtent = {size, draw_h, 1};
     vkCmdCopyImageToBuffer(ctx.cb, target.image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1,
                            &region);
@@ -652,7 +655,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
                          &mapped));
     out->assign(static_cast<const uint8_t*>(mapped),
                 static_cast<const uint8_t*>(mapped) +
-                    static_cast<size_t>(size) * size * 4ull);
+                    static_cast<size_t>(size) * draw_h * 4ull);
     vkUnmapMemory(ctx.device, readback_mem);
     return true;
 }
@@ -2030,6 +2033,1546 @@ bool test_integer(Ctx& ctx, const char* out_path) {
     destroy_image(ctx, &tex_unorm);
     destroy_image(ctx, &tex_i);
     destroy_image(ctx, &tex_u);
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded core 1D images/views (VK_IMAGE_TYPE_1D, VK_IMAGE_VIEW_TYPE_1D /
+// 1D_ARRAY) end-to-end host + RTL test.  The TMU representation maps a 1D
+// descriptor to a height-1 2D descriptor with the compiler fixing V=0, so the
+// CPU reference below evaluates the same exact Q16.16 1D sampling contract.
+// ---------------------------------------------------------------------------
+bool test_1d(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kSize = 16;
+    constexpr uint32_t kWidth = 8;
+    constexpr uint32_t kMips = 4;
+    constexpr uint32_t kLayers = 4;
+    constexpr uint32_t kShadowLayers = 2;
+    const VkImageUsageFlags sampled_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags transfer_usage =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.maxImageDimension1D == 4096,
+           "maxImageDimension1D advertises the bounded 4096 limit");
+    VkImageFormatProperties ifp{};
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+               VK_IMAGE_TILING_LINEAR, sampled_usage, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 1 &&
+               ifp.maxExtent.depth == 1 && ifp.maxMipLevels == 13 &&
+               ifp.maxArrayLayers == 64 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+               ifp.maxResourceSize >= (1ull << 31),
+           "1D format properties advertise 4096x1x1, 13 mips, 64 layers");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0,
+               &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 1 && ifp.maxMipLevels == 13,
+           "1D colour-attachment query is single-layer 1x");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_1D,
+               VK_IMAGE_TILING_LINEAR, sampled_usage, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1,
+           "1D integer sampled query advertises one mip");
+    EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+               ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+               VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+               &ifp) != VK_SUCCESS,
+           "1D storage usage query rejected loudly");
+    if (g_failures == 0)
+        std::printf("ok   1D format properties/limits queried\n");
+
+    auto create_1d = [&](Ctx& c, Image* out, uint32_t w, uint32_t mips,
+                         uint32_t layers, VkFormat format,
+                         VkImageUsageFlags usage, VkImageViewType vt,
+                         uint32_t base, uint32_t count,
+                         VkImageCreateFlags flags = 0) -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.flags = flags;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = format;
+        ii.extent = {w, 1, 1};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        if (vkCreateImage(c.device, &ii, nullptr, &out->image) !=
+            VK_SUCCESS) {
+            EXPECT(false, "1D image create");
+            return false;
+        }
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(c.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        if (vkAllocateMemory(c.device, &mai, nullptr, &out->memory) !=
+                VK_SUCCESS ||
+            vkBindImageMemory(c.device, out->image, out->memory, 0) !=
+                VK_SUCCESS) {
+            EXPECT(false, "1D image bind");
+            return false;
+        }
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = out->image;
+        vi.viewType = vt;
+        vi.format = format;
+        const VkImageAspectFlags aspect =
+            format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                           : VK_IMAGE_ASPECT_COLOR_BIT;
+        vi.subresourceRange = {aspect, 0, mips, base, count};
+        if (vkCreateImageView(c.device, &vi, nullptr, &out->view) !=
+            VK_SUCCESS) {
+            EXPECT(false, "1D image view create");
+            return false;
+        }
+        return true;
+    };
+
+    auto submit_cb = [&](const char* what) -> bool {
+        VkResult er = vkEndCommandBuffer(ctx.cb);
+        if (er != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        if (r != VK_SUCCESS) {
+            EXPECT(false, what);
+            return false;
+        }
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        return true;
+    };
+
+    auto make_sampler = [&](VkFilter filter, VkSamplerMipmapMode mipmode,
+                            VkSamplerAddressMode wrap_u,
+                            VkSamplerAddressMode wrap_v, VkBorderColor border,
+                            bool compare,
+                            VkCompareOp cmp) -> VkSampler {
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = filter;
+        si.minFilter = filter;
+        si.mipmapMode = mipmode;
+        si.addressModeU = wrap_u;
+        si.addressModeV = wrap_v;
+        si.addressModeW = wrap_v;
+        si.borderColor = border;
+        si.minLod = 0.0f;
+        si.maxLod = 3.0f;
+        si.compareEnable = compare ? VK_TRUE : VK_FALSE;
+        si.compareOp = compare ? cmp : VK_COMPARE_OP_NEVER;
+        VkSampler s = VK_NULL_HANDLE;
+        if (vkCreateSampler(ctx.device, &si, nullptr, &s) != VK_SUCCESS) {
+            EXPECT(false, "1D sampler create");
+            return VK_NULL_HANDLE;
+        }
+        return s;
+    };
+
+    auto one_pixel = [](uint32_t /*layer*/, uint32_t mip, uint32_t x,
+                        uint32_t c) -> uint8_t {
+        const uint32_t v = 17u + mip * 37u + x * 29u + c * 43u +
+                           (((x + mip) & 1u) ? 13u : 0u);
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto array_pixel = [](uint32_t layer, uint32_t mip, uint32_t x,
+                          uint32_t c) -> uint8_t {
+        const uint32_t v = 19u + layer * 61u + mip * 23u + x * 31u +
+                           c * 47u +
+                           (((layer + x + mip) & 1u) ? 11u : 0u);
+        return static_cast<uint8_t>(v & 0xFFu);
+    };
+
+    auto mip_width = [](uint32_t w, uint32_t m) {
+        const uint32_t d = w >> m;
+        return d ? d : 1u;
+    };
+    auto ladder_size = [&](uint32_t w, uint32_t mips, uint32_t bpp) {
+        uint64_t total = 0;
+        for (uint32_t m = 0; m < mips; ++m)
+            total += static_cast<uint64_t>(mip_width(w, m)) * bpp;
+        return total;
+    };
+    auto mip_offset = [&](uint32_t w, uint32_t m, uint32_t bpp) {
+        uint64_t off = 0;
+        for (uint32_t i = 0; i < m; ++i)
+            off += static_cast<uint64_t>(mip_width(w, i)) * bpp;
+        return off;
+    };
+    auto build_ladder = [&](uint32_t w, uint32_t mips, uint32_t layers,
+                            uint32_t bpp, auto&& pixel) {
+        const uint64_t layer_bytes = ladder_size(w, mips, bpp);
+        std::vector<uint8_t> data(static_cast<size_t>(layer_bytes) * layers);
+        for (uint32_t l = 0; l < layers; ++l) {
+            for (uint32_t m = 0; m < mips; ++m) {
+                const uint32_t wm = mip_width(w, m);
+                const uint64_t off = l * layer_bytes + mip_offset(w, m, bpp);
+                for (uint32_t x = 0; x < wm; ++x)
+                    for (uint32_t c = 0; c < bpp; ++c)
+                        data[off + static_cast<uint64_t>(x) * bpp + c] =
+                            pixel(l, m, x, c);
+            }
+        }
+        return data;
+    };
+    auto upload_ladder = [&](Image& img, const std::vector<uint8_t>& data,
+                             uint32_t w, uint32_t mips, uint32_t layers,
+                             uint32_t bpp, VkImageAspectFlags aspect,
+                             VkImageLayout final_layout,
+                             const char* what) -> bool {
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = make_buffer(ctx, data.size(),
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+        if (!sb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, data.data(), data.size());
+        vkUnmapMemory(ctx.device, sm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        const uint64_t layer_bytes = ladder_size(w, mips, bpp);
+        for (uint32_t l = 0; l < layers; ++l) {
+            for (uint32_t m = 0; m < mips; ++m) {
+                VkBufferImageCopy r{};
+                r.bufferOffset = l * layer_bytes + mip_offset(w, m, bpp);
+                r.imageSubresource = {aspect, m, l, 1};
+                r.imageExtent = {mip_width(w, m), 1, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sb, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       1, &r);
+            }
+        }
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = final_layout;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
+        bar.image = img.image;
+        bar.subresourceRange = {aspect, 0, mips, 0, layers};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 0, nullptr, 0, nullptr, 1, &bar);
+        const bool uok = submit_cb(what);
+        destroy_buffer(ctx, sb, sm);
+        return uok;
+    };
+
+    // Exact 1D sampling math shared with RefBackend/RTL (V=0, height=1).
+    auto q16c = [](float x) -> uint32_t {
+        if (!(x > 0.0f)) return 0;
+        if (x >= 1.0f) return 1u << 16;
+        return static_cast<uint32_t>(
+            std::floor(static_cast<double>(x) * 65536.0));
+    };
+    auto q16m = [&](float x, int mode) -> uint32_t {
+        if (mode == 1) {
+            const double f = static_cast<double>(x) -
+                             std::floor(static_cast<double>(x));
+            return static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+        }
+        return q16c(x);
+    };
+    auto floor_div = [](int64_t a, int64_t b) -> int64_t {
+        int64_t q = a / b;
+        const int64_t rem = a % b;
+        if (rem != 0 && ((rem < 0) != (b < 0))) --q;
+        return q;
+    };
+    auto clamp_i = [](int64_t i, uint32_t n) -> uint32_t {
+        if (i < 0) i = 0;
+        if (static_cast<uint64_t>(i) >= n) i = n - 1u;
+        return static_cast<uint32_t>(i);
+    };
+    auto sample_exact = [&](auto&& pixel, uint32_t layer, uint32_t mip,
+                            uint32_t lw, uint32_t qu, bool linear,
+                            uint8_t out[4]) {
+        if (!linear) {
+            const uint32_t x = clamp_i(
+                static_cast<int64_t>((static_cast<uint64_t>(qu) * lw) >> 16),
+                lw);
+            for (uint32_t c = 0; c < 4; ++c)
+                out[c] = pixel(layer, mip, x, c);
+            return;
+        }
+        const int64_t sx = static_cast<int64_t>(qu) * lw;
+        const int64_t fxs = sx - 32768;
+        const int64_t x0 = floor_div(fxs, 65536);
+        const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+        const uint32_t ix0 = clamp_i(x0, lw);
+        const uint32_t ix1 = clamp_i(x0 + 1, lw);
+        for (uint32_t c = 0; c < 4; ++c) {
+            const int64_t h0 =
+                static_cast<int64_t>(pixel(layer, mip, ix0, c)) *
+                    (65536 - tx) +
+                static_cast<int64_t>(pixel(layer, mip, ix1, c)) * tx;
+            out[c] = static_cast<uint8_t>((h0 + 32768) >> 16);
+        }
+    };
+
+    std::vector<uint8_t> out_all;
+    std::vector<uint8_t> color_draw_bytes;
+    std::vector<uint8_t> color_clear_bytes;
+
+    // ---- 1D array image layout / transfer / readback ----------------------
+    const std::vector<uint8_t> array_data =
+        build_ladder(kWidth, kMips, kLayers, 4,
+                     [&](uint32_t l, uint32_t m, uint32_t x, uint32_t c) {
+                         return array_pixel(l, m, x, c);
+                     });
+    const uint64_t layer_bytes = ladder_size(kWidth, kMips, 4);
+    Image array_img{};
+    bool ok = create_1d(ctx, &array_img, kWidth, kMips, kLayers,
+                        VK_FORMAT_R8G8B8A8_UNORM, sampled_usage,
+                        VK_IMAGE_VIEW_TYPE_1D_ARRAY, 0, kLayers);
+    if (!ok) return false;
+
+    bool layout_ok = true;
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        for (uint32_t m = 0; m < kMips; ++m) {
+            VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, m, l};
+            VkSubresourceLayout lay{};
+            vkGetImageSubresourceLayout(ctx.device, array_img.image, &sub,
+                                        &lay);
+            const uint32_t wm = mip_width(kWidth, m);
+            const uint64_t off = l * layer_bytes + mip_offset(kWidth, m, 4);
+            if (lay.offset != off || lay.rowPitch != wm * 4ull ||
+                lay.size != static_cast<uint64_t>(wm) * 4ull ||
+                lay.arrayPitch != layer_bytes ||
+                lay.depthPitch != layer_bytes)
+                layout_ok = false;
+        }
+    }
+    EXPECT(layout_ok,
+           "1D array subresource layout is tightly packed layer-major");
+    if (layout_ok)
+        std::printf("ok   1D image layout: %u layers x %u mips "
+                    "(widths 8/4/2/1), layer stride %llu bytes\n",
+                    kLayers, kMips,
+                    static_cast<unsigned long long>(layer_bytes));
+
+    std::vector<uint8_t> dense_staging;
+    struct CopyAt {
+        uint64_t off;
+        VkBufferImageCopy r;
+    };
+    std::vector<CopyAt> uploads;
+    for (uint32_t m = 0; m < kMips; ++m) {
+        const uint32_t wm = mip_width(kWidth, m);
+        CopyAt ca{};
+        ca.off = dense_staging.size();
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            const uint64_t src =
+                l * layer_bytes + mip_offset(kWidth, m, 4);
+            dense_staging.insert(
+                dense_staging.end(), array_data.begin() + src,
+                array_data.begin() + src + static_cast<size_t>(wm) * 4);
+        }
+        ca.r.bufferOffset = ca.off;
+        ca.r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, 0, kLayers};
+        ca.r.imageExtent = {wm, 1, 1};
+        uploads.push_back(ca);
+    }
+    {
+        VkDeviceMemory sm = VK_NULL_HANDLE;
+        VkBuffer sb = make_buffer(ctx, dense_staging.size(),
+                                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+        if (!sb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memcpy(map, dense_staging.data(), dense_staging.size());
+        vkUnmapMemory(ctx.device, sm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        for (const CopyAt& ca : uploads)
+            vkCmdCopyBufferToImage(ctx.cb, sb, array_img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &ca.r);
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT |
+                            VK_ACCESS_SHADER_READ_BIT;
+        bar.image = array_img.image;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0,
+                                kLayers};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &bar);
+        ok = ok && submit_cb("1D array upload submit");
+        destroy_buffer(ctx, sb, sm);
+    }
+
+    {
+        const uint32_t w0 = mip_width(kWidth, 0);
+        const uint64_t mip0_bytes = static_cast<uint64_t>(w0) * kLayers * 4;
+        const uint64_t single_bytes =
+            static_cast<uint64_t>(mip_width(kWidth, 2)) * 4;
+        const uint64_t padded_bytes = 12ull * 4;
+        const uint64_t total = mip0_bytes + single_bytes + padded_bytes + 16;
+        VkDeviceMemory rm = VK_NULL_HANDLE;
+        VkBuffer rb = make_buffer(ctx, total, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  &rm);
+        if (!rb) return false;
+        void* map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map));
+        std::memset(map, 0xA5, total);
+        vkUnmapMemory(ctx.device, rm);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        uint64_t off = 0;
+        VkBufferImageCopy r{};
+        r.bufferOffset = off;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kLayers};
+        r.imageExtent = {w0, 1, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, array_img.image,
+                               VK_IMAGE_LAYOUT_GENERAL, rb, 1, &r);
+        off += mip0_bytes;
+        VkBufferImageCopy subr{};
+        subr.bufferOffset = off;
+        subr.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 1};
+        subr.imageExtent = {mip_width(kWidth, 2), 1, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, array_img.image,
+                               VK_IMAGE_LAYOUT_GENERAL, rb, 1, &subr);
+        off += single_bytes;
+        VkBufferImageCopy padded{};
+        padded.bufferOffset = off;
+        padded.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        padded.imageExtent = {w0, 1, 1};
+        padded.bufferRowLength = 12;
+        padded.bufferImageHeight = 1;
+        vkCmdCopyImageToBuffer(ctx.cb, array_img.image,
+                               VK_IMAGE_LAYOUT_GENERAL, rb, 1, &padded);
+        off += padded_bytes;
+        VkBufferImageCopy partial{};
+        partial.bufferOffset = off;
+        partial.imageOffset = {2, 0, 0};
+        partial.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        partial.imageExtent = {4, 1, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, array_img.image,
+                               VK_IMAGE_LAYOUT_GENERAL, rb, 1, &partial);
+        ok = ok && submit_cb("1D array readback submit");
+        if (ok) {
+            VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0, &map));
+            const uint8_t* got = static_cast<const uint8_t*>(map);
+            bool exact = std::memcmp(got, dense_staging.data(),
+                                     static_cast<size_t>(mip0_bytes)) == 0;
+            const uint64_t so = mip0_bytes;
+            const uint32_t w2 = mip_width(kWidth, 2);
+            const uint64_t src_off =
+                1 * layer_bytes + mip_offset(kWidth, 2, 4);
+            for (uint32_t i = 0; i < w2 * 4; ++i)
+                if (got[so + i] != array_data[src_off + i]) exact = false;
+            const uint64_t po = mip0_bytes + single_bytes;
+            for (uint32_t i = 0; i < 12 * 4; ++i) {
+                const uint8_t want = (i < w0 * 4) ? array_data[i] : 0xA5;
+                if (got[po + i] != want) exact = false;
+            }
+            const uint64_t qo = mip0_bytes + single_bytes + padded_bytes;
+            for (uint32_t i = 0; i < 4 * 4; ++i)
+                if (got[qo + i] != array_data[2 * 4 + i]) exact = false;
+            vkUnmapMemory(ctx.device, rm);
+            EXPECT(exact,
+                   "1D array transfer/readback, padded row and partial copy");
+            if (exact)
+                std::printf("ok   1D array transfer readback: %llu-byte mip0 "
+                            "multi-layer + mip2 layer1 + padded + x=2 "
+                            "width=4 exact\n",
+                            static_cast<unsigned long long>(mip0_bytes));
+            ok = ok && exact;
+        }
+        destroy_buffer(ctx, rb, rm);
+    }
+    // 1D image-to-image copy: select mip0/layer1 from the array image and
+    // copy into a single-layer 1D destination.
+    {
+        Image cpy_dst{};
+        bool cok = create_1d(ctx, &cpy_dst, kWidth, 1, 1,
+                             VK_FORMAT_R8G8B8A8_UNORM,
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+        const uint32_t w0 = mip_width(kWidth, 0);
+        const size_t bytes = static_cast<size_t>(w0) * 4;
+        VkDeviceMemory rm = VK_NULL_HANDLE;
+        VkBuffer rbuf =
+            make_buffer(ctx, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+        cok = cok && rbuf != VK_NULL_HANDLE;
+        if (cok) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.extent = {w0, 1, 1};
+            vkCmdCopyImage(ctx.cb, array_img.image,
+                           VK_IMAGE_LAYOUT_GENERAL, cpy_dst.image,
+                           VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {w0, 1, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, cpy_dst.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, rbuf, 1, &r);
+            cok = submit_cb("1D image copy submit");
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                const uint64_t src_off =
+                    layer_bytes + mip_offset(kWidth, 0, 4);
+                const bool exact = std::memcmp(
+                    map, array_data.data() + src_off, bytes) == 0;
+                vkUnmapMemory(ctx.device, rm);
+                EXPECT(exact, "1D image-to-image copy exact");
+                if (exact)
+                    std::printf("ok   1D image copy: mip0 layer1 -> 1D "
+                                "destination %zu bytes exact\n", bytes);
+                cok = exact;
+            }
+        }
+        destroy_buffer(ctx, rbuf, rm);
+        destroy_image(ctx, &cpy_dst);
+        ok = ok && cok;
+    }
+    {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkImageMemoryBarrier bar{};
+        bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        bar.srcQueueFamilyIndex = bar.dstQueueFamilyIndex =
+            VK_QUEUE_FAMILY_IGNORED;
+        bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+        bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bar.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bar.image = array_img.image;
+        bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 0,
+                                kLayers};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                             nullptr, 0, nullptr, 1, &bar);
+        ok = ok && submit_cb("1D array sample transition submit");
+    }
+    VkImageView array_layer1_view = VK_NULL_HANDLE;
+    {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = array_img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_1D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 1, 1};
+        const VkResult r = vkCreateImageView(ctx.device, &vi, nullptr,
+                                             &array_layer1_view);
+        EXPECT(r == VK_SUCCESS, "1D view selecting array layer 1 accepted");
+        if (r == VK_SUCCESS)
+            std::printf("ok   1D layer view: baseArrayLayer=1 full mip range "
+                        "accepted\n");
+        ok = ok && r == VK_SUCCESS;
+    }
+    VkImageView array_subset_view = VK_NULL_HANDLE;
+    {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = array_img.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, kMips, 1, 2};
+        const VkResult r = vkCreateImageView(ctx.device, &vi, nullptr,
+                                             &array_subset_view);
+        EXPECT(r == VK_SUCCESS,
+               "1D_ARRAY subset view base=1 layers=2 accepted");
+        if (r == VK_SUCCESS)
+            std::printf("ok   1D_ARRAY subset view: baseArrayLayer=1 "
+                        "layerCount=2 accepted\n");
+        ok = ok && r == VK_SUCCESS;
+    }
+
+    // ---- single-layer 1D image with mip ladder -----------------------------
+    const std::vector<uint8_t> one_data =
+        build_ladder(kWidth, kMips, 1, 4,
+                     [&](uint32_t l, uint32_t m, uint32_t x, uint32_t c) {
+                         return one_pixel(l, m, x, c);
+                     });
+    Image single_img{};
+    ok = ok && create_1d(ctx, &single_img, kWidth, kMips, 1,
+                         VK_FORMAT_R8G8B8A8_UNORM, sampled_usage,
+                         VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+    ok = ok && upload_ladder(single_img, one_data, kWidth, kMips, 1, 4,
+                             VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             "1D single upload submit");
+
+    // ---- 1D shadow images (R8_UNORM compare) -------------------------------
+    const uint8_t shadow_vals0[8] = {10, 250, 60, 200, 120, 180, 128, 129};
+    const uint8_t shadow_vals1[8] = {250, 10, 200, 60, 180, 120, 129, 128};
+    auto shadow_one_pixel = [&](uint32_t, uint32_t, uint32_t x,
+                                uint32_t) -> uint8_t {
+        return shadow_vals0[x & 7u];
+    };
+    auto shadow_array_pixel = [&](uint32_t layer, uint32_t, uint32_t x,
+                                  uint32_t) -> uint8_t {
+        return layer == 0 ? shadow_vals0[x & 7u] : shadow_vals1[x & 7u];
+    };
+    const std::vector<uint8_t> shadow_one_data =
+        build_ladder(kWidth, 1, 1, 1,
+                     [&](uint32_t l, uint32_t m, uint32_t x, uint32_t) {
+                         return shadow_one_pixel(l, m, x, 0);
+                     });
+    const std::vector<uint8_t> shadow_array_data =
+        build_ladder(kWidth, 1, kShadowLayers, 1,
+                     [&](uint32_t l, uint32_t m, uint32_t x, uint32_t) {
+                         return shadow_array_pixel(l, m, x, 0);
+                     });
+    Image shadow_img{}, shadow_array_img{};
+    ok = ok && create_1d(ctx, &shadow_img, kWidth, 1, 1, VK_FORMAT_R8_UNORM,
+                         sampled_usage, VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+    ok = ok && create_1d(ctx, &shadow_array_img, kWidth, 1, kShadowLayers,
+                         VK_FORMAT_R8_UNORM, sampled_usage,
+                         VK_IMAGE_VIEW_TYPE_1D_ARRAY, 0, kShadowLayers);
+    ok = ok && upload_ladder(shadow_img, shadow_one_data, kWidth, 1, 1, 1,
+                             VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             "1D shadow upload submit");
+    ok = ok && upload_ladder(shadow_array_img, shadow_array_data, kWidth, 1,
+                             kShadowLayers, 1, VK_IMAGE_ASPECT_COLOR_BIT,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             "1D array shadow upload submit");
+
+    // ---- shadow format transfer matrix (R8/R16/D16/D32) --------------------
+    for (VkFormat fmt : {VK_FORMAT_R8_UNORM, VK_FORMAT_R16_UNORM,
+                         VK_FORMAT_D16_UNORM, VK_FORMAT_D32_SFLOAT}) {
+        const uint32_t bpp =
+            fmt == VK_FORMAT_R8_UNORM
+                ? 1u
+                : (fmt == VK_FORMAT_R16_UNORM || fmt == VK_FORMAT_D16_UNORM)
+                      ? 2u
+                      : 4u;
+        const VkImageAspectFlags aspect =
+            fmt == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                        : VK_IMAGE_ASPECT_COLOR_BIT;
+        Image simg{};
+        bool sok = create_1d(ctx, &simg, 4, 1, 1, fmt, sampled_usage,
+                             VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+        std::vector<uint8_t> src(4 * bpp);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        if (sok) {
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            VkDeviceMemory rm = VK_NULL_HANDLE;
+            VkBuffer rb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+            bool cok = sb && rb;
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, src.data(), src.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkBufferImageCopy r{};
+                r.imageSubresource = {aspect, 0, 0, 1};
+                r.imageExtent = {4, 1, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sb, simg.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                VkBufferImageCopy wback{};
+                wback.imageSubresource = {aspect, 0, 0, 1};
+                wback.imageExtent = {4, 1, 1};
+                vkCmdCopyImageToBuffer(ctx.cb, simg.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, rb, 1,
+                                       &wback);
+                cok = submit_cb("1D shadow format transfer submit");
+                if (cok) {
+                    VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    cok = std::memcmp(map, src.data(), src.size()) == 0;
+                    vkUnmapMemory(ctx.device, rm);
+                }
+            }
+            EXPECT(cok, "1D shadow format transfer/readback exact");
+            if (cok)
+                std::printf("ok   1D shadow format %d layout/transfer: "
+                            "%zu bytes exact\n",
+                            static_cast<int>(fmt), src.size());
+            ok = ok && cok;
+            destroy_buffer(ctx, sb, sm);
+            destroy_buffer(ctx, rb, rm);
+        }
+        destroy_image(ctx, &simg);
+    }
+
+    // ---- uncompressed colour format transfer matrix -----------------------
+    for (VkFormat fmt : {VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_FORMAT_B8G8R8A8_UNORM,
+                         VK_FORMAT_R8G8B8A8_SRGB}) {
+        Image cimg{};
+        bool cok = create_1d(ctx, &cimg, 4, 1, 1, fmt, sampled_usage,
+                             VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+        std::vector<uint8_t> src(16);
+        for (size_t i = 0; i < src.size(); ++i)
+            src[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+        if (cok) {
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            VkBuffer sb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &sm);
+            VkDeviceMemory rm = VK_NULL_HANDLE;
+            VkBuffer rb = make_buffer(ctx, src.size(),
+                                      VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+            cok = sb && rb;
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, sm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, src.data(), src.size());
+                vkUnmapMemory(ctx.device, sm);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+                VkBufferImageCopy r{};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                r.imageExtent = {4, 1, 1};
+                vkCmdCopyBufferToImage(ctx.cb, sb, cimg.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+                VkBufferImageCopy wback = r;
+                vkCmdCopyImageToBuffer(ctx.cb, cimg.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, rb, 1,
+                                       &wback);
+                cok = submit_cb("1D colour format transfer submit");
+                if (cok) {
+                    VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    cok = std::memcmp(map, src.data(), src.size()) == 0;
+                    vkUnmapMemory(ctx.device, rm);
+                }
+            }
+            EXPECT(cok, "1D colour format transfer/readback exact");
+            if (cok)
+                std::printf("ok   1D colour format %d layout/transfer: "
+                            "%zu bytes exact\n",
+                            static_cast<int>(fmt), src.size());
+            destroy_buffer(ctx, sb, sm);
+            destroy_buffer(ctx, rb, rm);
+        }
+        destroy_image(ctx, &cimg);
+        ok = ok && cok;
+    }
+
+    // ---- render target / framebuffer + clear/readback ----------------------
+    Image color_img{};
+    ok = ok && create_1d(ctx, &color_img, 16, 1, 1,
+                         VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | transfer_usage,
+                         VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+    {
+        VkRenderPass rp1d = VK_NULL_HANDLE;
+        bool cok = ok && create_render_pass(ctx, &rp1d);
+        VkFramebuffer fb1d = VK_NULL_HANDLE;
+        if (cok) {
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp1d;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &color_img.view;
+            fbi.width = 16;
+            fbi.height = 1;
+            fbi.layers = 1;
+            const VkResult fr =
+                vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb1d);
+            EXPECT(fr == VK_SUCCESS, "1D colour attachment framebuffer");
+            if (fr == VK_SUCCESS)
+                std::printf("ok   1D colour attachment framebuffer 16x1 "
+                            "accepted\n");
+            cok = fr == VK_SUCCESS;
+        }
+        Pipeline p_color{};
+        VkSampler smp_color = VK_NULL_HANDLE;
+        if (cok)
+            cok = create_texture_pipeline(ctx, rp1d, "image1d_sample",
+                                          &p_color, 16, 1, nullptr, nullptr,
+                                          1);
+        if (cok) {
+            smp_color = make_sampler(
+                VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                VK_COMPARE_OP_NEVER);
+            cok = smp_color != VK_NULL_HANDLE;
+        }
+        VkDeviceMemory vbm = VK_NULL_HANDLE, rbm = VK_NULL_HANDLE;
+        VkBuffer vbuf = VK_NULL_HANDLE, rbuf = VK_NULL_HANDLE;
+        if (cok) {
+            vbuf = make_buffer(ctx, sizeof kQuad,
+                               VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vbm);
+            rbuf = make_buffer(ctx, 16 * 4ull,
+                               VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rbm);
+            cok = vbuf && rbuf;
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, vbm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                std::memcpy(map, kQuad, sizeof kQuad);
+                vkUnmapMemory(ctx.device, vbm);
+            }
+        }
+        std::vector<uint8_t> got;
+        if (cok)
+            cok = draw_textured(ctx, &p_color, rp1d, fb1d, color_img,
+                                single_img, smp_color, vbuf, rbuf, rbm, &got,
+                                nullptr, 16, 1);
+        if (cok) {
+            std::vector<uint8_t> want(16 * 4, 0);
+            for (uint32_t px = 0; px < 16; ++px) {
+                const UV uv = interp_uv(px, 0, kSize);
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                sample_exact(one_pixel, 0, 0, kWidth, q16c(uv.u), false,
+                             rgba);
+                std::memcpy(want.data() + px * 4, rgba, 4);
+            }
+            const bool exact = got == want;
+            EXPECT(exact, "1D colour attachment draw/readback exact");
+            if (exact) {
+                std::printf("ok   1D colour attachment draw: 16x1 target "
+                            "16/16 pixels exact\n");
+                color_draw_bytes = got;
+            }
+            cok = exact;
+        }
+        destroy_pipeline(ctx, &p_color);
+        destroy_buffer(ctx, vbuf, vbm);
+        destroy_buffer(ctx, rbuf, rbm);
+        if (smp_color) vkDestroySampler(ctx.device, smp_color, nullptr);
+        if (fb1d) vkDestroyFramebuffer(ctx.device, fb1d, nullptr);
+        if (rp1d) vkDestroyRenderPass(ctx.device, rp1d, nullptr);
+        ok = ok && cok;
+    }
+    {
+        VkClearColorValue clear{};
+        clear.float32[0] = 0.25f;
+        clear.float32[1] = 0.5f;
+        clear.float32[2] = 0.75f;
+        clear.float32[3] = 1.0f;
+        VkDeviceMemory rm = VK_NULL_HANDLE;
+        VkBuffer rbuf = make_buffer(ctx, 16 * 4,
+                                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rm);
+        bool cok = rbuf != VK_NULL_HANDLE;
+        if (cok) {
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                          1};
+            vkCmdClearColorImage(ctx.cb, color_img.image,
+                                 VK_IMAGE_LAYOUT_GENERAL, &clear, 1,
+                                 &range);
+            VkBufferImageCopy r{};
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {16, 1, 1};
+            vkCmdCopyImageToBuffer(ctx.cb, color_img.image,
+                                   VK_IMAGE_LAYOUT_GENERAL, rbuf, 1, &r);
+            cok = submit_cb("1D colour clear/readback submit");
+            if (cok) {
+                void* map = nullptr;
+                VK_CHECK(vkMapMemory(ctx.device, rm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                const uint8_t* got = static_cast<const uint8_t*>(map);
+                const uint8_t want[4] = {
+                    static_cast<uint8_t>(std::lround(0.25f * 255.0f)),
+                    static_cast<uint8_t>(std::lround(0.5f * 255.0f)),
+                    static_cast<uint8_t>(std::lround(0.75f * 255.0f)), 255};
+                bool exact = true;
+                for (uint32_t x = 0; x < 16; ++x)
+                    for (int c = 0; c < 4; ++c)
+                        if (got[x * 4 + c] != want[c]) exact = false;
+                if (exact)
+                    color_clear_bytes.assign(
+                        reinterpret_cast<const uint8_t*>(map),
+                        reinterpret_cast<const uint8_t*>(map) + 16 * 4);
+                vkUnmapMemory(ctx.device, rm);
+                EXPECT(exact, "1D colour clear/readback exact");
+                if (exact)
+                    std::printf("ok   1D colour clear/readback: 16 texels "
+                                "=%u,%u,%u,%u\n",
+                                want[0], want[1], want[2], want[3]);
+                cok = exact;
+            }
+        }
+        destroy_buffer(ctx, rbuf, rm);
+        ok = ok && cok;
+    }
+
+    // ---- sampled 1D / 1D_ARRAY graphics draws ------------------------------
+    VkRenderPass rp = VK_NULL_HANDLE;
+    Image target{};
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_render_pass(ctx, &rp);
+    ok = ok && create_image_format(
+                   ctx, &target, kSize, kSize,
+                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    ok = ok && create_framebuffer(ctx, rp, target, &fb, kSize);
+    Pipeline p_sample{}, p_grad{}, p_array{}, p_shadow{}, p_array_shadow{};
+    ok = ok && create_texture_pipeline(ctx, rp, "image1d_sample", &p_sample,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "image1d_grad", &p_grad,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "image1d_array_sample",
+                                       &p_array, kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "image1d_shadow", &p_shadow,
+                                       kSize);
+    ok = ok && create_texture_pipeline(ctx, rp, "image1d_array_shadow",
+                                       &p_array_shadow, kSize);
+
+    VkSampler smp_nearest_border = make_sampler(
+        VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, false, VK_COMPARE_OP_NEVER);
+    VkSampler smp_linear_repeat = make_sampler(
+        VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+        VK_COMPARE_OP_NEVER);
+    VkSampler smp_linear_mip = make_sampler(
+        VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+        VK_COMPARE_OP_NEVER);
+    VkSampler smp_array_nearest = make_sampler(
+        VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+        VK_COMPARE_OP_NEVER);
+    VkSampler smp_array_linear_repeat = make_sampler(
+        VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_REPEAT, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+        VK_COMPARE_OP_NEVER);
+    VkSampler smp_shadow = make_sampler(
+        VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true, VK_COMPARE_OP_LESS);
+    VkSampler smp_array_shadow = make_sampler(
+        VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true, VK_COMPARE_OP_LESS);
+    ok = ok && smp_nearest_border && smp_linear_repeat && smp_linear_mip &&
+         smp_array_nearest && smp_array_linear_repeat && smp_shadow &&
+         smp_array_shadow;
+
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb =
+        make_buffer(ctx, kSize * kSize * 4ull,
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    ok = ok && rb != VK_NULL_HANDLE;
+
+    auto run_draw = [&](const char* name, Pipeline& pipe, const Image& tex,
+                        VkSampler sampler, bool xform_uv,
+                        auto&& expect) -> bool {
+        Vertex verts[6];
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+            if (xform_uv)
+                verts[i].uv[0] = verts[i].uv[0] * 2.0f - 1.0f;
+        }
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof verts,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                  &vb_mem);
+        if (!vb) return false;
+        void* vb_map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0,
+                             &vb_map));
+        std::memcpy(vb_map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+        std::vector<uint8_t> got;
+        bool g = draw_textured(ctx, &pipe, rp, fb, target, tex, sampler, vb,
+                               rb, rb_mem, &got, nullptr, kSize);
+        std::vector<uint8_t> want(kSize * kSize * 4, 0);
+        for (uint32_t py = 0; py < kSize; ++py) {
+            for (uint32_t px = 0; px < kSize; ++px) {
+                uint8_t rgba[4] = {0, 0, 0, 0};
+                expect(px, py, rgba);
+                std::memcpy(want.data() +
+                                (static_cast<size_t>(py) * kSize + px) * 4,
+                            rgba, 4);
+            }
+        }
+        uint32_t mm = 0;
+        if (g)
+            g = compare_images(got, want, 0, name, &mm) && mm == 0;
+        EXPECT(g, name);
+        if (g)
+            std::printf("ok   %s: %u/%u pixels exact\n", name,
+                        kSize * kSize, kSize * kSize);
+        if (g) out_all.insert(out_all.end(), got.begin(), got.end());
+        destroy_buffer(ctx, vb, vb_mem);
+        return g;
+    };
+
+    Image array_layer1 = array_img;
+    array_layer1.view = array_layer1_view;
+
+    // 1. Single 1D nearest + clamp-to-border on U + 1D view of layer 1.
+    ok = ok && run_draw("1d nearest border", p_sample, array_layer1,
+                        smp_nearest_border, true,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const float u = uv.u * 2.0f - 1.0f;
+                            if (!(u == u) || u < 0.0f || u > 1.0f) {
+                                out[0] = out[1] = out[2] = out[3] = 255;
+                                return;
+                            }
+                            sample_exact(array_pixel, 1, 0, kWidth, q16c(u),
+                                         false, out);
+                        });
+
+    // 2. Single 1D linear + U repeat (span -1..1).
+    ok = ok && run_draw("1d linear repeat", p_sample, single_img,
+                        smp_linear_repeat, true,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const float u = uv.u * 2.0f - 1.0f;
+                            sample_exact(one_pixel, 0, 0, kWidth,
+                                         q16m(u, 1), true, out);
+                        });
+
+    // 3. Single 1D explicit-gradient trilinear mip blend (bands 0..3).
+    ok = ok && run_draw("1d trilinear grad mips", p_grad, single_img,
+                        smp_linear_mip, false,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const uint32_t band = py / 4u;
+                            const uint32_t qu = q16c(uv.u);
+                            uint8_t a[4] = {0, 0, 0, 0};
+                            sample_exact(one_pixel, 0, band,
+                                         mip_width(kWidth, band), qu, true,
+                                         a);
+                            if (band < kMips - 1) {
+                                uint8_t b[4] = {0, 0, 0, 0};
+                                sample_exact(one_pixel, 0, band + 1,
+                                             mip_width(kWidth, band + 1), qu,
+                                             true, b);
+                                for (int c = 0; c < 4; ++c)
+                                    out[c] = static_cast<uint8_t>(
+                                        (a[c] * 32768 + b[c] * 32768 + 32768) >>
+                                        16);
+                            } else {
+                                for (int c = 0; c < 4; ++c) out[c] = a[c];
+                            }
+                        });
+
+    // 4. 1D array nearest, four layer bands.
+    ok = ok && run_draw("1d array nearest", p_array, array_img,
+                        smp_array_nearest, false,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const uint32_t layer = py / 4u;
+                            sample_exact(array_pixel, layer, 0, kWidth,
+                                         q16c(uv.u), false, out);
+                        });
+
+    // 5. 1D array linear + U repeat, four layer bands.
+    ok = ok && run_draw("1d array linear repeat", p_array, array_img,
+                        smp_array_linear_repeat, true,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const uint32_t layer = py / 4u;
+                            const float u = uv.u * 2.0f - 1.0f;
+                            sample_exact(array_pixel, layer, 0, kWidth,
+                                         q16m(u, 1), true, out);
+                        });
+
+    // 6. 1D shadow compare (sampler1DShadow, compare LESS, ref 0.5).
+    ok = ok && run_draw("1d shadow compare", p_shadow, shadow_img,
+                        smp_shadow, false,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const uint32_t x = clamp_i(
+                                static_cast<int64_t>(
+                                    (static_cast<uint64_t>(q16c(uv.u)) *
+                                     kWidth) >>
+                                    16),
+                                kWidth);
+                            const uint8_t raw = shadow_vals0[x];
+                            const uint8_t v = raw > 128 ? 255 : 0;
+                            out[0] = out[1] = out[2] = out[3] = v;
+                        });
+
+    // 7. 1D array shadow compare (sampler1DArrayShadow, layers 0/1).
+    ok = ok && run_draw("1d array shadow compare", p_array_shadow,
+                        shadow_array_img, smp_array_shadow, false,
+                        [&](uint32_t px, uint32_t py, uint8_t out[4]) {
+                            const UV uv = interp_uv(px, py, kSize);
+                            const uint32_t layer = py / 8u;
+                            const uint32_t x = clamp_i(
+                                static_cast<int64_t>(
+                                    (static_cast<uint64_t>(q16c(uv.u)) *
+                                     kWidth) >>
+                                    16),
+                                kWidth);
+                            const uint8_t raw =
+                                layer == 0 ? shadow_vals0[x]
+                                           : shadow_vals1[x];
+                            const uint8_t v = raw > 128 ? 255 : 0;
+                            out[0] = out[1] = out[2] = out[3] = v;
+                        });
+
+    if (ok && color_draw_bytes.size() == 16 * 4)
+        out_all.insert(out_all.end(), color_draw_bytes.begin(),
+                       color_draw_bytes.end());
+    if (ok && color_clear_bytes.size() == 16 * 4)
+        out_all.insert(out_all.end(), color_clear_bytes.begin(),
+                       color_clear_bytes.end());
+
+    // ---- 1D integer compute fetch + explicit Lod-0 TEX ---------------------
+    {
+        const std::vector<uint8_t> uint_data =
+            build_ladder(kWidth, 1, 1, 4,
+                         [&](uint32_t, uint32_t m, uint32_t x, uint32_t c) {
+                             return array_pixel(0, m, x, c);
+                         });
+        const std::vector<uint8_t> sint_data =
+            build_ladder(kWidth, 1, kLayers, 4,
+                         [&](uint32_t l, uint32_t m, uint32_t x, uint32_t c) {
+                             return array_pixel(l, m, x, c);
+                         });
+        Image uint_img{}, sint_img{};
+        bool iok = create_1d(ctx, &uint_img, kWidth, 1, 1,
+                             VK_FORMAT_R8G8B8A8_UINT, sampled_usage,
+                             VK_IMAGE_VIEW_TYPE_1D, 0, 1);
+        iok = iok && create_1d(ctx, &sint_img, kWidth, 1, kLayers,
+                               VK_FORMAT_R8G8B8A8_SINT, sampled_usage,
+                               VK_IMAGE_VIEW_TYPE_1D_ARRAY, 0, kLayers);
+        iok = iok && upload_ladder(uint_img, uint_data, kWidth, 1, 1, 4,
+                                   VK_IMAGE_ASPECT_COLOR_BIT,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   "1D integer UINT upload submit");
+        iok = iok && upload_ladder(sint_img, sint_data, kWidth, 1, kLayers,
+                                   4, VK_IMAGE_ASPECT_COLOR_BIT,
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                   "1D array integer SINT upload submit");
+        constexpr size_t kIntBytes = 64 * 16;
+        std::vector<uint8_t> want_u(kIntBytes, 0), want_i(kIntBytes, 0);
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t x = i & 7u;
+            const uint32_t layer = (i >> 3) & 3u;
+            for (uint32_t slot = 0; slot < 2; ++slot) {
+                const uint32_t lane = slot * 32u + i;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint8_t bu = array_pixel(0, 0, x, c);
+                    const uint32_t wu = bu;
+                    std::memcpy(want_u.data() + (lane * 4u + c) * 4u, &wu,
+                                4);
+                    const uint8_t bi = array_pixel(layer, 0, x, c);
+                    const uint32_t wi = static_cast<uint32_t>(
+                        static_cast<int32_t>(static_cast<int8_t>(bi)));
+                    std::memcpy(want_i.data() + (lane * 4u + c) * 4u, &wi,
+                                4);
+                }
+            }
+        }
+        auto run_int = [&](const char* name, const char* spv,
+                           const Image& img, VkFormat fmt,
+                           const std::vector<uint8_t>& want) -> bool {
+            (void)fmt;
+            IntPipeline ip{};
+            bool good = create_int_pipeline(ctx, spv, &ip);
+            VkSampler ismp = VK_NULL_HANDLE;
+            good = good &&
+                   create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                      VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                      VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                      &ismp);
+            VkDeviceMemory om = VK_NULL_HANDLE;
+            VkBuffer ob =
+                make_buffer(ctx, kIntBytes,
+                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &om);
+            good = good && ob != VK_NULL_HANDLE;
+            if (good) {
+                update_int_desc(ctx, ip, img.view, ismp, ob, kIntBytes);
+                VkResult sr = VK_SUCCESS;
+                good = dispatch_int(ctx, ip, &sr) && sr == VK_SUCCESS;
+                if (good) {
+                    void* map = nullptr;
+                    VK_CHECK(vkMapMemory(ctx.device, om, 0, VK_WHOLE_SIZE, 0,
+                                         &map));
+                    const uint8_t* got = static_cast<const uint8_t*>(map);
+                    const bool exact =
+                        std::memcmp(got, want.data(), kIntBytes) == 0;
+                    if (exact)
+                        out_all.insert(out_all.end(), got,
+                                       got + kIntBytes);
+                    vkUnmapMemory(ctx.device, om);
+                    EXPECT(exact, name);
+                    if (exact)
+                        std::printf("ok   %s: %zu/%zu words exact\n", name,
+                                    kIntBytes / 4, kIntBytes / 4);
+                    good = exact;
+                }
+            }
+            destroy_int_pipeline(ctx, &ip);
+            destroy_buffer(ctx, ob, om);
+            if (ismp) vkDestroySampler(ctx.device, ismp, nullptr);
+            return good;
+        };
+        iok = iok && run_int("1D RGBA8_UINT texelFetch + Lod-0 sample",
+                             "image1d_fetch_u.spv", uint_img,
+                             VK_FORMAT_R8G8B8A8_UINT, want_u);
+        iok = iok &&
+              run_int("1D array RGBA8_SINT texelFetch + Lod-0 sample",
+                      "image1d_array_fetch_i.spv", sint_img,
+                      VK_FORMAT_R8G8B8A8_SINT, want_i);
+        ok = ok && iok;
+        destroy_image(ctx, &uint_img);
+        destroy_image(ctx, &sint_img);
+    }
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(out_all.data()),
+                  static_cast<std::streamsize>(out_all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    // ---- negative create/view matrix ---------------------------------------
+    auto expect_image_fail = [&](const char* what, uint32_t w, uint32_t h,
+                                 uint32_t d, uint32_t mips, uint32_t layers,
+                                 VkSampleCountFlagBits samples,
+                                 VkImageCreateFlags flags,
+                                 VkImageUsageFlags usage,
+                                 VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM)
+        -> bool {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = fmt;
+        ii.extent = {w, h, d};
+        ii.mipLevels = mips;
+        ii.arrayLayers = layers;
+        ii.samples = samples;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = usage;
+        ii.flags = flags;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r != VK_SUCCESS, what);
+        if (r != VK_SUCCESS)
+            std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                        static_cast<int>(r));
+        return r != VK_SUCCESS;
+    };
+    const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
+    ok = ok && expect_image_fail("1D height 2", 8, 2, 1, 1, 1, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D depth 2", 8, 1, 2, 1, 1, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D width 0", 0, 1, 1, 1, 1, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D width 4097", 4097, 1, 1, 1, 1, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D compressed format", 8, 1, 1, 1, 1, one,
+                                 0, sampled_usage,
+                                 VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+    ok = ok && expect_image_fail("1D numeric colour", 8, 1, 1, 1, 1, one, 0,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+    ok = ok && expect_image_fail("1D storage-only format", 8, 1, 1, 1, 1,
+                                 one, 0, sampled_usage, VK_FORMAT_R32_UINT);
+    ok = ok && expect_image_fail("1D narrow R8G8", 8, 1, 1, 1, 1, one, 0,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_FORMAT_R8G8_UNORM);
+    ok = ok && expect_image_fail("1D depth D24S8", 8, 1, 1, 1, 1, one, 0,
+                                 VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                                 VK_FORMAT_D24_UNORM_S8_UINT);
+    ok = ok && expect_image_fail("1D storage usage", 8, 1, 1, 1, 1, one, 0,
+                                 VK_IMAGE_USAGE_STORAGE_BIT);
+    ok = ok && expect_image_fail("1D input-attachment usage", 8, 1, 1, 1, 1,
+                                 one, 0,
+                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+    ok = ok && expect_image_fail(
+                   "1D depth-attachment usage", 8, 1, 1, 1, 1, one, 0,
+                   VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                   VK_FORMAT_D32_SFLOAT);
+    ok = ok && expect_image_fail("1D 4x MSAA", 8, 1, 1, 1, 1,
+                                 VK_SAMPLE_COUNT_4_BIT, 0,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    ok = ok && expect_image_fail("1D colour-attachment array", 8, 1, 1, 1,
+                                 2, one, 0,
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    ok = ok && expect_image_fail(
+                   "1D cube-compatible flag", 8, 1, 1, 1, 1, one,
+                   VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled_usage);
+    ok = ok && expect_image_fail(
+                   "1D 2D_ARRAY_COMPATIBLE flag", 8, 1, 1, 1, 1, one,
+                   VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, sampled_usage);
+    ok = ok && expect_image_fail("1D arrayLayers 65", 8, 1, 1, 1, 65, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D mipLevels 5", 8, 1, 1, 5, 1, one, 0,
+                                 sampled_usage);
+    ok = ok && expect_image_fail("1D integer mipLevels 2", 8, 1, 1, 2, 1,
+                                 one, 0, sampled_usage,
+                                 VK_FORMAT_R8G8B8A8_UINT);
+
+    auto make_view_fail = [&](const char* what, const Image& img,
+                              VkImageViewType vt, VkFormat fmt,
+                              VkImageAspectFlags aspect, uint32_t levels,
+                              uint32_t base, uint32_t count) -> bool {
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = img.image;
+        vi.viewType = vt;
+        vi.format = fmt;
+        vi.subresourceRange = {aspect, 0, levels, base, count};
+        VkImageView v = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImageView(ctx.device, &vi, nullptr, &v);
+        if (v) vkDestroyImageView(ctx.device, v, nullptr);
+        EXPECT(r != VK_SUCCESS, what);
+        if (r != VK_SUCCESS)
+            std::printf("ok   %s rejected loudly (VkResult %d)\n", what,
+                        static_cast<int>(r));
+        return r != VK_SUCCESS;
+    };
+    Image img2d{};
+    ok = ok && create_image_format(ctx, &img2d, 8, 8, sampled_usage);
+    const VkImageAspectFlags ca = VK_IMAGE_ASPECT_COLOR_BIT;
+    ok = ok && make_view_fail("1D view on 2D image", img2d,
+                              VK_IMAGE_VIEW_TYPE_1D,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, 1, 0, 1);
+    ok = ok && make_view_fail("2D view on 1D image", single_img,
+                              VK_IMAGE_VIEW_TYPE_2D,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 0, 1);
+    ok = ok && make_view_fail("3D view on 1D image", single_img,
+                              VK_IMAGE_VIEW_TYPE_3D,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 0, 1);
+    ok = ok && make_view_fail("CUBE view on 1D image", single_img,
+                              VK_IMAGE_VIEW_TYPE_CUBE,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 0, 6);
+    ok = ok && make_view_fail("1D_ARRAY view on 2D image", img2d,
+                              VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, 1, 0, 1);
+    ok = ok && make_view_fail("1D view layerCount 2", array_img,
+                              VK_IMAGE_VIEW_TYPE_1D,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 0, 2);
+    ok = ok && make_view_fail("1D view layer overrun", array_img,
+                              VK_IMAGE_VIEW_TYPE_1D,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 4, 1);
+    ok = ok && make_view_fail("1D_ARRAY partial mip range", array_img,
+                              VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, 2, 0, kLayers);
+    ok = ok && make_view_fail("1D_ARRAY layer range overrun", array_img,
+                              VK_IMAGE_VIEW_TYPE_1D_ARRAY,
+                              VK_FORMAT_R8G8B8A8_UNORM, ca, kMips, 3, 2);
+    ok = ok && make_view_fail("1D view format mismatch", single_img,
+                              VK_IMAGE_VIEW_TYPE_1D,
+                              VK_FORMAT_R8G8B8A8_SRGB, ca, kMips, 0, 1);
+
+    // ---- negative copy region matrix ---------------------------------------
+    {
+        Image cpy_img{};
+        bool cok = create_1d(ctx, &cpy_img, kWidth, 1, 2,
+                             VK_FORMAT_R8G8B8A8_UNORM, transfer_usage,
+                             VK_IMAGE_VIEW_TYPE_1D_ARRAY, 0, 2);
+        const size_t bsz = 64;
+        VkDeviceMemory bm = VK_NULL_HANDLE;
+        VkBuffer bb =
+            make_buffer(ctx, bsz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &bm);
+        cok = cok && bb != VK_NULL_HANDLE;
+        if (cok) {
+            void* map = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, bm, 0, VK_WHOLE_SIZE, 0, &map));
+            std::memset(map, 0xA5, bsz);
+            vkUnmapMemory(ctx.device, bm);
+            VkCommandBufferBeginInfo bi{};
+            bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+            VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+            auto bad_copy = [&](int32_t ox, int32_t oy, int32_t oz,
+                                uint32_t w, uint32_t h, uint32_t d,
+                                uint32_t base, uint32_t count) {
+                VkBufferImageCopy r{};
+                r.imageOffset = {ox, oy, oz};
+                r.imageExtent = {w, h, d};
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, base,
+                                      count};
+                vkCmdCopyImageToBuffer(ctx.cb, cpy_img.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, bb, 1, &r);
+            };
+            bad_copy(0, 0, 0, kWidth, 2, 1, 0, 1);    // height 2 on height 1
+            bad_copy(0, 0, 0, kWidth, 1, 2, 0, 1);    // depth 2
+            bad_copy(0, 1, 0, kWidth, 1, 1, 0, 1);    // y offset 1
+            bad_copy(0, 0, 1, kWidth, 1, 1, 0, 1);    // z offset 1
+            bad_copy(2, 0, 0, kWidth, 1, 1, 0, 1);    // x overrun
+            bad_copy(0, 0, 0, kWidth, 1, 1, 1, 2);    // layer overrun
+            cok = submit_cb("1D bad copy submit");
+            if (cok) {
+                VK_CHECK(vkMapMemory(ctx.device, bm, 0, VK_WHOLE_SIZE, 0,
+                                     &map));
+                const uint8_t* got = static_cast<const uint8_t*>(map);
+                bool untouched = true;
+                for (size_t i = 0; i < bsz; ++i)
+                    if (got[i] != 0xA5) untouched = false;
+                vkUnmapMemory(ctx.device, bm);
+                EXPECT(untouched, "1D bad copy regions rejected loudly");
+                if (untouched)
+                    std::printf("ok   1D bad copy matrix: height/depth/"
+                                "offsets/extent/layer regions rejected, "
+                                "buffer untouched\n");
+                cok = untouched;
+            }
+        }
+        destroy_buffer(ctx, bb, bm);
+        destroy_image(ctx, &cpy_img);
+        ok = ok && cok;
+    }
+
+    // ---- descriptor/view mismatches (fresh device per failed submit) -------
+    auto fresh_draw_reject = [&](const char* what, const char* frag,
+                                 bool src_is_1d, VkImageViewType vt) -> bool {
+        Ctx n;
+        if (!n.init(false)) return false;
+        VkRenderPass nrp = VK_NULL_HANDLE;
+        Image nt{}, ns{};
+        VkFramebuffer nfb = VK_NULL_HANDLE;
+        Pipeline np{};
+        bool good =
+            create_render_pass(n, &nrp) &&
+            create_image_format(n, &nt, kSize, kSize,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+            create_framebuffer(n, nrp, nt, &nfb, kSize) &&
+            create_texture_pipeline(n, nrp, frag, &np, kSize);
+        if (good) {
+            if (src_is_1d)
+                good = create_1d(n, &ns, kWidth, 1, 1,
+                                 VK_FORMAT_R8G8B8A8_UNORM, sampled_usage, vt,
+                                 0, 1);
+            else
+                good = create_image_format(n, &ns, 8, 8, sampled_usage,
+                                           VK_FORMAT_R8G8B8A8_UNORM);
+        }
+        VkSampler smp = VK_NULL_HANDLE;
+        if (good)
+            good = create_sampler(n, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  &smp);
+        VkDeviceMemory vbm = VK_NULL_HANDLE, nrm = VK_NULL_HANDLE;
+        VkBuffer nvb = VK_NULL_HANDLE, nrb = VK_NULL_HANDLE;
+        if (good) {
+            nvb = make_buffer(n, sizeof kQuad, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vbm);
+            nrb = make_buffer(n, kSize * kSize * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &nrm);
+            good = nvb && nrb;
+            if (good) {
+                void* map = nullptr;
+                if (vkMapMemory(n.device, vbm, 0, VK_WHOLE_SIZE, 0, &map) ==
+                    VK_SUCCESS) {
+                    std::memcpy(map, kQuad, sizeof kQuad);
+                    vkUnmapMemory(n.device, vbm);
+                }
+            }
+        }
+        VkResult sr = VK_SUCCESS;
+        std::vector<uint8_t> got;
+        if (good)
+            good = draw_textured(n, &np, nrp, nfb, nt, ns, smp, nvb, nrb,
+                                 nrm, &got, &sr, kSize) &&
+                   sr != VK_SUCCESS;
+        EXPECT(good, what);
+        if (good)
+            std::printf("ok   %s rejected loudly at submit (VkResult %d)\n",
+                        what, static_cast<int>(sr));
+        destroy_pipeline(n, &np);
+        destroy_buffer(n, nvb, vbm);
+        destroy_buffer(n, nrb, nrm);
+        destroy_image(n, &ns);
+        destroy_image(n, &nt);
+        if (smp) vkDestroySampler(n.device, smp, nullptr);
+        if (nfb) vkDestroyFramebuffer(n.device, nfb, nullptr);
+        if (nrp) vkDestroyRenderPass(n.device, nrp, nullptr);
+        n.destroy();
+        return good;
+    };
+    ok = ok && fresh_draw_reject("sampler1D with 2D view", "image1d_sample",
+                                 false, VK_IMAGE_VIEW_TYPE_2D);
+    ok = ok && fresh_draw_reject("sampler2D with 1D view", "texture_sample",
+                                 true, VK_IMAGE_VIEW_TYPE_1D);
+    ok = ok && fresh_draw_reject("sampler1DArray with 1D view",
+                                 "image1d_array_sample", true,
+                                 VK_IMAGE_VIEW_TYPE_1D);
+
+    destroy_pipeline(ctx, &p_sample);
+    destroy_pipeline(ctx, &p_grad);
+    destroy_pipeline(ctx, &p_array);
+    destroy_pipeline(ctx, &p_shadow);
+    destroy_pipeline(ctx, &p_array_shadow);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    if (smp_nearest_border)
+        vkDestroySampler(ctx.device, smp_nearest_border, nullptr);
+    if (smp_linear_repeat)
+        vkDestroySampler(ctx.device, smp_linear_repeat, nullptr);
+    if (smp_linear_mip)
+        vkDestroySampler(ctx.device, smp_linear_mip, nullptr);
+    if (smp_array_nearest)
+        vkDestroySampler(ctx.device, smp_array_nearest, nullptr);
+    if (smp_array_linear_repeat)
+        vkDestroySampler(ctx.device, smp_array_linear_repeat, nullptr);
+    if (smp_shadow) vkDestroySampler(ctx.device, smp_shadow, nullptr);
+    if (smp_array_shadow)
+        vkDestroySampler(ctx.device, smp_array_shadow, nullptr);
+    if (array_subset_view)
+        vkDestroyImageView(ctx.device, array_subset_view, nullptr);
+    if (array_layer1_view)
+        vkDestroyImageView(ctx.device, array_layer1_view, nullptr);
+    destroy_image(ctx, &img2d);
+    destroy_image(ctx, &color_img);
+    destroy_image(ctx, &shadow_array_img);
+    destroy_image(ctx, &shadow_img);
+    destroy_image(ctx, &single_img);
+    destroy_image(ctx, &array_img);
     return ok;
 }
 
@@ -8361,6 +9904,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures volume: PASS\n");
+        return 0;
+    }
+
+    // Bounded core 1D images/views (host and RTL).
+    if (std::getenv("AURORA_VK_IMAGE1D_ONLY") ||
+        std::getenv("AURORA_VK_IMAGE1D_OUT")) {
+        const char* image1d_out = std::getenv("AURORA_VK_IMAGE1D_OUT");
+        const bool image1d_ok = test_1d(ctx, image1d_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "1D test leaves no live ICD objects");
+        if (!image1d_ok || g_failures) {
+            std::fprintf(stderr, "test_textures 1d: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures 1d: PASS\n");
         return 0;
     }
 

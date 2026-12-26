@@ -827,7 +827,8 @@ bool test_limits_and_features(Ctx& ctx) {
     VkPhysicalDeviceProperties p{};
     vkGetPhysicalDeviceProperties(ctx.phys, &p);
     EXPECT(p.apiVersion >= VK_API_VERSION_1_3, "API 1.3 reported");
-    EXPECT(p.limits.maxImageDimension2D == 4096 &&
+    EXPECT(p.limits.maxImageDimension1D == 4096 &&
+               p.limits.maxImageDimension2D == 4096 &&
                p.limits.maxImageDimensionCube == 4096 &&
                p.limits.maxImageDimension3D == 256 &&
                p.limits.maxImageArrayLayers == 64 &&
@@ -1568,8 +1569,45 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
            "3D unsupported BC6H query rejected");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.width == 4096 && ifp.maxExtent.height == 1 &&
+               ifp.maxExtent.depth == 1 && ifp.maxArrayLayers == 64 &&
+               ifp.maxMipLevels == 13 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT &&
+               ifp.maxResourceSize >= (1ull << 31),
+           "1D sampled RGBA8 query limits");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                 0, &ifp) == VK_SUCCESS &&
+               ifp.maxExtent.height == 1 && ifp.maxArrayLayers == 1 &&
+               ifp.maxMipLevels == 13,
+           "1D colour-attachment query is single-layer 1x");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1,
+           "1D integer sampled query maxMipLevels=1");
+    EXPECT(query(VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                 0, &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 64,
+           "1D shadow transfer-only query accepted");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                 &ifp) != VK_SUCCESS,
+           "1D storage usage query rejected");
+    EXPECT(query(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
-           "1D query rejected");
+           "1D compressed query rejected");
+    EXPECT(query(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) != VK_SUCCESS,
+           "1D numeric colour query rejected");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR, sampled,
+                 VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) != VK_SUCCESS,
+           "1D cube-flag query rejected");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_OPTIMAL, sampled, 0, &ifp) == VK_SUCCESS,
            "optimal tiling query accepted");
@@ -1611,8 +1649,52 @@ bool test_create_negative_matrix(Ctx& ctx) {
     const VkSampleCountFlagBits one = VK_SAMPLE_COUNT_1_BIT;
     const VkImageUsageFlags sampled =
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    fail("1D image rejected", VK_IMAGE_TYPE_1D, VK_FORMAT_R8G8B8A8_UNORM,
-         8, 8, 1, 1, 1, one, 0, sampled);
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_1D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 1, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = one;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = sampled;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS, "1D sampled/transfer image accepted");
+    }
+    fail("1D height 2 rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 2, 1, 1, 1, one, 0, sampled);
+    fail("1D depth 2 rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 2, 1, 1, one, 0, sampled);
+    fail("1D compressed format rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, 1, 1, 1, 1, one, 0, sampled);
+    fail("1D numeric colour rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 1, 1, 1, 1, one, 0,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    fail("1D storage usage rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 1, one, 0,
+         VK_IMAGE_USAGE_STORAGE_BIT);
+    fail("1D depth attachment usage rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_D32_SFLOAT, 8, 1, 1, 1, 1, one, 0,
+         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+    fail("1D MSAA rejected", VK_IMAGE_TYPE_1D, VK_FORMAT_R8G8B8A8_UNORM,
+         8, 1, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    fail("1D cube-compatible flag rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 1, one,
+         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled);
+    fail("1D arrayLayers 65 rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 65, one, 0, sampled);
+    fail("1D width 4097 rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 4097, 1, 1, 1, 1, one, 0, sampled);
+    fail("1D colour attachment array rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 2, one, 0,
+         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;

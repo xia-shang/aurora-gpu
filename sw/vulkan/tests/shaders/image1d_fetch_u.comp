@@ -1,0 +1,15 @@
+#version 450
+// Bounded core 1D integer texelFetch + explicit Lod-0 nearest sample
+// (usampler1D -> uvec4, OpImageFetch + TEX with scalar 1D coordinate).
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0) uniform usampler1D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    data[i] = texelFetch(uTex, x, 0);
+    float u = (float(x) + 0.5) / 8.0;
+    data[32u + i] = textureLod(uTex, u, 0.0);
+}

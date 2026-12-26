@@ -566,6 +566,7 @@ struct Emitted {
     bool sampled_arrayed = false;
     bool sampled_cube = false;
     bool sampled_volume = false;
+    bool sampled_1d = false;
     // G6.9g.2: fragment subpass input attachment (Dim=SubpassData).
     bool sampled_subpass = false;
     uint32_t input_attachment_index = 0;
@@ -2492,7 +2493,8 @@ private:
                     auto sampled_dim_ok = [](const Type* im) {
                         if (im->image_dim == 2)
                             return im->image_arrayed == 0;  // 3D (no array)
-                        return im->image_dim == 1 || im->image_dim == 3;
+                        return im->image_dim == 0 || im->image_dim == 1 ||
+                               im->image_dim == 3;  // 1D (incl. 1D array)
                     };
                     if (!sampled_dim_ok(image) || image->image_depth > 1 ||
                         image->image_arrayed > 1 || image->image_ms != 0 ||
@@ -2770,6 +2772,7 @@ private:
             bool sampled_arrayed = false;
             bool sampled_cube = false;
             bool sampled_volume = false;
+            bool sampled_1d = false;
             bool sampled_depth = false;
             bool image_array = false;
             bool runtime_array = false;
@@ -2793,6 +2796,7 @@ private:
             bool sampled_arrayed = false;
             bool sampled_cube = false;
             bool sampled_volume = false;
+            bool sampled_1d = false;
             bool sampled_depth = false;
             bool image_array = false;
             bool runtime_array = false;
@@ -3008,6 +3012,7 @@ private:
                     sampled_arrayed = image->image_arrayed != 0;
                     sampled_cube = image->image_dim == 3;
                     sampled_volume = image->image_dim == 2;
+                    sampled_1d = image->image_dim == 0;
                     sampled_depth = image->image_depth != 0;
                     sampled =
                         !is_int
@@ -3084,8 +3089,8 @@ private:
             }
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, storage_format, sampled_arrayed,
-                             sampled_cube, sampled_volume, sampled_depth,
-                             image_array, runtime_array, count,
+                             sampled_cube, sampled_volume, sampled_1d,
+                             sampled_depth, image_array, runtime_array, count,
                              input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
@@ -3102,6 +3107,7 @@ private:
             slot.sampled_arrayed = descs[i].sampled_arrayed;
             slot.sampled_cube = descs[i].sampled_cube;
             slot.sampled_volume = descs[i].sampled_volume;
+            slot.sampled_1d = descs[i].sampled_1d;
             slot.sampled_depth = descs[i].sampled_depth;
             slot.input_attachment_index =
                 descs[i].input_attachment_index;
@@ -6821,6 +6827,7 @@ private:
             e.sampled_arrayed = img && img->image_arrayed != 0;
             e.sampled_cube = img && img->image_dim == 3;
             e.sampled_volume = img && img->image_dim == 2;
+            e.sampled_1d = img && img->image_dim == 0;
             e.sampled_subpass = img && img->image_dim == 6;
             e.tex_desc = p.tex_desc;
             e.uniform = true;
@@ -10461,16 +10468,30 @@ private:
         const bool arrayed = image.sampled_arrayed;
         const bool cube = image.sampled_cube;
         const bool volume = image.sampled_volume;
+        const bool one_d = image.sampled_1d;
         const uint32_t coord_min =
-            volume ? 3u : ((cube ? 3u : 2u) + (arrayed ? 1u : 0u));
-        if (!coord.is_vector() || coord.count() < coord_min)
+            one_d ? (arrayed ? 2u : 1u)
+                  : (volume ? 3u : ((cube ? 3u : 2u) + (arrayed ? 1u : 0u)));
+        const bool coord_shape_ok =
+            coord_min == 1u ? (!coord.is_vector() || coord.count() >= 1u)
+                            : (coord.is_vector() && coord.count() >= coord_min);
+        if (!coord_shape_ok)
             return fail(error,
                         std::string(what) + " coordinate must be a " +
-                            (volume ? "vec3 (u, v, w)"
-                                    : (cube ? (arrayed ? "vec4 (x, y, z, layer)"
-                                                       : "vec3 (x, y, z)")
-                                            : (arrayed ? "vec3 (u, v, layer)"
-                                                       : "vec2"))));
+                            (one_d ? (arrayed ? "vec2 (u, layer)"
+                                              : "scalar float (u)")
+                                    : (volume ? "vec3 (u, v, w)"
+                                              : (cube ? (arrayed
+                                                             ? "vec4 (x, y, z, layer)"
+                                                             : "vec3 (x, y, z)")
+                                                      : (arrayed
+                                                             ? "vec3 (u, v, layer)"
+                                                             : "vec2")))));
+        for (uint32_t k = 0; k < coord_min; ++k)
+            if (coord.comp(k).ty != "float")
+                return fail(error, std::string(what) +
+                                       " coordinate components must be "
+                                       "32-bit float");
         // G6.6r: explicit-LOD sampling accepts Lod (any finite float for
         // colour/Dref -> TXL; the historical constant +0.0 -> TEX) and Grad
         // (explicit screen-space gradients -> TEX.GRAD) operands.
@@ -10524,12 +10545,20 @@ private:
             if (!operand(gradx_id, &gradx, error) ||
                 !operand(grady_id, &grady, error))
                 return false;
-            const uint32_t need = (volume || cube) ? 3u : 2u;
-            if (!gradx.is_vector() || !grady.is_vector() ||
-                gradx.count() < need || grady.count() < need)
+            const uint32_t need =
+                one_d ? 1u : ((volume || cube) ? 3u : 2u);
+            const bool grad_shape_ok =
+                need == 1u
+                    ? ((!gradx.is_vector() || gradx.count() >= 1u) &&
+                       (!grady.is_vector() || grady.count() >= 1u))
+                    : (gradx.is_vector() && grady.is_vector() &&
+                       gradx.count() >= need && grady.count() >= need);
+            if (!grad_shape_ok)
                 return fail(error, std::string(what) + " Grad operands must be " +
                                        (need == 3u ? "vec3 derivatives"
-                                                   : "vec2 derivatives"));
+                                                   : (need == 1u
+                                                          ? "scalar 1D derivatives"
+                                                          : "vec2 derivatives")));
             for (uint32_t k = 0; k < need; ++k) {
                 if (gradx.comp(k).ty != "float" ||
                     grady.comp(k).ty != "float")
@@ -10561,19 +10590,31 @@ private:
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
             gxu = gradx.comp(0).text;
-            gxv = gradx.comp(1).text;
             gyu = grady.comp(0).text;
-            gyv = grady.comp(1).text;
+            if (one_d) {
+                gxv = "0.000000e+00";
+                gyv = "0.000000e+00";
+            } else {
+                gxv = gradx.comp(1).text;
+                gyv = grady.comp(1).text;
+            }
             if (volume) {
                 gxw = gradx.comp(2).text;
                 gyw = grady.comp(2).text;
             }
         } else if (!explicit_lod) {
             const bool ok_grad =
-                value_derivative(coord.comp(0), false, &gxu, error) &&
-                value_derivative(coord.comp(1), false, &gxv, error) &&
-                value_derivative(coord.comp(0), true, &gyu, error) &&
-                value_derivative(coord.comp(1), true, &gyv, error);
+                one_d
+                    ? (value_derivative(coord.comp(0), false, &gxu, error) &&
+                       value_derivative(coord.comp(0), true, &gyu, error))
+                    : (value_derivative(coord.comp(0), false, &gxu, error) &&
+                       value_derivative(coord.comp(1), false, &gxv, error) &&
+                       value_derivative(coord.comp(0), true, &gyu, error) &&
+                       value_derivative(coord.comp(1), true, &gyv, error));
+            if (one_d) {
+                gxv = "0.000000e+00";
+                gyv = "0.000000e+00";
+            }
             if (!ok_grad)
                 return fail(error,
                             "OpImageSampleImplicitLod needs the fragment UV "
@@ -10597,11 +10638,13 @@ private:
         out.uniform = false;
         const std::string desc = image.tex_desc;
         const std::string cx = coord.comp(0).text;
-        const std::string cy = coord.comp(1).text;
+        const std::string cy =
+            one_d ? std::string("0.000000e+00") : coord.comp(1).text;
         const std::string cz =
             (cube || volume) ? coord.comp(2).text : std::string();
         const std::string layer =
-            arrayed ? coord.comp(cube ? 3u : 2u).text : std::string();
+            arrayed ? coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text
+                    : std::string();
         const std::string lod = use_txl ? lod_val.text : std::string();
         const bool lod0_form = explicit_lod && !use_explicit_grad;
         for (uint32_t c = 0; c < 4; ++c) {
@@ -10758,18 +10801,31 @@ private:
         const bool arrayed = image.sampled_arrayed;
         const bool cube = image.sampled_cube;
         const bool volume = image.sampled_volume;
+        const bool one_d = image.sampled_1d;
         const uint32_t coord_min =
-            volume ? 3u : ((cube ? 3u : 2u) + (arrayed ? 1u : 0u));
-        if (!coord.is_vector() || coord.count() < coord_min)
+            one_d ? (arrayed ? 2u : 1u)
+                  : (volume ? 3u : ((cube ? 3u : 2u) + (arrayed ? 1u : 0u)));
+        const bool coord_shape_ok =
+            coord_min == 1u ? (!coord.is_vector() || coord.count() >= 1u)
+                            : (coord.is_vector() && coord.count() >= coord_min);
+        if (!coord_shape_ok)
             return fail(error, std::string(what) +
                                    " coordinate must be a " +
-                                   (volume ? "vec3 (u, v, w)"
-                                           : (cube ? (arrayed
-                                                          ? "vec4 (x, y, z, layer)"
-                                                          : "vec3 (x, y, z)")
-                                                    : (arrayed
-                                                           ? "vec3/vec4 (u, v, layer...)"
-                                                           : "vec2"))));
+                                   (one_d ? (arrayed
+                                                 ? "vec3 (u, layer, ref)"
+                                                 : "scalar float (u)")
+                                           : (volume ? "vec3 (u, v, w)"
+                                                     : (cube ? (arrayed
+                                                                    ? "vec4 (x, y, z, layer)"
+                                                                    : "vec3 (x, y, z)")
+                                                              : (arrayed
+                                                                     ? "vec3/vec4 (u, v, layer...)"
+                                                                     : "vec2")))));
+        for (uint32_t k = 0; k < coord_min; ++k)
+            if (coord.comp(k).ty != "float")
+                return fail(error, std::string(what) +
+                                       " coordinate components must be "
+                                       "32-bit float");
         if (dref.ty != "float")
             return fail(error, std::string(what) +
                                    " reference must be a float");
@@ -10822,12 +10878,20 @@ private:
             if (!operand(gradx_id, &gradx, error) ||
                 !operand(grady_id, &grady, error))
                 return false;
-            const uint32_t need = (volume || cube) ? 3u : 2u;
-            if (!gradx.is_vector() || !grady.is_vector() ||
-                gradx.count() < need || grady.count() < need)
+            const uint32_t need =
+                one_d ? 1u : ((volume || cube) ? 3u : 2u);
+            const bool grad_shape_ok =
+                need == 1u
+                    ? ((!gradx.is_vector() || gradx.count() >= 1u) &&
+                       (!grady.is_vector() || grady.count() >= 1u))
+                    : (gradx.is_vector() && grady.is_vector() &&
+                       gradx.count() >= need && grady.count() >= need);
+            if (!grad_shape_ok)
                 return fail(error, std::string(what) + " Grad operands must be " +
                                        (need == 3u ? "vec3 derivatives"
-                                                   : "vec2 derivatives"));
+                                                   : (need == 1u
+                                                          ? "scalar 1D derivatives"
+                                                          : "vec2 derivatives")));
             for (uint32_t k = 0; k < need; ++k) {
                 if (gradx.comp(k).ty != "float" ||
                     grady.comp(k).ty != "float")
@@ -10840,19 +10904,31 @@ private:
         std::string gxw = "0.000000e+00", gyw = "0.000000e+00";
         if (use_explicit_grad) {
             gxu = gradx.comp(0).text;
-            gxv = gradx.comp(1).text;
             gyu = grady.comp(0).text;
-            gyv = grady.comp(1).text;
+            if (one_d) {
+                gxv = "0.000000e+00";
+                gyv = "0.000000e+00";
+            } else {
+                gxv = gradx.comp(1).text;
+                gyv = grady.comp(1).text;
+            }
             if (volume) {
                 gxw = gradx.comp(2).text;
                 gyw = grady.comp(2).text;
             }
         } else if (!explicit_lod) {
             const bool ok_grad =
-                value_derivative(coord.comp(0), false, &gxu, error) &&
-                value_derivative(coord.comp(1), false, &gxv, error) &&
-                value_derivative(coord.comp(0), true, &gyu, error) &&
-                value_derivative(coord.comp(1), true, &gyv, error);
+                one_d
+                    ? (value_derivative(coord.comp(0), false, &gxu, error) &&
+                       value_derivative(coord.comp(0), true, &gyu, error))
+                    : (value_derivative(coord.comp(0), false, &gxu, error) &&
+                       value_derivative(coord.comp(1), false, &gxv, error) &&
+                       value_derivative(coord.comp(0), true, &gyu, error) &&
+                       value_derivative(coord.comp(1), true, &gyv, error));
+            if (one_d) {
+                gxv = "0.000000e+00";
+                gyv = "0.000000e+00";
+            }
             if (!ok_grad)
                 return fail(error,
                             std::string(what) +
@@ -10874,11 +10950,13 @@ private:
         out.uniform = false;
         const std::string desc = image.tex_desc;
         const std::string cx = coord.comp(0).text;
-        const std::string cy = coord.comp(1).text;
+        const std::string cy =
+            one_d ? std::string("0.000000e+00") : coord.comp(1).text;
         const std::string cz =
             (cube || volume) ? coord.comp(2).text : std::string();
         const std::string layer =
-            arrayed ? coord.comp(cube ? 3u : 2u).text : std::string();
+            arrayed ? coord.comp(one_d ? 1u : (cube ? 3u : 2u)).text
+                    : std::string();
         if (!use_explicit_grad && explicit_lod) {
             if (volume) {
                 out.text = tmp_expr(
@@ -10988,16 +11066,32 @@ private:
         }
         const bool arrayed = image.sampled_arrayed;
         const bool volume = image.sampled_volume;
-        const uint32_t coord_min = volume ? 3u : (arrayed ? 3u : 2u);
-        if (!coord.is_vector() || coord.count() < coord_min)
+        const bool one_d = image.sampled_1d;
+        const uint32_t coord_min =
+            one_d ? (arrayed ? 2u : 1u)
+                  : (volume ? 3u : (arrayed ? 3u : 2u));
+        const bool coord_shape_ok =
+            one_d && coord_min == 1u
+                ? (!coord.is_vector() || coord.count() >= 1u)
+                : (coord.is_vector() && coord.count() >= coord_min);
+        if (!coord_shape_ok)
             return fail(error,
-                        coord_min == 3u
-                            ? "OpImageFetch coordinate must be an ivec3"
-                            : "OpImageFetch coordinate must be an ivec2");
+                        one_d ? (arrayed
+                                     ? "OpImageFetch coordinate must be an ivec2"
+                                     : "OpImageFetch coordinate must be an int")
+                              : (coord_min == 3u
+                                     ? "OpImageFetch coordinate must be an ivec3"
+                                     : "OpImageFetch coordinate must be an ivec2"));
         for (uint32_t c = 0; c < coord_min; ++c)
             if (coord.comp(c).ty != "i32")
                 return fail(error,
                             "OpImageFetch coordinate must be 32-bit integer");
+        const std::string cx = coord.comp(0).text;
+        const std::string cy = one_d ? std::string("0") : coord.comp(1).text;
+        const std::string cz =
+            volume ? coord.comp(2).text : std::string("0");
+        const std::string layer =
+            arrayed ? coord.comp(one_d ? 1u : 2u).text : std::string();
         Emitted out;
         const bool int_result = image.sampled_int;
         out.ty = int_result ? "i32" : "float";
@@ -11010,43 +11104,33 @@ private:
                 ce.text = tmp_expr(
                     volume
                         ? "call i32 @aurora.texture_fetch_i32_3d(i32 " +
-                              image.tex_desc + ", i32 " +
-                              coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " +
-                              coord.comp(2).text + ", i32 " +
+                              image.tex_desc + ", i32 " + cx + ", i32 " +
+                              cy + ", i32 " + cz + ", i32 " +
                               std::to_string(c) + ")"
                         : (arrayed
                                ? "call i32 @aurora.texture_fetch_i32_array(i32 " +
-                                     image.tex_desc + ", i32 " +
-                                     coord.comp(0).text + ", i32 " +
-                                     coord.comp(1).text + ", i32 " +
-                                     coord.comp(2).text + ", i32 " +
-                                     std::to_string(c) + ")"
+                                     image.tex_desc + ", i32 " + cx +
+                                     ", i32 " + cy + ", i32 " + layer +
+                                     ", i32 " + std::to_string(c) + ")"
                                : "call i32 @aurora.texture_fetch_i32(i32 " +
-                                     image.tex_desc + ", i32 " +
-                                     coord.comp(0).text + ", i32 " +
-                                     coord.comp(1).text + ", i32 " +
+                                     image.tex_desc + ", i32 " + cx +
+                                     ", i32 " + cy + ", i32 " +
                                      std::to_string(c) + ")"));
             } else {
                 ce.text = tmp_expr(
                     volume
                         ? "call float @aurora.texture_fetch_3d(i32 " +
-                              image.tex_desc + ", i32 " +
-                              coord.comp(0).text + ", i32 " +
-                              coord.comp(1).text + ", i32 " +
-                              coord.comp(2).text + ", i32 " +
+                              image.tex_desc + ", i32 " + cx + ", i32 " +
+                              cy + ", i32 " + cz + ", i32 " +
                               std::to_string(c) + ")"
                         : (arrayed
                                ? "call float @aurora.texture_fetch_array(i32 " +
-                                     image.tex_desc + ", i32 " +
-                                     coord.comp(0).text + ", i32 " +
-                                     coord.comp(1).text + ", i32 " +
-                                     coord.comp(2).text + ", i32 " +
-                                     std::to_string(c) + ")"
+                                     image.tex_desc + ", i32 " + cx +
+                                     ", i32 " + cy + ", i32 " + layer +
+                                     ", i32 " + std::to_string(c) + ")"
                                : "call float @aurora.texture_fetch(i32 " +
-                                     image.tex_desc + ", i32 " +
-                                     coord.comp(0).text + ", i32 " +
-                                     coord.comp(1).text + ", i32 " +
+                                     image.tex_desc + ", i32 " + cx +
+                                     ", i32 " + cy + ", i32 " +
                                      std::to_string(c) + ")"));
             }
             out.comps.push_back(ce);

@@ -116,6 +116,11 @@ struct BindingSlot {
     // isampler3D / sampler3DShadow).  The ICD requires a VK_IMAGE_TYPE_3D
     // image and matching VK_IMAGE_VIEW_TYPE_3D view.
     bool sampled_volume = false;
+    // Bounded core 1D sampled image (sampler1D / sampler1DArray and integer /
+    // shadow variants).  The ICD requires a VK_IMAGE_TYPE_1D image and a
+    // matching VK_IMAGE_VIEW_TYPE_1D / 1D_ARRAY view; the TMU sees a height-1
+    // descriptor with the V operand fixed to zero by the compiler.
+    bool sampled_1d = false;
     // G5.4: shadow/depth sampled image (OpTypeImage Depth=1).  Null
     // sampled-image descriptors use a conservative R8_UNORM compare
     // descriptor whose compare op is NEVER and whose reads are zero.

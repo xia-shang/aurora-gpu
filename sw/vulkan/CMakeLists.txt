@@ -801,6 +801,32 @@ foreach(shader volume_fetch_u volume_fetch_i volume_sample_u volume_sample_i)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- bounded core 1D texture shaders -------------------------------------
+foreach(shader image1d_sample image1d_grad image1d_array_sample image1d_lod_array image1d_shadow image1d_array_shadow)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (core 1D)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+foreach(shader image1d_fetch_u image1d_array_fetch_i)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (core 1D)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- textured cube demo shaders -----------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -1274,6 +1300,10 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
   shader_volume_sample_u shader_volume_sample_i
+  shader_image1d_sample_frag shader_image1d_grad_frag
+  shader_image1d_array_sample_frag shader_image1d_lod_array_frag
+  shader_image1d_shadow_frag shader_image1d_array_shadow_frag
+  shader_image1d_fetch_u shader_image1d_array_fetch_i
   shader_bda shader_bda_breadth shader_bda_atomic shader_bda_graph
   shader_bda_graphs shader_bda_select shader_bda_atomics shader_bda_ptr_ops
   shader_bda_rowmajor shader_bda_uvec2 shader_row_major_layout
@@ -1814,7 +1844,11 @@ add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_volume_lod_nz_frag shader_volume_shadow_src_frag
   shader_volume_shadow_lod_src_frag
   shader_volume_fetch_u shader_volume_fetch_i
-  shader_volume_sample_u shader_volume_sample_i)
+  shader_volume_sample_u shader_volume_sample_i
+  shader_image1d_sample_frag shader_image1d_grad_frag
+  shader_image1d_array_sample_frag shader_image1d_lod_array_frag
+  shader_image1d_shadow_frag shader_image1d_array_shadow_frag
+  shader_image1d_fetch_u shader_image1d_array_fetch_i)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
@@ -1852,6 +1886,11 @@ set_tests_properties(texture_volume_host PROPERTIES
 add_test(NAME texture_bcpartial_host COMMAND test_textures)
 set_tests_properties(texture_bcpartial_host PROPERTIES
   ENVIRONMENT "AURORA_VK_BCPARTIAL_ONLY=1")
+# Bounded core 1D images/views: sampled/transfer/colour-attachment layout,
+# nearest/linear/mip/wrap/compare/integer sampling and loud negative matrix.
+add_test(NAME texture_1d_host COMMAND test_textures)
+set_tests_properties(texture_1d_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_IMAGE1D_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -4202,6 +4241,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/volume_rtl")
   set_tests_properties(texture_volume_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # Bounded core 1D images/views through the ICD/RefBackend and RTL
+  # SimBackend: 16x16 nearest/linear/trilinear/array/shadow draws, integer
+  # compute fetches and a 1D colour clear/readback must match byte-exact.
+  add_test(NAME texture_1d_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_1d_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/image1d_rtl")
+  set_tests_properties(texture_1d_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

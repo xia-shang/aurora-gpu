@@ -1374,7 +1374,7 @@ VkPhysicalDevice_T* physical_device() {
 
         VkPhysicalDeviceLimits& l = p.limits;
         std::memset(&l, 0, sizeof l);
-        l.maxImageDimension1D = 1;
+        l.maxImageDimension1D = 4096;
         l.maxImageDimension2D = 4096;
         l.maxImageDimension3D = aurora::abi::TEXTURE_MAX_DEPTH;
         l.maxImageDimensionCube = 4096;
@@ -1984,6 +1984,33 @@ bool is_volume_image_format(VkFormat format) {
            format == VK_FORMAT_R8G8B8A8_UINT ||
            format == VK_FORMAT_R8G8B8A8_SINT ||
            is_shadow_sample_format(format);
+}
+
+// Bounded core 1D image subset: uncompressed linear sampled/transfer formats
+// shared with 2D plus the RGBA8 colour-attachment role.  Block-compressed
+// BC/ASTC, numeric colour, storage-only, depth/stencil-attachment and
+// narrow R8/R8G8 colour-attachment formats are rejected loudly for 1D.
+bool is_1d_image_format(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UNORM ||
+           format == VK_FORMAT_B8G8R8A8_UNORM ||
+           format == VK_FORMAT_R8G8B8A8_SRGB ||
+           format == VK_FORMAT_R8G8B8A8_UINT ||
+           format == VK_FORMAT_R8G8B8A8_SINT ||
+           is_shadow_sample_format(format);
+}
+
+bool is_supported_1d_image_usage(VkFormat format, VkImageUsageFlags usage) {
+    if (!is_1d_image_format(format) || usage == 0) return false;
+    const VkImageUsageFlags sampled_transfer =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const VkImageUsageFlags allowed =
+        (format == VK_FORMAT_R8G8B8A8_UNORM ||
+         format == VK_FORMAT_B8G8R8A8_UNORM ||
+         format == VK_FORMAT_R8G8B8A8_SRGB)
+            ? (sampled_transfer | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+            : sampled_transfer;
+    return (usage & ~allowed) == 0;
 }
 
 // Depth/stencil attachment formats.  X8_D24_UNORM_PACK32 is depth-only and
@@ -4445,10 +4472,25 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE ||
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
             const bool view_arrayed =
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY ||
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
             const bool view_volume =
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_3D;
+            const bool view_1d =
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_1D ||
+                img.view->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+            if (b.sampled_1d != view_1d) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         (b.sampled_1d
+                              ? " is a 1D sampler (sampler1D/sampler1DArray) "
+                                "and requires a VK_IMAGE_VIEW_TYPE_1D or "
+                                "VK_IMAGE_VIEW_TYPE_1D_ARRAY view"
+                              : " is not a 1D sampler and cannot sample a "
+                                "VK_IMAGE_VIEW_TYPE_1D/1D_ARRAY view");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (b.sampled_cube != view_cube) {
                 *error = "descriptor set " + std::to_string(b.set) +
                          " binding " + std::to_string(b.binding) +
@@ -4464,9 +4506,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          " binding " + std::to_string(b.binding) +
                          (b.sampled_arrayed
                               ? " is an arrayed sampler and requires a "
-                                "matching 2D_ARRAY/CUBE_ARRAY view"
+                                "matching 1D_ARRAY/2D_ARRAY/CUBE_ARRAY view"
                               : " is a non-arrayed sampler and requires a "
-                                "matching 2D/CUBE view");
+                                "matching 1D/2D/CUBE view");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (b.sampled_volume != view_volume) {
@@ -4477,6 +4519,14 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                 "requires a VK_IMAGE_VIEW_TYPE_3D view"
                               : " is a non-volume sampler and cannot sample "
                                 "a VK_IMAGE_VIEW_TYPE_3D view");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (view_1d &&
+                (image->info.imageType != VK_IMAGE_TYPE_1D ||
+                 image->info.extent.height != 1 ||
+                 image->info.extent.depth != 1)) {
+                *error = "1D sampler requires a VK_IMAGE_TYPE_1D image with "
+                         "height=1 and depth=1";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (view_volume &&
@@ -4684,12 +4734,17 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const uint32_t wrap_u =
                 img.sampler ? wrap_mode(img.sampler->address_u)
                             : aurora::abi::TEXTURE_ADDRESS_CLAMP;
+            // 1D samples map to a height-1 2D descriptor with V fixed to 0;
+            // addressModeV/W are ignored by 1D samplers, so keep them at
+            // clamp-to-edge in the descriptor.
             const uint32_t wrap_v =
-                img.sampler ? wrap_mode(img.sampler->address_v)
-                            : aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                (!view_1d && img.sampler)
+                    ? wrap_mode(img.sampler->address_v)
+                    : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             const uint32_t wrap_w =
-                img.sampler ? wrap_mode(img.sampler->address_w)
-                            : aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                (view_volume && img.sampler)
+                    ? wrap_mode(img.sampler->address_w)
+                    : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             uint8_t* d = constants->data() + tex;
             std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
             std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &width, 4);
@@ -15657,12 +15712,47 @@ vkGetPhysicalDeviceImageFormatProperties(
     const VkImageCreateFlags allowed_flags =
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
+    const bool one_d_query = type == VK_IMAGE_TYPE_1D;
     if (!is_supported_image_format(format) ||
-        (type != VK_IMAGE_TYPE_2D && type != VK_IMAGE_TYPE_3D) ||
+        (type != VK_IMAGE_TYPE_1D && type != VK_IMAGE_TYPE_2D &&
+         type != VK_IMAGE_TYPE_3D) ||
         (tiling != VK_IMAGE_TILING_LINEAR &&
          tiling != VK_IMAGE_TILING_OPTIMAL) ||
-        !is_supported_image_usage(format, usage) ||
         (flags & ~allowed_flags) != 0) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
+                 "type %d / tiling %d / usage 0x%x / flags 0x%x is outside "
+                 "the graphics subset",
+                 static_cast<int>(format), static_cast<int>(type),
+                 static_cast<int>(tiling), static_cast<unsigned>(usage),
+                 static_cast<unsigned>(flags));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (one_d_query) {
+        if (!is_1d_image_format(format) ||
+            !is_supported_1d_image_usage(format, usage) || flags != 0) {
+            ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 1D query "
+                     "format %d / usage 0x%x / flags 0x%x is outside the "
+                     "bounded uncompressed sampled/transfer/colour-attachment "
+                     "1D subset",
+                     static_cast<int>(format), static_cast<unsigned>(usage),
+                     static_cast<unsigned>(flags));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        out.maxExtent = {4096, 1, 1};
+        const bool one_d_mips_bounded =
+            is_integer_sampled_format(format) ||
+            (is_depth_image_format(format) &&
+             format != VK_FORMAT_D16_UNORM);
+        out.maxMipLevels =
+            one_d_mips_bounded ? 1u : max_mip_levels_for(4096, 1);
+        out.maxArrayLayers =
+            (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 ? 1u : 64u;
+        out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        out.maxResourceSize = kMaxImageResourceSize;
+        *pImageFormatProperties = out;
+        return VK_SUCCESS;
+    }
+    if (!is_supported_image_usage(format, usage)) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
                  "tiling %d / usage 0x%x is outside the graphics subset",
                  static_cast<int>(format), static_cast<int>(tiling),
@@ -18652,11 +18742,22 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
+    const bool one_d_image = pCreateInfo->imageType == VK_IMAGE_TYPE_1D;
     const bool volume_image = pCreateInfo->imageType == VK_IMAGE_TYPE_3D;
-    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D && !volume_image) {
-        ICD_ERROR("vkCreateImage: only VK_IMAGE_TYPE_2D and VK_IMAGE_TYPE_3D "
-                  "are supported");
+    if (pCreateInfo->imageType != VK_IMAGE_TYPE_1D &&
+        pCreateInfo->imageType != VK_IMAGE_TYPE_2D && !volume_image) {
+        ICD_ERROR("vkCreateImage: only VK_IMAGE_TYPE_1D, VK_IMAGE_TYPE_2D and "
+                  "VK_IMAGE_TYPE_3D are supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (one_d_image && !is_1d_image_format(pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImage: 1D images support only uncompressed "
+                  "RGBA8 UNORM/SRGB/UINT/SINT (plus the BGRA8 UNORM alias) "
+                  "and R8/R16/D16/D32 shadow formats; format %d rejected "
+                  "(compressed/numeric/storage/narrow/depth-attachment "
+                  "formats are not supported as 1D images)",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if (volume_image && !is_volume_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: 3D images support only uncompressed "
@@ -18689,11 +18790,17 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         (volume_image
              ? (pCreateInfo->extent.depth == 0 ||
                 pCreateInfo->extent.depth > max_depth)
-             : pCreateInfo->extent.depth != 1)) {
+             : pCreateInfo->extent.depth != 1) ||
+        (one_d_image &&
+         (pCreateInfo->extent.height != 1 ||
+          pCreateInfo->extent.depth != 1))) {
         ICD_ERROR("vkCreateImage: extent %ux%ux%u is outside the %s subset",
                   pCreateInfo->extent.width, pCreateInfo->extent.height,
                   pCreateInfo->extent.depth,
-                  volume_image ? "3D 1..4096 x 1..4096 x 1..256" : "2D 1..4096");
+                  volume_image ? "3D 1..4096 x 1..4096 x 1..256"
+                               : (one_d_image
+                                      ? "1D 1..4096 x 1 x 1"
+                                      : "2D 1..4096"));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t array_layers = pCreateInfo->arrayLayers;
@@ -18750,17 +18857,17 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         (pCreateInfo->format == VK_FORMAT_R8G8_UNORM ||
          (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
     if (narrow_attachment_role &&
-        (volume_image || pCreateInfo->mipLevels != 1 || array_layers != 1 ||
-         pCreateInfo->flags != 0 ||
+        (one_d_image || volume_image || pCreateInfo->mipLevels != 1 ||
+         array_layers != 1 || pCreateInfo->flags != 0 ||
          pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT)) {
         ICD_ERROR("vkCreateImage: R8/R8G8 colour attachments are bounded to "
                   "1x single-mip single-layer 2D images (format %d, %u mips, "
-                  "%u layers, samples=%d, flags=0x%x, 3D=%d)",
+                  "%u layers, samples=%d, flags=0x%x, 1D=%d, 3D=%d)",
                   static_cast<int>(pCreateInfo->format),
                   pCreateInfo->mipLevels, array_layers,
                   static_cast<int>(pCreateInfo->samples),
                   static_cast<unsigned>(pCreateInfo->flags),
-                  volume_image ? 1 : 0);
+                  one_d_image ? 1 : 0, volume_image ? 1 : 0);
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const bool multisampled =
@@ -18782,7 +18889,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->tiling));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
+    if (one_d_image
+            ? !is_supported_1d_image_usage(pCreateInfo->format,
+                                           pCreateInfo->usage)
+            : !is_supported_image_usage(pCreateInfo->format,
+                                        pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
                   "supported subset (colour: "
                   "RGBA8 UNORM/UINT/SINT: COLOR_ATTACHMENT(opaque only)/"
@@ -18791,16 +18902,46 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "only; RGBA8_UINT/SINT also SAMPLED|TRANSFER; R32_UINT/SINT/"
                   "SFLOAT, RGBA16F/UINT/SINT, R8/R16/RG16 UINT/SINT/SFLOAT: STORAGE|TRANSFER_SRC|"
                   "TRANSFER_DST (STORAGE or transfer-only copy endpoint); "
-                  "depth: DEPTH_STENCIL_ATTACHMENT only)",
+                  "depth: DEPTH_STENCIL_ATTACHMENT only; 1D: SAMPLED/TRANSFER, "
+                  "plus COLOR_ATTACHMENT for RGBA8/BGRA8/sRGB)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
-        if (is_storage_only_format(pCreateInfo->format) &&
-            (pCreateInfo->usage &
-             ~(VK_IMAGE_USAGE_STORAGE_BIT |
-               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-               VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0)
+        if ((is_storage_only_format(pCreateInfo->format) &&
+             (pCreateInfo->usage &
+              ~(VK_IMAGE_USAGE_STORAGE_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0) ||
+            (one_d_image &&
+             (pCreateInfo->usage &
+              ~(VK_IMAGE_USAGE_SAMPLED_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) != 0))
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (one_d_image) {
+        if (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT || multisampled) {
+            ICD_ERROR("vkCreateImage: 1D images must be single-sampled "
+                      "(samples=%d; MSAA 1D images are not supported)",
+                      static_cast<int>(pCreateInfo->samples));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (pCreateInfo->flags != 0) {
+            ICD_ERROR("vkCreateImage: 1D images require flags=0 (cube/2D-array "
+                      "compatibility and other create flags are rejected; "
+                      "got 0x%x)",
+                      static_cast<unsigned>(pCreateInfo->flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if ((pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+            array_layers != 1) {
+            ICD_ERROR("vkCreateImage: 1D colour attachments are single-layer "
+                      "(arrayLayers=%u; 1D array images are sampled/transfer "
+                      "only)",
+                      array_layers);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (volume_image) {
         const VkImageUsageFlags volume_usage =
@@ -19151,13 +19292,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImageView: invalid image");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D &&
+    if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D &&
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+        pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_CUBE &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY &&
         pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_3D) {
-        ICD_ERROR("vkCreateImageView: only 2D, 2D_ARRAY, CUBE, CUBE_ARRAY and "
-                  "3D views are supported (got %d; 1D rejected)",
+        ICD_ERROR("vkCreateImageView: only 1D, 1D_ARRAY, 2D, 2D_ARRAY, CUBE, "
+                  "CUBE_ARRAY and 3D views are supported (got %d)",
                   static_cast<int>(pCreateInfo->viewType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -19173,18 +19316,33 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     const uint32_t image_mips =
         img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t image_layers = image_array_layers(img);
+    const bool one_d_image = img->info.imageType == VK_IMAGE_TYPE_1D;
     const bool volume_image = img->info.imageType == VK_IMAGE_TYPE_3D;
     const bool volume_view = pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_3D;
     const bool cube_view = pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE;
     const bool cube_array_view =
         pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY;
+    const bool one_d_view = pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_1D ||
+                            pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+    const bool one_d_array_view =
+        pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
     const bool array_view =
+        one_d_array_view ||
         pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
         cube_view || cube_array_view;
     if (volume_view != volume_image) {
         ICD_ERROR("vkCreateImageView: 3D views require a VK_IMAGE_TYPE_3D "
                   "image and 3D images require VK_IMAGE_VIEW_TYPE_3D "
                   "(2D/2D_ARRAY/CUBE compatibility views are not supported)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (one_d_view != one_d_image) {
+        ICD_ERROR("vkCreateImageView: 1D views require a VK_IMAGE_TYPE_1D "
+                  "image and 1D images require VK_IMAGE_VIEW_TYPE_1D or "
+                  "VK_IMAGE_VIEW_TYPE_1D_ARRAY (got viewType %d for image "
+                  "type %d)",
+                  static_cast<int>(pCreateInfo->viewType),
+                  static_cast<int>(img->info.imageType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
@@ -19196,9 +19354,9 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         (!array_view && r.layerCount != 1) ||
         (volume_view && (r.baseArrayLayer != 0 || r.layerCount != 1))) {
         ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip 0, "
-                  "levels 1..%u, layers %u..%u of %u; 2D views select one "
-                  "layer; 2D_ARRAY/CUBE/CUBE_ARRAY views need the full mip "
-                  "range; 3D views select layer 0 only)",
+                  "levels 1..%u, layers %u..%u of %u; 1D/2D views select one "
+                  "layer; 1D_ARRAY/2D_ARRAY/CUBE/CUBE_ARRAY views need the "
+                  "full mip range; 3D views select layer 0 only)",
                   image_allowed_aspect_mask(img) == VK_IMAGE_ASPECT_COLOR_BIT
                       ? "colour"
                       : "depth/stencil",
@@ -20579,10 +20737,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     auto layer_view_ok = [&](VkImageView_T* iv, uint32_t required,
                              const char* role, uint32_t index) -> bool {
         if (!rp->multiview) {
-            if (iv->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            if ((iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_1D) ||
                 iv->image->info.arrayLayers != 1) {
                 ICD_ERROR("vkCreateFramebuffer: %s attachment %u must be a "
-                          "non-arrayed 2D view", role, index);
+                          "non-arrayed 2D or 1D view", role, index);
                 return false;
             }
             return true;
@@ -26926,7 +27085,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
             }
         } else {
             if (r.imageOffset.z != 0 || r.imageExtent.depth != 1) {
-                ICD_ERROR("%s: region %u 2D images require imageOffset.z=0 and "
+                ICD_ERROR("%s: region %u 1D/2D images require imageOffset.z=0 and "
                           "imageExtent.depth=1", what, i);
                 return false;
             }
@@ -27178,7 +27337,7 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
         return false;
     }
     if (src->info.imageType != dst->info.imageType) {
-        ICD_ERROR("%s: source and destination image types differ (2D/3D "
+        ICD_ERROR("%s: source and destination image types differ (1D/2D/3D "
                   "mixing is not supported)", what);
         return false;
     }
@@ -27321,7 +27480,7 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
     if (src->info.imageType != VK_IMAGE_TYPE_2D ||
         dst->info.imageType != VK_IMAGE_TYPE_2D) {
         ICD_ERROR("%s: only 2D images (including array layers) are supported; "
-                  "3D blits are rejected", what);
+                  "1D and 3D blits are rejected", what);
         return false;
     }
     if (regions.empty()) {
@@ -27465,6 +27624,12 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
     }
     if (src == dst) {
         ICD_ERROR("%s: source and destination images must be distinct", what);
+        return false;
+    }
+    if (src->info.imageType == VK_IMAGE_TYPE_1D ||
+        dst->info.imageType == VK_IMAGE_TYPE_1D) {
+        ICD_ERROR("%s: 1D images do not support multisampled resolve "
+                  "(1D MSAA images are rejected)", what);
         return false;
     }
     if (image_array_layers(src) != 1 || image_array_layers(dst) != 1) {
@@ -28769,10 +28934,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                                           const char* role,
                                           uint32_t index) -> bool {
         if (dynamic_view_mask == 0) {
-            if (iv->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+            if ((iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_1D) ||
                 iv->image->info.arrayLayers != 1) {
                 ICD_ERROR("vkCmdBeginRendering: %s attachment %u must be a "
-                          "non-arrayed 2D view", role, index);
+                          "non-arrayed 2D or 1D view", role, index);
                 return false;
             }
             return true;

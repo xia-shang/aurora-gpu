@@ -1714,6 +1714,67 @@ void test_array_textures() {
                 "intrinsics; storage arrays rejected\n");
 }
 
+void test_1d_textures() {
+    // Bounded core 1D sampled images: scalar 1D coordinates, 1D_ARRAY
+    // vec2/ivec2 coordinates, scalar 1D gradients and the height-1 2D TEX/TLD
+    // lowering (V operand fixed to zero by the compiler).
+    struct Case {
+        const char* spv;
+        const char* intrinsic;
+        const char* opcode;
+        bool arrayed;
+        aurora::BindingSlot::SampledType sampled;
+    } cases[] = {
+        {"image1d_sample.frag.spv", "@aurora.texture_sample_grad",
+         "TEX.GRAD", false, aurora::BindingSlot::SampledType::Float},
+        {"image1d_grad.frag.spv", "@aurora.texture_sample_grad", "TEX.GRAD",
+         false, aurora::BindingSlot::SampledType::Float},
+        {"image1d_array_sample.frag.spv",
+         "@aurora.texture_sample_grad_array", "TEX.GRAD", true,
+         aurora::BindingSlot::SampledType::Float},
+        {"image1d_lod_array.frag.spv",
+         "@aurora.texture_sample_lod_array", "TXL", true,
+         aurora::BindingSlot::SampledType::Float},
+        {"image1d_shadow.frag.spv", "@aurora.texture_sample_dref_grad",
+         "TEX.GRAD", false, aurora::BindingSlot::SampledType::Float},
+        {"image1d_array_shadow.frag.spv",
+         "@aurora.texture_sample_dref_grad_array", "TEX.GRAD", true,
+         aurora::BindingSlot::SampledType::Float},
+        {"image1d_fetch_u.spv", "@aurora.texture_fetch_i32", "TLD", false,
+         aurora::BindingSlot::SampledType::Uint},
+        {"image1d_array_fetch_i.spv", "@aurora.texture_fetch_i32_array",
+         "TLD", true, aurora::BindingSlot::SampledType::Sint},
+    };
+    for (const Case& c : cases) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+        CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+              "1D texture intrinsic selected");
+        CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+              "1D texture lowers to TEX/TLD/TEX.GRAD/TXL");
+        bool found = false;
+        for (const auto& b : lr.result.bindings) {
+            if (b.binding != 0) continue;
+            found = true;
+            CHECK(b.kind == aurora::BindingSlot::Kind::SampledImage,
+                  "1D texture binding kind");
+            CHECK(b.sampled_1d, "1D sampled metadata recorded");
+            CHECK(b.sampled_arrayed == c.arrayed,
+                  "1D arrayed metadata matches SPIR-V arrayed bit");
+            CHECK(!b.sampled_cube && !b.sampled_volume,
+                  "1D image is neither cube nor volume");
+            CHECK(b.sampled == c.sampled,
+                  "1D sampled type recorded");
+        }
+        CHECK(found, "1D texture binding 0 present");
+    }
+    std::printf("  1D textures/LLVM: sampler1D/sampler1DArray + shadow + "
+                "integer fetch -> scalar/array TEX/TLD/TEX.GRAD/TXL "
+                "with height-1 V=0 lowering\n");
+}
+
 void test_integer_textures() {
     constexpr uint32_t kW = 8, kH = 8;
     constexpr size_t kImgBytes = kW * kH * 4;
@@ -7525,6 +7586,7 @@ int main() {
     test_graphics();
     test_textures();
     test_array_textures();
+    test_1d_textures();
     test_integer_textures();
     test_coopmat();
     test_diagnostics();
