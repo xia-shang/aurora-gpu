@@ -1381,9 +1381,8 @@ void test_validation(GfxContext& ctx) {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         VkImage img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "MSAA RGBA16 with transfer usage rejected");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "MSAA RGBA16 with transfer usage accepted");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
         ii.format = VK_FORMAT_R16_UNORM;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;

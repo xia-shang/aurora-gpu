@@ -971,9 +971,8 @@ bool test_validation(GfxContext& ctx) {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "4x MSAA colour with transfer usage rejected");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "4x MSAA colour with transfer usage accepted");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     // Stencil pipeline with MSAA D24S8 is accepted; with D32_SFLOAT rejected.

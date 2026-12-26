@@ -620,7 +620,7 @@ bool run_combo(GfxContext& ctx, uint32_t samples, uint32_t color_count,
 bool test_validation(GfxContext& ctx) {
     // G6.5c: non-RGBA8 colour MSAA images/passes are supported for RGB10A2,
     // sRGB8_ALPHA8 and RGBA16 (attachment 0 only); other combinations stay
-    // loud (sampled/transfer MSAA usage, RGBA16 at a secondary target).
+    // loud (sampled MSAA usage, RGBA16 at a secondary target).
     for (VkFormat f : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                        VK_FORMAT_R8G8B8A8_SRGB,
                        VK_FORMAT_R16G16B16A16_UNORM}) {
@@ -641,9 +641,8 @@ bool test_validation(GfxContext& ctx) {
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         img = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "4x MSAA non-RGBA8 colour with transfer usage rejected");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+               "4x MSAA non-RGBA8 colour with transfer usage accepted");
         if (img) vkDestroyImage(ctx.device, img, nullptr);
     }
     {
@@ -686,7 +685,7 @@ bool test_validation(GfxContext& ctx) {
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
     }
     std::printf("mrt_msaa: validation: non-RGBA8 4x MSAA targets accepted; "
-                "RGBA16 secondary and MSAA transfer usage rejected\n");
+                "RGBA16 secondary target rejected\n");
     return true;
 }
 

@@ -8040,8 +8040,7 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
         if (!submit(ctx)) return false;
     }
 
-    // G6.5c: 4x MSAA RGB10A2 colour is accepted; multisampled transfer
-    // usage remains rejected loudly.
+    // G6.5c: 4x MSAA RGB10A2 colour is accepted including transfer usage.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -8059,8 +8058,8 @@ bool test_dynamic_rendering_mrt_negative(GfxContext& ctx) {
         if (bad) vkDestroyImage(ctx.device, bad, nullptr);
         ii.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
         bad = VK_NULL_HANDLE;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) != VK_SUCCESS,
-               "4x MSAA RGB10A2 transfer image is rejected loudly");
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) == VK_SUCCESS,
+               "4x MSAA RGB10A2 transfer image is accepted");
         if (bad) vkDestroyImage(ctx.device, bad, nullptr);
     }
     std::printf("dynamic_rendering_mrt: negative validation matrix PASS\n");

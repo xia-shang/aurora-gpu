@@ -27406,34 +27406,25 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         const VkImageUsageFlags attachment_usage =
             depth_msaa ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                        : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        // Colour MSAA images support the resolve/copy setup usage set:
-        // COLOR_ATTACHMENT (when rendered) plus TRANSFER_SRC/DST and
-        // INPUT_ATTACHMENT on the bounded explicit-resolve/ms-to-ms-copy
-        // path.  Transfer usage without INPUT_ATTACHMENT stays rejected for
-        // plain colour attachments (no general multisampled readback).
+        // Colour MSAA images support the Vulkan resolve/attachment usage
+        // set: COLOR_ATTACHMENT plus TRANSFER_SRC/DST for vkCmdResolveImage
+        // and INPUT_ATTACHMENT for the bounded multisampled input path.
         // Depth/stencil MSAA stays attachment-only.
         const VkImageUsageFlags msaa_color_allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
             VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
-        const bool msaa_transfer =
-            (pCreateInfo->usage &
-             (VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-              VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0;
         const bool msaa_bad =
             depth_msaa
                 ? pCreateInfo->usage != attachment_usage
                 : (pCreateInfo->usage == 0 ||
-                   (pCreateInfo->usage & ~msaa_color_allowed) != 0 ||
-                   (msaa_transfer &&
-                    !(pCreateInfo->usage &
-                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)));
+                   (pCreateInfo->usage & ~msaa_color_allowed) != 0);
         if (msaa_bad) {
-            ICD_ERROR("vkCreateImage: 4x/8x images are render-pass "
-                      "attachments (colour resolve/copy setups may add "
-                      "TRANSFER_SRC/DST with INPUT_ATTACHMENT); got usage "
-                      "0x%x", static_cast<unsigned>(pCreateInfo->usage));
+            ICD_ERROR("vkCreateImage: 4x/8x colour images support only "
+                      "COLOR_ATTACHMENT/TRANSFER_SRC/TRANSFER_DST/"
+                      "INPUT_ATTACHMENT usage; got usage 0x%x",
+                      static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }

@@ -1009,7 +1009,7 @@ bool test_validation(GfxContext& ctx) {
         vkDestroyRenderPass(ctx.device, rp1, nullptr);
     }
     // G6.5c: non-RGBA8 4x MSAA colour targets are supported; multisampled
-    // sampled/transfer usage stays rejected loudly.
+    // sampled usage stays rejected loudly.
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;

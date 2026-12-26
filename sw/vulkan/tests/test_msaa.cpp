@@ -1116,9 +1116,8 @@ bool test_validation(GfxContext& ctx) {
            "4x sampled image rejected (no multisampled sampling)");
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "4x transfer usage rejected (resolve is the only readback)");
+                          VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == VK_SUCCESS,
+           "4x transfer source usage accepted for resolve");
     EXPECT(make_image(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ==
                VK_SUCCESS,
@@ -1273,7 +1272,7 @@ bool test_validation(GfxContext& ctx) {
         destroy_image(ctx, &one);
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
-    std::printf("msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample "
+    std::printf("msaa: validation: 2x/16x, 4x/8x sampled/usage, sample "
                 "mismatch and out-of-range minSampleShading rejected; "
                 "fractional minSampleShading accepted\n");
     return true;
