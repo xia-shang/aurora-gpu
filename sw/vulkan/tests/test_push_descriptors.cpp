@@ -458,8 +458,8 @@ void test_extension_and_layout_contract() {
         }
     }
     EXPECT(has_ext, "VK_KHR_push_descriptor is advertised");
-    EXPECT(spec_version == 1,
-           "VK_KHR_push_descriptor advertises the bounded spec version 1");
+    EXPECT(spec_version == 2,
+           "VK_KHR_push_descriptor advertises spec version 2 (push+template)");
     VkPhysicalDevicePushDescriptorPropertiesKHR push_props{};
     push_props.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR;

@@ -524,8 +524,8 @@ bool test_layout_and_pool_validation(Ctx& ctx) {
     try_layout(512, &r);
     EXPECT(r == VK_SUCCESS, "inline descriptorCount at max accepted");
     try_layout(0, &r);
-    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
-           "zero inline descriptorCount rejected (no silent empty block)");
+    EXPECT(r == VK_SUCCESS,
+           "zero inline descriptorCount reserved binding accepted");
 
     // Per-stage/per-set count limit: 9 inline bindings exceed the advertised
     // maxPerStageDescriptorInlineUniformBlocks (8).
@@ -604,16 +604,11 @@ bool test_layout_and_pool_validation(Ctx& ctx) {
         VK_CHECK(make_set_layout(ctx, {s0, s1}, 0, &l));
         VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 24};
         VkDescriptorPool p_no_bind = VK_NULL_HANDLE;
-        VK_CHECK(make_pool(ctx, 2, {ps}, 2, false, 0, &p_no_bind));
+        EXPECT(make_pool(ctx, 2, {ps}, 2, false, 0, &p_no_bind) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "inline pool without maxInlineUniformBlockBindings rejected");
+        if (p_no_bind) vkDestroyDescriptorPool(dev, p_no_bind, nullptr);
         VkDescriptorSet set = VK_NULL_HANDLE;
-        EXPECT(allocate_set(ctx, p_no_bind, l, 0, false, &set) ==
-                   VK_ERROR_OUT_OF_POOL_MEMORY,
-               "inline pool without maxInlineUniformBlockBindings exhausts");
-        if (set) {
-            VkDescriptorSet sf = set;
-            vkFreeDescriptorSets(dev, p_no_bind, 1, &sf);
-        }
-        vkDestroyDescriptorPool(dev, p_no_bind, nullptr);
 
         VkDescriptorPoolSize ps_short{
             VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 16};
@@ -625,7 +620,9 @@ bool test_layout_and_pool_validation(Ctx& ctx) {
         vkDestroyDescriptorPool(dev, p_short, nullptr);
 
         VkDescriptorPool p_ok = VK_NULL_HANDLE;
-        VK_CHECK(make_pool(ctx, 2, {ps}, 2, true, 0, &p_ok));
+        VK_CHECK(make_pool(ctx, 2, {ps}, 2, true,
+                           VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+                           &p_ok));
         EXPECT(allocate_set(ctx, p_ok, l, 0, false, &set) == VK_SUCCESS,
                "inline pool with matching bytes/bindings allocates");
         VkDescriptorSet set2 = VK_NULL_HANDLE;
@@ -693,7 +690,9 @@ bool test_compute_positive_and_negatives(Ctx& ctx) {
         {VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK, 68},
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2}};
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VK_CHECK(make_pool(ctx, 2, {sizes[0], sizes[1]}, 2, true, 0, &pool));
+    VK_CHECK(make_pool(ctx, 2, {sizes[0], sizes[1]}, 2, true,
+                       VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+                       &pool));
     VkDescriptorSet set = VK_NULL_HANDLE;
     VK_CHECK(allocate_set(ctx, pool, set_layout, 0, false, &set));
     Buffer out;

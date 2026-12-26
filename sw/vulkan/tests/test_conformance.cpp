@@ -543,19 +543,21 @@ bool test_device_validation(Ctx& ctx) {
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
         b.descriptorCount = 2;
+        sl = VK_NULL_HANDLE;
         EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) ==
                    VK_SUCCESS,
-               "separate-sampler array accepted by maintenance3");
+               "separate-sampler array layout accepted");
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b.descriptorCount = 0;
-        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) !=
+        sl = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) ==
                    VK_SUCCESS,
-               "zero descriptor count rejected");
+               "zero descriptor count reserved binding accepted");
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         std::printf("conformance: 33-element buffer array rejected, "
                     "separate-sampler array accepted, zero descriptor count "
-                    "rejected\n");
+                    "reserved accepted\n");
     }
     return true;
 }
@@ -583,6 +585,7 @@ bool test_update_after_bind_and_lifetime(Ctx& ctx, std::vector<uint32_t>* dump) 
     fi.pBindingFlags = flags;
     VkDescriptorSetLayoutCreateInfo sli{};
     sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     sli.bindingCount = 2;
     sli.pBindings = b;
     sli.pNext = &fi;
@@ -647,7 +650,8 @@ bool test_update_after_bind_and_lifetime(Ctx& ctx, std::vector<uint32_t>* dump) 
     VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8};
     VkDescriptorPoolCreateInfo pi{};
     pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-    pi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    pi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT |
+               VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     pi.maxSets = 2;
     pi.poolSizeCount = 1;
     pi.pPoolSizes = &ps;

@@ -461,6 +461,7 @@ bool test_robust_buffer(Ctx& ctx) {
     fi.pBindingFlags = flags;
     VkDescriptorSetLayoutCreateInfo sli{};
     sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     sli.bindingCount = 3;
     sli.pBindings = binds;
     sli.pNext = &fi;
@@ -509,7 +510,7 @@ bool test_robust_buffer(Ctx& ctx) {
     VkWriteDescriptorSet w[3]{};
     // Write element 0 and explicitly null element 1 of the partially-bound
     // array; the null update is legal under VK_EXT_robustness2 nullDescriptor.
-    bi[1] = {VK_NULL_HANDLE, 0, 0};
+    bi[1] = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
     w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w[0].dstSet = set;
     w[0].dstBinding = 0;
@@ -607,7 +608,7 @@ bool test_robust_buffer(Ctx& ctx) {
     }
     // Explicit-null update through dstArrayElement=1 for element 1.
     {
-        VkDescriptorBufferInfo nul{VK_NULL_HANDLE, 0, 0};
+        VkDescriptorBufferInfo nul{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         VkWriteDescriptorSet nw{};
         nw.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         nw.dstSet = set;
@@ -704,6 +705,7 @@ bool test_image_arrays(Ctx& ctx) {
     fi.pBindingFlags = flags;
     VkDescriptorSetLayoutCreateInfo sli{};
     sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     sli.bindingCount = 8;
     sli.pBindings = binds;
     sli.pNext = &fi;
@@ -1024,6 +1026,7 @@ bool test_runtime_arrays(Ctx& ctx) {
     fi.pBindingFlags = flags;
     VkDescriptorSetLayoutCreateInfo sli{};
     sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     sli.bindingCount = 8;
     sli.pBindings = binds;
     sli.pNext = &fi;
@@ -1417,7 +1420,7 @@ bool test_dynamic_offsets(Ctx& ctx) {
         {in0.buffer, 0, 64},
         {in1.buffer, 0, 64},
     };
-    VkDescriptorBufferInfo out_info{out.buffer, 8, 64};
+    VkDescriptorBufferInfo out_info{out.buffer, 16, 64};
     VkWriteDescriptorSet w[2]{};
     w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     w[0].dstSet = set;
@@ -1479,10 +1482,10 @@ bool test_dynamic_offsets(Ctx& ctx) {
             EXPECT(false, "dynamic offsets dispatch 1");
             return false;
         }
-        expect_out(10, 214, "dynamic array element1");
-        expect_out(11, 777, "dynamic array element1 write");
-        expect_out(12, 215, "dynamic array element1 +1");
-        expect_out(13, 216, "dynamic array element1 +2");
+        expect_out(12, 214, "dynamic array element1");
+        expect_out(13, 777, "dynamic array element1 write");
+        expect_out(14, 215, "dynamic array element1 +1");
+        expect_out(15, 216, "dynamic array element1 +2");
         EXPECT(p1[14] == 777, "dynamic array element1 buffer write");
         dump_words(out.mapped, 32);
     }
@@ -1492,10 +1495,10 @@ bool test_dynamic_offsets(Ctx& ctx) {
             EXPECT(false, "dynamic offsets dispatch 2");
             return false;
         }
-        expect_out(2, 101, "dynamic array element0");
-        expect_out(3, 555, "dynamic array element0 write");
-        expect_out(4, 102, "dynamic array element0 +1");
-        expect_out(5, 103, "dynamic array element0 +2");
+        expect_out(4, 101, "dynamic array element0");
+        expect_out(5, 555, "dynamic array element0 write");
+        expect_out(6, 102, "dynamic array element0 +1");
+        expect_out(7, 103, "dynamic array element0 +2");
         EXPECT(p0[1] == 555, "dynamic array element0 buffer write");
         dump_words(out.mapped, 32);
     }
@@ -1522,10 +1525,10 @@ bool test_dynamic_offsets(Ctx& ctx) {
             EXPECT(false, "dynamic update-after-bind submit");
             return false;
         }
-        expect_out(10, 1006, "dynamic update-after-bind old value");
-        expect_out(11, 888, "dynamic update-after-bind write");
-        expect_out(12, 1007, "dynamic update-after-bind +1");
-        expect_out(13, 1008, "dynamic update-after-bind +2");
+        expect_out(12, 1006, "dynamic update-after-bind old value");
+        expect_out(13, 888, "dynamic update-after-bind write");
+        expect_out(14, 1007, "dynamic update-after-bind +1");
+        expect_out(15, 1008, "dynamic update-after-bind +2");
         EXPECT(pA[6] == 888, "dynamic update-after-bind buffer write");
         dump_words(out.mapped, 32);
         // Restore element 0 to in0 for the rejection checks below.
@@ -1551,10 +1554,10 @@ bool test_dynamic_offsets(Ctx& ctx) {
                 EXPECT(false, "dynamic bad-bind rejection test");
                 return false;
             }
-            expect_out(2, old, "dynamic bad-bind valid output[0]");
-            expect_out(3, vals[i], "dynamic bad-bind valid output[1]");
-            expect_out(4, p0[2], "dynamic bad-bind valid output[2]");
-            expect_out(5, p0[3], "dynamic bad-bind valid output[3]");
+            expect_out(4, old, "dynamic bad-bind valid output[0]");
+            expect_out(5, vals[i], "dynamic bad-bind valid output[1]");
+            expect_out(6, p0[2], "dynamic bad-bind valid output[2]");
+            expect_out(7, p0[3], "dynamic bad-bind valid output[3]");
         }
         dump_words(out.mapped, 32);
     }
@@ -1716,6 +1719,7 @@ bool test_robust2_partial(Ctx& ctx) {
     fi.pBindingFlags = flags;
     VkDescriptorSetLayoutCreateInfo sli{};
     sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     sli.bindingCount = 3;
     sli.pBindings = binds;
     sli.pNext = &fi;

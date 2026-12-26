@@ -2438,6 +2438,7 @@ int main() {
         "VK_KHR_bind_memory2",
         "VK_KHR_get_memory_requirements2",
         "VK_KHR_storage_buffer_storage_class",
+        "VK_EXT_descriptor_indexing",
     };
     VkPhysicalDeviceFeatures features{};
     features.largePoints = VK_TRUE;
@@ -2448,10 +2449,15 @@ int main() {
     qci.queueCount = 1;
     qci.pQueuePriorities = &prio;
     VkPhysicalDevice group_device = g_phys;
+    VkPhysicalDeviceDescriptorIndexingFeatures di{};
+    di.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    di.descriptorBindingVariableDescriptorCount = VK_TRUE;
     VkDeviceGroupDeviceCreateInfo group_ci{};
     group_ci.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO;
     group_ci.physicalDeviceCount = 1;
     group_ci.pPhysicalDevices = &group_device;
+    group_ci.pNext = &di;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.pNext = &group_ci;

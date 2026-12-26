@@ -769,6 +769,7 @@ int main() {
         fi.pBindingFlags = flags;
         VkDescriptorSetLayoutCreateInfo li{};
         li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
         li.bindingCount = 2;
         li.pBindings = b;
         li.pNext = &fi;
@@ -812,8 +813,10 @@ int main() {
         VkDescriptorSetLayout samp_layout = VK_NULL_HANDLE;
         EXPECT(vkCreateDescriptorSetLayout(dev, &samp_li, nullptr,
                                            &samp_layout) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "separate-sampler descriptor arrays are rejected loudly");
+                   VK_SUCCESS,
+               "separate-sampler descriptor arrays are accepted");
+        if (samp_layout)
+            vkDestroyDescriptorSetLayout(dev, samp_layout, nullptr);
 
         // G5.4.2: fixed-count dynamic buffer layouts (including arrays) are
         // accepted; variable-count plus dynamic is rejected loudly.

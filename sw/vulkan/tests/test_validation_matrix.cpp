@@ -81,12 +81,20 @@ struct Ctx {
         sync2.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
         sync2.synchronization2 = VK_TRUE;
+        VkPhysicalDeviceDescriptorIndexingFeatures di{};
+        di.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+        sync2.pNext = &di;
+        const char* exts[] = {"VK_EXT_descriptor_indexing"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
         dci.pNext = &sync2;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = exts;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
         vkGetDeviceQueue(device, 0, 0, &queue);
@@ -1062,15 +1070,25 @@ bool test_layout_descriptors(Ctx& ctx) {
                       "descriptor binding unsupported type rejected");
         b = bind;
         b.descriptorCount = 0;
+        l = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "descriptor binding zero count rejected");
+                      VK_SUCCESS,
+                      "descriptor binding zero count (reserved) accepted");
+        if (l) {
+            vkDestroyDescriptorSetLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
         b = bind;
         VkSampler dummy = VK_NULL_HANDLE;
         b.pImmutableSamplers = &dummy;
+        // pImmutableSamplers is ignored for non-sampler descriptor types.
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "immersive sampler rejected");
+                      VK_SUCCESS,
+                      "pImmutableSamplers ignored for storage buffer");
+        if (l) {
+            vkDestroyDescriptorSetLayout(ctx.device, l, nullptr);
+            l = VK_NULL_HANDLE;
+        }
         b = bind;
         VkDescriptorSetLayoutBinding dup[2] = {bind, bind};
         s.bindingCount = 2;
@@ -1086,12 +1104,13 @@ bool test_layout_descriptors(Ctx& ctx) {
         VkDescriptorBindingFlags flag =
             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT;
         bf.pBindingFlags = &flag;
+        b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         s = sli;
         s.pBindings = &b;
         s.pNext = &bf;
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "variable count on non-array binding rejected");
+                      "variable count on dynamic buffer binding rejected");
         flag = static_cast<VkDescriptorBindingFlags>(0x20);
         EXPECT_RESULT(vkCreateDescriptorSetLayout(ctx.device, &s, nullptr, &l),
                       VK_ERROR_FEATURE_NOT_PRESENT,

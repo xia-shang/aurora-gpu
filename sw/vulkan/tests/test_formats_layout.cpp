@@ -439,7 +439,7 @@ struct Compute {
         vkDestroyShaderModule(c.device, mod, nullptr);
         VkDescriptorPoolSize sizes[3] = {
             {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
-            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
             {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1},
         };
         // Also cover the two storage-buffer bindings used by probes.

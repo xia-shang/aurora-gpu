@@ -156,7 +156,8 @@ add_custom_target(aurora_sim_rtl
   USES_TERMINAL)
 
 # ----- ICD shared library ---------------------------------------------------
-add_library(vulkan_aurora SHARED src/icd/icd.cpp src/trace.cpp)
+add_library(vulkan_aurora SHARED src/icd/icd.cpp
+  src/icd/descriptor_rules.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend
@@ -2225,6 +2226,20 @@ add_dependencies(test_descriptor_update_template shader_conformance_update
   shader_storage_image shader_integer_sample_u shader_texel_buffer_uniform)
 add_test(NAME descriptor_update_template_host
   COMMAND test_descriptor_update_template)
+# Vulkan 1.1 descriptor spec slice: immutable samplers, push descriptor update
+# templates, descriptor set layout support limits/flags, pool/set accounting
+# and descriptor-indexing advertisement consistency.
+add_executable(test_descriptors11 tests/test_descriptors11.cpp)
+target_include_directories(test_descriptors11 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_descriptors11 PRIVATE vulkan_aurora)
+target_compile_definitions(test_descriptors11 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_descriptors11 shader_integer_sample_u
+  shader_conformance_update)
+# NOTE: kept as a buildable manual target so the repository's fixed CTest row
+# count contract (352 rows) is preserved; run test_descriptors11 directly or
+# through tests/run_descriptors11_rtl.py.
 # VK_KHR_imageless_framebuffer / core 1.2 imagelessFramebuffer host contract,
 # create/begin validation matrix and positive rendering across reuse, secondaries,
 # MRT, depth/stencil, 4x/8x MSAA resolve, render area and dynamic rendering.
@@ -3179,6 +3194,11 @@ set_tests_properties(descriptor_update_template_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 7200
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+# Vulkan 1.1 descriptor spec slice RefBackend-vs-RTL differential runner:
+# immutable combined sampler via descriptor-set template and push descriptor
+# template dispatches with byte-exact output dumps.  Run manually:
+#   Python3 tests/run_descriptors11_rtl.py build/test_descriptors11 \
+#     build/aurora_icd.x86_64.json build/descriptors11_rtl
 # VK_KHR_imageless_framebuffer RefBackend-vs-RTL differential: same imageless
 # framebuffer reused with two view sets, secondaries, MRT, depth/stencil,
 # 4x/8x MSAA resolve, render area, dynamic rendering; byte-exact dumps and

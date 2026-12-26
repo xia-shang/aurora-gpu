@@ -93,8 +93,8 @@ def main() -> int:
             "shaderFloat64 feature refused",
             "pipeline with mismatched descriptor layout rejected",
             "33-element buffer array rejected",
-            "separate-sampler array rejected",
-            "zero descriptor count rejected",
+            "separate-sampler array accepted",
+            "zero descriptor count reserved accepted",
         ):
             if marker not in log:
                 failures.append(f"{backend} missing marker: {marker}")
