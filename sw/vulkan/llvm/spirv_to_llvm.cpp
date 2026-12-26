@@ -663,9 +663,15 @@ struct Emitted {
     // G6.6f: screen-space derivative (d/dx, d/dy) of this scalar as LLVM
     // expression text.  Empty means "unknown" and implicit texture sampling
     // fails loudly.  A direct fragment-input load is resolved lazily from
-    // deriv_loc/deriv_comp; constants carry the literal zero.
+    // deriv_loc/deriv_comp; flat-qualified fragment inputs (whose derivative
+    // is zero / undefined in GLSL) and constants carry the literal zero.
     std::string gx;
     std::string gy;
+    // True when the expression reads a flat-qualified fragment input.
+    // Implicit texture LOD uses the zero derivative for these (matching the
+    // sampled value being constant per primitive); explicit dFdx/dFdy/fwidth
+    // still reject loudly because flat inputs have no interpolation plane.
+    bool deriv_uses_flat = false;
     static constexpr const char* kZeroGrad = "0.000000e+00";
 
     bool is_vector() const {
@@ -5818,6 +5824,9 @@ private:
                  "(i32, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_lod_cube_array"
                  "(i32, float, float, float, float, float, i32)",
+                 "declare i32 @aurora.texture_width(i32)",
+                 "declare i32 @aurora.texture_height(i32)",
+                 "declare i32 @aurora.texture_mip_count(i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_array"
                  "(i32, i32, i32, i32, i32)",
@@ -6635,6 +6644,8 @@ private:
             case OpCooperativeMatrixLengthKHR:
             case OpImageRead:
             case OpImageQuerySize:
+            case OpImageQuerySizeLod:
+            case OpImageQueryLevels:
             case OpImageSampleDrefImplicitLod:
             case OpImageSampleDrefExplicitLod:
             case OpGroupNonUniformElect:
@@ -10908,6 +10919,32 @@ private:
             (p.const_offset % 4) == 0) {
             e.deriv_loc = p.location;
             e.deriv_comp = static_cast<uint32_t>(p.const_offset / 4);
+            if (flat_input_locations_.count(p.location)) {
+                // Flat fragment inputs are constant per primitive: their
+                // interpolated derivative is zero for implicit-LOD sampling.
+                // Keep deriv_uses_flat so explicit dFdx/dFdy/fwidth still
+                // reject loudly.
+                e.deriv_uses_flat = true;
+                e.gx = Emitted::kZeroGrad;
+                e.gy = Emitted::kZeroGrad;
+            }
+        }
+        if (q.space == Ptr::Space::Function && dt && dt->kind == Type::Float &&
+            dt->width == 32 && !q.llvm.empty()) {
+            auto it = slot_deriv_.find(q.llvm);
+            if (it != slot_deriv_.end() && it->second.valid) {
+                const SlotDeriv& m = it->second;
+                if (m.zero) {
+                    e.gx = Emitted::kZeroGrad;
+                    e.gy = Emitted::kZeroGrad;
+                    e.deriv_uses_flat = m.flat;
+                    e.deriv_loc = -1;
+                } else if (m.loc >= 0) {
+                    e.deriv_loc = m.loc;
+                    e.deriv_comp = m.comp;
+                    e.deriv_uses_flat = m.flat;
+                }
+            }
         }
         *out = e;
         return true;
@@ -11217,6 +11254,20 @@ private:
         if (v.ty == "i32" || v.ty == "float" || v.ty == "i64") {
             emit_line("store " + v.ty + " " + v.text + ", ptr " + store_ptr +
                       ", align " + std::to_string(align_of(v.ty)));
+            if (q.space == Ptr::Space::Function && v.ty == "float" &&
+                !q.llvm.empty()) {
+                SlotDeriv m;
+                m.flat = v.deriv_uses_flat;
+                if (v.gx == Emitted::kZeroGrad && v.gy == Emitted::kZeroGrad) {
+                    m.valid = true;
+                    m.zero = true;
+                } else if (v.deriv_loc >= 0 && v.gx.empty()) {
+                    m.valid = true;
+                    m.loc = v.deriv_loc;
+                    m.comp = v.deriv_comp;
+                }
+                slot_deriv_[q.llvm] = m;
+            }
             return true;
         }
         return fail(error, "unsupported store value type " + v.ty);
@@ -12674,6 +12725,7 @@ private:
         e.text = text;
         e.uniform = a.uniform && b.uniform;
         if (is_float && (op == OpFAdd || op == OpFSub || op == OpFMul)) {
+            e.deriv_uses_flat = a.deriv_uses_flat || b.deriv_uses_flat;
             std::string ax, ay, bx, by;
             if (value_derivative(a, false, &ax, error) &&
                 value_derivative(a, true, &ay, error) &&
@@ -13379,6 +13431,7 @@ private:
                 } else {
                     out->ty = "float";
                     out->text = tmp_expr("fneg float " + a.text);
+                    out->deriv_uses_flat = a.deriv_uses_flat;
                     std::string ax, ay;
                     if (value_derivative(a, false, &ax, error) &&
                         value_derivative(a, true, &ay, error)) {
@@ -15875,6 +15928,64 @@ private:
         return true;
     }
 
+    // OpImageQuerySizeLod / OpImageQueryLevels on a combined sampled image.
+    // The descriptor carries the runtime dimensions in the constant bank; the
+    // backend lowers the width/height/mip-count intrinsics to immediate-offset
+    // LDC reads from the bound descriptor slot (static binding indices only).
+    bool image_query_sampled(const Insn& ins, bool levels,
+                             std::string* error) {
+        const char* what = levels ? "OpImageQueryLevels" : "OpImageQuerySizeLod";
+        if (ins.args.size() < 3)
+            return fail(error, std::string("malformed ") + what);
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        Emitted image;
+        if (!operand(ins.args[2], &image, error)) return false;
+        if (!image.sampled_image)
+            return fail(error, std::string(what) +
+                                   " requires a loaded combined image sampler "
+                                   "(sampler2D and friends)");
+        if (image.tex_desc.empty())
+            return fail(error, std::string(what) +
+                                   " sampled image has no descriptor slot");
+        const Type* rt = type_of(result_type);
+        if (levels) {
+            if (!rt || rt->kind != Type::Int || rt->width != 32)
+                return fail(error, "OpImageQueryLevels result must be a "
+                                    "32-bit integer scalar");
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            out.text = tmp_expr("call i32 @aurora.texture_mip_count(i32 " +
+                                image.tex_desc + ")");
+            values_[result_id] = out;
+            return true;
+        }
+        if (!rt || rt->kind != Type::Vector || rt->count != 2)
+            return fail(error,
+                        "OpImageQuerySizeLod result must be an ivec2/uvec2");
+        const Type* re = type_of(rt->elem);
+        if (!re || re->kind != Type::Int || re->width != 32)
+            return fail(error,
+                        "OpImageQuerySizeLod result components must be 32-bit "
+                        "integers");
+        Emitted out;
+        out.ty = "i32";
+        out.uniform = false;
+        const char* fields[2] = {"@aurora.texture_width",
+                                 "@aurora.texture_height"};
+        for (uint32_t c = 0; c < 2; ++c) {
+            Emitted ce;
+            ce.ty = "i32";
+            ce.uniform = false;
+            ce.text = tmp_expr(std::string("call i32 ") + fields[c] +
+                               "(i32 " + image.tex_desc + ")");
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     bool image_query_size_storage(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3)
             return fail(error, "malformed OpImageQuerySize");
@@ -15987,6 +16098,8 @@ private:
             ce.ty = "float";
             ce.uniform = out.uniform;
             ce.text = tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
+            ce.deriv_uses_flat =
+                v.comp(c).deriv_uses_flat || s.deriv_uses_flat;
             std::string vx, vy, sx, sy;
             if (value_derivative(v.comp(c), false, &vx, error) &&
                 value_derivative(v.comp(c), true, &vy, error) &&
@@ -17688,6 +17801,11 @@ private:
             if (c.ty != "float")
                 return fail(error,
                             "dFdx/dFdy/fwidth operands must be 32-bit floats");
+            if (c.deriv_uses_flat)
+                return fail(error,
+                            "dFdx/dFdy/fwidth of a flat-qualified fragment "
+                            "input is not supported (flat inputs have no "
+                            "interpolated gradient)");
             std::string gx, gy;
             if (!fwidth) {
                 const bool ok = value_derivative(c, ddy, &gx, error);
@@ -18247,11 +18365,13 @@ private:
             case OpImageTexelPointer:
                 return image_texel_pointer(ins, error);
             case OpImageQuerySizeLod:
+                return image_query_sampled(ins, false, error);
             case OpImageQueryLevels:
+                return image_query_sampled(ins, true, error);
             case OpImageQuerySamples:
                 return fail(error,
-                            "OpImageQuerySizeLod/QueryLevels/QuerySamples are "
-                            "not supported (storage images have one level)");
+                            "OpImageQuerySamples is not supported (all "
+                            "bounded sampled images are single-sampled)");
             case OpVectorTimesScalar:
                 return vector_times_scalar(ins, error);
             case OpExtInst:
@@ -18844,6 +18964,20 @@ private:
     std::set<uint32_t> noperspective_input_locations_;
     std::set<uint32_t> centroid_input_locations_;
     std::set<uint32_t> sample_input_locations_;
+    // Derivative provenance saved across function-local scalar slots: a local
+    // copy of a direct smooth fragment input keeps its location/component; a
+    // local copy of a flat input or constant keeps the zero gradient.  More
+    // complex expression gradients are not spilled (loads fall back to a loud
+    // implicit-LOD rejection instead of reusing a non-dominating SSA name).
+    struct SlotDeriv {
+        bool valid = false;
+        int loc = -1;
+        uint32_t comp = 0;
+        bool flat = false;
+        bool zero = false;
+    };
+    std::map<std::string, SlotDeriv> slot_deriv_;
+
     std::set<uint32_t> derivative_locations_;
     llvm_backend::Storage16State storage16_;
     std::map<uint32_t, StageVarying> vertex_outputs_;

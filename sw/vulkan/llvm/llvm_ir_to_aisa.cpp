@@ -4015,6 +4015,37 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_width" ||
+        name == "@aurora.texture_height" ||
+        name == "@aurora.texture_mip_count") {
+        int64_t desc = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (desc < 0 ||
+            desc + static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_BYTES) >
+                0x10000)
+            return fail("LLVM backend: texture query descriptor offset out of "
+                        "range");
+        const uint32_t field =
+            name == "@aurora.texture_width"
+                ? abi::TEXTURE_WIDTH
+                : (name == "@aurora.texture_height"
+                       ? abi::TEXTURE_HEIGHT
+                       : abi::TEXTURE_MIP_COUNT);
+        const int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(desc + field),
+                               aisa::TYP_U32));
+        if (name == "@aurora.texture_mip_count") {
+            materialize_int(kScratchC, 0xffff);
+            b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchC,
+                                   aisa::TYP_U32));
+            materialize_int(kScratchC, 1);
+            b_.emit(aisa::make_alu(aisa::alu::MAX, rd, rd, kScratchC,
+                                   aisa::TYP_U32));
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample" ||
         name == "@aurora.texture_fetch" ||
         name == "@aurora.texture_sample_i32" ||

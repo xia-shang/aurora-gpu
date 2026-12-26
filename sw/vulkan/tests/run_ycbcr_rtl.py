@@ -3,12 +3,13 @@
 
 Runs ``test_ycbcr`` once on the host RefBackend and once on the RTL
 SimBackend.  The executable checks extension/feature/format/conversion
-gating, image/view/sampler/memory/layout/copy validation and nine 64-lane
-compute cases (2-plane 4:2:0/4:2:2, RGB/601/709/2020 models, full/narrow
-range, cosited/midpoint chroma, nearest/linear filtering and alpha zero)
-against a fixed-point CPU reference.  The concatenated 9216-byte output dump
-must be byte-identical between the two backends and the RTL run must dispatch
-the sampling kernels on the SimBackend.
+gating, image/view/sampler/memory/layout/copy validation and nineteen
+64-lane compute cases (2-plane and 3-plane 4:2:0/4:2:2/4:4:4,
+RGB/YCbCr-identity/601/709/2020 models, full/narrow range, cosited/midpoint
+chroma, nearest/linear filtering, R/B chroma and alpha swizzles, plus R8
+plane-view sampling) against a fixed-point CPU reference.  The concatenated
+19456-byte output dump must be byte-identical between the two backends and
+the RTL run must dispatch the sampling kernels on the SimBackend.
 
 Usage: run_ycbcr_rtl.py <test_ycbcr> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -20,7 +21,7 @@ import os
 import subprocess
 import sys
 
-CASES = 9
+CASES = 19
 CASE_BYTES = 64 * 16
 BYTES = CASES * CASE_BYTES
 TIMEOUT = 3600
@@ -36,6 +37,16 @@ MARKERS = (
     "ycbcr sample 6 422_bt601_full_cosited_nearest",
     "ycbcr sample 7 422_bt709_narrow_midpoint_linear",
     "ycbcr sample 8 rgb_identity_alpha_zero_nearest",
+    "ycbcr sample 9 ycbcr_identity_full_cosited_nearest",
+    "ycbcr sample 10 ycbcr_identity_narrow_midpoint_linear",
+    "ycbcr sample 11 601_full_swap_chroma_nearest",
+    "ycbcr sample 12 709_alpha_one_midpoint_nearest",
+    "ycbcr sample 13 3plane_420_601_full_cosited_linear",
+    "ycbcr sample 14 3plane_422_709_narrow_midpoint_nearest",
+    "ycbcr sample 15 3plane_444_2020_full_cosited_nearest",
+    "ycbcr plane_view 0 R8_plane_0",
+    "ycbcr plane_view 1 R8_plane_1",
+    "ycbcr plane_view 2 R8_plane_2",
 )
 
 

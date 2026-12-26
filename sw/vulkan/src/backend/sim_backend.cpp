@@ -912,7 +912,7 @@ bool SimBackendImpl::relocate_constant_addresses(
         const bool astc_hdr_f16 = tex::is_astc_hdr_f16_format(format);
         const bool astc_any = astc_fmt || astc_hdr_f16;
         const bool compressed = (format >= 4 && format <= 11) || astc_any;
-        const bool ycbcr_fmt = abi::texture_is_ycbcr_format(format);
+        const bool ycbcr_fmt = ycbcr::texture_is_ycbcr_format(format);
         uint32_t bw = 4, bh = 4, block_bytes = 0, bpp = 4;
         if (ycbcr_fmt) {
             bpp = 1;
@@ -944,11 +944,8 @@ bool SimBackendImpl::relocate_constant_addresses(
             layer_bytes += static_cast<uint64_t>(row_pitch) * rows * d;
         }
         if (ycbcr_fmt) {
-            const uint64_t p1_off =
-                abi::texture_ycbcr_plane1_offset(width, height, pitch);
-            const uint32_t chroma_h =
-                abi::texture_ycbcr_chroma_height(format, height);
-            layer_bytes = p1_off + static_cast<uint64_t>(pitch) * chroma_h;
+            layer_bytes =
+                ycbcr::texture_ycbcr_image_bytes(format, width, height, pitch);
         }
         const uint64_t range =
             layer_bytes * (layers ? static_cast<uint64_t>(layers) : 1ull);

@@ -159,7 +159,8 @@ add_custom_target(aurora_sim_rtl
 
 # ----- ICD shared library ---------------------------------------------------
 add_library(vulkan_aurora SHARED src/icd/icd.cpp
-  src/icd/descriptor_rules.cpp src/icd/storage16.cpp src/trace.cpp)
+  src/icd/descriptor_rules.cpp src/icd/storage16.cpp
+  src/icd/ycbcr_format.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend
