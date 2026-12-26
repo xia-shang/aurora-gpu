@@ -1410,6 +1410,8 @@ supported sampled formats. The reduction mode rides existing descriptor
 `TEXTURE_FLAGS` bits without changing the 48-byte descriptor layout or
 default weighted-average behavior.
 
+**Descriptor update templates.** Core Vulkan 1.1 `VkDescriptorUpdateTemplate` (and `VK_KHR_descriptor_update_template` aliases) is implemented for bounded existing descriptor types (`docs/06` §55): storage/uniform buffers including dynamic offsets, combined/sampled/storage images, input attachments, separate samplers, texel buffers and inline uniform blocks. Creation/update validation covers layout/type compatibility, binding/array bounds, offsets/stride/element size/overflow, overlap/duplicate entries, inline alignment, variable counts and destroyed/stale handles; unsupported push/mutable/cross-binding templates reject loudly. Execution reuses the existing descriptor snapshot path on host RefBackend and RTL SimBackend.
+
 **Multi-viewport and ViewportIndex.** Core Vulkan 1.2 `shaderOutputViewportIndex`
 is implemented on host RefBackend and default RTL SimBackend (`docs/06` §48):
 vertex `BuiltIn ViewportIndex` selects viewport/scissor slots `0..15` per
