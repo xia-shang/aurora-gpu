@@ -175,7 +175,10 @@ bool make_array_image(Ctx& ctx, Image* out, VkFormat format,
     ii.mipLevels = 1;
     ii.arrayLayers = layers;
     ii.samples = samples;
-    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.tiling = (samples != VK_SAMPLE_COUNT_1_BIT &&
+                 format == VK_FORMAT_R32G32B32A32_SFLOAT)
+                    ? VK_IMAGE_TILING_OPTIMAL
+                    : VK_IMAGE_TILING_LINEAR;
     ii.usage = usage;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;

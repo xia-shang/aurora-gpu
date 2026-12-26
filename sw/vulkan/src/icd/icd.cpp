@@ -26984,9 +26984,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   "(4x4..12x12 UNORM/SRGB), ASTC HDR 2D footprints "
                   "(4x4..12x12 SFLOAT), D16_UNORM, D32_SFLOAT, "
                   "D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); RGBA32F colour "
-                  "attachments are 1x single-mip/layer; BC6/BC7, non-standard "
-                  "ASTC footprints, RGBA32UI, RGBA8_SNORM and R8/RG8 integer "
-                  "formats are rejected",
+                  "attachments are single-mip/array-capable with 4x MSAA on "
+                  "optimal tiling; BC6/BC7, non-standard ASTC footprints, "
+                  "RGBA32UI, RGBA8_SNORM and R8/RG8 integer formats are "
+                  "rejected",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -27362,12 +27363,16 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             }
         }
     }
-    if (multisampled && is_rgba32f_image_format(pCreateInfo->format) &&
-        pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT) {
-        ICD_ERROR("vkCreateImage: multisampled RGBA32F colour attachments are "
-                  "bounded to 4x (got %d samples)",
-                  static_cast<int>(pCreateInfo->samples));
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (multisampled && is_rgba32f_image_format(pCreateInfo->format)) {
+        if (pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT ||
+            pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL) {
+            ICD_ERROR("vkCreateImage: multisampled RGBA32F colour attachments "
+                      "are bounded to 4x optimal-tiling images (got %d "
+                      "samples, tiling %d)",
+                      static_cast<int>(pCreateInfo->samples),
+                      static_cast<int>(pCreateInfo->tiling));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
     }
     if (multisampled) {
         if (pCreateInfo->format == VK_FORMAT_D16_UNORM) {
@@ -41883,9 +41888,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     std::vector<VkImageLayout> color_resolve_layouts;
     if (any_color_resolve) {
         for (uint32_t i = 0; i < color_count; ++i) {
-            if (is_rgba32f_image_format(color_formats[i])) {
+            if (is_rgba32f_image_format(color_formats[i]) &&
+                color_images[i]->info.samples != VK_SAMPLE_COUNT_4_BIT) {
                 ICD_ERROR("vkCmdBeginRendering: RGBA32F colour attachment %u "
-                          "does not support MSAA resolve", i);
+                          "MSAA resolve is bounded to 4x", i);
                 return;
             }
         }

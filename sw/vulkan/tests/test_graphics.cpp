@@ -5471,8 +5471,10 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) == VK_SUCCESS &&
-               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-           "RGBA32F colour attachment query reports 1x only");
+               ifp.sampleCounts ==
+                   (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT) &&
+               ifp.maxArrayLayers == 256,
+           "RGBA32F colour attachment query reports 1x/4x and array layers");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
                VK_IMAGE_USAGE_STORAGE_BIT, 0, &ifp) == VK_SUCCESS &&
@@ -5555,7 +5557,7 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
         VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
     }
 
-    // RGBA32F now supports the mandatory blend feature; MSAA remains 1x.
+    // RGBA32F now supports the mandatory blend feature and bounded 4x MSAA.
     {
         VkPipeline blend_pipe = VK_NULL_HANDLE;
         EXPECT(create_graphics_pipeline(
@@ -5567,14 +5569,23 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
                "RGBA32F blend pipeline accepted");
         if (blend_pipe)
             vkDestroyPipeline(ctx.device, blend_pipe, nullptr);
+        VkPipeline dyn4 = VK_NULL_HANDLE;
+        EXPECT(create_graphics_pipeline(
+                   ctx, VK_NULL_HANDLE, &dyn4,
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, true, true,
+                   fmt, VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                   VK_SAMPLE_COUNT_4_BIT) &&
+                   dyn4 != VK_NULL_HANDLE,
+               "RGBA32F 4x MSAA dynamic pipeline accepted");
+        if (dyn4) vkDestroyPipeline(ctx.device, dyn4, nullptr);
         VkPipeline bad = VK_NULL_HANDLE;
         EXPECT(!create_graphics_pipeline(
                    ctx, VK_NULL_HANDLE, &bad,
                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, true, true,
                    fmt, VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
-                   VK_SAMPLE_COUNT_4_BIT) &&
+                   VK_SAMPLE_COUNT_8_BIT) &&
                    bad == VK_NULL_HANDLE,
-               "RGBA32F 4x MSAA dynamic pipeline rejected loudly");
+               "RGBA32F 8x MSAA dynamic pipeline rejected loudly");
     }
 
     VkPipeline pipe = VK_NULL_HANDLE;
@@ -5763,9 +5774,9 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                    0, &ifp) == VK_SUCCESS &&
-                   ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+                   ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 256 &&
                    ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-               "RGBA32F query is bounded to 1x / single-mip / single-layer");
+               "RGBA32F linear colour query is 1x single-mip array-capable");
     }
 
     // ---- negative image/render-pass/pipeline matrix ----------------------
@@ -5789,17 +5800,34 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
             EXPECT(r != VK_SUCCESS && bad == VK_NULL_HANDLE, what);
             if (bad) vkDestroyImage(ctx.device, bad, nullptr);
         };
-        expect_image_fail("RGBA32F optimal 4x image rejected", [](VkImageCreateInfo& ii) {
+        {
+            VkImageCreateInfo ii = base;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.samples = VK_SAMPLE_COUNT_4_BIT;
-        });
+            VkImage okimg = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &okimg) ==
+                       VK_SUCCESS && okimg != VK_NULL_HANDLE,
+                   "RGBA32F optimal 4x image accepted");
+            if (okimg) vkDestroyImage(ctx.device, okimg, nullptr);
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            VkImage bad = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad) !=
+                       VK_SUCCESS && bad == VK_NULL_HANDLE,
+                   "RGBA32F linear 4x image rejected");
+        }
         expect_image_fail("RGBA32F optimal 8x image rejected", [](VkImageCreateInfo& ii) {
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.samples = VK_SAMPLE_COUNT_8_BIT;
         });
-        expect_image_fail("RGBA32F array image rejected", [](VkImageCreateInfo& ii) {
+        {
+            VkImageCreateInfo ii = base;
             ii.arrayLayers = 2;
-        });
+            VkImage okimg = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &okimg) ==
+                       VK_SUCCESS && okimg != VK_NULL_HANDLE,
+                   "RGBA32F colour array image accepted");
+            if (okimg) vkDestroyImage(ctx.device, okimg, nullptr);
+        }
         expect_image_fail("RGBA32F mipmapped image rejected", [](VkImageCreateInfo& ii) {
             ii.mipLevels = 2;
         });
@@ -5845,15 +5873,16 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
         rpi.pAttachments = &att;
         rpi.subpassCount = 1;
         rpi.pSubpasses = &sub;
-        VkRenderPass bad = VK_NULL_HANDLE;
-        EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &bad) !=
-                   VK_SUCCESS && bad == VK_NULL_HANDLE,
-               "RGBA32F 4x MSAA render pass rejected");
+        VkRenderPass okrp = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &okrp) ==
+                   VK_SUCCESS && okrp != VK_NULL_HANDLE,
+               "RGBA32F 4x MSAA render pass accepted");
+        if (okrp) vkDestroyRenderPass(ctx.device, okrp, nullptr);
     }
 
     {
-        // A resolve attachment requires a 4x/8x colour source; RGBA32F is
-        // bounded to 1x, so a 1x colour+resolve render pass must reject.
+        // A resolve attachment requires a 4x/8x colour source, so an RGBA32F
+        // 1x colour+resolve render pass must reject.
         VkAttachmentDescription att[2]{};
         for (int i = 0; i < 2; ++i) {
             att[i].format = fmt;
@@ -6066,13 +6095,14 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
                    blend_pipe != VK_NULL_HANDLE,
                "RGBA32F blend pipeline accepted (mandatory BLEND feature)");
         if (blend_pipe) vkDestroyPipeline(ctx.device, blend_pipe, nullptr);
+        VkPipeline dyn4 = VK_NULL_HANDLE;
+        EXPECT(make_pipe(VK_NULL_HANDLE, true, fmt,
+                         VK_SAMPLE_COUNT_4_BIT,
+                         VK_COLOR_COMPONENT_R_BIT, false, &dyn4, false) &&
+                   dyn4 != VK_NULL_HANDLE,
+               "RGBA32F dynamic 4x MSAA pipeline accepted");
+        if (dyn4) vkDestroyPipeline(ctx.device, dyn4, nullptr);
         VkPipeline bad = VK_NULL_HANDLE;
-        EXPECT(!make_pipe(VK_NULL_HANDLE, true, fmt,
-                          VK_SAMPLE_COUNT_4_BIT,
-                          VK_COLOR_COMPONENT_R_BIT, false, &bad, true) &&
-                   bad == VK_NULL_HANDLE,
-               "RGBA32F dynamic 4x MSAA pipeline rejected loudly");
-        bad = VK_NULL_HANDLE;
         EXPECT(!make_pipe(VK_NULL_HANDLE, true, fmt,
                           VK_SAMPLE_COUNT_8_BIT,
                           VK_COLOR_COMPONENT_R_BIT, false, &bad, true) &&
