@@ -1418,6 +1418,8 @@ default weighted-average behavior.
 
 **Push descriptors.** `VK_KHR_push_descriptor` (spec version 1) is implemented on host RefBackend and RTL SimBackend (`docs/06` §56): maxPushDescriptors=16, push-descriptor layout flag/gating, `vkCmdPushDescriptorSetKHR` copy-on-write record-time snapshots per bind point/bind point banks, layout compatibility and write validation for buffers, images, texel buffers and input attachments. Push-template interaction (`vkCmdPushDescriptorSetWithTemplateKHR`) rejects loudly; execution reuses the existing descriptor snapshot path.
 
+**Imageless framebuffers.** `VK_KHR_imageless_framebuffer` / core `imagelessFramebuffer` is implemented on host RefBackend and RTL SimBackend (`docs/06` §59): imageless `VkFramebufferCreateInfo` flag/attachment-info validation, `VkRenderPassAttachmentBeginInfo` view resolution and validation at render-pass begin, per-instance view-set snapshots for clear/depth-stencil/MRT/MSAA/input/resolve/secondary paths and reuse with different view sets. Exact framebuffer-dimension image info, zero create flags and supported view formats remain bounded requirements with loud rejection otherwise.
+
 **Multi-viewport and ViewportIndex.** Core Vulkan 1.2 `shaderOutputViewportIndex`
 is implemented on host RefBackend and default RTL SimBackend (`docs/06` §48):
 vertex `BuiltIn ViewportIndex` selects viewport/scissor slots `0..15` per
