@@ -7,7 +7,8 @@ bind/get-memory-requirements2, maintenance2 point clipping/input-attachment
 aspects/image-view usage, maintenance1 negative viewport height and the
 legacy gating, plus byte-compared dumps for negative/zero viewport height,
 front-facing winding flip, all-clip-plane point clipping, device-group device
-render area and vkCmdDispatchBase.  Every dump must be byte-identical between
+render area, vkCmdDispatchBase base-group offsets and gl_DeviceIndex.  Every
+dump must be byte-identical between
 RefBackend and RTL, and the RTL run must execute real draw/raster/shade/ROP
 work.
 
@@ -30,7 +31,10 @@ CASES = (
     "facing_neg.bin",
     "point_clip.bin",
     "group_area.bin",
+    "group_area_ignore_outer.bin",
     "dispatch_base.bin",
+    "dispatch_base_offset.bin",
+    "device_index.bin",
 )
 MARKERS = (
     "core11 api contract PASS",

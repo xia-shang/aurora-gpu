@@ -1023,6 +1023,20 @@ foreach(shader dispatch3d_1d dispatch3d dispatch3d_2x2x2 dispatch3d_bad)
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
+# Vulkan 1.1 device-group compute shaders: gl_DeviceIndex (single-device
+# group returns 0) and vkCmdDispatchBase base-group offsets.
+foreach(shader core_device_index core_dispatch_base)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
   list(GET parts 0 ext)
@@ -2228,7 +2242,8 @@ target_compile_definitions(test_core11_api PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_core11_api shader_provoking_vert
   shader_provoking_frag shader_core_pointsize_vert shader_core_rast_frag
-  shader_frontfacing_frag shader_dispatch3d)
+  shader_frontfacing_frag shader_dispatch3d shader_core_device_index
+  shader_core_dispatch_base)
 add_test(NAME core11_api_host COMMAND test_core11_api)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)

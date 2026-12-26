@@ -598,10 +598,13 @@ bool test_api_contract() {
                "single-device group does not claim subset allocation");
         count = 0;
         VkPhysicalDeviceGroupProperties small{};
+        small.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
         EXPECT(vkEnumeratePhysicalDeviceGroups(g_instance, &count, &small) ==
                    VK_INCOMPLETE &&
-                   count == 1,
-               "group enumeration reports VK_INCOMPLETE for small count");
+                   count == 0 &&
+                   small.sType == VK_STRUCTURE_TYPE_APPLICATION_INFO,
+               "group enumeration reports VK_INCOMPLETE for count 0 without "
+               "writing output");
         count = 1;
         VkPhysicalDeviceGroupProperties khr{};
         VK_CHECK(vkEnumeratePhysicalDeviceGroupsKHR(g_instance, &count, &khr));
@@ -612,6 +615,39 @@ bool test_api_contract() {
                                                nullptr) ==
                    VK_ERROR_INITIALIZATION_FAILED,
                "null instance group enumeration rejected");
+    }
+    // Promoted core enumeration functions follow the same incomplete-count
+    // contract: a zero capacity writes nothing and leaves the count 0.
+    {
+        uint32_t dev_count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(g_instance, &dev_count, nullptr));
+        EXPECT(dev_count == 1, "one physical device enumerated");
+        dev_count = 0;
+        VkPhysicalDevice sentinel_phys =
+            reinterpret_cast<VkPhysicalDevice>(static_cast<uintptr_t>(1));
+        EXPECT(vkEnumeratePhysicalDevices(g_instance, &dev_count,
+                                           &sentinel_phys) == VK_INCOMPLETE &&
+                   dev_count == 0 && sentinel_phys ==
+                       reinterpret_cast<VkPhysicalDevice>(
+                           static_cast<uintptr_t>(1)),
+               "physical device enumeration count 0 writes nothing");
+
+        uint32_t qf_count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qf_count, nullptr);
+        EXPECT(qf_count == 1, "one queue family enumerated");
+        qf_count = 0;
+        VkQueueFamilyProperties qf{};
+        qf.queueFlags = VK_QUEUE_GRAPHICS_BIT;
+        vkGetPhysicalDeviceQueueFamilyProperties(g_phys, &qf_count, &qf);
+        EXPECT(qf_count == 0 && qf.queueFlags == VK_QUEUE_GRAPHICS_BIT,
+               "queue family enumeration count 0 writes nothing");
+        qf_count = 0;
+        VkQueueFamilyProperties2 qf2{};
+        qf2.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2;
+        vkGetPhysicalDeviceQueueFamilyProperties2(g_phys, &qf_count, &qf2);
+        EXPECT(qf_count == 0 &&
+                   qf2.queueFamilyProperties.queueCount == 0,
+               "queue family enumeration 2 count 0 writes nothing");
     }
     // vkGetPhysicalDeviceSparseImageFormatProperties2 (core + KHR alias):
     // non-sparse images report zero sparse format properties.
@@ -737,6 +773,15 @@ bool test_device_group_contract(Ctx& c) {
                       "multi-device group create rejected loudly");
         EXPECT(d == VK_NULL_HANDLE,
                "multi-device group create leaves no device");
+
+        d = VK_NULL_HANDLE;
+        g.physicalDeviceCount = 2;
+        g.pPhysicalDevices = nullptr;
+        EXPECT_RESULT(create_probe_device(&g, nullptr, 0, &d),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "multi-device group create with null list rejected");
+        EXPECT(d == VK_NULL_HANDLE,
+               "rejected null multi-device group leaves no device");
 
         d = VK_NULL_HANDLE;
         VkPhysicalDevice wrong[1] = {VK_NULL_HANDLE};
@@ -872,6 +917,72 @@ bool test_device_group_contract(Ctx& c) {
     vkTrimCommandPool(c.device, c.pool, 0);
     vkTrimCommandPoolKHR(c.device, c.pool, 0);
     vkTrimCommandPool(c.device, c.pool, 1);
+    // VkDeviceGroupBindSparseInfo is validated before sparse binding is
+    // rejected as unsupported.
+    {
+        VkBindSparseInfo bsi{};
+        bsi.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO;
+        VkDeviceGroupBindSparseInfo dg{};
+        dg.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_BIND_SPARSE_INFO;
+        dg.resourceDeviceIndex = 0;
+        dg.memoryDeviceIndex = 0;
+        bsi.pNext = &dg;
+        EXPECT_RESULT(vkQueueBindSparse(c.queue, 1, &bsi, VK_NULL_HANDLE),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "valid device group bind sparse reaches unsupported "
+                      "rejection");
+        dg.resourceDeviceIndex = 1;
+        EXPECT_RESULT(vkQueueBindSparse(c.queue, 1, &bsi, VK_NULL_HANDLE),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bind sparse resource device index 1 rejected");
+        dg.resourceDeviceIndex = 0;
+        dg.memoryDeviceIndex = 1;
+        EXPECT_RESULT(vkQueueBindSparse(c.queue, 1, &bsi, VK_NULL_HANDLE),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "bind sparse memory device index 1 rejected");
+        dg.memoryDeviceIndex = 0;
+        VkMemoryAllocateFlagsInfo wrong{};
+        wrong.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
+        bsi.pNext = &wrong;
+        EXPECT_RESULT(vkQueueBindSparse(c.queue, 1, &bsi, VK_NULL_HANDLE),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "unsupported bind sparse pNext rejected");
+        bsi.pNext = &dg;
+        dg.pNext = &dg;
+        EXPECT_RESULT(vkQueueBindSparse(c.queue, 1, &bsi, VK_NULL_HANDLE),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "cyclic bind sparse pNext rejected");
+        dg.pNext = nullptr;
+    }
+    // Core Vulkan 1.1 VK_IMAGE_CREATE_ALIAS_BIT is accepted for aliased
+    // image bindings (the flat UMA address space aliases naturally), while
+    // split-instance bind regions remain rejected.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {4, 4, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
+                      VK_SUCCESS, "ALIAS_BIT image accepted");
+        if (img) vkDestroyImage(c.device, img, nullptr);
+        ii.flags = VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+        img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "SPLIT_INSTANCE_BIND_REGIONS_BIT image rejected");
+        EXPECT(img == VK_NULL_HANDLE,
+               "rejected split-region image leaves null");
+    }
     std::printf("core11 device group contract/negative PASS\n");
     return true;
 }
@@ -1016,6 +1127,19 @@ bool test_submit_and_bind_contract(Ctx& c) {
                       VK_ERROR_INITIALIZATION_FAILED,
                       "memory allocate device mask 2 rejected");
         EXPECT(mem == VK_NULL_HANDLE, "rejected memory allocate leaves null");
+        fi.deviceMask = 0;
+        fi.flags = VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT;
+        EXPECT_RESULT(vkAllocateMemory(c.device, &ai, nullptr, &mem),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "memory allocate device mask 0 rejected");
+        EXPECT(mem == VK_NULL_HANDLE, "rejected zero mask leaves null");
+        fi.deviceMask = 2;
+        fi.flags = 0;
+        EXPECT_RESULT(vkAllocateMemory(c.device, &ai, nullptr, &mem),
+                      VK_SUCCESS,
+                      "deviceMask is ignored when DEVICE_MASK_BIT is clear");
+        if (mem) vkFreeMemory(c.device, mem, nullptr);
+        mem = VK_NULL_HANDLE;
         fi.deviceMask = 1;
         fi.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT;
         EXPECT_RESULT(vkAllocateMemory(c.device, &ai, nullptr, &mem),
@@ -1570,17 +1694,33 @@ bool test_viewport_and_render(Ctx& c) {
                    pixel_is(px, 1, 5, 0, 0, 255, 255) &&
                    pixel_is(px, 6, 6, 0, 0, 255, 255),
                "device render area clips rendering and preserves outside");
-        // Negative device group render pass info shapes (record-time reject).
-        VkDeviceGroupRenderPassBeginInfo bad = g;
-        bad.deviceMask = 2;
+        // When deviceRenderAreaCount is non-zero the outer renderArea is
+        // ignored, even if it is zero-sized and outside the framebuffer.
         c.begin();
         VkRenderPassBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
         bi.renderPass = t_group.rp;
         bi.framebuffer = t_group.fb;
-        bi.renderArea = {{0, 0}, {kW, kH}};
+        bi.renderArea = {{100, 100}, {0, 0}};
         bi.clearValueCount = 1;
         bi.pClearValues = &cv;
+        bi.pNext = &g;
+        vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p_group);
+        off = 0;
+        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(c.cb, 3, 1, 0, 0);
+        vkCmdEndRenderPass(c.cb);
+        c.readback(t_group);
+        auto px_outer = c.run_and_read(t_group);
+        write_dump("group_area_ignore_outer.bin", px_outer);
+        EXPECT(px_outer == px,
+               "device render area supersedes the outer renderArea");
+        // Negative device group render pass info shapes (record-time reject).
+        VkDeviceGroupRenderPassBeginInfo bad = g;
+        bad.deviceMask = 2;
+        c.begin();
+        bi.renderArea = {{0, 0}, {kW, kH}};
         bi.pNext = &bad;
         vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
         // If begin was rejected, end would also reject; end the empty buffer.
@@ -1603,11 +1743,37 @@ bool test_viewport_and_render(Ctx& c) {
         vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
         vkCmdEndRenderPass(c.cb);
         VK_CHECK(vkEndCommandBuffer(c.cb));
+        VkRect2D zero_area{{0, 0}, {0, 4}};
+        bad = g;
+        bad.pDeviceRenderAreas = &zero_area;
+        c.begin();
+        bi.pNext = &bad;
+        vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        VK_CHECK(vkEndCommandBuffer(c.cb));
+        VkRect2D oob_area{{6, 0}, {4, 4}};
+        bad = g;
+        bad.pDeviceRenderAreas = &oob_area;
+        c.begin();
+        bi.pNext = &bad;
+        vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        VK_CHECK(vkEndCommandBuffer(c.cb));
+        // With deviceRenderAreaCount == 0 the outer renderArea is validated.
+        bad = g;
+        bad.deviceRenderAreaCount = 0;
+        bad.pDeviceRenderAreas = nullptr;
+        c.begin();
+        bi.renderArea = {{-1, 0}, {kW, kH}};
+        bi.pNext = &bad;
+        vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdEndRenderPass(c.cb);
+        VK_CHECK(vkEndCommandBuffer(c.cb));
         vkDestroyPipeline(c.device, p_group, nullptr);
     }
 
-    // vkCmdDispatchBase: base 0 executes; non-zero base rejects loudly even
-    // with VK_PIPELINE_CREATE_DISPATCH_BASE_BIT.
+    // vkCmdDispatchBase: base 0 and non-zero base offsets execute both host
+    // and RTL paths; non-zero base requires VK_PIPELINE_CREATE_DISPATCH_BASE.
     {
         const uint32_t words = 64;
         Buffer out = c.make_buffer(words * sizeof(uint32_t),
@@ -1654,26 +1820,79 @@ bool test_viewport_and_render(Ctx& c) {
         w.pBufferInfo = &dbi;
         vkUpdateDescriptorSets(c.device, 1, &w, 0, nullptr);
 
-        VkShaderModule cs = make_module(c.device, "dispatch3d.spv");
-        VkComputePipelineCreateInfo cpi{};
-        cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-        cpi.flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT;
-        cpi.stage.sType =
-            VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        cpi.stage.module = cs;
-        cpi.stage.pName = "main";
-        cpi.layout = pl;
+        auto make_compute_pipeline = [&](const char* shader,
+                                         VkPipelineCreateFlags flags,
+                                         VkPipeline* out_pipe) {
+            VkShaderModule cs = make_module(c.device, shader);
+            VkComputePipelineCreateInfo cpi{};
+            cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+            cpi.flags = flags;
+            cpi.stage.sType =
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+            cpi.stage.module = cs;
+            cpi.stage.pName = "main";
+            cpi.layout = pl;
+            VkResult r = vkCreateComputePipelines(c.device, VK_NULL_HANDLE, 1,
+                                                  &cpi, nullptr, out_pipe);
+            vkDestroyShaderModule(c.device, cs, nullptr);
+            return r;
+        };
+
         VkPipeline cp = VK_NULL_HANDLE;
-        EXPECT_RESULT(vkCreateComputePipelines(c.device, VK_NULL_HANDLE, 1,
-                                                &cpi, nullptr, &cp),
+        EXPECT_RESULT(make_compute_pipeline(
+                          "dispatch3d.spv",
+                          VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, &cp),
                       VK_SUCCESS,
                       "compute pipeline accepts DISPATCH_BASE flag");
-        vkDestroyShaderModule(c.device, cs, nullptr);
+        VkPipeline cp_base = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_compute_pipeline(
+                          "core_dispatch_base.spv",
+                          VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, &cp_base),
+                      VK_SUCCESS,
+                      "dispatch-base shader compiled with DISPATCH_BASE");
+        VkPipeline cp_plain = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_compute_pipeline("core_dispatch_base.spv", 0,
+                                            &cp_plain),
+                      VK_SUCCESS,
+                      "dispatch-base shader compiled without DISPATCH_BASE");
+        VkPipeline cp_devidx = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_compute_pipeline("core_device_index.spv", 0,
+                                            &cp_devidx),
+                      VK_SUCCESS,
+                      "gl_DeviceIndex compute pipeline created");
+
+        auto fill = [&](uint32_t v) {
+            for (uint32_t i = 0; i < words; ++i)
+                static_cast<uint32_t*>(out.mapped)[i] = v;
+        };
+        auto record_dispatch_base =
+            [&](VkPipeline pipe, uint32_t bx, uint32_t by, uint32_t bz,
+                uint32_t gx, uint32_t gy, uint32_t gz, bool khr_alias) {
+                c.begin();
+                vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+                vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                                        pl, 0, 1, &set, 0, nullptr);
+                if (khr_alias)
+                    vkCmdDispatchBaseKHR(c.cb, bx, by, bz, gx, gy, gz);
+                else
+                    vkCmdDispatchBase(c.cb, bx, by, bz, gx, gy, gz);
+                VK_CHECK(vkEndCommandBuffer(c.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &c.cb;
+                VK_CHECK(vkResetFences(c.device, 1, &c.fence));
+                VK_CHECK(vkQueueSubmit(c.queue, 1, &si, c.fence));
+                VK_CHECK(vkWaitForFences(c.device, 1, &c.fence, VK_TRUE,
+                                         UINT64_MAX));
+            };
+        auto word_at = [&](uint32_t i) {
+            return static_cast<const uint32_t*>(out.mapped)[i];
+        };
 
         uint32_t sentinel = 0xDEADBEEFu;
-        for (uint32_t i = 0; i < words; ++i)
-            static_cast<uint32_t*>(out.mapped)[i] = sentinel;
+        fill(sentinel);
         c.begin();
         vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
         vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
@@ -1692,27 +1911,96 @@ bool test_viewport_and_render(Ctx& c) {
         std::vector<uint8_t> dump(words * sizeof(uint32_t));
         std::memcpy(dump.data(), out.mapped, dump.size());
         write_dump("dispatch_base.bin", dump);
-        const uint32_t* got = static_cast<const uint32_t*>(out.mapped);
-        EXPECT(got[0] == 0x01000000u && got[4] == 0u &&
-                   got[5] == 0u && got[7] == 421u,
+        EXPECT(word_at(0) == 0x01000000u && word_at(4) == 0u &&
+                   word_at(5) == 0u && word_at(7) == 421u,
                "vkCmdDispatchBase base 0 executes the compute grid");
 
-        // Non-zero base is rejected and does not modify the output.
-        for (uint32_t i = 0; i < words; ++i)
-            static_cast<uint32_t*>(out.mapped)[i] = sentinel;
-        c.begin();
-        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp);
+        // Non-zero base offsets add to gl_WorkGroupID and
+        // gl_GlobalInvocationID while gl_NumWorkGroups stays the dispatch
+        // groupCount.
+        fill(0);
+        record_dispatch_base(cp_base, 1, 2, 3, 1, 1, 1, false);
+        std::memcpy(dump.data(), out.mapped, dump.size());
+        write_dump("dispatch_base_offset.bin", dump);
+        EXPECT(word_at(0) == 0x00030201u && word_at(1) == 0x00030201u &&
+                   word_at(2) == 0x00010101u && word_at(3) == 0u,
+               "vkCmdDispatchBase non-zero base offsets workgroup/global id");
+        fill(sentinel);
+        record_dispatch_base(cp_base, 4, 0, 0, 1, 1, 1, true);
+        EXPECT(word_at(0) == 4u && word_at(1) == 4u &&
+                   word_at(2) == 0x00010101u,
+               "vkCmdDispatchBaseKHR alias applies base offset");
+        // Base zero is valid even without VK_PIPELINE_CREATE_DISPATCH_BASE.
+        fill(sentinel);
+        record_dispatch_base(cp_plain, 0, 0, 0, 1, 1, 1, false);
+        EXPECT(word_at(0) == 0u && word_at(1) == 0u &&
+                   word_at(2) == 0x00010101u,
+               "vkCmdDispatchBase base 0 on plain pipeline executes");
+
+        // Non-zero base without DISPATCH_BASE is rejected without execution.
+        fill(sentinel);
+        record_dispatch_base(cp_plain, 1, 0, 0, 1, 1, 1, false);
+        EXPECT(word_at(0) == sentinel && word_at(1) == sentinel,
+               "non-zero dispatch base requires DISPATCH_BASE pipeline");
+
+        // Base/count limit and zero-count negatives leave output untouched.
+        VkPhysicalDeviceProperties pprops{};
+        vkGetPhysicalDeviceProperties(g_phys, &pprops);
+        const uint32_t max_x = pprops.limits.maxComputeWorkGroupCount[0];
+        const uint32_t max_y = pprops.limits.maxComputeWorkGroupCount[1];
+        fill(sentinel);
+        record_dispatch_base(cp_base, max_x, 0, 0, 1, 1, 1, false);
+        EXPECT(word_at(0) == sentinel,
+               "dispatch base >= maxComputeWorkGroupCount rejected");
+        fill(sentinel);
+        record_dispatch_base(cp_base, 0, max_y, 0, 1, 1, 1, false);
+        EXPECT(word_at(0) == sentinel,
+               "dispatch base Y >= maxComputeWorkGroupCount rejected");
+        fill(sentinel);
+        record_dispatch_base(cp_base, 1, 0, 0, max_x, 1, 1, false);
+        EXPECT(word_at(0) == sentinel,
+               "dispatch base + groupCount above limit rejected");
+        fill(sentinel);
+        record_dispatch_base(cp_base, 1, 0, 0, 0, 1, 1, false);
+        EXPECT(word_at(0) == sentinel, "dispatch base zero count rejected");
+
+        // gl_DeviceIndex: single-device group returns 0 with a masked dispatch
+        // submitted through VkDeviceGroupSubmitInfo.
+        fill(0);
+        VkDeviceGroupCommandBufferBeginInfo gbi{};
+        gbi.sType =
+            VK_STRUCTURE_TYPE_DEVICE_GROUP_COMMAND_BUFFER_BEGIN_INFO;
+        gbi.deviceMask = 1;
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        cbi.pNext = &gbi;
+        VK_CHECK(vkResetCommandBuffer(c.cb, 0));
+        VK_CHECK(vkBeginCommandBuffer(c.cb, &cbi));
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp_devidx);
         vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
                                 1, &set, 0, nullptr);
-        vkCmdDispatchBase(c.cb, 1, 0, 0, 1, 1, 1);
+        vkCmdSetDeviceMask(c.cb, 1);
+        vkCmdDispatch(c.cb, 1, 1, 1);
         VK_CHECK(vkEndCommandBuffer(c.cb));
+        uint32_t submit_mask = 1;
+        VkDeviceGroupSubmitInfo dgsi{};
+        dgsi.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_SUBMIT_INFO;
+        dgsi.commandBufferCount = 1;
+        dgsi.pCommandBufferDeviceMasks = &submit_mask;
+        si.pNext = &dgsi;
         VK_CHECK(vkResetFences(c.device, 1, &c.fence));
         VK_CHECK(vkQueueSubmit(c.queue, 1, &si, c.fence));
         VK_CHECK(vkWaitForFences(c.device, 1, &c.fence, VK_TRUE, UINT64_MAX));
-        EXPECT(static_cast<uint32_t*>(out.mapped)[0] == sentinel &&
-                   static_cast<uint32_t*>(out.mapped)[7] == sentinel,
-               "non-zero dispatch base rejected without execution");
+        std::memcpy(dump.data(), out.mapped, dump.size());
+        write_dump("device_index.bin", dump);
+        EXPECT(static_cast<const int32_t*>(out.mapped)[0] == 0 &&
+                   static_cast<const int32_t*>(out.mapped)[1] == 17,
+               "gl_DeviceIndex is 0 for the single-device group");
+
         vkDestroyPipeline(c.device, cp, nullptr);
+        vkDestroyPipeline(c.device, cp_base, nullptr);
+        vkDestroyPipeline(c.device, cp_plain, nullptr);
+        vkDestroyPipeline(c.device, cp_devidx, nullptr);
         vkDestroyDescriptorPool(c.device, dp, nullptr);
         vkDestroyPipelineLayout(c.device, pl, nullptr);
         vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
@@ -2033,6 +2321,15 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
         EXPECT_RESULT(create_probe_device(&g, nullptr, 0, &d_group),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "1.0 device group create rejected without extension");
+        VkDevice d_dg_ext = VK_NULL_HANDLE;
+        const char* dg_ext_name = "VK_KHR_device_group";
+        EXPECT_RESULT(create_probe_device(nullptr, &dg_ext_name, 1,
+                                          &d_dg_ext),
+                      VK_ERROR_EXTENSION_NOT_PRESENT,
+                      "1.0 VK_KHR_device_group requires "
+                      "VK_KHR_device_group_creation on the instance");
+        EXPECT(d_dg_ext == VK_NULL_HANDLE,
+               "rejected device group extension leaves no device");
     }
     VkDevice d_ext = VK_NULL_HANDLE;
     EXPECT_RESULT(create_probe_device(nullptr, &ext_name, 1, &d_ext),
@@ -2085,6 +2382,16 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
                           VK_SUCCESS,
                           "KHR alias enumerates groups on 1.0 + extension");
             EXPECT(groups == 1, "KHR alias reports one group");
+            // The dependent device extension is accepted when the instance
+            // extension is enabled.
+            const char* dev_dg_ext = "VK_KHR_device_group";
+            VkDevice d_group = VK_NULL_HANDLE;
+            EXPECT_RESULT(create_probe_device(nullptr, &dev_dg_ext, 1,
+                                              &d_group),
+                          VK_SUCCESS,
+                          "1.0 device enables VK_KHR_device_group with "
+                          "VK_KHR_device_group_creation present");
+            if (d_group) vkDestroyDevice(d_group, nullptr);
             vkDestroyInstance(group_inst, nullptr);
         }
     }

@@ -180,6 +180,12 @@ struct CompileOptions {
     // stages have no OpExecutionMode LocalSize; the ICD launches them as
     // 1-D blocks of this many invocations.
     uint32_t graphics_block = 64;
+    // Vulkan 1.1 vkCmdDispatchBase support: pipelines created with
+    // VK_PIPELINE_CREATE_DISPATCH_BASE add the constant-bank base-group
+    // offsets (abi::HEADER_BASE_GROUP) to gl_WorkGroupID and
+    // gl_GlobalInvocationID.  The offsets are zero for ordinary dispatches,
+    // so default pipelines keep their instruction streams unchanged.
+    bool dispatch_base = false;
     // Emit 32-bit (IADD) instead of 64-bit (IMAD.WIDE) storage-buffer address
     // arithmetic.  This remains the default for the Verilator/RTL simulator
     // backend (the simulator relocates all device memory below 2^32 so the

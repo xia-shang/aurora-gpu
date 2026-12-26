@@ -156,6 +156,11 @@ constexpr uint32_t HEADER_GRID = 0x00;            // u32[3]
 constexpr uint32_t HEADER_BLOCK = 0x0c;           // u32[3]
 constexpr uint32_t HEADER_ARGS = 0x18;            // u64 (unused by Vulkan)
 constexpr uint32_t HEADER_SMEM = 0x20;            // u32
+// Vulkan 1.1 device groups: baseGroupX/Y/Z for vkCmdDispatchBase on
+// VK_PIPELINE_CREATE_DISPATCH_BASE pipelines (u32[3]).  The shader compiler
+// adds these to CTAID before forming gl_WorkGroupID / gl_GlobalInvocationID;
+// both RefBackend and the RTL SimBackend read them through the same LDC path.
+constexpr uint32_t HEADER_BASE_GROUP = 0x24;      // u32[3]
 constexpr uint32_t DESCRIPTOR_TABLE = 0x100;      // slots of {u64 base;u64 size}
 constexpr uint32_t DESCRIPTOR_SLOT_BYTES = 16;
 constexpr uint32_t DESCRIPTOR_MAX_SLOTS = 96;     // 0x100..0x700

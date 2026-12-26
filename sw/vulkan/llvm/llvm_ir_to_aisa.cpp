@@ -2247,6 +2247,18 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                                           kImplScratch0);
         imad.rc = static_cast<uint8_t>(rd);
         b_.emit(imad);
+        if (opts_.dispatch_base) {
+            // vkCmdDispatchBase offsets the workgroup ID: gl_GlobalInvocationID
+            // = (dispatchWorkgroup + baseGroup) * workgroupSize + localID.
+            // kImplScratch0 still holds NTID from the IMAD above.
+            b_.emit(aisa::make_ldc(
+                kImplScratch1,
+                static_cast<int32_t>(abi::HEADER_BASE_GROUP + comp * 4),
+                aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::IMUL, kImplScratch1,
+                                   kImplScratch1, kImplScratch0));
+            b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, kImplScratch1));
+        }
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
@@ -2264,6 +2276,13 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         int rd = alloc_regs(1);
         if (rd < 0) return false;
         b_.emit(aisa::make_s2r(rd, sr));
+        if (!local && !num && opts_.dispatch_base) {
+            b_.emit(aisa::make_ldc(
+                kImplScratch0,
+                static_cast<int32_t>(abi::HEADER_BASE_GROUP + comp * 4),
+                aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, kImplScratch0));
+        }
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }

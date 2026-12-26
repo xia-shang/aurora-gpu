@@ -385,7 +385,8 @@ struct VkDeviceMemory_T {
     VkExternalMemoryHandleTypeFlags export_handle_types = 0;
     VkExternalMemoryHandleTypeFlags import_handle_type = 0;
     // Optional VkMemoryDedicatedAllocateInfo association (at most one of
-    // these is non-null). Only the associated resource may bind this memory.
+    // these is non-null). Only the associated resource (or an identical
+    // ALIAS_BIT image for dedicated_image) may bind this memory.
     VkBuffer_T* dedicated_buffer = nullptr;
     VkImage_T* dedicated_image = nullptr;
     bool protected_memory = false;
@@ -909,6 +910,8 @@ struct VkPipeline_T {
     aurora::Kernel kernel;  // code/smem template; constants filled at dispatch
     std::vector<aurora::BindingSlot> used_bindings;
     uint32_t local_size[3] = {1, 1, 1};
+    // Compiled with DISPATCH_BASE base-group offsets in the kernel.
+    bool dispatch_base = false;
 
     PipelineKind kind = PipelineKind::Compute;
     // Graphics pipelines (both stages are compiled to AISA kernels at
@@ -1089,6 +1092,9 @@ struct Cmd {
     std::vector<BoundDescriptorSet> sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
     uint32_t gx = 1, gy = 1, gz = 1;
+    // Vulkan 1.1 vkCmdDispatchBase base group (zero for vkCmdDispatch and
+    // vkCmdDispatchIndirect).
+    uint32_t bgx = 0, bgy = 0, bgz = 0;
 
     // Copy/fill/update.
     VkBuffer_T* src = nullptr;
@@ -8083,6 +8089,9 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
     put_u32(aurora::abi::HEADER_GRID + 0, cmd.gx);
     put_u32(aurora::abi::HEADER_GRID + 4, cmd.gy);
     put_u32(aurora::abi::HEADER_GRID + 8, cmd.gz);
+    put_u32(aurora::abi::HEADER_BASE_GROUP + 0, cmd.bgx);
+    put_u32(aurora::abi::HEADER_BASE_GROUP + 4, cmd.bgy);
+    put_u32(aurora::abi::HEADER_BASE_GROUP + 8, cmd.bgz);
     put_u32(aurora::abi::HEADER_BLOCK + 0, p->local_size[0]);
     put_u32(aurora::abi::HEADER_BLOCK + 4, p->local_size[1]);
     put_u32(aurora::abi::HEADER_BLOCK + 8, p->local_size[2]);
@@ -19329,7 +19338,7 @@ vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
         return VK_SUCCESS;
     }
     if (*pPhysicalDeviceCount < 1) {
-        *pPhysicalDeviceCount = 1;
+        // No entries fit: nothing is written and the output count stays 0.
         return VK_INCOMPLETE;
     }
     pPhysicalDevices[0] =
@@ -19357,7 +19366,7 @@ vkEnumeratePhysicalDeviceGroups(VkInstance instance,
         return VK_SUCCESS;
     }
     if (*pPhysicalDeviceGroupCount < 1) {
-        *pPhysicalDeviceGroupCount = 1;
+        // No entries fit: nothing is written and the output count stays 0.
         return VK_INCOMPLETE;
     }
     // Bounded single-device group: one physical device, device index 0 only,
@@ -19411,7 +19420,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties(
         return;
     }
     if (*pQueueFamilyPropertyCount < 1) {
-        *pQueueFamilyPropertyCount = 1;
+        // No entry fits: nothing is written and the output count stays 0.
         return;
     }
     pQueueFamilyProperties[0] = g_physical.queue_family;
@@ -19447,7 +19456,8 @@ static VkResult query_image_format_properties_impl(
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
         VK_IMAGE_CREATE_PROTECTED_BIT |
         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+        VK_IMAGE_CREATE_ALIAS_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
     const bool one_d_query = type == VK_IMAGE_TYPE_1D;
     if (!is_supported_image_format(format) ||
@@ -20695,7 +20705,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceQueueFamilyProperties2(
         return;
     }
     if (*pCount < 1) {
-        *pCount = 1;
+        // No entry fits: nothing is written and the output count stays 0.
         return;
     }
     pProps[0].queueFamilyProperties = g_physical.queue_family;
@@ -21319,6 +21329,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool external_memory_ext_enabled = false;
     bool external_memory_fd_ext_enabled = false;
     bool shader_draw_parameters_ext_enabled = false;
+    bool device_group_ext_enabled = false;
     if (pCreateInfo->enabledExtensionCount > 0 &&
         !pCreateInfo->ppEnabledExtensionNames) {
         ICD_ERROR("vkCreateDevice: null ppEnabledExtensionNames");
@@ -21342,9 +21353,18 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             shader_draw_parameters_ext_enabled = true;
         if (std::strcmp(name, "VK_KHR_sampler_ycbcr_conversion") == 0)
             ycbcr_ext_enabled = true;
+        if (std::strcmp(name, "VK_KHR_device_group") == 0)
+            device_group_ext_enabled = true;
     }
     const bool core_1_1_instance =
         phys_dev->instance_api_version >= VK_API_VERSION_1_1;
+    if (device_group_ext_enabled && !core_1_1_instance &&
+        !phys_dev->device_group_creation_enabled) {
+        ICD_ERROR("vkCreateDevice: VK_KHR_device_group on a Vulkan 1.0 "
+                  "instance requires the VK_KHR_device_group_creation "
+                  "instance extension");
+        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    }
     if (external_memory_ext_enabled &&
         !phys_dev->external_memory_capabilities) {
         ICD_ERROR("vkCreateDevice: VK_KHR_external_memory requires a Vulkan "
@@ -22342,6 +22362,35 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
+                // Per-instance divisors 1..maxVertexAttribDivisor are
+                // implemented; divisor 0 (zero-divisor constant fetch) is not
+                // advertised and rejects loudly.
+                if (f->vertexAttributeInstanceRateZeroDivisor) {
+                    ICD_ERROR("vkCreateDevice: vertexAttributeInstanceRate"
+                              "ZeroDivisor is not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->vertexAttributeInstanceRateDivisor) {
+                    bool ext_enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_vertex_attribute_divisor") ==
+                            0)
+                            ext_enabled = true;
+                    if (!ext_enabled) {
+                        ICD_ERROR("vkCreateDevice: "
+                                  "vertexAttributeInstanceRateDivisor requires "
+                                  "the VK_EXT_vertex_attribute_divisor "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROVOKING_VERTEX_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceProvokingVertexFeaturesEXT*>(s);
@@ -22442,6 +22491,14 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
                 } else {
+                    if (!f->pPhysicalDevices) {
+                        ICD_ERROR("vkCreateDevice: "
+                                  "VkDeviceGroupDeviceCreateInfo "
+                                  "pPhysicalDevices is null with "
+                                  "physicalDeviceCount %u",
+                                  f->physicalDeviceCount);
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                     ICD_ERROR("vkCreateDevice: multi-device groups are not "
                               "supported (physicalDeviceCount=%u; this ICD "
                               "exposes one physical device group of size 1)",
@@ -23647,7 +23704,13 @@ vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
         const VkBaseInStructure* b = reinterpret_cast<const VkBaseInStructure*>(
             pBindInfo[i].pNext);
         bool group_seen = false;
+        int chain_count = 0;
         while (b) {
+            if (++chain_count > 16) {
+                ICD_ERROR("vkQueueBindSparse: malformed or cyclic pNext "
+                          "chain in bind info %u", i);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (b->sType !=
                 VK_STRUCTURE_TYPE_DEVICE_GROUP_BIND_SPARSE_INFO) {
                 ICD_ERROR("vkQueueBindSparse: bind info %u unsupported pNext "
@@ -23673,7 +23736,7 @@ vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
                 ICD_ERROR("vkQueueBindSparse: device indices (%u, %u) are "
                           "outside the single-device group",
                           dg->resourceDeviceIndex, dg->memoryDeviceIndex);
-                return VK_ERROR_FEATURE_NOT_PRESENT;
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             b = b->pNext;
         }
@@ -24558,7 +24621,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
         VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
-        VK_IMAGE_CREATE_PROTECTED_BIT;
+        VK_IMAGE_CREATE_PROTECTED_BIT |
+        VK_IMAGE_CREATE_ALIAS_BIT;
     if ((pCreateInfo->flags & ~allowed_create_flags) != 0) {
         if ((pCreateInfo->flags &
              VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0)
@@ -24571,10 +24635,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                       "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT is only "
                       "meaningful for 3D images, which are not supported; "
                       "create a 2D image with arrayLayers > 1 for a 2D array");
+        else if ((pCreateInfo->flags &
+                  VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT) != 0)
+            ICD_ERROR("vkCreateImage: "
+                      "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is not "
+                      "supported by the single-physical-device group");
         else
             ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
                       "supported (allowed: CUBE_COMPATIBLE, MUTABLE_FORMAT, "
-                      "EXTENDED_USAGE, PROTECTED)",
+                      "EXTENDED_USAGE, PROTECTED, ALIAS)",
                       static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -24619,7 +24688,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
             pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1 ||
             pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT ||
-            (pCreateInfo->flags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) != 0 ||
+            (pCreateInfo->flags &
+             ~(VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
+               VK_IMAGE_CREATE_ALIAS_BIT)) != 0 ||
             pCreateInfo->extent.depth != 1 ||
             pCreateInfo->pNext != nullptr || !ycbcr_initial_layout_ok) {
             ICD_ERROR("vkCreateImage: YCbCr format %d requires a 2D, "
@@ -24698,7 +24769,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             (pCreateInfo->flags &
              ~(VK_IMAGE_CREATE_PROTECTED_BIT |
                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-               VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) != 0 ||
+               VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+               VK_IMAGE_CREATE_ALIAS_BIT)) != 0 ||
             pCreateInfo->extent.depth != 1) {
             ICD_ERROR("vkCreateImage: ASTC HDR SFLOAT images are bounded to "
                       "2D single-layer, single-mip, 1x, flags=0 or PROTECTED "
@@ -24789,7 +24861,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
          (pCreateInfo->flags &
           ~(VK_IMAGE_CREATE_PROTECTED_BIT |
             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT |
-            VK_IMAGE_CREATE_EXTENDED_USAGE_BIT)) != 0 ||
+            VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
+            VK_IMAGE_CREATE_ALIAS_BIT)) != 0 ||
          pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT)) {
         ICD_ERROR("vkCreateImage: R8/R8G8 colour attachments are bounded to "
                   "1x single-mip single-layer 2D images (format %d, %u mips, "
@@ -25197,6 +25270,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
         img->protected_resource ? (1u << 1) : (1u << 0);
 }
 
+// Dedicated-image memory may also be bound to an identical image created with
+// VK_IMAGE_CREATE_ALIAS_BIT (bounded dedicated-allocation image aliasing): both
+// images describe the same bytes in the flat UMA address space.  The check is
+// deliberately exact so unrelated handles still fail loudly.
+static bool images_dedicated_alias_compatible(const VkImage_T* a,
+                                              const VkImage_T* b) {
+    if (!a || !b) return false;
+    if ((a->info.flags & VK_IMAGE_CREATE_ALIAS_BIT) == 0 ||
+        (b->info.flags & VK_IMAGE_CREATE_ALIAS_BIT) == 0)
+        return false;
+    const VkImageCreateInfo& x = a->info;
+    const VkImageCreateInfo& y = b->info;
+    return x.imageType == y.imageType && x.format == y.format &&
+           x.extent.width == y.extent.width &&
+           x.extent.height == y.extent.height &&
+           x.extent.depth == y.extent.depth &&
+           x.mipLevels == y.mipLevels && x.arrayLayers == y.arrayLayers &&
+           x.samples == y.samples && x.tiling == y.tiling &&
+           x.usage == y.usage && x.sharingMode == y.sharingMode &&
+           x.initialLayout == y.initialLayout &&
+           a->view_formats == b->view_formats && a->size == b->size;
+}
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
                   VkDeviceSize memoryOffset) {
@@ -25226,7 +25322,8 @@ vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
                   static_cast<unsigned long long>(required_alignment));
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if ((m->dedicated_image && m->dedicated_image != img) ||
+    if ((m->dedicated_image && m->dedicated_image != img &&
+         !images_dedicated_alias_compatible(img, m->dedicated_image)) ||
         m->dedicated_buffer) {
         ICD_ERROR("vkBindImageMemory: memory is a dedicated allocation for "
                   "a different resource");
@@ -30221,6 +30318,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         // storage-buffer addressing with 32-bit adds when that backend is
         // active.
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
+        opts.dispatch_base =
+            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         aurora::CompileResult cr = compile_shader(
             reinterpret_cast<const uint8_t*>(module->code.data()),
             module->code.size() * 4, opts);
@@ -30311,6 +30410,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->local_size[0] = cr.local_size[0];
         p->local_size[1] = cr.local_size[1];
         p->local_size[2] = cr.local_size[2];
+        p->dispatch_base =
+            (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         apply_pipeline_creation_feedback(feedback, 1);
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
         if (i == 0)
@@ -34233,6 +34334,54 @@ bool validate_render_area(const char* what, const VkRect2D& area,
     return true;
 }
 
+// Vulkan 1.1 VkDeviceGroupRenderPassBeginInfo validation shared by render
+// passes and dynamic rendering.  The single-physical-device group accepts only
+// deviceMask 0x1, a deviceRenderAreaCount of 0 (use renderArea) or 1 (replace
+// renderArea with pDeviceRenderAreas[0]); multi-device masks/areas reject
+// loudly.  The chosen area is written to *effective_render_area.
+bool resolve_device_group_render_pass_begin(
+    const char* what, VkCommandBuffer_T* cb,
+    const VkDeviceGroupRenderPassBeginInfo* group_begin, uint32_t width,
+    uint32_t height, const VkRect2D& fallback_render_area,
+    VkRect2D* effective_render_area) {
+    *effective_render_area = fallback_render_area;
+    if (!group_begin) return true;
+    if (!device_has_device_group(cb->device)) {
+        ICD_ERROR("%s: VkDeviceGroupRenderPassBeginInfo requires Vulkan 1.1 "
+                  "or VK_KHR_device_group", what);
+        return false;
+    }
+    if (!valid_device_mask(group_begin->deviceMask) ||
+        (group_begin->deviceMask & ~cb->initial_device_mask) != 0) {
+        ICD_ERROR("%s: deviceMask 0x%x is invalid for the single-device "
+                  "group (initial mask 0x%x)", what, group_begin->deviceMask,
+                  cb->initial_device_mask);
+        return false;
+    }
+    if (group_begin->deviceRenderAreaCount != 0 &&
+        group_begin->deviceRenderAreaCount != 1) {
+        ICD_ERROR("%s: deviceRenderAreaCount %u is not supported by the "
+                  "single-device group (expected 0 or 1)", what,
+                  group_begin->deviceRenderAreaCount);
+        return false;
+    }
+    if (group_begin->deviceRenderAreaCount == 0) return true;
+    if (!group_begin->pDeviceRenderAreas) {
+        ICD_ERROR("%s: null pDeviceRenderAreas with deviceRenderAreaCount 1",
+                  what);
+        return false;
+    }
+    const VkRect2D area = group_begin->pDeviceRenderAreas[0];
+    if (area.extent.width == 0 || area.extent.height == 0) {
+        ICD_ERROR("%s: device render area extent %ux%u must be greater than "
+                  "zero", what, area.extent.width, area.extent.height);
+        return false;
+    }
+    if (!validate_render_area(what, area, width, height)) return false;
+    *effective_render_area = area;
+    return true;
+}
+
 bool rect_is_full_image(const VkImage_T* img, const VkRect2D& rect) {
     return img && rect.offset.x == 0 && rect.offset.y == 0 &&
            rect.extent.width == img->info.extent.width &&
@@ -37105,9 +37254,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     }
     const VkRenderPassAttachmentBeginInfo* begin_attachments = nullptr;
     const VkDeviceGroupRenderPassBeginInfo* group_begin = nullptr;
+    int begin_chain_count = 0;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pBeginInfo->pNext);
          s; s = s->pNext) {
+        if (++begin_chain_count > 16) {
+            ICD_ERROR("vkCmdBeginRenderPass: malformed or cyclic pNext chain");
+            return;
+        }
         if (s->sType ==
             VK_STRUCTURE_TYPE_RENDER_PASS_ATTACHMENT_BEGIN_INFO) {
             if (begin_attachments) {
@@ -37133,43 +37287,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         }
     }
     VkRect2D effective_render_area = pBeginInfo->renderArea;
-    if (group_begin) {
-        if (!device_has_device_group(commandBuffer->device)) {
-            ICD_ERROR("vkCmdBeginRenderPass: "
-                      "VkDeviceGroupRenderPassBeginInfo requires Vulkan 1.1 "
-                      "or VK_KHR_device_group");
-            return;
-        }
-        if (!valid_device_mask(group_begin->deviceMask) ||
-            (group_begin->deviceMask &
-             ~commandBuffer->initial_device_mask) != 0) {
-            ICD_ERROR("vkCmdBeginRenderPass: deviceMask 0x%x is invalid for "
-                      "the single-device group (initial mask 0x%x)",
-                      group_begin->deviceMask,
-                      commandBuffer->initial_device_mask);
-            return;
-        }
-        if (group_begin->deviceRenderAreaCount != 0 &&
-            group_begin->deviceRenderAreaCount != 1) {
-            ICD_ERROR("vkCmdBeginRenderPass: deviceRenderAreaCount %u is not "
-                      "supported by the single-device group (expected 0 or 1)",
-                      group_begin->deviceRenderAreaCount);
-            return;
-        }
-        if (group_begin->deviceRenderAreaCount == 1) {
-            if (!group_begin->pDeviceRenderAreas) {
-                ICD_ERROR("vkCmdBeginRenderPass: null pDeviceRenderAreas with "
-                          "deviceRenderAreaCount 1");
-                return;
-            }
-            if (!validate_render_area(
-                    "vkCmdBeginRenderPass(device group)",
-                    group_begin->pDeviceRenderAreas[0], fb->width,
-                    fb->height))
-                return;
-            effective_render_area = group_begin->pDeviceRenderAreas[0];
-        }
-    }
+    if (!resolve_device_group_render_pass_begin(
+            "vkCmdBeginRenderPass", commandBuffer, group_begin, fb->width,
+            fb->height, pBeginInfo->renderArea, &effective_render_area))
+        return;
+    const bool use_device_render_area =
+        group_begin && group_begin->deviceRenderAreaCount != 0;
     FramebufferViewSet resolved_views;
     if (fb->imageless) {
         if (!begin_attachments) {
@@ -37211,7 +37334,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         }
         resolved_views = framebuffer_view_set(fb);
     }
-    if (!validate_render_area("vkCmdBeginRenderPass", pBeginInfo->renderArea,
+    if (!use_device_render_area &&
+        !validate_render_area("vkCmdBeginRenderPass", pBeginInfo->renderArea,
                               fb->width, fb->height))
         return;
     const VkRect2D rp_area = effective_render_area;
@@ -37324,7 +37448,8 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_secondary_contents = false;
     commandBuffer->active_render_area_valid = false;
     commandBuffer->active_render_area = VkRect2D{};
-    commandBuffer->active_render_pass_device_mask = 1;
+    commandBuffer->active_render_pass_device_mask =
+        commandBuffer->active_device_mask;
 }
 
 // G6.9g.2 bounded multi-subpass transitions (core + render-pass 2 forms).
@@ -37878,6 +38003,30 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         pRenderingInfo->sType != VK_STRUCTURE_TYPE_RENDERING_INFO) {
         ICD_ERROR("vkCmdBeginRendering: bad or null pRenderingInfo");
         return;
+    }
+    const VkDeviceGroupRenderPassBeginInfo* group_begin = nullptr;
+    int begin_chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(
+                 pRenderingInfo->pNext);
+         s; s = s->pNext) {
+        if (++begin_chain_count > 16) {
+            ICD_ERROR("vkCmdBeginRendering: malformed or cyclic pNext chain");
+            return;
+        }
+        if (s->sType !=
+            VK_STRUCTURE_TYPE_DEVICE_GROUP_RENDER_PASS_BEGIN_INFO) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported pNext structure "
+                      "sType %u", static_cast<unsigned>(s->sType));
+            return;
+        }
+        if (group_begin) {
+            ICD_ERROR("vkCmdBeginRendering: duplicate "
+                      "VkDeviceGroupRenderPassBeginInfo in pNext");
+            return;
+        }
+        group_begin = reinterpret_cast<
+            const VkDeviceGroupRenderPassBeginInfo*>(s);
     }
     if (commandBuffer->active_render_pass ||
         commandBuffer->active_dynamic_rendering) {
@@ -38735,7 +38884,17 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                   "depth or stencil attachment");
         return;
     }
-    if (!validate_render_area("vkCmdBeginRendering",
+    VkRect2D effective_render_area = pRenderingInfo->renderArea;
+    if (!resolve_device_group_render_pass_begin(
+            "vkCmdBeginRendering", commandBuffer, group_begin,
+            render_anchor->info.extent.width,
+            render_anchor->info.extent.height, pRenderingInfo->renderArea,
+            &effective_render_area))
+        return;
+    const bool use_device_render_area =
+        group_begin && group_begin->deviceRenderAreaCount != 0;
+    if (!use_device_render_area &&
+        !validate_render_area("vkCmdBeginRendering",
                               pRenderingInfo->renderArea,
                               render_anchor->info.extent.width,
                               render_anchor->info.extent.height))
@@ -38784,7 +38943,7 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     c.kind = Cmd::Kind::BeginRendering;
     c.dynamic_rendering = true;
     c.has_render_area = true;
-    c.render_area = pRenderingInfo->renderArea;
+    c.render_area = effective_render_area;
     c.color_views = color_views;
     c.color_layouts = color_layouts;
     c.color_resolve_views = color_resolve_views;
@@ -38824,7 +38983,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     commandBuffer->active_layer_count = c.layer_count;
     commandBuffer->active_rendering_flags = pRenderingInfo->flags;
     commandBuffer->active_render_area_valid = true;
-    commandBuffer->active_render_area = pRenderingInfo->renderArea;
+    commandBuffer->active_render_area = effective_render_area;
+    commandBuffer->active_render_pass_device_mask =
+        group_begin ? group_begin->deviceMask
+                    : commandBuffer->active_device_mask;
     commandBuffer->active_secondary_contents =
         (pRenderingInfo->flags &
          VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT) != 0;
@@ -38906,6 +39068,8 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     commandBuffer->active_layer_count = 1;
     commandBuffer->active_render_area_valid = false;
     commandBuffer->active_render_area = VkRect2D{};
+    commandBuffer->active_render_pass_device_mask =
+        commandBuffer->active_device_mask;
     commandBuffer->active_color_views.clear();
     commandBuffer->active_color_formats.clear();
     commandBuffer->active_color_layouts.clear();
@@ -43946,7 +44110,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetDeviceMask(
     }
     if (!valid_device_mask(deviceMask) ||
         (deviceMask & ~commandBuffer->initial_device_mask) != 0 ||
-        (commandBuffer->active_render_pass &&
+        ((commandBuffer->active_render_pass ||
+          commandBuffer->active_dynamic_rendering) &&
          (deviceMask & ~commandBuffer->active_render_pass_device_mask) != 0)) {
         ICD_ERROR("vkCmdSetDeviceMask: device mask 0x%x is invalid for the "
                   "single-device group (initial mask 0x%x, render-pass mask "
@@ -43962,7 +44127,19 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(
     VkCommandBuffer commandBuffer, uint32_t baseGroupX, uint32_t baseGroupY,
     uint32_t baseGroupZ, uint32_t groupCountX, uint32_t groupCountY,
     uint32_t groupCountZ) {
+    aurora::trace::Span trace_span(
+        "vkCmdDispatchBase",
+        aurora::trace::Args()
+            .num("baseX", baseGroupX)
+            .num("baseY", baseGroupY)
+            .num("baseZ", baseGroupZ)
+            .num("gridX", groupCountX)
+            .num("gridY", groupCountY)
+            .num("gridZ", groupCountZ));
     if (!check_recording(commandBuffer, "vkCmdDispatchBase")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer,
+                                                "vkCmdDispatchBase"))
+        return;
     if (!commandBuffer->device ||
         !device_has_device_group(commandBuffer->device)) {
         ICD_ERROR("vkCmdDispatchBase: Vulkan 1.1 or VK_KHR_device_group is "
@@ -43974,6 +44151,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(
         ICD_ERROR("vkCmdDispatchBase: no compute pipeline is bound");
         return;
     }
+    if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0) {
+        ICD_ERROR("vkCmdDispatchBase: zero workgroup count");
+        return;
+    }
     const VkPhysicalDeviceLimits& limits = physical_device()->props.limits;
     if (baseGroupX >= limits.maxComputeWorkGroupCount[0] ||
         baseGroupY >= limits.maxComputeWorkGroupCount[1] ||
@@ -43982,18 +44163,56 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchBase(
         groupCountY > limits.maxComputeWorkGroupCount[1] - baseGroupY ||
         groupCountZ > limits.maxComputeWorkGroupCount[2] - baseGroupZ) {
         ICD_ERROR("vkCmdDispatchBase: base (%u, %u, %u) + count (%u, %u, %u) "
-                  "exceeds maxComputeWorkGroupCount",
+                  "exceeds maxComputeWorkGroupCount (%u, %u, %u)",
                   baseGroupX, baseGroupY, baseGroupZ, groupCountX, groupCountY,
-                  groupCountZ);
+                  groupCountZ, limits.maxComputeWorkGroupCount[0],
+                  limits.maxComputeWorkGroupCount[1],
+                  limits.maxComputeWorkGroupCount[2]);
         return;
     }
-    if (baseGroupX != 0 || baseGroupY != 0 || baseGroupZ != 0) {
-        ICD_ERROR("vkCmdDispatchBase: non-zero base group (%u, %u, %u) is "
-                  "not supported by the bounded AISA hardware dispatch path",
+    const bool nonzero_base =
+        baseGroupX != 0 || baseGroupY != 0 || baseGroupZ != 0;
+    if (nonzero_base && !commandBuffer->compute_pipeline->dispatch_base) {
+        ICD_ERROR("vkCmdDispatchBase: non-zero base group (%u, %u, %u) "
+                  "requires a compute pipeline created with "
+                  "VK_PIPELINE_CREATE_DISPATCH_BASE_BIT",
                   baseGroupX, baseGroupY, baseGroupZ);
         return;
     }
-    vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+    const uint64_t total_workgroups =
+        static_cast<uint64_t>(groupCountX) * groupCountY * groupCountZ;
+    if (total_workgroups > aurora::kAisaMaxTotalWorkgroups) {
+        ICD_ERROR("vkCmdDispatchBase: total workgroup count %llu overflows "
+                  "the 32-bit workgroup index (max %llu)",
+                  static_cast<unsigned long long>(total_workgroups),
+                  static_cast<unsigned long long>(
+                      aurora::kAisaMaxTotalWorkgroups));
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::Dispatch;
+    c.pipeline = commandBuffer->compute_pipeline;
+    if (!prepare_command_descriptor_sets(
+            commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, c.pipeline, &c.sets,
+            "vkCmdDispatchBase"))
+        return;
+    std::memcpy(c.push, commandBuffer->push, sizeof c.push);
+    c.gx = groupCountX;
+    c.gy = groupCountY;
+    c.gz = groupCountZ;
+    c.bgx = baseGroupX;
+    c.bgy = baseGroupY;
+    c.bgz = baseGroupZ;
+    trace_span.arg(aurora::trace::Args()
+                       .u64("pipeline",
+                            reinterpret_cast<uintptr_t>(c.pipeline))
+                       .str("kernel", c.pipeline->kernel.name.c_str())
+                       .num("workgroups",
+                            static_cast<int64_t>(groupCountX) * groupCountY *
+                                groupCountZ));
+    if (!validate_protected_record(commandBuffer, c, "vkCmdDispatchBase"))
+        return;
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass2(

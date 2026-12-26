@@ -337,6 +337,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInBaseInstance = 4425,
     BuiltInDrawIndex = 4426,
     BuiltInViewIndex = 4440,
+    BuiltInDeviceIndex = 4438,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupSize = 25,
     BuiltInWorkgroupId = 26,
@@ -924,6 +925,8 @@ private:
                 if (a.empty()) return fail(error, "malformed OpCapability");
                 if (a[0] == 4427)  // DrawParameters (SPV_KHR_shader_draw_parameters)
                     has_draw_parameters_cap_ = true;
+                if (a[0] == 4437)  // DeviceGroup (SPV_EXT_device_group)
+                    has_device_group_cap_ = true;
                 if (a[0] == 6)
                     return fail(error,
                                 "SPIR-V capability Kernel is not supported by "
@@ -4321,6 +4324,27 @@ private:
                                 "ViewIndex must be a scalar 32-bit integer");
                 input_builtins_[id] = builtin;
                 uses_view_index_ = true;
+                return true;
+            }
+            if (builtin == BuiltInDeviceIndex) {
+                // Core Vulkan 1.1 device groups (GL_EXT_device_group):
+                // DeviceIndex is the physical device index in the device group.
+                // The ICD exposes exactly one physical-device group, so it is
+                // always 0; reject malformed declarations and missing
+                // capability loudly.
+                if (!has_device_group_cap_)
+                    return fail(error,
+                                "DeviceIndex requires the SPIR-V DeviceGroup "
+                                "capability (GL_EXT_device_group)");
+                if (!pt || pt->kind != Type::Int || pt->width != 32)
+                    return fail(error,
+                                "DeviceIndex must be a scalar 32-bit integer");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                "DeviceIndex must not carry a Location/Index "
+                                "decoration (a builtin cannot alias a "
+                                "location)");
+                input_builtins_[id] = builtin;
                 return true;
             }
             if (builtin == BuiltInViewportIndex) {
@@ -8847,6 +8871,20 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::InputBuiltin) {
+            if (p.builtin == BuiltInDeviceIndex) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error,
+                                "DeviceIndex must load as a 32-bit integer");
+                // Single-physical-device group: the index is always device 0.
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = true;
+                e.integer_constant = true;
+                e.integer = 0;
+                e.text = "0";
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInHelperInvocation) {
                 if (rt->kind != Type::Bool)
                     return fail(error,
@@ -17323,6 +17361,7 @@ private:
     uint32_t depth_relation_ = 0;
     bool uses_view_index_ = false;
     bool has_draw_parameters_cap_ = false;
+    bool has_device_group_cap_ = false;
     bool uses_shader_draw_parameters_ = false;
     bool declared_base_vertex_ = false;
     bool declared_base_instance_ = false;
