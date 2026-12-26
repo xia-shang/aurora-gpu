@@ -685,6 +685,106 @@ dEQP-VK.query_pool.statistics_query.host_query_reset.vertex_shader_invocations.s
 dEQP-VK.query_pool.statistics_query.vertex_only.input_assembly_vertices.32bits_secondary_inherited
 dEQP-VK.pipeline.monolithic.timestamp.misc_tests.two_cmd_buffers_secondary_host_query_reset
 
+# VK_EXT_index_type_uint8 (and VK_KHR alias): advertised feature/device-init
+# queries, UINT8-indexed primitive topologies and strip/fan 0xFF primitive
+# restart/restart-disable cases.  Adjacency topologies stay out (they require
+# geometryShader, which is not advertised).
+dEQP-VK.api.info.get_physical_device_properties2.features.index_type_uint8_features_khr
+dEQP-VK.api.device_init.create_device_unsupported_features.index_type_uint8_features_khr
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.line_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.point_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_list
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_topology.index_type_uint8.triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.no_restart_triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_line_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.restart_all_triangle_strip
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_fan
+dEQP-VK.pipeline.monolithic.input_assembly.primitive_restart.index_type_uint8.triangle_strip
+
+# Narrow R8/R8G8 image format-property queries, R8G8_UNORM 1x colour-attachment
+# render-pass/render-pass2 clear/load/draw cases, and bounded large-point
+# primitive sizes (1.0..64.0 pointSizeRange).  R8_UNORM render-pass format
+# cases stay out: they request mixed colour+sampled usage, while the bounded
+# R8 attachment contract is colour+transfer only; format_properties.r8_unorm/
+# r8g8_unorm also require blend/blit/linear-sampled features that are not
+# advertised.
+dEQP-VK.api.info.image_format_properties.2d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties.3d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.linear.r8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.linear.r8g8_unorm
+dEQP-VK.api.info.image_format_properties2.2d.optimal.r8g8_unorm
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass2.dedicated_allocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass2.suballocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass.dedicated_allocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.clear.clear
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.clear.draw
+dEQP-VK.renderpass.suballocation.formats.r8g8_unorm.load.clear_draw
+dEQP-VK.rasterization.primitive_size.points.point_size_128
+dEQP-VK.rasterization.primitive_size.points.point_size_256
+dEQP-VK.rasterization.primitive_size.points.point_size_512
+dEQP-VK.rasterization.primitive_size.points.point_size_1024
+dEQP-VK.rasterization.primitive_size.points.point_size_2048
+
+# Secondary/inherited query breadth: frag-invocation occlusion queries in
+# primary/secondary buffers and copied pipeline-statistics results
+# (vkCmdCopyQueryPoolResults with optional dstOffset) inherited from primary
+# command buffers.
+dEQP-VK.query_pool.frag_invocations.occlusion.primary
+dEQP-VK.query_pool.frag_invocations.occlusion.secondary
+dEQP-VK.query_pool.frag_invocations.frag_invs.primary
+dEQP-VK.query_pool.frag_invocations.frag_invs.secondary
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.32bits_dstoffset_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.compute_shader_invocations.64bits_dstoffset_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.32bits_cmdcopyquerypoolresults_secondary_inherited
+dEQP-VK.query_pool.statistics_query.input_assembly_vertices.64bits_cmdcopyquerypoolresults_secondary_inherited
+
+# Advertised-extension feature properties2 and device-init unsupported-feature
+# query coverage for the remaining advertised product extensions.
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_float16_int8_features
+dEQP-VK.api.info.get_physical_device_properties2.features.16_bit_storage_features
+dEQP-VK.api.info.get_physical_device_properties2.features.8_bit_storage_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_integer_dot_product_features
+dEQP-VK.api.info.get_physical_device_properties2.features.timeline_semaphore_features
+dEQP-VK.api.info.get_physical_device_properties2.features.synchronization2_features
+dEQP-VK.api.info.get_physical_device_properties2.features.shader_subgroup_extended_types_features
+dEQP-VK.api.info.get_physical_device_properties2.features.vertex_attribute_divisor_features_khr
+dEQP-VK.api.info.get_physical_device_properties2.features.descriptor_indexing_features
+dEQP-VK.api.info.get_physical_device_properties2.features.conditional_rendering_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.robustness2_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.buffer_device_address_features
+dEQP-VK.api.info.get_physical_device_properties2.features.buffer_device_address_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.multi_draw_features_ext
+dEQP-VK.api.info.get_physical_device_properties2.features.texture_compression_astchdr_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_float16_int8_features
+dEQP-VK.api.device_init.create_device_unsupported_features.16_bit_storage_features
+dEQP-VK.api.device_init.create_device_unsupported_features.8_bit_storage_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_integer_dot_product_features
+dEQP-VK.api.device_init.create_device_unsupported_features.timeline_semaphore_features
+dEQP-VK.api.device_init.create_device_unsupported_features.synchronization2_features
+dEQP-VK.api.device_init.create_device_unsupported_features.shader_subgroup_extended_types_features
+dEQP-VK.api.device_init.create_device_unsupported_features.vertex_attribute_divisor_features_khr
+dEQP-VK.api.device_init.create_device_unsupported_features.descriptor_indexing_features
+dEQP-VK.api.device_init.create_device_unsupported_features.conditional_rendering_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.robustness2_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.buffer_device_address_features
+dEQP-VK.api.device_init.create_device_unsupported_features.buffer_device_address_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.multi_draw_features_ext
+dEQP-VK.api.device_init.create_device_unsupported_features.texture_compression_astchdr_features
+
 [sim]
 # Bounded fast RTL SimBackend selection: API/format/feature queries, object
 # management, buffer copies, zero-work/empty compute dispatch, and device/host
