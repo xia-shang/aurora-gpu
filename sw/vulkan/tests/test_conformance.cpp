@@ -524,8 +524,8 @@ bool test_device_validation(Ctx& ctx) {
                     "core feature refused, unsupported extension refused, "
                     "shaderFloat64 feature refused\n");
     }
-    // Descriptor layout negatives: >32 elements, 1-element image arrays,
-    // unsupported separate-sampler arrays.
+    // Descriptor layout negatives: >32 elements, zero descriptor count; and
+    // maintenance3 separate-sampler / input-attachment array validity.
     {
         VkDescriptorSetLayoutBinding b{};
         b.binding = 0;
@@ -543,9 +543,9 @@ bool test_device_validation(Ctx& ctx) {
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         b.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
         b.descriptorCount = 2;
-        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) !=
+        EXPECT(vkCreateDescriptorSetLayout(ctx.device, &li, nullptr, &sl) ==
                    VK_SUCCESS,
-               "separate-sampler array rejected");
+               "separate-sampler array accepted by maintenance3");
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         b.descriptorCount = 0;
@@ -554,7 +554,7 @@ bool test_device_validation(Ctx& ctx) {
                "zero descriptor count rejected");
         if (sl) vkDestroyDescriptorSetLayout(ctx.device, sl, nullptr);
         std::printf("conformance: 33-element buffer array rejected, "
-                    "separate-sampler array rejected, zero descriptor count "
+                    "separate-sampler array accepted, zero descriptor count "
                     "rejected\n");
     }
     return true;

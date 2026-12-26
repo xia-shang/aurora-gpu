@@ -2266,6 +2266,30 @@ add_dependencies(test_formats_layout shader_format_list_sample
   shader_format_list_draw_vert shader_format_list_draw_frag
   shader_storage_image)
 add_test(NAME formats_layout_host COMMAND test_formats_layout)
+
+# Vulkan 1.1 maintenance1/2/3 feature-slice shader: block-texel uncompressed
+# storage view of a BC1 image.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/maint_block_texel.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/maint_block_texel.comp"
+          -o "${DEMO_SPV_DIR}/maint_block_texel.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/maint_block_texel.comp"
+  COMMENT "glslangValidator maint_block_texel.comp"
+  VERBATIM)
+add_custom_target(shader_maint_block_texel ALL
+  DEPENDS "${DEMO_SPV_DIR}/maint_block_texel.spv")
+
+add_executable(test_maintenance123 tests/test_maintenance123.cpp)
+target_include_directories(test_maintenance123 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_maintenance123 PRIVATE vulkan_aurora)
+target_compile_definitions(test_maintenance123 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_maintenance123 shader_provoking_vert
+  shader_provoking_frag shader_format_list_sample shader_array_fetch
+  shader_maint_block_texel)
+add_test(NAME maintenance123_host COMMAND test_maintenance123)
 add_test(NAME formats_layout_compiler
   COMMAND Python3::Interpreter
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_relaxed_layout.py"
@@ -5121,6 +5145,21 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_rtl")
   set_tests_properties(formats_layout_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # Vulkan 1.1 maintenance1/2/3 RefBackend-vs-RTL differential: 3D/2D-array
+  # copies, 2D/2D_ARRAY views of 3D images (sampling + rendering),
+  # block-texel views (storage + compressed colour attachment), and the input
+  # attachment aspect / maintenance3 contracts.
+  add_test(NAME maintenance123_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_maintenance123_rtl.py"
+            "$<TARGET_FILE:test_maintenance123>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/maintenance123_rtl")
+  set_tests_properties(maintenance123_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

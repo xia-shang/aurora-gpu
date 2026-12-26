@@ -1,0 +1,21 @@
+// Vulkan 1.1 maintenance2 block-texel view probe: the bound image view is an
+// uncompressed RGBA16_UINT view of a BC1 image created with
+// VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT.  Each view texel is one
+// compressed 8-byte block, so imageSize reports the 2x2 block grid of an 8x8
+// BC1 image and imageLoad/imageStore access whole 16-bit channel words.
+#version 450
+layout(local_size_x = 4) in;
+
+layout(rgba16ui, set = 0, binding = 0) uniform uimage2D uImg;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int(i & 1u), int((i >> 1u) & 1u));
+    ivec2 sz = imageSize(uImg);
+    uvec4 v = imageLoad(uImg, p);
+    data[i * 2u + 0u] = uvec4(uint(sz.x), uint(sz.y), 0u, 0u);
+    data[i * 2u + 1u] = v;
+    imageStore(uImg, p, uvec4(0x1000u + i, 0x2000u + i, 0x3000u + i,
+                              0x4000u + i));
+}
