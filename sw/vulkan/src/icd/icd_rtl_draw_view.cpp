@@ -631,30 +631,6 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                      "unsupported)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (is_narrow_color_attachment_format(color_fmt(i))) {
-            if (image_sample_count(ci) != 1) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) + " is bounded to 1x";
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if ((slot < p->graphics.blend_enables.size() &&
-                 p->graphics.blend_enables[slot]) ||
-                p->graphics.logic_op_enable) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) +
-                         " supports replace/write-mask only (blend/logicOp "
-                         "are unsupported)";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
-        if (color_fmt(i) == VK_FORMAT_R32G32B32A32_SFLOAT &&
-            slot < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[slot]) {
-            *error = "vkCmdDraw: RGBA32F colour attachment " +
-                     std::to_string(i) +
-                     " supports replace-only blending (blendEnable false)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
     }
     uint32_t depth_format = 0;
     if (depth_image &&

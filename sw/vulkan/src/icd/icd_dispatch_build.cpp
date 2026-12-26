@@ -1201,12 +1201,11 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     srgb = true;
                     break;
                 case VK_FORMAT_R8_UNORM:
-                    if (compare_on) {
-                        format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
-                    } else {
-                        format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
-                                 static_cast<uint32_t>(view_format);
-                    }
+                    // R8_UNORM is the one depth-family format that also
+                    // samples as an ordinary single-channel colour texture
+                    // when compareEnable is off (YCbCr R8 plane views), on
+                    // both RefBackend and the RTL TMU.
+                    format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
                     break;
                 case VK_FORMAT_R16_UNORM:
                     if (compare_on) {

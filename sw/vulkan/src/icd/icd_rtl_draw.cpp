@@ -159,22 +159,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "unsupported)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (is_narrow_color_attachment_format(color_fmt(i))) {
-            if (image_sample_count(ci) != 1) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) + " is bounded to 1x";
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if ((slot < p->graphics.blend_enables.size() &&
-                 p->graphics.blend_enables[slot]) ||
-                p->graphics.logic_op_enable) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) +
-                         " supports replace/write-mask only (blend/logicOp "
-                         "are unsupported)";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
     }
     uint32_t rgba32f_attachments = 0;
     for (uint32_t i = 0; i < color_count; ++i) {
