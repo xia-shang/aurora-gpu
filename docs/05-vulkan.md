@@ -1399,6 +1399,8 @@ or RTL ABI is added.
 
 **Mutable format lists / relaxed layout.** Bounded Vulkan 1.1 `VK_KHR_image_format_list`, `VK_KHR_relaxed_block_layout`, `VK_KHR_maintenance1` (version 2) and `VK_KHR_maintenance2` support is implemented (`docs/06` §66): mutable-format view compatibility and view-format routing through sampling/storage/attachments/ROP, format-list validation and extended-usage views, plus compiler relaxed block layout rules; unsupported maintenance1/2 portions reject loudly.
 
+**Variable pointers.** Bounded Vulkan 1.1 `VK_KHR_variable_pointers` / `VK_KHR_variable_pointers_storage_buffer` compute support is implemented (`docs/06` §67): truthful feature bits and pipeline gating, SPIR-V pointer selection/phi/copy/function-parameter lowering for StorageBuffer/Workgroup pointers with robust LDG/STG/LDS/STS/ATOM guards, and loud rejection of graphics-stage or unsupported pointer forms.
+
 **Depth bias slope.** Non-zero `depthBiasSlopeFactor` (with constant factor
 and `depthBiasClamp`) is implemented on host RefBackend and default RTL
 SimBackend (`docs/06` §50): polygon slope `m = max(|dz/dx|, |dz/dy|)` in
