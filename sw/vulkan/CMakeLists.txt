@@ -1940,6 +1940,16 @@ add_dependencies(test_concurrent_queries shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME concurrent_queries_host COMMAND test_concurrent_queries)
 
+# Vulkan 1.1 query core semantics: hostQueryReset EXT/core feature gating and
+# EXT entry point, PRECISE_BIT feature/type gating, begin-while-available
+# rejection, timestamp HOST stage and PARTIAL rejection, result pointer/stride/
+# offset alignment and TRANSFER_DST validation, and multiview query ranges.
+add_executable(test_query_semantics tests/test_query_semantics.cpp)
+target_include_directories(test_query_semantics PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_query_semantics PRIVATE vulkan_aurora)
+add_test(NAME query_semantics_host COMMAND test_query_semantics)
+
 # G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit
 # device-memory predicate, inverted flag, occlusion-query gating and compute
 # dispatch on the host reference backend.
@@ -4725,6 +4735,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/concurrent_queries_rtl")
   set_tests_properties(concurrent_queries_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Vulkan 1.1 query core semantics RefBackend-vs-RTL differential: normalized
+  # multiview query availability/value dump, CP TIMESTAMP/QUERY_BEGIN/END and
+  # PipelineStats hardware evidence through the SimBackend.
+  add_test(NAME query_semantics_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_query_semantics_rtl.py"
+            "$<TARGET_FILE:test_query_semantics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/query_semantics_rtl")
+  set_tests_properties(query_semantics_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

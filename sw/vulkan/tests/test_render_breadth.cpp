@@ -1563,6 +1563,8 @@ bool test_secondary_inheritance(Ctx& ctx) {
         reset_cb(ctx);
         set_pred(1);
         if (!begin_cb(ctx)) return false;
+        if (primary_query)
+            vkCmdResetQueryPool(ctx.cb, qpool, 2, 1);
         vkCmdBeginRendering(ctx.cb, &ri);
         if (primary_cond)
             vkCmdBeginConditionalRenderingEXT(ctx.cb, &cbi);

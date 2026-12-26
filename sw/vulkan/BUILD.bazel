@@ -68,7 +68,10 @@ cc_library(
         "src/icd/icd.cpp",
         "src/trace.cpp",
     ],
-    hdrs = ["include/aurora/trace.hpp"],
+    hdrs = [
+        "include/aurora/trace.hpp",
+        "src/icd/query_support.hpp",
+    ],
     alwayslink = True,
     copts = _WARN_COPTS_THREADS,
     includes = ["include"],

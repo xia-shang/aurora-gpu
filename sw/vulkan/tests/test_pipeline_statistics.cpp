@@ -384,7 +384,7 @@ bool test_compute_stats(Ctx& ctx) {
     vkCmdDispatch(ctx.cb, 3, 2, 1);
     vkCmdDispatch(ctx.cb, 1, 3, 2);
     vkCmdEndQuery(ctx.cb, pool, 0);
-    vkCmdBeginQuery(ctx.cb, pool, 1, VK_QUERY_CONTROL_PRECISE_BIT);
+    vkCmdBeginQuery(ctx.cb, pool, 1, 0);
     vkCmdDispatch(ctx.cb, 1, 1, 1);
     vkCmdEndQuery(ctx.cb, pool, 1);
     if (!submit_cb(ctx)) return false;
@@ -475,16 +475,18 @@ bool test_compute_stats(Ctx& ctx) {
     EXPECT(rawv == 0xffffffffffffffffull && rawa == 0,
            "reset_before_copy preserves result bytes and writes avail=0");
 
-    // Re-begin resets all packed counters even if the previous result was
-    // available and non-zero.
+    // Resetting a query makes it unavailable again; a new begin/end pair then
+    // writes the new bounded counters and the empty pair reports zero.
     if (!begin_cb(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 1, 1);
     vkCmdBeginQuery(ctx.cb, pool, 1, 0);
     vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdDispatch(ctx.cb, 2, 1, 1);
     vkCmdEndQuery(ctx.cb, pool, 1);
     if (!submit_cb(ctx)) return false;
-    expect_stats(ctx, pool, 1, {16}, "re-begin dispatch result");
+    expect_stats(ctx, pool, 1, {16}, "reset and re-begin dispatch result");
     if (!begin_cb(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 1, 1);
     vkCmdBeginQuery(ctx.cb, pool, 1, 0);
     vkCmdEndQuery(ctx.cb, pool, 1);
     if (!submit_cb(ctx)) return false;

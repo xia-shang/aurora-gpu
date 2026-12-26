@@ -53,6 +53,7 @@
 #include "depth_formats.hpp"
 #include "maintenance.hpp"
 #include "descriptor_rules.hpp"
+#include "query_support.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -1362,6 +1363,7 @@ struct Cmd {
 struct ActiveQueryRecord {
     VkQueryPool_T* pool = nullptr;
     uint32_t index = 0;
+    uint32_t query_count = 1;
     VkQueryControlFlags flags = 0;
     int scope = 0;
 };
@@ -1751,6 +1753,7 @@ struct QuerySlotState {
     bool active = false;
     VkQueryPool_T* pool = nullptr;
     uint32_t index = 0;
+    uint32_t query_count = 1;  // multiview queries consume one entry per view
     uint64_t result_addr = 0;
     VkQueryControlFlags flags = 0;
     uint64_t stats[kPipelineStatisticCount] = {};
@@ -4998,7 +5001,6 @@ const ExtEntry kDeviceExtensions[] = {
     // the extension names lets applications enable either the extension or
     // the promoted core feature structure.
     {"VK_KHR_separate_depth_stencil_layouts", 1},
-    {"VK_EXT_host_query_reset", 1},
     {"VK_EXT_private_data", 1},
     {"VK_EXT_pipeline_creation_cache_control", 3},
     {"VK_KHR_maintenance4", 2},
@@ -5484,6 +5486,8 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice, VkQueryPool,
                                               const VkAllocationCallbacks*);
 VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(VkDevice, VkQueryPool, uint32_t,
                                             uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkResetQueryPoolEXT(VkDevice, VkQueryPool,
+                                               uint32_t, uint32_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
     VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize,
     VkQueryResultFlags);
@@ -6072,6 +6076,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCreateQueryPool),
     AURORA_FN(vkDestroyQueryPool),
     AURORA_FN(vkResetQueryPool),
+    AURORA_FN(vkResetQueryPoolEXT),
     AURORA_FN(vkGetQueryPoolResults),
     AURORA_FN(vkCmdResetQueryPool),
     AURORA_FN(vkCmdWriteTimestamp),
@@ -12334,11 +12339,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             cmd.first_instance, cmd.draw_index);
         if (vr != VK_SUCCESS) return vr;
     }
-    if (p->graphics.rasterizer_discard) return VK_SUCCESS;
+    if (p->graphics.rasterizer_discard) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     // A 1x pipeline with the sole sample bit masked off has zero coverage:
     // no fragments are rasterized/shaded, matching the ROP's MSAA masking.
-    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0)
+    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         return VK_SUCCESS;
+    }
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "RTL vertex output readback: " + err;
@@ -15103,9 +15113,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     }
     // rasterizerDiscardEnable discards every primitive after vertex
     // processing: no rasterization, fragment shader or ROP writes occur.
-    if (p->graphics.rasterizer_discard) return VK_SUCCESS;
-    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0)
+    if (p->graphics.rasterizer_discard) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
         return VK_SUCCESS;
+    }
+    if (target.samples == 1 && (p->graphics.sample_mask & 1u) == 0) {
+        record_graphics_pipeline_stats(qstate, p, cmd, din, 0);
+        return VK_SUCCESS;
+    }
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "vertex output readback: " + err;
@@ -17292,15 +17307,20 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             *error = "vkCmdWriteTimestamp: the pool is not a timestamp pool";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (qc.query_index >= q->count) {
-            *error = "vkCmdWriteTimestamp: query index is outside the pool";
+        const uint32_t query_count = qc.query_count ? qc.query_count : 1u;
+        if (!aurora::query::range_in_pool(qc.query_index, query_count,
+                                          q->count)) {
+            *error = "vkCmdWriteTimestamp: query range is outside the pool";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (q->available[qc.query_index] != 0) {
-            *error = "vkCmdWriteTimestamp: query " +
-                     std::to_string(qc.query_index) +
-                     " is already available; reset it before writing again";
-            return VK_ERROR_INITIALIZATION_FAILED;
+        for (uint32_t i = 0; i < query_count; ++i) {
+            if (q->available[qc.query_index + i] != 0) {
+                *error = "vkCmdWriteTimestamp: query " +
+                         std::to_string(qc.query_index + i) +
+                         " is already available; reset it before writing "
+                         "again";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
         }
         std::string ts_err;
         if (!device->backend->write_timestamp(
@@ -17310,10 +17330,24 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             *error = "vkCmdWriteTimestamp: " + ts_err;
             return VK_ERROR_DEVICE_LOST;
         }
-        q->available[qc.query_index] = 1;
+        // Multiview timestamp queries write the timestamp to the first query
+        // and zero to the remaining queries in the N-query range.
+        for (uint32_t i = 1; i < query_count; ++i) {
+            const uint64_t zero = 0;
+            if (!device->memory.write(
+                    q->base +
+                        static_cast<uint64_t>(qc.query_index + i) * 8,
+                    &zero, sizeof zero, &ts_err)) {
+                *error = "vkCmdWriteTimestamp: " + ts_err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        for (uint32_t i = 0; i < query_count; ++i)
+            q->available[qc.query_index + i] = 1;
         gpu_event("WriteTimestamp", start,
                   aurora::trace::Args()
                       .num("query", qc.query_index)
+                      .num("queryCount", query_count)
                       .u64("stage", static_cast<uint64_t>(qc.timestamp_stage)));
         return VK_SUCCESS;
     };
@@ -17327,9 +17361,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const int slot_idx = query_type_slot(q->type);
-        if (slot_idx < 0 || qc.query_index >= q->count) {
+        const uint32_t query_count = qc.query_count ? qc.query_count : 1u;
+        if (slot_idx < 0 ||
+            !aurora::query::range_in_pool(qc.query_index, query_count,
+                                          q->count)) {
             *error = "vkCmdBeginQuery: invalid occlusion or "
-                     "pipeline-statistics query";
+                     "pipeline-statistics query range";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         QuerySlotState& slot = qstate.slots[slot_idx];
@@ -17340,10 +17377,30 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                      "supports one concurrently active query per query type";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        for (uint32_t i = 0; i < query_count; ++i) {
+            if (q->available[qc.query_index + i] != 0) {
+                *error = "vkCmdBeginQuery: query " +
+                         std::to_string(qc.query_index + i) +
+                         " is already available; reset it before beginning "
+                         "again";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
         const uint64_t addr =
             q->base +
             static_cast<uint64_t>(qc.query_index) * q->words * 8ull;
         std::string qerr;
+        {
+            const size_t zero_words =
+                static_cast<size_t>(query_count) * q->words;
+            std::vector<uint64_t> zeros(zero_words, 0);
+            if (!device->memory.write(addr, zeros.data(),
+                                      zeros.size() * sizeof(uint64_t),
+                                      &qerr)) {
+                *error = "vkCmdBeginQuery: " + qerr;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
         if (q->type == VK_QUERY_TYPE_OCCLUSION) {
             if (!device->backend->query_begin(device->memory, addr, &qerr)) {
                 *error = "vkCmdBeginQuery: " + qerr;
@@ -17358,14 +17415,18 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         }
         for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
             slot.stats[b] = 0;
-        q->available[qc.query_index] = 0;
+        for (uint32_t i = 0; i < query_count; ++i)
+            q->available[qc.query_index + i] = 0;
         slot.active = true;
         slot.pool = q;
         slot.index = qc.query_index;
+        slot.query_count = query_count;
         slot.result_addr = addr;
         slot.flags = qc.query_flags;
         gpu_event("BeginQuery", start,
-                  aurora::trace::Args().num("query", qc.query_index));
+                  aurora::trace::Args()
+                      .num("query", qc.query_index)
+                      .num("queryCount", query_count));
         return VK_SUCCESS;
     };
     auto exec_end_query = [&](const Cmd& qc) -> VkResult {
@@ -17378,7 +17439,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         const int slot_idx = query_type_slot(q->type);
-        if (slot_idx < 0 || qc.query_index >= q->count) {
+        if (slot_idx < 0 ||
+            !aurora::query::range_in_pool(qc.query_index, 1u, q->count)) {
             *error = "vkCmdEndQuery: invalid occlusion or "
                      "pipeline-statistics query";
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -17388,6 +17450,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             slot.index != qc.query_index) {
             *error = std::string("vkCmdEndQuery: no matching active ") +
                      query_type_label(q->type) + " query";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t query_count = slot.query_count ? slot.query_count : 1u;
+        if (!aurora::query::range_in_pool(slot.index, query_count,
+                                          q->count)) {
+            *error = "vkCmdEndQuery: active query range is outside the pool";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         std::string qerr;
@@ -17415,16 +17483,38 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 ++result_word;
             }
         }
+        // The accumulated result lives in the first query of a multiview
+        // range; the remaining N-1 entries are written as zero so the sum of
+        // the range equals the total across all views.
+        if (query_count > 1) {
+            std::vector<uint64_t> zeros(q->words, 0);
+            for (uint32_t i = 1; i < query_count; ++i) {
+                const uint64_t at =
+                    q->base +
+                    (static_cast<uint64_t>(slot.index + i) * q->words) * 8ull;
+                if (!device->memory.write(at, zeros.data(),
+                                          zeros.size() * sizeof(uint64_t),
+                                          &qerr)) {
+                    *error = "vkCmdEndQuery: multiview result padding: " +
+                             qerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+            }
+        }
         for (uint32_t b = 0; b < kPipelineStatisticCount; ++b)
             slot.stats[b] = 0;
-        q->available[qc.query_index] = 1;
+        for (uint32_t i = 0; i < query_count; ++i)
+            q->available[slot.index + i] = 1;
         slot.active = false;
         slot.pool = nullptr;
         slot.index = 0;
+        slot.query_count = 1;
         slot.result_addr = 0;
         slot.flags = 0;
         gpu_event("EndQuery", start,
-                  aurora::trace::Args().num("query", qc.query_index));
+                  aurora::trace::Args()
+                      .num("query", qc.query_index)
+                      .num("queryCount", query_count));
         return VK_SUCCESS;
     };
     auto exec_reset_query_pool = [&](const Cmd& qc) -> VkResult {
@@ -17432,8 +17522,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         if (q && is_obj(&q->h, ObjType::QueryPool)) {
             for (const QuerySlotState& slot : qstate.slots) {
                 if (slot.active && slot.pool == q &&
-                    slot.index >= qc.query_index &&
-                    slot.index < qc.query_index + qc.query_count) {
+                    aurora::query::ranges_overlap(
+                        slot.index, slot.query_count, qc.query_index,
+                        qc.query_count)) {
                     *error = "vkCmdResetQueryPool: cannot reset a query while "
                              "it is active";
                     return VK_ERROR_INITIALIZATION_FAILED;
@@ -17489,8 +17580,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         }
         for (const QuerySlotState& slot : qstate.slots) {
             if (slot.active && slot.pool == q &&
-                slot.index >= qc.query_index &&
-                slot.index < qc.query_index + qc.query_count) {
+                aurora::query::ranges_overlap(
+                    slot.index, slot.query_count, qc.query_index,
+                    qc.query_count)) {
                 *error = "vkCmdCopyQueryPoolResults: cannot copy an active "
                          "query";
                 return VK_ERROR_INITIALIZATION_FAILED;
@@ -17716,16 +17808,19 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     return false;
                 }
                 if (sc.kind == Cmd::Kind::ResetQueryPool &&
-                    sc.query_pool == aq && slot.index >= sc.query_index &&
-                    slot.index < sc.query_index + sc.query_count) {
+                    sc.query_pool == aq &&
+                    aurora::query::ranges_overlap(
+                        slot.index, slot.query_count, sc.query_index,
+                        sc.query_count)) {
                     *error = std::string(what) +
                              ": secondary resets the active primary query";
                     return false;
                 }
                 if (sc.kind == Cmd::Kind::CopyQueryPoolResults &&
                     sc.query_pool == aq &&
-                    slot.index >= sc.query_index &&
-                    slot.index < sc.query_index + sc.query_count) {
+                    aurora::query::ranges_overlap(
+                        slot.index, slot.query_count, sc.query_index,
+                        sc.query_count)) {
                     *error = std::string(what) +
                              ": secondary copies the active primary query";
                     return false;
@@ -21888,6 +21983,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     bool ycbcr_ext_enabled = false;
+    bool host_query_reset_ext_enabled = false;
     for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
         const char* name = pCreateInfo->ppEnabledExtensionNames[i];
         if (!find_device_extension(name)) {
@@ -21909,6 +22005,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             ycbcr_ext_enabled = true;
         if (std::strcmp(name, "VK_KHR_device_group") == 0)
             device_group_ext_enabled = true;
+        if (std::strcmp(name, "VK_EXT_host_query_reset") == 0)
+            host_query_reset_ext_enabled = true;
     }
     const bool core_1_1_instance =
         phys_dev->instance_api_version >= VK_API_VERSION_1_1;
@@ -23179,6 +23277,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
     }
 
+    if (host_query_reset_requested && !core_vk12 &&
+        !host_query_reset_ext_enabled) {
+        ICD_ERROR("vkCreateDevice: the hostQueryReset feature requires a "
+                  "Vulkan 1.2 instance or the enabled VK_EXT_host_query_reset "
+                  "extension");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     // VUID-VkDeviceCreateInfo-pNext-04723: if the promoted extension is
     // enabled and a Vulkan 1.2 features struct is chained, its promoted
     // feature bit must be VK_TRUE.
@@ -35942,6 +36047,28 @@ int recording_query_scope(const VkCommandBuffer_T* cb) {
     return 0;
 }
 
+// View mask of the render pass subpass or dynamic rendering active in the
+// command buffer, including the inherited subpass/dynamic-rendering state of a
+// secondary command buffer.  Query operations use one pool entry per set view
+// bit in this mask.
+uint32_t recording_view_mask(const VkCommandBuffer_T* cb) {
+    if (cb->active_dynamic_rendering) return cb->active_view_mask;
+    if (cb->active_render_pass) {
+        const VkRenderPass_T* rp = cb->active_render_pass;
+        if (cb->active_subpass < rp->subpasses.size())
+            return rp->subpasses[cb->active_subpass].view_mask;
+        return 0;
+    }
+    if (cb->inherited_dynamic_rendering) return cb->inherited_view_mask;
+    if (cb->inherited_render_pass) {
+        const VkRenderPass_T* rp = cb->inherited_render_pass;
+        if (cb->inherited_subpass < rp->subpasses.size())
+            return rp->subpasses[cb->inherited_subpass].view_mask;
+        return 0;
+    }
+    return 0;
+}
+
 // Commands outside the bounded secondary subset are rejected loudly at
 // record time without recording anything.
 bool reject_secondary_command(VkCommandBuffer cb, const char* what) {
@@ -39832,8 +39959,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 }
                 if (sc.kind == Cmd::Kind::ResetQueryPool &&
                     sc.query_pool == aq &&
-                    aq_rec.index >= sc.query_index &&
-                    aq_rec.index < sc.query_index + sc.query_count) {
+                    aurora::query::ranges_overlap(
+                        aq_rec.index, aq_rec.query_count, sc.query_index,
+                        sc.query_count)) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command "
                               "buffer %u resets the active primary query",
                               i);
@@ -39841,8 +39969,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 }
                 if (sc.kind == Cmd::Kind::CopyQueryPoolResults &&
                     sc.query_pool == aq &&
-                    aq_rec.index >= sc.query_index &&
-                    aq_rec.index < sc.query_index + sc.query_count) {
+                    aurora::query::ranges_overlap(
+                        aq_rec.index, aq_rec.query_count, sc.query_index,
+                        sc.query_count)) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command "
                               "buffer %u copies the active primary query",
                               i);
@@ -44149,6 +44278,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
     for (uint32_t i = 0; i < queryCount; ++i) q->available[firstQuery + i] = 0;
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPoolEXT(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount) {
+    vkResetQueryPool(device, queryPool, firstQuery, queryCount);
+}
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
     uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride,
@@ -44170,11 +44305,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
     // Spec query result layout: each query is its packed 32/64-bit values
     // followed optionally by a same-width availability value; the element
     // stride applies only between queries (single-query stride may be zero).
+    if (!aurora::query::result_flags_known(flags)) {
+        ICD_ERROR("vkGetQueryPoolResults: unsupported flags 0x%x",
+                  static_cast<unsigned>(flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const bool with_availability =
         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
     const bool wide = (flags & VK_QUERY_RESULT_64_BIT) != 0;
     const bool partial = (flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0;
     const bool wait = (flags & VK_QUERY_RESULT_WAIT_BIT) != 0;
+    if (partial && q->type == VK_QUERY_TYPE_TIMESTAMP) {
+        ICD_ERROR("vkGetQueryPoolResults: VK_QUERY_RESULT_PARTIAL_BIT is not "
+                  "valid for timestamp query pools");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!aurora::query::result_buffer_alignment_ok(flags, pData, stride,
+                                                   queryCount)) {
+        ICD_ERROR("vkGetQueryPoolResults: pData/stride alignment or "
+                  "multi-query stride validation failed (stride %llu, count "
+                  "%u, flags 0x%x)",
+                  static_cast<unsigned long long>(stride), queryCount,
+                  static_cast<unsigned>(flags));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const size_t value_bytes = wide ? 8u : 4u;
     const size_t result_bytes =
         static_cast<size_t>(q->words) * value_bytes;
@@ -44193,21 +44347,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
                   static_cast<unsigned long long>(stride), elem_bytes);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (flags & ~(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
-                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
-                  VK_QUERY_RESULT_PARTIAL_BIT)) {
-        ICD_ERROR("vkGetQueryPoolResults: unsupported flags 0x%x",
-                  static_cast<unsigned>(flags));
-        return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    bool any_available = false;
     bool all_available = true;
     for (uint32_t i = 0; i < queryCount; ++i) {
         const uint32_t index = firstQuery + i;
         uint8_t* out = static_cast<uint8_t*>(pData) +
                        static_cast<size_t>(i) * static_cast<size_t>(stride);
         const bool avail = q->available[index] != 0;
-        any_available = any_available || avail;
         all_available = all_available && avail;
         // If WAIT and PARTIAL are both clear, result values for unavailable
         // queries are not written; availability is still returned if asked.
@@ -44253,7 +44398,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
         }
     }
     if (all_available) return VK_SUCCESS;
-    if (partial) return any_available ? VK_SUCCESS : VK_NOT_READY;
+    if (partial) return VK_SUCCESS;
     if (wait) {
         // Submission is synchronous, so an unwritten query can only mean the
         // writer has not been submitted yet. Report it instead of blocking
@@ -44287,8 +44432,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
         return;
     }
     for (const ActiveQueryRecord& aq : commandBuffer->active_queries) {
-        if (aq.pool == q && aq.index >= firstQuery &&
-            aq.index < firstQuery + queryCount) {
+        if (aq.pool == q &&
+            aurora::query::ranges_overlap(aq.index, aq.query_count,
+                                           firstQuery, queryCount)) {
             ICD_ERROR("vkCmdResetQueryPool: cannot reset an active query");
             return;
         }
@@ -44325,47 +44471,35 @@ bool timestamp_command_common(VkCommandBuffer commandBuffer,
         ICD_ERROR("%s: only timestamp query pools are supported", api);
         return false;
     }
-    if (query >= q->count) {
-        ICD_ERROR("%s: query %u is outside the %u-query pool", api, query,
-                  q->count);
-        return false;
-    }
     if (!validate_sync2_stage_mask(dev, stage, api, "stage")) return false;
     if (stage == 0 || (stage & (stage - 1)) != 0) {
         ICD_ERROR("%s: stage 0x%llx must name exactly one pipeline stage",
                   api, static_cast<unsigned long long>(stage));
         return false;
     }
-    if (stage & VK_PIPELINE_STAGE_2_HOST_BIT) {
+    // The legacy vkCmdWriteTimestamp form accepts VK_PIPELINE_STAGE_HOST_BIT
+    // (CTS transfer_tests.host_stage_*); the synchronization2 timestamp2 form
+    // keeps the bounded host-stage rejection covered by the sync2 negative
+    // matrix.
+    if (sync2 && (stage & VK_PIPELINE_STAGE_2_HOST_BIT)) {
         ICD_ERROR("%s: stage must not be the HOST stage", api);
         return false;
     }
-    // Multiview timestamp writes consume one query per view.  The bounded
-    // query path writes exactly one device timestamp, so reject multiview
-    // render-pass timestamps loudly rather than under-writing the pool.
-    uint32_t view_mask = 0;
-    if (commandBuffer->active_dynamic_rendering) {
-        view_mask = commandBuffer->active_view_mask;
-    } else if (commandBuffer->active_render_pass) {
-        const VkRenderPass_T* rp = commandBuffer->active_render_pass;
-        if (commandBuffer->active_subpass < rp->subpasses.size())
-            view_mask = rp->subpasses[commandBuffer->active_subpass].view_mask;
-    } else if (commandBuffer->inherited_render_pass) {
-        const VkRenderPass_T* rp = commandBuffer->inherited_render_pass;
-        if (commandBuffer->inherited_subpass < rp->subpasses.size())
-            view_mask =
-                rp->subpasses[commandBuffer->inherited_subpass].view_mask;
-    }
-    if (__builtin_popcount(view_mask) > 1) {
-        ICD_ERROR("%s: multiview render-pass timestamp queries are outside "
-                  "the bounded single-query timestamp subset", api);
+    // Multiview render-pass timestamp writes consume N consecutive queries,
+    // one per set view bit.  The bounded implementation writes the timestamp
+    // to the first query and zero to the remaining queries in the range.
+    const uint32_t view_mask = recording_view_mask(commandBuffer);
+    const uint32_t query_count = aurora::query::view_query_count(view_mask);
+    if (!aurora::query::range_in_pool(query, query_count, q->count)) {
+        ICD_ERROR("%s: queries [%u, %u) are outside the %u-query pool", api,
+                  query, query + query_count, q->count);
         return false;
     }
     Cmd c;
     c.kind = Cmd::Kind::WriteTimestamp;
     c.query_pool = q;
     c.query_index = query;
-    c.query_count = 1;
+    c.query_count = query_count;
     c.timestamp_stage = stage;
     if (!validate_protected_record(commandBuffer, c, api)) return false;
     commandBuffer->cmds.push_back(std::move(c));
@@ -44414,14 +44548,31 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
                   static_cast<int>(q->type));
         return;
     }
-    if (query >= q->count) {
-        ICD_ERROR("vkCmdBeginQuery: query %u is outside the %u-query pool",
-                  query, q->count);
-        return;
-    }
     if (flags & ~VK_QUERY_CONTROL_PRECISE_BIT) {
         ICD_ERROR("vkCmdBeginQuery: unsupported control flags 0x%x",
                   static_cast<unsigned>(flags));
+        return;
+    }
+    if ((flags & VK_QUERY_CONTROL_PRECISE_BIT) != 0) {
+        if (q->type != VK_QUERY_TYPE_OCCLUSION) {
+            ICD_ERROR("vkCmdBeginQuery: VK_QUERY_CONTROL_PRECISE_BIT is only "
+                      "valid for occlusion query pools");
+            return;
+        }
+        if (!commandBuffer->device ||
+            !commandBuffer->device->occlusion_query_precise) {
+            ICD_ERROR("vkCmdBeginQuery: VK_QUERY_CONTROL_PRECISE_BIT "
+                      "requires the occlusionQueryPrecise feature to be "
+                      "enabled at device creation");
+            return;
+        }
+    }
+    const uint32_t view_mask = recording_view_mask(commandBuffer);
+    const uint32_t query_count = aurora::query::view_query_count(view_mask);
+    if (!aurora::query::range_in_pool(query, query_count, q->count)) {
+        ICD_ERROR("vkCmdBeginQuery: queries [%u, %u) are outside the %u-query "
+                  "pool",
+                  query, query + query_count, q->count);
         return;
     }
     const int slot_idx = query_type_slot(q->type);
@@ -44447,12 +44598,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     c.kind = Cmd::Kind::BeginQuery;
     c.query_pool = q;
     c.query_index = query;
+    c.query_count = query_count;
     c.query_flags = flags;
     if (!validate_protected_record(commandBuffer, c, "vkCmdBeginQuery"))
         return;
     commandBuffer->cmds.push_back(std::move(c));
     aq.pool = q;
     aq.index = query;
+    aq.query_count = query_count;
     aq.flags = flags;
     aq.scope = recording_query_scope(commandBuffer);
 }
@@ -44502,6 +44655,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     c.kind = Cmd::Kind::EndQuery;
     c.query_pool = q;
     c.query_index = query;
+    c.query_count = aq.query_count;
     if (!validate_protected_record(commandBuffer, c, "vkCmdEndQuery"))
         return;
     commandBuffer->cmds.push_back(std::move(c));
@@ -44654,8 +44808,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
         return;
     }
     for (const ActiveQueryRecord& aq : cb->active_queries) {
-        if (aq.pool == q && aq.index >= firstQuery &&
-            aq.index < firstQuery + queryCount) {
+        if (aq.pool == q &&
+            aurora::query::ranges_overlap(aq.index, aq.query_count,
+                                           firstQuery, queryCount)) {
             ICD_ERROR("vkCmdCopyQueryPoolResults: cannot copy an active "
                       "query");
             return;
@@ -44671,10 +44826,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
                   "to device memory");
         return;
     }
-    if (flags & ~(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
-                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
-                  VK_QUERY_RESULT_PARTIAL_BIT)) {
+    if ((dst->usage & VK_BUFFER_USAGE_TRANSFER_DST_BIT) == 0) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: destination buffer was not "
+                  "created with VK_BUFFER_USAGE_TRANSFER_DST_BIT");
+        return;
+    }
+    if (!aurora::query::result_flags_known(flags)) {
         ICD_ERROR("vkCmdCopyQueryPoolResults: unsupported flags 0x%x",
+                  static_cast<unsigned>(flags));
+        return;
+    }
+    if ((flags & VK_QUERY_RESULT_PARTIAL_BIT) != 0 &&
+        q->type == VK_QUERY_TYPE_TIMESTAMP) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: VK_QUERY_RESULT_PARTIAL_BIT is "
+                  "not valid for timestamp query pools");
+        return;
+    }
+    if (!aurora::query::copy_result_alignment_ok(flags, dstOffset, stride,
+                                                 queryCount)) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: destination offset %llu / "
+                  "stride %llu alignment or multi-query stride validation "
+                  "failed (count %u, flags 0x%x)",
+                  static_cast<unsigned long long>(dstOffset),
+                  static_cast<unsigned long long>(stride), queryCount,
                   static_cast<unsigned>(flags));
         return;
     }
@@ -44691,12 +44865,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
                   "%llu-byte result element",
                   static_cast<unsigned long long>(stride),
                   static_cast<unsigned long long>(elem_bytes));
-        return;
-    }
-    if (dstOffset % 4 != 0) {
-        ICD_ERROR("vkCmdCopyQueryPoolResults: destination offset %llu must be "
-                  "4-byte aligned",
-                  static_cast<unsigned long long>(dstOffset));
         return;
     }
     if (queryCount > 0) {

@@ -142,6 +142,7 @@ struct GfxContext {
         feat.dualSrcBlend = VK_TRUE;
         feat.logicOp = VK_TRUE;
         feat.multiViewport = VK_TRUE;
+        feat.occlusionQueryPrecise = VK_TRUE;
         VkPhysicalDeviceFeatures2 features2{};
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         features2.features = feat;
