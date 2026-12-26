@@ -211,8 +211,12 @@ bool test_compute_specialization(Ctx& ctx) {
     cpi.stage.pSpecializationInfo = &bad_id;
     EXPECT_RESULT(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
                                            &cpi, nullptr, &pipe),
-                  VK_ERROR_INITIALIZATION_FAILED,
-                  "unknown specialization constant id rejected");
+                  VK_SUCCESS,
+                  "unknown specialization constant id ignored");
+    if (pipe) {
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
+    }
     int32_t zero[3] = {0, 2, 1};
     VkSpecializationInfo zero_si{3u, entries, sizeof zero, zero};
     cpi.stage.pSpecializationInfo = &zero_si;
@@ -2931,6 +2935,405 @@ bool test_bgra8_alias_rendering_and_transfers(Ctx& ctx) {
     return ok;
 }
 
+bool test_clear_raw_and_d16_aspects(Ctx& ctx) {
+    const int failures_before = g_failures;
+    VkCommandPoolCreateInfo pci{};
+    pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    pci.queueFamilyIndex = 0;
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateCommandPool(ctx.device, &pci, nullptr, &pool),
+                  VK_SUCCESS, "clear/aspect command pool");
+    if (!pool) return false;
+    VkCommandBufferAllocateInfo cai{};
+    cai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cai.commandPool = pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateCommandBuffers(ctx.device, &cai, &cb),
+                  VK_SUCCESS, "clear/aspect command buffer");
+
+    auto begin = [&]() {
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        return cb && vkBeginCommandBuffer(cb, &bi) == VK_SUCCESS;
+    };
+    auto submit = [&]() {
+        if (vkEndCommandBuffer(cb) != VK_SUCCESS) return false;
+        VkFenceCreateInfo fci{};
+        fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        VkFence fence = VK_NULL_HANDLE;
+        if (vkCreateFence(ctx.device, &fci, nullptr, &fence) != VK_SUCCESS)
+            return false;
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        VkResult r = vkQueueSubmit(ctx.queue, 1, &si, fence);
+        if (r == VK_SUCCESS)
+            r = vkWaitForFences(ctx.device, 1, &fence, VK_TRUE,
+                                1000000000ull);
+        vkDestroyFence(ctx.device, fence, nullptr);
+        return r == VK_SUCCESS;
+    };
+
+    struct OwnedImage {
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    auto make_image = [&](VkFormat fmt, VkImageType type, VkExtent3D ext,
+                          VkImageUsageFlags usage, OwnedImage* out) {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = type;
+        ii.format = fmt;
+        ii.extent = ext;
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = usage;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &out->image);
+        if (r != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        r = vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory);
+        if (r != VK_SUCCESS) return false;
+        r = vkBindImageMemory(ctx.device, out->image, out->memory, 0);
+        return r == VK_SUCCESS;
+    };
+    struct OwnedBuffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint8_t* mapped = nullptr;
+        VkDeviceSize size = 0;
+    };
+    auto make_buffer = [&](VkDeviceSize size, VkBufferUsageFlags usage,
+                           OwnedBuffer* out) {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = size;
+        bi.usage = usage;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkResult r = vkCreateBuffer(ctx.device, &bi, nullptr, &out->buffer);
+        if (r != VK_SUCCESS) return false;
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(ctx.device, out->buffer, &req);
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        r = vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory);
+        if (r != VK_SUCCESS) return false;
+        r = vkBindBufferMemory(ctx.device, out->buffer, out->memory, 0);
+        if (r != VK_SUCCESS) return false;
+        void* p = nullptr;
+        r = vkMapMemory(ctx.device, out->memory, 0, VK_WHOLE_SIZE, 0, &p);
+        if (r != VK_SUCCESS) return false;
+        out->mapped = static_cast<uint8_t*>(p);
+        out->size = size;
+        return true;
+    };
+    auto destroy_image = [&](OwnedImage* img) {
+        if (img->image) vkDestroyImage(ctx.device, img->image, nullptr);
+        if (img->memory) vkFreeMemory(ctx.device, img->memory, nullptr);
+        *img = OwnedImage{};
+    };
+    auto destroy_buffer = [&](OwnedBuffer* buf) {
+        if (buf->mapped) vkUnmapMemory(ctx.device, buf->memory);
+        if (buf->buffer) vkDestroyBuffer(ctx.device, buf->buffer, nullptr);
+        if (buf->memory) vkFreeMemory(ctx.device, buf->memory, nullptr);
+        *buf = OwnedBuffer{};
+    };
+    auto image_barrier = [&](VkImage image, VkImageAspectFlags aspect,
+                             VkImageLayout old_layout,
+                             VkImageLayout new_layout,
+                             VkPipelineStageFlags src_stage,
+                             VkPipelineStageFlags dst_stage,
+                             VkAccessFlags src_access,
+                             VkAccessFlags dst_access) {
+        VkImageMemoryBarrier b{};
+        b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        b.srcAccessMask = src_access;
+        b.dstAccessMask = dst_access;
+        b.oldLayout = old_layout;
+        b.newLayout = new_layout;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        b.image = image;
+        b.subresourceRange = {aspect, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cb, src_stage, dst_stage, 0, 0, nullptr, 0,
+                             nullptr, 1, &b);
+    };
+
+    // Storage-only raw integer formats clear through the transfer path.
+    {
+        const VkFormat formats[] = {VK_FORMAT_R16_UINT,
+                                    VK_FORMAT_R32_UINT};
+        for (VkFormat fmt : formats) {
+            OwnedImage img;
+            OwnedBuffer buf;
+            const VkDeviceSize pixel_bytes = fmt == VK_FORMAT_R16_UINT ? 2 : 4;
+            const VkDeviceSize bytes = 4 * 4 * pixel_bytes;
+            bool ok = make_image(fmt, VK_IMAGE_TYPE_2D, {4, 4, 1},
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                 &img) &&
+                      make_buffer(bytes,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf);
+            EXPECT(ok, "create raw-clear image and readback buffer");
+            if (ok && begin()) {
+                image_barrier(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_IMAGE_LAYOUT_UNDEFINED,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                              VK_ACCESS_TRANSFER_WRITE_BIT);
+                VkClearColorValue color{};
+                if (fmt == VK_FORMAT_R16_UINT) {
+                    color.uint32[0] = 0x0000AABB;
+                } else {
+                    color.uint32[0] = 0xDEADBEEFu;
+                }
+                VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                              1, 0, 1};
+                vkCmdClearColorImage(cb, img.image,
+                                     VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                     &color, 1, &range);
+                image_barrier(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                              VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              VK_ACCESS_TRANSFER_WRITE_BIT,
+                              VK_ACCESS_TRANSFER_READ_BIT);
+                VkBufferImageCopy region{};
+                region.imageSubresource.aspectMask =
+                    VK_IMAGE_ASPECT_COLOR_BIT;
+                region.imageSubresource.layerCount = 1;
+                region.imageExtent = {4, 4, 1};
+                vkCmdCopyImageToBuffer(cb, img.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       buf.buffer, 1, &region);
+                ok = submit();
+                EXPECT(ok, "raw-format clear/copy submits");
+                if (ok) {
+                    bool match = true;
+                    for (uint32_t i = 0; i < 16; ++i) {
+                        if (pixel_bytes == 2) {
+                            uint16_t v = 0;
+                            std::memcpy(&v, buf.mapped + 2 * i, 2);
+                            if (v != 0xAABBu) match = false;
+                        } else {
+                            uint32_t v = 0;
+                            std::memcpy(&v, buf.mapped + 4 * i, 4);
+                            if (v != 0xDEADBEEFu) match = false;
+                        }
+                    }
+                    EXPECT(match,
+                           "raw-format clear populates all pixels exactly");
+                }
+            }
+            destroy_buffer(&buf);
+            destroy_image(&img);
+        }
+    }
+
+    // 3D raw-format clear visits every z slice.
+    {
+        OwnedImage img;
+        OwnedBuffer buf;
+        bool ok = make_image(VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_3D,
+                             {2, 2, 2},
+                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             &img) &&
+                  make_buffer(2 * 2 * 2 * 4,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf);
+        EXPECT(ok, "create 3D raw-clear image and buffer");
+        if (ok && begin()) {
+            image_barrier(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkClearColorValue color{};
+            color.uint32[0] = 1;
+            color.uint32[1] = 2;
+            color.uint32[2] = 3;
+            color.uint32[3] = 4;
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                                          1};
+            vkCmdClearColorImage(cb, img.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &color, 1, &range);
+            image_barrier(img.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent = {2, 2, 2};
+            vkCmdCopyImageToBuffer(cb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   buf.buffer, 1, &region);
+            ok = submit();
+            EXPECT(ok, "3D clear/copy submits");
+            if (ok) {
+                bool match = true;
+                for (uint32_t i = 0; i < 8; ++i) {
+                    const uint8_t* p = buf.mapped + 4 * i;
+                    if (p[0] != 1 || p[1] != 2 || p[2] != 3 || p[3] != 4)
+                        match = false;
+                }
+                EXPECT(match, "3D raw-format clear writes all depth slices");
+            }
+        }
+        destroy_buffer(&buf);
+        destroy_image(&img);
+    }
+
+    // D16 shadow/transfer images accept the DEPTH aspect for views, barriers,
+    // depth-aspect clear and buffer<->image copies.
+    {
+        OwnedImage img;
+        OwnedBuffer buf;
+        bool ok = make_image(VK_FORMAT_D16_UNORM, VK_IMAGE_TYPE_2D,
+                             {4, 4, 1},
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             &img) &&
+                  make_buffer(4 * 4 * 2,
+                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              &buf);
+        EXPECT(ok, "create D16 shadow image and buffer");
+        if (ok) {
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = img.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_D16_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+            VkImageView view = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateImageView(ctx.device, &vi, nullptr, &view),
+                          VK_SUCCESS,
+                          "D16 shadow depth-aspect image view created");
+            if (view) vkDestroyImageView(ctx.device, view, nullptr);
+        }
+        if (ok && begin()) {
+            image_barrier(img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_LAYOUT_UNDEFINED,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                          VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkClearDepthStencilValue clear{0.25f, 0};
+            VkImageSubresourceRange range{VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0,
+                                          1};
+            vkCmdClearDepthStencilImage(
+                cb, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clear, 1,
+                &range);
+            image_barrier(img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent = {4, 4, 1};
+            vkCmdCopyImageToBuffer(cb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   buf.buffer, 1, &region);
+            ok = submit();
+            EXPECT(ok, "D16 depth-aspect clear/copy-to-buffer submits");
+            if (ok) {
+                bool match = true;
+                for (uint32_t i = 0; i < 16; ++i) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, buf.mapped + 2 * i, 2);
+                    if (v != 0x4000u) match = false;
+                }
+                EXPECT(match, "D16 depth-aspect clear writes 0.25 unorm");
+            }
+        }
+        // Buffer -> image depth-aspect upload and readback roundtrip.
+        if (ok) {
+            for (uint32_t i = 0; i < 16; ++i) {
+                const uint16_t v = static_cast<uint16_t>(0x1000u + i);
+                std::memcpy(buf.mapped + 2 * i, &v, 2);
+            }
+            VkMappedMemoryRange flush{};
+            flush.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+            flush.memory = buf.memory;
+            flush.offset = 0;
+            flush.size = VK_WHOLE_SIZE;
+            if (vkFlushMappedMemoryRanges(ctx.device, 1, &flush) !=
+                VK_SUCCESS)
+                ok = false;
+        }
+        if (ok && begin()) {
+            image_barrier(img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            region.imageSubresource.layerCount = 1;
+            region.imageExtent = {4, 4, 1};
+            vkCmdCopyBufferToImage(cb, buf.buffer, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                                   &region);
+            image_barrier(img.image, VK_IMAGE_ASPECT_DEPTH_BIT,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_ACCESS_TRANSFER_WRITE_BIT,
+                          VK_ACCESS_TRANSFER_READ_BIT);
+            vkCmdCopyImageToBuffer(cb, img.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   buf.buffer, 1, &region);
+            ok = submit();
+            EXPECT(ok, "D16 depth-aspect copy roundtrip submits");
+            if (ok) {
+                bool match = true;
+                for (uint32_t i = 0; i < 16; ++i) {
+                    uint16_t v = 0;
+                    std::memcpy(&v, buf.mapped + 2 * i, 2);
+                    if (v != (0x1000u + i)) match = false;
+                }
+                EXPECT(match, "D16 depth-aspect buffer<->image preserves data");
+            }
+        }
+        destroy_buffer(&buf);
+        destroy_image(&img);
+    }
+
+    vkDestroyCommandPool(ctx.device, pool, nullptr);
+    return g_failures == failures_before;
+}
+
 }  // namespace
 
 int main() {
@@ -2944,6 +3347,7 @@ int main() {
     ok = test_pipelines(ctx) && ok;
     ok = test_compute_specialization(ctx) && ok;
     ok = test_bgra8_alias_rendering_and_transfers(ctx) && ok;
+    ok = test_clear_raw_and_d16_aspects(ctx) && ok;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD has no live objects");
     if (g_failures || !ok) {

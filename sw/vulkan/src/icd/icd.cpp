@@ -379,6 +379,7 @@ struct VkDevice_T;
 struct VkDescriptorUpdateTemplate_T;
 
 struct VkCommandBuffer_T;
+struct PendingQueueJob;
 
 struct VkQueue_T {
     ObjHeader h;
@@ -386,6 +387,11 @@ struct VkQueue_T {
     VkDeviceQueueCreateFlags flags = 0;
     uint32_t family = 0;
     uint32_t queue_index = 0;
+    // FIFO of submissions whose waits are not yet satisfied.  Submission is
+    // synchronous when every wait is immediately ready; only wait-before-
+    // signal submissions (events, timeline/binary semaphores) are parked here
+    // and executed in queue order by progress_device_queues_locked().
+    std::vector<PendingQueueJob*> pending_jobs;
 };
 
 struct VkBuffer_T;
@@ -1613,6 +1619,8 @@ struct VkFence_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     bool signaled = false;
+    // Number of queued submissions whose completion signals this fence.
+    uint32_t pending_jobs = 0;
     // External synchronization payload (bounded OPAQUE_FD support).  A fence
     // only allocates an eventfd when it is exported or imported; plain fences
     // keep using the boolean above.
@@ -1836,6 +1844,11 @@ struct VkDevice_T {
     aurora::Memory memory;
     std::unique_ptr<aurora::AuroraBackend> backend;
     bool lost = false;
+    // Serializes queue progress/execution and protects event/queue/device
+    // scheduling state.  Host set/reset event and condition waits notify
+    // submit_cv so deferred wait-before-signal submissions make progress.
+    std::mutex submit_mutex;
+    std::condition_variable submit_cv;
     // At most two queues (one protected-capable list and one unprotected list
     // across the single queue family; g_physical.queue_family.queueCount=2).
     VkQueue_T queues[2]{};
@@ -3462,10 +3475,14 @@ VkImageAspectFlags image_allowed_aspect_mask(const VkImage_T* image) {
         return VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_PLANE_0_BIT |
                VK_IMAGE_ASPECT_PLANE_1_BIT;
     if (format == VK_FORMAT_D16_UNORM)
+        // Depth-attachment D16 exposes the depth aspect; the shadow sampled/
+        // transfer role keeps the colour aspect and also accepts the depth
+        // aspect used by depth/stencil transfer and barrier ranges.
         return image_uses_depth_aspect(image)
-                   ? VK_IMAGE_ASPECT_DEPTH_BIT
-                   : (VK_IMAGE_ASPECT_DEPTH_BIT |
-                      VK_IMAGE_ASPECT_COLOR_BIT);
+                   ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT)
+                   : static_cast<VkImageAspectFlags>(
+                         VK_IMAGE_ASPECT_COLOR_BIT |
+                         VK_IMAGE_ASPECT_DEPTH_BIT);
     if (!is_depth_image_format(format)) return VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageAspectFlags aspects =
         aurora::depthfmt::present_aspects(format);
@@ -5470,14 +5487,14 @@ VKAPI_ATTR void VKAPI_CALL vkDestroySemaphore(VkDevice, VkSemaphore,
 VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(VkDevice,
                                                           VkSemaphore,
                                                           uint64_t*);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValueKHR(
+    VkDevice, VkSemaphore, uint64_t*);
 VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
+    VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(
     VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
     VkDevice, const VkSemaphoreSignalInfo*);
-VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValueKHR(
-    VkDevice, VkSemaphore, uint64_t*);
-VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphoresKHR(
-    VkDevice, const VkSemaphoreWaitInfo*, uint64_t);
 VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphoreKHR(
     VkDevice, const VkSemaphoreSignalInfo*);
 VKAPI_ATTR VkResult VKAPI_CALL vkImportFenceFdKHR(
@@ -9039,6 +9056,91 @@ AttachmentGeometry attachment_geometry(const VkImage_T* image,
 
 #include "format_clear.hpp"
 
+bool is_clearable_color_format(VkFormat format) {
+    if (!is_supported_image_format(format)) return false;
+    if (is_depth_image_format(format)) return false;
+    if (is_ycbcr_planar_format(format) || is_compressed_image_format(format))
+        return false;
+    return true;
+}
+
+bool pack_raw_clear_color(VkFormat fmt, const VkClearColorValue& color,
+                          uint32_t* w0, uint32_t* w1) {
+    auto half_bits = [](float f) -> uint32_t {
+        return static_cast<uint32_t>(aurora::f16_from_double(
+            static_cast<double>(f)));
+    };
+    const uint32_t* u = color.uint32;
+    const int32_t* s = color.int32;
+    const float* f = color.float32;
+    *w0 = 0;
+    *w1 = 0;
+    auto u8 = [](int64_t v) { return static_cast<uint32_t>(v) & 0xFFu; };
+    auto u16 = [](int64_t v) { return static_cast<uint32_t>(v) & 0xFFFFu; };
+    auto s8 = [](int64_t v) { return static_cast<uint32_t>(v) & 0xFFu; };
+    auto s16 = [](int64_t v) { return static_cast<uint32_t>(v) & 0xFFFFu; };
+    switch (fmt) {
+        case VK_FORMAT_R8_UINT: *w0 = u8(u[0]); return true;
+        case VK_FORMAT_R8_SINT: *w0 = s8(s[0]); return true;
+        case VK_FORMAT_R8G8_UINT:
+            *w0 = u8(u[0]) | (u8(u[1]) << 8);
+            return true;
+        case VK_FORMAT_R8G8_SINT:
+            *w0 = s8(s[0]) | (s8(s[1]) << 8);
+            return true;
+        case VK_FORMAT_R8G8B8A8_UINT:
+            *w0 = u8(u[0]) | (u8(u[1]) << 8) | (u8(u[2]) << 16) |
+                  (u8(u[3]) << 24);
+            return true;
+        case VK_FORMAT_R8G8B8A8_SINT:
+            *w0 = s8(s[0]) | (s8(s[1]) << 8) | (s8(s[2]) << 16) |
+                  (s8(s[3]) << 24);
+            return true;
+        case VK_FORMAT_R16_UINT: *w0 = u16(u[0]); return true;
+        case VK_FORMAT_R16_SINT: *w0 = s16(s[0]); return true;
+        case VK_FORMAT_R16_SFLOAT: *w0 = half_bits(f[0]); return true;
+        case VK_FORMAT_R16_UNORM: *w0 = unorm16(f[0]); return true;
+        case VK_FORMAT_R16G16_UINT:
+            *w0 = u16(u[0]) | (u16(u[1]) << 16);
+            return true;
+        case VK_FORMAT_R16G16_SINT:
+            *w0 = s16(s[0]) | (s16(s[1]) << 16);
+            return true;
+        case VK_FORMAT_R16G16_SFLOAT:
+            *w0 = half_bits(f[0]) | (half_bits(f[1]) << 16);
+            return true;
+        case VK_FORMAT_R16G16B16A16_UINT:
+            *w0 = u16(u[0]) | (u16(u[1]) << 16);
+            *w1 = u16(u[2]) | (u16(u[3]) << 16);
+            return true;
+        case VK_FORMAT_R16G16B16A16_SINT:
+            *w0 = s16(s[0]) | (s16(s[1]) << 16);
+            *w1 = s16(s[2]) | (s16(s[3]) << 16);
+            return true;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            *w0 = half_bits(f[0]) | (half_bits(f[1]) << 16);
+            *w1 = half_bits(f[2]) | (half_bits(f[3]) << 16);
+            return true;
+        case VK_FORMAT_R32_UINT: *w0 = u[0]; return true;
+        case VK_FORMAT_R32_SINT: *w0 = static_cast<uint32_t>(s[0]); return true;
+        case VK_FORMAT_R32_SFLOAT:
+            std::memcpy(w0, &f[0], sizeof(uint32_t));
+            return true;
+        case VK_FORMAT_R32G32_UINT:
+            *w0 = u[0]; *w1 = u[1]; return true;
+        case VK_FORMAT_R32G32_SINT:
+            *w0 = static_cast<uint32_t>(s[0]);
+            *w1 = static_cast<uint32_t>(s[1]);
+            return true;
+        case VK_FORMAT_R32G32_SFLOAT:
+            std::memcpy(w0, &f[0], sizeof(uint32_t));
+            std::memcpy(w1, &f[1], sizeof(uint32_t));
+            return true;
+        default:
+            return false;
+    }
+}
+
 VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                   const VkClearColorValue& color,
                                   const VkRect2D& rect, std::string* error,
@@ -9056,12 +9158,13 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
     const AttachmentGeometry ag = attachment_geometry(image, view, layer);
     pixels += ag.offset;
     uint8_t texel[16];
-    if (!clear_color_format_supported(fmt) ||
-        !pack_clear_color_value(fmt, color, texel)) {
+    const bool texel_clear =
+        clear_color_format_supported(fmt) &&
+        pack_clear_color_value(fmt, color, texel);
+    if (!texel_clear && !is_clearable_color_format(fmt)) {
         *error = "vkCmdClearColorImage: format " +
                  std::to_string(static_cast<int>(fmt)) +
-                 " has no implemented clear conversion (compressed/depth/"
-                 "YCbCr formats are rejected)";
+                 " is not a supported clear colour format";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
@@ -9069,18 +9172,50 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                 &y1))
         return VK_SUCCESS;
     const uint32_t bpp = format_bytes_per_pixel(fmt);
-    if (bpp == 4 &&
+    if (texel_clear && bpp == 4 &&
         is_bgra8_image_format(fmt) !=
             is_bgra8_image_format(image->info.format))
         aurora_icd_alias::swap_rb_bytes(texel);
+    const bool rgba32f = is_rgba32f_image_format(fmt);
+    uint32_t w0 = 0, w1 = 0;
+    if (!texel_clear) {
+        if (is_color_attachment_format(fmt)) {
+            pack_color_storage(fmt, color.float32, &w0, &w1);
+        } else if (!pack_raw_clear_color(fmt, color, &w0, &w1)) {
+            *error = "vkCmdClearColorImage: format " +
+                     std::to_string(static_cast<int>(fmt)) +
+                     " has no bounded clear packing";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+    }
     const uint32_t samples = image_sample_count(image);
-    for (uint32_t y = y0; y < y1; ++y) {
-        uint8_t* row = pixels + static_cast<uint64_t>(y) * ag.row_pitch;
-        for (uint32_t x = x0; x < x1; ++x) {
-            for (uint32_t s = 0; s < samples; ++s) {
-                uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
-                                         bpp;
-                std::memcpy(dst, texel, bpp);
+    const uint32_t depth = view ? 1u : image_mip_depth(image, 0);
+    const uint64_t slice_stride =
+        view ? 0ull : image_mip_slice_size(image, 0);
+    for (uint32_t z = 0; z < depth; ++z) {
+        uint8_t* slice = pixels + static_cast<uint64_t>(z) * slice_stride;
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t* row = slice + static_cast<uint64_t>(y) * ag.row_pitch;
+            for (uint32_t x = x0; x < x1; ++x) {
+                for (uint32_t s = 0; s < samples; ++s) {
+                    uint8_t* dst = row +
+                        static_cast<uint64_t>(x * samples + s) * bpp;
+                    if (texel_clear) {
+                        std::memcpy(dst, texel, bpp);
+                    } else if (rgba32f) {
+                        std::memcpy(dst, color.float32, 16);
+                    } else if (bpp == 1) {
+                        const uint8_t b = static_cast<uint8_t>(w0 & 0xFFu);
+                        std::memcpy(dst, &b, 1);
+                    } else if (bpp == 2) {
+                        const uint16_t hv =
+                            static_cast<uint16_t>(w0 & 0xFFFFu);
+                        std::memcpy(dst, &hv, 2);
+                    } else {
+                        std::memcpy(dst, &w0, 4);
+                        if (bpp == 8) std::memcpy(dst + 4, &w1, 4);
+                    }
+                }
             }
         }
     }
@@ -17449,6 +17584,8 @@ bool validate_protected_record(VkCommandBuffer_T* cb, const Cmd& c,
     ICD_ERROR("%s: protected memory violation: %s", what, err.c_str());
     return false;
 }
+
+#include "transfer_cmd.hpp"
 }  // namespace
 
 void complete_pending_submissions(VkDevice_T* d, VkEvent_T* event);
@@ -18296,137 +18433,44 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 if (r != VK_SUCCESS) return r;
                 break;
             }
-            case Cmd::Kind::CopyBuffer: {
+            case Cmd::Kind::CopyBuffer:
+            {
                 if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                if (!c.src || !c.dst || !is_obj(&c.src->h, ObjType::Buffer) ||
-                    !is_obj(&c.dst->h, ObjType::Buffer)) {
-                    *error = "vkCmdCopyBuffer uses an invalid buffer";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!c.src->bound || !c.dst->bound) {
-                    *error = "vkCmdCopyBuffer buffer is not bound to memory";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::vector<uint8_t> tmp(c.size);
-                std::string err;
-                if (!device->memory.read(c.src->device_address + c.src_offset,
-                                         tmp.data(), c.size, &err) ||
-                    !device->memory.write(c.dst->device_address + c.dst_offset,
-                                          tmp.data(), c.size, &err)) {
-                    *error = "vkCmdCopyBuffer: " + err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                gpu_event("CopyBuffer", start,
-                          aurora::trace::Args().u64("size", c.size));
-                break;
-            }
-            case Cmd::Kind::FillBuffer: {
-                if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                if (!c.dst || !c.dst->bound) {
-                    *error = "vkCmdFillBuffer destination is not bound";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::vector<uint8_t> pattern(c.size);
-                for (uint64_t i = 0; i + 4 <= c.size; i += 4)
-                    std::memcpy(pattern.data() + i, &c.fill, 4);
-                std::string err;
-                if (!device->memory.write(c.dst->device_address + c.dst_offset,
-                                          pattern.data(), c.size, &err)) {
-                    *error = "vkCmdFillBuffer: " + err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                gpu_event("FillBuffer", start,
-                          aurora::trace::Args().u64("size", c.size));
-                break;
-            }
-            case Cmd::Kind::UpdateBuffer: {
-                if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                if (!c.dst || !c.dst->bound) {
-                    *error = "vkCmdUpdateBuffer destination is not bound";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                std::string err;
-                if (!device->memory.write(c.dst->device_address + c.update_offset,
-                                          c.update_data.data(),
-                                          c.update_data.size(), &err)) {
-                    *error = "vkCmdUpdateBuffer: " + err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                gpu_event("UpdateBuffer", start,
-                          aurora::trace::Args().u64("size",
-                                                    c.update_data.size()));
-                break;
-            }
-            case Cmd::Kind::ClearColorImage: {
-                if (cond_skip) break;
-                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
-                    !c.image->bound) {
-                    *error = "vkCmdClearColorImage: image is not bound";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!clear_color_format_supported(c.image->info.format)) {
-                    *error = "vkCmdClearColorImage: image format is not an "
-                             "uncompressed colour clear format";
-                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
-                }
-                VkResult r;
-                const VkRect2D full_rect{
-                    {0, 0},
-                    {c.image->info.extent.width,
-                     c.image->info.extent.height}};
-                if (device->backend->rtl_graphics()) {
-                    r = execute_rtl_clear_color(device, c.image, c.clear_color,
-                                                error, c.clear_layer);
-                } else {
-                    r = execute_clear_color_rect(device, c.image,
-                                                 c.clear_color, full_rect,
-                                                 error, c.clear_layer);
-                }
+                VkResult r =
+                    execute_transfer_command(device, c, error);
                 if (r != VK_SUCCESS) return r;
-                c.image->layout = c.image_layout;
                 break;
             }
-            case Cmd::Kind::ClearDepthStencilImage: {
+            case Cmd::Kind::FillBuffer:
+            {
                 if (cond_skip) break;
-                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
-                    !c.image->bound) {
-                    *error = "vkCmdClearDepthStencilImage: image is not bound";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                if (!is_depth_image_format(c.image->info.format)) {
-                    *error = "vkCmdClearDepthStencilImage: image is not a "
-                             "depth image";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                // Only the aspects named by the subresource range are
-                // cleared; the other stored aspect (if any) is preserved.
-                const bool clear_depth =
-                    (c.clear_aspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
-                    format_has_depth_aspect(c.image->info.format);
-                const bool clear_stencil =
-                    (c.clear_aspects & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
-                    format_has_stencil_aspect(c.image->info.format);
-                VkResult r;
-                const VkRect2D full_rect{
-                    {0, 0},
-                    {c.image->info.extent.width,
-                     c.image->info.extent.height}};
-                if (device->backend->rtl_graphics()) {
-                    r = execute_rtl_clear_depth(
-                        device, c.image, c.depth_clear.depthStencil.depth,
-                        c.depth_clear.depthStencil.stencil, clear_depth,
-                        clear_stencil, error, c.clear_layer);
-                } else {
-                    r = execute_clear_depth_rect(
-                        device, c.image, c.depth_clear.depthStencil.depth,
-                        c.depth_clear.depthStencil.stencil, clear_depth,
-                        clear_stencil, full_rect, error, c.clear_layer);
-                }
+                VkResult r =
+                    execute_transfer_command(device, c, error);
                 if (r != VK_SUCCESS) return r;
-                c.image->layout = c.image_layout;
+                break;
+            }
+            case Cmd::Kind::UpdateBuffer:
+            {
+                if (cond_skip) break;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::ClearColorImage:
+            {
+                if (cond_skip) break;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::ClearDepthStencilImage:
+            {
+                if (cond_skip) break;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::ClearAttachment: {
@@ -19349,80 +19393,28 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 exec_dynamic_rendering = false;
                 break;
             }
-            case Cmd::Kind::CopyImage: {
+            case Cmd::Kind::CopyImage:
+            {
                 if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                VkImage_T* src = c.copy_src_image;
-                VkImage_T* dst = c.copy_dst_image;
-                if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
-                    !is_obj(&dst->h, ObjType::Image)) {
-                    *error = "copy image: invalid source/destination image";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                for (const ImageCopyRegion& r : c.image_copy_regions) {
-                    VkResult rv =
-                        execute_copy_image_region2(device, src, dst, r, error);
-                    if (rv != VK_SUCCESS) return rv;
-                }
-                src->layout = c.copy_src_layout;
-                dst->layout = c.copy_dst_layout;
-                gpu_event("CopyImage", start,
-                          aurora::trace::Args().num(
-                              "regions",
-                              static_cast<int64_t>(c.image_copy_regions.size())));
-                break;
-            }
-            case Cmd::Kind::BlitImage: {
-                if (cond_skip) break;
-                const uint64_t start = gpu_start();
-                VkImage_T* src = c.copy_src_image;
-                VkImage_T* dst = c.copy_dst_image;
-                if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
-                    !is_obj(&dst->h, ObjType::Image)) {
-                    *error = "blit image: invalid source/destination image";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                for (const ImageBlitRegion& r : c.blit_regions) {
-                    VkResult rv = execute_blit_image_region(
-                        device, src, dst, r, c.blit_filter, error);
-                    if (rv != VK_SUCCESS) return rv;
-                }
-                src->layout = c.copy_src_layout;
-                dst->layout = c.copy_dst_layout;
-                gpu_event("BlitImage", start,
-                          aurora::trace::Args()
-                              .num("regions",
-                                   static_cast<int64_t>(c.blit_regions.size()))
-                              .num("filter", static_cast<int64_t>(
-                                                 c.blit_filter)));
-                break;
-            }
-            case Cmd::Kind::ResolveImage: {
-                if (cond_skip) break;
-                VkImage_T* src = c.resolve_src;
-                VkImage_T* dst = c.resolve_dst;
-                if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
-                    !is_obj(&dst->h, ObjType::Image)) {
-                    *error = "vkCmdResolveImage: invalid source/destination "
-                             "image";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                VkResult r;
-                if (device->backend->rtl_graphics()) {
-                    // Explicit resolve runs the same RTL ROP resolve phase as
-                    // the render-pass resolve attachment (exact per-format
-                    // average), not the host implementation; partial regions
-                    // resolve through a scratch destination and copy back the
-                    // exact requested rectangles.
-                    r = execute_rtl_resolve_color_regions(
-                        device, src, dst, c.resolve_regions, error);
-                } else {
-                    r = execute_resolve_color_regions(
-                        device, src, dst, c.resolve_regions, error);
-                }
+                VkResult r =
+                    execute_transfer_command(device, c, error);
                 if (r != VK_SUCCESS) return r;
-                src->layout = c.copy_src_layout;
-                dst->layout = c.copy_dst_layout;
+                break;
+            }
+            case Cmd::Kind::BlitImage:
+            {
+                if (cond_skip) break;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::ResolveImage:
+            {
+                if (cond_skip) break;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::WriteTimestamp: {
@@ -19530,7 +19522,17 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 sc.kind != Cmd::Kind::CopyQueryPoolResults &&
                                 sc.kind !=
                                     Cmd::Kind::BeginConditionalRendering &&
-                                sc.kind != Cmd::Kind::EndConditionalRendering) {
+                                sc.kind != Cmd::Kind::EndConditionalRendering &&
+                                sc.kind != Cmd::Kind::CopyBuffer &&
+                                sc.kind != Cmd::Kind::FillBuffer &&
+                                sc.kind != Cmd::Kind::UpdateBuffer &&
+                                sc.kind != Cmd::Kind::CopyImageToBuffer &&
+                                sc.kind != Cmd::Kind::CopyBufferToImage &&
+                                sc.kind != Cmd::Kind::CopyImage &&
+                                sc.kind != Cmd::Kind::BlitImage &&
+                                sc.kind != Cmd::Kind::ResolveImage &&
+                                sc.kind != Cmd::Kind::ClearColorImage &&
+                                sc.kind != Cmd::Kind::ClearDepthStencilImage) {
                                 *error = "vkCmdExecuteCommands: "
                                          "non-rendering secondary contains an "
                                          "unsupported command";
@@ -19542,6 +19544,13 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                         for (const Cmd& sc : sec->cmds) {
                             switch (sc.kind) {
                                 case Cmd::Kind::Barrier: {
+                                    for (const Cmd::ImageLayoutTransition& t :
+                                         sc.image_layout_transitions) {
+                                        if (t.image &&
+                                            is_obj(&t.image->h,
+                                                   ObjType::Image))
+                                            t.image->layout = t.layout;
+                                    }
                                     std::atomic_thread_fence(
                                         std::memory_order_seq_cst);
                                     const uint64_t start = gpu_start();
@@ -19582,6 +19591,22 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 case Cmd::Kind::Dispatch: {
                                     if (cond_skip) break;
                                     VkResult r = run_dispatch_cmd(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
+                                case Cmd::Kind::CopyBuffer:
+                                case Cmd::Kind::FillBuffer:
+                                case Cmd::Kind::UpdateBuffer:
+                                case Cmd::Kind::CopyImageToBuffer:
+                                case Cmd::Kind::CopyBufferToImage:
+                                case Cmd::Kind::CopyImage:
+                                case Cmd::Kind::BlitImage:
+                                case Cmd::Kind::ResolveImage:
+                                case Cmd::Kind::ClearColorImage:
+                                case Cmd::Kind::ClearDepthStencilImage: {
+                                    if (cond_skip) break;
+                                    VkResult r = execute_transfer_command(
+                                        device, sc, error);
                                     if (r != VK_SUCCESS) return r;
                                     break;
                                 }
@@ -19918,24 +19943,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::CopyImageToBuffer:
-            case Cmd::Kind::CopyBufferToImage: {
+            case Cmd::Kind::CopyBufferToImage:
+            {
                 if (cond_skip) break;
-                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
-                    !c.image->bound || !c.image_buffer ||
-                    !is_obj(&c.image_buffer->h, ObjType::Buffer) ||
-                    !c.image_buffer->bound) {
-                    *error = "image copy: invalid or unbound image/buffer";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const bool to_buffer =
-                    c.kind == Cmd::Kind::CopyImageToBuffer;
-                for (const VkBufferImageCopy& region : c.regions) {
-                    VkResult r = execute_copy_image_region(
-                        device, c.image, c.image_buffer, region, to_buffer,
-                        error);
-                    if (r != VK_SUCCESS) return r;
-                }
-                c.image->layout = c.image_layout;
+                VkResult r =
+                    execute_transfer_command(device, c, error);
+                if (r != VK_SUCCESS) return r;
                 break;
             }
         }
@@ -22532,7 +22545,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         return false;
     };
     bool timeline_enabled = false;
-    bool timeline_feature_declared = false;
+    bool timeline_feature_specified = false;
     bool sync2_requested = false;
     bool conditional_enabled = false;
     bool separate_ds_layouts_requested = false;
@@ -22674,13 +22687,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVulkan12Features*>(s);
                 v12_feature_struct_present = true;
-                timeline_feature_declared = true;
                 v12_sampler_mirror_clamp =
                     f->samplerMirrorClampToEdge == VK_TRUE;
                 VkPhysicalDeviceVulkan12Features allowed{};
                 allowed.drawIndirectCount = VK_TRUE;
                 allowed.timelineSemaphore = VK_TRUE;
                 allowed.hostQueryReset = VK_TRUE;
+                timeline_feature_specified = true;
                 if (f->timelineSemaphore) timeline_enabled = true;
                 allowed.shaderFloat16 = VK_TRUE;
                 allowed.shaderInt8 = VK_TRUE;
@@ -22898,7 +22911,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
-                timeline_feature_declared = true;
+                timeline_feature_specified = true;
                 if (f->timelineSemaphore) timeline_enabled = true;
                 break;
             }
@@ -23649,19 +23662,22 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "samplerYcbcrConversion = VK_TRUE");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!timeline_feature_declared && timeline_semaphore_ext_enabled &&
-        instance_api_version < VK_API_VERSION_1_2) {
-        // Older Vulkan 1.1 applications/CTS enable VK_KHR_timeline_semaphore
-        // without chaining the extension feature struct.  Honor the enabled
-        // extension on pre-1.2 instances while still rejecting an explicit
-        // timelineSemaphore=VK_FALSE declaration above.
-        timeline_enabled = true;
-    }
     VkDevice_T* dev = new_obj<VkDevice_T>();
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
     dev->phys = physical_device();
     dev->props = g_physical.props;
+    // Advertised VK_KHR_timeline_semaphore devices implement the extension's
+    // only feature.  A device that enables the extension without chaining an
+    // explicit VkPhysicalDeviceTimelineSemaphoreFeatures/12Features struct
+    // (Vulkan 1.1 CTS custom devices) gets the implemented feature enabled by
+    // default; an explicit VK_FALSE request still gates creation loudly.
+    if (!timeline_feature_specified) {
+        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
+            if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                            "VK_KHR_timeline_semaphore") == 0)
+                timeline_enabled = true;
+    }
     dev->protected_memory = protected_memory_requested;
     dev->timeline_semaphore = timeline_enabled;
     dev->synchronization2 = sync2_requested;
@@ -23861,12 +23877,19 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
 }
 
 void release_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout);
+namespace {
+void destroy_pending_jobs_locked(VkDevice_T* d);
+}  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
     if (!valid_device(device)) return;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    {
+        std::lock_guard<std::mutex> lock(d->submit_mutex);
+        destroy_pending_jobs_locked(d);
+    }
     std::string scratch_err;
     if (d->robust_load_addr)
         d->memory.release(d->robust_load_addr, &scratch_err);
@@ -24002,41 +24025,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
 }
 
 namespace {
-// Timeline semaphore helpers.  Queue submission is synchronous, so a wait
-// normally returns immediately; a host signal from another thread wakes it.
-// The cap makes a queue-side wait on a value that no submission can produce
-// fail with VK_ERROR_DEVICE_LOST instead of hanging the process forever.
+// Queue submission and host waiting are bounded so an unreachable
+// wait-before-signal dependency fails loudly (VK_ERROR_DEVICE_LOST) instead
+// of hanging the process forever.
 constexpr auto kTimelineWaitLimit = std::chrono::seconds(10);
-
-bool timeline_wait(VkSemaphore_T* s, uint64_t value) {
-    if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) return true;
-    std::unique_lock<std::mutex> lock(s->mutex);
-    auto read_value = [&](uint64_t* out) {
-        return sem_current_timeline_locked(s, out, "timeline wait");
-    };
-    uint64_t current = 0;
-    if (!read_value(&current)) return false;
-    if (current >= value) return true;
-    const auto deadline = std::chrono::steady_clock::now() + kTimelineWaitLimit;
-    for (;;) {
-        if (s->fd >= 0) {
-            // External eventfd writers do not notify this condition variable;
-            // re-probe the shared counter at a short bounded cadence.
-            if (s->cv.wait_for(lock, std::chrono::milliseconds(1)) ==
-                std::cv_status::no_timeout) {
-                if (!read_value(&current)) return false;
-                if (current >= value) return true;
-            }
-        } else {
-            if (s->cv.wait_until(lock, deadline) == std::cv_status::timeout)
-                break;
-        }
-        if (!read_value(&current)) return false;
-        if (current >= value) return true;
-        if (std::chrono::steady_clock::now() >= deadline) break;
-    }
-    return current >= value;
-}
 
 // Applies an already-validated signal.  A concurrent host signal can raise the
 // counter between validation and application; the counter never decreases and
@@ -24062,51 +24054,43 @@ bool timeline_signal(VkSemaphore_T* s, uint64_t value, const char* what) {
     return ok;
 }
 
-// Legacy plain binary semaphores are synchronous/internal and keep the
-// historical no-op wait behavior.  Externally backed binary semaphores honor
-// the fd payload, block until it becomes readable (bounded like timeline
-// waits), consume the signal and restore a temporary import.
+// Legacy plain binary semaphores are signaled by earlier queue submissions;
+// externally backed binary semaphores honor the shared eventfd payload.
+// Readiness is probed separately by the deferred-submission scheduler; this
+// helper consumes an already-signaled wait (draining the fd, clearing the
+// plain signaled bit and restoring temporary imports).  It never blocks, so a
+// wait-before-signal submission can be parked without wedging the caller.
 bool wait_binary_semaphore(VkSemaphore_T* s, const char* what) {
     if (s->type != VK_SEMAPHORE_TYPE_BINARY) return true;
-    const auto deadline = std::chrono::steady_clock::now() + kTimelineWaitLimit;
-    for (;;) {
-        int fd = -1;
-        {
-            std::lock_guard<std::mutex> lock(s->mutex);
-            if (s->fd < 0) return true;
-            if (ext_fd_readable(s->fd)) {
-                std::string error;
-                if (!ext_fd_drain(s->fd, what)) return false;
-                s->binary_signaled = false;
-                if (s->temporary) {
-                    sem_close_current_locked(s);
-                    sem_restore_saved_locked(s);
-                }
-                return true;
-            }
-            fd = s->fd;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->fd >= 0) {
+        if (!ext_fd_readable(s->fd)) return false;
+        std::string error;
+        if (!ext_fd_drain(s->fd, what)) return false;
+        s->binary_signaled = false;
+        if (s->temporary) {
+            sem_close_current_locked(s);
+            sem_restore_saved_locked(s);
         }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            ICD_ERROR("%s: binary semaphore wait timed out; the external fd "
-                      "was never signaled", what);
-            return false;
-        }
-        auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - now);
-        int wait_ms = static_cast<int>(std::min<int64_t>(
-            remain.count(), 2));
-        if (wait_ms < 0) wait_ms = 0;
-        struct pollfd p {};
-        p.fd = fd;
-        p.events = POLLIN;
-        int r = ::poll(&p, 1, wait_ms);
-        if (r < 0 && errno != EINTR) {
-            ICD_ERROR("%s: poll(%d) on external semaphore failed: %s", what,
-                      fd, std::strerror(errno));
-            return false;
-        }
+        return true;
     }
+    if (s->fd < 0) {
+        // Plain binary semaphores retain the synchronous no-op wait contract;
+        // consume the signaled bit when present so later waits observe state.
+        s->binary_signaled = false;
+        return true;
+    }
+    return true;
+}
+
+bool binary_semaphore_wait_ready(VkSemaphore_T* s) {
+    if (!s || s->type != VK_SEMAPHORE_TYPE_BINARY) return false;
+    std::lock_guard<std::mutex> lock(s->mutex);
+    if (s->fd >= 0) return ext_fd_readable(s->fd);
+    // Internal binary semaphores have no external producer on the synchronous
+    // backend; a same-submission signal follows the wait, preserving the
+    // historical always-satisfied wait behavior for plain binary semaphores.
+    return true;
 }
 
 void signal_fence_best_effort(VkFence_T* f, const char* what) {
@@ -24418,6 +24402,8 @@ VkResult wait_for_pending_idle(VkDevice_T* d, VkQueue_T* queue) {
 }
 }  // namespace
 
+#include "sync_queue.hpp"
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkQueueSubmit(VkQueue queue, uint32_t submitCount,
               const VkSubmitInfo* pSubmits, VkFence fence) {
@@ -24567,15 +24553,23 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         if (tsi) {
-            if (tsi->waitSemaphoreValueCount != s.waitSemaphoreCount ||
-                tsi->signalSemaphoreValueCount != s.signalSemaphoreCount ||
-                (s.waitSemaphoreCount > 0 &&
-                 !tsi->pWaitSemaphoreValues) ||
-                (s.signalSemaphoreCount > 0 &&
-                 !tsi->pSignalSemaphoreValues)) {
+            // Value counts apply to the corresponding semaphore arrays.  A
+            // zero-length array ignores its value count (CTS timeline helpers
+            // reuse one VkTimelineSemaphoreSubmitInfo for an empty fence
+            // submit), while a non-empty array requires an exact count and a
+            // non-null value pointer.
+            const bool wait_bad =
+                s.waitSemaphoreCount > 0 &&
+                (tsi->waitSemaphoreValueCount != s.waitSemaphoreCount ||
+                 !tsi->pWaitSemaphoreValues);
+            const bool signal_bad =
+                s.signalSemaphoreCount > 0 &&
+                (tsi->signalSemaphoreValueCount != s.signalSemaphoreCount ||
+                 !tsi->pSignalSemaphoreValues);
+            if (wait_bad || signal_bad) {
                 ICD_ERROR("vkQueueSubmit: VkTimelineSemaphoreSubmitInfo value "
                           "counts (%u/%u) do not match the semaphore counts "
-                          "(%u/%u)",
+                          "(%u/%u) or values are null",
                           tsi->waitSemaphoreValueCount,
                           tsi->signalSemaphoreValueCount,
                           s.waitSemaphoreCount, s.signalSemaphoreCount);
@@ -24703,6 +24697,12 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
         }
     }
 
+    std::lock_guard<std::mutex> submit_lock(d->submit_mutex);
+    if (d->lost) return VK_ERROR_DEVICE_LOST;
+    if (fence_obj) {
+        std::lock_guard<std::mutex> flock(fence_obj->mutex);
+        ++fence_obj->pending_jobs;
+    }
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo& s = pSubmits[i];
         aurora::trace::Span batch_span(
@@ -24714,156 +24714,20 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                 .num("signalSemaphoreCount", s.signalSemaphoreCount));
         const VkTimelineSemaphoreSubmitInfo* tsi =
             timeline_submit_info(s.pNext);
-        bool pending_on_timeline = false;
+        PendingQueueJob* job = new PendingQueueJob();
+        job->api = "vkQueueSubmit";
         for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
-            VkSemaphore_T* semp = nullptr;
-            VkResult sr = check_semaphore(s.pWaitSemaphores[w], d, &semp,
-                                          "vkQueueSubmit");
-            if (sr != VK_SUCCESS) return sr;
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
-                const uint64_t wait_value =
-                    tsi ? tsi->pWaitSemaphoreValues[w] : 0;
-                if (!timeline_value_at_least(semp, wait_value)) {
-                    pending_on_timeline = true;
-                    break;
-                }
-            }
+            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
+                s.pWaitSemaphores[w]);
+            const uint64_t wait_value =
+                (semp->type == VK_SEMAPHORE_TYPE_TIMELINE && tsi)
+                    ? tsi->pWaitSemaphoreValues[w]
+                    : 0;
+            job->waits.push_back({semp, wait_value});
         }
-        if (pending_on_timeline) {
-            PendingTimelineSubmission pending;
-            pending.queue = queue;
-            pending.fence = fence_obj;
-            for (uint32_t j = i; j < submitCount; ++j) {
-                const VkSubmitInfo& sj = pSubmits[j];
-                const VkTimelineSemaphoreSubmitInfo* tsij =
-                    timeline_submit_info(sj.pNext);
-                PendingTimelineBatch batch;
-                for (uint32_t w = 0; w < sj.waitSemaphoreCount; ++w) {
-                    VkSemaphore_T* ws = nullptr;
-                    VkResult sr = check_semaphore(
-                        sj.pWaitSemaphores[w], d, &ws, "vkQueueSubmit");
-                    if (sr != VK_SUCCESS) return sr;
-                    batch.wait_semaphores.push_back(ws);
-                    batch.wait_values.push_back(
-                        (ws->type == VK_SEMAPHORE_TYPE_TIMELINE && tsij)
-                            ? tsij->pWaitSemaphoreValues[w]
-                            : 0);
-                }
-                for (uint32_t c = 0; c < sj.commandBufferCount; ++c) {
-                    batch.command_buffers.push_back(
-                        reinterpret_cast<VkCommandBuffer_T*>(
-                            sj.pCommandBuffers[c]));
-                }
-                for (uint32_t sn = 0; sn < sj.signalSemaphoreCount; ++sn) {
-                    VkSemaphore_T* ss =
-                        reinterpret_cast<VkSemaphore_T*>(
-                            sj.pSignalSemaphores[sn]);
-                    PendingSemaphoreSignal sig;
-                    sig.semaphore = ss;
-                    sig.value =
-                        (ss->type == VK_SEMAPHORE_TYPE_TIMELINE && tsij)
-                            ? tsij->pSignalSemaphoreValues[sn]
-                            : 0;
-                    batch.signals.push_back(sig);
-                }
-                pending.batches.push_back(std::move(batch));
-            }
-            if (fence_obj) {
-                std::lock_guard<std::mutex> lock(fence_obj->mutex);
-                fence_obj->pending_queue_completion = true;
-            }
-            {
-                std::lock_guard<std::mutex> lock(d->pending_mutex);
-                d->pending_timeline_submissions.push_back(
-                    std::move(pending));
-            }
-            trace_span.arg(aurora::trace::Args().str("result",
-                                                     "VK_SUCCESS_PENDING"));
-            return VK_SUCCESS;
-        }
-        for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
-            VkSemaphore_T* semp = nullptr;
-            VkResult sr = check_semaphore(s.pWaitSemaphores[w], d, &semp,
-                                          "vkQueueSubmit");
-            if (sr != VK_SUCCESS) return sr;
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
-                const uint64_t wait_value =
-                    tsi->pWaitSemaphoreValues[w];
-                if (!timeline_wait(semp, wait_value)) {
-                    ICD_ERROR("vkQueueSubmit: timeline wait for value %llu "
-                              "timed out; the value cannot be reached",
-                              static_cast<unsigned long long>(wait_value));
-                    if (fence_obj)
-                        signal_fence_best_effort(fence_obj, "vkQueueSubmit");
-                    return VK_ERROR_DEVICE_LOST;
-                }
-            } else if (semp->type == VK_SEMAPHORE_TYPE_BINARY) {
-                if (!wait_binary_semaphore(semp, "vkQueueSubmit")) {
-                    if (fence_obj)
-                        signal_fence_best_effort(fence_obj, "vkQueueSubmit");
-                    return VK_ERROR_DEVICE_LOST;
-                }
-            }
-        }
-        VkEvent_T* deferred_event = nullptr;
-        for (uint32_t c = 0; c < s.commandBufferCount; ++c) {
-            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(
-                s.pCommandBuffers[c]);
-            std::string error;
-            VkEvent_T* cmd_deferred = nullptr;
-            VkResult r =
-                execute_command_buffer(d, cmd, &error, &cmd_deferred);
-            if (r != VK_SUCCESS) {
-                ICD_ERROR("%s", error.c_str());
-                d->lost = true;
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit");
-                return r;
-            }
-            if (cmd_deferred) {
-                if (c + 1 != s.commandBufferCount ||
-                    i + 1 != submitCount || deferred_event) {
-                    ICD_ERROR("vkQueueSubmit: a deferred future-event "
-                              "vkCmdWaitEvents must be the final operation of "
-                              "the final submission batch");
-                    return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
-                deferred_event = cmd_deferred;
-            }
-        }
-        if (deferred_event) {
-            PendingQueueSubmission pending;
-            pending.queue = queue;
-            pending.event = deferred_event;
-            pending.fence = fence_obj;
-            const VkTimelineSemaphoreSubmitInfo* dtsi =
-                timeline_submit_info(s.pNext);
-            for (uint32_t sn = 0; sn < s.signalSemaphoreCount; ++sn) {
-                VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
-                    s.pSignalSemaphores[sn]);
-                PendingSemaphoreSignal sig;
-                sig.semaphore = semp;
-                sig.value =
-                    (dtsi && semp->type == VK_SEMAPHORE_TYPE_TIMELINE)
-                        ? dtsi->pSignalSemaphoreValues[sn]
-                        : 0;
-                pending.signals.push_back(sig);
-            }
-            if (fence_obj) {
-                std::lock_guard<std::mutex> lock(fence_obj->mutex);
-                fence_obj->pending_queue_completion = true;
-            }
-            {
-                std::lock_guard<std::mutex> lock(d->pending_mutex);
-                d->pending_submissions.push_back(std::move(pending));
-            }
-            trace_span.arg(
-                aurora::trace::Args().str("result", "VK_SUCCESS_DEFERRED"));
-            return VK_SUCCESS;
-        }
-        // Only a fully successful submission publishes its signals.  Earlier
-        // submissions in the same call have already retired, so their signals
-        // stay visible (and can satisfy a later wait in this batch).
+        for (uint32_t c = 0; c < s.commandBufferCount; ++c)
+            job->command_buffers.push_back(
+                reinterpret_cast<VkCommandBuffer_T*>(s.pCommandBuffers[c]));
         for (uint32_t sn = 0; sn < s.signalSemaphoreCount; ++sn) {
             VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
                 s.pSignalSemaphores[sn]);
@@ -24871,23 +24735,19 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                 (tsi && semp->type == VK_SEMAPHORE_TYPE_TIMELINE)
                     ? tsi->pSignalSemaphoreValues[sn]
                     : 0;
-            if (!queue_signal(d, semp, value, "vkQueueSubmit")) {
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit");
-                return VK_ERROR_DEVICE_LOST;
-            }
+            job->signals.push_back({semp, value});
         }
+        if (fence_obj && i + 1 == submitCount) job->fence = fence_obj;
+        enqueue_pending_job_locked(queue, job);
     }
-    if (fence_obj) {
-        std::string error;
-        std::lock_guard<std::mutex> lock(fence_obj->mutex);
-        if (!fence_signal_locked(fence_obj, "vkQueueSubmit", &error)) {
-            ICD_ERROR("vkQueueSubmit: %s", error.c_str());
-            d->lost = true;
-            return VK_ERROR_DEVICE_LOST;
-        }
+    if (submitCount == 0 && fence_obj) {
+        PendingQueueJob* job = new PendingQueueJob();
+        job->api = "vkQueueSubmit";
+        job->fence = fence_obj;
+        enqueue_pending_job_locked(queue, job);
     }
-    pump_pending_timeline(d);
+    VkResult pr = progress_device_queues_locked(d);
+    if (pr != VK_SUCCESS) return pr;
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -25100,6 +24960,12 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
         }
     }
 
+    std::lock_guard<std::mutex> submit_lock(d->submit_mutex);
+    if (d->lost) return VK_ERROR_DEVICE_LOST;
+    if (fence_obj) {
+        std::lock_guard<std::mutex> flock(fence_obj->mutex);
+        ++fence_obj->pending_jobs;
+    }
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo2& s = pSubmits[i];
         aurora::trace::Span batch_span(
@@ -25109,61 +24975,38 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                 .num("commandBufferCount", s.commandBufferInfoCount)
                 .num("waitSemaphoreCount", s.waitSemaphoreInfoCount)
                 .num("signalSemaphoreCount", s.signalSemaphoreInfoCount));
+        PendingQueueJob* job = new PendingQueueJob();
+        job->api = "vkQueueSubmit2";
         for (uint32_t w = 0; w < s.waitSemaphoreInfoCount; ++w) {
             const VkSemaphoreSubmitInfo& info = s.pWaitSemaphoreInfos[w];
-            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
-                info.semaphore);
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE &&
-                !timeline_wait(semp, info.value)) {
-                ICD_ERROR("vkQueueSubmit2: timeline wait for value %llu timed "
-                          "out",
-                          static_cast<unsigned long long>(info.value));
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
-                return VK_ERROR_DEVICE_LOST;
-            }
-            if (semp->type == VK_SEMAPHORE_TYPE_BINARY &&
-                !wait_binary_semaphore(semp, "vkQueueSubmit2")) {
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
-                return VK_ERROR_DEVICE_LOST;
-            }
+            VkSemaphore_T* semp =
+                reinterpret_cast<VkSemaphore_T*>(info.semaphore);
+            const uint64_t wait_value =
+                semp->type == VK_SEMAPHORE_TYPE_TIMELINE ? info.value : 0;
+            job->waits.push_back({semp, wait_value});
         }
-        for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c) {
-            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(
-                s.pCommandBufferInfos[c].commandBuffer);
-            std::string error;
-            VkResult r = execute_command_buffer(d, cmd, &error);
-            if (r != VK_SUCCESS) {
-                ICD_ERROR("%s", error.c_str());
-                d->lost = true;
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
-                return r;
-            }
-        }
+        for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c)
+            job->command_buffers.push_back(reinterpret_cast<VkCommandBuffer_T*>(
+                s.pCommandBufferInfos[c].commandBuffer));
         for (uint32_t sn = 0; sn < s.signalSemaphoreInfoCount; ++sn) {
             const VkSemaphoreSubmitInfo& info = s.pSignalSemaphoreInfos[sn];
-            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
-                info.semaphore);
+            VkSemaphore_T* semp =
+                reinterpret_cast<VkSemaphore_T*>(info.semaphore);
             const uint64_t value =
                 semp->type == VK_SEMAPHORE_TYPE_TIMELINE ? info.value : 0;
-            if (!queue_signal(d, semp, value, "vkQueueSubmit2")) {
-                if (fence_obj)
-                    signal_fence_best_effort(fence_obj, "vkQueueSubmit2");
-                return VK_ERROR_DEVICE_LOST;
-            }
+            job->signals.push_back({semp, value});
         }
+        if (fence_obj && i + 1 == submitCount) job->fence = fence_obj;
+        enqueue_pending_job_locked(queue, job);
     }
-    if (fence_obj) {
-        std::string error;
-        std::lock_guard<std::mutex> lock(fence_obj->mutex);
-        if (!fence_signal_locked(fence_obj, "vkQueueSubmit2", &error)) {
-            ICD_ERROR("vkQueueSubmit2: %s", error.c_str());
-            d->lost = true;
-            return VK_ERROR_DEVICE_LOST;
-        }
+    if (submitCount == 0 && fence_obj) {
+        PendingQueueJob* job = new PendingQueueJob();
+        job->api = "vkQueueSubmit2";
+        job->fence = fence_obj;
+        enqueue_pending_job_locked(queue, job);
     }
+    VkResult pr = progress_device_queues_locked(d);
+    if (pr != VK_SUCCESS) return pr;
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -25178,8 +25021,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
     if (!queue || !is_obj(&queue->h, ObjType::Queue))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = queue->device;
-    if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
-    return wait_for_pending_idle(d, queue);
+    if (!d) return VK_ERROR_INITIALIZATION_FAILED;
+    return wait_for_queues_idle(d, queue, "vkQueueWaitIdle");
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -25248,8 +25091,7 @@ vkQueueBindSparse(VkQueue queue, uint32_t bindInfoCount,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkDeviceWaitIdle(VkDevice device) {
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
-    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
-    return wait_for_pending_idle(d, nullptr);
+    return wait_for_queues_idle(d, nullptr, "vkDeviceWaitIdle");
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(
@@ -32463,6 +32305,47 @@ bool validate_derivative_base(VkDevice_T* d, PipelineKind kind,
     return true;
 }
 
+bool collect_specialization_constants(const VkSpecializationInfo* si,
+                                     const char* api,
+                                     std::map<uint32_t, uint32_t>* out) {
+    if (!si || si->mapEntryCount == 0) return true;
+    if (!si->pMapEntries || (si->dataSize > 0 && !si->pData)) {
+        ICD_ERROR("%s: malformed specialization info (null map entries/data)",
+                  api);
+        return false;
+    }
+    for (uint32_t e = 0; e < si->mapEntryCount; ++e) {
+        const VkSpecializationMapEntry& me = si->pMapEntries[e];
+        if (me.size != 4) {
+            ICD_ERROR("%s: specialization constant %u has size %u; only "
+                      "4-byte scalar overrides are supported",
+                      api, me.constantID, static_cast<unsigned>(me.size));
+            return false;
+        }
+        if ((me.offset % 4) != 0 ||
+            static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
+            ICD_ERROR("%s: specialization constant %u range [%llu, +%llu) is "
+                      "outside the %llu-byte data block or misaligned",
+                      api, me.constantID,
+                      static_cast<unsigned long long>(me.offset),
+                      static_cast<unsigned long long>(me.size),
+                      static_cast<unsigned long long>(si->dataSize));
+            return false;
+        }
+        if (out->count(me.constantID)) {
+            ICD_ERROR("%s: duplicate specialization constant id %u", api,
+                      me.constantID);
+            return false;
+        }
+        uint32_t value = 0;
+        std::memcpy(&value,
+                    static_cast<const uint8_t*>(si->pData) + me.offset,
+                    sizeof(value));
+        (*out)[me.constantID] = value;
+    }
+    return true;
+}
+
 VkResult validate_pipeline_cache(VkDevice_T* d, VkPipelineCache cache,
                                  const char* api) {
     if (cache == VK_NULL_HANDLE) return VK_SUCCESS;
@@ -32607,54 +32490,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
             continue;
         }
         aurora::CompileOptions opts;
-        if (stage.pSpecializationInfo &&
-            stage.pSpecializationInfo->mapEntryCount > 0) {
-            const VkSpecializationInfo* si = stage.pSpecializationInfo;
-            if (!si->pMapEntries || (si->dataSize > 0 && !si->pData)) {
-                ICD_ERROR("vkCreateComputePipelines: malformed specialization "
-                          "info (null map entries/data)");
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
-            bool spec_ok = true;
-            for (uint32_t e = 0; e < si->mapEntryCount; ++e) {
-                const VkSpecializationMapEntry& me = si->pMapEntries[e];
-                if (me.size != 4) {
-                    ICD_ERROR("vkCreateComputePipelines: specialization "
-                              "constant %u has size %u; only 4-byte scalar "
-                              "overrides are supported",
-                              me.constantID, static_cast<unsigned>(me.size));
-                    spec_ok = false;
-                    break;
-                }
-                if ((me.offset % 4) != 0 ||
-                    static_cast<uint64_t>(me.offset) + me.size > si->dataSize) {
-                    ICD_ERROR("vkCreateComputePipelines: specialization "
-                              "constant %u range [%llu, +%llu) is outside the "
-                              "%llu-byte data block or misaligned",
-                              me.constantID,
-                              static_cast<unsigned long long>(me.offset),
-                              static_cast<unsigned long long>(me.size),
-                              static_cast<unsigned long long>(si->dataSize));
-                    spec_ok = false;
-                    break;
-                }
-                if (opts.spec_constant_u32.count(me.constantID)) {
-                    ICD_ERROR("vkCreateComputePipelines: duplicate "
-                              "specialization constant id %u", me.constantID);
-                    spec_ok = false;
-                    break;
-                }
-                uint32_t value = 0;
-                std::memcpy(&value,
-                            static_cast<const uint8_t*>(si->pData) + me.offset,
-                            sizeof(value));
-                opts.spec_constant_u32[me.constantID] = value;
-            }
-            if (!spec_ok) {
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
+        if (!collect_specialization_constants(
+                stage.pSpecializationInfo, "vkCreateComputePipelines",
+                &opts.spec_constant_u32)) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
         }
         opts.binding_offsets = layout->slot_offsets;
         collect_binding_counts(layout, &opts);
@@ -33128,13 +32968,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 bad_stage = true;
                 break;
             }
-            if (st.pSpecializationInfo &&
-                st.pSpecializationInfo->mapEntryCount > 0) {
-                ICD_ERROR("vkCreateGraphicsPipelines: specialization constants "
-                          "are not supported");
-                bad_stage = true;
-                break;
-            }
+
             if (st.stage == VK_SHADER_STAGE_VERTEX_BIT) {
                 if (vs) {
                     ICD_ERROR("vkCreateGraphicsPipelines: duplicate vertex "
@@ -34689,30 +34523,40 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         opts.shader_zero_initialize_workgroup_memory =
             d->shader_zero_initialize_workgroup_memory;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
-                                 aurora::CompileResult* out) -> bool {
+                                 aurora::CompileResult* out,
+                                 VkResult* err_out) -> bool {
+            aurora::CompileOptions stage_opts = opts;
+            if (!collect_specialization_constants(
+                    st->pSpecializationInfo, "vkCreateGraphicsPipelines",
+                    &stage_opts.spec_constant_u32)) {
+                *err_out = VK_ERROR_FEATURE_NOT_PRESENT;
+                return false;
+            }
             VkShaderModule_T* m =
                 reinterpret_cast<VkShaderModule_T*>(st->module);
             opts.entry_point_name = st->pName;
             *out = compile_shader(
                 reinterpret_cast<const uint8_t*>(m->code.data()),
-                m->code.size() * 4, opts);
+                m->code.size() * 4, stage_opts);
             if (!out->ok) {
                 ICD_ERROR("graphics pipeline %s stage '%s' rejected: %s",
                           st->stage == VK_SHADER_STAGE_VERTEX_BIT
                               ? "vertex"
                               : "fragment",
                           st->pName, out->error.c_str());
+                *err_out = VK_ERROR_INITIALIZATION_FAILED;
                 return false;
             }
             return true;
         };
         aurora::CompileResult vcr, fcr;
-        if (!compile_stage(vs, &vcr)) {
-            overall = VK_ERROR_INITIALIZATION_FAILED;
+        VkResult stage_err = VK_ERROR_INITIALIZATION_FAILED;
+        if (!compile_stage(vs, &vcr, &stage_err)) {
+            overall = stage_err;
             continue;
         }
-        if (has_fragment && !compile_stage(fs, &fcr)) {
-            overall = VK_ERROR_INITIALIZATION_FAILED;
+        if (has_fragment && !compile_stage(fs, &fcr, &stage_err)) {
+            overall = stage_err;
             continue;
         }
         if (vcr.uses_bda || (has_fragment && fcr.uses_bda)) {
@@ -36458,9 +36302,10 @@ bool reject_non_rendering_secondary_command(VkCommandBuffer cb,
                                             const char* what) {
     VkCommandBuffer_T* c = cb;
     if (c && c->is_secondary && !c->inherited_non_rendering) {
-        ICD_ERROR("%s: compute dispatch in a secondary command buffer "
-                  "requires a non-rendering secondary (renderPass must be "
-                  "VK_NULL_HANDLE and no inheritance rendering info)", what);
+        ICD_ERROR("%s: outside-render-pass commands in a secondary command "
+                  "buffer require a non-rendering secondary (renderPass must "
+                  "be VK_NULL_HANDLE and no inheritance rendering info)",
+                  what);
         return true;
     }
     return false;
@@ -39641,7 +39486,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
             .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
             .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyBuffer")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyBuffer")) return;
     if (regionCount > 0 && !pRegions) {
         ICD_ERROR("vkCmdCopyBuffer: regionCount %u with a null pRegions",
                   regionCount);
@@ -39667,7 +39512,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
             .u64("size", size)
             .num("data", static_cast<int64_t>(data)));
     if (!check_recording(commandBuffer, "vkCmdFillBuffer")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdFillBuffer")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdFillBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
         ICD_ERROR("vkCmdFillBuffer: invalid buffer");
@@ -39709,7 +39554,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(
             .u64("dstOffset", dstOffset)
             .u64("dataSize", dataSize));
     if (!check_recording(commandBuffer, "vkCmdUpdateBuffer")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdUpdateBuffer")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdUpdateBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
         ICD_ERROR("vkCmdUpdateBuffer: invalid buffer");
@@ -40427,7 +40272,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                     sc.kind != Cmd::Kind::ResetQueryPool &&
                     sc.kind != Cmd::Kind::CopyQueryPoolResults &&
                     sc.kind != Cmd::Kind::BeginConditionalRendering &&
-                    sc.kind != Cmd::Kind::EndConditionalRendering) {
+                    sc.kind != Cmd::Kind::EndConditionalRendering &&
+                    sc.kind != Cmd::Kind::CopyBuffer &&
+                    sc.kind != Cmd::Kind::FillBuffer &&
+                    sc.kind != Cmd::Kind::UpdateBuffer &&
+                    sc.kind != Cmd::Kind::CopyImageToBuffer &&
+                    sc.kind != Cmd::Kind::CopyBufferToImage &&
+                    sc.kind != Cmd::Kind::CopyImage &&
+                    sc.kind != Cmd::Kind::BlitImage &&
+                    sc.kind != Cmd::Kind::ResolveImage &&
+                    sc.kind != Cmd::Kind::ClearColorImage &&
+                    sc.kind != Cmd::Kind::ClearDepthStencilImage) {
                     ICD_ERROR("vkCmdExecuteCommands: non-rendering secondary "
                               "command buffer %u contains a command outside "
                               "the synchronization/query/compute-dispatch/"
@@ -42638,17 +42493,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
     const VkClearColorValue* pColor, uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges) {
     if (!check_recording(commandBuffer, "vkCmdClearColorImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdClearColorImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdClearColorImage")) return;
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
-    if (!clear_color_format_supported(img->info.format)) {
-        ICD_ERROR("vkCmdClearColorImage: image format %d is not an "
-                  "uncompressed colour format supported by clear "
-                  "(compressed, depth/stencil and multi-planar formats are "
-                  "rejected)", static_cast<int>(img->info.format));
+    if (!is_clearable_color_format(img->info.format)) {
+        ICD_ERROR("vkCmdClearColorImage: image format %d is not a supported "
+                  "clear colour format", static_cast<int>(img->info.format));
         return;
     }
     // Multisampled colour attachments are bounded to render-pass/clear use
@@ -42728,7 +42581,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
     const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount,
     const VkImageSubresourceRange* pRanges) {
     if (!check_recording(commandBuffer, "vkCmdClearDepthStencilImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdClearDepthStencilImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdClearDepthStencilImage")) return;
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
         ICD_ERROR("vkCmdClearDepthStencilImage: image is not a bound VkImage");
@@ -42736,7 +42589,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
     }
     if (!is_depth_image_format(img->info.format)) {
         ICD_ERROR("vkCmdClearDepthStencilImage: image format %d is not a "
-                  "depth/stencil format",
+                  "supported depth/stencil image (D16/D32/D24S8/D32S8/S8 and "
+                  "X8_D24 supported)",
                   static_cast<int>(img->info.format));
         return;
     }
@@ -42812,7 +42666,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
     VkBuffer dstBuffer, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyImageToBuffer: null or empty region list");
         return;
@@ -42829,7 +42683,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkBufferImageCopy* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyBufferToImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyBufferToImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyBufferToImage: null or empty region list");
         return;
@@ -42852,7 +42706,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage(
             .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
             .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyImage: null or empty region list");
         return;
@@ -42886,7 +42740,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage(
             .num("regionCount", regionCount)
             .num("filter", static_cast<int>(filter)));
     if (!check_recording(commandBuffer, "vkCmdBlitImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdBlitImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdBlitImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdBlitImage: null or empty region list");
         return;
@@ -42915,7 +42769,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
     VkImageLayout dstImageLayout, uint32_t regionCount,
     const VkImageResolve* pRegions) {
     if (!check_recording(commandBuffer, "vkCmdResolveImage")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdResolveImage")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdResolveImage")) return;
     if (regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdResolveImage: null or empty region list");
         return;
@@ -42940,7 +42794,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer2(
             .num("regionCount",
                  pCopyBufferInfo ? pCopyBufferInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyBuffer2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyBuffer2")) return;
     if (!pCopyBufferInfo ||
         pCopyBufferInfo->sType != VK_STRUCTURE_TYPE_COPY_BUFFER_INFO_2) {
         ICD_ERROR("vkCmdCopyBuffer2: null pCopyBufferInfo or bad sType");
@@ -42985,7 +42839,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImage2(
             .num("regionCount",
                  pCopyImageInfo ? pCopyImageInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyImage2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyImage2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyImage2")) return;
     if (!pCopyImageInfo ||
         pCopyImageInfo->sType != VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdCopyImage2: null pCopyImageInfo or bad sType");
@@ -43033,7 +42887,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage2(
                      ? pCopyBufferToImageInfo->regionCount
                      : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyBufferToImage2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyBufferToImage2")) return;
     if (!pCopyBufferToImageInfo ||
         pCopyBufferToImageInfo->sType !=
             VK_STRUCTURE_TYPE_COPY_BUFFER_TO_IMAGE_INFO_2) {
@@ -43088,7 +42942,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer2(
                      ? pCopyImageToBufferInfo->regionCount
                      : 0));
     if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdCopyImageToBuffer2")) return;
     if (!pCopyImageToBufferInfo ||
         pCopyImageToBufferInfo->sType !=
             VK_STRUCTURE_TYPE_COPY_IMAGE_TO_BUFFER_INFO_2) {
@@ -43143,7 +42997,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBlitImage2(
                  pBlitImageInfo ? static_cast<int>(pBlitImageInfo->filter)
                                 : 0));
     if (!check_recording(commandBuffer, "vkCmdBlitImage2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdBlitImage2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdBlitImage2")) return;
     if (!pBlitImageInfo ||
         pBlitImageInfo->sType != VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdBlitImage2: null pBlitImageInfo or bad sType");
@@ -43190,7 +43044,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2(
             .num("regionCount",
                  pResolveImageInfo ? pResolveImageInfo->regionCount : 0));
     if (!check_recording(commandBuffer, "vkCmdResolveImage2")) return;
-    if (reject_secondary_command(commandBuffer, "vkCmdResolveImage2")) return;
+    if (reject_non_rendering_secondary_command(commandBuffer, "vkCmdResolveImage2")) return;
     if (!pResolveImageInfo ||
         pResolveImageInfo->sType != VK_STRUCTURE_TYPE_RESOLVE_IMAGE_INFO_2) {
         ICD_ERROR("vkCmdResolveImage2: null pResolveImageInfo or bad sType");
@@ -43732,6 +43586,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetFenceStatus(VkDevice device,
     if (!is_obj(&f->h, ObjType::Fence) || f->device != d)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    VkResult pr = progress_device_if_needed(d);
+    if (pr != VK_SUCCESS) return pr;
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     std::lock_guard<std::mutex> lock(f->mutex);
     return fence_signaled_locked(f) ? VK_SUCCESS : VK_NOT_READY;
 }
@@ -43779,6 +43636,7 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
     if (fenceCount == 0) return VK_SUCCESS;
     if (!pFences) return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     std::vector<VkFence_T*> fences(fenceCount);
     bool any_external = false;
     for (uint32_t i = 0; i < fenceCount; ++i) {
@@ -43792,11 +43650,13 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
         if (f->fd >= 0 || f->temporary || f->pending_queue_completion)
             any_external = true;
     }
-    auto satisfied = [&](bool* any, bool* all) -> bool {
+    auto satisfied = [&](bool* any, bool* all, bool* pending) -> bool {
         *any = false;
         *all = true;
+        *pending = false;
         for (VkFence_T* f : fences) {
             std::lock_guard<std::mutex> lock(f->mutex);
+            if (f->pending_jobs > 0) *pending = true;
             if (fence_signaled_locked(f))
                 *any = true;
             else
@@ -43804,17 +43664,21 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
         }
         return waitAll == VK_TRUE ? *all : *any;
     };
-    bool any = false, all = true;
-    pump_pending_timeline(d);
-    if (satisfied(&any, &all)) {
+    std::unique_lock<std::mutex> lock(d->submit_mutex);
+    {
+        VkResult pr = progress_device_queues_locked(d);
+        if (pr != VK_SUCCESS) return pr;
+    }
+    bool any = false, all = true, pending = false;
+    if (satisfied(&any, &all, &pending)) {
         trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
         return VK_SUCCESS;
     }
-    if (!any_external) {
-        // Plain fences on this synchronous backend have no external producer;
-        // preserve the historical immediate VK_TIMEOUT instead of blocking.
-        ICD_WARN("vkWaitForFences: fences cannot become signaled (synchronous "
-                 "backend); returning VK_TIMEOUT");
+    if (!any_external && !pending) {
+        // Plain fences with no queued submission have no producer on this
+        // backend; return VK_TIMEOUT immediately instead of blocking.
+        ICD_WARN("vkWaitForFences: fences cannot become signaled (no pending "
+                 "submission); returning VK_TIMEOUT");
         trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
         return VK_TIMEOUT;
     }
@@ -43822,57 +43686,53 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
         trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
         return VK_TIMEOUT;
     }
-    auto now = std::chrono::steady_clock::now();
+    const auto now0 = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point deadline;
     if (timeout == UINT64_MAX) {
         // Bound an indefinitely blocking wait like the queue-side timeline
         // wait so a malformed caller cannot wedge the test process.
-        deadline = now + std::chrono::seconds(10);
+        deadline = now0 + std::chrono::seconds(10);
     } else {
         constexpr uint64_t kMaxWaitNs =
             static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 4);
-        deadline = now + std::chrono::nanoseconds(
-                                static_cast<int64_t>(
-                                    std::min(timeout, kMaxWaitNs)));
+        deadline = now0 + std::chrono::nanoseconds(
+                               static_cast<int64_t>(
+                                   std::min(timeout, kMaxWaitNs)));
     }
     for (;;) {
-        now = std::chrono::steady_clock::now();
-        pump_pending_timeline(d);
-        if (satisfied(&any, &all)) {
+        if (d->lost) return VK_ERROR_DEVICE_LOST;
+        VkResult pr = progress_device_queues_locked(d);
+        if (pr != VK_SUCCESS) return pr;
+        if (satisfied(&any, &all, &pending)) {
             trace_span.arg(
                 aurora::trace::Args().str("result", "VK_SUCCESS"));
             return VK_SUCCESS;
         }
-        now = std::chrono::steady_clock::now();
+        if (!any_external && !pending) {
+            ICD_WARN("vkWaitForFences: fences cannot become signaled (no "
+                     "pending submission); returning VK_TIMEOUT");
+            trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
+            return VK_TIMEOUT;
+        }
+        const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) break;
-        auto remain = std::chrono::duration_cast<std::chrono::milliseconds>(
-            deadline - now);
-        int wait_ms = static_cast<int>(std::min<int64_t>(remain.count(), 5));
-        if (wait_ms < 0) wait_ms = 0;
-        std::vector<struct pollfd> pfds;
-        for (VkFence_T* f : fences) {
-            std::lock_guard<std::mutex> lock(f->mutex);
-            if (f->fd >= 0) {
-                struct pollfd p {};
-                p.fd = f->fd;
-                p.events = POLLIN;
-                pfds.push_back(p);
-            }
-        }
-        if (pfds.empty()) {
-            std::this_thread::sleep_for(
-                std::chrono::milliseconds(wait_ms > 0 ? wait_ms : 1));
-        } else {
-            int r = ::poll(pfds.data(),
-                           static_cast<nfds_t>(pfds.size()), wait_ms);
-            (void)r;
-        }
+        auto remain =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                deadline - now);
+        auto wait_ns = std::min(remain,
+                                std::chrono::duration_cast<
+                                    std::chrono::nanoseconds>(
+                                    std::chrono::milliseconds(2)));
+        if (wait_ns.count() <= 0)
+            wait_ns = std::chrono::nanoseconds(1);
+        d->submit_cv.wait_for(lock, wait_ns);
     }
-    if (satisfied(&any, &all)) {
+    if (satisfied(&any, &all, &pending)) {
         trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
         return VK_SUCCESS;
     }
-    ICD_WARN("vkWaitForFences: timed out waiting for an external fence");
+    ICD_WARN("vkWaitForFences: timed out waiting for a pending/external "
+             "fence");
     trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
     return VK_TIMEOUT;
 }
@@ -44012,6 +43872,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
                   "counter value");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    VkResult pr = progress_device_if_needed(d);
+    if (pr != VK_SUCCESS) return pr;
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     std::lock_guard<std::mutex> lock(s->mutex);
     uint64_t v = 0;
     if (!sem_current_timeline_locked(s, &v,
@@ -44078,7 +43941,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
         return (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) ? any_ok
                                                               : all_ok;
     };
-    pump_pending_timeline(d);
+    VkResult progress_result = VK_SUCCESS;
+    {
+        std::lock_guard<std::mutex> lock(d->submit_mutex);
+        if (d->lost) return VK_ERROR_DEVICE_LOST;
+        progress_result = progress_device_queues_locked(d);
+    }
+    if (progress_result != VK_SUCCESS) return progress_result;
     if (satisfied()) return VK_SUCCESS;
     if (read_failed) return VK_ERROR_INITIALIZATION_FAILED;
     if (timeout == 0) return VK_TIMEOUT;
@@ -44092,13 +43961,33 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
             static_cast<int64_t>(std::min(timeout, kMaxWaitNs)));
         deadline = std::chrono::steady_clock::now() + ns;
     }
-    while (std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::microseconds(50));
-        pump_pending_timeline(d);
+    for (;;) {
+        const auto now = std::chrono::steady_clock::now();
+        if (timeout != UINT64_MAX && now >= deadline) return VK_TIMEOUT;
+        auto wait_ns = std::chrono::nanoseconds(
+            std::chrono::milliseconds(1));
+        if (timeout != UINT64_MAX) {
+            auto remain =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    deadline - now);
+            if (remain < wait_ns) wait_ns = remain;
+            if (wait_ns.count() <= 0)
+                wait_ns = std::chrono::nanoseconds(1);
+        }
+        {
+            std::unique_lock<std::mutex> lock(d->submit_mutex);
+            if (d->lost) return VK_ERROR_DEVICE_LOST;
+            d->submit_cv.wait_for(lock, wait_ns);
+            if (d->lost) return VK_ERROR_DEVICE_LOST;
+            progress_result = progress_device_queues_locked(d);
+        }
+        if (progress_result != VK_SUCCESS) return progress_result;
         if (satisfied()) return VK_SUCCESS;
         if (read_failed) return VK_ERROR_INITIALIZATION_FAILED;
+        if (timeout != UINT64_MAX &&
+            std::chrono::steady_clock::now() >= deadline)
+            return VK_TIMEOUT;
     }
-    return satisfied() ? VK_SUCCESS : VK_TIMEOUT;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
@@ -44139,7 +44028,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
         }
     }
     s->cv.notify_all();
-    pump_pending_timeline(d);
+    {
+        std::lock_guard<std::mutex> lock(d->submit_mutex);
+        VkResult pr = progress_device_queues_locked(d);
+        d->submit_cv.notify_all();
+        if (pr != VK_SUCCESS) return pr;
+    }
     return VK_SUCCESS;
 }
 
@@ -44498,46 +44392,65 @@ vkDestroyEvent(VkDevice device, VkEvent event,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice device,
                                                             VkEvent event) {
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
-    if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!is_obj(&e->h, ObjType::Event) || e->device != d)
+        return VK_ERROR_INITIALIZATION_FAILED;
     if (e->device_only) {
         ICD_ERROR("vkGetEventStatus: a device-only event has no host status");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    std::lock_guard<std::mutex> lock(d->submit_mutex);
     return e->signaled ? VK_EVENT_SET : VK_EVENT_RESET;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device,
                                                       VkEvent event) {
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
-    if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!is_obj(&e->h, ObjType::Event) || e->device != d)
+        return VK_ERROR_INITIALIZATION_FAILED;
     if (e->device_only) {
         ICD_ERROR("vkSetEvent: a device-only event cannot be set from the host");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    e->signaled = true;
-    e->signal_source = EventSignalSource::Host;
-    e->legacy_stage_mask = 0;
-    e->sync2_dependency = DependencySnapshot{};
-    complete_pending_submissions(reinterpret_cast<VkDevice_T*>(device), e);
+    {
+        std::lock_guard<std::mutex> lock(d->submit_mutex);
+        e->signaled = true;
+        e->signal_source = EventSignalSource::Host;
+        e->legacy_stage_mask = 0;
+        e->sync2_dependency = DependencySnapshot{};
+        VkResult pr = progress_device_queues_locked(d);
+        d->submit_cv.notify_all();
+        if (pr != VK_SUCCESS) return pr;
+    }
     return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice device,
                                                         VkEvent event) {
     if (!valid_device(device) || !event) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
-    if (!is_obj(&e->h, ObjType::Event)) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!is_obj(&e->h, ObjType::Event) || e->device != d)
+        return VK_ERROR_INITIALIZATION_FAILED;
     if (e->device_only) {
         ICD_ERROR("vkResetEvent: a device-only event cannot be reset from the "
                   "host");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    e->signaled = false;
-    e->signal_source = EventSignalSource::None;
-    e->legacy_stage_mask = 0;
-    e->sync2_dependency = DependencySnapshot{};
+    {
+        std::lock_guard<std::mutex> lock(d->submit_mutex);
+        e->signaled = false;
+        e->signal_source = EventSignalSource::None;
+        e->legacy_stage_mask = 0;
+        e->sync2_dependency = DependencySnapshot{};
+        d->submit_cv.notify_all();
+    }
     return VK_SUCCESS;
 }
 

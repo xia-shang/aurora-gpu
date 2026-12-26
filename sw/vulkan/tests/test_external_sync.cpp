@@ -1327,7 +1327,7 @@ bool test_semaphore_positive() {
         VkCommandBufferBeginInfo bi{};
         bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
-        vkCmdWaitEvents(ctx.cb, 1, &ev, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        vkCmdWaitEvents(ctx.cb, 1, &ev, VK_PIPELINE_STAGE_HOST_BIT,
                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, 0, nullptr, 0,
                         nullptr, 0, nullptr);
         VK_CHECK(vkEndCommandBuffer(ctx.cb));

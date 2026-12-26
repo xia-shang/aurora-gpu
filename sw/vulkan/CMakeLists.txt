@@ -328,7 +328,7 @@ add_custom_target(shader_int64_fp64_bad_comp ALL
 
 # G2.4 divergence/reconvergence differential shaders.
 foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
-        guard_loop_restructured)
+        guard_loop_restructured divergent_early_return)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1642,6 +1642,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_discard_frag shader_frontfacing_frag shader_flat_varying_vert
   shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
+  shader_divergent_early_return
   shader_storage_image shader_storage_image_bad_format
   shader_storage_image_robust shader_storage_image_r32
   shader_storage_image_r32_bad_format
@@ -1754,6 +1755,12 @@ add_dependencies(test_synchronization2 shader_vecadd)
 add_test(NAME synchronization2_host COMMAND test_synchronization2 positive)
 add_test(NAME synchronization2_negative_host
   COMMAND test_synchronization2 negative)
+
+add_executable(test_sync_deferred tests/test_sync_deferred.cpp)
+target_include_directories(test_sync_deferred PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_sync_deferred PRIVATE vulkan_aurora)
+add_test(NAME sync_deferred_host COMMAND test_sync_deferred)
 
 add_executable(test_loader tests/test_loader.cpp)
 target_include_directories(test_loader PRIVATE "${VULKAN_INCLUDE_DIR}")

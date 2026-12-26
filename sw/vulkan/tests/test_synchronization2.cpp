@@ -1488,24 +1488,29 @@ bool run_negative() {
         vkCmdWaitEvents2(c.cb, 1, &re, &good_dep);
     });
 
-    fatal_submit("WaitEvents2 on unsignaled event rejected at execution",
-                 [&](Ctx& c, VkEvent, VkEvent re, VkQueryPool) {
-        VkMemoryBarrier2 host_mb = memory_barrier2(
-            VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT,
-            VK_ACCESS_2_TRANSFER_READ_BIT);
-        VkDependencyInfo host_dep{};
-        host_dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        host_dep.memoryBarrierCount = 1;
-        host_dep.pMemoryBarriers = &host_mb;
-        vkCmdWaitEvents2(c.cb, 1, &re, &host_dep);
+    fatal_submit("WaitEvents2 with event destroyed before submission rejected",
+                 [&](Ctx& c, VkEvent, VkEvent, VkQueryPool) {
+        VkEvent temp = make_event(c, false);
+        if (temp) {
+            vkCmdWaitEvents2(c.cb, 1, &temp, &good_dep);
+            vkDestroyEvent(c.device, temp, nullptr);
+        }
     });
 
-    fatal_submit("WaitEvents2 after in-order ResetEvent2 rejected",
+    fatal_submit("WaitEvents2 after ResetEvent2 dependency mismatch rejected",
                  [&](Ctx& c, VkEvent e, VkEvent, VkQueryPool) {
+        VkMemoryBarrier2 other_mb = memory_barrier2(
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        VkDependencyInfo other{};
+        other.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        other.memoryBarrierCount = 1;
+        other.pMemoryBarriers = &other_mb;
         vkCmdSetEvent2(c.cb, e, &good_dep);
-        vkCmdWaitEvents2(c.cb, 1, &e, &good_dep);
         vkCmdResetEvent2(c.cb, e, VK_PIPELINE_STAGE_2_TRANSFER_BIT);
+        vkCmdSetEvent2(c.cb, e, &other);
         vkCmdWaitEvents2(c.cb, 1, &e, &good_dep);
     });
 

@@ -6594,6 +6594,83 @@ bool Backend::parse_and_lower(const std::string& ir) {
     return true;
 }
 
+// LLVM prints basic blocks in creation order, which need not place an early
+// return block after the blocks that branch to it (for example `common.ret`
+// can be printed between the entry branch and the following body block).
+// The structured divergence lowering emits the closing BSYNC at the join
+// block, so a terminal/return block must follow its branch blocks.  Move only
+// terminal blocks to the end; keeping every other block in textual order
+// preserves the backend's liveness/release order for cross-block values.
+std::string reorder_terminal_blocks(const std::string& ir) {
+    std::istringstream is(ir);
+    std::vector<std::string> lines;
+    std::string line;
+    while (std::getline(is, line)) lines.push_back(line);
+    std::string out;
+    size_t i = 0;
+    while (i < lines.size()) {
+        const std::string t = trim(lines[i]);
+        if (t.rfind("define ", 0) != 0) {
+            out += lines[i] + "\n";
+            ++i;
+            continue;
+        }
+        const std::string header = lines[i++];
+        std::vector<std::string> prefix;
+        std::vector<std::string> order;
+        std::map<std::string, std::vector<std::string>> chunks;
+        std::string cur;
+        while (i < lines.size()) {
+            std::string code = lines[i];
+            const size_t semi = code.find(';');
+            if (semi != std::string::npos) code = code.substr(0, semi);
+            const std::string lt = trim(code);
+            if (lt == "}") {
+                ++i;
+                break;
+            }
+            const bool is_label = lt.size() > 1 && lt.back() == ':' &&
+                                  lt.find('=') == std::string::npos;
+            if (is_label) {
+                std::string name = trim(lt.substr(0, lt.size() - 1));
+                if (!name.empty() && name[0] == '%') name = name.substr(1);
+                cur = name;
+                order.push_back(name);
+                chunks[name].push_back(lines[i]);
+            } else if (cur.empty()) {
+                prefix.push_back(lines[i]);
+            } else {
+                chunks[cur].push_back(lines[i]);
+            }
+            ++i;
+        }
+        std::vector<std::string> emit;
+        std::vector<std::string> terminal;
+        for (const auto& name : order) {
+            bool is_terminal = false;
+            for (const auto& l : chunks[name]) {
+                std::string code = l;
+                const size_t semi = code.find(';');
+                if (semi != std::string::npos) code = code.substr(0, semi);
+                const std::string lt = trim(code);
+                if (lt == "ret" || lt.rfind("ret ", 0) == 0 ||
+                    lt == "unreachable" || lt.rfind("unreachable ", 0) == 0) {
+                    is_terminal = true;
+                }
+            }
+            if (is_terminal) terminal.push_back(name);
+            else emit.push_back(name);
+        }
+        for (const auto& name : terminal) emit.push_back(name);
+        out += header + "\n";
+        for (const auto& l : prefix) out += l + "\n";
+        for (const auto& name : emit)
+            for (const auto& l : chunks[name]) out += l + "\n";
+        out += "}\n";
+    }
+    return out;
+}
+
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
                   std::string* listing) {
     // LLVM prints a switch with case list on continuation lines.  Collapse
@@ -6653,6 +6730,7 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
             pos = b;
         }
     }
+    joined = reorder_terminal_blocks(joined);
     if (!analyze_cfg(joined)) return false;
     if (!analyze_uses(joined)) return false;
     if (!parse_and_lower(joined)) return false;

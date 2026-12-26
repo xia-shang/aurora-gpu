@@ -1877,8 +1877,9 @@ private:
         if (op == OpSpecConstantOp) {
             spec_constant_ids_.insert(a[1]);
             spec_op_results_.insert(a[1]);
-            for (size_t k = 3; k < a.size(); ++k)
-                spec_op_operands_.insert(a[k]);
+            // Keep the original operands so a specialization override of an
+            // operand can re-fold this operation during prepare().
+            spec_op_records_.push_back({a[1], a});
             return handle_spec_constant_op(a, error);
         }
         Constant c;
@@ -3137,17 +3138,15 @@ private:
                 auto sit = spec_id_to_results.find(kv.first);
                 if (sit == spec_id_to_results.end() ||
                     sit->second.empty())
-                    return fail(error,
-                                "specialization constant id " +
-                                    std::to_string(kv.first) +
-                                    " is not declared as a specialization "
-                                    "constant by this module");
+                    // Vulkan spec: VkSpecializationMapEntry values whose
+                    // constantID is not a specialization constant in this
+                    // shader module are ignored.
+                    continue;
                 for (const uint32_t id : sit->second) {
-                    if (spec_op_results_.count(id) ||
-                        spec_op_operands_.count(id))
+                    if (spec_op_results_.count(id))
                         return fail(error,
-                                    "specialization override of constant used "
-                                    "by a folded OpSpecConstantOp (SpecId " +
+                                    "specialization override of an "
+                                    "OpSpecConstantOp result (SpecId " +
                                         std::to_string(kv.first) +
                                         ") is not supported");
                     if (spec_composite_ids_.count(id))
@@ -3175,6 +3174,12 @@ private:
                                         "boolean constant");
                     }
                 }
+            }
+            // Re-fold OpSpecConstantOp results whose scalar operands changed
+            // (e.g. an array bound DIM*DIM derived from SpecId DIM).  Records
+            // are in module order, so operand operations are updated first.
+            for (const auto& rec : spec_op_records_) {
+                if (!handle_spec_constant_op(rec.second, error)) return false;
             }
         }
         if (has_local_size_id_) {
@@ -11300,12 +11305,12 @@ private:
             !constant_u32(ins.args[2], &sem))
             return fail(error,
                         "OpControlBarrier scope/semantics must be constants");
-        if (exec_scope != ScopeWorkgroup)
+        if (exec_scope != ScopeWorkgroup && exec_scope != ScopeSubgroup)
             return fail(error,
                         "OpControlBarrier execution scope " +
                             std::to_string(exec_scope) +
-                            " is not supported (Workgroup is the bounded "
-                            "compute control-barrier scope)");
+                            " is not supported (Workgroup and Subgroup are "
+                            "the bounded compute control-barrier scopes)");
         uint32_t aisa_scope = 0, order = 0;
         bool emit_fence = false;
         if (!barrier_scope(mem_scope, &aisa_scope, error)) return false;
@@ -11315,7 +11320,12 @@ private:
                       std::to_string(aisa_scope) + ", i32 " +
                       std::to_string(order) + ")");
         }
-        emit_line("call void @aurora.barrier()");
+        // A wave32 subgroup is one lockstep warp on both backends, so a
+        // subgroup execution barrier needs no cross-warp rendezvous; the
+        // memory ordering above is still emitted.  Workgroup scope uses the
+        // real workgroup barrier.
+        if (exec_scope == ScopeWorkgroup)
+            emit_line("call void @aurora.barrier()");
         return true;
     }
 
@@ -18751,7 +18761,7 @@ private:
     std::set<uint32_t> spec_constant_ids_;
     std::set<uint32_t> spec_composite_ids_;
     std::set<uint32_t> spec_op_results_;
-    std::set<uint32_t> spec_op_operands_;
+    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> spec_op_records_;
     uint32_t push_var_ = 0;
     uint32_t push_bytes_ = 0;
     uint32_t push_access_min_ = UINT32_MAX;

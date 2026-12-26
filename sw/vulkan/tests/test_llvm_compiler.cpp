@@ -550,6 +550,48 @@ void test_divergent_phi() {
                     : "optimised to the guard predicate");
 }
 
+void test_divergent_early_return() {
+    const std::string spv = shader("divergent_early_return.spv");
+    const std::vector<uint8_t> blob = read_file(spv);
+    CHECK(!blob.empty(), "divergent_early_return.spv read");
+    if (blob.empty()) return;
+
+    aurora::CompileOptions strict;
+    strict.reject_non_uniform_branches = true;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), strict);
+    maybe_dump("divergent_early_return.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok,
+          ("divergent_early_return: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.listing.find("BSSY") != std::string::npos &&
+              lr.result.listing.find("BSYNC") != std::string::npos,
+          "early-return divergence emits BSSY/BSYNC");
+    check_regions(lr.result.code, "divergent_early_return.spv");
+
+    std::vector<uint32_t> compiled;
+    std::vector<uint32_t> offsets;
+    for (const auto& slot : lr.result.bindings)
+        offsets.push_back(slot.const_bank_offset);
+    CHECK(run_single_buffer(lr.result.code, offsets, lr.result.local_size[0],
+                            &compiled),
+          "early-return divergence kernel dispatch");
+
+    int mismatches = 0;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        const bool odd = (lane & 1u) != 0u;
+        const uint32_t want_value = odd ? 0u : lane + 1u;
+        const uint32_t want_tag = odd ? 1u : 2u;
+        if (compiled[lane] != want_value) ++mismatches;
+        if (compiled[1024 + lane] != want_tag) ++mismatches;
+    }
+    CHECK(mismatches == 0,
+          ("divergent_early_return: CPU mismatch (" +
+           std::to_string(mismatches) + ")").c_str());
+    std::printf("  divergent_early_return.spv: %zu AISA words, all 32 lanes\n",
+                lr.result.code.size());
+}
+
 // H2: a loop whose preheader is a conditional guard block must be rejected
 // loudly.  The restructured source (guard becomes the loop bound) is accepted
 // and executes the same per-lane trip counts.
@@ -7106,13 +7148,14 @@ void test_compute_pipeline_breadth() {
                       lr.result.local_size[2] == 1,
                   "LocalSizeId specialization override applied");
         }
-        aurora::CompileOptions bad;
-        bad.spec_constant_u32[3] = 1;
-        aurora::LlvmCompileResult br =
-            aurora::compile_spirv_llvm(blob.data(), blob.size(), bad);
-        CHECK(!br.result.ok &&
-                  br.result.error.find("not declared") != std::string::npos,
-              "unknown specialization constant id rejected loudly");
+        aurora::CompileOptions ignored;
+        ignored.spec_constant_u32[3] = 1;
+        aurora::LlvmCompileResult ir =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), ignored);
+        CHECK(ir.result.ok && ir.result.local_size[0] == 1 &&
+                  ir.result.local_size[1] == 1 &&
+                  ir.result.local_size[2] == 1,
+              "unknown specialization constant id ignored");
     }
 
     // SPIR-V 1.0 BuiltIn WorkgroupSize specialization constants.
@@ -8252,6 +8295,7 @@ int main() {
     test_saxpy();
     test_divergence();
     test_divergent_phi();
+    test_divergent_early_return();
     test_guard_loop();
     test_shared_memory();
     test_glsl_std450();

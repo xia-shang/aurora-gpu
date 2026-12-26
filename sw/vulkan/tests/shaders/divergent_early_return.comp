@@ -1,0 +1,18 @@
+#version 450
+// Lane-divergent early return (swift: some lanes return before later stores).
+// The early-return block is a join for one branch and can be printed by LLVM
+// before the body block; the backend must order structured regions correctly.
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) buffer B { uint v[]; };
+
+void main() {
+    uint lane = gl_GlobalInvocationID.x;
+    if ((lane & 1u) != 0u)
+    {
+        v[1024u + lane] = 1u;
+        return;
+    }
+    v[lane] = lane + 1u;
+    v[1024u + lane] = 2u;
+}
