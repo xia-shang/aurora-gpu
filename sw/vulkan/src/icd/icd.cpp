@@ -50,6 +50,7 @@
 #include "aurora/compiler_llvm.hpp"
 #include "aurora/rasterizer.hpp"
 #include "aurora/trace.hpp"
+#include "depth_formats.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -3257,29 +3258,25 @@ bool is_supported_1d_image_usage(VkFormat format, VkImageUsageFlags usage) {
 // reference path (the RTL path rejects them loudly).  Combined D24S8/D32S8
 // carry both aspects.
 bool format_has_depth_aspect(VkFormat format) {
-    return format == VK_FORMAT_D32_SFLOAT ||
-           format == VK_FORMAT_D16_UNORM ||
-           format == VK_FORMAT_D24_UNORM_S8_UINT ||
-           format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-           format == VK_FORMAT_X8_D24_UNORM_PACK32;
+    const auto* di = aurora::depthfmt::info(format);
+    return di && di->has_depth;
 }
 
 bool format_has_stencil_aspect(VkFormat format) {
-    return format == VK_FORMAT_D24_UNORM_S8_UINT ||
-           format == VK_FORMAT_D32_SFLOAT_S8_UINT ||
-           format == VK_FORMAT_S8_UINT;
+    const auto* di = aurora::depthfmt::info(format);
+    return di && di->has_stencil;
 }
 
 bool is_depth_image_format(VkFormat format) {
-    return format_has_depth_aspect(format) ||
-           format_has_stencil_aspect(format);
+    return aurora::depthfmt::is_depth_stencil_format(format);
 }
 
 // D16_UNORM serves two bounded roles in this ICD: a DEPTH_STENCIL_ATTACHMENT
 // image uses the Vulkan depth aspect and depth semantics (host RefBackend, 1x
 // only), while a sampled/transfer-only D16 image keeps the existing shadow
-// scalar path and its COLOR aspect.  Combined depth+sampled usage is rejected
-// loudly by is_supported_image_usage.
+// scalar path and its COLOR aspect (and also accepts the spec DEPTH aspect
+// for transfer/copy/blit/clear operations).  Combined depth+sampled usage is
+// rejected loudly by is_supported_image_usage.
 bool format_uses_depth_aspect(VkFormat format, VkImageUsageFlags usage) {
     if (format == VK_FORMAT_D16_UNORM) {
         return (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
@@ -3292,8 +3289,10 @@ bool image_uses_depth_aspect(const VkImage_T* image) {
     return format_uses_depth_aspect(image->info.format, image->info.usage);
 }
 
-// Allowed view/barrier/copy aspects for an image. D16_UNORM chooses depth or
-// colour by usage; combined formats expose their present depth/stencil bits.
+// Allowed view/barrier/copy aspects for an image. D16_UNORM depth-attachment
+// images expose DEPTH, transfer-only shadow images accept both the legacy
+// COLOR view aspect and the Vulkan DEPTH aspect; combined formats expose their
+// present depth/stencil bits.
 VkImageAspectFlags image_allowed_aspect_mask(const VkImage_T* image) {
     if (!image) return 0;
     const VkFormat format = image->info.format;
@@ -3301,15 +3300,16 @@ VkImageAspectFlags image_allowed_aspect_mask(const VkImage_T* image) {
         return VK_IMAGE_ASPECT_COLOR_BIT | VK_IMAGE_ASPECT_PLANE_0_BIT |
                VK_IMAGE_ASPECT_PLANE_1_BIT;
     if (format == VK_FORMAT_D16_UNORM)
-        return image_uses_depth_aspect(image) ? VK_IMAGE_ASPECT_DEPTH_BIT
-                                              : VK_IMAGE_ASPECT_COLOR_BIT;
+        return image_uses_depth_aspect(image)
+                   ? VK_IMAGE_ASPECT_DEPTH_BIT
+                   : (VK_IMAGE_ASPECT_DEPTH_BIT |
+                      VK_IMAGE_ASPECT_COLOR_BIT);
     if (!is_depth_image_format(format)) return VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageAspectFlags aspects = 0;
-    if (format_has_depth_aspect(format))
-        aspects |= VK_IMAGE_ASPECT_DEPTH_BIT;
-    if (format_has_stencil_aspect(format))
-        aspects |= VK_IMAGE_ASPECT_STENCIL_BIT;
-    return aspects ? aspects : VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkImageAspectFlags aspects =
+        aurora::depthfmt::present_aspects(format);
+    return aspects ? aspects
+                   : static_cast<VkImageAspectFlags>(
+                         VK_IMAGE_ASPECT_COLOR_BIT);
 }
 
 bool is_stencil_image_format(VkFormat format) {
@@ -3328,6 +3328,8 @@ bool is_s8_uint_format(VkFormat format) {
 // staging matches this layout for RGBA8/RGB10A2/sRGB (4) and RGBA16 (8);
 // D24S8 is a packed u32 and D32S8 is depth float + stencil byte (8).
 uint32_t format_bytes_per_pixel(VkFormat format) {
+    if (const auto* di = aurora::depthfmt::info(format))
+        return di->storage_bytes;
     switch (format) {
         case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -3509,6 +3511,7 @@ bool is_combined_depth_layout(VkImageLayout layout) {
         case VK_IMAGE_LAYOUT_GENERAL:
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
         case VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL:
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
             return true;
@@ -3953,13 +3956,20 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
         return;
     }
     if (is_shadow_sample_format(format)) {
+        const auto* di = aurora::depthfmt::info(format);
+        const VkFormatFeatureFlags blit_features =
+            (di && di->supports_blit)
+                ? (VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                   VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                : 0;
         out->linearTilingFeatures =
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             (is_depth_image_format(format)
-                 ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                 ? (VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                    blit_features)
                  : (format == VK_FORMAT_R8_UNORM
                         ? VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT
                         : 0));
@@ -3971,10 +3981,16 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     } else if (is_depth_image_format(format)) {
+        const auto* di = aurora::depthfmt::info(format);
+        const VkFormatFeatureFlags blit_features =
+            (di && di->supports_blit)
+                ? (VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+                   VK_FORMAT_FEATURE_BLIT_DST_BIT)
+                : 0;
         out->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT | blit_features;
     } else if (is_astc_hdr_image_format(format)) {
         // Nearest-only bounded HDR RGBA16F surface: no linear-filter feature.
         // Nearest min/max reduction is the identity footprint and works.
@@ -13794,35 +13810,15 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
         const uint32_t x0 = static_cast<uint32_t>(r.imageOffset.x);
         const uint32_t y0 = static_cast<uint32_t>(r.imageOffset.y);
         std::vector<uint8_t> row(static_cast<size_t>(row_bytes));
+        const aurora::depthfmt::DepthFormatInfo* depth_fmt_info =
+            aurora::depthfmt::info(fmt);
         auto extract_pixel = [&](const uint8_t* src, uint8_t* dst) {
-            if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
-                if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                    std::memcpy(dst, src, 4);
-                } else {
-                    std::memcpy(dst, src, 4);
-                }
-            } else {
-                if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
-                    *dst = src[3];
-                } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                    *dst = src[4];
-                } else {
-                    *dst = *src;
-                }
-            }
+            aurora::depthfmt::extract_aspect_texel(*depth_fmt_info, aspect,
+                                                   src, dst);
         };
         auto insert_pixel = [&](const uint8_t* src, uint8_t* dst) {
-            if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
-                std::memcpy(dst, src, 4);
-            } else {
-                if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
-                    dst[3] = *src;
-                } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                    dst[4] = *src;
-                } else {
-                    *dst = *src;
-                }
-            }
+            aurora::depthfmt::insert_aspect_texel(*depth_fmt_info, aspect,
+                                                  src, dst);
         };
         for (uint32_t layer = 0; layer < layer_count; ++layer) {
             const uint64_t mip_base =
@@ -13848,10 +13844,6 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                             fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
                             std::memcpy(row.data(), img_row,
                                         static_cast<size_t>(row_bytes));
-                        } else if (fmt == VK_FORMAT_D24_UNORM_S8_UINT &&
-                                   aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
-                            std::memcpy(row.data(), img_row,
-                                        static_cast<size_t>(row_bytes));
                         } else {
                             for (uint32_t x = 0; x < width; ++x)
                                 extract_pixel(img_row + x * image_bpp,
@@ -13873,10 +13865,6 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                         if (image_bpp == copy_bpp &&
                             fmt != VK_FORMAT_D24_UNORM_S8_UINT &&
                             fmt != VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                            std::memcpy(img_row, row.data(),
-                                        static_cast<size_t>(row_bytes));
-                        } else if (fmt == VK_FORMAT_D24_UNORM_S8_UINT &&
-                                   aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
                             std::memcpy(img_row, row.data(),
                                         static_cast<size_t>(row_bytes));
                         } else {
@@ -14122,6 +14110,51 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
     const uint32_t src_mip = r.src_subresource.mipLevel;
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     const uint32_t layers = r.src_subresource.layerCount;
+    if (is_depth_image_format(fmt)) {
+        const auto* di = aurora::depthfmt::info(fmt);
+        VkImageAspectFlags aspects = r.src_subresource.aspectMask;
+        if (fmt == VK_FORMAT_D16_UNORM &&
+            aspects == VK_IMAGE_ASPECT_COLOR_BIT)
+            aspects = VK_IMAGE_ASPECT_DEPTH_BIT;
+        if (!di || !aurora::depthfmt::aspect_valid_for_format(fmt, aspects)) {
+            *error = "image copy: invalid depth/stencil aspect mask";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint64_t src_pitch = image_mip_pitch(src, src_mip);
+        const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+        const uint64_t src_slice = image_mip_slice_size(src, src_mip);
+        const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
+        const uint32_t width = r.extent.width;
+        const uint32_t height = r.extent.height;
+        const uint32_t depth = r.extent.depth;
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const uint64_t src_base = image_subresource_offset(
+                src, r.src_subresource.baseArrayLayer + layer, src_mip);
+            const uint64_t dst_base = image_subresource_offset(
+                dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+            for (uint32_t z = 0; z < depth; ++z) {
+                for (uint32_t y = 0; y < height; ++y) {
+                    const uint8_t* srow =
+                        sp + src_base +
+                        static_cast<uint64_t>(r.src_offset.z + z) * src_slice +
+                        static_cast<uint64_t>(r.src_offset.y + y) * src_pitch;
+                    uint8_t* drow =
+                        dp + dst_base +
+                        static_cast<uint64_t>(r.dst_offset.z + z) * dst_slice +
+                        static_cast<uint64_t>(r.dst_offset.y + y) * dst_pitch;
+                    for (uint32_t x = 0; x < width; ++x) {
+                        aurora::depthfmt::copy_texel_aspects(
+                            *di, aspects,
+                            srow + static_cast<uint64_t>(r.src_offset.x + x) *
+                                       di->storage_bytes,
+                            drow + static_cast<uint64_t>(r.dst_offset.x + x) *
+                                       di->storage_bytes);
+                    }
+                }
+            }
+        }
+        return VK_SUCCESS;
+    }
     if (compressed) {
         uint32_t block_w = 4, block_h = 4;
         compressed_block_dims(fmt, &block_w, &block_h);
@@ -14239,6 +14272,51 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     const int64_t d_span_y = d1y - d0y;
     const int64_t s_span_x = s1x - s0x;
     const int64_t s_span_y = s1y - s0y;
+    if (is_depth_image_format(src->info.format)) {
+        const auto* di = aurora::depthfmt::info(src->info.format);
+        if (!di || dst->info.format != src->info.format ||
+            filter != VK_FILTER_NEAREST ||
+            !aurora::depthfmt::aspect_valid_for_format(
+                src->info.format, r.src_subresource.aspectMask)) {
+            *error = "depth blit requires matching depth-stencil formats, "
+                     "NEAREST filtering and a present depth/stencil aspect";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        aurora::depthfmt::DepthBlitGeometry g;
+        g.aspects = r.src_subresource.aspectMask;
+        g.volume = src->info.imageType == VK_IMAGE_TYPE_3D;
+        const int64_t src_off[3] = {
+            r.src_offsets[0].x, r.src_offsets[0].y, r.src_offsets[0].z};
+        const int64_t src_end[3] = {
+            r.src_offsets[1].x, r.src_offsets[1].y, r.src_offsets[1].z};
+        const int64_t dst_off[3] = {
+            r.dst_offsets[0].x, r.dst_offsets[0].y, r.dst_offsets[0].z};
+        const int64_t dst_end[3] = {
+            r.dst_offsets[1].x, r.dst_offsets[1].y, r.dst_offsets[1].z};
+        for (int a = 0; a < 3; ++a) {
+            g.src_off[a] = src_off[a];
+            g.src_span[a] = src_end[a] - src_off[a];
+            g.dst_off[a] = dst_off[a];
+            g.dst_span[a] = dst_end[a] - dst_off[a];
+        }
+        const uint64_t src_slice = image_mip_slice_size(src, src_mip);
+        const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
+        const uint32_t layers = r.src_subresource.layerCount;
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const uint64_t src_base = image_subresource_offset(
+                src, r.src_subresource.baseArrayLayer + layer, src_mip);
+            const uint64_t dst_base = image_subresource_offset(
+                dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+            aurora::depthfmt::blit_depth_layer(
+                *di, sp + src_base, dp + dst_base, src_pitch, dst_pitch,
+                src_slice, dst_slice, image_mip_width(src, src_mip),
+                image_mip_height(src, src_mip), image_mip_depth(src, src_mip),
+                image_mip_width(dst, dst_mip),
+                image_mip_height(dst, dst_mip), image_mip_depth(dst, dst_mip),
+                g);
+        }
+        return VK_SUCCESS;
+    }
     const int64_t dw = d_max_x - d_min_x;
     const int64_t dh = d_max_y - d_min_y;
     // Mathematical floor division (denominator is never zero for a valid
@@ -15915,19 +15993,27 @@ bool validate_image_barrier_layout_and_range(
         return false;
     }
     const bool depth_image = image_uses_depth_aspect(img);
+    // D16_UNORM transfer/sampled shadow images are legacy COLOR-aspect images
+    // but also accept the Vulkan DEPTH aspect for transfer/copy/blit/clear
+    // operations (the storage and mip layout are identical).
+    const bool d16_dual =
+        img->info.format == VK_FORMAT_D16_UNORM && !depth_image;
     const bool storage_only = is_storage_only_format(img->info.format) &&
         !is_integer_sampled_format(img->info.format);
     const bool separate_ds =
         cb && reinterpret_cast<VkDevice_T*>(cb->device)
                   ->separate_depth_stencil_layouts;
+    const bool color_layouts_ok = is_supported_color_layout(old_layout) &&
+                                  is_supported_color_layout(new_layout);
+    const bool depth_layouts_ok =
+        is_supported_depth_transfer_layout(old_layout, separate_ds) &&
+        is_supported_depth_transfer_layout(new_layout, separate_ds);
     const bool layouts_ok = storage_only
         ? (is_storage_image_layout(old_layout) &&
            is_storage_image_layout(new_layout))
-        : (depth_image
-               ? (is_supported_depth_transfer_layout(old_layout, separate_ds) &&
-                  is_supported_depth_transfer_layout(new_layout, separate_ds))
-               : (is_supported_color_layout(old_layout) &&
-                  is_supported_color_layout(new_layout)));
+        : (depth_image ? depth_layouts_ok
+                       : ((d16_dual ? (color_layouts_ok || depth_layouts_ok)
+                                    : color_layouts_ok)));
     if (!layouts_ok) {
         ICD_ERROR("%s: %s image layout transition %d -> %d is outside the "
                   "supported graphics/transfer subset",
@@ -15950,7 +16036,11 @@ bool validate_image_barrier_layout_and_range(
     const VkImageAspectFlags allowed_aspect =
         depth_image
             ? image_allowed_aspect_mask(img)
-            : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+            : (d16_dual
+                   ? (VK_IMAGE_ASPECT_DEPTH_BIT |
+                      VK_IMAGE_ASPECT_COLOR_BIT)
+                   : static_cast<VkImageAspectFlags>(
+                         VK_IMAGE_ASPECT_COLOR_BIT));
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
     if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
@@ -15977,6 +16067,20 @@ bool validate_image_barrier_layout_and_range(
                   static_cast<int>(new_layout),
                   static_cast<unsigned>(r.aspectMask));
         return false;
+    }
+    if (d16_dual && r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) {
+        if ((r.aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) != 0 ||
+            !depth_layout_valid_for_aspects(old_layout, r.aspectMask,
+                                            separate_ds) ||
+            !depth_layout_valid_for_aspects(new_layout, r.aspectMask,
+                                            separate_ds)) {
+            ICD_ERROR("%s: %s D16_UNORM depth layouts %d -> %d are not valid "
+                      "for aspect mask 0x%x",
+                      api, which, static_cast<int>(old_layout),
+                      static_cast<int>(new_layout),
+                      static_cast<unsigned>(r.aspectMask));
+            return false;
+        }
     }
     return true;
 }
@@ -19462,6 +19566,20 @@ static VkResult query_image_format_properties_impl(
         *pImageFormatProperties = out;
         return VK_SUCCESS;
     }
+    const bool depth_format = is_depth_image_format(format);
+    const bool d16_shadow_role =
+        format == VK_FORMAT_D16_UNORM &&
+        !format_uses_depth_aspect(format, usage);
+    auto volume_mip_levels = [&]() -> uint32_t {
+        // D32 (and other depth formats) stay single-mip; only the legacy
+        // D16_UNORM shadow-sampled scalar volume keeps its packed mip ladder.
+        const bool bounded = is_integer_sampled_format(format) ||
+                             (depth_format && !d16_shadow_role);
+        return bounded
+                   ? 1u
+                   : max_mip_levels_for(4096, 4096,
+                                        aurora::abi::TEXTURE_MAX_DEPTH);
+    };
     if (volume_query) {
         const VkImageUsageFlags volume_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -19476,20 +19594,14 @@ static VkResult query_image_format_properties_impl(
         }
         out.maxExtent = {
             4096, 4096, static_cast<uint32_t>(aurora::abi::TEXTURE_MAX_DEPTH)};
-        out.maxMipLevels =
-            is_integer_sampled_format(format)
-                ? 1u
-                : max_mip_levels_for(4096, 4096,
-                                     aurora::abi::TEXTURE_MAX_DEPTH);
+        out.maxMipLevels = volume_mip_levels();
         out.maxArrayLayers = 1;
         out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out.maxResourceSize = kMaxImageResourceSize;
         *pImageFormatProperties = out;
         return VK_SUCCESS;
     }
-    const bool d16_depth_query =
-        format == VK_FORMAT_D16_UNORM &&
-        (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) != 0;
+    const bool d16_depth_query = depth_format && !d16_shadow_role;
     // R8/R8G8 colour-attachment images are bounded 2D single-mip/layer 1x.
     // R8_UNORM without COLOR_ATTACHMENT keeps its legacy shadow-sampled
     // mip/layer/cube/volume contract.
@@ -19532,16 +19644,34 @@ static VkResult query_image_format_properties_impl(
         usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ||
         usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     // Fixed-pattern 4x/8x attachments are advertised for optimal tiling only;
-    // linear tiling reports 1x; D16 depth and RGBA32F are 1x only.
-    out.sampleCounts =
-        (d16_depth_query || tiling != VK_IMAGE_TILING_OPTIMAL ||
-         is_rgba32f_image_format(format) ||
-         is_narrow_color_attachment_format(format))
-            ? VK_SAMPLE_COUNT_1_BIT
-            : (attachment_only
-                   ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
-                      VK_SAMPLE_COUNT_8_BIT)
-                   : VK_SAMPLE_COUNT_1_BIT);
+    // linear tiling reports 1x.  Depth/stencil MSAA is implemented for the
+    // D32_SFLOAT / D24_UNORM_S8_UINT / D32_SFLOAT_S8_UINT depth-attachment
+    // pair only; D16_UNORM, X8_D24_UNORM_PACK32 and S8_UINT are 1x-only, as
+    // are RGBA32F and narrow colour attachments.
+    const auto* depth_info = aurora::depthfmt::info(format);
+    const bool depth_msaa_format =
+        depth_info && depth_info->supports_msaa;
+    const bool depth_optimal_msaa =
+        depth_format && depth_msaa_format &&
+        tiling == VK_IMAGE_TILING_OPTIMAL &&
+        usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (depth_format) {
+        out.sampleCounts =
+            depth_optimal_msaa
+                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                   VK_SAMPLE_COUNT_8_BIT)
+                : VK_SAMPLE_COUNT_1_BIT;
+    } else {
+        out.sampleCounts =
+            (tiling != VK_IMAGE_TILING_OPTIMAL ||
+             is_rgba32f_image_format(format) ||
+             is_narrow_color_attachment_format(format))
+                ? VK_SAMPLE_COUNT_1_BIT
+                : (attachment_only
+                       ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                          VK_SAMPLE_COUNT_8_BIT)
+                       : VK_SAMPLE_COUNT_1_BIT);
+    }
     out.maxResourceSize = kMaxImageResourceSize;
     *pImageFormatProperties = out;
     return VK_SUCCESS;
@@ -20776,10 +20906,35 @@ vkGetPhysicalDeviceSparseImageFormatProperties2(
     uint32_t* pPropertyCount,
     VkSparseImageFormatProperties2* pProperties) {
     (void)physicalDevice;
-    (void)pFormatInfo;
     (void)pProperties;
     if (!pPropertyCount) return;
     *pPropertyCount = 0;
+    if (!pFormatInfo ||
+        pFormatInfo->sType !=
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2) {
+        ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: null "
+                  "pFormatInfo or bad sType");
+        return;
+    }
+    int chain_count = 0;
+    for (const VkBaseInStructure* s =
+             reinterpret_cast<const VkBaseInStructure*>(pFormatInfo->pNext);
+         s; s = s->pNext) {
+        if (++chain_count > 64) {
+            ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: "
+                      "malformed or cyclic pNext chain");
+            return;
+        }
+        ICD_ERROR("vkGetPhysicalDeviceSparseImageFormatProperties2: "
+                  "unsupported pNext structure sType %u in a device without "
+                  "sparse binding support",
+                  static_cast<unsigned>(s->sType));
+        return;
+    }
+    // Sparse binding is not advertised (sparseAddressSpaceSize = 0 and the
+    // sparseBinding feature is false), so every format/usage reports zero
+    // sparse image format properties consistently with the sparse memory
+    // requirement queries.
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -35004,7 +35159,8 @@ bool image_copy_aspect_valid(const VkImage_T* image, VkImageAspectFlags aspect) 
     if (is_depth_image_format(image->info.format)) {
         if (image->info.format == VK_FORMAT_D16_UNORM &&
             !image_uses_depth_aspect(image))
-            return aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+            return aspect == VK_IMAGE_ASPECT_COLOR_BIT ||
+                   aspect == VK_IMAGE_ASPECT_DEPTH_BIT;
         const VkImageAspectFlags allowed = image_allowed_aspect_mask(image);
         return (aspect & ~allowed) == 0;
     }
@@ -35045,6 +35201,7 @@ bool depth_copy_aspect_layout(VkFormat fmt, VkImageAspectFlags aspect,
 struct ImageRectSpan {
     uint32_t mip = 0;
     uint32_t plane = 0;
+    VkImageAspectFlags aspect_mask = VK_IMAGE_ASPECT_COLOR_BIT;
     uint32_t layer0 = 0;
     uint32_t layer1 = 0;
     int64_t z0 = 0;
@@ -35057,6 +35214,7 @@ struct ImageRectSpan {
 
 bool spans_overlap(const ImageRectSpan& a, const ImageRectSpan& b) {
     return a.mip == b.mip && a.plane == b.plane &&
+           (a.aspect_mask & b.aspect_mask) != 0 &&
            a.layer0 < b.layer1 && b.layer0 < a.layer1 &&
            a.z0 < b.z1 && b.z0 < a.z1 && a.x0 < b.x1 && b.x0 < a.x1 &&
            a.y0 < b.y1 && b.y0 < a.y1;
@@ -35167,6 +35325,7 @@ bool image_copy_side_valid(const VkImage_T* image,
         }
     }
     span->mip = mip;
+    span->aspect_mask = sub.aspectMask;
     if (volume) {
         span->layer0 = 0;
         span->layer1 = 1;
@@ -35581,6 +35740,7 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
         BufferImageSpan sp;
         sp.image.mip = mip;
         sp.image.plane = copy_plane;
+        sp.image.aspect_mask = r.imageSubresource.aspectMask;
         if (volume) {
             sp.image.layer0 = 0;
             sp.image.layer1 = 1;
@@ -35641,6 +35801,12 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
 bool image_copy_formats_compatible(const VkImage_T* src,
                                    const VkImage_T* dst) {
     if (src->info.format == dst->info.format) return true;
+    // Depth/stencil formats are compatible only with themselves; never copy a
+    // depth/stencil format through a same-size colour format or across
+    // distinct depth/stencil formats.
+    if (is_depth_image_format(src->info.format) ||
+        is_depth_image_format(dst->info.format))
+        return false;
     if (is_compressed_image_format(src->info.format) ||
         is_compressed_image_format(dst->info.format))
         return false;
@@ -35814,6 +35980,14 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                                    r.extent, what, i, "destination", &ds)) {
             return false;
         }
+        if (is_depth_image_format(src->info.format) &&
+            r.src_subresource.aspectMask != r.dst_subresource.aspectMask) {
+            ICD_ERROR("%s: region %u depth/stencil source aspect 0x%x differs "
+                      "from destination aspect 0x%x", what, i,
+                      static_cast<unsigned>(r.src_subresource.aspectMask),
+                      static_cast<unsigned>(r.dst_subresource.aspectMask));
+            return false;
+        }
         for (uint32_t j = 0; j < dst_spans.size(); ++j) {
             if (spans_overlap(ds, dst_spans[j])) {
                 ICD_ERROR("%s: destination region %u overlaps region %u",
@@ -35901,38 +36075,68 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "TRANSFER_DST usage", what);
         return false;
     }
-    const bool bgra_rgba_alias =
-        (src->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
-         dst->info.format == VK_FORMAT_B8G8R8A8_UNORM) ||
-        (src->info.format == VK_FORMAT_B8G8R8A8_UNORM &&
-         dst->info.format == VK_FORMAT_R8G8B8A8_UNORM);
-    if (src->info.format != dst->info.format && !bgra_rgba_alias) {
-        ICD_ERROR("%s: source format %d and destination format %d differ; "
-                  "only identical formats and the RGBA8/BGRA8 UNORM alias "
-                  "are supported", what,
-                  static_cast<int>(src->info.format),
-                  static_cast<int>(dst->info.format));
-        return false;
-    }
-    if (!blit_format_supported(src->info.format, filter) ||
-        !blit_format_supported(dst->info.format, filter)) {
-        ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
-                  "1D/2D blit: uncompressed RGBA8/BGRA8 UNORM, RGBA8 sRGB/"
-                  "UINT/SINT images; NEAREST for all and LINEAR only for "
-                  "RGBA8/BGRA8_UNORM; sRGB linear and other formats rejected)",
-                  what, static_cast<int>(src->info.format),
-                  static_cast<int>(filter));
-        return false;
-    }
-    const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
-    const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
-    if (blit_1d != dst_1d ||
-        (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
-                      dst->info.imageType != VK_IMAGE_TYPE_2D))) {
-        ICD_ERROR("%s: bounded blits support matching 1D/1D_ARRAY images "
-                  "(height-1 regions) or 2D images (including array layers); "
-                  "1D/2D mixing and 3D blits are rejected", what);
-        return false;
+    const bool src_depth = is_depth_image_format(src->info.format);
+    const bool dst_depth = is_depth_image_format(dst->info.format);
+    const bool depth_blit = src_depth || dst_depth;
+    if (depth_blit) {
+        const auto* di = aurora::depthfmt::info(src->info.format);
+        if (!src_depth || !dst_depth || !di || !di->supports_blit ||
+            src->info.format != dst->info.format) {
+            ICD_ERROR("%s: depth/stencil blit requires matching D16_UNORM or "
+                      "D32_SFLOAT source/destination formats (depth/stencil "
+                      "formats cannot mix with colour formats; combined/X8/S8 "
+                      "blits are not supported)",
+                      what);
+            return false;
+        }
+        if (filter != VK_FILTER_NEAREST) {
+            ICD_ERROR("%s: depth/stencil blits require VK_FILTER_NEAREST "
+                      "(got filter %d)", what, static_cast<int>(filter));
+            return false;
+        }
+        if (src->info.imageType != dst->info.imageType ||
+            (src->info.imageType != VK_IMAGE_TYPE_1D &&
+             src->info.imageType != VK_IMAGE_TYPE_2D &&
+             src->info.imageType != VK_IMAGE_TYPE_3D)) {
+            ICD_ERROR("%s: depth blit requires matching 1D/2D/3D image types",
+                      what);
+            return false;
+        }
+    } else {
+        const bool bgra_rgba_alias =
+            (src->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
+             dst->info.format == VK_FORMAT_B8G8R8A8_UNORM) ||
+            (src->info.format == VK_FORMAT_B8G8R8A8_UNORM &&
+             dst->info.format == VK_FORMAT_R8G8B8A8_UNORM);
+        if (src->info.format != dst->info.format && !bgra_rgba_alias) {
+            ICD_ERROR("%s: source format %d and destination format %d differ; "
+                      "only identical formats and the RGBA8/BGRA8 UNORM alias "
+                      "are supported", what,
+                      static_cast<int>(src->info.format),
+                      static_cast<int>(dst->info.format));
+            return false;
+        }
+        if (!blit_format_supported(src->info.format, filter) ||
+            !blit_format_supported(dst->info.format, filter)) {
+            ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
+                      "1D/2D blit: uncompressed RGBA8/BGRA8 UNORM, RGBA8 sRGB/"
+                      "UINT/SINT images; NEAREST for all and LINEAR only for "
+                      "RGBA8/BGRA8_UNORM; sRGB linear and other formats "
+                      "rejected)",
+                      what, static_cast<int>(src->info.format),
+                      static_cast<int>(filter));
+            return false;
+        }
+        const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
+        const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
+        if (blit_1d != dst_1d ||
+            (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
+                          dst->info.imageType != VK_IMAGE_TYPE_2D))) {
+            ICD_ERROR("%s: bounded colour blits support matching 1D/1D_ARRAY "
+                      "images (height-1 regions) or 2D images (including array "
+                      "layers); 1D/2D mixing and 3D blits are rejected", what);
+            return false;
+        }
     }
     if (regions.empty()) {
         ICD_ERROR("%s: null or empty region list", what);
@@ -35946,7 +36150,12 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
         const uint32_t mips =
             image->info.mipLevels ? image->info.mipLevels : 1;
         const uint32_t layers = image_array_layers(image);
-        if (!image_copy_aspect_valid(image, sub.aspectMask)) {
+        const bool depth_aspect_ok =
+            depth_blit
+                ? aurora::depthfmt::aspect_valid_for_format(
+                      image->info.format, sub.aspectMask)
+                : image_copy_aspect_valid(image, sub.aspectMask);
+        if (!depth_aspect_ok) {
             ICD_ERROR("%s: region %u %s aspect 0x%x is not valid for format "
                       "%d", what, index, side,
                       static_cast<unsigned>(sub.aspectMask),
@@ -35965,10 +36174,15 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                       sub.layerCount, layers);
             return false;
         }
+        const bool depth_volume =
+            depth_blit && image->info.imageType == VK_IMAGE_TYPE_3D;
         if (offsets[0].x < 0 || offsets[0].y < 0 || offsets[1].x < 0 ||
-            offsets[1].y < 0 || offsets[0].z != 0 || offsets[1].z != 1) {
+            offsets[1].y < 0 ||
+            (depth_volume ? (offsets[0].z < 0 || offsets[1].z < 0)
+                          : (offsets[0].z != 0 || offsets[1].z != 1))) {
             ICD_ERROR("%s: region %u %s offsets must have non-negative x/y "
-                      "and z=(0,1)", what, index, side);
+                      "and %s", what, index, side,
+                      depth_volume ? "non-negative z" : "z=(0,1)");
             return false;
         }
         if (image->info.imageType == VK_IMAGE_TYPE_1D &&
@@ -36000,11 +36214,34 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                       image_mip_height(image, sub.mipLevel));
             return false;
         }
+        int32_t z0 = 0, z1 = 1;
+        if (depth_volume) {
+            if (sub.baseArrayLayer != 0 || sub.layerCount != 1) {
+                ICD_ERROR("%s: region %u %s 3D blits require baseArrayLayer=0 "
+                          "and layerCount=1", what, index, side);
+                return false;
+            }
+            z0 = std::min(offsets[0].z, offsets[1].z);
+            z1 = std::max(offsets[0].z, offsets[1].z);
+            if (z1 <= z0) {
+                ICD_ERROR("%s: region %u %s blit rectangle has a zero z span",
+                          what, index, side);
+                return false;
+            }
+            if (static_cast<uint64_t>(z1) >
+                image_mip_depth(image, sub.mipLevel)) {
+                ICD_ERROR("%s: region %u %s blit z range %d..%d is outside "
+                          "mip %u depth %u", what, index, side, z0, z1,
+                          sub.mipLevel, image_mip_depth(image, sub.mipLevel));
+                return false;
+            }
+        }
         span->mip = sub.mipLevel;
+        span->aspect_mask = sub.aspectMask;
         span->layer0 = sub.baseArrayLayer;
         span->layer1 = sub.baseArrayLayer + sub.layerCount;
-        span->z0 = 0;
-        span->z1 = 1;
+        span->z0 = z0;
+        span->z1 = z1;
         span->x0 = x0;
         span->y0 = y0;
         span->x1 = x1;
@@ -36018,6 +36255,14 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                       "destination layerCount %u", what, i,
                       r.src_subresource.layerCount,
                       r.dst_subresource.layerCount);
+            return false;
+        }
+        if (depth_blit &&
+            r.src_subresource.aspectMask != r.dst_subresource.aspectMask) {
+            ICD_ERROR("%s: region %u depth/stencil source aspect 0x%x differs "
+                      "from destination aspect 0x%x", what, i,
+                      static_cast<unsigned>(r.src_subresource.aspectMask),
+                      static_cast<unsigned>(r.dst_subresource.aspectMask));
             return false;
         }
         ImageRectSpan ss, ds;
@@ -38173,6 +38418,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 return;
             }
             if (da.resolveImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                da.resolveImageLayout ==
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                 !is_depth_aspect_layout(da.resolveImageLayout, separate_ds)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve layout "
                           "%d is outside the supported depth layouts",
@@ -38439,6 +38686,8 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                 return;
             }
             if (sa.resolveImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+                sa.resolveImageLayout ==
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL ||
                 !is_stencil_aspect_layout(sa.resolveImageLayout, separate_ds)) {
                 ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve layout "
                           "%d is outside the supported stencil layouts",
@@ -39732,10 +39981,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
         ICD_ERROR("vkCmdClearDepthStencilImage: image is not a bound VkImage");
         return;
     }
-    if (!image_uses_depth_aspect(img)) {
+    if (!is_depth_image_format(img->info.format)) {
         ICD_ERROR("vkCmdClearDepthStencilImage: image format %d is not a "
-                  "supported depth-aspect image (D16_UNORM requires "
-                  "DEPTH_STENCIL_ATTACHMENT usage; D32/D24S8/D32S8 supported)",
+                  "depth/stencil format",
                   static_cast<int>(img->info.format));
         return;
     }
@@ -39747,12 +39995,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
         reinterpret_cast<VkDevice_T*>(commandBuffer->device)
             ->separate_depth_stencil_layouts;
     if (!is_supported_depth_transfer_layout(imageLayout, separate_ds) ||
-        imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        imageLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
         ICD_ERROR("vkCmdClearDepthStencilImage: layout %d is not usable for "
                   "clears", static_cast<int>(imageLayout));
         return;
     }
-    const VkImageAspectFlags allowed_aspects = image_allowed_aspect_mask(img);
+    const VkImageAspectFlags allowed_aspects =
+        image_allowed_aspect_mask(img) &
+        (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+    if (allowed_aspects == 0) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: image format %d exposes no "
+                  "clearable depth/stencil aspect",
+                  static_cast<int>(img->info.format));
+        return;
+    }
     const uint32_t img_layers = image_array_layers(img);
     for (uint32_t i = 0; i < rangeCount; ++i) {
         const VkImageSubresourceRange& r = pRanges[i];

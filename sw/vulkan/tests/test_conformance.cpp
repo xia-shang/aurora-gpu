@@ -1442,9 +1442,14 @@ bool test_format_matrix(Ctx& ctx) {
     expect(VK_FORMAT_R8G8_UNORM, kColorAttach | kTransfer,
            "R8G8_UNORM colour-attachment feature matrix");
     expect(VK_FORMAT_D16_UNORM,
-           kTransfer | kSampled | kLinear | kDepthAttach,
+           kTransfer | kSampled | kLinear | kDepthAttach |
+               VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+               VK_FORMAT_FEATURE_BLIT_DST_BIT,
            "D16_UNORM shadow+depth feature matrix");
-    expect(VK_FORMAT_D32_SFLOAT, kTransfer | kSampled | kLinear | kDepthAttach,
+    expect(VK_FORMAT_D32_SFLOAT,
+           kTransfer | kSampled | kLinear | kDepthAttach |
+               VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+               VK_FORMAT_FEATURE_BLIT_DST_BIT,
            "D32_SFLOAT shadow+depth feature matrix");
     for (VkFormat f : {VK_FORMAT_D24_UNORM_S8_UINT,
                        VK_FORMAT_D32_SFLOAT_S8_UINT})

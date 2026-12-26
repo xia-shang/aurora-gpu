@@ -2258,6 +2258,12 @@ add_test(NAME formats_layout_compiler
           "${DEMO_SPV_DIR}"
           "${CMAKE_CURRENT_BINARY_DIR}/formats_layout_compiler")
 
+add_executable(test_depth_formats tests/test_depth_formats.cpp)
+target_include_directories(test_depth_formats PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_depth_formats PRIVATE vulkan_aurora)
+add_test(NAME depth_formats_host COMMAND test_depth_formats)
+
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE
   "${VULKAN_INCLUDE_DIR}")
