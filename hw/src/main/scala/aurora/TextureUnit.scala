@@ -2267,9 +2267,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // volumes; BC6H/BC7 IDs 92..95 are loudly rejected.
         (astcHdr && !(astcFmt && !format(0))) ||
         (astcHdr && flags(0)) ||
+        // Single-mip nearest ASTC HDR RGBA16F accepts TEX.GRAD as an
+        // identity to TEX (matching the emulator/RefBackend implicit-LOD
+        // lowering); multi-mip/TXL/linear/aniso remain rejected.
         (astcHdrF16 && (astcHdr || flags(0) || flags(1) || flags(6) ||
           flags(7) || flags(27) || filter === 1.U || mips > 1.U ||
-          reqReg.txl || reqReg.grad || anisoCode =/= 0.U ||
+          reqReg.txl || anisoCode =/= 0.U ||
           Mux(volume, !astcHdrF16Vol || format < 78.U || format > 91.U,
             astcHdrF16Vol || (format < 64.U || format > 77.U)))) ||
         (compressed && blockAlign) ||
