@@ -1121,6 +1121,7 @@ void run_glsl_ops_rtl(aurora::AuroraBackend* backend,
         {"glsl_rtl_ops.spv", 12288, 1024, 2048, 2048, 2048 + 512 * 16},
         {"glsl_vec_index.spv", 4096, 0, 0, 1536, 3072},
         {"uniform_switch.spv", 16, 0, 4, 0, 0},
+        {"nonuniform_switch.spv", 128, 0, 128, 0, 0},
     };
     auto ref = aurora::make_ref_backend();
     for (const ShaderCase& c : cases) {
@@ -1159,6 +1160,8 @@ void run_glsl_ops_rtl(aurora::AuroraBackend* backend,
                         hvals[i % 6]};
                 std::memcpy(in.data() + 512 + i * 16, u, 16);
             }
+        } else if (std::string(c.name) == "nonuniform_switch.spv") {
+            // The selector is gl_LocalInvocationIndex & 3; no input bytes.
         } else if (std::string(c.name) == "glsl_vector_ops.spv") {
             for (uint32_t i = 0; i < 32; ++i) {
                 const float av[4] = {0.5f + static_cast<float>(i % 4) * 0.5f,
@@ -1736,7 +1739,8 @@ int main(int argc, char** argv) {
             uint32_t grid;
         } cases[] = {{"glsl_math_rtl.spv", 128, 1},
                      {"glsl_int.spv", 128, 1},
-                     {"switch.spv", 6 * 32 * 4, 6}};
+                     {"switch.spv", 6 * 32 * 4, 6},
+                     {"nonuniform_switch.spv", 4 * 32 * 4, 4}};
         const float math_values[16] = {-3.75f, -2.0f, -1.5f, -0.75f, -0.5f,
                                        -0.25f, 0.0f,  0.25f,  0.5f,   1.5f,
                                        2.0f,   2.75f, 3.0f,  4.5f,   7.25f,
@@ -1823,6 +1827,14 @@ int main(int argc, char** argv) {
                     std::memcpy(&x, input.data() + 4 * i, 4);
                     std::memcpy(&got, bout.data() + 4 * i, 4);
                     const int32_t expect = std::min(std::abs(x), 1000);
+                    if (got != expect) ++bad;
+                } else if (std::strcmp(c.name, "nonuniform_switch.spv") ==
+                           0) {
+                    int32_t got = 0;
+                    std::memcpy(&got, bout.data() + 4 * i, 4);
+                    const uint32_t s = (i % 32u) & 3u;
+                    const int32_t expect =
+                        s == 0 ? 10 : (s == 1 ? 30 : (s == 2 ? -20 : 99));
                     if (got != expect) ++bad;
                 } else {
                     int32_t got = 0;

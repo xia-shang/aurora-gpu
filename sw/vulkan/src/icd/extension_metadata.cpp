@@ -33,6 +33,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_external_semaphore", 1},
     {"VK_KHR_external_semaphore_fd", 1},
     {"VK_KHR_copy_commands2", 1},
+    {"VK_KHR_create_renderpass2", 1},
     {"VK_KHR_imageless_framebuffer", 1},
     {"VK_KHR_shader_subgroup_extended_types", 1},
     {"VK_KHR_draw_indirect_count", 1},

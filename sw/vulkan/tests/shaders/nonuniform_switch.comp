@@ -1,0 +1,18 @@
+#version 450
+// Non-uniform OpSwitch selector: gl_LocalInvocationIndex varies per lane, so
+// the four switch arms execute as divergent per-lane branches.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer B { int v[]; } b;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int s = int(gl_LocalInvocationIndex & 3u);
+    int r;
+    switch (s) {
+        case 0: r = 10; break;
+        case 1: r = 30; break;
+        case 2: r = -20; break;
+        default: r = 99; break;
+    }
+    b.v[i] = r;
+}

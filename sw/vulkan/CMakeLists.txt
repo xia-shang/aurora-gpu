@@ -258,7 +258,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int glsl_ops glsl_vector_ops glsl_vec_index glsl_rtl_ops uniform_switch switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
+foreach(shader glsl_math glsl_math_rtl glsl_int glsl_ops glsl_vector_ops glsl_vec_index glsl_rtl_ops uniform_switch switch nonuniform_switch atomic atomic64 atomic64_breadth int64_alu int64_wide int64_mem int64_shared vec128_mem int64_ops int64_vec)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1674,7 +1674,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
   shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
   shader_glsl_rtl_ops shader_uniform_switch
-  shader_switch shader_atomic shader_atomic64 shader_atomic64_breadth
+  shader_switch shader_nonuniform_switch shader_atomic shader_atomic64
+  shader_atomic64_breadth
   shader_int64_alu shader_int64_wide shader_int64_mem shader_int64_shared
   shader_vec128_mem
   shader_int64_ops shader_int64_vec shader_int64_push_vert
@@ -1879,7 +1880,8 @@ endforeach()
 
 # Core Vulkan 1.1 multiview shaders (gl_ViewIndex vertex/fragment, gl_Layer
 # fragment input, and an unsupported pre-rasterization Layer output negative).
-foreach(shader multiview.vert multiview.frag multiview_layer.vert)
+foreach(shader multiview.vert multiview.frag multiview_input.frag
+               multiview_msaa.vert multiview_msaa.frag multiview_layer.vert)
   get_filename_component(shader_ext "${shader}" EXT)
   string(SUBSTRING "${shader_ext}" 1 -1 shader_stage_ext)
   string(REPLACE "." "_" shader_target "${shader}")
@@ -1901,7 +1903,8 @@ target_link_libraries(test_multiview PRIVATE vulkan_aurora)
 target_compile_definitions(test_multiview PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_multiview shader_multiview_vert shader_multiview_frag
-                 shader_multiview_layer_vert)
+                 shader_multiview_input_frag shader_multiview_msaa_vert
+                 shader_multiview_msaa_frag shader_multiview_layer_vert)
 add_test(NAME multiview_host COMMAND test_multiview)
 
 add_executable(test_viewport_index tests/test_viewport_index.cpp)
@@ -3201,7 +3204,8 @@ add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
   shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
   shader_glsl_rtl_ops shader_uniform_switch
-  shader_glsl_math_rtl shader_switch shader_atomic shader_atomic64
+  shader_glsl_math_rtl shader_switch shader_nonuniform_switch
+  shader_atomic shader_atomic64
   shader_atomic64_breadth shader_int64_alu shader_int64_wide shader_int64_mem
   shader_int64_shared shader_vec128_mem
   shader_int64_ops shader_int64_vec shader_int64_push_vert shader_int64_push_frag

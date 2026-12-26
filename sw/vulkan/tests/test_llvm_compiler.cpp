@@ -915,6 +915,37 @@ static bool run_three_buffer_kernel(const aurora::CompileResult& cr,
     return mem.read(c, out->data(), out->size(), &err);
 }
 
+void test_nonuniform_switch() {
+    aurora::LlvmCompileResult ns =
+        llvm_compile(shader("nonuniform_switch.spv"));
+    CHECK(ns.result.ok,
+          ("nonuniform_switch: " + ns.result.error).c_str());
+    if (!ns.result.ok) return;
+    std::string err;
+    CHECK(check_region_structure(ns.result.code, &err),
+          ("nonuniform switch region structure: " + err).c_str());
+    const uint32_t lanes = 128;
+    std::vector<uint8_t> in(lanes * 4, 0), out;
+    uint64_t insns = 0;
+    CHECK(run_buffer_kernel(ns.result, in, &out, &insns, lanes / 32),
+          "non-uniform switch dispatch");
+    int bad = 0;
+    for (uint32_t i = 0; i < lanes; ++i) {
+        const uint32_t s = (i % 32u) & 3u;
+        const int32_t expect =
+            s == 0 ? 10 : (s == 1 ? 30 : (s == 2 ? -20 : 99));
+        int32_t got = 0;
+        std::memcpy(&got, out.data() + 4 * i, 4);
+        if (got != expect) ++bad;
+    }
+    CHECK(bad == 0,
+          ("non-uniform switch mismatches: " + std::to_string(bad)).c_str());
+    std::printf("  nonuniform_switch/LLVM: %zu AISA words, %llu warp "
+                "instructions, 128/128 lanes ok\n",
+                ns.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
 void test_matrices() {
     aurora::LlvmCompileResult lr = llvm_compile(shader("matrix_ops.spv"));
     maybe_dump("matrix_ops.before.ll", lr.spirv_ir);
@@ -8593,6 +8624,7 @@ int main() {
     test_shared_memory();
     test_glsl_std450();
     test_switch();
+    test_nonuniform_switch();
     test_matrices();
     test_helper_functions();
     test_spec_constants();

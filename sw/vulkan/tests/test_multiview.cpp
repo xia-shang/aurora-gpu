@@ -3,9 +3,11 @@
 // Covers render-pass/legacy/RP2 viewMask, dynamic-rendering viewMask,
 // broadcast to 2D-array colour/depth attachments, gl_ViewIndex in vertex and
 // fragment stages, the fragment gl_Layer input, per-view load/CLEAR,
-// multi-subpass view masks, feature/property reporting, and loud rejection of
-// unsupported geometry/tessellation multiview, Layer outputs, invalid masks,
-// too-small array views and multi-view MSAA arrays.
+// multi-subpass view masks, multi-view input attachments, 4x RGBA32F
+// multiview MSAA with render-pass and explicit array resolves, feature/property
+// reporting, view offsets/correlation masks, maxMultiviewInstanceIndex, and
+// loud rejection of unsupported geometry/tessellation multiview, Layer
+// outputs, invalid masks, too-small array views and 8x RGBA32F MSAA.
 #include <vulkan/vulkan.h>
 
 #include <cmath>
@@ -137,8 +139,28 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;
     VkFormat format = VK_FORMAT_UNDEFINED;
     uint32_t layers = 1;
+    uint32_t samples = 1;
+    uint32_t bpp = 4;
     size_t layer_bytes = 0;
 };
+
+uint32_t sample_count_bits(VkSampleCountFlagBits s) {
+    switch (s) {
+        case VK_SAMPLE_COUNT_4_BIT: return 4;
+        case VK_SAMPLE_COUNT_8_BIT: return 8;
+        default: return 1;
+    }
+}
+
+uint32_t format_bpp(VkFormat f) {
+    switch (f) {
+        case VK_FORMAT_R8_UNORM: return 1;
+        case VK_FORMAT_R8G8_UNORM: return 2;
+        case VK_FORMAT_R16G16B16A16_UNORM: return 8;
+        case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
+        default: return 4;
+    }
+}
 
 
 bool make_array_image(Ctx& ctx, Image* out, VkFormat format,
@@ -182,7 +204,10 @@ bool make_array_image(Ctx& ctx, Image* out, VkFormat format,
         return false;
     out->format = format;
     out->layers = layers;
-    out->layer_bytes = kLayerBytes;
+    out->samples = sample_count_bits(samples);
+    out->bpp = format_bpp(format);
+    out->layer_bytes =
+        static_cast<size_t>(kW) * kH * out->bpp * out->samples;
     return true;
 }
 
@@ -287,7 +312,10 @@ bool make_layout(Ctx& ctx, VkPipelineLayout* out) {
 
 bool make_pipeline(Ctx& ctx, VkPipelineLayout layout, VkShaderModule vs,
                    VkShaderModule fs, VkRenderPass rp, uint32_t subpass,
-                   uint32_t view_mask, VkPipeline* out) {
+                   uint32_t view_mask, VkPipeline* out,
+                   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                   VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM,
+                   bool depth_test = true) {
     VkPipelineShaderStageCreateInfo stages[2]{};
     stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
@@ -319,11 +347,11 @@ bool make_pipeline(Ctx& ctx, VkPipelineLayout layout, VkShaderModule vs,
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = samples;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
-    ds.depthTestEnable = VK_TRUE;
-    ds.depthWriteEnable = VK_TRUE;
+    ds.depthTestEnable = depth_test ? VK_TRUE : VK_FALSE;
+    ds.depthWriteEnable = depth_test ? VK_TRUE : VK_FALSE;
     ds.depthCompareOp = VK_COMPARE_OP_LESS;
     VkPipelineColorBlendAttachmentState cba{};
     cba.colorWriteMask = 0xF;
@@ -334,10 +362,10 @@ bool make_pipeline(Ctx& ctx, VkPipelineLayout layout, VkShaderModule vs,
     VkPipelineRenderingCreateInfo ri{};
     ri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
     ri.viewMask = view_mask;
-    VkFormat color_format = VK_FORMAT_R8G8B8A8_UNORM;
     ri.colorAttachmentCount = 1;
     ri.pColorAttachmentFormats = &color_format;
-    ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    ri.depthAttachmentFormat =
+        depth_test ? VK_FORMAT_D32_SFLOAT : VK_FORMAT_UNDEFINED;
     VkGraphicsPipelineCreateInfo gp{};
     gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     gp.pNext = rp == VK_NULL_HANDLE ? &ri : nullptr;
@@ -774,6 +802,593 @@ bool run_clear_case(Ctx& ctx, const Image& color, uint32_t mask = 0xF) {
     return dump_file("AURORA_VK_MULTIVIEW_OUT", "clear.bin", data);
 }
 
+bool create_msaa_multiview_renderpass(Ctx& ctx, VkFormat color_format,
+                                      VkFormat depth_format, uint32_t view_mask,
+                                      bool with_resolve, VkRenderPass* out) {
+    VkAttachmentDescription2 att[3]{};
+    att[0].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+    att[0].format = color_format;
+    att[0].samples = VK_SAMPLE_COUNT_4_BIT;
+    att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att[0].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    att[1].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+    att[1].format = depth_format;
+    att[1].samples = VK_SAMPLE_COUNT_4_BIT;
+    att[1].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[1].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    uint32_t count = 2;
+    if (with_resolve) {
+        att[2].sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        att[2].format = color_format;
+        att[2].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[2].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[2].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[2].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[2].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[2].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[2].finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        count = 3;
+    }
+    VkAttachmentReference2 cref{};
+    cref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    cref.attachment = 0;
+    cref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    cref.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkAttachmentReference2 dref{};
+    dref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    dref.attachment = 1;
+    dref.layout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    dref.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    VkAttachmentReference2 rref{};
+    rref.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+    rref.attachment = 2;
+    rref.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    rref.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    VkSubpassDescription2 sub{};
+    sub.sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.viewMask = view_mask;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &cref;
+    sub.pDepthStencilAttachment = &dref;
+    if (with_resolve) sub.pResolveAttachments = &rref;
+    VkRenderPassCreateInfo2 rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+    rpi.attachmentCount = count;
+    rpi.pAttachments = att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    return vkCreateRenderPass2(ctx.device, &rpi, nullptr, out) == VK_SUCCESS;
+}
+
+bool create_input_renderpass(Ctx& ctx, VkFormat color_format,
+                             VkFormat input_format, uint32_t view_mask,
+                             VkAttachmentLoadOp input_load,
+                             VkImageLayout input_ref_layout,
+                             VkSampleCountFlagBits input_samples,
+                             VkRenderPass* out) {
+    VkAttachmentDescription att[2]{};
+    att[0].format = color_format;
+    att[0].samples = VK_SAMPLE_COUNT_1_BIT;
+    att[0].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[0].initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att[1].format = input_format;
+    att[1].samples = input_samples;
+    att[1].loadOp = input_load;
+    att[1].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[1].initialLayout = VK_IMAGE_LAYOUT_GENERAL;
+    att[1].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    VkAttachmentReference cref{0,
+                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference iref{1, input_ref_layout};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.inputAttachmentCount = 1;
+    sub.pInputAttachments = &iref;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &cref;
+    VkRenderPassMultiviewCreateInfo mv{};
+    mv.sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO;
+    mv.subpassCount = 1;
+    mv.pViewMasks = &view_mask;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.pNext = &mv;
+    rpi.attachmentCount = 2;
+    rpi.pAttachments = att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    return vkCreateRenderPass(ctx.device, &rpi, nullptr, out) == VK_SUCCESS;
+}
+
+bool create_dependency_renderpass(Ctx& ctx, bool rp2, uint32_t view_mask,
+                                  VkDependencyFlags flags, int32_t view_offset,
+                                  bool self_dep, bool external_dep,
+                                  VkRenderPass* out) {
+    const uint32_t subpass_count = (self_dep || external_dep) ? 1u : 2u;
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    VkAttachmentReference cref{0,
+                               VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    const int32_t src_sub =
+        external_dep ? VK_SUBPASS_EXTERNAL : 0;
+    const int32_t dst_sub = (self_dep || external_dep) ? 0 : 1;
+    if (rp2) {
+        VkAttachmentDescription2 att2{};
+        att2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_DESCRIPTION_2;
+        att2.format = att.format;
+        att2.samples = att.samples;
+        att2.loadOp = att.loadOp;
+        att2.storeOp = att.storeOp;
+        att2.stencilLoadOp = att.stencilLoadOp;
+        att2.stencilStoreOp = att.stencilStoreOp;
+        att2.initialLayout = att.initialLayout;
+        att2.finalLayout = att.finalLayout;
+        VkAttachmentReference2 cref2{};
+        cref2.sType = VK_STRUCTURE_TYPE_ATTACHMENT_REFERENCE_2;
+        cref2.attachment = 0;
+        cref2.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        cref2.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        VkSubpassDescription2 subs[2]{};
+        for (uint32_t i = 0; i < subpass_count; ++i) {
+            subs[i].sType = VK_STRUCTURE_TYPE_SUBPASS_DESCRIPTION_2;
+            subs[i].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            subs[i].viewMask = view_mask;
+            subs[i].colorAttachmentCount = 1;
+            subs[i].pColorAttachments = &cref2;
+        }
+        VkSubpassDependency2 dep{};
+        dep.sType = VK_STRUCTURE_TYPE_SUBPASS_DEPENDENCY_2;
+        dep.srcSubpass = static_cast<uint32_t>(src_sub);
+        dep.dstSubpass = static_cast<uint32_t>(dst_sub);
+        dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+        dep.dependencyFlags = flags;
+        dep.viewOffset = view_offset;
+        VkRenderPassCreateInfo2 rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO_2;
+        rpi.attachmentCount = 1;
+        rpi.pAttachments = &att2;
+        rpi.subpassCount = subpass_count;
+        rpi.pSubpasses = subs;
+        rpi.dependencyCount = 1;
+        rpi.pDependencies = &dep;
+        return vkCreateRenderPass2(ctx.device, &rpi, nullptr, out) ==
+               VK_SUCCESS;
+    }
+    VkSubpassDescription subs[2]{};
+    for (uint32_t i = 0; i < subpass_count; ++i) {
+        subs[i].pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        subs[i].colorAttachmentCount = 1;
+        subs[i].pColorAttachments = &cref;
+    }
+    uint32_t masks[2] = {view_mask, view_mask};
+    VkSubpassDependency dep{};
+    dep.srcSubpass = static_cast<uint32_t>(src_sub);
+    dep.dstSubpass = static_cast<uint32_t>(dst_sub);
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    dep.dstAccessMask = VK_ACCESS_INPUT_ATTACHMENT_READ_BIT;
+    dep.dependencyFlags = flags;
+    VkRenderPassMultiviewCreateInfo mv{};
+    mv.sType = VK_STRUCTURE_TYPE_RENDER_PASS_MULTIVIEW_CREATE_INFO;
+    mv.subpassCount = subpass_count;
+    mv.pViewMasks = masks;
+    mv.dependencyCount = 1;
+    mv.pViewOffsets = &view_offset;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.pNext = &mv;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = subpass_count;
+    rpi.pSubpasses = subs;
+    rpi.dependencyCount = 1;
+    rpi.pDependencies = &dep;
+    return vkCreateRenderPass(ctx.device, &rpi, nullptr, out) == VK_SUCCESS;
+}
+
+bool check_rgba32f_layers(Ctx& ctx, const Image& img, const char* dump_name,
+                          uint32_t view_mask) {
+    std::vector<uint8_t> data;
+    if (!read_layers(ctx, img, &data)) return false;
+    for (uint32_t l = 0; l < img.layers; ++l) {
+        if ((view_mask & (1u << l)) == 0) continue;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const float expected[4] = {
+                    l * 0.25f, 0.5f, l * 0.25f, 1.0f};
+                const size_t off =
+                    l * img.layer_bytes + (y * kW + x) * 16;
+                for (int c = 0; c < 4; ++c) {
+                    float v = 0.0f;
+                    std::memcpy(&v, data.data() + off + 4 * c, 4);
+                    if (std::fabs(v - expected[c]) > 1e-5f) {
+                        std::fprintf(stderr,
+                                     "FAIL: RGBA32F resolve layer %u pixel "
+                                     "(%u,%u) ch %d = %.9g expected %.9g\n",
+                                     l, x, y, c, v, expected[c]);
+                        ++g_failures;
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return dump_file("AURORA_VK_MULTIVIEW_OUT", dump_name, data);
+}
+
+bool run_msaa_multiview_case(Ctx& ctx, VkShaderModule msaa_vs,
+                             VkShaderModule msaa_fs, bool quick) {
+    const uint32_t view_mask = quick ? 0x3u : 0xFu;
+    Image msaa{}, resolved{}, depth{};
+    if (!make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT,
+                          kLayers,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                              VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                          VK_SAMPLE_COUNT_4_BIT) ||
+        !make_array_image(ctx, &resolved, VK_FORMAT_R32G32B32A32_SFLOAT,
+                          kLayers,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                              VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !make_array_image(ctx, &depth, VK_FORMAT_D32_SFLOAT, kLayers,
+                          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                          VK_IMAGE_ASPECT_DEPTH_BIT, 0,
+                          VK_SAMPLE_COUNT_4_BIT)) {
+        std::fprintf(stderr, "FAIL: RGBA32F multiview MSAA image creation\n");
+        destroy_image(ctx, &msaa);
+        destroy_image(ctx, &resolved);
+        destroy_image(ctx, &depth);
+        return false;
+    }
+    bool ok = true;
+    PipelineBundle b;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    CHECK_BOOL(fill_image(ctx, resolved, 0x5A));
+    if (!make_layout(ctx, &b.layout) ||
+        !create_msaa_multiview_renderpass(
+            ctx, VK_FORMAT_R32G32B32A32_SFLOAT, VK_FORMAT_D32_SFLOAT,
+            view_mask, true, &rp)) {
+        std::fprintf(stderr, "FAIL: RGBA32F MSAA render pass creation\n");
+        ok = false;
+    }
+    b.rp = rp;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (ok) {
+        if (!make_pipeline(ctx, b.layout, msaa_vs, msaa_fs, rp, 0, 0,
+                           &pipe, VK_SAMPLE_COUNT_4_BIT,
+                           VK_FORMAT_R32G32B32A32_SFLOAT)) {
+            std::fprintf(stderr, "FAIL: RGBA32F MSAA pipeline creation\n");
+            ok = false;
+        } else {
+            b.pipelines.push_back(pipe);
+        }
+    }
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (ok) {
+        VkImageView views[3] = {msaa.view, depth.view, resolved.view};
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 3;
+        fbi.pAttachments = views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        if (vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) !=
+            VK_SUCCESS) {
+            std::fprintf(stderr, "FAIL: RGBA32F MSAA framebuffer creation\n");
+            ok = false;
+        }
+    }
+    if (ok) {
+        if (!begin_cb(ctx)) ok = false;
+        if (ok) {
+            VkClearValue clears[3]{};
+            clears[0].color.float32[0] = 9.0f;
+            clears[0].color.float32[1] = 9.0f;
+            clears[0].color.float32[2] = 9.0f;
+            clears[0].color.float32[3] = 9.0f;
+            clears[1].depthStencil.depth = 1.0f;
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {kW, kH}};
+            rbi.clearValueCount = 3;
+            rbi.pClearValues = clears;
+            vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(ctx.cb);
+            ok = submit(ctx);
+        }
+        if (ok) {
+            EXPECT(check_rgba32f_layers(
+                       ctx, resolved, "msaa_renderpass_resolve.bin",
+                       view_mask),
+                   "multiview 4x RGBA32F render-pass resolve layers");
+        }
+        // Explicit array resolve through the new per-layer resolve path.
+        if (ok) {
+            if (!begin_cb(ctx)) ok = false;
+            if (ok) {
+                VkImageResolve region{};
+                const uint32_t resolve_layers = quick ? 2u : kLayers;
+                region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0,
+                                         resolve_layers};
+                region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0,
+                                         resolve_layers};
+                region.extent = {kW, kH, 1};
+                vkCmdResolveImage(
+                    ctx.cb, msaa.image,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, resolved.image,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+                ok = submit(ctx);
+            }
+            if (ok) {
+                EXPECT(check_rgba32f_layers(
+                           ctx, resolved, "msaa_explicit_resolve.bin",
+                           view_mask),
+                       "multiview 4x RGBA32F explicit array resolve layers");
+            }
+        }
+    }
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_pipeline_bundle(ctx, &b);
+    destroy_image(ctx, &msaa);
+    destroy_image(ctx, &resolved);
+    destroy_image(ctx, &depth);
+    return ok;
+}
+
+bool fill_input_pattern(Ctx& ctx, Image& img) {
+    void* p = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &p));
+    uint8_t* bytes = static_cast<uint8_t*>(p);
+    for (uint32_t l = 0; l < img.layers; ++l) {
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                uint8_t* dst = bytes + l * img.layer_bytes +
+                               (y * kW + x) * 4;
+                dst[0] = static_cast<uint8_t>((l * 41 + x * 7 + y * 3 + 11) &
+                                              0xFF);
+                dst[1] = static_cast<uint8_t>(128);
+                dst[2] = static_cast<uint8_t>((60 + l * 40 + x * 2) & 0xFF);
+                dst[3] = 255;
+            }
+        }
+    }
+    vkUnmapMemory(ctx.device, img.memory);
+    return true;
+}
+
+bool run_input_attachment_case(Ctx& ctx, VkShaderModule vs,
+                               VkShaderModule input_fs, bool quick) {
+    const uint32_t view_mask = quick ? 0x3u : 0xFu;
+    Image color{}, input{};
+    if (!make_color_image(ctx, &color) || !make_color_image(ctx, &input) ||
+        !fill_image(ctx, color, 0x5A) || !fill_input_pattern(ctx, input)) {
+        std::fprintf(stderr, "FAIL: multiview input attachment image setup\n");
+        destroy_image(ctx, &color);
+        destroy_image(ctx, &input);
+        return false;
+    }
+    bool ok = true;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!create_input_renderpass(ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_R8G8B8A8_UNORM, view_mask,
+                                 VK_ATTACHMENT_LOAD_OP_LOAD,
+                                 VK_IMAGE_LAYOUT_GENERAL,
+                                 VK_SAMPLE_COUNT_1_BIT, &rp)) {
+        std::fprintf(stderr, "FAIL: multiview input attachment render pass\n");
+        ok = false;
+    }
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (ok) {
+        VkDescriptorSetLayoutBinding binding{};
+        binding.binding = 0;
+        binding.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+        binding.descriptorCount = 1;
+        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo dli{};
+        dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        dli.bindingCount = 1;
+        dli.pBindings = &binding;
+        if (vkCreateDescriptorSetLayout(ctx.device, &dli, nullptr, &dsl) !=
+            VK_SUCCESS) {
+            ok = false;
+        }
+        if (ok) {
+            VkPipelineLayoutCreateInfo pli{};
+            pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+            pli.setLayoutCount = 1;
+            pli.pSetLayouts = &dsl;
+            if (vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout) !=
+                VK_SUCCESS)
+                ok = false;
+        }
+        if (ok) {
+            VkDescriptorPoolSize ps{};
+            ps.type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            ps.descriptorCount = 1;
+            VkDescriptorPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pci.maxSets = 1;
+            pci.poolSizeCount = 1;
+            pci.pPoolSizes = &ps;
+            if (vkCreateDescriptorPool(ctx.device, &pci, nullptr, &pool) !=
+                VK_SUCCESS)
+                ok = false;
+        }
+        if (ok) {
+            VkDescriptorSetAllocateInfo ai{};
+            ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = pool;
+            ai.descriptorSetCount = 1;
+            ai.pSetLayouts = &dsl;
+            if (vkAllocateDescriptorSets(ctx.device, &ai, &set) !=
+                VK_SUCCESS)
+                ok = false;
+        }
+        if (ok) {
+            VkDescriptorImageInfo di{};
+            di.imageView = input.view;
+            di.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            VkWriteDescriptorSet w{};
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = set;
+            w.dstBinding = 0;
+            w.descriptorCount = 1;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+            w.pImageInfo = &di;
+            vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+        }
+        if (ok &&
+            !make_pipeline(ctx, layout, vs, input_fs, rp, 0, 0, &pipe,
+                           VK_SAMPLE_COUNT_1_BIT, VK_FORMAT_R8G8B8A8_UNORM,
+                           false)) {
+            std::fprintf(stderr,
+                         "FAIL: multiview input attachment pipeline\n");
+            ok = false;
+        }
+        if (ok) {
+            VkImageView views[2] = {color.view, input.view};
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 2;
+            fbi.pAttachments = views;
+            fbi.width = kW;
+            fbi.height = kH;
+            fbi.layers = 1;
+            if (vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) !=
+                VK_SUCCESS)
+                ok = false;
+        }
+    }
+    if (ok) {
+        if (!begin_cb(ctx)) ok = false;
+        if (ok) {
+            VkClearValue clears[2]{};
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {kW, kH}};
+            rbi.clearValueCount = 2;
+            rbi.pClearValues = clears;
+            vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+            vkCmdBindDescriptorSets(ctx.cb,
+                                    VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                    0, 1, &set, 0, nullptr);
+            vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+            vkCmdEndRenderPass(ctx.cb);
+            ok = submit(ctx);
+        }
+        if (ok) {
+            std::vector<uint8_t> out;
+            if (!read_layers(ctx, color, &out)) ok = false;
+            uint8_t input_bytes[4 * kLayers * kW * kH]{};
+            // Compute the expected input pattern directly.
+            for (uint32_t l = 0; l < kLayers; ++l) {
+                for (uint32_t y = 0; y < kH; ++y) {
+                    for (uint32_t x = 0; x < kW; ++x) {
+                        uint8_t* d = input_bytes +
+                                     (l * kW * kH + y * kW + x) * 4;
+                        d[0] = static_cast<uint8_t>(
+                            (l * 41 + x * 7 + y * 3 + 11) & 0xFF);
+                        d[1] = 128;
+                        d[2] = static_cast<uint8_t>(
+                            (60 + l * 40 + x * 2) & 0xFF);
+                        d[3] = 255;
+                    }
+                }
+            }
+            if (ok) {
+                for (uint32_t l = 0; l < kLayers && ok; ++l) {
+                    if ((view_mask & (1u << l)) == 0) continue;
+                    const uint8_t expected_g = static_cast<uint8_t>(
+                        std::lround(l * 0.25 * 255.0));
+                    for (uint32_t y = 0; y < kH && ok; ++y) {
+                        for (uint32_t x = 0; x < kW && ok; ++x) {
+                            const uint8_t* src = input_bytes +
+                                                 (l * kW * kH + y * kW + x) * 4;
+                            const uint8_t* p = out.data() +
+                                               l * color.layer_bytes +
+                                               (y * kW + x) * 4;
+                            if (std::abs(int(p[0]) - int(src[0])) > 1 ||
+                                std::abs(int(p[1]) - int(expected_g)) > 1 ||
+                                std::abs(int(p[2]) - int(src[2])) > 1 ||
+                                p[3] != 255) {
+                                std::fprintf(
+                                    stderr,
+                                    "FAIL: multiview input attachment "
+                                    "layer %u pixel (%u,%u) = "
+                                    "%u,%u,%u,%u expected "
+                                    "%u,%u,%u,255\n",
+                                    l, x, y, p[0], p[1], p[2], p[3],
+                                    src[0], expected_g, src[2]);
+                                ++g_failures;
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (ok)
+                EXPECT(dump_file("AURORA_VK_MULTIVIEW_OUT",
+                                 "input_attachment.bin", out),
+                       "dump multiview input attachment output");
+        }
+    }
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (dsl) vkDestroyDescriptorSetLayout(ctx.device, dsl, nullptr);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    destroy_image(ctx, &color);
+    destroy_image(ctx, &input);
+    return ok;
+}
+
 bool test_features(Ctx& ctx) {
     VkPhysicalDeviceMultiviewFeatures mv{};
     mv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTIVIEW_FEATURES;
@@ -853,17 +1468,71 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
         EXPECT(!create_renderpass(ctx, {0x1, 0x0}, false, false, false,
                                   nullptr, 0, 0, &rp),
                "mixed zero/non-zero subpass view masks rejected");
-        EXPECT(!create_renderpass(ctx, {0x3, 0x3}, false, false, false,
-                                  nullptr, 0, 1, &rp),
-               "non-zero legacy viewOffset rejected");
-        EXPECT(!create_renderpass(ctx, {0x3, 0x3}, true, false, false, nullptr,
-                                  0, 1, &rp),
-               "non-zero render-pass2 viewOffset rejected");
+        EXPECT(create_dependency_renderpass(
+                   ctx, false, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 1, false,
+                   false, &rp),
+               "valid non-zero legacy viewOffset on internal dependency");
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        rp = VK_NULL_HANDLE;
+        EXPECT(create_dependency_renderpass(
+                   ctx, true, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 1, false,
+                   false, &rp),
+               "valid non-zero render-pass2 viewOffset on internal dependency");
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        rp = VK_NULL_HANDLE;
+        EXPECT(!create_dependency_renderpass(ctx, false, 0x3, 0, 1, false,
+                                             false, &rp),
+               "legacy viewOffset without VIEW_LOCAL rejected");
+        EXPECT(!create_dependency_renderpass(ctx, true, 0x3, 0, 1, false,
+                                             false, &rp),
+               "render-pass2 viewOffset without VIEW_LOCAL rejected");
+        EXPECT(!create_dependency_renderpass(
+                   ctx, false, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 1, true,
+                   false, &rp),
+               "legacy non-zero viewOffset on self-dependency rejected");
+        EXPECT(!create_dependency_renderpass(
+                   ctx, true, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 1, true,
+                   false, &rp),
+               "render-pass2 non-zero viewOffset on self-dependency rejected");
+        EXPECT(!create_dependency_renderpass(
+                   ctx, false, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 0, false,
+                   true, &rp),
+               "legacy VIEW_LOCAL external dependency rejected");
+        EXPECT(!create_dependency_renderpass(
+                   ctx, true, 0x3, VK_DEPENDENCY_VIEW_LOCAL_BIT, 0, false,
+                   true, &rp),
+               "render-pass2 VIEW_LOCAL external dependency rejected");
         const uint32_t corr = 0x3;
         EXPECT(create_renderpass(ctx, {0x3, 0x3}, true, false, false, &corr,
                                  1, 0, &rp),
-               "valid correlated view masks accepted");
+               "valid correlated view mask accepted (RP2)");
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        rp = VK_NULL_HANDLE;
+        EXPECT(create_renderpass(ctx, {0x3}, false, false, false, &corr, 1,
+                                 0, &rp),
+               "valid correlated view mask accepted (legacy)");
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        rp = VK_NULL_HANDLE;
+        const uint32_t corr_disjoint[2] = {0x1, 0x4};
+        EXPECT(create_renderpass(ctx, {0x7}, true, false, false,
+                                 corr_disjoint, 2, 0, &rp),
+               "disjoint correlated view masks accepted (RP2)");
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        rp = VK_NULL_HANDLE;
+        const uint32_t corr_overlap[2] = {0x3, 0x2};
+        EXPECT(!create_renderpass(ctx, {0x7}, true, false, false,
+                                  corr_overlap, 2, 0, &rp),
+               "overlapping correlated view masks rejected (RP2)");
+        EXPECT(!create_renderpass(ctx, {0x7}, false, false, false,
+                                  corr_overlap, 2, 0, &rp),
+               "overlapping correlated view masks rejected (legacy)");
+        const uint32_t corr_bad[1] = {0x100};
+        EXPECT(!create_renderpass(ctx, {0x3}, true, false, false, corr_bad, 1,
+                                  0, &rp),
+               "correlated view mask beyond max rejected (RP2)");
+        EXPECT(!create_renderpass(ctx, {0x3}, false, false, false, corr_bad,
+                                  1, 0, &rp),
+               "correlated view mask beyond max rejected (legacy)");
         EXPECT(!create_renderpass(no_mv, {0x1}, false, false, false, nullptr,
                                   0, 0, &rp),
                "multiview render pass rejected without feature");
@@ -904,18 +1573,138 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
         destroy_image(ctx, &small_color);
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
     }
-    // Multisampled array images and multiview MSAA render passes fail loudly.
+    // 4x RGBA32F MSAA array images are supported; 8x RGBA32F stays rejected.
     {
         Image msaa{};
-        EXPECT(!make_array_image(ctx, &msaa, VK_FORMAT_R8G8B8A8_UNORM, 4,
+        EXPECT(!make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT, 4,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                                  VK_IMAGE_ASPECT_COLOR_BIT, 0,
-                                 VK_SAMPLE_COUNT_4_BIT),
-               "multisampled array image rejected");
+                                 VK_SAMPLE_COUNT_8_BIT),
+               "8x RGBA32F multisampled array image rejected");
         destroy_image(ctx, &msaa);
+        EXPECT(make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT, 4,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                VK_SAMPLE_COUNT_4_BIT),
+               "4x RGBA32F multisampled array image accepted");
+        destroy_image(ctx, &msaa);
+    }
+    // Explicit array resolve layer-count/mismatch/overlap validation.
+    {
+        Image msaa_arr{}, resolve_arr{};
+        EXPECT(make_array_image(ctx, &msaa_arr, VK_FORMAT_R8G8B8A8_UNORM,
+                                kLayers,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                VK_SAMPLE_COUNT_4_BIT),
+               "array resolve source image created");
+        EXPECT(make_array_image(ctx, &resolve_arr, VK_FORMAT_R8G8B8A8_UNORM,
+                                kLayers,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT),
+               "array resolve destination image created");
+        CHECK_BOOL(fill_image(ctx, msaa_arr, 0xAA));
+        CHECK_BOOL(fill_image(ctx, resolve_arr, 0x55));
+        CHECK_BOOL(begin_cb(ctx));
+        VkImageResolve bad{};
+        bad.extent = {kW, kH, 1};
+        bad.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kLayers + 1};
+        bad.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, kLayers + 1};
+        vkCmdResolveImage(ctx.cb, msaa_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          resolve_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bad);
+        bad.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 2};
+        bad.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        vkCmdResolveImage(ctx.cb, msaa_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          resolve_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bad);
+        VkImageResolve overlap[2]{};
+        for (auto& r : overlap) {
+            r.extent = {kW, kH, 1};
+            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        }
+        vkCmdResolveImage(ctx.cb, msaa_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                          resolve_arr.image,
+                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 2, overlap);
+        if (!submit(ctx)) return false;
+        std::vector<uint8_t> resolved_bytes;
+        if (!read_layers(ctx, resolve_arr, &resolved_bytes)) return false;
+        bool untouched = true;
+        for (uint8_t b : resolved_bytes)
+            if (b != 0x55) untouched = false;
+        EXPECT(untouched,
+               "invalid array resolve calls leave the destination untouched");
+        destroy_image(ctx, &msaa_arr);
+        destroy_image(ctx, &resolve_arr);
+    }
+    // Input-only attachments: spec load/layout/format and framebuffer layers.
+    {
+        VkRenderPass irp = VK_NULL_HANDLE;
+        EXPECT(!create_input_renderpass(
+                   ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_R8G8B8A8_UNORM, 0xF,
+                   VK_ATTACHMENT_LOAD_OP_CLEAR, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_SAMPLE_COUNT_1_BIT, &irp),
+               "input-only attachment loadOp CLEAR rejected");
+        EXPECT(!create_input_renderpass(
+                   ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_R8G8B8A8_UNORM, 0xF,
+                   VK_ATTACHMENT_LOAD_OP_LOAD,
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                   VK_SAMPLE_COUNT_1_BIT, &irp),
+               "input attachment COLOR_ATTACHMENT layout rejected");
+        EXPECT(!create_input_renderpass(
+                   ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_A2B10G10R10_UNORM_PACK32, 0xF,
+                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_SAMPLE_COUNT_1_BIT, &irp),
+               "input-only non-RGBA8 attachment rejected");
+        EXPECT(create_input_renderpass(
+                   ctx, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_R8G8B8A8_UNORM, 0xF,
+                   VK_ATTACHMENT_LOAD_OP_LOAD, VK_IMAGE_LAYOUT_GENERAL,
+                   VK_SAMPLE_COUNT_1_BIT, &irp),
+               "multiview input-only render pass created");
+        Image input_small{};
+        EXPECT(make_array_image(ctx, &input_small,
+                                VK_FORMAT_R8G8B8A8_UNORM, 3,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT),
+               "3-layer input attachment image created");
+        VkImageView views[2] = {color.view, input_small.view};
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = irp;
+        fbi.attachmentCount = 2;
+        fbi.pAttachments = views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        EXPECT(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) !=
+                       VK_SUCCESS &&
+                   fb == VK_NULL_HANDLE,
+               "multiview framebuffer input view with too few layers rejected");
+        destroy_image(ctx, &input_small);
+        if (irp) vkDestroyRenderPass(ctx.device, irp, nullptr);
     }
     // Dynamic rendering and dynamic pipeline viewMask fail without the
     // feature and reject invalid masks.
@@ -1006,6 +1795,46 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
         EXPECT(untouched,
                "draw with mismatched dynamic pipeline viewMask is rejected");
     }
+    // maxMultiviewInstanceIndex is enforced when recording multiview draws.
+    {
+        PipelineBundle b;
+        CHECK_BOOL(make_layout(ctx, &b.layout));
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(ctx, b.layout, vs, fs, VK_NULL_HANDLE, 0, 0x3,
+                             &p, VK_SAMPLE_COUNT_1_BIT,
+                             VK_FORMAT_R8G8B8A8_UNORM, false),
+               "dynamic viewMask 3 pipeline for instance limit created");
+        b.pipelines.push_back(p);
+        CHECK_BOOL(fill_image(ctx, color, 0x77));
+        CHECK_BOOL(begin_cb(ctx));
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = color.view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {kW, kH}};
+        ri.layerCount = 1;
+        ri.viewMask = 0x3;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        vkCmdBeginRendering(ctx.cb, &ri);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+        // 0x08000000 is maxMultiviewInstanceIndex (0x07ffffff) + 1.
+        vkCmdDraw(ctx.cb, 3, 1, 0, 0x08000000u);
+        vkCmdEndRendering(ctx.cb);
+        if (!submit(ctx)) return false;
+        destroy_pipeline_bundle(ctx, &b);
+        std::vector<uint8_t> data;
+        if (!read_layers(ctx, color, &data)) return false;
+        bool untouched = true;
+        for (uint8_t byte : data)
+            if (byte != 0x77) untouched = false;
+        EXPECT(untouched,
+               "multiview draw beyond maxMultiviewInstanceIndex rejected");
+    }
     // Pre-rasterization Layer output requires shaderOutputLayer.
     {
         VkShaderModule layer_vs = load_module(
@@ -1045,7 +1874,13 @@ int main() {
         load_module(ctx, std::string(AURORA_SPV_DIR) + "/multiview.vert.spv");
     VkShaderModule fs =
         load_module(ctx, std::string(AURORA_SPV_DIR) + "/multiview.frag.spv");
-    if (!vs || !fs) {
+    VkShaderModule input_fs = load_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/multiview_input.frag.spv");
+    VkShaderModule msaa_vs = load_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/multiview_msaa.vert.spv");
+    VkShaderModule msaa_fs = load_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/multiview_msaa.frag.spv");
+    if (!vs || !fs || !input_fs || !msaa_vs || !msaa_fs) {
         std::fprintf(stderr, "FAIL: multiview shader load\n");
         return 1;
     }
@@ -1080,6 +1915,10 @@ int main() {
         EXPECT(run_clear_case(ctx, color),
                "multiview render-pass loadOp CLEAR broadcasts all layers");
     }
+    EXPECT(run_msaa_multiview_case(ctx, msaa_vs, msaa_fs, quick),
+           "multiview 4x RGBA32F MSAA render-pass and explicit array resolve");
+    EXPECT(run_input_attachment_case(ctx, vs, input_fs, quick),
+           "multiview input attachments read per-view array layers");
 
     Ctx no_mv;
     if (!no_mv.init(false)) return 1;
@@ -1106,6 +1945,9 @@ int main() {
     destroy_image(ctx, &depth);
     if (vs) vkDestroyShaderModule(ctx.device, vs, nullptr);
     if (fs) vkDestroyShaderModule(ctx.device, fs, nullptr);
+    if (input_fs) vkDestroyShaderModule(ctx.device, input_fs, nullptr);
+    if (msaa_vs) vkDestroyShaderModule(ctx.device, msaa_vs, nullptr);
+    if (msaa_fs) vkDestroyShaderModule(ctx.device, msaa_fs, nullptr);
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD releases all objects");
     if (g_failures) {

@@ -21,8 +21,7 @@ namespace {
 // set of generated shaders whose first round still exposes another combine
 // opportunity; allow a few iterations so those reach a fixpoint.
 constexpr const char* kOptPasses =
-    "verify,always-inline,globaldce,sroa,mem2reg,instcombine<max-iterations=8>,"
-    "simplifycfg";
+    "verify,always-inline,globaldce,sroa,mem2reg,instcombine<max-iterations=8>,simplifycfg,lowerswitch";
 
 }  // namespace
 

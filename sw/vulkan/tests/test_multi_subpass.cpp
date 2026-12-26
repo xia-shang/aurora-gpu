@@ -1276,17 +1276,25 @@ bool test_validation(GfxContext& ctx) {
         rpi.pSubpasses = subs;
         expect_rp_fail(ctx, rpi, "input attachment wrong layout rejected");
     }
-    // Input attachment overlapping the same subpass colour rejected.
+    // Input attachment sharing the same subpass colour attachment index is
+    // legal (Vulkan's one-attachment-index input+colour exception) when both
+    // references use the same layout (VUID-VkSubpassDescription-layout-02519).
     {
+        VkAttachmentReference shared_c0{
+            0, VK_IMAGE_LAYOUT_GENERAL};
+        VkAttachmentReference shared_in0{
+            0, VK_IMAGE_LAYOUT_GENERAL};
         VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
-        subs[1].pColorAttachments = &c0;
+        subs[1].pColorAttachments = &shared_c0;
+        subs[1].pInputAttachments = &shared_in0;
         rpi.attachmentCount = 4;
         rpi.subpassCount = 2;
         rpi.pSubpasses = subs;
-        expect_rp_fail(ctx, rpi,
-                       "input attachment overlapping colour rejected");
+        expect_rp_ok(ctx, rpi,
+                     "input attachment sharing colour index accepted");
     }
-    // Input attachment not written by an earlier subpass rejected.
+    // Input attachment loaded from pre-initialised / external contents does
+    // not need to be written by an earlier colour subpass.
     {
         VkSubpassDescription subs[2] = {good_subs[0], good_subs[1]};
         VkAttachmentReference bad_c2 = c2;
@@ -1299,18 +1307,25 @@ bool test_validation(GfxContext& ctx) {
         rpi.attachmentCount = 4;
         rpi.subpassCount = 2;
         rpi.pSubpasses = subs;
-        expect_rp_fail(ctx, rpi,
-                       "input attachment not written earlier rejected");
+        expect_rp_ok(ctx, rpi,
+                     "input attachment not written earlier accepted");
     }
-    // Input attachment on subpass 0 (no earlier subpass) rejected.
+    // Input attachment on subpass 0 (no earlier subpass) is a legal external
+    // input read when loadOp preserves the pre-initialised contents.  Attach 0
+    // is also a colour reference of subpass 0, so both references use GENERAL.
     {
+        VkAttachmentReference sub0_c0{0, VK_IMAGE_LAYOUT_GENERAL};
+        VkAttachmentReference sub0_c2{2, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference sub0_colors[2] = {sub0_c0, sub0_c2};
+        VkAttachmentReference sub0_in{0, VK_IMAGE_LAYOUT_GENERAL};
         VkSubpassDescription subs[1] = {good_subs[0]};
+        subs[0].pColorAttachments = sub0_colors;
         subs[0].inputAttachmentCount = 1;
-        subs[0].pInputAttachments = &in0;
+        subs[0].pInputAttachments = &sub0_in;
         rpi.attachmentCount = 4;
         rpi.subpassCount = 1;
         rpi.pSubpasses = subs;
-        expect_rp_fail(ctx, rpi, "input attachment on subpass 0 rejected");
+        expect_rp_ok(ctx, rpi, "input attachment on subpass 0 accepted");
     }
     // MSAA input attachment rejected.
     {

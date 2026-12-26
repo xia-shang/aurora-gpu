@@ -1378,7 +1378,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         Mux(colorIdx === 2.U, fragColor2, fragColor3)))
   // Bytes per sample for the active colour format: 16 for RGBA32F, 8 for
   // RGBA16, 4 otherwise. MSAA stores N samples contiguously per pixel, so
-  // RGBA16/RGBA32F are N*8/N*16 bytes/pixel (RGBA32F MSAA rejects).
+  // RGBA16/RGBA32F are N*8/N*16 bytes/pixel (RGBA32F MSAA is bounded 4x).
   val curColorBpp = colorFormatBytes(curColorFormat)
   val colorPixelBytes = Mux(msaa, sampleCount.pad(32) * curColorBpp, curColorBpp)
   val pixelColorOff =
@@ -2243,6 +2243,96 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     out(15, 0)
   }
 
+  // Bounded IEEE-754 binary32 addition and power-of-two division for the
+  // 4x RGBA32F MSAA resolve average. Finite operands use 24-bit significands
+  // with four guard bits (round-to-nearest), NaNs canonicalise to 0x7fc00000
+  // and infinities propagate per IEEE-754. Division by 4/8 is exact exponent
+  // scaling (with subnormal right-shift), which covers the MSAA resolve
+  // average without a divider.
+  def fp32Add(a: UInt, b: UInt): UInt = {
+    val aSign = a(31); val bSign = b(31)
+    val aExp = a(30, 23); val bExp = b(30, 23)
+    val aFrac = a(22, 0); val bFrac = b(22, 0)
+    val aNaN = (aExp === 255.U) && (aFrac =/= 0.U)
+    val bNaN = (bExp === 255.U) && (bFrac =/= 0.U)
+    val aInf = (aExp === 255.U) && (aFrac === 0.U)
+    val bInf = (bExp === 255.U) && (bFrac === 0.U)
+    val aZero = (aExp === 0.U) && (aFrac === 0.U)
+    val bZero = (bExp === 0.U) && (bFrac === 0.U)
+    val aMant = Mux(aExp === 0.U, Cat(0.U(1.W), aFrac),
+      Cat(1.U(1.W), aFrac))
+    val bMant = Mux(bExp === 0.U, Cat(0.U(1.W), bFrac),
+      Cat(1.U(1.W), bFrac))
+    val aEff = Mux(aExp === 0.U, 1.U(8.W), aExp)
+    val bEff = Mux(bExp === 0.U, 1.U(8.W), bExp)
+    val aLtB = (aEff < bEff) || ((aEff === bEff) && (aMant < bMant))
+    val bigSign = Mux(aLtB, bSign, aSign)
+    val bigExp = Mux(aLtB, bEff, aEff)
+    val bigMant = Mux(aLtB, bMant, aMant)
+    val smallExp = Mux(aLtB, aEff, bEff)
+    val smallMant = Mux(aLtB, aMant, bMant)
+    val sameSign = aSign === bSign
+    val diff = bigExp - smallExp
+    val bigSig = Cat(bigMant, 0.U(4.W)) // 28 bits
+    val smallSig = Cat(smallMant, 0.U(4.W))
+    // Keep the dynamic shift amounts 5 bits wide (max 28) so Chisel does
+    // not infer 8-bit-shift barrel-shifter widths.
+    val shift = Mux(diff > 28.U, 28.U(5.W), diff(4, 0))
+    val stickyMask = ((1.U(29.W) << shift) - 1.U)(27, 0)
+    val sticky = (smallSig & stickyMask) =/= 0.U
+    val smallAligned = (smallSig >> shift) | Mux(sticky, 1.U(28.W),
+      0.U(28.W))
+    val bigExt = bigSig.pad(29)
+    val smallExt = smallAligned.pad(29)
+    val sumVal = Mux(sameSign, (bigExt + smallExt)(28, 0),
+      (bigExt - smallExt)(28, 0))
+    val rounded = (sumVal + 8.U(29.W))(28, 0)
+    val mRaw = rounded(28, 4) // 25-bit significand in units of 2^-23
+    val mHiRev = VecInit((0 until 25).map(i => mRaw(24 - i))).asUInt
+    val q = 24.U(6.W) - PriorityEncoder(mHiRev).pad(6)
+    val shR = Mux(q > 23.U(6.W), q - 23.U(6.W), 0.U(6.W))(4, 0)
+    val shL = Mux(q < 23.U(6.W), 23.U(6.W) - q, 0.U(6.W))(4, 0)
+    val mExt = mRaw
+    val mantNorm = Mux(q >= 23.U(6.W),
+      (mExt >> shR)(23, 0), (mExt << shL)(23, 0))
+    val expVal = bigExp.pad(10).asSInt + q.pad(10).asSInt - 23.S
+    val subShift = Mux(expVal <= 0.S,
+      (1.S - expVal).asUInt(4, 0), 0.U(5.W))
+    val subFrac = (mantNorm.pad(24) >> subShift)(22, 0)
+    val zeroSign = Mux(aZero && bZero,
+      Mux(aSign && bSign, 1.U(1.W), 0.U(1.W)), 0.U(1.W))
+    val finiteRes = Mux(sumVal === 0.U(29.W),
+      Cat(zeroSign, 0.U(31.W)),
+      Mux(expVal >= 255.S, Cat(bigSign, 255.U(8.W), 0.U(23.W)),
+        Mux(expVal <= 0.S, Cat(bigSign, 0.U(8.W), subFrac),
+          Cat(bigSign, expVal(7, 0), mantNorm(22, 0)))))
+    val infRes = Mux(aInf, Cat(aSign, 255.U(8.W), 0.U(23.W)),
+      Cat(bSign, 255.U(8.W), 0.U(23.W)))
+    Mux(aNaN || bNaN, 0x7FC00000.U(32.W),
+      Mux(aInf && bInf && (aSign =/= bSign), 0x7FC00000.U(32.W),
+        Mux(aInf || bInf, infRes, finiteRes)))
+  }
+
+  def fp32DivPow2(a: UInt, sh: UInt): UInt = {
+    val sign = a(31)
+    val exp = a(30, 23)
+    val frac = a(22, 0)
+    val aNaN = (exp === 255.U) && (frac =/= 0.U)
+    val aInf = (exp === 255.U) && (frac === 0.U)
+    val aZero = (exp === 0.U) && (frac === 0.U)
+    val expS = exp.pad(9).asSInt - sh.pad(9).asSInt
+    val isNormal = exp > sh
+    val mant24 = Cat(Mux(exp === 0.U, 0.U(1.W), 1.U(1.W)), frac)
+    val subShift = Mux(exp === 0.U, sh(4, 0),
+      Mux(exp <= sh, ((sh + 1.U(8.W)) - exp)(4, 0), 0.U(5.W)))
+    val subFrac = (mant24 >> subShift)(22, 0)
+    val finiteRes = Cat(sign,
+      Mux(isNormal, expS(7, 0), 0.U(8.W)),
+      Mux(isNormal, frac, subFrac))
+    Mux(aNaN, 0x7FC00000.U(32.W),
+      Mux(aInf || aZero, a, finiteRes))
+  }
+
   def atomApply64(dst: UInt, src: UInt, cmp: UInt, op: UInt,
                   mask: UInt): UInt = {
     val eq = dst === cmp
@@ -2864,11 +2954,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                   io.cfg.clearMask(1) || io.cfg.depthBoundsEnable)) ||
     io.cfg.depthFormat > 5.U ||
     badFormatCode ||
-    // RGBA32F is a single 1x replace/mask target: MSAA, multiple RGBA32F
-    // targets, per-target blend, resolve and alpha-to-* combinations reject
-    // loudly (matching the host RefBackend bounded attachment contract).
-    (anyFmt4 && (cfgMsaa || multipleFmt4 || fmt4BlendBad ||
-      io.cfg.resolveEnable || cfgDepthResolve || cfgStencilResolve ||
+    // RGBA32F is a single replace/mask target: 1x or bounded 4x MSAA (with
+    // matching 4x->1x resolve), but multiple RGBA32F targets, 8x MSAA,
+    // per-target blend, depth/stencil resolve and alpha-to-* reject loudly.
+    (anyFmt4 && (multipleFmt4 || fmt4BlendBad ||
+      (cfgMsaa && io.cfg.samples =/= 4.U) ||
+      (io.cfg.resolveEnable && !cfgMsaa) ||
+      cfgDepthResolve || cfgStencilResolve ||
       io.cfg.alphaToCoverage || io.cfg.alphaToOne ||
       (isClear && (io.cfg.colorCount > 1.U)))) ||
     // R8/R8G8 are 1x replace/mask colour targets: no blend/logic word,
@@ -4517,11 +4609,30 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }.otherwise {
       when(msaa) {
         // Per-sample colour words: 32-bit formats store one word/sample,
-        // RGBA16 stores two words/sample. Only passing covered samples
+        // RGBA16 stores two words/sample, RGBA32F stores four words/sample
+        // (one 64-byte line per 4x pixel). Only passing covered samples
         // change; the write is a single line with their strobes ORed.
         val words = Wire(Vec(16, UInt(32.W)))
         for (i <- 0 until 16) { words(i) := wordOf(colorLine, i) }
-        when(curFmt === 3.U) {
+        when(curFmt === 4.U) {
+          val strobes = Wire(Vec(16, UInt(4.W)))
+          for (i <- 0 until 16) { strobes(i) := 0.U(4.W) }
+          val srcWords = VecInit((0 until 4).map(k =>
+            wordOf(fragLine, 12 + k)))
+          for (s <- 0 until 8) {
+            when(samplePass(s) && (s.U < sampleCount)) {
+              for (k <- 0 until 4) {
+                val widx = (idxWord + (4 * s + k).U)(3, 0)
+                when(curMask(k)) {
+                  words(widx) := srcWords(k)
+                  strobes(widx) := 0xF.U(4.W)
+                }
+              }
+            }
+          }
+          io.mem.req.bits.data := words.asUInt
+          io.mem.req.bits.strb := Cat(strobes.reverse).asUInt
+        }.elsewhen(curFmt === 3.U) {
           for (s <- 0 until 8) {
             when(samplePass(s)) {
               val widx = (idxWord + (2 * s).U)(3, 0)
@@ -4788,13 +4899,33 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val outLo = Cat(avgField16(16), avgField16(0))
       val outHi = Cat(avgField16(48), avgField16(32))
       val out32 = Mux(resolveFmt === 1.U, out10, out8)
+      def avgFloat32(ch: Int): UInt = {
+        val zeroWord = 0.U(32.W)
+        val sum = (0 until 8).foldLeft(zeroWord) { (acc, s) =>
+          val widx = (base + (4 * s + ch).U)(3, 0)
+          val sw = Mux(selected(s), readWord(colorLine, widx), zeroWord)
+          fp32Add(acc, sw)
+        }
+        fp32DivPow2(sum, Mux(selCnt === 8.U, 3.U(8.W), 2.U(8.W)))
+      }
+      val outF4 = VecInit((0 until 4).map(c => avgFloat32(c)))
       val addr4 = curResolveBase + (resolvePix << 2)
       val addr8 = curResolveBase + (resolvePix << 3)
-      val addr = Mux(resolveFmt === 3.U, addr8, addr4)
+      val addr16 = curResolveBase + (resolvePix << 4)
+      val addr = Mux(resolveFmt === 4.U, addr16,
+        Mux(resolveFmt === 3.U, addr8, addr4))
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := alignDown64(addr)
-      when(resolveFmt === 3.U) {
+      when(resolveFmt === 4.U) {
+        val dataLine = (0 until 4).foldLeft(0.U(c.dataBits.W)) {
+          case (line, k) =>
+            replaceWord(line, (addr(5, 2) + k.U)(3, 0), outF4(k))
+        }
+        io.mem.req.bits.data := dataLine
+        io.mem.req.bits.strb :=
+          (0xFFFF.U(64.W) << (addr(5, 2) << 2))(63, 0)
+      }.elsewhen(resolveFmt === 3.U) {
         io.mem.req.bits.data :=
           replaceWordPair(0.U(c.dataBits.W), addr(5, 2), outLo, outHi)
         io.mem.req.bits.strb :=

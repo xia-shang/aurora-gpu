@@ -1017,8 +1017,10 @@ bool test_positive_and_dumps(GfxContext& ctx) {
                "execute under dynamic rendering rejected");
     }
 
-    // More than four subpasses and overlapping input attachments stay loudly
-    // rejected (G6.9g.2 supports 1..4 subpasses without same-subpass overlap).
+    // More than four subpasses and invalid input-attachment layouts stay
+    // loudly rejected (Vulkan allows one attachment index to be both an input
+    // and colour attachment in the same subpass, but not an invalid input
+    // layout).
     {
         VkAttachmentDescription atts[2]{};
         atts[0].format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -1064,7 +1066,7 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         EXPECT(bad_rp_handle == VK_NULL_HANDLE,
                "rejected multi-subpass render pass returns no handle");
         VkAttachmentReference inref{
-            0, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription input_sub = subs[0];
         input_sub.inputAttachmentCount = 1;
         input_sub.pInputAttachments = &inref;
@@ -1072,7 +1074,7 @@ bool test_positive_and_dumps(GfxContext& ctx) {
         rpi.pSubpasses = &input_sub;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &bad_rp_handle) !=
                    VK_SUCCESS,
-               "render pass with input attachments rejected");
+               "render pass with invalid input-attachment layout rejected");
         EXPECT(bad_rp_handle == VK_NULL_HANDLE,
                "rejected input-attachment render pass returns no handle");
     }
