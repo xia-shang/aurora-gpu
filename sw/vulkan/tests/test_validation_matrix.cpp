@@ -76,11 +76,16 @@ struct Ctx {
         qci.queueFamilyIndex = 0;
         qci.queueCount = 1;
         qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceSynchronization2Features sync2{};
+        sync2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+        sync2.synchronization2 = VK_TRUE;
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
         dci.pEnabledFeatures = &f;
+        dci.pNext = &sync2;
         EXPECT_RESULT(vkCreateDevice(phys, &dci, nullptr, &device),
                       VK_SUCCESS, "vkCreateDevice");
         vkGetDeviceQueue(device, 0, 0, &queue);

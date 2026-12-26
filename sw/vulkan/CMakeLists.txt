@@ -1317,6 +1317,20 @@ target_include_directories(test_timeline PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_timeline PRIVATE vulkan_aurora)
 add_test(NAME timeline_semaphores COMMAND test_timeline)
 
+# Vulkan 1.3 synchronization2 commands: timestamp2/KHR, pipeline barrier2/KHR
+# with memory/buffer/image barriers, set/reset/wait events (core + KHR) and
+# truthful event-scope rejection.
+add_executable(test_synchronization2 tests/test_synchronization2.cpp)
+target_include_directories(test_synchronization2 PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_synchronization2 PRIVATE vulkan_aurora)
+target_compile_definitions(test_synchronization2 PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_synchronization2 shader_vecadd)
+add_test(NAME synchronization2_host COMMAND test_synchronization2 positive)
+add_test(NAME synchronization2_negative_host
+  COMMAND test_synchronization2 negative)
+
 add_executable(test_loader tests/test_loader.cpp)
 target_include_directories(test_loader PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_loader PRIVATE "${VULKAN_LOADER_LIBRARY}")
@@ -2284,6 +2298,19 @@ add_test(NAME copy_commands2_rtl
           "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
           "${CMAKE_CURRENT_BINARY_DIR}/copy_commands2_rtl")
 set_tests_properties(copy_commands2_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# synchronization2 RefBackend-vs-RTL differential: timestamps (CP TIMESTAMP),
+# events and memory/buffer/image barriers around a real vecadd dispatch.
+add_test(NAME synchronization2_rtl
+  COMMAND Python3::Interpreter
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_synchronization2_rtl.py"
+          "$<TARGET_FILE:test_synchronization2>"
+          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+          "${CMAKE_CURRENT_BINARY_DIR}/synchronization2_rtl")
+set_tests_properties(synchronization2_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

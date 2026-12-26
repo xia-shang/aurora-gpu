@@ -695,6 +695,54 @@ struct ClearAttachmentRecord {
     std::vector<VkClearRect> rects;
 };
 
+// Canonical synchronization2 dependency information captured at record time.
+// VkDependencyInfo and its barrier structs have no supported pNext chains in
+// this bounded subset, so copying their scalar/handle fields is sufficient for
+// vkCmdSetEvent2 / vkCmdWaitEvents2 matching and for truthful deferred
+// execution of image layout transitions.
+struct MemoryBarrierSnapshot {
+    VkPipelineStageFlags2 src_stage = 0;
+    VkAccessFlags2 src_access = 0;
+    VkPipelineStageFlags2 dst_stage = 0;
+    VkAccessFlags2 dst_access = 0;
+};
+struct BufferBarrierSnapshot {
+    VkPipelineStageFlags2 src_stage = 0;
+    VkAccessFlags2 src_access = 0;
+    VkPipelineStageFlags2 dst_stage = 0;
+    VkAccessFlags2 dst_access = 0;
+    uint32_t src_qf = 0;
+    uint32_t dst_qf = 0;
+    uint64_t buffer = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+};
+struct ImageBarrierSnapshot {
+    VkPipelineStageFlags2 src_stage = 0;
+    VkAccessFlags2 src_access = 0;
+    VkPipelineStageFlags2 dst_stage = 0;
+    VkAccessFlags2 dst_access = 0;
+    uint32_t src_qf = 0;
+    uint32_t dst_qf = 0;
+    VkImageLayout old_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout new_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    uint64_t image = 0;
+    VkImageSubresourceRange range{};
+};
+struct DependencySnapshot {
+    VkDependencyFlags flags = 0;
+    std::vector<MemoryBarrierSnapshot> memory;
+    std::vector<BufferBarrierSnapshot> buffers;
+    std::vector<ImageBarrierSnapshot> images;
+};
+
+enum class EventSignalSource : uint8_t {
+    None,
+    Host,
+    LegacyCommand,
+    Sync2Command,
+};
+
 struct Cmd {
     enum class Kind {
         Dispatch,
@@ -725,6 +773,7 @@ struct Cmd {
         EndConditionalRendering,
         SetEvent,
         ResetEvent,
+        WaitEvents,
         ExecuteCommands,
         NextSubpass,
     } kind = Kind::Dispatch;
@@ -883,7 +932,7 @@ struct Cmd {
     uint32_t query_index = 0;
     uint32_t query_count = 0;
     VkQueryControlFlags query_flags = 0;
-    VkPipelineStageFlags timestamp_stage = 0;
+    VkPipelineStageFlags2 timestamp_stage = 0;
     // G6.9c: vkCmdCopyQueryPoolResults destination.
     VkBuffer_T* query_dst = nullptr;
     uint64_t query_dst_offset = 0;
@@ -895,6 +944,14 @@ struct Cmd {
     bool cond_inverted = false;
     // Event commands recorded in the command buffer.
     VkEvent_T* event = nullptr;
+    bool event_sync2 = false;
+    VkPipelineStageFlags event_stage_mask = 0;
+    DependencySnapshot event_dependency;
+    bool wait_sync2 = false;
+    std::vector<VkEvent_T*> wait_events;
+    std::vector<DependencySnapshot> wait_dependencies;
+    VkPipelineStageFlags wait_legacy_src_stage = 0;
+    VkPipelineStageFlags wait_legacy_dst_stage = 0;
     // vkCmdClearAttachments operands (broadcast across the active subpass or
     // dynamic-rendering view mask at execution time).
     std::vector<ClearAttachmentRecord> clear_attachments;
@@ -1114,6 +1171,10 @@ struct VkEvent_T {
     VkDevice_T* device = nullptr;
     bool signaled = false;
     bool device_only = false;
+    // Truthful event-provenance tracking for vkCmdWaitEvents/WaitEvents2.
+    EventSignalSource signal_source = EventSignalSource::None;
+    VkPipelineStageFlags legacy_stage_mask = 0;
+    DependencySnapshot sync2_dependency;
 };
 
 // Core pipeline-statistics counter bit indices (VK_QUERY_PIPELINE_STATISTIC_*).
@@ -1233,6 +1294,7 @@ struct VkDevice_T {
     bool buffer_device_address = false;
     // Vulkan 1.2/1.3 core features enabled at device creation.
     bool separate_depth_stencil_layouts = false;
+    bool synchronization2 = false;
     bool host_query_reset = false;
     bool maintenance4 = false;
     bool private_data = false;
@@ -3013,6 +3075,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t,
                                              const VkSubmitInfo*, VkFence);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t,
                                               const VkSubmitInfo2*, VkFence);
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2KHR(VkQueue, uint32_t,
+                                                 const VkSubmitInfo2*,
+                                                 VkFence);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t,
                                                  const VkBindSparseInfo*,
@@ -3205,6 +3270,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
     const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
 VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
+    VkCommandBuffer, const VkDependencyInfo*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2KHR(
     VkCommandBuffer, const VkDependencyInfo*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice,
                                              const VkFenceCreateInfo*,
@@ -3465,6 +3532,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(VkDevice, VkObjectType, uint64_t,
 VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(VkCommandBuffer,
                                                 VkPipelineStageFlags2,
                                                 VkQueryPool, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2KHR(VkCommandBuffer,
+                                                   VkPipelineStageFlags2,
+                                                   VkQueryPool, uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(VkCommandBuffer,
                                                            VkBool32);
 VKAPI_ATTR void VKAPI_CALL vkCmdSetDepthClampEnableEXT(VkCommandBuffer,
@@ -3526,6 +3596,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceQueue2),
     AURORA_FN(vkQueueSubmit),
     AURORA_FN(vkQueueSubmit2),
+    AURORA_FN(vkQueueSubmit2KHR),
     AURORA_FN(vkQueueWaitIdle),
     AURORA_FN(vkQueueBindSparse),
     AURORA_FN(vkDeviceWaitIdle),
@@ -3661,6 +3732,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdUpdateBuffer),
     AURORA_FN(vkCmdPipelineBarrier),
     AURORA_FN(vkCmdPipelineBarrier2),
+    AURORA_FN(vkCmdPipelineBarrier2KHR),
     AURORA_FN(vkCmdSetEvent),
     AURORA_FN(vkCmdResetEvent),
     AURORA_FN(vkCmdWaitEvents),
@@ -3725,6 +3797,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkSetPrivateData),
     AURORA_FN(vkGetPrivateData),
     AURORA_FN(vkCmdWriteTimestamp2),
+    AURORA_FN(vkCmdWriteTimestamp2KHR),
     AURORA_FN(vkCmdSetRasterizerDiscardEnable),
     AURORA_FN(vkCmdSetDepthClampEnableEXT),
     AURORA_FN(vkCmdSetPolygonModeEXT),
@@ -12203,6 +12276,708 @@ static VkResult clear_multiview_subpass_attachments(
     return VK_SUCCESS;
 }
 
+
+namespace {
+// Vulkan queue-family ownership transfer rules: a barrier transfers
+// ownership only when src and dst differ and at least one is not
+// VK_QUEUE_FAMILY_IGNORED.  Equal non-ignored indices (including 0 == 0)
+// are treated as a same-family no-op, not a transfer.
+bool queue_family_ownership_transfer(uint32_t src, uint32_t dst) {
+    return src != dst &&
+           (src != VK_QUEUE_FAMILY_IGNORED ||
+            dst != VK_QUEUE_FAMILY_IGNORED);
+}
+
+// Stages/accesses available in the bounded graphics/compute/transfer subset.
+// Unknown bits and feature-gated stages without an implementation (geometry,
+// tessellation, mesh/ray tracing, video, ...) fail loudly instead of being
+// silently ignored.
+VkPipelineStageFlags2 supported_sync2_stage_mask(const VkDevice_T* device) {
+    VkPipelineStageFlags2 mask =
+        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
+        VK_PIPELINE_STAGE_2_HOST_BIT |
+        VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
+        VK_PIPELINE_STAGE_2_COPY_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+        VK_PIPELINE_STAGE_2_BLIT_BIT |
+        VK_PIPELINE_STAGE_2_CLEAR_BIT |
+        VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+        VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT;
+    if (device && device->conditional_rendering)
+        mask |= VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT;
+    return mask;
+}
+
+VkAccessFlags2 supported_sync2_access_mask(const VkDevice_T* device) {
+    VkAccessFlags2 mask =
+        VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+        VK_ACCESS_2_INDEX_READ_BIT |
+        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+        VK_ACCESS_2_UNIFORM_READ_BIT |
+        VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_SHADER_READ_BIT |
+        VK_ACCESS_2_SHADER_WRITE_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+        VK_ACCESS_2_TRANSFER_READ_BIT |
+        VK_ACCESS_2_TRANSFER_WRITE_BIT |
+        VK_ACCESS_2_HOST_READ_BIT |
+        VK_ACCESS_2_HOST_WRITE_BIT |
+        VK_ACCESS_2_MEMORY_READ_BIT |
+        VK_ACCESS_2_MEMORY_WRITE_BIT |
+        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    if (device && device->conditional_rendering)
+        mask |= VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT;
+    return mask;
+}
+
+bool validate_sync2_stage_mask(const VkDevice_T* device,
+                               VkPipelineStageFlags2 mask,
+                               const char* api, const char* field) {
+    const VkPipelineStageFlags2 supported = supported_sync2_stage_mask(device);
+    if ((mask & ~supported) != 0) {
+        ICD_ERROR("%s: %s 0x%llx contains unsupported stage bits 0x%llx",
+                  api, field, static_cast<unsigned long long>(mask),
+                  static_cast<unsigned long long>(mask & ~supported));
+        return false;
+    }
+    return true;
+}
+
+bool validate_sync2_access_mask(const VkDevice_T* device,
+                                VkAccessFlags2 mask, const char* api,
+                                const char* field) {
+    const VkAccessFlags2 supported = supported_sync2_access_mask(device);
+    if ((mask & ~supported) != 0) {
+        ICD_ERROR("%s: %s 0x%llx contains unsupported access bits 0x%llx",
+                  api, field, static_cast<unsigned long long>(mask),
+                  static_cast<unsigned long long>(mask & ~supported));
+        return false;
+    }
+    return true;
+}
+
+bool sync2_access_supported_by_stage(VkAccessFlags2 access,
+                                     VkPipelineStageFlags2 stage) {
+    const VkPipelineStageFlags2 shader =
+        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    const VkPipelineStageFlags2 transfer_read =
+        VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_BLIT_BIT |
+        VK_PIPELINE_STAGE_2_RESOLVE_BIT |
+        VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT |
+        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    const VkPipelineStageFlags2 transfer_write = transfer_read |
+        VK_PIPELINE_STAGE_2_CLEAR_BIT;
+    auto any = [&](VkPipelineStageFlags2 bits) {
+        return (stage & bits) != 0;
+    };
+    if ((access & VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT) &&
+        !any(VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & VK_ACCESS_2_INDEX_READ_BIT) &&
+        !any(VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT) &&
+        !any(VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT |
+             VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT) &&
+        !any(VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & (VK_ACCESS_2_UNIFORM_READ_BIT |
+                   VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                   VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                   VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                   VK_ACCESS_2_SHADER_READ_BIT |
+                   VK_ACCESS_2_SHADER_WRITE_BIT)) &&
+        !any(shader | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & (VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT)) &&
+        !any(VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & (VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT)) &&
+        !any(VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    if ((access & VK_ACCESS_2_TRANSFER_READ_BIT) && !any(transfer_read))
+        return false;
+    if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) && !any(transfer_write))
+        return false;
+    if ((access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
+        !any(VK_PIPELINE_STAGE_2_HOST_BIT))
+        return false;
+    if ((access & VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT) &&
+        !any(VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |
+             VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
+        return false;
+    // VK_ACCESS_2_MEMORY_READ_BIT / WRITE_BIT and NONE have no stage/access
+    // constraint in the Vulkan 1.3 table.
+    return true;
+}
+
+bool validate_sync2_barrier_pair(const VkDevice_T* device,
+                                 VkPipelineStageFlags2 src_stage,
+                                 VkAccessFlags2 src_access,
+                                 VkPipelineStageFlags2 dst_stage,
+                                 VkAccessFlags2 dst_access,
+                                 const char* api, const char* which) {
+    if (!validate_sync2_stage_mask(device, src_stage, api, which))
+        return false;
+    if (!validate_sync2_access_mask(device, src_access, api, which))
+        return false;
+    if (!validate_sync2_stage_mask(device, dst_stage, api, which))
+        return false;
+    if (!validate_sync2_access_mask(device, dst_access, api, which))
+        return false;
+    if (!sync2_access_supported_by_stage(src_access, src_stage)) {
+        ICD_ERROR("%s: %s source access mask 0x%llx is not supported by "
+                  "source stage mask 0x%llx",
+                  api, which, static_cast<unsigned long long>(src_access),
+                  static_cast<unsigned long long>(src_stage));
+        return false;
+    }
+    if (!sync2_access_supported_by_stage(dst_access, dst_stage)) {
+        ICD_ERROR("%s: %s destination access mask 0x%llx is not supported by "
+                  "destination stage mask 0x%llx",
+                  api, which, static_cast<unsigned long long>(dst_access),
+                  static_cast<unsigned long long>(dst_stage));
+        return false;
+    }
+    return true;
+}
+
+bool validate_buffer_barrier_range(VkBuffer_T* buf, VkDeviceSize offset,
+                                   VkDeviceSize size, const char* api,
+                                   const char* which) {
+    if (!buf || !is_obj(&buf->h, ObjType::Buffer)) {
+        ICD_ERROR("%s: %s uses an invalid buffer", api, which);
+        return false;
+    }
+    if (!buf->bound) {
+        ICD_ERROR("%s: %s buffer is not bound to device memory", api, which);
+        return false;
+    }
+    if (offset >= buf->size) {
+        ICD_ERROR("%s: %s offset %llu must be less than buffer size %llu",
+                  api, which, static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(buf->size));
+        return false;
+    }
+    if (size != VK_WHOLE_SIZE) {
+        if (size == 0) {
+            ICD_ERROR("%s: %s size must be greater than 0 or VK_WHOLE_SIZE",
+                      api, which);
+            return false;
+        }
+        if (size > buf->size - offset) {
+            ICD_ERROR("%s: %s range [%llu, %llu) exceeds buffer size %llu",
+                      api, which, static_cast<unsigned long long>(offset),
+                      static_cast<unsigned long long>(offset + size),
+                      static_cast<unsigned long long>(buf->size));
+            return false;
+        }
+    }
+    return true;
+}
+
+bool validate_image_barrier_layout_and_range(
+    VkCommandBuffer_T* cb, VkImage_T* img, VkImageLayout old_layout,
+    VkImageLayout new_layout, const VkImageSubresourceRange& r,
+    uint32_t src_qf, uint32_t dst_qf, VkPipelineStageFlags2 src_stage,
+    VkPipelineStageFlags2 dst_stage, bool inside_render_pass,
+    const char* api, const char* which) {
+    if (!img || !is_obj(&img->h, ObjType::Image) ||
+        (cb && img->device != cb->device)) {
+        ICD_ERROR("%s: %s uses an invalid image", api, which);
+        return false;
+    }
+    if (queue_family_ownership_transfer(src_qf, dst_qf)) {
+        ICD_ERROR("%s: queue family ownership transfers are not supported",
+                  api);
+        return false;
+    }
+    if (new_layout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        new_layout == VK_IMAGE_LAYOUT_PREINITIALIZED) {
+        ICD_ERROR("%s: %s newLayout must not be UNDEFINED or PREINITIALIZED",
+                  api, which);
+        return false;
+    }
+    const bool depth_image = image_uses_depth_aspect(img);
+    const bool storage_only = is_storage_only_format(img->info.format) &&
+        !is_integer_sampled_format(img->info.format);
+    const bool separate_ds =
+        cb && reinterpret_cast<VkDevice_T*>(cb->device)
+                  ->separate_depth_stencil_layouts;
+    const bool layouts_ok = storage_only
+        ? (is_storage_image_layout(old_layout) &&
+           is_storage_image_layout(new_layout))
+        : (depth_image
+               ? (is_supported_depth_transfer_layout(old_layout, separate_ds) &&
+                  is_supported_depth_transfer_layout(new_layout, separate_ds))
+               : (is_supported_color_layout(old_layout) &&
+                  is_supported_color_layout(new_layout)));
+    if (!layouts_ok) {
+        ICD_ERROR("%s: %s image layout transition %d -> %d is outside the "
+                  "supported graphics/transfer subset",
+                  api, which, static_cast<int>(old_layout),
+                  static_cast<int>(new_layout));
+        return false;
+    }
+    if (inside_render_pass && old_layout != new_layout) {
+        ICD_ERROR("%s: %s inside a render pass must keep oldLayout == "
+                  "newLayout", api, which);
+        return false;
+    }
+    if ((src_stage & VK_PIPELINE_STAGE_2_HOST_BIT) &&
+        old_layout != new_layout && old_layout != VK_IMAGE_LAYOUT_UNDEFINED &&
+        old_layout != VK_IMAGE_LAYOUT_GENERAL) {
+        ICD_ERROR("%s: %s host-source image layout transition must start "
+                  "from UNDEFINED or GENERAL", api, which);
+        return false;
+    }
+    const VkImageAspectFlags allowed_aspect =
+        depth_image
+            ? image_allowed_aspect_mask(img)
+            : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT);
+    const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
+    const uint32_t layers = image_array_layers(img);
+    if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
+        r.baseMipLevel != 0 ||
+        (r.levelCount != 1 && r.levelCount != mips &&
+         r.levelCount != VK_REMAINING_MIP_LEVELS) ||
+        r.baseArrayLayer != 0 ||
+        (r.layerCount != 1 && r.layerCount != layers &&
+         r.layerCount != VK_REMAINING_ARRAY_LAYERS)) {
+        ICD_ERROR("%s: %s image barriers need base mip 0, 1/all %u mips or "
+                  "REMAINING_MIP_LEVELS, base layer 0 and 1/all %u layers or "
+                  "REMAINING_ARRAY_LAYERS",
+                  api, which, mips, layers);
+        return false;
+    }
+    if (depth_image &&
+        (!depth_layout_valid_for_aspects(old_layout, r.aspectMask,
+                                         separate_ds) ||
+         !depth_layout_valid_for_aspects(new_layout, r.aspectMask,
+                                         separate_ds))) {
+        ICD_ERROR("%s: %s depth/stencil layouts %d -> %d are not valid for "
+                  "aspect mask 0x%x",
+                  api, which, static_cast<int>(old_layout),
+                  static_cast<int>(new_layout),
+                  static_cast<unsigned>(r.aspectMask));
+        return false;
+    }
+    return true;
+}
+
+bool validate_sync2_dependency_info(
+    const VkDevice_T* device, VkCommandBuffer_T* cb,
+    const VkDependencyInfo* dep, const char* api, const char* where,
+    VkDependencyFlags allowed_flags, bool forbid_src_host,
+    bool forbid_dst_host, bool inside_render_pass,
+    bool forbid_buffer_barriers_inside_pass, DependencySnapshot* snapshot,
+    std::vector<Cmd::ImageLayoutTransition>* transitions) {
+    if (!dep || dep->sType != VK_STRUCTURE_TYPE_DEPENDENCY_INFO) {
+        ICD_ERROR("%s: %s null or bad sType VkDependencyInfo", api, where);
+        return false;
+    }
+    if (dep->pNext) {
+        ICD_ERROR("%s: %s VkDependencyInfo pNext chain is not supported",
+                  api, where);
+        return false;
+    }
+    if ((dep->dependencyFlags & ~allowed_flags) != 0) {
+        ICD_ERROR("%s: %s unsupported dependencyFlags 0x%x (allowed 0x%x)",
+                  api, where, static_cast<unsigned>(dep->dependencyFlags),
+                  static_cast<unsigned>(allowed_flags));
+        return false;
+    }
+    if (dep->memoryBarrierCount > 0 && !dep->pMemoryBarriers) {
+        ICD_ERROR("%s: %s null memory barrier array", api, where);
+        return false;
+    }
+    if (dep->bufferMemoryBarrierCount > 0 &&
+        !dep->pBufferMemoryBarriers) {
+        ICD_ERROR("%s: %s null buffer barrier array", api, where);
+        return false;
+    }
+    if (dep->imageMemoryBarrierCount > 0 &&
+        !dep->pImageMemoryBarriers) {
+        ICD_ERROR("%s: %s null image barrier array", api, where);
+        return false;
+    }
+    if (inside_render_pass && forbid_buffer_barriers_inside_pass &&
+        dep->bufferMemoryBarrierCount > 0) {
+        ICD_ERROR("%s: %s buffer memory barriers are not allowed inside a "
+                  "render pass", api, where);
+        return false;
+    }
+    DependencySnapshot snap;
+    snap.flags = dep->dependencyFlags;
+    for (uint32_t i = 0; i < dep->memoryBarrierCount; ++i) {
+        const VkMemoryBarrier2& mb = dep->pMemoryBarriers[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "%s memoryBarrier[%u]", where, i);
+        if (mb.sType != VK_STRUCTURE_TYPE_MEMORY_BARRIER_2) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (mb.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (mb.srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (forbid_dst_host &&
+            (mb.dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s dstStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, mb.srcStageMask, mb.srcAccessMask, mb.dstStageMask,
+                mb.dstAccessMask, api, which))
+            return false;
+        snap.memory.push_back(
+            {mb.srcStageMask, mb.srcAccessMask, mb.dstStageMask,
+             mb.dstAccessMask});
+    }
+    for (uint32_t i = 0; i < dep->bufferMemoryBarrierCount; ++i) {
+        const VkBufferMemoryBarrier2& bb = dep->pBufferMemoryBarriers[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "%s bufferBarrier[%u]", where, i);
+        if (bb.sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (bb.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (bb.srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (forbid_dst_host &&
+            (bb.dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s dstStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, bb.srcStageMask, bb.srcAccessMask, bb.dstStageMask,
+                bb.dstAccessMask, api, which))
+            return false;
+        if (queue_family_ownership_transfer(bb.srcQueueFamilyIndex,
+                                            bb.dstQueueFamilyIndex)) {
+            ICD_ERROR("%s: queue family ownership transfers are not "
+                      "supported",
+                      api);
+            return false;
+        }
+        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(bb.buffer);
+        if (!validate_buffer_barrier_range(buf, bb.offset, bb.size, api,
+                                           which))
+            return false;
+        BufferBarrierSnapshot bs;
+        bs.src_stage = bb.srcStageMask;
+        bs.src_access = bb.srcAccessMask;
+        bs.dst_stage = bb.dstStageMask;
+        bs.dst_access = bb.dstAccessMask;
+        bs.src_qf = bb.srcQueueFamilyIndex;
+        bs.dst_qf = bb.dstQueueFamilyIndex;
+        bs.buffer = reinterpret_cast<uint64_t>(bb.buffer);
+        bs.offset = bb.offset;
+        bs.size = bb.size;
+        snap.buffers.push_back(bs);
+    }
+    for (uint32_t i = 0; i < dep->imageMemoryBarrierCount; ++i) {
+        const VkImageMemoryBarrier2& ib = dep->pImageMemoryBarriers[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "%s imageBarrier[%u]", where, i);
+        if (ib.sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (ib.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (ib.srcStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (forbid_dst_host &&
+            (ib.dstStageMask & VK_PIPELINE_STAGE_2_HOST_BIT)) {
+            ICD_ERROR("%s: %s dstStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, ib.srcStageMask, ib.srcAccessMask, ib.dstStageMask,
+                ib.dstAccessMask, api, which))
+            return false;
+        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
+        if (!validate_image_barrier_layout_and_range(
+                cb, img, ib.oldLayout, ib.newLayout, ib.subresourceRange,
+                ib.srcQueueFamilyIndex, ib.dstQueueFamilyIndex,
+                ib.srcStageMask, ib.dstStageMask, inside_render_pass, api,
+                which))
+            return false;
+        ImageBarrierSnapshot is;
+        is.src_stage = ib.srcStageMask;
+        is.src_access = ib.srcAccessMask;
+        is.dst_stage = ib.dstStageMask;
+        is.dst_access = ib.dstAccessMask;
+        is.src_qf = ib.srcQueueFamilyIndex;
+        is.dst_qf = ib.dstQueueFamilyIndex;
+        is.old_layout = ib.oldLayout;
+        is.new_layout = ib.newLayout;
+        is.image = reinterpret_cast<uint64_t>(ib.image);
+        is.range = ib.subresourceRange;
+        snap.images.push_back(is);
+        if (transitions)
+            transitions->push_back({img, ib.newLayout});
+    }
+    if (snapshot) *snapshot = std::move(snap);
+    return true;
+}
+
+bool validate_legacy_barriers(
+    const VkDevice_T* device, VkCommandBuffer_T* cb,
+    VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
+    uint32_t memory_count, const VkMemoryBarrier* memory,
+    uint32_t buffer_count, const VkBufferMemoryBarrier* buffers,
+    uint32_t image_count, const VkImageMemoryBarrier* images,
+    const char* api, bool inside_render_pass, bool forbid_src_host,
+    bool forbid_buffer_barriers_inside_pass,
+    std::vector<Cmd::ImageLayoutTransition>* transitions) {
+    if (!validate_sync2_stage_mask(device,
+                                   static_cast<VkPipelineStageFlags2>(
+                                       src_stage),
+                                   api, "srcStageMask"))
+        return false;
+    if (!validate_sync2_stage_mask(device,
+                                   static_cast<VkPipelineStageFlags2>(
+                                       dst_stage),
+                                   api, "dstStageMask"))
+        return false;
+    if (!device->synchronization2 && (src_stage == 0 || dst_stage == 0)) {
+        ICD_ERROR("%s: zero src/dstStageMask requires the synchronization2 "
+                  "feature", api);
+        return false;
+    }
+    if (memory_count > 0 && !memory) {
+        ICD_ERROR("%s: null memory barrier array", api);
+        return false;
+    }
+    if (buffer_count > 0 && !buffers) {
+        ICD_ERROR("%s: null buffer barrier array", api);
+        return false;
+    }
+    if (image_count > 0 && !images) {
+        ICD_ERROR("%s: null image barrier array", api);
+        return false;
+    }
+    if (inside_render_pass && forbid_buffer_barriers_inside_pass &&
+        buffer_count > 0) {
+        ICD_ERROR("%s: buffer memory barriers are not allowed inside a "
+                  "render pass", api);
+        return false;
+    }
+    for (uint32_t i = 0; i < memory_count; ++i) {
+        const VkMemoryBarrier& mb = memory[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "memoryBarrier[%u]", i);
+        if (mb.sType != VK_STRUCTURE_TYPE_MEMORY_BARRIER) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (mb.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (src_stage & VK_PIPELINE_STAGE_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, static_cast<VkPipelineStageFlags2>(src_stage),
+                static_cast<VkAccessFlags2>(mb.srcAccessMask),
+                static_cast<VkPipelineStageFlags2>(dst_stage),
+                static_cast<VkAccessFlags2>(mb.dstAccessMask), api, which))
+            return false;
+    }
+    for (uint32_t i = 0; i < buffer_count; ++i) {
+        const VkBufferMemoryBarrier& bb = buffers[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "bufferBarrier[%u]", i);
+        if (bb.sType != VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (bb.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (src_stage & VK_PIPELINE_STAGE_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, static_cast<VkPipelineStageFlags2>(src_stage),
+                static_cast<VkAccessFlags2>(bb.srcAccessMask),
+                static_cast<VkPipelineStageFlags2>(dst_stage),
+                static_cast<VkAccessFlags2>(bb.dstAccessMask), api, which))
+            return false;
+        if (queue_family_ownership_transfer(bb.srcQueueFamilyIndex,
+                                            bb.dstQueueFamilyIndex)) {
+            ICD_ERROR("%s: queue family ownership transfers are not "
+                      "supported",
+                      api);
+            return false;
+        }
+        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(bb.buffer);
+        if (!validate_buffer_barrier_range(buf, bb.offset, bb.size, api,
+                                           which))
+            return false;
+    }
+    for (uint32_t i = 0; i < image_count; ++i) {
+        const VkImageMemoryBarrier& ib = images[i];
+        char which[64];
+        std::snprintf(which, sizeof which, "imageBarrier[%u]", i);
+        if (ib.sType != VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER) {
+            ICD_ERROR("%s: %s has bad sType", api, which);
+            return false;
+        }
+        if (ib.pNext) {
+            ICD_ERROR("%s: %s pNext chain is not supported", api, which);
+            return false;
+        }
+        if (forbid_src_host &&
+            (src_stage & VK_PIPELINE_STAGE_HOST_BIT)) {
+            ICD_ERROR("%s: %s srcStageMask must not include HOST", api,
+                      which);
+            return false;
+        }
+        if (!validate_sync2_barrier_pair(
+                device, static_cast<VkPipelineStageFlags2>(src_stage),
+                static_cast<VkAccessFlags2>(ib.srcAccessMask),
+                static_cast<VkPipelineStageFlags2>(dst_stage),
+                static_cast<VkAccessFlags2>(ib.dstAccessMask), api, which))
+            return false;
+        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
+        if (!validate_image_barrier_layout_and_range(
+                cb, img, ib.oldLayout, ib.newLayout, ib.subresourceRange,
+                ib.srcQueueFamilyIndex, ib.dstQueueFamilyIndex,
+                static_cast<VkPipelineStageFlags2>(src_stage),
+                static_cast<VkPipelineStageFlags2>(dst_stage),
+                inside_render_pass, api, which))
+            return false;
+        if (transitions)
+            transitions->push_back({img, ib.newLayout});
+    }
+    return true;
+}
+
+bool dependency_snapshot_equal(const DependencySnapshot& a,
+                               const DependencySnapshot& b) {
+    if (a.flags != b.flags || a.memory.size() != b.memory.size() ||
+        a.buffers.size() != b.buffers.size() ||
+        a.images.size() != b.images.size())
+        return false;
+    for (size_t i = 0; i < a.memory.size(); ++i) {
+        const MemoryBarrierSnapshot& x = a.memory[i];
+        const MemoryBarrierSnapshot& y = b.memory[i];
+        if (x.src_stage != y.src_stage || x.src_access != y.src_access ||
+            x.dst_stage != y.dst_stage || x.dst_access != y.dst_access)
+            return false;
+    }
+    for (size_t i = 0; i < a.buffers.size(); ++i) {
+        const BufferBarrierSnapshot& x = a.buffers[i];
+        const BufferBarrierSnapshot& y = b.buffers[i];
+        if (x.src_stage != y.src_stage || x.src_access != y.src_access ||
+            x.dst_stage != y.dst_stage || x.dst_access != y.dst_access ||
+            x.src_qf != y.src_qf || x.dst_qf != y.dst_qf ||
+            x.buffer != y.buffer || x.offset != y.offset ||
+            x.size != y.size)
+            return false;
+    }
+    for (size_t i = 0; i < a.images.size(); ++i) {
+        const ImageBarrierSnapshot& x = a.images[i];
+        const ImageBarrierSnapshot& y = b.images[i];
+        if (x.src_stage != y.src_stage || x.src_access != y.src_access ||
+            x.dst_stage != y.dst_stage || x.dst_access != y.dst_access ||
+            x.src_qf != y.src_qf || x.dst_qf != y.dst_qf ||
+            x.old_layout != y.old_layout ||
+            x.new_layout != y.new_layout || x.image != y.image ||
+            x.range.aspectMask != y.range.aspectMask ||
+            x.range.baseMipLevel != y.range.baseMipLevel ||
+            x.range.levelCount != y.range.levelCount ||
+            x.range.baseArrayLayer != y.range.baseArrayLayer ||
+            x.range.layerCount != y.range.layerCount)
+            return false;
+    }
+    return true;
+}
+
+bool dependency_host_only_first_scope(const DependencySnapshot& dep) {
+    const VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+    for (const MemoryBarrierSnapshot& b : dep.memory)
+        if ((b.src_stage & ~host) != 0) return false;
+    for (const BufferBarrierSnapshot& b : dep.buffers)
+        if ((b.src_stage & ~host) != 0) return false;
+    for (const ImageBarrierSnapshot& b : dep.images)
+        if ((b.src_stage & ~host) != 0) return false;
+    return true;
+}
+}  // namespace
+
 VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 std::string* error) {
     // Device-timeline spans (pid 2).  Recorded around the synchronous backend
@@ -12320,6 +13095,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             *error = "vkCmdWriteTimestamp: query index is outside the pool";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (q->available[qc.query_index] != 0) {
+            *error = "vkCmdWriteTimestamp: query " +
+                     std::to_string(qc.query_index) +
+                     " is already available; reset it before writing again";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         std::string ts_err;
         if (!device->backend->write_timestamp(
                 device->memory,
@@ -12332,7 +13113,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         gpu_event("WriteTimestamp", start,
                   aurora::trace::Args()
                       .num("query", qc.query_index)
-                      .num("stage", static_cast<int>(qc.timestamp_stage)));
+                      .u64("stage", static_cast<uint64_t>(qc.timestamp_stage)));
         return VK_SUCCESS;
     };
     auto exec_begin_query = [&](const Cmd& qc) -> VkResult {
@@ -12632,31 +13413,162 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
         }
         return true;
     };
+    auto apply_image_transitions = [&](const Cmd& cc) {
+        for (const Cmd::ImageLayoutTransition& t :
+             cc.image_layout_transitions) {
+            if (t.image && is_obj(&t.image->h, ObjType::Image))
+                t.image->layout = t.layout;
+        }
+    };
+    auto exec_set_event = [&](const Cmd& ec) -> VkResult {
+        VkEvent_T* e = ec.event;
+        if (!e || !is_obj(&e->h, ObjType::Event) || e->device != device) {
+            *error = "vkCmdSetEvent: the event was destroyed before "
+                     "submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        apply_image_transitions(ec);
+        e->signaled = true;
+        if (ec.event_sync2) {
+            e->signal_source = EventSignalSource::Sync2Command;
+            e->sync2_dependency = ec.event_dependency;
+            e->legacy_stage_mask = 0;
+        } else {
+            e->signal_source = EventSignalSource::LegacyCommand;
+            e->legacy_stage_mask = ec.event_stage_mask;
+            e->sync2_dependency = DependencySnapshot{};
+        }
+        gpu_event("SetEvent", gpu_start(),
+                  aurora::trace::Args()
+                      .u64("event", reinterpret_cast<uintptr_t>(e))
+                      .num("sync2", ec.event_sync2 ? 1 : 0));
+        return VK_SUCCESS;
+    };
+    auto exec_reset_event = [&](const Cmd& ec) -> VkResult {
+        VkEvent_T* e = ec.event;
+        if (!e || !is_obj(&e->h, ObjType::Event) || e->device != device) {
+            *error = "vkCmdResetEvent: the event was destroyed before "
+                     "submission";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        e->signaled = false;
+        e->signal_source = EventSignalSource::None;
+        e->legacy_stage_mask = 0;
+        e->sync2_dependency = DependencySnapshot{};
+        gpu_event("ResetEvent", gpu_start(),
+                  aurora::trace::Args()
+                      .u64("event", reinterpret_cast<uintptr_t>(e))
+                      .num("sync2", ec.event_sync2 ? 1 : 0));
+        return VK_SUCCESS;
+    };
+    auto exec_wait_events = [&](const Cmd& wc) -> VkResult {
+        const uint64_t start = gpu_start();
+        VkPipelineStageFlags expected_legacy = 0;
+        for (size_t i = 0; i < wc.wait_events.size(); ++i) {
+            VkEvent_T* e = wc.wait_events[i];
+            const char* api =
+                wc.wait_sync2 ? "vkCmdWaitEvents2" : "vkCmdWaitEvents";
+            if (!e || !is_obj(&e->h, ObjType::Event) ||
+                e->device != device) {
+                *error = std::string(api) +
+                         ": an event was destroyed before submission";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!e->signaled) {
+                *error = std::string(api) +
+                         ": event is not signaled at execution time; waiting "
+                         "on a future/unset event cannot be executed by the "
+                         "synchronous queue";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (wc.wait_sync2) {
+                const DependencySnapshot& dep = wc.wait_dependencies[i];
+                if (e->signal_source == EventSignalSource::LegacyCommand) {
+                    *error = "vkCmdWaitEvents2: event was signaled by "
+                             "vkCmdSetEvent and cannot be waited on by "
+                             "vkCmdWaitEvents2";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (e->signal_source == EventSignalSource::Host) {
+                    if (!dependency_host_only_first_scope(dep)) {
+                        *error = "vkCmdWaitEvents2: event was signaled by "
+                                 "vkSetEvent but the dependency first scope "
+                                 "includes non-host operations";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else if (e->signal_source ==
+                           EventSignalSource::Sync2Command) {
+                    if (!dependency_snapshot_equal(e->sync2_dependency,
+                                                   dep)) {
+                        *error = "vkCmdWaitEvents2: event was signaled by "
+                                 "vkCmdSetEvent2 with a different "
+                                 "VkDependencyInfo";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else {
+                    *error = "vkCmdWaitEvents2: event has no device signal "
+                             "operation";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            } else {
+                if (e->signal_source == EventSignalSource::Sync2Command) {
+                    *error = "vkCmdWaitEvents: event was signaled by "
+                             "vkCmdSetEvent2 and cannot be waited on by "
+                             "vkCmdWaitEvents";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (e->signal_source == EventSignalSource::Host)
+                    expected_legacy |= VK_PIPELINE_STAGE_HOST_BIT;
+                else if (e->signal_source ==
+                         EventSignalSource::LegacyCommand)
+                    expected_legacy |= e->legacy_stage_mask;
+            }
+        }
+        if (!wc.wait_sync2 &&
+            wc.wait_legacy_src_stage != expected_legacy) {
+            *error = "vkCmdWaitEvents: srcStageMask 0x" +
+                     std::to_string(wc.wait_legacy_src_stage) +
+                     " does not match the stageMasks of the signaling "
+                     "vkCmdSetEvent/vkSetEvent operations (expected 0x" +
+                     std::to_string(expected_legacy) + ")";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        apply_image_transitions(wc);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        gpu_event(wc.wait_sync2 ? "WaitEvents2" : "WaitEvents", start,
+                  aurora::trace::Args().num(
+                      "eventCount",
+                      static_cast<int64_t>(wc.wait_events.size())));
+        return VK_SUCCESS;
+    };
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
                 // Apply deferred layout transitions at their command-stream
                 // position, then issue a real host fence so the barrier has
                 // observable memory-barrier semantics.
-                for (const Cmd::ImageLayoutTransition& t :
-                     c.image_layout_transitions) {
-                    if (t.image && is_obj(&t.image->h, ObjType::Image))
-                        t.image->layout = t.layout;
-                }
+                apply_image_transitions(c);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 {
                     const uint64_t start = gpu_start();
                     gpu_event("Barrier", start, aurora::trace::Args());
                 }
                 break;
-            case Cmd::Kind::SetEvent:
-                if (c.event && is_obj(&c.event->h, ObjType::Event))
-                    c.event->signaled = true;
+            case Cmd::Kind::SetEvent: {
+                VkResult r = exec_set_event(c);
+                if (r != VK_SUCCESS) return r;
                 break;
-            case Cmd::Kind::ResetEvent:
-                if (c.event && is_obj(&c.event->h, ObjType::Event))
-                    c.event->signaled = false;
+            }
+            case Cmd::Kind::ResetEvent: {
+                VkResult r = exec_reset_event(c);
+                if (r != VK_SUCCESS) return r;
                 break;
+            }
+            case Cmd::Kind::WaitEvents: {
+                VkResult r = exec_wait_events(c);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
             case Cmd::Kind::Dispatch: {
                 if (cond_skip) break;
                 VkResult r = run_dispatch_cmd(c);
@@ -13887,6 +14799,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                             if (sc.kind != Cmd::Kind::Barrier &&
                                 sc.kind != Cmd::Kind::SetEvent &&
                                 sc.kind != Cmd::Kind::ResetEvent &&
+                                sc.kind != Cmd::Kind::WaitEvents &&
                                 sc.kind != Cmd::Kind::BeginQuery &&
                                 sc.kind != Cmd::Kind::EndQuery &&
                                 sc.kind != Cmd::Kind::WriteTimestamp &&
@@ -13910,16 +14823,21 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                               aurora::trace::Args());
                                     break;
                                 }
-                                case Cmd::Kind::SetEvent:
-                                    if (sc.event &&
-                                        is_obj(&sc.event->h, ObjType::Event))
-                                        sc.event->signaled = true;
+                                case Cmd::Kind::SetEvent: {
+                                    VkResult r = exec_set_event(sc);
+                                    if (r != VK_SUCCESS) return r;
                                     break;
-                                case Cmd::Kind::ResetEvent:
-                                    if (sc.event &&
-                                        is_obj(&sc.event->h, ObjType::Event))
-                                        sc.event->signaled = false;
+                                }
+                                case Cmd::Kind::ResetEvent: {
+                                    VkResult r = exec_reset_event(sc);
+                                    if (r != VK_SUCCESS) return r;
                                     break;
+                                }
+                                case Cmd::Kind::WaitEvents: {
+                                    VkResult r = exec_wait_events(sc);
+                                    if (r != VK_SUCCESS) return r;
+                                    break;
+                                }
                                 case Cmd::Kind::BeginQuery: {
                                     VkResult r = exec_begin_query(sc);
                                     if (r != VK_SUCCESS) return r;
@@ -15869,6 +16787,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         return false;
     };
     bool timeline_enabled = false;
+    bool sync2_requested = false;
     bool conditional_enabled = false;
     bool separate_ds_layouts_requested = false;
     bool host_query_reset_requested = false;
@@ -16004,6 +16923,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     const VkPhysicalDeviceVulkan13Features*>(s);
                 VkPhysicalDeviceVulkan13Features allowed{};
                 allowed.synchronization2 = VK_TRUE;
+                if (f->synchronization2) sync2_requested = true;
                 allowed.shaderIntegerDotProduct = VK_TRUE;
                 allowed.textureCompressionASTC_HDR = VK_TRUE;
                 allowed.dynamicRendering = VK_TRUE;
@@ -16081,10 +17001,15 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 // advertised dynamicRendering feature.
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
-                // Exactly one supported flag in each of these structs; any
-                // non-zero value is the advertised feature.
+                // Exactly one supported flag in this struct; any non-zero
+                // value is the advertised feature.
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceSynchronization2Features*>(s);
+                if (f->synchronization2) sync2_requested = true;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
@@ -16451,6 +17376,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->phys = physical_device();
     dev->props = g_physical.props;
     dev->timeline_semaphore = timeline_enabled;
+    dev->synchronization2 = sync2_requested;
     dev->conditional_rendering = conditional_enabled;
     dev->depth_clamp = depth_clamp_enabled;
     dev->depth_bias_clamp = depth_bias_clamp_enabled;
@@ -16799,6 +17725,7 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                     return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
+        std::set<VkCommandBuffer_T*> command_buffers;
         for (uint32_t c = 0; c < s.commandBufferCount; ++c) {
             VkCommandBuffer cb = s.pCommandBuffers[c];
             if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
@@ -16807,6 +17734,11 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
+            if (!command_buffers.insert(cmd).second) {
+                ICD_ERROR("vkQueueSubmit: command buffer appears more than "
+                          "once in one submission");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (cmd->device != d) {
                 ICD_ERROR("vkQueueSubmit: command buffer belongs to a "
                           "different device");
@@ -16900,6 +17832,11 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
     }
     VkDevice_T* d = queue->device;
     if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (!d->synchronization2) {
+        ICD_ERROR("vkQueueSubmit2: the synchronization2 feature must be "
+                  "enabled at device creation");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     if (submitCount > 0 && !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
     VkFence_T* fence_obj = nullptr;
     if (fence) {
@@ -16943,6 +17880,21 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
     // Timeline waits/signals may not name the host pipeline stage.
     auto validate_info = [&](const VkSemaphoreSubmitInfo& info,
                              bool wait) -> VkResult {
+        if (info.sType != VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO ||
+            info.pNext != nullptr) {
+            ICD_ERROR("vkQueueSubmit2: bad semaphore submit sType or pNext");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (info.deviceIndex != 0) {
+            ICD_ERROR("vkQueueSubmit2: semaphore submit deviceIndex %u is "
+                      "outside the single-device subset", info.deviceIndex);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!validate_sync2_stage_mask(
+                d, info.stageMask, "vkQueueSubmit2",
+                wait ? "semaphore wait stageMask"
+                     : "semaphore signal stageMask"))
+            return VK_ERROR_INITIALIZATION_FAILED;
         VkSemaphore_T* semp = nullptr;
         VkResult sr = check_semaphore(info.semaphore, d, &semp,
                                       "vkQueueSubmit2");
@@ -16963,6 +17915,16 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
 
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo2& s = pSubmits[i];
+        if (s.sType != VK_STRUCTURE_TYPE_SUBMIT_INFO_2 || s.pNext != nullptr) {
+            ICD_ERROR("vkQueueSubmit2: bad VkSubmitInfo2 sType or unsupported "
+                      "pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s.flags != 0) {
+            ICD_ERROR("vkQueueSubmit2: unsupported submit flags 0x%x",
+                      static_cast<unsigned>(s.flags));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (s.waitSemaphoreInfoCount > 0 && !s.pWaitSemaphoreInfos) {
             ICD_ERROR("vkQueueSubmit2: pWaitSemaphoreInfos is null");
             return VK_ERROR_INITIALIZATION_FAILED;
@@ -16995,15 +17957,34 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                 !stage_signal(semp, info.value))
                 return VK_ERROR_INITIALIZATION_FAILED;
         }
+        std::set<VkCommandBuffer_T*> command_buffers;
         for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c) {
+            const VkCommandBufferSubmitInfo& cbi = s.pCommandBufferInfos[c];
+            if (cbi.sType != VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO ||
+                cbi.pNext != nullptr) {
+                ICD_ERROR("vkQueueSubmit2: bad command buffer submit sType "
+                          "or unsupported pNext chain");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (cbi.deviceMask != 0 && cbi.deviceMask != 1) {
+                ICD_ERROR("vkQueueSubmit2: command buffer deviceMask 0x%x is "
+                          "outside the single-device subset",
+                          cbi.deviceMask);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(
-                s.pCommandBufferInfos[c].commandBuffer);
+                cbi.commandBuffer);
             if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
                         ObjType::CommandBuffer)) {
                 ICD_ERROR("vkQueueSubmit2: invalid command buffer");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
+            if (!command_buffers.insert(cmd).second) {
+                ICD_ERROR("vkQueueSubmit2: command buffer appears more than "
+                          "once in one submission");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (cmd->device != d) {
                 ICD_ERROR("vkQueueSubmit2: command buffer belongs to a "
                           "different device");
@@ -17071,6 +18052,12 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
     if (fence_obj) fence_obj->signaled = true;
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkQueueSubmit2KHR(VkQueue queue, uint32_t submitCount,
+                  const VkSubmitInfo2* pSubmits, VkFence fence) {
+    return vkQueueSubmit2(queue, submitCount, pSubmits, fence);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue queue) {
@@ -27214,6 +28201,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                 if (sc.kind != Cmd::Kind::Barrier &&
                     sc.kind != Cmd::Kind::SetEvent &&
                     sc.kind != Cmd::Kind::ResetEvent &&
+                    sc.kind != Cmd::Kind::WaitEvents &&
                     sc.kind != Cmd::Kind::BeginQuery &&
                     sc.kind != Cmd::Kind::EndQuery &&
                     sc.kind != Cmd::Kind::WriteTimestamp &&
@@ -29881,18 +30869,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage2KHR(
     vkCmdResolveImage2(commandBuffer, pResolveImageInfo);
 }
 
-namespace {
-// Vulkan queue-family ownership transfer rules: a barrier transfers
-// ownership only when src and dst differ and at least one is not
-// VK_QUEUE_FAMILY_IGNORED.  Equal non-ignored indices (including 0 == 0)
-// are treated as a same-family no-op, not a transfer.
-bool queue_family_ownership_transfer(uint32_t src, uint32_t dst) {
-    return src != dst &&
-           (src != VK_QUEUE_FAMILY_IGNORED ||
-            dst != VK_QUEUE_FAMILY_IGNORED);
-}
-}  // namespace
-
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask,
     VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags,
@@ -29909,126 +30885,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             .num("bufferMemoryBarrierCount", bufferMemoryBarrierCount)
             .num("imageMemoryBarrierCount", imageMemoryBarrierCount));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
-    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier")) return;
-    (void)srcStageMask;
-    (void)dstStageMask;
-    (void)dependencyFlags;
-    // Memory barriers are validated but a no-op to record: RefBackend
-    // execution is synchronous and the submit-time fence orders all device
-    // memory.  A real sequencer fence is still issued when the barrier
-    // executes (see execute_command_buffer).
-    if (memoryBarrierCount > 0 && !pMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier: null memory barrier array");
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier"))
+        return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdPipelineBarrier: pipeline barriers inside dynamic "
+                  "rendering require dynamicRenderingLocalRead, which is not "
+                  "implemented");
         return;
     }
-    if (bufferMemoryBarrierCount > 0 && !pBufferMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier: null buffer barrier array");
+    if ((dependencyFlags & ~VK_DEPENDENCY_BY_REGION_BIT) != 0) {
+        ICD_ERROR("vkCmdPipelineBarrier: unsupported dependencyFlags 0x%x",
+                  static_cast<unsigned>(dependencyFlags));
         return;
     }
-    if (imageMemoryBarrierCount > 0 && !pImageMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier: null image barrier array");
-        return;
-    }
-    for (uint32_t i = 0; i < bufferMemoryBarrierCount; ++i) {
-        const VkBufferMemoryBarrier& b = pBufferMemoryBarriers[i];
-        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(b.buffer);
-        if (!is_obj(&buf->h, ObjType::Buffer)) {
-            ICD_ERROR("vkCmdPipelineBarrier: buffer barrier %u uses an "
-                      "invalid buffer",
-                      i);
-            return;
-        }
-        if (queue_family_ownership_transfer(b.srcQueueFamilyIndex,
-                                            b.dstQueueFamilyIndex)) {
-            ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
-                      "are not supported");
-            return;
-        }
-        const VkDeviceSize bsize = b.size == VK_WHOLE_SIZE
-                                       ? buf->size - b.offset
-                                       : b.size;
-        if (b.offset > buf->size || bsize > buf->size - b.offset) {
-            ICD_ERROR("vkCmdPipelineBarrier: buffer barrier %u is out of "
-                      "range",
-                      i);
-            return;
-        }
-    }
+    const bool inside_rp = commandBuffer->active_render_pass != nullptr;
     std::vector<Cmd::ImageLayoutTransition> barrier_transitions;
-    for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
-        const VkImageMemoryBarrier& ib = pImageMemoryBarriers[i];
-        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
-        if (!is_obj(&img->h, ObjType::Image)) {
-            ICD_ERROR("vkCmdPipelineBarrier: image barrier %u uses an invalid "
-                      "image",
-                      i);
-            return;
-        }
-        if (queue_family_ownership_transfer(ib.srcQueueFamilyIndex,
-                                            ib.dstQueueFamilyIndex)) {
-            ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
-                      "are not supported");
-            return;
-        }
-        const bool depth_image = image_uses_depth_aspect(img);
-        const bool storage_only = is_storage_only_format(img->info.format) &&
-            !is_integer_sampled_format(img->info.format);
-        const bool separate_ds =
-            reinterpret_cast<VkDevice_T*>(commandBuffer->device)
-                ->separate_depth_stencil_layouts;
-        const bool layouts_ok = storage_only
-            ? (is_storage_image_layout(ib.oldLayout) &&
-               is_storage_image_layout(ib.newLayout))
-            : (depth_image
-                ? (is_supported_depth_transfer_layout(ib.oldLayout, separate_ds) &&
-                   is_supported_depth_transfer_layout(ib.newLayout, separate_ds))
-                : (is_supported_color_layout(ib.oldLayout) &&
-                   is_supported_color_layout(ib.newLayout)));
-        if (!layouts_ok) {
-            ICD_ERROR("vkCmdPipelineBarrier: image layout transition %d -> %d "
-                      "is outside the graphics subset",
-                      static_cast<int>(ib.oldLayout),
-                      static_cast<int>(ib.newLayout));
-            return;
-        }
-        const VkImageSubresourceRange& r = ib.subresourceRange;
-        const VkImageAspectFlags allowed_aspect =
-            depth_image
-                ? image_allowed_aspect_mask(img)
-                : VK_IMAGE_ASPECT_COLOR_BIT;
-        const uint32_t bar_mips = img->info.mipLevels ? img->info.mipLevels : 1;
-        const uint32_t bar_layers = image_array_layers(img);
-        if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
-            r.baseMipLevel != 0 ||
-            (r.levelCount != 1 && r.levelCount != bar_mips &&
-             r.levelCount != VK_REMAINING_MIP_LEVELS) ||
-            r.baseArrayLayer != 0 ||
-            (r.layerCount != 1 && r.layerCount != bar_layers &&
-             r.layerCount != VK_REMAINING_ARRAY_LAYERS)) {
-            ICD_ERROR("vkCmdPipelineBarrier: image barriers need base mip 0, "
-                      "1/all %u mips or REMAINING_MIP_LEVELS, base layer 0 "
-                      "and 1/all %u layers or REMAINING_ARRAY_LAYERS",
-                      bar_mips, bar_layers);
-            return;
-        }
-        if (depth_image &&
-            (!depth_layout_valid_for_aspects(ib.oldLayout, r.aspectMask,
-                                             separate_ds) ||
-             !depth_layout_valid_for_aspects(ib.newLayout, r.aspectMask,
-                                             separate_ds))) {
-            ICD_ERROR("vkCmdPipelineBarrier: depth/stencil layouts %d -> %d "
-                      "are not valid for aspect mask 0x%x",
-                      static_cast<int>(ib.oldLayout),
-                      static_cast<int>(ib.newLayout),
-                      static_cast<unsigned>(r.aspectMask));
-            return;
-        }
-        // Layout transitions are deferred to execution: every supported
-        // layout addresses the same linear device memory, but an earlier
-        // command in this buffer must still observe the layout in effect at
-        // its position in the command stream.
-        barrier_transitions.push_back({img, ib.newLayout});
-    }
+    if (!validate_legacy_barriers(
+            dev, commandBuffer, srcStageMask, dstStageMask,
+            memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
+            pBufferMemoryBarriers, imageMemoryBarrierCount,
+            pImageMemoryBarriers, "vkCmdPipelineBarrier", inside_rp, false,
+            inside_rp, &barrier_transitions))
+        return;
     Cmd c;
     c.kind = Cmd::Kind::Barrier;
     c.image_layout_transitions = std::move(barrier_transitions);
@@ -30050,129 +30929,37 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                  pDependencyInfo ? pDependencyInfo->imageMemoryBarrierCount
                                 : 0));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier2")) return;
-    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier2")) return;
-    if (!pDependencyInfo) {
-        ICD_ERROR("vkCmdPipelineBarrier2: null pDependencyInfo");
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdPipelineBarrier2"))
+        return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (!dev->synchronization2) {
+        ICD_ERROR("vkCmdPipelineBarrier2: the synchronization2 feature must "
+                  "be enabled at device creation");
         return;
     }
-    if (pDependencyInfo->memoryBarrierCount > 0 &&
-        !pDependencyInfo->pMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier2: null memory barrier array");
+    if (commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdPipelineBarrier2: pipeline barriers inside dynamic "
+                  "rendering require dynamicRenderingLocalRead, which is not "
+                  "implemented");
         return;
     }
-    if (pDependencyInfo->bufferMemoryBarrierCount > 0 &&
-        !pDependencyInfo->pBufferMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier2: null buffer barrier array");
-        return;
-    }
-    if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
-        !pDependencyInfo->pImageMemoryBarriers) {
-        ICD_ERROR("vkCmdPipelineBarrier2: null image barrier array");
-        return;
-    }
-    for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; ++i) {
-        const VkBufferMemoryBarrier2& b =
-            pDependencyInfo->pBufferMemoryBarriers[i];
-        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(b.buffer);
-        if (!is_obj(&buf->h, ObjType::Buffer)) {
-            ICD_ERROR("vkCmdPipelineBarrier2: buffer barrier %u uses an "
-                      "invalid buffer",
-                      i);
-            return;
-        }
-        if (queue_family_ownership_transfer(b.srcQueueFamilyIndex,
-                                            b.dstQueueFamilyIndex)) {
-            ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
-                      "are not supported");
-            return;
-        }
-        const VkDeviceSize bsize = b.size == VK_WHOLE_SIZE
-                                       ? buf->size - b.offset
-                                       : b.size;
-        if (b.offset > buf->size || bsize > buf->size - b.offset) {
-            ICD_ERROR("vkCmdPipelineBarrier2: buffer barrier %u is out of "
-                      "range",
-                      i);
-            return;
-        }
-    }
+    const bool inside_rp = commandBuffer->active_render_pass != nullptr;
+    DependencySnapshot snapshot;
     std::vector<Cmd::ImageLayoutTransition> barrier2_transitions;
-    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
-        const VkImageMemoryBarrier2& ib =
-            pDependencyInfo->pImageMemoryBarriers[i];
-        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
-        if (!is_obj(&img->h, ObjType::Image)) {
-            ICD_ERROR("vkCmdPipelineBarrier2: image barrier %u uses an invalid "
-                      "image",
-                      i);
-            return;
-        }
-        if (queue_family_ownership_transfer(ib.srcQueueFamilyIndex,
-                                            ib.dstQueueFamilyIndex)) {
-            ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
-                      "are not supported");
-            return;
-        }
-        const bool depth_image = image_uses_depth_aspect(img);
-        const bool storage_only = is_storage_only_format(img->info.format) &&
-            !is_integer_sampled_format(img->info.format);
-        const bool separate_ds =
-            reinterpret_cast<VkDevice_T*>(commandBuffer->device)
-                ->separate_depth_stencil_layouts;
-        const bool layouts_ok = storage_only
-            ? (is_storage_image_layout(ib.oldLayout) &&
-               is_storage_image_layout(ib.newLayout))
-            : (depth_image
-                ? (is_supported_depth_transfer_layout(ib.oldLayout, separate_ds) &&
-                   is_supported_depth_transfer_layout(ib.newLayout, separate_ds))
-                : (is_supported_color_layout(ib.oldLayout) &&
-                   is_supported_color_layout(ib.newLayout)));
-        if (!layouts_ok) {
-            ICD_ERROR("vkCmdPipelineBarrier2: image layout transition %d -> %d "
-                      "is outside the graphics subset",
-                      static_cast<int>(ib.oldLayout),
-                      static_cast<int>(ib.newLayout));
-            return;
-        }
-        const VkImageSubresourceRange& r = ib.subresourceRange;
-        const VkImageAspectFlags allowed_aspect =
-            depth_image
-                ? image_allowed_aspect_mask(img)
-                : VK_IMAGE_ASPECT_COLOR_BIT;
-        const uint32_t bar2_mips =
-            img->info.mipLevels ? img->info.mipLevels : 1;
-        const uint32_t bar2_layers = image_array_layers(img);
-        if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
-            r.baseMipLevel != 0 ||
-            (r.levelCount != 1 && r.levelCount != bar2_mips &&
-             r.levelCount != VK_REMAINING_MIP_LEVELS) ||
-            r.baseArrayLayer != 0 ||
-            (r.layerCount != 1 && r.layerCount != bar2_layers &&
-             r.layerCount != VK_REMAINING_ARRAY_LAYERS)) {
-            ICD_ERROR("vkCmdPipelineBarrier2: image barriers need base mip 0, "
-                      "1/all %u mips or REMAINING_MIP_LEVELS, base layer 0 "
-                      "and 1/all %u layers or REMAINING_ARRAY_LAYERS",
-                      bar2_mips, bar2_layers);
-            return;
-        }
-        if (depth_image &&
-            (!depth_layout_valid_for_aspects(ib.oldLayout, r.aspectMask,
-                                             separate_ds) ||
-             !depth_layout_valid_for_aspects(ib.newLayout, r.aspectMask,
-                                             separate_ds))) {
-            ICD_ERROR("vkCmdPipelineBarrier2: depth/stencil layouts %d -> %d "
-                      "are not valid for aspect mask 0x%x",
-                      static_cast<int>(ib.oldLayout),
-                      static_cast<int>(ib.newLayout),
-                      static_cast<unsigned>(r.aspectMask));
-            return;
-        }
-        barrier2_transitions.push_back({img, ib.newLayout});
-    }
+    if (!validate_sync2_dependency_info(
+            dev, commandBuffer, pDependencyInfo, "vkCmdPipelineBarrier2",
+            "pDependencyInfo", VK_DEPENDENCY_BY_REGION_BIT, false, false,
+            inside_rp, inside_rp, &snapshot, &barrier2_transitions))
+        return;
     Cmd c;
     c.kind = Cmd::Kind::Barrier;
     c.image_layout_transitions = std::move(barrier2_transitions);
     commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2KHR(
+    VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo) {
+    vkCmdPipelineBarrier2(commandBuffer, pDependencyInfo);
 }
 
 namespace {
@@ -30188,40 +30975,102 @@ VkEvent_T* validate_event_for_command(VkCommandBuffer commandBuffer,
     }
     return e;
 }
+
+bool reject_event_inside_render_pass(VkCommandBuffer cb, const char* who) {
+    if (cb->active_render_pass || cb->active_dynamic_rendering) {
+        ICD_ERROR("%s: event set/reset commands must be recorded outside a "
+                  "render pass instance",
+                  who);
+        return true;
+    }
+    return false;
+}
+
+bool validate_legacy_event_stage_mask(VkDevice_T* dev,
+                                      VkPipelineStageFlags stageMask,
+                                      const char* api) {
+    if (!validate_sync2_stage_mask(
+            dev, static_cast<VkPipelineStageFlags2>(stageMask), api,
+            "stageMask"))
+        return false;
+    if (stageMask & VK_PIPELINE_STAGE_HOST_BIT) {
+        ICD_ERROR("%s: stageMask must not include HOST", api);
+        return false;
+    }
+    if (!dev->synchronization2 && stageMask == 0) {
+        ICD_ERROR("%s: zero stageMask requires the synchronization2 feature",
+                  api);
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent(
-    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
-    (void)stageMask;
-    VkEvent_T* e = validate_event_for_command(commandBuffer, event,
-                                              "vkCmdSetEvent");
+    VkCommandBuffer commandBuffer, VkEvent event,
+    VkPipelineStageFlags stageMask) {
+    VkEvent_T* e =
+        validate_event_for_command(commandBuffer, event, "vkCmdSetEvent");
     if (!e) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (reject_event_inside_render_pass(commandBuffer, "vkCmdSetEvent"))
+        return;
+    if (!validate_legacy_event_stage_mask(dev, stageMask, "vkCmdSetEvent"))
+        return;
     Cmd c;
     c.kind = Cmd::Kind::SetEvent;
     c.event = e;
+    c.event_sync2 = false;
+    c.event_stage_mask = stageMask;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(
-    VkCommandBuffer commandBuffer, VkEvent event, VkPipelineStageFlags stageMask) {
-    (void)stageMask;
-    VkEvent_T* e = validate_event_for_command(commandBuffer, event,
-                                              "vkCmdResetEvent");
+    VkCommandBuffer commandBuffer, VkEvent event,
+    VkPipelineStageFlags stageMask) {
+    VkEvent_T* e =
+        validate_event_for_command(commandBuffer, event, "vkCmdResetEvent");
     if (!e) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (reject_event_inside_render_pass(commandBuffer, "vkCmdResetEvent"))
+        return;
+    if (!validate_legacy_event_stage_mask(dev, stageMask, "vkCmdResetEvent"))
+        return;
     Cmd c;
     c.kind = Cmd::Kind::ResetEvent;
     c.event = e;
+    c.event_sync2 = false;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2(
     VkCommandBuffer commandBuffer, VkEvent event,
     const VkDependencyInfo* pDependencyInfo) {
-    if (!pDependencyInfo) {
-        ICD_ERROR("vkCmdSetEvent2: null pDependencyInfo");
+    VkEvent_T* e =
+        validate_event_for_command(commandBuffer, event, "vkCmdSetEvent2");
+    if (!e) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (!dev->synchronization2) {
+        ICD_ERROR("vkCmdSetEvent2: the synchronization2 feature must be "
+                  "enabled at device creation");
         return;
     }
-    vkCmdSetEvent(commandBuffer, event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    if (reject_event_inside_render_pass(commandBuffer, "vkCmdSetEvent2"))
+        return;
+    DependencySnapshot snapshot;
+    std::vector<Cmd::ImageLayoutTransition> transitions;
+    if (!validate_sync2_dependency_info(
+            dev, commandBuffer, pDependencyInfo, "vkCmdSetEvent2",
+            "pDependencyInfo", 0, true, true, false, false, &snapshot,
+            &transitions))
+        return;
+    Cmd c;
+    c.kind = Cmd::Kind::SetEvent;
+    c.event = e;
+    c.event_sync2 = true;
+    c.event_dependency = std::move(snapshot);
+    c.image_layout_transitions = std::move(transitions);
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2KHR(
@@ -30233,8 +31082,29 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2KHR(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2(
     VkCommandBuffer commandBuffer, VkEvent event,
     VkPipelineStageFlags2 stageMask) {
-    (void)stageMask;
-    vkCmdResetEvent(commandBuffer, event, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+    VkEvent_T* e =
+        validate_event_for_command(commandBuffer, event, "vkCmdResetEvent2");
+    if (!e) return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (!dev->synchronization2) {
+        ICD_ERROR("vkCmdResetEvent2: the synchronization2 feature must be "
+                  "enabled at device creation");
+        return;
+    }
+    if (reject_event_inside_render_pass(commandBuffer, "vkCmdResetEvent2"))
+        return;
+    if (!validate_sync2_stage_mask(dev, stageMask, "vkCmdResetEvent2",
+                                   "stageMask"))
+        return;
+    if (stageMask & VK_PIPELINE_STAGE_2_HOST_BIT) {
+        ICD_ERROR("vkCmdResetEvent2: stageMask must not include HOST");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::ResetEvent;
+    c.event = e;
+    c.event_sync2 = true;
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2KHR(
@@ -30251,42 +31121,127 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(
     const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount,
     const VkImageMemoryBarrier* pImageMemoryBarriers) {
-    (void)srcStageMask;
-    (void)dstStageMask;
-    if (eventCount > 0 && !pEvents) {
+    if (!check_recording(commandBuffer, "vkCmdWaitEvents")) return;
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdWaitEvents"))
+        return;
+    if (eventCount == 0) {
+        ICD_ERROR("vkCmdWaitEvents: eventCount must be greater than 0");
+        return;
+    }
+    if (!pEvents) {
         ICD_ERROR("vkCmdWaitEvents: null event array");
         return;
     }
-    for (uint32_t i = 0; i < eventCount; ++i)
-        if (!validate_event_for_command(commandBuffer, pEvents[i],
-                                        "vkCmdWaitEvents"))
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdWaitEvents: wait events inside dynamic rendering is "
+                  "outside the bounded dynamic-rendering subset");
+        return;
+    }
+    const bool inside_rp = commandBuffer->active_render_pass != nullptr;
+    std::vector<VkEvent_T*> events;
+    events.reserve(eventCount);
+    std::set<VkEvent_T*> unique_events;
+    for (uint32_t i = 0; i < eventCount; ++i) {
+        VkEvent_T* e = reinterpret_cast<VkEvent_T*>(pEvents[i]);
+        if (!is_obj(&e->h, ObjType::Event) || e->device != dev) {
+            ICD_ERROR("vkCmdWaitEvents: event %u is an invalid VkEvent handle",
+                      i);
             return;
-    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                         VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0,
-                         memoryBarrierCount, pMemoryBarriers,
-                         bufferMemoryBarrierCount, pBufferMemoryBarriers,
-                         imageMemoryBarrierCount, pImageMemoryBarriers);
+        }
+        if (!unique_events.insert(e).second) {
+            ICD_ERROR("vkCmdWaitEvents: duplicate event handle in pEvents is "
+                      "outside the bounded wait set");
+            return;
+        }
+        events.push_back(e);
+    }
+    if (inside_rp && (srcStageMask & VK_PIPELINE_STAGE_HOST_BIT)) {
+        ICD_ERROR("vkCmdWaitEvents: srcStageMask must not include HOST inside "
+                  "a render pass");
+        return;
+    }
+    std::vector<Cmd::ImageLayoutTransition> transitions;
+    if (!validate_legacy_barriers(
+            dev, commandBuffer, srcStageMask, dstStageMask,
+            memoryBarrierCount, pMemoryBarriers, bufferMemoryBarrierCount,
+            pBufferMemoryBarriers, imageMemoryBarrierCount,
+            pImageMemoryBarriers, "vkCmdWaitEvents", inside_rp,
+            inside_rp, false, &transitions))
+        return;
+    Cmd c;
+    c.kind = Cmd::Kind::WaitEvents;
+    c.wait_sync2 = false;
+    c.wait_events = std::move(events);
+    c.wait_legacy_src_stage = srcStageMask;
+    c.wait_legacy_dst_stage = dstStageMask;
+    c.image_layout_transitions = std::move(transitions);
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(
     VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents,
     const VkDependencyInfo* pDependencyInfos) {
-    if (eventCount > 0 && (!pEvents || !pDependencyInfos)) {
+    if (!check_recording(commandBuffer, "vkCmdWaitEvents2")) return;
+    if (reject_sync_secondary_command(commandBuffer, "vkCmdWaitEvents2"))
+        return;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (!dev->synchronization2) {
+        ICD_ERROR("vkCmdWaitEvents2: the synchronization2 feature must be "
+                  "enabled at device creation");
+        return;
+    }
+    if (eventCount == 0) {
+        ICD_ERROR("vkCmdWaitEvents2: eventCount must be greater than 0");
+        return;
+    }
+    if (!pEvents || !pDependencyInfos) {
         ICD_ERROR("vkCmdWaitEvents2: null event or dependency array");
         return;
     }
-    if (!check_recording(commandBuffer, "vkCmdWaitEvents2")) return;
-    if (reject_sync_secondary_command(commandBuffer, "vkCmdWaitEvents2")) return;
+    if (commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdWaitEvents2: wait events inside dynamic rendering is "
+                  "outside the bounded dynamic-rendering subset");
+        return;
+    }
+    const bool inside_rp = commandBuffer->active_render_pass != nullptr;
+    std::vector<VkEvent_T*> events;
+    events.reserve(eventCount);
+    std::set<VkEvent_T*> unique_events;
     for (uint32_t i = 0; i < eventCount; ++i) {
         VkEvent_T* e = reinterpret_cast<VkEvent_T*>(pEvents[i]);
-        if (!is_obj(&e->h, ObjType::Event) ||
-            e->device != reinterpret_cast<VkDevice_T*>(commandBuffer->device)) {
-            ICD_ERROR("vkCmdWaitEvents2: invalid event handle");
+        if (!is_obj(&e->h, ObjType::Event) || e->device != dev) {
+            ICD_ERROR("vkCmdWaitEvents2: event %u is an invalid VkEvent handle",
+                      i);
             return;
         }
+        if (!unique_events.insert(e).second) {
+            ICD_ERROR("vkCmdWaitEvents2: duplicate event handle in pEvents is "
+                      "outside the bounded wait set");
+            return;
+        }
+        events.push_back(e);
+    }
+    std::vector<DependencySnapshot> deps;
+    deps.reserve(eventCount);
+    std::vector<Cmd::ImageLayoutTransition> transitions;
+    for (uint32_t i = 0; i < eventCount; ++i) {
+        char where[64];
+        std::snprintf(where, sizeof where, "pDependencyInfos[%u]", i);
+        DependencySnapshot snap;
+        if (!validate_sync2_dependency_info(
+                dev, commandBuffer, &pDependencyInfos[i], "vkCmdWaitEvents2",
+                where, 0, inside_rp, false, inside_rp, false, &snap,
+                &transitions))
+            return;
+        deps.push_back(std::move(snap));
     }
     Cmd c;
-    c.kind = Cmd::Kind::Barrier;
+    c.kind = Cmd::Kind::WaitEvents;
+    c.wait_sync2 = true;
+    c.wait_events = std::move(events);
+    c.wait_dependencies = std::move(deps);
+    c.image_layout_transitions = std::move(transitions);
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -30625,6 +31580,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice device,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     e->signaled = true;
+    e->signal_source = EventSignalSource::Host;
+    e->legacy_stage_mask = 0;
+    e->sync2_dependency = DependencySnapshot{};
     return VK_SUCCESS;
 }
 
@@ -30639,6 +31597,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice device,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     e->signaled = false;
+    e->signal_source = EventSignalSource::None;
+    e->legacy_stage_mask = 0;
+    e->sync2_dependency = DependencySnapshot{};
     return VK_SUCCESS;
 }
 
@@ -30937,6 +31898,74 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
     commandBuffer->cmds.push_back(std::move(c));
 }
 
+namespace {
+bool timestamp_command_common(VkCommandBuffer commandBuffer,
+                              VkPipelineStageFlags2 stage,
+                              VkQueryPool queryPool, uint32_t query,
+                              bool sync2, const char* api) {
+    if (!check_recording(commandBuffer, api)) return false;
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(commandBuffer->device);
+    if (sync2 && !dev->synchronization2) {
+        ICD_ERROR("%s: the synchronization2 feature must be enabled at "
+                  "device creation", api);
+        return false;
+    }
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool) || q->device != dev) {
+        ICD_ERROR("%s: invalid query pool", api);
+        return false;
+    }
+    if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
+        ICD_ERROR("%s: only timestamp query pools are supported", api);
+        return false;
+    }
+    if (query >= q->count) {
+        ICD_ERROR("%s: query %u is outside the %u-query pool", api, query,
+                  q->count);
+        return false;
+    }
+    if (!validate_sync2_stage_mask(dev, stage, api, "stage")) return false;
+    if (stage == 0 || (stage & (stage - 1)) != 0) {
+        ICD_ERROR("%s: stage 0x%llx must name exactly one pipeline stage",
+                  api, static_cast<unsigned long long>(stage));
+        return false;
+    }
+    if (stage & VK_PIPELINE_STAGE_2_HOST_BIT) {
+        ICD_ERROR("%s: stage must not be the HOST stage", api);
+        return false;
+    }
+    // Multiview timestamp writes consume one query per view.  The bounded
+    // query path writes exactly one device timestamp, so reject multiview
+    // render-pass timestamps loudly rather than under-writing the pool.
+    uint32_t view_mask = 0;
+    if (commandBuffer->active_dynamic_rendering) {
+        view_mask = commandBuffer->active_view_mask;
+    } else if (commandBuffer->active_render_pass) {
+        const VkRenderPass_T* rp = commandBuffer->active_render_pass;
+        if (commandBuffer->active_subpass < rp->subpasses.size())
+            view_mask = rp->subpasses[commandBuffer->active_subpass].view_mask;
+    } else if (commandBuffer->inherited_render_pass) {
+        const VkRenderPass_T* rp = commandBuffer->inherited_render_pass;
+        if (commandBuffer->inherited_subpass < rp->subpasses.size())
+            view_mask =
+                rp->subpasses[commandBuffer->inherited_subpass].view_mask;
+    }
+    if (__builtin_popcount(view_mask) > 1) {
+        ICD_ERROR("%s: multiview render-pass timestamp queries are outside "
+                  "the bounded single-query timestamp subset", api);
+        return false;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::WriteTimestamp;
+    c.query_pool = q;
+    c.query_index = query;
+    c.query_count = 1;
+    c.timestamp_stage = stage;
+    commandBuffer->cmds.push_back(std::move(c));
+    return true;
+}
+}  // namespace
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
     VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
     VkQueryPool queryPool, uint32_t query) {
@@ -30946,41 +31975,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
             .num("stage", static_cast<int>(pipelineStage))
             .u64("queryPool", reinterpret_cast<uintptr_t>(queryPool))
             .num("query", query));
-    if (!check_recording(commandBuffer, "vkCmdWriteTimestamp")) return;
-    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
-    if (!is_obj(&q->h, ObjType::QueryPool)) {
-        ICD_ERROR("vkCmdWriteTimestamp: invalid query pool");
-        return;
-    }
-    if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
-        ICD_ERROR("vkCmdWriteTimestamp: only timestamp query pools are "
-                  "supported");
-        return;
-    }
-    if (query >= q->count) {
-        ICD_ERROR("vkCmdWriteTimestamp: query %u is outside the %u-query pool",
-                  query, q->count);
-        return;
-    }
-    if (pipelineStage != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_VERTEX_SHADER_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
-        pipelineStage != VK_PIPELINE_STAGE_TRANSFER_BIT) {
-        ICD_ERROR("vkCmdWriteTimestamp: stage 0x%x is not a supported "
-                  "timestamp stage",
-                  static_cast<unsigned>(pipelineStage));
-        return;
-    }
-    Cmd c;
-    c.kind = Cmd::Kind::WriteTimestamp;
-    c.query_pool = q;
-    c.query_index = query;
-    c.query_count = 1;
-    c.timestamp_stage = pipelineStage;
-    commandBuffer->cmds.push_back(std::move(c));
+    timestamp_command_common(commandBuffer,
+                             static_cast<VkPipelineStageFlags2>(pipelineStage),
+                             queryPool, query, false, "vkCmdWriteTimestamp");
 }
 
 // G6.9b occlusion and core pipeline-statistics queries. Only occlusion and
@@ -32228,24 +33225,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPrivateData(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
     VkQueryPool queryPool, uint32_t query) {
-    const VkPipelineStageFlags2 supported =
-        VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
-        VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT |
-        VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT |
-        VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-        VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-    if (stage == 0 || (stage & ~supported) != 0 ||
-        (stage & (stage - 1)) != 0) {
-        ICD_ERROR("vkCmdWriteTimestamp2: stage 0x%llx is not a supported "
-                  "single timestamp stage",
-                  static_cast<unsigned long long>(stage));
-        return;
-    }
-    vkCmdWriteTimestamp(commandBuffer,
-                        static_cast<VkPipelineStageFlagBits>(stage), queryPool,
-                        query);
+    aurora::trace::Span trace_span(
+        "vkCmdWriteTimestamp2",
+        aurora::trace::Args()
+            .u64("stage", static_cast<uint64_t>(stage))
+            .u64("queryPool", reinterpret_cast<uintptr_t>(queryPool))
+            .num("query", query));
+    timestamp_command_common(commandBuffer, stage, queryPool, query, true,
+                             "vkCmdWriteTimestamp2");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp2KHR(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlags2 stage,
+    VkQueryPool queryPool, uint32_t query) {
+    vkCmdWriteTimestamp2(commandBuffer, stage, queryPool, query);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdSetRasterizerDiscardEnable(
