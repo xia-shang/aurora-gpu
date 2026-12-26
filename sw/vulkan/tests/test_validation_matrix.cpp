@@ -3,6 +3,7 @@
 // expected VkResult and leave no newly created object behind.
 #include <vulkan/vulkan.h>
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2205,8 +2206,18 @@ bool test_pipelines(Ctx& ctx) {
         rs2 = rs;
         rs2.depthBiasEnable = VK_TRUE;
         rs2.depthBiasSlopeFactor = 1.0f;
+        {
+            VkPipeline slope_pipe = VK_NULL_HANDLE;
+            VkResult rr = vkCreateGraphicsPipelines(
+                ctx.device, VK_NULL_HANDLE, 1, &c, nullptr, &slope_pipe);
+            EXPECT(rr == VK_SUCCESS && slope_pipe != VK_NULL_HANDLE,
+                   "depth bias slope factor accepted");
+            if (slope_pipe)
+                vkDestroyPipeline(ctx.device, slope_pipe, nullptr);
+        }
+        rs2.depthBiasSlopeFactor = std::nanf("");
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "depth bias slope factor rejected");
+                          "non-finite depth bias slope factor rejected");
         rs2 = rs;
         rs2.lineWidth = 9.0f;
         expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,

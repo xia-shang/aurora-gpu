@@ -173,6 +173,10 @@ struct RasterSampleInfo {
     // entries whose bit is set in `coverage_mask` are meaningful.
     float depth[8] = {0.0f, 0.0f, 0.0f, 0.0f,
                       0.0f, 0.0f, 0.0f, 0.0f};
+    // Maximum depth slope m = max(|dz/dx|, |dz/dy|) of the generating
+    // triangle in framebuffer space (Vulkan viewport depth [0,1] per pixel).
+    // Zero for point/line primitives.
+    float depth_slope = 0.0f;
 };
 
 // The fixed 4x sample positions in pixel space (x, y), with (0,0) at the

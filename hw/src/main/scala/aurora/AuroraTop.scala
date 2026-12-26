@@ -687,6 +687,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rScissorH = RegInit(0xFFFF.U(32.W))
   val rInterp = RegInit(false.B)
   val rInterp2 = RegInit(false.B)
+  val rBiasSlope = RegInit(false.B)
   val rNoPersp0 = RegInit(false.B)
   val rNoPersp1 = RegInit(false.B)
   val rCentroid0 = RegInit(false.B)
@@ -2219,7 +2220,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SCISSOR_Y.U(16.W) -> rScissorY.asUInt,
       HostRegs.RASTER_SCISSOR_W.U(16.W) -> rScissorW,
       HostRegs.RASTER_SCISSOR_H.U(16.W) -> rScissorH,
-      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(20.W), rCentroid3, rCentroid2,
+      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(19.W), rBiasSlope,
+        rCentroid3, rCentroid2,
         rNoPersp3, rNoPersp2, rInterp4, rInterp3,
         rCentroid1, rCentroid0, rNoPersp1, rNoPersp0, rInterp2, rInterp),
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
@@ -2992,6 +2994,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rNoPersp3 := io.host.wdata(9)
         rCentroid2 := io.host.wdata(10)
         rCentroid3 := io.host.wdata(11)
+        rBiasSlope := io.host.wdata(12)
       }
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
@@ -3826,8 +3829,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.centroid3 := Mux(cpEnableSrc, false.B, rCentroid3)
   // The CP DRAW descriptor is still the 1x layout; host MMIO selects MSAA.
   raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
-  // The CP DRAW descriptor has no derivative bit either; host MMIO owns it.
+  // The CP DRAW descriptor has no derivative or depth-bias-slope bit; host
+  // MMIO owns them.
   raster.io.derivatives := Mux(cpEnableSrc, false.B, rDeriv)
+  raster.io.biasSlope := Mux(cpEnableSrc, false.B, rBiasSlope)
   // The ring path is still triangle-only; the host MMIO path selects points
   // and lines, matching the assembler topology.
   raster.io.primKind := Mux(cpEnableSrc, 0.U, rPrimKind)

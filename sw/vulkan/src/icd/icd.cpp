@@ -559,6 +559,10 @@ struct GraphicsPipelineState {
     // depthBiasClamp is in depth-value units (0 disables the clamp); the raw
     // storage-unit clamp is computed from the attachment format in the ROP.
     float depth_bias_clamp = 0.0f;
+    // Polygon depth-bias slope factor (m = max(|dz/dx|, |dz/dy|) in
+    // framebuffer space). Applied per fragment with the constant term before
+    // clamping; bounded to triangle topology (point/line reject non-zero).
+    float depth_bias_slope = 0.0f;
     // G6.8 ROP v2 state. blend_mode uses the ROP encoding (0 none, 1
     // src-alpha, 2 additive, 3 min, 4 max, 5 subtract, 6 reverse-subtract,
     // 7 dst-alpha, 8 one-minus-src-alpha).
@@ -1155,6 +1159,7 @@ struct VkCommandBuffer_T {
     bool dyn_has_depth_bias = false;
     float dyn_depth_bias_constant = 0.0f;
     float dyn_depth_bias_clamp = 0.0f;
+    float dyn_depth_bias_slope = 0.0f;
     bool dyn_has_topology = false;
     VkPrimitiveTopology dyn_topology =
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -7959,19 +7964,34 @@ float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
 }
 
-// Convert the pipeline's normalized depth-bias state to a signed raw storage
-// unit offset. Vulkan defines o = r*constantFactor + slope*m and clamps o to
-// [-depthBiasClamp, +depthBiasClamp]; slope is bounded to zero in this
-// implementation. The RTL ROP applies the resulting raw offset itself.
+// Raw representable depth maximum for a bias-domain format encoding.
+// Host encoding: 0/1 D32_SFLOAT/D24 memory-domain (24-bit), 2 D32S8
+// (32-bit), 3 S8 (no depth), 4 D16 (16-bit).
+double depth_bias_raw_max(uint32_t depth_format) {
+    return depth_format == 4   ? 65535.0
+           : depth_format == 2 ? 4294967295.0
+           : depth_format == 3 ? 0.0
+                               : 16777215.0;
+}
+
+// Convert the pipeline's normalized depth-bias state and the generating
+// triangle's maximum depth slope m (framebuffer-space [0,1] depth per pixel)
+// to a signed raw storage unit offset. Vulkan defines
+//   o = dbclamp(m * slopeFactor + r * constantFactor)
+// with r = 1/raw_max for the fixed-point attachments and
+// dbclamp(x) = clamp(x, -depthBiasClamp, +depthBiasClamp) when clamp != 0.
+// In raw units the slope term is m*slopeFactor*raw_max and the constant term
+// is constantFactor; this function applies the clamp before rounding exactly
+// once. The host ROP and the RTL staging/early-Z/ROP paths consume the same
+// raw offset and saturate the biased depth to [0, raw_max].
 int32_t effective_depth_bias_units(float constant, float clamp,
-                                   uint32_t depth_format) {
-    if (constant == 0.0f && clamp == 0.0f) return 0;
-    const double raw_max = depth_format == 4   ? 65535.0
-                           : depth_format == 2 ? 4294967295.0
-                           : depth_format == 3 ? 0.0
-                                               : 16777215.0;
+                                   uint32_t depth_format, float slope = 0.0f,
+                                   double slope_m = 0.0) {
+    const double raw_max = depth_bias_raw_max(depth_format);
     if (!(raw_max > 0.0)) return 0;
-    double bias = static_cast<double>(constant);
+    if (constant == 0.0f && slope == 0.0f && clamp == 0.0f) return 0;
+    double bias = static_cast<double>(constant) +
+                  slope_m * static_cast<double>(slope) * raw_max;
     if (clamp > 0.0f) {
         const double limit = static_cast<double>(clamp) * raw_max;
         if (bias > limit) bias = limit;
@@ -7980,6 +8000,18 @@ int32_t effective_depth_bias_units(float constant, float clamp,
     if (bias > 2147483647.0) bias = 2147483647.0;
     if (bias < -2147483648.0) bias = -2147483648.0;
     return static_cast<int32_t>(std::llround(bias));
+}
+
+uint32_t depth_bias_raw_max_u32(uint32_t depth_format) {
+    const double max_value = depth_bias_raw_max(depth_format);
+    return max_value > 0.0 ? static_cast<uint32_t>(max_value) : 0u;
+}
+
+uint32_t apply_depth_bias_raw(uint32_t src, int32_t bias, uint32_t raw_max) {
+    int64_t biased = static_cast<int64_t>(src) + static_cast<int64_t>(bias);
+    if (biased < 0) biased = 0;
+    if (biased > static_cast<int64_t>(raw_max)) biased = raw_max;
+    return static_cast<uint32_t>(biased);
 }
 
 // Normalised depth-bias offset in the attachment's [0,1] depth domain, used
@@ -9364,6 +9396,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         depth_image && format_has_depth_aspect(depth_image->info.format);
     const bool stencil_aspect =
         depth_image && format_has_stencil_aspect(depth_image->info.format);
+    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect) {
+        *error = "vkCmdDraw: depth bias requires a depth aspect; "
+                 "S8_UINT stencil-only attachments reject depth bias";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const bool rtl_depth_test =
         p->graphics.depth_test_enable && depth_aspect;
     const bool rtl_depth_write =
@@ -9828,6 +9865,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.depth_min = fixed16_16(vp.minDepth);
     rj.depth_max = fixed16_16(vp.maxDepth);
     rj.depth_clamp = p->graphics.depth_clamp_enable;
+    rj.depth_bias_slope =
+        p->graphics.depth_bias_enable && p->graphics.depth_bias_slope != 0.0f;
     rj.cull_front = cull_front;
     rj.cull_back = cull_back;
     rj.front_ccw = front_ccw;
@@ -9936,32 +9975,73 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_SUCCESS;
     }
 
-    // D32 (and D32S8) compare and write full 32-bit depth words while D16
-    // compares/writes 16-bit UNORM storage; the RTL rasterizer emits 24-bit
-    // depths. Scale each fragment record's depth word (and each per-sample
-    // depth word for D32 at 4x/8x) once before the early-Z pass and the host
-    // glue/late ROP so both passes use the attachment's raw domain.
-    if ((depth_format == 2 || depth_format == 3) && produced != 0) {
+    // Map the RTL encoding to the host bias-domain encoding (D16 -> raw_max
+    // 65535, X8 -> 24-bit domain, S8 -> no depth domain).
+    const uint32_t rtl_bias_fmt = depth_format == 3   ? 4u
+                                 : depth_format == 4 ? 1u
+                                 : depth_format == 5 ? 3u
+                                                      : depth_format;
+    const uint32_t rtl_bias_raw_max = depth_bias_raw_max_u32(rtl_bias_fmt);
+    const bool rtl_bias_slope_enabled =
+        p->graphics.depth_bias_enable && p->graphics.depth_bias_slope != 0.0f;
+    const bool rtl_bias_active =
+        p->graphics.depth_bias_enable &&
+        (p->graphics.depth_bias_constant != 0.0f ||
+         p->graphics.depth_bias_slope != 0.0f ||
+         p->graphics.depth_bias_clamp != 0.0f);
+    auto rtl_slope_for_record = [&](const uint8_t* rec) -> double {
+        if (!rtl_bias_slope_enabled) return 0.0;
+        uint32_t mq = 0;
+        std::memcpy(&mq, rec + 12, 4);
+        return static_cast<double>(mq) / 16777215.0;
+    };
+    auto rtl_bias_units_for_record = [&](const uint8_t* rec) -> int32_t {
+        return effective_depth_bias_units(
+            p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
+            rtl_bias_fmt, p->graphics.depth_bias_slope,
+            rtl_slope_for_record(rec));
+    };
+
+    // D32_S8/D16 compare and write wider storage words while the RTL
+    // rasterizer emits 24-bit depths; scale each fragment record's depth word
+    // (and each per-sample depth word for MSAA) once before the early-Z pass
+    // and host glue/late ROP. Depth bias (constant+slope, clamped together) is
+    // applied in the same staging pass in the attachment's raw depth domain
+    // so early-Z/Hi-Z and the late ROP test/write the identical biased value.
+    const bool rtl_stage_depths =
+        (depth_format == 2 || depth_format == 3) ||
+        (rtl_bias_active && rtl_bias_raw_max > 0);
+    if (rtl_stage_depths && produced != 0) {
         const size_t bytes = static_cast<size_t>(produced) * frag_stride;
         std::vector<uint8_t> frecs(bytes);
         if (!device->memory.read(frag_buf.base, frecs.data(), bytes, &err)) {
             *error = "RTL depth fragment staging: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
-        auto scale_depth24 = [&](uint8_t* rec, size_t off) {
-            uint32_t d24 = 0;
-            std::memcpy(&d24, rec + off, 4);
-            const uint32_t scaled = depth_format == 2 ? depth24_to_32(d24)
-                                                      : depth16_from_24(d24);
-            std::memcpy(rec + off, &scaled, 4);
-        };
         for (uint32_t i = 0; i < produced; ++i) {
             uint8_t* rec = frecs.data() + static_cast<size_t>(i) * frag_stride;
+            const int32_t bias_units =
+                (rtl_bias_active && rtl_bias_raw_max > 0)
+                    ? rtl_bias_units_for_record(rec)
+                    : 0;
+            auto stage_depth = [&](size_t off) {
+                uint32_t v = 0;
+                std::memcpy(&v, rec + off, 4);
+                if (depth_format == 2) v = depth24_to_32(v);
+                else if (depth_format == 3) v = depth16_from_24(v);
+                if (rtl_bias_active && rtl_bias_raw_max > 0)
+                    v = apply_depth_bias_raw(v, bias_units,
+                                             rtl_bias_raw_max);
+                std::memcpy(rec + off, &v, 4);
+            };
             if (samples >= 4) {
+                // MSAA line 0 stays the rasterizer's 24-bit pixel/sample
+                // depth for gl_FragCoord.z; the per-sample side-line depths
+                // drive the early-Z/ROP tests and writes.
                 for (uint32_t s = 0; s < samples; ++s)
-                    scale_depth24(rec, 68 + 4 * s);
+                    stage_depth(68 + 4 * s);
             } else {
-                scale_depth24(rec, 8);
+                stage_depth(8);
             }
         }
         if (!device->memory.write(frag_buf.base, frecs.data(), bytes, &err)) {
@@ -10041,17 +10121,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         depth_raw(p->graphics.depth_bounds_max);
-    // Map the RTL encoding to the host bias-domain encoding (D16 -> raw_max
-    // 65535, X8 -> 24-bit domain, S8 -> no depth domain).
-    const uint32_t rtl_bias_fmt = depth_format == 3 ? 4u
-                                 : depth_format == 4 ? 1u
-                                 : depth_format == 5 ? 3u
-                                                     : depth_format;
-    const int32_t depth_bias_units = effective_depth_bias_units(
-        p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
-        rtl_bias_fmt);
-    const double rtl_bias_norm =
-        normalized_depth_bias(depth_bias_units, rtl_bias_fmt);
 
     // ---- early-Z: test-only pass before the fragment shader ---------------
     // The supported 1x/4x/8x paths run a test-only ROP pass over the rasterized
@@ -10161,7 +10230,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.depth_bounds_enable = rtl_depth_bounds;
         ez.depth_bounds_min = depth_bounds_min_raw;
         ez.depth_bounds_max = depth_bounds_max_raw;
-        ez.depth_bias = depth_bias_units;
+        ez.depth_bias = 0;  // bias already staged into the fragment depths
         if (stencil_used) {
             ez.stencil_enable = true;
             ez.stencil_func = static_cast<uint32_t>(ez_stencil.compareOp);
@@ -10341,7 +10410,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         pre.depth_bounds_enable = rtl_depth_bounds;
         pre.depth_bounds_min = depth_bounds_min_raw;
         pre.depth_bounds_max = depth_bounds_max_raw;
-        pre.depth_bias = depth_bias_units;
+        pre.depth_bias = 0;  // bias already staged into the fragment depths
         pre.query_addr =
             (qstate && qstate->active && qstate->pool &&
              qstate->pool->type == VK_QUERY_TYPE_OCCLUSION)
@@ -10558,8 +10627,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                : depth_word_is_d16
                                      ? depth_from_16(rtl_depth)
                                      : depth_from_24(d24);
-        if (rtl_bias_norm != 0.0) {
-            frag_depth = static_cast<float>(frag_depth + rtl_bias_norm);
+        // The 1x line-0 depth was biased in raw attachment units by the
+        // staging pass; MSAA keeps line 0 in the 24-bit domain and exposes
+        // the biased sample depths in the side line for the ROP, so add the
+        // same normalized bias for gl_FragCoord.z here.
+        if (msaa && rtl_bias_active && rtl_bias_raw_max > 0) {
+            const double nb = normalized_depth_bias(
+                rtl_bias_units_for_record(rec), rtl_bias_fmt);
+            frag_depth = static_cast<float>(frag_depth + nb);
             if (!(frag_depth >= 0.0f)) frag_depth = 0.0f;
             if (frag_depth > 1.0f) frag_depth = 1.0f;
         }
@@ -10814,9 +10889,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(dst_rec + 64, &masked_coverage, 4);
         }
         if (use_frag_depth) {
-            const uint32_t depth_raw =
+            uint32_t depth_raw =
                 depth_format == 2 ? depth32_from_float(shader_depth)
-                                  : depth24_from_float(shader_depth);
+                : depth_format == 3 ? depth16_from_float(shader_depth)
+                                    : depth24_from_float(shader_depth);
+            if (rtl_bias_active && rtl_bias_raw_max > 0) {
+                depth_raw = apply_depth_bias_raw(
+                    depth_raw, rtl_bias_units_for_record(rec),
+                    rtl_bias_raw_max);
+            }
             std::memcpy(dst_rec + 8, &depth_raw, 4);
             if (msaa) {
                 for (uint32_t s = 0; s < samples; ++s)
@@ -10962,7 +11043,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.depth_bounds_enable = late_tests && rtl_depth_bounds;
     rj2.depth_bounds_min = depth_bounds_min_raw;
     rj2.depth_bounds_max = depth_bounds_max_raw;
-    rj2.depth_bias = depth_bias_units;
+    rj2.depth_bias = 0;  // bias already staged into the fragment depths
     // G6.9b: only the final (late) ROP job accumulates the active occlusion
     // query result counter; the early-Z pass never receives it.  With
     // EarlyFragmentTests sample counting already ran in the pre-shading ROP.
@@ -11715,6 +11796,11 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         depth_image && format_has_depth_aspect(depth_image->info.format);
     const bool stencil_aspect =
         depth_image && format_has_stencil_aspect(depth_image->info.format);
+    if (p->graphics.depth_bias_enable && depth_image && !depth_aspect) {
+        *error = "vkCmdDraw: depth bias requires a depth aspect; "
+                 "S8_UINT stencil-only attachments reject depth bias";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const bool effective_depth_test =
         p->graphics.depth_test_enable && depth_aspect;
     const bool effective_depth_write =
@@ -12124,8 +12210,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                                      rverts.size()),
                                          varying_offsets, cfg,
                                          frag_stride, &fragments,
-                                         cfg.samples >= 4 ? &sample_info
-                                                          : nullptr,
+                                         &sample_info,
                                          &stats, &err)) {
         *error = "rasterizer: " + err;
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -12157,9 +12242,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         host_depth_raw(p->graphics.depth_bounds_min);
     const uint32_t depth_bounds_max_raw =
         host_depth_raw(p->graphics.depth_bounds_max);
-    const int32_t depth_bias_units = effective_depth_bias_units(
-        p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
-        depth_format);
+    auto fragment_bias_units = [&](uint32_t fi) -> int32_t {
+        double slope_m = 0.0;
+        if (fi < sample_info.size())
+            slope_m = static_cast<double>(sample_info[fi].depth_slope);
+        return effective_depth_bias_units(
+            p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
+            depth_format, p->graphics.depth_bias_slope, slope_m);
+    };
 
     // SPIR-V EarlyFragmentTests: depth bounds/stencil/depth tests, attachment
     // writes and occlusion sample counting execute before fragment shading.
@@ -12179,7 +12269,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         const VkStencilOpState& early_st = p->graphics.stencil;
         auto early_sample_passes = [&](uint32_t x, uint32_t y, float depth,
                                        uint32_t sample_index,
-                                       uint32_t sample_count) -> bool {
+                                       uint32_t sample_count,
+                                       int32_t bias_units) -> bool {
             if (p->graphics.depth_clamp_enable) {
                 if (depth < 0.0f) depth = 0.0f;
                 if (depth > 1.0f) depth = 1.0f;
@@ -12192,7 +12283,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 early_words, early_color_f32, depth_image, depth_format,
                 effective_depth_test, effective_depth_write, depth_func,
                 effective_depth_bounds, depth_bounds_min_raw,
-                depth_bounds_max_raw, depth_bias_units, effective_stencil,
+                depth_bounds_max_raw, bias_units, effective_stencil,
                 static_cast<uint32_t>(early_st.compareOp),
                 early_st.reference, early_st.compareMask,
                 early_st.writeMask,
@@ -12214,28 +12305,31 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(&x, rec + 0, 4);
             std::memcpy(&y, rec + 4, 4);
             if (x >= target.width || y >= target.height) continue;
+            if (i >= sample_info.size()) {
+                *error = "early fragment tests: missing coverage metadata "
+                         "for fragment " +
+                         std::to_string(i);
+                return VK_ERROR_DEVICE_LOST;
+            }
+            const int32_t bias_units = fragment_bias_units(i);
             if (target.samples == 1) {
                 if ((p->graphics.sample_mask & 1u) == 0) continue;
                 float depth = 0.0f;
                 std::memcpy(&depth, rec + 8, 4);
-                if (!early_sample_passes(x, y, depth, 0, 1)) continue;
+                if (!early_sample_passes(x, y, depth, 0, 1, bias_units))
+                    continue;
                 if (query_active) ++query_count;
+                kept_samples.push_back(sample_info[i]);
                 kept_fragments.insert(kept_fragments.end(), rec,
                                       rec + frag_stride);
             } else {
-                if (i >= sample_info.size()) {
-                    *error = "early fragment tests: missing per-sample "
-                             "coverage for fragment " +
-                             std::to_string(i);
-                    return VK_ERROR_DEVICE_LOST;
-                }
                 uint32_t coverage =
                     sample_info[i].coverage_mask & p->graphics.sample_mask;
                 uint32_t pass_mask = 0;
                 for (uint32_t s = 0; s < target.samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     if (!early_sample_passes(x, y, sample_info[i].depth[s],
-                                             s, target.samples))
+                                             s, target.samples, bias_units))
                         continue;
                     pass_mask |= 1u << s;
                     if (query_active) ++query_count;
@@ -12265,22 +12359,19 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
             ((stats.fragments + fblock - 1) / fblock) * fblock;
         std::vector<uint8_t> fin(static_cast<size_t>(fpad) * frag_stride, 0);
         std::memcpy(fin.data(), fragments.data(), fragments.size());
-        const int32_t host_bias_units = effective_depth_bias_units(
-            p->graphics.depth_bias_constant, p->graphics.depth_bias_clamp,
-            depth_format);
-        const double host_bias_norm =
-            normalized_depth_bias(host_bias_units, depth_format);
-        if (host_bias_norm != 0.0) {
-            for (uint32_t fi = 0; fi < stats.fragments; ++fi) {
-                uint8_t* frec =
-                    fin.data() + static_cast<size_t>(fi) * frag_stride;
-                float d = 0.0f;
-                std::memcpy(&d, frec + 8, 4);
-                d = static_cast<float>(d + host_bias_norm);
-                if (!(d >= 0.0f)) d = 0.0f;
-                if (d > 1.0f) d = 1.0f;
-                std::memcpy(frec + 8, &d, 4);
-            }
+        for (uint32_t fi = 0; fi < stats.fragments; ++fi) {
+            const int32_t bias_units = fragment_bias_units(fi);
+            const double bias_norm =
+                normalized_depth_bias(bias_units, depth_format);
+            if (bias_norm == 0.0) continue;
+            uint8_t* frec =
+                fin.data() + static_cast<size_t>(fi) * frag_stride;
+            float d = 0.0f;
+            std::memcpy(&d, frec + 8, 4);
+            d = static_cast<float>(d + bias_norm);
+            if (!(d >= 0.0f)) d = 0.0f;
+            if (d > 1.0f) d = 1.0f;
+            std::memcpy(frec + 8, &d, 4);
         }
         ScratchAllocation fstaging, color_out;
         if (!fstaging.alloc(&device->memory, fin.size(), &err)) {
@@ -12394,6 +12485,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 }
                 const VkStencilOpState& st = p->graphics.stencil;
                 const bool late = !fi.early_fragment_tests;
+                const int32_t frag_bias_units = fragment_bias_units(i);
                 const bool passed = host_rop_1x(
                     target.colors, color_ptrs, color_formats, bmodes, masks,
                     word0s, word1s, color_f32,
@@ -12402,7 +12494,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     late && effective_depth_write, depth_func,
                     late && effective_depth_bounds,
                     depth_bounds_min_raw, depth_bounds_max_raw,
-                    depth_bias_units, late && effective_stencil,
+                    frag_bias_units, late && effective_stencil,
                     static_cast<uint32_t>(st.compareOp), st.reference,
                     st.compareMask, st.writeMask,
                     static_cast<uint32_t>(st.failOp),
@@ -12490,6 +12582,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 uint8_t* const depth_bytes =
                     reinterpret_cast<uint8_t*>(depth_pixels);
                 const VkStencilOpState& st_state = p->graphics.stencil;
+                const int32_t frag_bias_units = fragment_bias_units(i);
                 for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     float depth = info.depth[s];
@@ -12544,7 +12637,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         const uint32_t raw_max =
                             depth_format == 2 ? 0xFFFFFFFFu : 0xFFFFFFu;
                         int64_t biased = static_cast<int64_t>(src_raw) +
-                                         depth_bias_units;
+                                         frag_bias_units;
                         if (biased < 0) biased = 0;
                         if (biased > static_cast<int64_t>(raw_max))
                             biased = raw_max;
@@ -24739,8 +24832,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             !static_depth_bias_active ||
             (std::isfinite(rs.depthBiasConstantFactor) &&
              std::isfinite(rs.depthBiasClamp) && rs.depthBiasClamp >= 0.0f &&
-             rs.depthBiasSlopeFactor == 0.0f);
-        if (!bias_valid ||
+             std::isfinite(rs.depthBiasSlopeFactor));
+        const bool bias_slope_topology_ok =
+            !(static_depth_bias_active && !dyn_topology &&
+              rs.depthBiasSlopeFactor != 0.0f &&
+              (ias.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
+               ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+               ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+               ias.topology ==
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+               ias.topology ==
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY));
+        const bool bias_s8_ok =
+            !(static_depth_bias_active && !pipeline_has_depth &&
+              pipeline_stencil_format == VK_FORMAT_S8_UINT);
+        if (!bias_valid || !bias_slope_topology_ok || !bias_s8_ok ||
             (!dyn_depth_bias && rs.depthBiasClamp != 0.0f &&
              !d->depth_bias_clamp) ||
             (!dyn_depth_clamp && rs.depthClampEnable != VK_FALSE &&
@@ -24759,7 +24865,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                       "invalid or requires an unenabled feature (polygon mode "
                       "FILL/LINE/POINT needs fillModeNonSolid, non-zero "
                       "depthBiasClamp needs depthBiasClamp, depthClampEnable "
-                      "needs depthClamp, slope factor must be 0)");
+                      "needs depthClamp, non-zero depthBiasSlopeFactor is "
+                      "bounded to triangle topology)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -25427,6 +25534,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.depth_clamp_enable =
             !dyn_depth_clamp && rs.depthClampEnable != VK_FALSE;
         p->graphics.depth_bias_clamp = rs.depthBiasClamp;
+        p->graphics.depth_bias_slope = rs.depthBiasSlopeFactor;
         p->graphics.logic_op_enable =
             cbs.logicOpEnable != VK_FALSE && !dyn_logic_op_enable;
         p->graphics.logic_op = cbs.logicOp;
@@ -25522,6 +25630,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.depth_bias_constant =
             (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
                 ? rs.depthBiasConstantFactor
+                : 0.0f;
+        p->graphics.depth_bias_slope =
+            (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
+                ? rs.depthBiasSlopeFactor
                 : 0.0f;
         if (ci.pDepthStencilState) {
             p->graphics.depth_test_enable =
@@ -27221,10 +27333,12 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                           "draw");
         gs->depth_bias_constant = cb->dyn_depth_bias_constant;
         gs->depth_bias_clamp = cb->dyn_depth_bias_clamp;
+        gs->depth_bias_slope = cb->dyn_depth_bias_slope;
     }
     if (!gs->depth_bias_enable) {
         gs->depth_bias_constant = 0.0f;
         gs->depth_bias_clamp = 0.0f;
+        gs->depth_bias_slope = 0.0f;
     }
     if (gs->depth_bias_enable && gs->depth_bias_clamp != 0.0f &&
         (!cb->device || !cb->device->depth_bias_clamp))
@@ -27358,6 +27472,18 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                       "topologies");
     if (non_triangle && gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
         return reject("point/line rasterization supports 1x only");
+    if (gs->depth_bias_enable &&
+        (!std::isfinite(gs->depth_bias_constant) ||
+         !std::isfinite(gs->depth_bias_clamp) ||
+         !std::isfinite(gs->depth_bias_slope) ||
+         gs->depth_bias_clamp < 0.0f))
+        return reject("effective depth bias must be finite with a "
+                      "non-negative clamp");
+    if (gs->depth_bias_enable && gs->depth_bias_slope != 0.0f &&
+        non_triangle)
+        return reject("non-zero depthBiasSlopeFactor is bounded to triangle "
+                      "topology; point/line primitives support constant "
+                      "depth bias only");
     return true;
 }
 
@@ -31460,10 +31586,9 @@ vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
     if (!check_recording(commandBuffer, "vkCmdSetDepthBias")) return;
     if (!std::isfinite(depthBiasConstantFactor) ||
         !std::isfinite(depthBiasClamp) ||
-        !std::isfinite(depthBiasSlopeFactor) ||
-        depthBiasSlopeFactor != 0.0f || depthBiasClamp < 0.0f) {
-        ICD_ERROR("vkCmdSetDepthBias: finite constant factor, non-negative "
-                  "clamp and slopeFactor 0 are required");
+        !std::isfinite(depthBiasSlopeFactor) || depthBiasClamp < 0.0f) {
+        ICD_ERROR("vkCmdSetDepthBias: finite constant/clamp/slope factors and "
+                  "non-negative clamp are required");
         return;
     }
     if (depthBiasClamp != 0.0f &&
@@ -31474,6 +31599,7 @@ vkCmdSetDepthBias(VkCommandBuffer commandBuffer, float depthBiasConstantFactor,
     }
     commandBuffer->dyn_depth_bias_constant = depthBiasConstantFactor;
     commandBuffer->dyn_depth_bias_clamp = depthBiasClamp;
+    commandBuffer->dyn_depth_bias_slope = depthBiasSlopeFactor;
     commandBuffer->dyn_has_depth_bias = true;
 }
 

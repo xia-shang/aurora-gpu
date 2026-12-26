@@ -88,6 +88,12 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // fixed-pattern 4x/8x MSAA line 1 remains the coverage/sample-depth side
   // record and the derivative line is line 2 (192-byte record).
   val derivatives = Input(Bool())
+  // Depth-bias slope support: when set, fragment word 3 carries the
+  // triangle's maximum viewport-depth slope m = max(|dz/dx|, |dz/dy|) as
+  // unsigned Q8.24 raw 24-bit depth units per framebuffer pixel instead of
+  // the triangle index. The ICD staging pass turns m and the pipeline bias
+  // factors into the attachment-format raw depth bias before early-Z/ROP.
+  val biasSlope  = Input(Bool())
   // G6.5 sample-rate shading: with 4x/8x MSAA, emit one fragment record per
   // covered sample (sample id in side-record word 25, full pixel coverage in
   // word 26) with depth and varyings evaluated at that sample position.
@@ -136,6 +142,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "centroid2"  -> centroid2,
     "centroid3"  -> centroid3,
     "samples"    -> samples,
+    "biasSlope"  -> biasSlope,
     "derivatives" -> derivatives,
     "sampleShading" -> sampleShading,
     "shadedSamples" -> shadedSamples,
@@ -298,6 +305,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val pointSize = RegInit(65536.U(32.W))
   val lineWidth = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
+  val biasSlopeEn = RegInit(false.B)
+  val biasSlopeWord = RegInit(0.U(32.W))
   val sampleShading = RegInit(false.B)
   val shadedSamples = RegInit(0.U(4.W))
   val centroid0 = RegInit(false.B)
@@ -1142,6 +1151,41 @@ class Rasterizer(c: AuroraConfig) extends Module {
     Mux(unshMaskEff(s), fragSampleDepths(firstSampIdx), fragSampleDepths(s))
   })
 
+  // ------------------------------------------------------- depth-bias slope
+  // Compute the triangle's maximum viewport-depth slope m = max(|dz/dx|,
+  // |dz/dy|) in framebuffer space from the original three triangle vertices
+  // (the assembler's 16.16 screen coordinates and 24-bit viewport depth).
+  // Vulkan applies polygon depth bias regardless of polygonMode, so use the
+  // original triangle even when polygonMode emits edges/points. Actual point
+  // and line topologies have no polygon slope and report zero.
+  def abs128S(v: SInt): UInt = {
+    val neg = 0.U(128.W) - v.asUInt
+    Mux(v < 0.S, neg, v.asUInt)
+  }
+  val sdx1 = ov1x - ov0x
+  val sdy1 = ov1y - ov0y
+  val sdx2 = ov2x - ov0x
+  val sdy2 = ov2y - ov0y
+  val sdz1 = od1 - od0
+  val sdz2 = od2 - od0
+  val slopeDen = mul128(sdx1, sdy2) - mul128(sdx2, sdy1)
+  val slopeNx = mul128(sdz1, sdy2) - mul128(sdz2, sdy1)
+  val slopeNy = mul128(sdx1, sdz2) - mul128(sdx2, sdz1)
+  val slopeAbsX = abs128S(slopeNx)
+  val slopeAbsY = abs128S(slopeNy)
+  val slopeAbsD = abs128S(slopeDen)
+  val slopeMax = Mux(slopeAbsX > slopeAbsY, slopeAbsX, slopeAbsY)
+  // m_q24 = maxnum / |den| * 65536 * (2^24 / (2^24 - 1)); the bounded
+  // output uses raw 24-bit-depth units per pixel, which equals Q8.24
+  // normalized depth slope to within one raw 24-bit ULP.
+  val slopeNum = Cat(slopeMax(79, 0), 0.U(16.W))
+  val slopeDenW = Mux(slopeAbsD === 0.U, 1.U(96.W), slopeAbsD(95, 0))
+  val slopeQ = slopeNum / slopeDenW
+  val slopeQS = Mux(slopeAbsD === 0.U, 0.U(32.W),
+    Mux(slopeQ > "hffffffff".U(96.W), "hffffffff".U(32.W),
+      slopeQ(31, 0)))
+  val slopeWord = Mux(primKind === 0.U, slopeQS, 0.U(32.W))
+
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
   val flatWord = Mux(io.interp3, wordOf(line3, 12),
@@ -1157,7 +1201,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
     fragX.pad(32),
     fragY.pad(32),
     interpDepth.pad(32),   // RTL-interpolated 24-bit viewport depth
-    tri,                   // triangle index
+    Mux(biasSlopeEn, biasSlopeWord, tri),  // triangle index or bias slope
     flatWord,              // flat provoking-vertex payload
     outInvw,               // 1/w: v0 in legacy, interpolated in G6.2 mode
     0.U(32.W),
@@ -1343,6 +1387,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
         pointSize := io.pointSize
         lineWidth := io.lineWidth
         derivEn := io.derivatives
+        biasSlopeEn := io.biasSlope
+        biasSlopeWord := 0.U
         sampleShading := io.sampleShading
         shadedSamples := io.shadedSamples
         centroid0 := io.centroid0
@@ -1463,6 +1509,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
     }
 
     is(sSetup) {
+      biasSlopeWord := slopeWord
       minX := boxMinX(15, 0)
       maxX := boxMaxX(15, 0)
       minY := boxMinY(15, 0)

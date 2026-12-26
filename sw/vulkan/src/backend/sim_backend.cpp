@@ -1518,6 +1518,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                              " " + std::to_string(job.viewport_count) + " " +
                              hex64(kViewportTable)
                        : std::string()) +
+                  (job.depth_bias_slope ? " B 1" : std::string()) +
                   " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +
@@ -1565,6 +1566,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        ? " Q " + std::to_string(job.point_size_offset)
                        : std::string()) +
                   (job.per_triangle_scissor ? " J 1" : std::string()) +
+                  (job.depth_bias_slope ? " B 1" : std::string()) +
                   "\n";
     }
     script += rstats_post;

@@ -1811,6 +1811,14 @@ target_compile_definitions(test_dynamic_state_ext PRIVATE
 add_dependencies(test_dynamic_state_ext shader_depth_tri_vert
   shader_depth_tri_frag)
 add_test(NAME dynamic_state_ext_host COMMAND test_dynamic_state_ext)
+add_executable(test_depth_bias tests/test_depth_bias.cpp)
+target_include_directories(test_depth_bias PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_depth_bias PRIVATE vulkan_aurora)
+target_compile_definitions(test_depth_bias PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_depth_bias shader_depth_tri_vert shader_depth_tri_frag)
+add_test(NAME depth_bias_host COMMAND test_depth_bias)
 
 add_executable(test_core13_api tests/test_core13_api.cpp)
 target_include_directories(test_core13_api PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -4024,6 +4032,18 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(dynamic_state_ext_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # Depth-bias slope RefBackend-vs-RTL differential: static/dynamic slope,
+  # clamp+bounds, rotated triangle, all 1x depth formats and early-Z/Hi-Z.
+  add_test(NAME depth_bias_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_depth_bias_rtl.py"
+            "$<TARGET_FILE:test_depth_bias>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/depth_bias_rtl")
+  set_tests_properties(depth_bias_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.9g.2 multi-subpass render passes with bounded input-attachment
   # sampling, preserve attachments and per-subpass secondary command buffers:

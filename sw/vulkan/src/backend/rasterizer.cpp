@@ -793,6 +793,25 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 }
                 return d;
             };
+            // Vulkan maximum depth slope m = max(|dz/dx|, |dz/dy|) in
+            // framebuffer coordinates, using the viewport-transformed depth
+            // plane of the triangle.  Point/line primitives have no polygon
+            // slope (the ICD rejects non-zero slope bias for them).
+            double tri_slope = 0.0;
+            if (config.prim_kind == 0) {
+                const double z0 = viewport_depth(sv[0].z);
+                const double z1 = viewport_depth(sv[1].z);
+                const double z2 = viewport_depth(sv[2].z);
+                const double dzdx =
+                    ((z1 - z0) * (sv[2].y - sv[0].y) -
+                     (z2 - z0) * (sv[1].y - sv[0].y)) /
+                    area2;
+                const double dzdy =
+                    ((sv[1].x - sv[0].x) * (z2 - z0) -
+                     (sv[2].x - sv[0].x) * (z1 - z0)) /
+                    area2;
+                tri_slope = std::max(std::fabs(dzdx), std::fabs(dzdy));
+            }
             // Interpolated varying value at an arbitrary pixel centre.  The
             // same expression evaluates covered pixels and helper neighbours
             // for derivatives (a neighbour outside the triangle simply
@@ -874,6 +893,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         RasterSampleInfo info;
                         info.coverage_mask = 1;
                         info.depth[0] = fd;
+                        info.depth_slope =
+                            static_cast<float>(tri_slope);
                         sample_info->push_back(info);
                     }
                     local.fragments++;
@@ -1217,6 +1238,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                     if ((write_mask & (1u << t)) != 0)
                                         info.depth[t] = sdepth;
                                 }
+                                info.depth_slope =
+                                    static_cast<float>(tri_slope);
                                 sample_info->push_back(info);
                             }
                             local.fragments++;
@@ -1327,6 +1350,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         for (int s = 0; s < 8; ++s)
                             info.depth[s] =
                                 static_cast<float>(sample_depth[s]);
+                        info.depth_slope =
+                            static_cast<float>(tri_slope);
                         sample_info->push_back(info);
                     }
                     local.fragments++;

@@ -1251,6 +1251,11 @@ struct RasterJob {
     // depth planes. The assembler skips clip planes 0/1 and the viewport
     // transform saturates z.
     bool depth_clamp = false;
+    // Depth-bias slope: request the rasterizer to emit the triangle's
+    // maximum viewport-depth slope m in fragment word 3 (instead of the
+    // triangle index) so the ICD staging pass can apply the Vulkan slope
+    // term in the attachment's raw depth units.
+    bool depth_bias_slope = false;
     // G6.1c: primitive restart for indexed strips/fans. The assembler treats
     // the format's reset value as a segment boundary and emits only primitives
     // fully inside one segment; `prim_count` is already the post-restart count.

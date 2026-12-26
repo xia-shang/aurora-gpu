@@ -5099,6 +5099,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
       }
       std::string attr;
+      uint32_t asm_interp_bits = 0;
       if (ss >> attr) {
         const uint32_t attr_off =
             (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
@@ -5134,6 +5135,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               while (ss.peek() != 'P' && ss.peek() != 'K' &&
                      ss.peek() != 'V' && ss.peek() != 'G' &&
                      ss.peek() != 'Q' && ss.peek() != 'J' &&
+                     ss.peek() != 'B' &&
                      ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
@@ -5170,19 +5172,20 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_ASM_ATTR2_OFF, attr2_off);
         host_write(REG_ASM_ATTR3_OFF, attr3_off);
         host_write(REG_ASM_ATTR4_OFF, attr4_off);
-        host_write(REG_RASTER_INTERP,
-                   (attr_off != 0 ? 1u : 0u) |
-                       (attr2_off != 0 ? 2u : 0u) |
-                       ((interp_mode & 1u) ? 4u : 0u) |
-                       ((interp_mode & 2u) ? 8u : 0u) |
-                       ((interp_mode & 4u) ? 16u : 0u) |
-                       ((interp_mode & 8u) ? 32u : 0u) |
-                       (attr3_off != 0 ? (1u << 6) : 0u) |
-                       (attr4_off != 0 ? (1u << 7) : 0u) |
-                       ((interp_mode & 0x10u) ? (1u << 8) : 0u) |
-                       ((interp_mode & 0x20u) ? (1u << 9) : 0u) |
-                       ((interp_mode & 0x40u) ? (1u << 10) : 0u) |
-                       ((interp_mode & 0x80u) ? (1u << 11) : 0u));
+        asm_interp_bits =
+            (attr_off != 0 ? 1u : 0u) |
+            (attr2_off != 0 ? 2u : 0u) |
+            ((interp_mode & 1u) ? 4u : 0u) |
+            ((interp_mode & 2u) ? 8u : 0u) |
+            ((interp_mode & 4u) ? 16u : 0u) |
+            ((interp_mode & 8u) ? 32u : 0u) |
+            (attr3_off != 0 ? (1u << 6) : 0u) |
+            (attr4_off != 0 ? (1u << 7) : 0u) |
+            ((interp_mode & 0x10u) ? (1u << 8) : 0u) |
+            ((interp_mode & 0x20u) ? (1u << 9) : 0u) |
+            ((interp_mode & 0x40u) ? (1u << 10) : 0u) |
+            ((interp_mode & 0x80u) ? (1u << 11) : 0u);
+        host_write(REG_RASTER_INTERP, asm_interp_bits);
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
         host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
@@ -5216,7 +5219,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
         if (ss.peek() != 'P' && ss.peek() != 'G' && ss.peek() != 'Q' &&
-            ss.peek() != 'J' && ss.peek() != EOF) {
+            ss.peek() != 'J' && ss.peek() != 'B' && ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
             fprintf(stderr, "script %d: bad A K line width\n", lineno);
@@ -5228,14 +5231,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       uint32_t asm_polygon_mode = 0;
       uint32_t asm_ps_off = 0;
+      uint32_t asm_bias_slope = 0;
       uint32_t asm_vp_idx_off = 0;
       uint32_t asm_vp_count = 0;
       uint32_t asm_vp_table = 0;
       ss >> std::ws;
-      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J') {
+      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J' ||
+             ss.peek() == 'B') {
         std::string gtag;
         if (!(ss >> gtag)) {
-          fprintf(stderr, "script %d: bad A G/Q/J\n", lineno);
+          fprintf(stderr, "script %d: bad A G/Q/J/B\n", lineno);
           return false;
         }
         if (gtag == "J") {
@@ -5253,13 +5258,14 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         } else {
           std::string gval;
           if (!(ss >> gval)) {
-            fprintf(stderr, "script %d: bad A G/Q\n", lineno);
+            fprintf(stderr, "script %d: bad A G/Q/B\n", lineno);
             return false;
           }
           const uint32_t v =
               (uint32_t)std::strtoul(gval.c_str(), nullptr, 0);
           if (gtag == "G") asm_polygon_mode = v & 3u;
           else if (gtag == "Q") asm_ps_off = v & 0xFFFFu;
+          else if (gtag == "B") asm_bias_slope = v != 0 ? 1u : 0u;
           else {
             fprintf(stderr, "script %d: bad A tail tag '%s'\n", lineno,
                     gtag.c_str());
@@ -5268,6 +5274,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         }
         ss >> std::ws;
       }
+      host_write(REG_RASTER_INTERP,
+                 asm_interp_bits | (asm_bias_slope ? (1u << 12) : 0u));
       host_write(REG_RASTER_PRIMKIND, asm_prim_kind);
       host_write(REG_RASTER_POLYGON_MODE, asm_polygon_mode);
       host_write(REG_RASTER_POINT_SIZE_VERTEX, asm_ps_off != 0 ? 1u : 0u);
@@ -5420,6 +5428,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
       }
       std::string attr;
+      uint32_t r_interp_bits = 0;
       if (ss >> attr) {
         uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
         std::string interp2, mode;
@@ -5448,7 +5457,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               ss >> std::ws;
               while (ss.peek() != 'K' && ss.peek() != 'V' &&
                      ss.peek() != 'G' && ss.peek() != 'Q' &&
-                     ss.peek() != 'J' && ss.peek() != EOF && (ss >> tok)) {
+                     ss.peek() != 'J' && ss.peek() != 'B' &&
+                     ss.peek() != EOF && (ss >> tok)) {
                 const uint32_t v =
                     (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
                 if (!have_deriv) {
@@ -5477,6 +5487,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (std::strtoul(v4.c_str(), nullptr, 0) != 0) bits |= (1u << 7);
           }
         }
+        r_interp_bits = bits;
         host_write(REG_RASTER_INTERP, bits);
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
@@ -5505,6 +5516,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         r_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
         ss >> std::ws;
         if (ss.peek() != 'G' && ss.peek() != 'Q' && ss.peek() != 'J' &&
+            ss.peek() != 'B' &&
             ss.peek() != EOF) {
           std::string lwidth;
           if (!(ss >> lwidth)) {
@@ -5517,11 +5529,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint32_t r_polygon_mode = 0;
       uint32_t r_ps_vertex = 0;
       uint32_t r_per_tri_scissor = 0;
+      uint32_t r_bias_slope = 0;
       ss >> std::ws;
-      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J') {
+      while (ss.peek() == 'G' || ss.peek() == 'Q' || ss.peek() == 'J' ||
+             ss.peek() == 'B') {
         std::string gtag, gval;
         if (!(ss >> gtag >> gval)) {
-          fprintf(stderr, "script %d: bad R G/Q/J\n", lineno);
+          fprintf(stderr, "script %d: bad R G/Q/J/B\n", lineno);
           return false;
         }
         const uint32_t v =
@@ -5529,6 +5543,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         if (gtag == "G") r_polygon_mode = v & 3u;
         else if (gtag == "Q") r_ps_vertex = v != 0 ? 1u : 0u;
         else if (gtag == "J") r_per_tri_scissor = v != 0 ? 1u : 0u;
+        else if (gtag == "B") r_bias_slope = v != 0 ? 1u : 0u;
         else {
           fprintf(stderr, "script %d: bad R tail tag '%s'\n", lineno,
                   gtag.c_str());
@@ -5536,6 +5551,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         }
         ss >> std::ws;
       }
+      host_write(REG_RASTER_INTERP,
+                 r_interp_bits | (r_bias_slope ? (1u << 12) : 0u));
       host_write(REG_RASTER_PRIMKIND, r_prim_kind);
       host_write(REG_RASTER_POLYGON_MODE, r_polygon_mode);
       host_write(REG_RASTER_POINT_SIZE_VERTEX, r_ps_vertex);

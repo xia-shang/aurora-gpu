@@ -1035,11 +1035,12 @@ bool test_dynamic_depth_bias(Ctx& ctx) {
     };
 
     // Positive: source depth 0.5 + (-1e6 raw units) is nearer than clear 0.5
-    // so LESS passes; invalid slope/clamp/non-finite bias calls are ignored.
+    // so LESS passes; non-zero slope is accepted (the flat quad has m = 0),
+    // and invalid clamp/non-finite bias calls are ignored.
     if (!record_common(ctx, &pass_t)) return false;
     vkCmdSetDepthBiasEnable(ctx.cb, VK_TRUE);
-    vkCmdSetDepthBias(ctx.cb, -1000000.0f, 0.0f, 0.0f);
-    vkCmdSetDepthBias(ctx.cb, 5.0f, 0.0f, 1.0f);
+    vkCmdSetDepthBias(ctx.cb, -1000000.0f, 0.0f, 2.0f);
+    vkCmdSetDepthBias(ctx.cb, 5.0f, 0.0f, std::nanf(""));
     vkCmdSetDepthBias(ctx.cb, 5.0f, -1.0f, 0.0f);
     vkCmdSetDepthBias(ctx.cb, std::nanf(""), 0.0f, 0.0f);
     vkCmdDraw(ctx.cb, 6, 1, 0, 0);
