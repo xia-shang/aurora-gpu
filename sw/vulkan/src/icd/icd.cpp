@@ -21829,59 +21829,6 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                   pAllocateInfo->memoryTypeIndex);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    // VkMemoryAllocateInfo::pNext: core 1.1 has no protected-allocation flag;
-    // protected memory is selected solely through the memory type property.
-    // Validate the known allocate-flags structure and reject unsupported
-    // allocation extensions loudly.
-    bool seen_allocate_flags = false;
-    for (const VkBaseInStructure* b =
-             reinterpret_cast<const VkBaseInStructure*>(pAllocateInfo->pNext);
-         b; b = b->pNext) {
-        if (b->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO) {
-            if (seen_allocate_flags) {
-                ICD_ERROR("vkAllocateMemory: duplicate "
-                          "VkMemoryAllocateFlagsInfo");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            seen_allocate_flags = true;
-            const auto* fi =
-                reinterpret_cast<const VkMemoryAllocateFlagsInfo*>(b);
-            const VkMemoryAllocateFlags allowed =
-                VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT |
-                VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
-            if ((fi->flags & ~allowed) != 0) {
-                ICD_ERROR("vkAllocateMemory: unsupported memory allocate "
-                          "flags 0x%x (device-address capture replay is not "
-                          "advertised)",
-                          static_cast<unsigned>(fi->flags));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if ((fi->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT) != 0 &&
-                !d->buffer_device_address) {
-                ICD_ERROR("vkAllocateMemory: "
-                          "VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT requires the "
-                          "bufferDeviceAddress feature");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-            if ((fi->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0 &&
-                fi->deviceMask != 1) {
-                ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is outside the "
-                          "single-device subset", fi->deviceMask);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (protected_alloc &&
-                (fi->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
-                ICD_ERROR("vkAllocateMemory: protected memory allocations "
-                          "cannot use VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT on "
-                          "the single-device subset");
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        } else {
-            ICD_ERROR("vkAllocateMemory: unsupported pNext structure sType %u",
-                      static_cast<unsigned>(b->sType));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-    }
     if (pAllocateInfo->allocationSize == 0) {
         ICD_ERROR("vkAllocateMemory: zero-sized allocation");
         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
@@ -22025,6 +21972,13 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                     ICD_ERROR("vkAllocateMemory: deviceMask 0x%x is outside "
                               "the single-device group",
                               fl->deviceMask);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (protected_alloc &&
+                    (fl->flags & VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT) != 0) {
+                    ICD_ERROR("vkAllocateMemory: protected memory allocations "
+                              "cannot use VK_MEMORY_ALLOCATE_DEVICE_MASK_BIT on "
+                              "the single-device subset");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
                 has_allocate_flags = true;
