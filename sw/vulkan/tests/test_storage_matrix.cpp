@@ -1049,9 +1049,12 @@ void test_format_negatives(Ctx& ctx) {
                (nm + " sampled+storage/transfer feature query").c_str());
         EXPECT((fp.linearTilingFeatures &
                 (VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
-                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
                  VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)) == 0,
-               (nm + " rejects linear/color/atomic feature query").c_str());
+               (nm + " rejects linear/atomic feature query").c_str());
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0,
+               (nm + " advertises mandatory colour-attachment features")
+                   .c_str());
         Image img{};
         EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 1, &img) ==
                    VK_SUCCESS,
@@ -1067,8 +1070,9 @@ void test_format_negatives(Ctx& ctx) {
         EXPECT(create_image(ctx, kW, kH, f,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                 VK_IMAGE_USAGE_STORAGE_BIT,
-                            1, &img) != VK_SUCCESS,
-               (nm + " color attachment usage rejected").c_str());
+                            1, &img) == VK_SUCCESS,
+               (nm + " combined color attachment+storage usage accepted")
+                   .c_str());
         destroy_image(ctx, &img);
     }
     const VkFormat fmts[] = {
@@ -1087,8 +1091,10 @@ void test_format_negatives(Ctx& ctx) {
                (nm + " storage/transfer feature query").c_str());
         EXPECT((fp.linearTilingFeatures &
                 (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) == 0,
-               (nm + " rejects sampled/color feature query").c_str());
+                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ==
+                   (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
+               (nm + " advertises mandatory sampled/color features").c_str());
         EXPECT(((fp.linearTilingFeatures &
                  VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) != 0) == false,
                (nm + " has no atomic feature").c_str());
@@ -1096,8 +1102,8 @@ void test_format_negatives(Ctx& ctx) {
         EXPECT(create_image(ctx, kW, kH, f,
                             VK_IMAGE_USAGE_STORAGE_BIT |
                                 VK_IMAGE_USAGE_SAMPLED_BIT,
-                            1, &bad) != VK_SUCCESS,
-               (nm + " sampled usage rejected").c_str());
+                            1, &bad) == VK_SUCCESS,
+               (nm + " combined sampled+storage usage accepted").c_str());
         destroy_image(ctx, &bad);
         EXPECT(create_image(ctx, kW, kH, f,
                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -1105,15 +1111,16 @@ void test_format_negatives(Ctx& ctx) {
                             1, &bad) == VK_SUCCESS,
                (nm + " transfer-only usage accepted").c_str());
         destroy_image(ctx, &bad);
-        EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 2, &bad) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+        EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 2, &bad) !=
+                   VK_SUCCESS,
                (nm + " mipmapped rejected").c_str());
         destroy_image(ctx, &bad);
         EXPECT(create_image(ctx, kW, kH, f,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                 VK_IMAGE_USAGE_STORAGE_BIT,
-                            1, &bad) != VK_SUCCESS,
-               (nm + " color attachment usage rejected").c_str());
+                            1, &bad) == VK_SUCCESS,
+               (nm + " combined color attachment+storage usage accepted")
+                   .c_str());
         destroy_image(ctx, &bad);
         EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 1, 2,
                             VK_IMAGE_LAYOUT_UNDEFINED, &bad) != VK_SUCCESS,
@@ -1121,8 +1128,9 @@ void test_format_negatives(Ctx& ctx) {
         destroy_image(ctx, &bad);
         EXPECT(create_image(ctx, kW, kH, f, storage_usage(), 1, 1,
                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                            &bad) == VK_ERROR_INITIALIZATION_FAILED,
-               (nm + " initial SHADER_READ_ONLY rejected").c_str());
+                            &bad) == VK_SUCCESS,
+               (nm + " initial SHADER_READ_ONLY accepted for sampled/storage "
+               "format").c_str());
         destroy_image(ctx, &bad);
     }
     // R32_SINT atomic feature query must now be true.
@@ -1160,6 +1168,8 @@ void test_format_negatives(Ctx& ctx) {
             vkBeginCommandBuffer(ctx.cb, &bi);
             barrier(ctx, img.image, VK_IMAGE_LAYOUT_GENERAL,
                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0);
+            barrier(ctx, img.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_IMAGE_LAYOUT_GENERAL, 0, 0);
             vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
                               p.pipeline);
             vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1172,7 +1182,8 @@ void test_format_negatives(Ctx& ctx) {
             si.pCommandBuffers = &ctx.cb;
             EXPECT(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE) ==
                        VK_SUCCESS,
-                   "storage-only SHADER_READ_ONLY barrier rejected, layout kept");
+                   "mandatory sampled/storage format SHADER_READ_ONLY barrier "
+                   "accepted and round-trips to GENERAL");
         }
         destroy_buffer(ctx, &ob);
         destroy_image(ctx, &img);

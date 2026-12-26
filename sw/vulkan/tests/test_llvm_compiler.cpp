@@ -5360,11 +5360,11 @@ void test_storage_images() {
     if (!bad.empty()) {
         aurora::LlvmCompileResult br =
             aurora::compile_spirv_llvm(bad.data(), bad.size(), {});
-        CHECK(!br.result.ok, "rgba32f storage image rejected");
-        CHECK(br.result.error.find("format 1") != std::string::npos,
+        CHECK(!br.result.ok, "rgba16_snorm storage image rejected");
+        CHECK(br.result.error.find("format 16") != std::string::npos,
               "unsupported storage format diagnostic names the format");
         CHECK(br.result.error.find("RGBA8") != std::string::npos,
-              "unsupported storage format diagnostic names RGBA8");
+              "unsupported storage format diagnostic names supported formats");
     }
 
     // ---- G5.xa: R32_UINT load/store + bounded integer image atomics ------
@@ -5403,8 +5403,8 @@ void test_storage_images() {
         if (!rbad.empty()) {
             aurora::LlvmCompileResult b =
                 aurora::compile_spirv_llvm(rbad.data(), rbad.size(), {});
-            CHECK(!b.result.ok, "RGBA32UI storage image rejected");
-            CHECK(b.result.error.find("format 30") != std::string::npos &&
+            CHECK(!b.result.ok, "RGBA16_SNORM storage image rejected");
+            CHECK(b.result.error.find("format 16") != std::string::npos &&
                       b.result.error.find("SINT/SFLOAT") != std::string::npos &&
                       b.result.error.find("RGBA16F") != std::string::npos,
                   "unsupported format rejection names the format and slice");

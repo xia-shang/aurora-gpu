@@ -1194,7 +1194,7 @@ bool test_validation_matrix(GfxContext& ctx) {
         bi.pInheritanceInfo = &ih;
         return vkBeginCommandBuffer(sec, &bi);
     });
-    const std::vector<VkFormat> unsupported_format = {VK_FORMAT_R32_SFLOAT};
+    const std::vector<VkFormat> unsupported_format = {VK_FORMAT_R8_SRGB};
     expect_begin_reject("unsupported inherited colour format rejected", [&] {
         return begin_dynamic_secondary(
             sec, unsupported_format, VK_FORMAT_UNDEFINED,

@@ -3096,6 +3096,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (name == "@aurora.storage_image_load" ||
         name == "@aurora.storage_image_store" ||
         name == "@aurora.storage_image_dim" ||
+        name == "@aurora.storage_image_format" ||
+        name == "@aurora.storage_image_meta" ||
         name == "@aurora.storage_image_load_array" ||
         name == "@aurora.storage_image_store_array" ||
         name == "@aurora.storage_image_dim_array" ||
@@ -3119,6 +3121,18 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         name == "@aurora.storage_image_store_pair" ||
         name == "@aurora.storage_image_load_pair_array" ||
         name == "@aurora.storage_image_store_pair_array" ||
+        name == "@aurora.storage_image_load_quad_w0" ||
+        name == "@aurora.storage_image_load_quad_w1" ||
+        name == "@aurora.storage_image_load_quad_w2" ||
+        name == "@aurora.storage_image_load_quad_w3" ||
+        name == "@aurora.storage_image_load_quad_w0_array" ||
+        name == "@aurora.storage_image_load_quad_w1_array" ||
+        name == "@aurora.storage_image_load_quad_w2_array" ||
+        name == "@aurora.storage_image_load_quad_w3_array" ||
+        name == "@aurora.storage_image_store_quad_lo" ||
+        name == "@aurora.storage_image_store_quad_hi" ||
+        name == "@aurora.storage_image_store_quad_lo_array" ||
+        name == "@aurora.storage_image_store_quad_hi_array" ||
         name == "@aurora.storage_image_atomic" ||
         name == "@aurora.storage_image_atomic_array" ||
         name == "@aurora.storage_image_atomic_s32" ||
@@ -3127,6 +3141,8 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_load_array" ||
             name == "@aurora.storage_image_store_array" ||
             name == "@aurora.storage_image_dim_array" ||
+            name == "@aurora.storage_image_format_array" ||
+            name == "@aurora.storage_image_meta_array" ||
             name == "@aurora.storage_image_load_u32_array" ||
             name == "@aurora.storage_image_store_u32_array" ||
             name == "@aurora.storage_image_load_b8_array" ||
@@ -3137,6 +3153,12 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_store_rgba16f_array" ||
             name == "@aurora.storage_image_load_pair_array" ||
             name == "@aurora.storage_image_store_pair_array" ||
+            name == "@aurora.storage_image_load_quad_w0_array" ||
+            name == "@aurora.storage_image_load_quad_w1_array" ||
+            name == "@aurora.storage_image_load_quad_w2_array" ||
+            name == "@aurora.storage_image_load_quad_w3_array" ||
+            name == "@aurora.storage_image_store_quad_lo_array" ||
+            name == "@aurora.storage_image_store_quad_hi_array" ||
             name == "@aurora.storage_image_atomic_array" ||
             name == "@aurora.storage_image_atomic_s32_array";
         const bool is_atomic = name == "@aurora.storage_image_atomic" ||
@@ -3155,6 +3177,18 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             name == "@aurora.storage_image_store_pair" ||
             name == "@aurora.storage_image_load_pair_array" ||
             name == "@aurora.storage_image_store_pair_array";
+        const bool is_quad_load_w =
+            name.find("storage_image_load_quad_w") != std::string::npos;
+        const bool is_quad_store =
+            name.find("storage_image_store_quad_") != std::string::npos;
+        const bool is_quad = is_quad_load_w || is_quad_store;
+        const bool is_quad_hi = name.find("quad_hi") != std::string::npos;
+        const bool is_quad_lo = is_quad_store && !is_quad_hi;
+        int quad_word = 0;
+        if (is_quad_load_w)
+            quad_word = name[name.find("quad_w") + 6] - '0';
+        else if (is_quad_hi)
+            quad_word = 2;
         const bool is_b8 =
             name == "@aurora.storage_image_load_b8" ||
             name == "@aurora.storage_image_store_b8" ||
@@ -3179,6 +3213,13 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 0x10000)
             return fail(
                 "LLVM backend: storage-image descriptor offset out of range");
+        const bool is_format = name == "@aurora.storage_image_format" ||
+                               name == "@aurora.storage_image_format_array";
+        const bool is_meta = name == "@aurora.storage_image_meta" ||
+                             name == "@aurora.storage_image_meta_array";
+        const bool is_desc_word = is_format || is_meta;
+        const uint32_t desc_word_off =
+            is_meta ? abi::STORAGE_IMAGE_FLAGS : abi::STORAGE_IMAGE_FORMAT;
         const bool is_store = name == "@aurora.storage_image_store" ||
                               name == "@aurora.storage_image_store_array" ||
                               name == "@aurora.storage_image_store_u32" ||
@@ -3190,8 +3231,22 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                               name == "@aurora.storage_image_store_rgba16f" ||
                               name == "@aurora.storage_image_store_pair" ||
                               name == "@aurora.storage_image_store_pair_array" ||
+                              name == "@aurora.storage_image_store_quad_lo" ||
+                              name == "@aurora.storage_image_store_quad_hi" ||
+                              name == "@aurora.storage_image_store_quad_lo_array" ||
+                              name == "@aurora.storage_image_store_quad_hi_array" ||
                               name ==
                                   "@aurora.storage_image_store_rgba16f_array";
+        if (is_desc_word && !is_array) {
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_ldc(
+                rd,
+                static_cast<int32_t>(desc + desc_word_off),
+                aisa::TYP_U32));
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
         if (is_dim) {
             int64_t dim = 0;
             if (!int_arg(is_array ? 3 : 1, &dim)) return false;
@@ -3212,6 +3267,35 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         int idxr = -1;
         if (is_array && !reg_arg(2, kScratchA, &idxr)) return false;
+        if (is_desc_word && is_array) {
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_mov_imm(rd, 0));
+            const int pred = alloc_pred();
+            if (pred < 0) {
+                free_regs(rd, 1);
+                return false;
+            }
+            for (int64_t i = 0; i < count; ++i) {
+                const int64_t off = desc +
+                    i * static_cast<int64_t>(
+                            abi::STORAGE_IMAGE_DESCRIPTOR_BYTES);
+                materialize_int(kScratchE, i);
+                b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, idxr,
+                                       kScratchE, aisa::TYP_U32));
+                b_.emit(aisa::make_ldc(kScratchB,
+                                       static_cast<int32_t>(
+                                           off + desc_word_off),
+                                       aisa::TYP_U32));
+                aisa::Instr mv = aisa::make_mov(rd, kScratchB);
+                mv.pe = true;
+                mv.pred = static_cast<uint8_t>(pred);
+                b_.emit(mv);
+            }
+            free_pred(pred);
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
 
         // Select the five descriptor fields used by the store/load lowering:
         // base (64-bit), width, height and row pitch.  A dynamic array index
@@ -3385,12 +3469,37 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_p2r(kScratchD, static_cast<uint8_t>(in_range.p)));
         b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
                                kScratchD));
+        // Also require the accessed bytes to fit in one descriptor row
+        // (rowPitch).  For regular storage images rowPitch always covers the
+        // full texel; for texel buffers rowPitch is the format texel stride,
+        // so speculative width loads used by the branchless uniform texel
+        // dispatch are skipped safely for narrower formats.
+        int mem_end = 4;
+        if (is_b8) mem_end = 1;
+        else if (is_b16) mem_end = 2;
+        else if (is_quad_load_w) mem_end = (quad_word + 1) * 4;
+        else if (is_quad_store) mem_end = is_quad_hi ? 16 : 8;
+        else if (is_rgba16f) mem_end = 8;
+        PredGuard pitch_guard(this);
+        if (pitch_guard.p < 0) {
+            free_coords();
+            return false;
+        }
+        materialize_u32(kScratchD, static_cast<uint32_t>(mem_end));
+        b_.emit(aisa::make_alu(aisa::alu::SETP_LT,
+                               static_cast<uint8_t>(pitch_guard.p), rp,
+                               kScratchD, aisa::TYP_U32));
+        b_.emit(aisa::make_p2r(kScratchD,
+                               static_cast<uint8_t>(pitch_guard.p)));
+        b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                               kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, static_cast<uint8_t>(in_range.p), kScratchF, 0,
                                aisa::TYP_U32));
         // byte offset = yc * rowPitch + xc * texelBytes (1, 2, 4 or 8)
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, rp));
         const int texel_bytes =
-            is_b8 ? 1 : (is_b16 ? 2 : (is_rgba16f ? 8 : 4));
+            is_b8 ? 1
+                  : (is_b16 ? 2 : (is_quad ? 16 : (is_rgba16f ? 8 : 4)));
         materialize_int(kScratchD, texel_bytes);
         b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, xc, kScratchD));
         b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchF, kScratchF,
@@ -3432,17 +3541,20 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             PredGuard p(this);
             if (p.p < 0) return false;
             if (rflag >= 0) {
-                b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF, rflag,
-                                           1, aisa::TYP_U32));
+                b_.emit(aisa::make_mov(kScratchF, rflag));
             } else {
                 b_.emit(aisa::make_ldc(
                     kScratchF,
                     static_cast<int32_t>(desc +
                                          abi::STORAGE_IMAGE_FLAGS),
                     aisa::TYP_U32));
-                b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF,
-                                           kScratchF, 1, aisa::TYP_U32));
             }
+            // Bit 29 is outside the signed 18-bit ALU immediate field;
+            // shift it to bit 0 before testing.
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchF, kScratchF,
+                                       29, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF, kScratchF,
+                                       1, aisa::TYP_U32));
             b_.emit(aisa::make_alu_imm(aisa::alu::SETP_NE, p.p, kScratchF,
                                        0, aisa::TYP_U32));
             emit_rb_word_swap(reg, p.p);
@@ -3525,9 +3637,26 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
                 return true;
             }
+            if (is_quad_load_w) {
+                int rd = alloc_regs(1);
+                if (rd < 0) {
+                    free_coords();
+                    return false;
+                }
+                b_.emit(aisa::make_mov_imm(rd, 0));
+                aisa::Instr ld = aisa::make_ldg(rd, kImplScratch0,
+                                                quad_word * 4,
+                                                aisa::TYP_U32);
+                ld.pe = true;
+                ld.pred = static_cast<uint8_t>(in_range.p);
+                b_.emit(ld);
+                free_coords();
+                vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+                return true;
+            }
             if (is_rgba16f) {
-                // Two guarded 32-bit loads (R|G<<16 and B|A<<16) returned as
-                // an i64 pair; the front-end expands the half components.
+                // Two guarded 32-bit loads returned as an i64 pair.
+                const int byte_off = 0;
                 int rd = alloc_regs(2);
                 if (rd < 0) {
                     free_coords();
@@ -3535,13 +3664,13 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                 }
                 b_.emit(aisa::make_mov_imm(rd, 0));
                 b_.emit(aisa::make_mov_imm(rd + 1, 0));
-                aisa::Instr ld0 = aisa::make_ldg(rd, kImplScratch0, 0,
-                                                 aisa::TYP_U32);
+                aisa::Instr ld0 = aisa::make_ldg(rd, kImplScratch0,
+                                                 byte_off, aisa::TYP_U32);
                 ld0.pe = true;
                 ld0.pred = static_cast<uint8_t>(in_range.p);
                 b_.emit(ld0);
-                aisa::Instr ld1 = aisa::make_ldg(rd + 1, kImplScratch0, 4,
-                                                 aisa::TYP_U32);
+                aisa::Instr ld1 = aisa::make_ldg(rd + 1, kImplScratch0,
+                                                 byte_off + 4, aisa::TYP_U32);
                 ld1.pe = true;
                 ld1.pred = static_cast<uint8_t>(in_range.p);
                 b_.emit(ld1);
@@ -3625,20 +3754,21 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             free_coords();
             return true;
         }
-        if (is_rgba16f) {
+        if (is_rgba16f || is_quad_store) {
+            const int byte_off = is_quad_hi ? 8 : 0;
             int vlo = -1, vhi = -1;
             if (!safe_reg_arg(varg, kScratchC, &vlo) ||
                 !safe_reg_arg(varg + 1, kScratchD, &vhi)) {
                 free_coords();
                 return false;
             }
-            aisa::Instr st0 = aisa::make_stg(kImplScratch0, vlo, 0,
+            aisa::Instr st0 = aisa::make_stg(kImplScratch0, vlo, byte_off,
                                              aisa::TYP_U32);
             st0.pe = true;
             st0.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(st0);
-            aisa::Instr st1 = aisa::make_stg(kImplScratch0, vhi, 4,
-                                             aisa::TYP_U32);
+            aisa::Instr st1 = aisa::make_stg(kImplScratch0, vhi,
+                                             byte_off + 4, aisa::TYP_U32);
             st1.pe = true;
             st1.pred = static_cast<uint8_t>(in_range.p);
             b_.emit(st1);
@@ -5749,7 +5879,9 @@ bool Backend::analyze_cfg(const std::string& ir) {
             if (fn == "aurora.push_i32" || fn == "aurora.push_f32" ||
                 fn == "aurora.inline_i32" || fn == "aurora.inline_f32" ||
                 fn.rfind("aurora.workgroup_id_", 0) == 0 ||
-                fn.rfind("aurora.num_workgroups_", 0) == 0)
+                fn.rfind("aurora.num_workgroups_", 0) == 0 ||
+                fn.rfind("aurora.storage_image_format", 0) == 0 ||
+                fn.rfind("aurora.storage_image_meta", 0) == 0)
                 return true;
             if (fn == "aurora.uniform_buffer") return true;
             if (fn == "aurora.uniform_buffer_array") {

@@ -49,6 +49,7 @@
 #include "aurora/compiler.hpp"
 #include "aurora/compiler_llvm.hpp"
 #include "aurora/rasterizer.hpp"
+#include "aurora/format_info.hpp"
 #include "aurora/trace.hpp"
 #include "depth_formats.hpp"
 #include "maintenance.hpp"
@@ -727,6 +728,11 @@ struct VkDescriptorSetLayout_T {
 struct VkPipelineLayout_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    // Vulkan allows destroying a pipeline layout while pipelines created from
+    // it remain live.  Retain the object until every referencing pipeline is
+    // destroyed so pipeline->layout never dangles.
+    uint32_t pipeline_refs = 0;
+    bool destroyed = false;
     std::vector<VkDescriptorSetLayout_T*> set_layouts;
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> slot_offsets;
     // VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK bindings are not descriptor
@@ -2893,7 +2899,7 @@ VkResult unsupported(const char* what) {
 // ---------------------------------------------------------------------------
 
 bool is_srgb_image_format(VkFormat format) {
-    return format == VK_FORMAT_R8G8B8A8_SRGB;
+    return aurora::fmt::is_srgb_format(format);
 }
 
 // B8G8R8A8_UNORM is supported as an RGBA8 alias: image memory keeps the
@@ -2905,7 +2911,8 @@ bool is_srgb_image_format(VkFormat format) {
 // Directly mapped linear image memory therefore exposes the canonical internal
 // RGBA8 bytes; use buffer<->image copies for the external BGRA8 order.
 bool is_bgra8_image_format(VkFormat format) {
-    return format == VK_FORMAT_B8G8R8A8_UNORM;
+    return format == VK_FORMAT_B8G8R8A8_UNORM ||
+           format == VK_FORMAT_B8G8R8A8_SRGB;
 }
 
 // YCbCr format helpers and conversion configuration live in
@@ -2917,11 +2924,9 @@ uint64_t ycbcr_plane_size(const VkImage_T* image, uint32_t plane) {
 }
 
 bool is_color_image_format(VkFormat format) {
-    // Legacy 4-byte RGBA8 UNORM (and its BGRA8 alias): the sampled/storage/
-    // transfer path. The ROP v2 render-target formats are listed by
-    // is_color_attachment_format().
-    return format == VK_FORMAT_R8G8B8A8_UNORM ||
-           is_bgra8_image_format(format);
+    // All implemented colour image formats share the generic transfer/clear/
+    // copy/blit path; attachment capability is carried by the format table.
+    return aurora::fmt::is_implemented_color_format(format);
 }
 
 // Bounded 128-bit RGBA32F colour attachment: render-target clear/draw
@@ -2932,9 +2937,18 @@ bool is_rgba32f_image_format(VkFormat format) {
     return format == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 
+// True for the mandatory colour formats that share the generic format path
+// (all table entries).  Legacy/depth/compressed formats keep their dedicated
+// helpers below.
+bool is_table_color_format(VkFormat format) {
+    const aurora::fmt::FormatDesc* d = aurora::fmt::find_format(format);
+    return d && d->image_supported;
+}
+
 // G6.8: the ROP v2 colour formats a render pass / pipeline can select,
 // including the bounded 128-bit RGBA32F target (format code 4).
 bool is_color_attachment_format(VkFormat format) {
+    if (aurora::fmt::has_color_attachment_feature(format)) return true;
     switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_UNORM:
@@ -3182,8 +3196,9 @@ uint32_t format_row_count(VkFormat format, uint32_t height) {
 // RGBA8 before filtering.  Integer RGBA8 formats are sampled through the
 // companion usampler2D/isampler2D path below.
 bool is_sampled_color_format(VkFormat format) {
-    return is_color_image_format(format) || is_srgb_image_format(format) ||
-           is_bc_image_format(format) || is_astc_image_format(format);
+    if (aurora::fmt::has_sampled_feature(format)) return true;
+    return is_bc_image_format(format) || is_astc_image_format(format) ||
+           is_astc_hdr_image_format(format);
 }
 
 // G6.6g: integer sampled formats.  The RTL/emulator TMU implements RGBA8
@@ -3191,8 +3206,8 @@ bool is_sampled_color_format(VkFormat format) {
 // are not expressible by the 4-bit RGBA8 TEX format encoding and stay
 // rejected loudly.
 bool is_integer_sampled_format(VkFormat format) {
-    return format == VK_FORMAT_R8G8B8A8_UINT ||
-           format == VK_FORMAT_R8G8B8A8_SINT;
+    return aurora::fmt::is_integer_format(format) &&
+           aurora::fmt::has_sampled_feature(format);
 }
 
 // G5.xa/G5.xc/S6.1/Batch-14: bounded storage-image-only formats.
@@ -3222,18 +3237,24 @@ bool is_storage_r8r16_format(VkFormat format) {
            format == VK_FORMAT_R16G16_SFLOAT;
 }
 bool is_storage_only_format(VkFormat format) {
-    return is_storage_r32_integer_format(format) ||
-           is_storage_rgba16f_format(format) ||
-           is_storage_rgba8_integer_format(format) ||
-           is_storage_r8r16_format(format) ||
-           format == VK_FORMAT_R32_SFLOAT ||
-           format == VK_FORMAT_R16G16B16A16_UINT ||
-           format == VK_FORMAT_R16G16B16A16_SINT;
+    // Every former storage-only format is part of the mandatory Vulkan 1.1
+    // colour format table and now also supports its required sampled/blit/
+    // attachment roles.  Keep the predicate for legacy call sites only when
+    // the format has no color-table entry.
+    return !aurora::fmt::find_format(format) &&
+           (is_storage_r32_integer_format(format) ||
+            is_storage_rgba16f_format(format) ||
+            is_storage_rgba8_integer_format(format) ||
+            is_storage_r8r16_format(format) ||
+            format == VK_FORMAT_R32_SFLOAT ||
+            format == VK_FORMAT_R16G16B16A16_UINT ||
+            format == VK_FORMAT_R16G16B16A16_SINT);
 }
 // Formats accepted by the storage-image descriptor/shader path.  RGBA8
 // UINT/SINT are dual-use: they remain sampled integer textures and also
 // support bounded storage access.
 bool is_storage_image_format(VkFormat format) {
+    if (aurora::fmt::has_storage_image_feature(format)) return true;
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_UINT ||
@@ -3248,11 +3269,13 @@ bool is_storage_image_format(VkFormat format) {
 // RGBA8_UNORM and RGBA16F, all reusing the existing storage-image LDG/STG/ATOM
 // lowering and guarded descriptor contract.
 bool is_uniform_texel_buffer_format(VkFormat format) {
+    if (aurora::fmt::has_uniform_texel_feature(format)) return true;
     return format == VK_FORMAT_R32_SFLOAT ||
            format == VK_FORMAT_R32_UINT ||
            format == VK_FORMAT_R32_SINT;
 }
 bool is_storage_texel_buffer_format(VkFormat format) {
+    if (aurora::fmt::has_storage_texel_feature(format)) return true;
     return format == VK_FORMAT_R32_SFLOAT ||
            format == VK_FORMAT_R32_UINT ||
            format == VK_FORMAT_R32_SINT ||
@@ -3289,6 +3312,10 @@ bool is_shadow_sample_format(VkFormat format) {
 // MIN/MAX), so they do not advertise the min/max feature bit.
 bool is_minmax_filter_format(VkFormat format) {
     if (is_shadow_sample_format(format)) return false;
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd && fd->image_supported)
+        return (fd->optimal_features &
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT) != 0;
     return is_sampled_color_format(format) ||
            is_astc_hdr_image_format(format) ||
            is_integer_sampled_format(format);
@@ -3303,6 +3330,7 @@ bool is_minmax_filter_format(VkFormat format) {
 bool is_volume_image_format(VkFormat format) {
     if (is_compressed_image_format(format))
         return is_astc_image_format(format) || is_bc_image_format(format);
+    if (is_table_color_format(format)) return true;
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
@@ -3318,6 +3346,7 @@ bool is_volume_image_format(VkFormat format) {
 // depth/stencil-attachment and narrow R8/R8G8 colour-attachment formats are
 // rejected loudly for 1D.
 bool is_1d_image_format(VkFormat format) {
+    if (is_table_color_format(format)) return true;
     return format == VK_FORMAT_R8G8B8A8_UNORM ||
            format == VK_FORMAT_B8G8R8A8_UNORM ||
            format == VK_FORMAT_R8G8B8A8_SRGB ||
@@ -3327,8 +3356,12 @@ bool is_1d_image_format(VkFormat format) {
            is_storage_image_format(format);
 }
 
+bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage);
+
 bool is_supported_1d_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (!is_1d_image_format(format) || usage == 0) return false;
+    if (is_table_color_format(format))
+        return is_supported_image_usage(format, usage);
     // Storage role: the same bounded format matrix as 2D storage images,
     // restricted to STORAGE + transfer (no sampling/attachment mixing).  For
     // 1D this also admits the storage-only formats (R32*, RGBA16*, R8/R16/
@@ -3443,6 +3476,8 @@ bool is_s8_uint_format(VkFormat format) {
 uint32_t format_bytes_per_pixel(VkFormat format) {
     if (const auto* di = aurora::depthfmt::info(format))
         return di->storage_bytes;
+    const uint32_t table_bpp = aurora::fmt::bytes_per_texel(format);
+    if (table_bpp != 0) return table_bpp;
     switch (format) {
         case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -3506,12 +3541,15 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {
     switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
         case VK_FORMAT_B8G8R8A8_UNORM:  // canonical RGBA8 storage
+        case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
             *out = 0;
             return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
             *out = 1;
             return true;
         case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_B8G8R8A8_SRGB:
+        case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
             *out = 2;
             return true;
         case VK_FORMAT_R16G16B16A16_UNORM:
@@ -3534,7 +3572,20 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {
 // Host reference colour-format encoding: identical to the RTL ROP codes,
 // including code 4 for the 128-bit RGBA32F attachment.
 bool host_color_format(VkFormat format, uint32_t* out) {
-    return rtl_color_format(format, out);
+    // R8/R8G8 and the newer mandatory colour formats use the generic table
+    // ROP path (code 100) so blend/write-mask semantics work on host; the
+    // legacy four-byte/sRGB/RGBA16/RGBA32F codes keep their byte-exact host
+    // ROP implementations.  RGBA32F (code 4) uses the generic blend branch.
+    if (format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8G8_UNORM) {
+        *out = 100;
+        return true;
+    }
+    if (rtl_color_format(format, out)) return true;
+    if (aurora::fmt::has_color_attachment_feature(format)) {
+        *out = 100;
+        return true;
+    }
+    return false;
 }
 
 // RTL ROP depth-format encoding: D24 (legacy quantised D32 path), packed
@@ -3593,6 +3644,7 @@ bool host_depth_format(VkFormat format, uint32_t* out) {
 }
 
 bool is_supported_image_format(VkFormat format) {
+    if (is_table_color_format(format)) return true;
     return is_sampled_color_format(format) ||
            is_ycbcr_planar_format(format) ||
            is_astc_hdr_image_format(format) ||
@@ -3829,6 +3881,35 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (usage == 0) return false;
+    // Mandatory Vulkan 1.1 colour format table: usage bits are exactly those
+    // implied by the format's feature flags, and combinations are legal.
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd && fd->image_supported) {
+        const VkFormatFeatureFlags f = fd->optimal_features;
+        VkImageUsageFlags allowed = 0;
+        if (f & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+            allowed |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        if (f & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
+            allowed |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        if (f & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+            allowed |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (f & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)
+            allowed |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (f & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
+            allowed |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        if (f & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
+            allowed |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+        if ((usage & ~allowed) != 0) return false;
+        if ((usage & VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT) != 0 &&
+            (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)) == 0)
+            return false;
+        return true;
+    }
     if (is_ycbcr_planar_format(format)) {
         const VkImageUsageFlags ycbcr_allowed =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -3993,6 +4074,14 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
 }
 
 uint32_t vertex_format_components(VkFormat format) {
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd) {
+        if (!aurora::fmt::has_vertex_buffer_feature(format)) return 0;
+        uint32_t n = 0;
+        for (int c = 0; c < 4; ++c)
+            if (fd->component_bits[c] != 0) ++n;
+        return n;
+    }
     switch (format) {
         case VK_FORMAT_R32_SFLOAT:
         case VK_FORMAT_R32_UINT:
@@ -4018,6 +4107,18 @@ uint32_t vertex_format_components(VkFormat format) {
 void compute_format_properties(VkFormat format, VkFormatProperties* out) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
+    // Mandatory Vulkan 1.1 colour/vertex format table: exact per-format
+    // linear/optimal feature words and buffer features (vertex, uniform/
+    // storage texel buffer and atomics).  Vertex-only formats return zero
+    // tiling features with their vertex-buffer bit.
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(format);
+    if (fd) {
+        out->bufferFeatures |= fd->buffer_features;
+        if (!fd->image_supported) return;
+        out->linearTilingFeatures = fd->linear_features;
+        out->optimalTilingFeatures = fd->optimal_features;
+        return;
+    }
     // Every VkFormat accepted by the vertex attribute fetch path advertises
     // VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT. This is independent of image
     // format support (e.g. R32G32B32_SFLOAT is a valid vertex buffer format
@@ -4210,29 +4311,10 @@ int format_compat_class(VkFormat format) {
         compressed_block_dims(format, &bw, &bh);
         return 200 + static_cast<int>(bw) * 16 + static_cast<int>(bh);
     }
-    if (format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8_UINT ||
-        format == VK_FORMAT_R8_SINT)
-        return 1;
-    if (format == VK_FORMAT_R8G8_UNORM || format == VK_FORMAT_R16_UNORM ||
-        format == VK_FORMAT_R16_UINT || format == VK_FORMAT_R16_SINT ||
-        format == VK_FORMAT_R16_SFLOAT)
-        return 2;
-    if (format == VK_FORMAT_R8G8B8A8_UNORM ||
-        format == VK_FORMAT_R8G8B8A8_SRGB ||
-        format == VK_FORMAT_R8G8B8A8_UINT ||
-        format == VK_FORMAT_R8G8B8A8_SINT ||
-        format == VK_FORMAT_B8G8R8A8_UNORM ||
-        format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-        format == VK_FORMAT_R16G16_UINT || format == VK_FORMAT_R16G16_SINT ||
-        format == VK_FORMAT_R16G16_SFLOAT || format == VK_FORMAT_R32_UINT ||
-        format == VK_FORMAT_R32_SINT || format == VK_FORMAT_R32_SFLOAT)
-        return 3;
-    if (format == VK_FORMAT_R16G16B16A16_UNORM ||
-        format == VK_FORMAT_R16G16B16A16_SFLOAT ||
-        format == VK_FORMAT_R16G16B16A16_UINT ||
-        format == VK_FORMAT_R16G16B16A16_SINT)
-        return 4;
-    if (format == VK_FORMAT_R32G32B32A32_SFLOAT) return 5;
+    if (aurora::fmt::is_implemented_color_format(format))
+        return 10000 + aurora::fmt::color_compatibility_class(format);
+    if (format == VK_FORMAT_R16_UNORM)
+        return 10000 + 2;
     return -1;
 }
 
@@ -7042,8 +7124,15 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "sampled image";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (shadow_image && !compare_on) {
-                *error = "sampled R8/R16/D16/D32 images need a sampler with "
+            // R8/R16 are mandatory colour formats: compareEnable remains
+            // available for the shadow-sampled subset, while normal float
+            // sampling without compare is also valid.  True depth formats
+            // keep the bounded compare-required contract.
+            const bool compare_required =
+                view_format == VK_FORMAT_D16_UNORM ||
+                view_format == VK_FORMAT_D32_SFLOAT;
+            if (compare_required && !compare_on) {
+                *error = "sampled D16/D32 depth images need a sampler with "
                          "compareEnable";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -7074,18 +7163,18 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             // The SPIR-V sampled type must match the image format class:
-            // usampler2D requires UINT, isampler2D requires SINT, and plain
-            // sampler2D requires a non-integer format.
+            // usampler requires UINT, isampler requires SINT, and plain
+            // sampler requires a non-integer format.
             if (b.sampled == aurora::BindingSlot::SampledType::Uint &&
-                view_format != VK_FORMAT_R8G8B8A8_UINT) {
-                *error = "usampler2D binding requires a "
-                         "VK_FORMAT_R8G8B8A8_UINT sampled image";
+                !aurora::fmt::is_uint_format(view_format)) {
+                *error = "usampler binding requires an unsigned integer "
+                         "sampled image format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (b.sampled == aurora::BindingSlot::SampledType::Sint &&
-                view_format != VK_FORMAT_R8G8B8A8_SINT) {
-                *error = "isampler2D binding requires a "
-                         "VK_FORMAT_R8G8B8A8_SINT sampled image";
+                !aurora::fmt::is_sint_format(view_format)) {
+                *error = "isampler binding requires a signed integer sampled "
+                         "image format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (b.sampled == aurora::BindingSlot::SampledType::Float &&
@@ -7255,16 +7344,21 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             switch (view_format) {
                 case VK_FORMAT_R8G8B8A8_UNORM:
                 case VK_FORMAT_B8G8R8A8_UNORM:  // canonical RGBA8 storage
+                case VK_FORMAT_A8B8G8R8_UNORM_PACK32:
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
                     break;
                 case VK_FORMAT_R8G8B8A8_SRGB:
+                case VK_FORMAT_B8G8R8A8_SRGB:
+                case VK_FORMAT_A8B8G8R8_SRGB_PACK32:
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_SRGB;
                     srgb = true;
                     break;
                 case VK_FORMAT_R8G8B8A8_UINT:
+                case VK_FORMAT_A8B8G8R8_UINT_PACK32:
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_UINT;
                     break;
                 case VK_FORMAT_R8G8B8A8_SINT:
+                case VK_FORMAT_A8B8G8R8_SINT_PACK32:
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_SINT;
                     break;
                 case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
@@ -7393,10 +7487,20 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     srgb = true;
                     break;
                 case VK_FORMAT_R8_UNORM:
-                    format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
+                    if (compare_on) {
+                        format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
+                    } else {
+                        format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                 static_cast<uint32_t>(view_format);
+                    }
                     break;
                 case VK_FORMAT_R16_UNORM:
-                    format = aurora::abi::TEXTURE_FORMAT_R16_UNORM;
+                    if (compare_on) {
+                        format = aurora::abi::TEXTURE_FORMAT_R16_UNORM;
+                    } else {
+                        format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                 static_cast<uint32_t>(view_format);
+                    }
                     break;
                 case VK_FORMAT_D16_UNORM:
                     format = aurora::abi::TEXTURE_FORMAT_D16_UNORM;
@@ -7421,9 +7525,18 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     format = astc_hdr_internal_format(view_format);
                     break;
                 default:
-                    *error =
-                        "sampled image format has no TEX descriptor encoding";
-                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    if (aurora::fmt::is_implemented_color_format(
+                            view_format) &&
+                        aurora::fmt::has_sampled_feature(view_format)) {
+                        format = aurora::abi::TEXTURE_FORMAT_VULKAN_MAGIC |
+                                 static_cast<uint32_t>(view_format);
+                        srgb = false;
+                    } else {
+                        *error = "sampled image format has no TEX descriptor "
+                                 "encoding";
+                        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    }
+                    break;
             }
             std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &format, 4);
             // The view's level range bounds sampling; the descriptor layout is
@@ -7698,16 +7811,67 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG16_SFLOAT;
                     expect_name = "RG16_SFLOAT";
                     break;
+                case aurora::BindingSlot::StorageFormat::Rgba8Snorm:
+                    expect_format = VK_FORMAT_R8G8B8A8_SNORM;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_SNORM;
+                    expect_name = "RGBA8_SNORM";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg32Uint:
+                    expect_format = VK_FORMAT_R32G32_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_UINT;
+                    expect_name = "R32G32_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg32Sint:
+                    expect_format = VK_FORMAT_R32G32_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_SINT;
+                    expect_name = "R32G32_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rg32Sfloat:
+                    expect_format = VK_FORMAT_R32G32_SFLOAT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_SFLOAT;
+                    expect_name = "R32G32_SFLOAT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba32Uint:
+                    expect_format = VK_FORMAT_R32G32B32A32_UINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_UINT;
+                    expect_name = "R32G32B32A32_UINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba32Sint:
+                    expect_format = VK_FORMAT_R32G32B32A32_SINT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_SINT;
+                    expect_name = "R32G32B32A32_SINT";
+                    break;
+                case aurora::BindingSlot::StorageFormat::Rgba32Sfloat:
+                    expect_format = VK_FORMAT_R32G32B32A32_SFLOAT;
+                    fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_SFLOAT;
+                    expect_name = "R32G32B32A32_SFLOAT";
+                    break;
                 default:
                     *error = "unknown storage-image format metadata " +
                              std::to_string(
                                  static_cast<uint32_t>(b.storage_format));
                     return VK_ERROR_INITIALIZATION_FAILED;
             }
-            const bool bgra8_alias =
-                b.storage_format ==
-                    aurora::BindingSlot::StorageFormat::Rgba8Unorm &&
-                is_bgra8_image_format(view_format);
+            bool storage_alias = false;
+            if (b.storage_format ==
+                aurora::BindingSlot::StorageFormat::Rgba8Unorm) {
+                storage_alias =
+                    view_format == VK_FORMAT_B8G8R8A8_UNORM ||
+                    view_format == VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+            } else if (b.storage_format ==
+                       aurora::BindingSlot::StorageFormat::Rgba8Snorm) {
+                storage_alias =
+                    view_format == VK_FORMAT_A8B8G8R8_SNORM_PACK32;
+            } else if (b.storage_format ==
+                       aurora::BindingSlot::StorageFormat::Rgba8Uint) {
+                storage_alias =
+                    view_format == VK_FORMAT_A8B8G8R8_UINT_PACK32;
+            } else if (b.storage_format ==
+                       aurora::BindingSlot::StorageFormat::Rgba8Sint) {
+                storage_alias =
+                    view_format == VK_FORMAT_A8B8G8R8_SINT_PACK32;
+            }
+            const bool bgra8_alias = storage_alias;
             if (view_format != expect_format && !bgra8_alias) {
                 *error = std::string("storage image descriptor format "
                                      "mismatch: shader expects ") +
@@ -7821,6 +7985,61 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 *vk_fmt = VK_FORMAT_R16G16B16A16_SFLOAT;
                 *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16F;
                 *name = "RGBA16F";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba16Uint:
+                *vk_fmt = VK_FORMAT_R16G16B16A16_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16_UINT;
+                *name = "RGBA16_UINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba16Sint:
+                *vk_fmt = VK_FORMAT_R16G16B16A16_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA16_SINT;
+                *name = "RGBA16_SINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba8Snorm:
+                *vk_fmt = VK_FORMAT_R8G8B8A8_SNORM;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_SNORM;
+                *name = "RGBA8_SNORM";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba8Uint:
+                *vk_fmt = VK_FORMAT_R8G8B8A8_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UINT;
+                *name = "RGBA8_UINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba8Sint:
+                *vk_fmt = VK_FORMAT_R8G8B8A8_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_SINT;
+                *name = "RGBA8_SINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rg32Uint:
+                *vk_fmt = VK_FORMAT_R32G32_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_UINT;
+                *name = "R32G32_UINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rg32Sint:
+                *vk_fmt = VK_FORMAT_R32G32_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_SINT;
+                *name = "R32G32_SINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rg32Sfloat:
+                *vk_fmt = VK_FORMAT_R32G32_SFLOAT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RG32_SFLOAT;
+                *name = "R32G32_SFLOAT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba32Uint:
+                *vk_fmt = VK_FORMAT_R32G32B32A32_UINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_UINT;
+                *name = "R32G32B32A32_UINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba32Sint:
+                *vk_fmt = VK_FORMAT_R32G32B32A32_SINT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_SINT;
+                *name = "R32G32B32A32_SINT";
+                return true;
+            case aurora::BindingSlot::StorageFormat::Rgba32Sfloat:
+                *vk_fmt = VK_FORMAT_R32G32B32A32_SFLOAT;
+                *abi_fmt = aurora::abi::STORAGE_IMAGE_FORMAT_RGBA32_SFLOAT;
+                *name = "R32G32B32A32_SFLOAT";
                 return true;
             default:
                 return false;
@@ -8154,21 +8373,92 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 VkBufferView_T* view = td.view;
-                if (view->format != expect_fmt) {
-                    *error = std::string(uniform ? "uniform" : "storage") +
-                             " texel buffer descriptor format mismatch: "
-                             "shader expects " + expect_name +
-                             " but the bound buffer view is format " +
-                             std::to_string(static_cast<int>(view->format));
-                    return VK_ERROR_INITIALIZATION_FAILED;
+                if (uniform) {
+                    const aurora::fmt::FormatDesc* fd =
+                        aurora::fmt::find_format(view->format);
+                    bool type_ok = false;
+                    if (fd) {
+                        switch (b.sampled) {
+                            case aurora::BindingSlot::SampledType::Float:
+                                type_ok = !aurora::fmt::is_integer_format(
+                                    view->format);
+                                break;
+                            case aurora::BindingSlot::SampledType::Uint:
+                                type_ok =
+                                    aurora::fmt::is_uint_format(view->format);
+                                break;
+                            case aurora::BindingSlot::SampledType::Sint:
+                                type_ok =
+                                    aurora::fmt::is_sint_format(view->format);
+                                break;
+                        }
+                    }
+                    if (!type_ok) {
+                        *error = "uniform texel buffer descriptor format "
+                                 "mismatch: shader sampled type is not "
+                                 "compatible with bound view format " +
+                                 std::to_string(
+                                     static_cast<int>(view->format));
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    abi_fmt =
+                        aurora::fmt::storage_abi_format(view->format);
+                    if (abi_fmt == UINT32_MAX) {
+                        *error = "uniform texel buffer view format " +
+                                 std::to_string(
+                                     static_cast<int>(view->format)) +
+                                 " has no descriptor format id";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                } else {
+                    bool storage_alias = false;
+                    if (b.storage_format == aurora::BindingSlot::
+                                                StorageFormat::Rgba8Unorm) {
+                        storage_alias =
+                            view->format == VK_FORMAT_B8G8R8A8_UNORM ||
+                            view->format ==
+                                VK_FORMAT_A8B8G8R8_UNORM_PACK32;
+                    } else if (b.storage_format ==
+                               aurora::BindingSlot::StorageFormat::
+                                   Rgba8Snorm) {
+                        storage_alias =
+                            view->format ==
+                            VK_FORMAT_A8B8G8R8_SNORM_PACK32;
+                    } else if (b.storage_format ==
+                               aurora::BindingSlot::StorageFormat::
+                                   Rgba8Uint) {
+                        storage_alias =
+                            view->format ==
+                            VK_FORMAT_A8B8G8R8_UINT_PACK32;
+                    } else if (b.storage_format ==
+                               aurora::BindingSlot::StorageFormat::
+                                   Rgba8Sint) {
+                        storage_alias =
+                            view->format ==
+                            VK_FORMAT_A8B8G8R8_SINT_PACK32;
+                    }
+                    if (view->format != expect_fmt && !storage_alias) {
+                        *error = std::string("storage") +
+                                 " texel buffer descriptor format mismatch: "
+                                 "shader expects " + expect_name +
+                                 " but the bound buffer view is format " +
+                                 std::to_string(
+                                     static_cast<int>(view->format));
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
                 }
                 const uint64_t base =
                     view->buffer->device_address + view->offset;
-                const uint32_t width = view->texel_count;
-                const uint32_t height = 1;
-                const uint32_t row_pitch =
-                    static_cast<uint32_t>(view->range);
-                const uint32_t flags = 0;
+                // The compiler maps a texel-buffer coordinate to (x=0,
+                // y=index) so the existing storage-image LDG lowering computes
+                // index * row_pitch.  width stays 1 for bounds checks, height
+                // is the element count (used by imageSize queries) and
+                // row_pitch carries the per-format texel stride.
+                const uint32_t width = 1;
+                const uint32_t height = view->texel_count;
+                const uint32_t row_pitch = view->texel_bytes;
+                const uint32_t flags =
+                    aurora::fmt::texel_format_meta(view->format);
                 uint8_t* d = constants->data() + desc;
                 std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
                 std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
@@ -9107,11 +9397,8 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
     }
     const AttachmentGeometry ag = attachment_geometry(image, view, layer);
     pixels += ag.offset;
-    uint8_t texel[16];
-    const bool texel_clear =
-        clear_color_format_supported(fmt) &&
-        pack_clear_color_value(fmt, color, texel);
-    if (!texel_clear && !is_clearable_color_format(fmt)) {
+    uint8_t texel[16] = {0};
+    if (!aurora::fmt::is_implemented_color_format(fmt)) {
         *error = "vkCmdClearColorImage: format " +
                  std::to_string(static_cast<int>(fmt)) +
                  " is not a supported clear colour format";
@@ -9122,22 +9409,11 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                 &y1))
         return VK_SUCCESS;
     const uint32_t bpp = format_bytes_per_pixel(fmt);
-    if (texel_clear && bpp == 4 &&
+    aurora::fmt::encode_clear_color(fmt, color, texel);
+    if (bpp == 4 &&
         is_bgra8_image_format(fmt) !=
             is_bgra8_image_format(image->info.format))
         aurora_icd_alias::swap_rb_bytes(texel);
-    const bool rgba32f = is_rgba32f_image_format(fmt);
-    uint32_t w0 = 0, w1 = 0;
-    if (!texel_clear) {
-        if (is_color_attachment_format(fmt)) {
-            pack_color_storage(fmt, color.float32, &w0, &w1);
-        } else if (!pack_raw_clear_color(fmt, color, &w0, &w1)) {
-            *error = "vkCmdClearColorImage: format " +
-                     std::to_string(static_cast<int>(fmt)) +
-                     " has no bounded clear packing";
-            return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-    }
     const uint32_t samples = image_sample_count(image);
     const uint32_t depth = view ? 1u : image_mip_depth(image, 0);
     const uint64_t slice_stride =
@@ -9150,21 +9426,7 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                 for (uint32_t s = 0; s < samples; ++s) {
                     uint8_t* dst = row +
                         static_cast<uint64_t>(x * samples + s) * bpp;
-                    if (texel_clear) {
-                        std::memcpy(dst, texel, bpp);
-                    } else if (rgba32f) {
-                        std::memcpy(dst, color.float32, 16);
-                    } else if (bpp == 1) {
-                        const uint8_t b = static_cast<uint8_t>(w0 & 0xFFu);
-                        std::memcpy(dst, &b, 1);
-                    } else if (bpp == 2) {
-                        const uint16_t hv =
-                            static_cast<uint16_t>(w0 & 0xFFFFu);
-                        std::memcpy(dst, &hv, 2);
-                    } else {
-                        std::memcpy(dst, &w0, 4);
-                        if (bpp == 8) std::memcpy(dst + 4, &w1, 4);
-                    }
+                    std::memcpy(dst, texel, bpp);
                 }
             }
         }
@@ -10470,6 +10732,205 @@ void host_blend_generic_words16(
     *o1 = static_cast<uint32_t>(out >> 32);
 }
 
+// Legacy ROP blend mode -> equivalent Vulkan blend attachment state (the
+// generic host ROP path evaluates it with the same factor/equation helper as
+// VkPipelineColorBlendAttachmentState).
+VkPipelineColorBlendAttachmentState host_legacy_blend_ba(uint32_t mode) {
+    VkPipelineColorBlendAttachmentState ba{};
+    ba.blendEnable = VK_TRUE;
+    ba.colorBlendOp = VK_BLEND_OP_ADD;
+    ba.alphaBlendOp = VK_BLEND_OP_ADD;
+    ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    ba.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
+    ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+    switch (mode) {
+        case 1:
+            ba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            break;
+        case 2:
+            ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            break;
+        case 3:
+            ba.colorBlendOp = VK_BLEND_OP_MIN;
+            ba.alphaBlendOp = VK_BLEND_OP_MIN;
+            break;
+        case 4:
+            ba.colorBlendOp = VK_BLEND_OP_MAX;
+            ba.alphaBlendOp = VK_BLEND_OP_MAX;
+            break;
+        case 5:
+            ba.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+            ba.alphaBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
+            break;
+        case 6:
+            ba.colorBlendOp = VK_BLEND_OP_SUBTRACT;
+            ba.alphaBlendOp = VK_BLEND_OP_SUBTRACT;
+            break;
+        case 7:
+            ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+            ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+            break;
+        case 8:
+            ba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            ba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            ba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            break;
+        default:
+            ba.blendEnable = VK_FALSE;
+            break;
+    }
+    return ba;
+}
+
+double host_blend_equation_unclamped(VkBlendOp op, double sv, double dv,
+                                     double sf, double df) {
+    const double s = sv * sf;
+    const double d = dv * df;
+    switch (op) {
+        case VK_BLEND_OP_SUBTRACT: return s - d;
+        case VK_BLEND_OP_REVERSE_SUBTRACT: return d - s;
+        case VK_BLEND_OP_MIN: return std::min(s, d);
+        case VK_BLEND_OP_MAX: return std::max(s, d);
+        case VK_BLEND_OP_ADD:
+        default: return s + d;
+    }
+}
+
+void host_blend_generic_f32(const double s[4], const double d[4],
+                            const double s1[4], const double cn[4],
+                            const VkPipelineColorBlendAttachmentState& ba,
+                            bool clamp01, bool clamp_signed, double out[4]) {
+    for (int c = 0; c < 4; ++c) {
+        const VkBlendFactor sf_f =
+            c == 3 ? ba.srcAlphaBlendFactor : ba.srcColorBlendFactor;
+        const VkBlendFactor df_f =
+            c == 3 ? ba.dstAlphaBlendFactor : ba.dstColorBlendFactor;
+        const VkBlendOp op = c == 3 ? ba.alphaBlendOp : ba.colorBlendOp;
+        const double sf = host_blend_factor_value(sf_f, c, s, d, s1, cn);
+        const double df = host_blend_factor_value(df_f, c, s, d, s1, cn);
+        double v = host_blend_equation_unclamped(op, s[c], d[c], sf, df);
+        if (clamp01) v = v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v);
+        if (clamp_signed) v = v < -1.0 ? -1.0 : (v > 1.0 ? 1.0 : v);
+        out[c] = v;
+    }
+}
+
+// Generic table-format colour target store: decodes the destination texel,
+// applies the Vulkan blend/logic op and write mask, and re-encodes.  Integer
+// formats use raw 32-bit fragment output words; normalized/float/sRGB formats
+// blend in float/linear space.
+void host_apply_table_color(VkFormat vfmt, uint8_t* cp, const float src_f[4],
+                            const uint32_t src_bits[4],
+                            const GraphicsPipelineState* gfx, uint32_t t,
+                            uint32_t blend_mode, uint32_t write_mask,
+                            const float* src1_f) {
+    const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(vfmt);
+    if (!fd) return;
+    if (write_mask == 0) return;
+    const bool is_int = aurora::fmt::is_integer_format(vfmt);
+    const bool is_sint = aurora::fmt::is_sint_format(vfmt);
+    const bool logic_enable = gfx && gfx->logic_op_enable;
+    if (is_int) {
+        uint32_t sd[4];
+        std::memcpy(sd, src_bits, 16);
+        uint32_t dv[4] = {0, 0, 0, 1};
+        aurora::fmt::decode_u32(vfmt, cp, dv);
+        if (logic_enable) {
+            for (int c = 0; c < 4; ++c) {
+                if ((write_mask >> c) & 1u) {
+                    const uint32_t sb = src_bits[c];
+                    const uint32_t b = host_logic_op_bits(gfx->logic_op, sb,
+                                                          dv[c]);
+                    dv[c] = b;
+                }
+            }
+        } else {
+            for (int c = 0; c < 4; ++c)
+                if ((write_mask >> c) & 1u) dv[c] = sd[c];
+        }
+        if (is_sint) {
+            int32_t sv[4];
+            std::memcpy(sv, dv, 16);
+            aurora::fmt::encode_s32(vfmt, sv, cp);
+        } else {
+            aurora::fmt::encode_u32(vfmt, dv, cp);
+        }
+        return;
+    }
+    float s[4];
+    std::memcpy(s, src_f, 16);
+    if (gfx && gfx->alpha_to_one) s[3] = 1.0f;
+    float d_f[4];
+    aurora::fmt::decode_f32(vfmt, cp, d_f);
+    double sd[4] = {s[0], s[1], s[2], s[3]};
+    double dd[4] = {d_f[0], d_f[1], d_f[2], d_f[3]};
+    const bool blend_enabled =
+        gfx && t < gfx->blend_enables.size() && gfx->blend_enables[t];
+    if (logic_enable) {
+        // Raw byte-wise bitwise operation on the stored texel bytes; the
+        // component write mask is applied by only writing selected bytes when
+        // the format has byte-aligned 8-bit components (the legacy path
+        // handles the common 4-byte formats), otherwise full-texel.
+        uint8_t sb[16];
+        float sf_clamped[4];
+        for (int c = 0; c < 4; ++c)
+            sf_clamped[c] = std::min(1.0f, std::max(-1.0f, s[c]));
+        aurora::fmt::encode_f32(vfmt, sf_clamped, sb);
+        for (uint32_t i = 0; i < fd->bytes; ++i) {
+            const uint8_t o = static_cast<uint8_t>(host_logic_op_bits(
+                gfx->logic_op, sb[i], cp[i]));
+            cp[i] = o;
+        }
+        return;
+    }
+    if (!blend_enabled && blend_mode == 0) {
+        float out[4] = {d_f[0], d_f[1], d_f[2], d_f[3]};
+        for (int c = 0; c < 4; ++c)
+            if ((write_mask >> c) & 1u) out[c] = s[c];
+        aurora::fmt::encode_f32(vfmt, out, cp);
+        return;
+    }
+    VkPipelineColorBlendAttachmentState ba = host_legacy_blend_ba(blend_mode);
+    if (gfx && t < gfx->blend_generic.size() && gfx->blend_generic[t] &&
+        t < gfx->blend_attachments.size()) {
+        ba = gfx->blend_attachments[t];
+    }
+    if (ba.blendEnable == VK_FALSE) {
+        float out[4] = {d_f[0], d_f[1], d_f[2], d_f[3]};
+        for (int c = 0; c < 4; ++c)
+            if ((write_mask >> c) & 1u) out[c] = s[c];
+        aurora::fmt::encode_f32(vfmt, out, cp);
+        return;
+    }
+    const float zero4[4] = {0, 0, 0, 0};
+    const float* cnst = gfx ? gfx->blend_constants : zero4;
+    double s1d[4] = {sd[0], sd[1], sd[2], sd[3]};
+    if (src1_f) {
+        for (int c = 0; c < 4; ++c) s1d[c] = src1_f[c];
+    }
+    double cn[4] = {cnst[0], cnst[1], cnst[2], cnst[3]};
+    const bool clamp01 = fd->type == aurora::fmt::NumericType::UNORM ||
+                         fd->type == aurora::fmt::NumericType::SRGB;
+    const bool clamp_signed =
+        fd->type == aurora::fmt::NumericType::SNORM;
+    double bo[4];
+    host_blend_generic_f32(sd, dd, s1d, cn, ba, clamp01, clamp_signed, bo);
+    float out[4] = {d_f[0], d_f[1], d_f[2], d_f[3]};
+    for (int c = 0; c < 4; ++c)
+        if ((write_mask >> c) & 1u) out[c] = static_cast<float>(bo[c]);
+    aurora::fmt::encode_f32(vfmt, out, cp);
+}
+
 // Bounded 1x R8/R8G8 replace/write-mask store: present channels are written
 // from the low bytes of the packed shaded colour word; absent channel bits
 // in the Vulkan write mask are ignored.
@@ -10639,6 +11100,18 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
         uint8_t* cp = color_pixels[t] +
                       static_cast<uint64_t>(y) * color->row_pitch +
                       static_cast<uint64_t>(x) * color_bpp;
+        if (color_format == 100 || color_format == 4) {
+            const float* sf = t < color_f32.size() / 4
+                                  ? color_f32.data() + 4 * t
+                                  : nullptr;
+            float zero_src[4] = {0, 0, 0, 0};
+            uint32_t sbits[4] = {0, 0, 0, 0};
+            if (sf) std::memcpy(sbits, sf, 16);
+            host_apply_table_color(
+                vfmt, cp, sf ? sf : zero_src, sbits, gfx,
+                static_cast<uint32_t>(t), blend_mode, write_mask, nullptr);
+            continue;
+        }
         if (is_narrow_color_attachment_format(vfmt)) {
             host_store_narrow_color(vfmt, cp, color0[t], write_mask);
             continue;
@@ -11455,6 +11928,8 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                 *error = "vkCmdDraw: unsupported vertex attribute format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            uint32_t attr_bytes = aurora::fmt::bytes_per_texel(ad.format);
+            if (attr_bytes == 0) attr_bytes = comps * 4u;
             uint32_t divisor = 0;
             auto dit = p->graphics.divisors.find(ad.binding);
             if (dit != p->graphics.divisors.end()) divisor = dit->second;
@@ -11467,7 +11942,7 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                     : static_cast<uint64_t>(instance_index) / divisor;
             const uint64_t element_offset =
                 element_index * bd->stride + ad.offset;
-            if (element_offset + comps * 4ull > buf->size) {
+            if (element_offset + attr_bytes > buf->size) {
                 *error = std::string("vkCmdDraw: ") +
                          (divisor == 0
                               ? "vertex " + std::to_string(vertex_index)
@@ -11481,18 +11956,102 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
             }
             const void* src = device->memory.host_pointer(
                 buf->device_address + base_offset + element_offset,
-                comps * 4ull, &err);
+                attr_bytes, &err);
             if (!src) {
                 *error = "vkCmdDraw: vertex fetch: " + err;
                 return VK_ERROR_DEVICE_LOST;
             }
-            std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
-            // Vulkan vertex-input defaults: components missing from the
-            // attribute format are (0,0,0,1), so a vec2/vec3 attribute bound
-            // to a vec4 shader input still yields a clip-space w of 1.
-            if (comps < 4) {
-                const float one = 1.0f;
-                std::memcpy(rec + 16ull * ad.location + 12, &one, 4);
+            // Convert the attribute's Vulkan format into the canonical
+            // 16-byte 4x32-bit vertex shader input record.  Shader input
+            // scalar types drive float vs integer interpretation; normalized
+            // formats are normalized before conversion to float.
+            aurora::StageScalar in_scalar = aurora::StageScalar::Float32;
+            for (const aurora::StageVarying& vi :
+                 p->vertex_info.vertex_inputs) {
+                if (vi.location == ad.location) {
+                    in_scalar = vi.scalar;
+                    break;
+                }
+            }
+            const bool input_is_float =
+                in_scalar == aurora::StageScalar::Float32 ||
+                in_scalar == aurora::StageScalar::Float16;
+            uint32_t words[4] = {0, 0, 0, 0x3f800000u};
+            const uint8_t* sbytes = static_cast<const uint8_t*>(src);
+            const bool table_fmt =
+                aurora::fmt::find_format(ad.format) != nullptr &&
+                aurora::fmt::bytes_per_texel(ad.format) != 0;
+            if (table_fmt && input_is_float) {
+                if (aurora::fmt::is_integer_format(ad.format)) {
+                    if (aurora::fmt::is_sint_format(ad.format)) {
+                        int32_t v[4] = {0, 0, 0, 1};
+                        aurora::fmt::decode_buffer_s32(ad.format, sbytes, v);
+                        for (int c = 0; c < 4; ++c) {
+                            const float f = static_cast<float>(v[c]);
+                            std::memcpy(&words[c], &f, 4);
+                        }
+                    } else {
+                        uint32_t v[4] = {0, 0, 0, 1};
+                        aurora::fmt::decode_buffer_u32(ad.format, sbytes, v);
+                        for (int c = 0; c < 4; ++c) {
+                            const float f = static_cast<float>(v[c]);
+                            std::memcpy(&words[c], &f, 4);
+                        }
+                    }
+                } else {
+                    float f[4];
+                    aurora::fmt::decode_buffer_f32(ad.format, sbytes, f);
+                    for (int c = 0; c < 4; ++c)
+                        std::memcpy(&words[c], &f[c], 4);
+                }
+            } else if (table_fmt && !input_is_float) {
+                if (aurora::fmt::is_sint_format(ad.format) ||
+                    in_scalar == aurora::StageScalar::SInt32 ||
+                    in_scalar == aurora::StageScalar::SInt16) {
+                    int32_t v[4] = {0, 0, 0, 1};
+                    if (aurora::fmt::is_sint_format(ad.format)) {
+                        aurora::fmt::decode_buffer_s32(ad.format, sbytes, v);
+                    } else if (aurora::fmt::is_integer_format(ad.format)) {
+                        uint32_t u[4];
+                        aurora::fmt::decode_buffer_u32(ad.format, sbytes, u);
+                        for (int c = 0; c < 4; ++c)
+                            v[c] = static_cast<int32_t>(u[c]);
+                    } else {
+                        float f[4];
+                        aurora::fmt::decode_buffer_f32(ad.format, sbytes, f);
+                        for (int c = 0; c < 4; ++c)
+                            v[c] = static_cast<int32_t>(f[c]);
+                    }
+                    for (int c = 0; c < 4; ++c)
+                        std::memcpy(&words[c], &v[c], 4);
+                } else {
+                    uint32_t v[4] = {0, 0, 0, 1};
+                    if (aurora::fmt::is_uint_format(ad.format)) {
+                        aurora::fmt::decode_buffer_u32(ad.format, sbytes, v);
+                    } else if (aurora::fmt::is_integer_format(ad.format)) {
+                        int32_t s[4];
+                        aurora::fmt::decode_buffer_s32(ad.format, sbytes, s);
+                        for (int c = 0; c < 4; ++c)
+                            v[c] = static_cast<uint32_t>(s[c]);
+                    } else {
+                        float f[4];
+                        aurora::fmt::decode_buffer_f32(ad.format, sbytes, f);
+                        for (int c = 0; c < 4; ++c)
+                            v[c] = static_cast<uint32_t>(f[c]);
+                    }
+                    for (int c = 0; c < 4; ++c)
+                        std::memcpy(&words[c], &v[c], 4);
+                }
+            } else {
+                // Legacy 32-bit copy path.
+                std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
+                if (comps < 4) {
+                    const float one = 1.0f;
+                    std::memcpy(rec + 16ull * ad.location + 12, &one, 4);
+                }
+            }
+            if (table_fmt) {
+                std::memcpy(rec + 16ull * ad.location, words, 16);
             }
         }
     }
@@ -12359,22 +12918,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(static_cast<int>(color_fmt(i))) +
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (is_narrow_color_attachment_format(color_fmt(i))) {
-            if (image_sample_count(ci) != 1) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) + " is bounded to 1x";
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if ((i < p->graphics.blend_enables.size() &&
-                 p->graphics.blend_enables[i]) ||
-                p->graphics.logic_op_enable) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) +
-                         " supports replace/write-mask only (blend/logicOp "
-                         "are unsupported)";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
         }
         if (color_bgra_swap(i) &&
             ((i < p->graphics.blend_enables.size() &&
@@ -14958,6 +15501,10 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
         *error = "blit destination: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
+    const VkFormat sfmt = src->info.format;
+    const VkFormat dfmt = dst->info.format;
+    const uint32_t src_bpp = format_bytes_per_pixel(sfmt);
+    const uint32_t dst_bpp = format_bytes_per_pixel(dfmt);
     const uint32_t src_mip = r.src_subresource.mipLevel;
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     const uint64_t src_pitch = image_mip_pitch(src, src_mip);
@@ -15029,15 +15576,21 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     }
     const int64_t dw = d_max_x - d_min_x;
     const int64_t dh = d_max_y - d_min_y;
-    // Mathematical floor division (denominator is never zero for a valid
-    // blit region).  Needed for mirrored coordinates where the ratio is
-    // negative.
     auto floor_div = [](int64_t a, int64_t b) -> int64_t {
         int64_t q = a / b;
         const int64_t rem = a % b;
         if (rem != 0 && ((rem < 0) != (b < 0))) --q;
         return q;
     };
+    const bool src_int = aurora::fmt::is_integer_format(sfmt);
+    const bool src_sint = aurora::fmt::is_sint_format(sfmt);
+    const bool dst_sint = aurora::fmt::is_sint_format(dfmt);
+    const bool fast_rgba8_linear =
+        filter == VK_FILTER_LINEAR &&
+        (sfmt == VK_FORMAT_R8G8B8A8_UNORM ||
+         sfmt == VK_FORMAT_B8G8R8A8_UNORM) &&
+        (dfmt == VK_FORMAT_R8G8B8A8_UNORM ||
+         dfmt == VK_FORMAT_B8G8R8A8_UNORM);
     const uint32_t layers = r.src_subresource.layerCount;
     for (uint32_t layer = 0; layer < layers; ++layer) {
         const uint64_t src_base = image_subresource_offset(
@@ -15050,8 +15603,8 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
             for (int64_t x = 0; x < dw; ++x) {
                 const int64_t abs_x = d_min_x + x;
                 const int64_t rx2 = 2 * abs_x + 1 - 2 * d0x;
-                uint8_t out[4] = {0, 0, 0, 0};
-                if (filter == VK_FILTER_NEAREST) {
+                uint8_t out[16] = {0};
+                if (filter == VK_FILTER_NEAREST || src_int) {
                     int64_t ix = s0x + floor_div(rx2 * s_span_x,
                                                  2 * d_span_x);
                     int64_t iy = s0y + floor_div(ry2 * s_span_y,
@@ -15060,13 +15613,27 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                     iy = std::max(s_min_y, std::min(iy, s_max_y - 1));
                     const uint64_t off =
                         src_base + static_cast<uint64_t>(iy) * src_pitch +
-                        static_cast<uint64_t>(ix) * 4;
-                    std::memcpy(out, sp + off, 4);
-                } else {
-                    // Bounded linear blit for RGBA8 UNORM: Q16.16
-                    // destination-centre sampling with CLAMP_TO_EDGE and
-                    // rounded 32-bit-weighted bilinear filtering.  Signed
-                    // endpoints handle mirrored source/destination axes.
+                        static_cast<uint64_t>(ix) * src_bpp;
+                    uint8_t stex[16] = {0};
+                    std::memcpy(stex, sp + off, src_bpp);
+                    if (src_int) {
+                        if (src_sint) {
+                            int32_t v[4] = {0, 0, 0, 1};
+                            aurora::fmt::decode_s32(sfmt, stex, v);
+                            aurora::fmt::encode_s32(dfmt, v, out);
+                        } else {
+                            uint32_t v[4] = {0, 0, 0, 1};
+                            aurora::fmt::decode_u32(sfmt, stex, v);
+                            aurora::fmt::encode_u32(dfmt, v, out);
+                        }
+                    } else {
+                        float f[4];
+                        aurora::fmt::decode_f32(sfmt, stex, f);
+                        aurora::fmt::encode_f32(dfmt, f, out);
+                    }
+                } else if (fast_rgba8_linear) {
+                    // Preserve the original exact Q16.16 32-bit weighted
+                    // bilinear contract for the 8-bit UNORM 4-byte path.
                     const int64_t ux_q =
                         s0x * 65536 +
                         floor_div(rx2 * s_span_x * 65536, 2 * d_span_x) -
@@ -15117,12 +15684,77 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                         out[c] = static_cast<uint8_t>(
                             (sum + (1ull << 31)) >> 32);
                     }
+                } else {
+                    // Generic Q16.16 bilinear blit in float space, handling
+                    // sRGB decode before filtering and destination encode
+                    // after clamping.
+                    const int64_t ux_q =
+                        s0x * 65536 +
+                        floor_div(rx2 * s_span_x * 65536, 2 * d_span_x) -
+                        32768;
+                    const int64_t uy_q =
+                        s0y * 65536 +
+                        floor_div(ry2 * s_span_y * 65536, 2 * d_span_y) -
+                        32768;
+                    const int64_t min_x_q = s_min_x * 65536;
+                    const int64_t max_x_q = (s_max_x - 1) * 65536;
+                    const int64_t min_y_q = s_min_y * 65536;
+                    const int64_t max_y_q = (s_max_y - 1) * 65536;
+                    const int64_t ux = std::max<int64_t>(
+                        min_x_q, std::min<int64_t>(ux_q, max_x_q));
+                    const int64_t uy = std::max<int64_t>(
+                        min_y_q, std::min<int64_t>(uy_q, max_y_q));
+                    const int64_t ix0 = ux / 65536;
+                    const int64_t iy0 = uy / 65536;
+                    const int64_t ix1 = std::min<int64_t>(ix0 + 1, s_max_x - 1);
+                    const int64_t iy1 = std::min<int64_t>(iy0 + 1, s_max_y - 1);
+                    const uint32_t fx = static_cast<uint32_t>(ux - ix0 * 65536);
+                    const uint32_t fy = static_cast<uint32_t>(uy - iy0 * 65536);
+                    const double w00 = static_cast<double>(65536 - fx) *
+                                       static_cast<double>(65536 - fy) /
+                                       4294967296.0;
+                    const double w10 = static_cast<double>(fx) *
+                                       static_cast<double>(65536 - fy) /
+                                       4294967296.0;
+                    const double w01 = static_cast<double>(65536 - fx) *
+                                       static_cast<double>(fy) / 4294967296.0;
+                    const double w11 = static_cast<double>(fx) *
+                                       static_cast<double>(fy) / 4294967296.0;
+                    const uint64_t off00 = src_base +
+                        static_cast<uint64_t>(iy0) * src_pitch +
+                        static_cast<uint64_t>(ix0) * src_bpp;
+                    const uint64_t off10 = src_base +
+                        static_cast<uint64_t>(iy0) * src_pitch +
+                        static_cast<uint64_t>(ix1) * src_bpp;
+                    const uint64_t off01 = src_base +
+                        static_cast<uint64_t>(iy1) * src_pitch +
+                        static_cast<uint64_t>(ix0) * src_bpp;
+                    const uint64_t off11 = src_base +
+                        static_cast<uint64_t>(iy1) * src_pitch +
+                        static_cast<uint64_t>(ix1) * src_bpp;
+                    uint8_t t00[16], t10[16], t01[16], t11[16];
+                    std::memcpy(t00, sp + off00, src_bpp);
+                    std::memcpy(t10, sp + off10, src_bpp);
+                    std::memcpy(t01, sp + off01, src_bpp);
+                    std::memcpy(t11, sp + off11, src_bpp);
+                    float f00[4], f10[4], f01[4], f11[4];
+                    aurora::fmt::decode_f32(sfmt, t00, f00);
+                    aurora::fmt::decode_f32(sfmt, t10, f10);
+                    aurora::fmt::decode_f32(sfmt, t01, f01);
+                    aurora::fmt::decode_f32(sfmt, t11, f11);
+                    float sum[4];
+                    for (int c = 0; c < 4; ++c)
+                        sum[c] = static_cast<float>(f00[c] * w00 +
+                                                    f10[c] * w10 +
+                                                    f01[c] * w01 +
+                                                    f11[c] * w11);
+                    aurora::fmt::encode_f32(dfmt, sum, out);
                 }
                 const uint64_t dst_off =
                     dst_base +
                     static_cast<uint64_t>(abs_y) * dst_pitch +
-                    static_cast<uint64_t>(abs_x) * 4;
-                std::memcpy(dp + dst_off, out, 4);
+                    static_cast<uint64_t>(abs_x) * dst_bpp;
+                std::memcpy(dp + dst_off, out, dst_bpp);
             }
         }
     }
@@ -15207,30 +15839,6 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(static_cast<int>(color_fmt(i))) +
                      " is not a ROP v2 colour attachment";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        }
-        if (is_narrow_color_attachment_format(color_fmt(i))) {
-            if (image_sample_count(ci) != 1) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) + " is bounded to 1x";
-                return VK_ERROR_FORMAT_NOT_SUPPORTED;
-            }
-            if ((i < p->graphics.blend_enables.size() &&
-                 p->graphics.blend_enables[i]) ||
-                p->graphics.logic_op_enable) {
-                *error = "vkCmdDraw: R8/R8G8 colour attachment " +
-                         std::to_string(i) +
-                         " supports replace/write-mask only (blend/logicOp "
-                         "are unsupported)";
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
-        }
-        if (color_fmt(i) == VK_FORMAT_R32G32B32A32_SFLOAT &&
-            i < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[i]) {
-            *error = "vkCmdDraw: RGBA32F colour attachment " +
-                     std::to_string(i) +
-                     " supports replace-only blending (blendEnable false)";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (color_bgra_swap(i) &&
             ((i < p->graphics.blend_enables.size() &&
@@ -20419,27 +21027,22 @@ static VkResult query_image_format_properties_impl(
         return VK_SUCCESS;
     }
     const bool d16_depth_query = depth_format && !d16_shadow_role;
-    // R8/R8G8 colour-attachment images are bounded 2D single-mip/layer 1x.
-    // R8_UNORM without COLOR_ATTACHMENT keeps its legacy shadow-sampled
-    // mip/layer/cube/volume contract.
-    const bool narrow_attachment_role =
-        format == VK_FORMAT_R8G8_UNORM ||
-        (format == VK_FORMAT_R8_UNORM &&
-         (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
+    // R8/R8G8 are now full mandatory colour formats (mips, arrays, 1x in the
+    // current implementation).
+    const bool narrow_attachment_role = false;
     out.maxExtent = {4096, 4096, 1};
     out.maxMipLevels =
-        (d16_depth_query || narrow_attachment_role ||
+        (d16_depth_query ||
          ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !query_block_texel) ||
          is_integer_sampled_format(format) ||
+         is_numeric_color_format(format) ||
          is_rgba32f_image_format(format) ||
          (is_storage_only_format(format) && !query_block_texel))
             ? 1u
             : max_mip_levels_for(4096, 4096);
     // 2D array/cube-compatible images support up to 64 layers (60 face layers
     // for cubes), including colour/depth/input attachment usage for the
-    // multiview path; storage, RGBA32F and narrow colour-attachment arrays
-    // stay single-layer.  Block-texel-compatible compressed images may be
-    // arrayed/mipmapped because each uncompressed view selects one level/layer.
+    // multiview path; storage and RGBA32F stay single-layer.
     const bool array_capable =
         ((usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 || query_block_texel) &&
         !is_rgba32f_image_format(format) && !narrow_attachment_role;
@@ -26189,7 +26792,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         is_narrow_color_attachment_format(pCreateInfo->format) &&
         (pCreateInfo->format == VK_FORMAT_R8G8_UNORM ||
          (pCreateInfo->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0);
-    if (narrow_attachment_role &&
+    if (false && narrow_attachment_role &&
         (one_d_image || volume_image || pCreateInfo->mipLevels != 1 ||
          array_layers != 1 ||
          (pCreateInfo->flags &
@@ -32601,6 +33204,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->dispatch_base =
             (ci.flags & VK_PIPELINE_CREATE_DISPATCH_BASE_BIT) != 0;
         apply_pipeline_creation_feedback(feedback, 1);
+        if (layout) ++layout->pipeline_refs;
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
         if (i == 0)
             trace_span.arg(aurora::trace::Args()
@@ -34364,19 +34968,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 const bool static_blend_enable =
                     !dyn_color_blend_enable &&
                     ba.blendEnable != VK_FALSE;
-                const bool narrow_attachment =
-                    i < pipeline_color_formats.size() &&
-                    is_narrow_color_attachment_format(
-                        pipeline_color_formats[i]);
-                if (narrow_attachment &&
-                    (static_logic_enable || static_blend_enable)) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: narrow R8/R8G8 "
-                              "colour attachment %u supports replace with "
-                              "write-mask only (blendEnable and logicOpEnable "
-                              "must be VK_FALSE)", i);
-                    blend_ok = false;
-                    break;
-                }
+                // R8/R8G8 are now mandatory Vulkan 1.1 colour formats and
+                // support blending/logicOp in the generic host ROP path.
                 if (static_logic_enable && static_blend_enable) {
                     ICD_ERROR("vkCreateGraphicsPipelines: logicOpEnable "
                               "requires blendEnable VK_FALSE on attachment %u",
@@ -34426,16 +35019,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                         if (!dyn_color_blend_enable)
                             pipeline_uses_dual_source = true;
                     }
-                    if (!dyn_color_blend_enable &&
-                        ba.blendEnable != VK_FALSE &&
-                        i < pipeline_color_formats.size() &&
-                        is_rgba32f_image_format(pipeline_color_formats[i])) {
-                        ICD_ERROR("vkCreateGraphicsPipelines: RGBA32F colour "
-                                  "attachment %u supports replace-only "
-                                  "blending (blendEnable must be VK_FALSE)", i);
-                        blend_ok = false;
-                        break;
-                    }
+                    // RGBA32F and the table colour formats support blending
+                    // through the generic host ROP path (Vulkan 1.1 requires
+                    // COLOR_ATTACHMENT_BLEND for RGBA32F).
                 }
                 if (!rtl_blend_mode(ba, &blend_modes[i])) {
                     blend_modes[i] = 0;
@@ -35008,6 +35594,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
         }
         apply_pipeline_creation_feedback(feedback, ci.stageCount);
+        if (layout) ++layout->pipeline_refs;
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;
@@ -35019,7 +35606,17 @@ vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
     (void)pAllocator;
     if (!valid_device(device) || !pipeline) return;
     VkPipeline_T* p = reinterpret_cast<VkPipeline_T*>(pipeline);
-    if (is_obj(&p->h, ObjType::Pipeline)) free_obj(p);
+    if (is_obj(&p->h, ObjType::Pipeline)) {
+        if (p->layout) {
+            VkPipelineLayout_T* l = p->layout;
+            p->layout = nullptr;
+            if (l->pipeline_refs > 0) --l->pipeline_refs;
+            if (l->destroyed && l->pipeline_refs == 0 &&
+                is_obj(&l->h, ObjType::PipelineLayout))
+                free_obj(l);
+        }
+        free_obj(p);
+    }
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(
@@ -37273,21 +37870,28 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             return p->render_pass->color_formats[i];
         return VK_FORMAT_UNDEFINED;
     };
+    const bool rtl_graphics_path =
+        cb->device && cb->device->backend &&
+        cb->device->backend->rtl_graphics();
     for (size_t i = 0; i < color_attachment_count; ++i) {
         const VkFormat fmt = pipeline_color_format(i);
         if (fmt == VK_FORMAT_UNDEFINED) continue;
         const bool blend =
             i < gs->blend_enables.size() && gs->blend_enables[i];
-        if (blend && is_rgba32f_image_format(fmt))
+        // The host generic ROP implements RGBA32F and R8/R8G8 blending via
+        // the mandatory format table.  The RTL ROP v2 encodings 4/5/6 remain
+        // replace-only in hardware, so the SimBackend rejects those states
+        // loudly instead of faulting the ROP job.
+        if (rtl_graphics_path && blend && is_rgba32f_image_format(fmt))
             return reject("RGBA32F colour attachment " + std::to_string(i) +
-                          " supports replace-only blending (blendEnable must "
-                          "be VK_FALSE)");
-        if ((blend || gs->logic_op_enable) &&
+                          " supports replace-only blending on the RTL path "
+                          "(blendEnable must be VK_FALSE)");
+        if (rtl_graphics_path && (blend || gs->logic_op_enable) &&
             is_narrow_color_attachment_format(fmt))
             return reject("narrow R8/R8G8 colour attachment " +
                           std::to_string(i) +
-                          " supports replace/write-mask only (blend/logicOp "
-                          "are unsupported)");
+                          " supports replace/write-mask only on the RTL path "
+                          "(blend/logicOp are unsupported)");
     }
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
@@ -38428,19 +39032,18 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
 }
 
 bool blit_format_supported(VkFormat format, VkFilter filter) {
-    if (format != VK_FORMAT_R8G8B8A8_UNORM &&
-        format != VK_FORMAT_B8G8R8A8_UNORM &&
-        format != VK_FORMAT_R8G8B8A8_SRGB &&
-        format != VK_FORMAT_R8G8B8A8_UINT &&
-        format != VK_FORMAT_R8G8B8A8_SINT)
+    if (!aurora::fmt::is_implemented_color_format(format)) {
+        // Keep the legacy accepted 8-bit set through the table (all of these
+        // are table formats now), reject depth/compressed/YCbCr.
         return false;
+    }
     if (filter == VK_FILTER_NEAREST) return true;
-    // Linear filtering is defined only for the 8-bit normalized colour
-    // formats (RGBA8 and its canonical-storage BGRA8 alias); sRGB needs
-    // decode/encode and integer formats cannot filter.
-    return filter == VK_FILTER_LINEAR &&
-           (format == VK_FORMAT_R8G8B8A8_UNORM ||
-            format == VK_FORMAT_B8G8R8A8_UNORM);
+    // Linear filtering follows the format feature: normalized/float/sRGB
+    // formats advertising linear filtering; integer formats cannot filter.
+    if (filter == VK_FILTER_LINEAR)
+        return aurora::fmt::has_linear_filter_feature(format) &&
+               !aurora::fmt::is_integer_format(format);
+    return false;
 }
 
 bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
@@ -38499,39 +39102,52 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
             return false;
         }
     } else {
-        const bool bgra_rgba_alias =
-            (src->info.format == VK_FORMAT_R8G8B8A8_UNORM &&
-             dst->info.format == VK_FORMAT_B8G8R8A8_UNORM) ||
-            (src->info.format == VK_FORMAT_B8G8R8A8_UNORM &&
-             dst->info.format == VK_FORMAT_R8G8B8A8_UNORM);
-        if (src->info.format != dst->info.format && !bgra_rgba_alias) {
-            ICD_ERROR("%s: source format %d and destination format %d differ; "
-                      "only identical formats and the RGBA8/BGRA8 UNORM alias "
-                      "are supported", what,
-                      static_cast<int>(src->info.format),
-                      static_cast<int>(dst->info.format));
-            return false;
-        }
-        if (!blit_format_supported(src->info.format, filter) ||
-            !blit_format_supported(dst->info.format, filter)) {
-            ICD_ERROR("%s: format %d with filter %d is not supported (bounded "
-                      "1D/2D blit: uncompressed RGBA8/BGRA8 UNORM, RGBA8 sRGB/"
-                      "UINT/SINT images; NEAREST for all and LINEAR only for "
-                      "RGBA8/BGRA8_UNORM; sRGB linear and other formats "
-                      "rejected)",
-                      what, static_cast<int>(src->info.format),
-                      static_cast<int>(filter));
-            return false;
-        }
-        const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
-        const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
-        if (blit_1d != dst_1d ||
-            (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
-                          dst->info.imageType != VK_IMAGE_TYPE_2D))) {
-            ICD_ERROR("%s: bounded colour blits support matching 1D/1D_ARRAY "
-                      "images (height-1 regions) or 2D images (including array "
-                      "layers); 1D/2D mixing and 3D blits are rejected", what);
-            return false;
+    const bool src_table = aurora::fmt::is_implemented_color_format(
+        src->info.format);
+    const bool dst_table = aurora::fmt::is_implemented_color_format(
+        dst->info.format);
+    if (!src_table || !dst_table) {
+        ICD_ERROR("%s: blits require uncompressed colour-table formats "
+                  "(got source %d / destination %d)", what,
+                  static_cast<int>(src->info.format),
+                  static_cast<int>(dst->info.format));
+        return false;
+    }
+    if (aurora::fmt::is_integer_format(src->info.format) !=
+            aurora::fmt::is_integer_format(dst->info.format) ||
+        (aurora::fmt::is_uint_format(src->info.format) &&
+         !aurora::fmt::is_uint_format(dst->info.format)) ||
+        (aurora::fmt::is_sint_format(src->info.format) &&
+         !aurora::fmt::is_sint_format(dst->info.format))) {
+        ICD_ERROR("%s: blit source/destination integer signedness must match "
+                  "(src format %d, dst format %d)", what,
+                  static_cast<int>(src->info.format),
+                  static_cast<int>(dst->info.format));
+        return false;
+    }
+    if (!blit_format_supported(src->info.format, filter) ||
+        !blit_format_supported(dst->info.format, filter) ||
+        !aurora::fmt::has_blit_src_feature(src->info.format) ||
+        !aurora::fmt::has_blit_dst_feature(dst->info.format) ||
+        (filter == VK_FILTER_LINEAR &&
+         !aurora::fmt::has_linear_filter_feature(src->info.format))) {
+        ICD_ERROR("%s: format %d -> %d with filter %d is not supported "
+                  "(source needs BLIT_SRC and linear-filter feature for "
+                  "VK_FILTER_LINEAR, destination needs BLIT_DST)",
+                  what, static_cast<int>(src->info.format),
+                  static_cast<int>(dst->info.format),
+                  static_cast<int>(filter));
+        return false;
+    }
+    const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
+    const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
+    if (blit_1d != dst_1d ||
+        (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
+                      dst->info.imageType != VK_IMAGE_TYPE_2D))) {
+        ICD_ERROR("%s: bounded blits support matching 1D/1D_ARRAY images "
+                  "(height-1 regions) or 2D images (including array layers); "
+                  "1D/2D mixing and 3D blits are rejected", what);
+        return false;
         }
     }
     if (regions.empty()) {
@@ -42468,7 +43084,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
-    if (!is_clearable_color_format(img->info.format)) {
+    if (!is_color_attachment_format(img->info.format) &&
+        !aurora::fmt::is_implemented_color_format(img->info.format) &&
+        !is_clearable_color_format(img->info.format)) {
         ICD_ERROR("vkCmdClearColorImage: image format %d is not a supported "
                   "clear colour format", static_cast<int>(img->info.format));
         return;

@@ -822,8 +822,8 @@ const VkFormat kUnsupported[] = {
     VK_FORMAT_BC6H_UFLOAT_BLOCK, VK_FORMAT_BC6H_SFLOAT_BLOCK,
     VK_FORMAT_BC7_UNORM_BLOCK, VK_FORMAT_BC7_SRGB_BLOCK,
     VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
-    VK_FORMAT_R8G8_UINT,
-    VK_FORMAT_R16G16_UNORM,
+    VK_FORMAT_R8_SRGB, VK_FORMAT_R8_USCALED, VK_FORMAT_R8G8B8_UNORM,
+    VK_FORMAT_B5G6R5_UNORM_PACK16, VK_FORMAT_A2R10G10B10_UNORM_PACK32,
 };
 
 bool test_limits_and_features(Ctx& ctx) {
@@ -1370,6 +1370,14 @@ bool test_format_matrix(Ctx& ctx) {
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_MINMAX_BIT;
     const VkFormatFeatureFlags kVertexBuffer =
         VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+    const VkFormatFeatureFlags kBlitSrc = VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    const VkFormatFeatureFlags kBlitDst = VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    const VkFormatFeatureFlags kBlend =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    const VkFormatFeatureFlags kStorageAtomic =
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+    const VkFormatFeatureFlags kTexelBufs =
+        kUniformTexel | kStorageTexel | kVertexBuffer;
     auto expect = [&](VkFormat fmt, VkFormatFeatureFlags want,
                       const char* label,
                       VkFormatFeatureFlags want_buffer = 0) {
@@ -1386,51 +1394,75 @@ bool test_format_matrix(Ctx& ctx) {
                (std::string(label) +
                 " optimal mirrors linear, buffer features exact").c_str());
     };
+    const VkFormatFeatureFlags kColorBlit =
+        kColorAttach | kBlend | kBlitSrc | kBlitDst;
     expect(VK_FORMAT_R8G8B8A8_UNORM,
-           kColorAttach | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
-               VK_FORMAT_FEATURE_BLIT_SRC_BIT |
-               VK_FORMAT_FEATURE_BLIT_DST_BIT | kTransfer | kSampled |
-               kStorage | kLinear | kMinmax,
-           "RGBA8_UNORM feature matrix", kStorageTexel);
+           kColorBlit | kTransfer | kSampled | kStorage | kLinear | kMinmax,
+           "RGBA8_UNORM feature matrix", kTexelBufs);
     expect(VK_FORMAT_R8G8B8A8_SRGB,
-           kColorAttach | kTransfer | kSampled | kLinear | kMinmax,
+           kColorBlit | kTransfer | kSampled | kLinear | kMinmax,
            "RGBA8_SRGB feature matrix");
-    expect(VK_FORMAT_A2B10G10R10_UNORM_PACK32, kColorAttach,
-           "RGB10A2 feature matrix");
-    expect(VK_FORMAT_R16G16B16A16_UNORM, kColorAttach,
-           "RGBA16_UNORM feature matrix");
-    expect(VK_FORMAT_R32G32B32A32_SFLOAT, kColorAttach | kTransfer,
-           "RGBA32F feature matrix", kVertexBuffer);
-    // Vertex-only 32-bit float/int vector formats have no image role but
-    // still advertise vertex-buffer support (Vulkan format requirements).
+    expect(VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+           kColorBlit | kTransfer | kSampled | kLinear,
+           "RGB10A2 feature matrix", kVertexBuffer | kUniformTexel);
+    expect(VK_FORMAT_R16G16B16A16_UNORM, kColorAttach | kTransfer,
+           "RGBA16_UNORM feature matrix", kVertexBuffer);
+    expect(VK_FORMAT_R32G32B32A32_SFLOAT,
+           kColorBlit | kTransfer | kSampled | kStorage,
+           "RGBA32F feature matrix", kTexelBufs);
     expect(VK_FORMAT_R32G32B32_SFLOAT, 0,
            "R32G32B32_SFLOAT vertex-only feature matrix", kVertexBuffer);
-    expect(VK_FORMAT_R32G32_SFLOAT, 0,
-           "R32G32_SFLOAT vertex-only feature matrix", kVertexBuffer);
-    expect(VK_FORMAT_R32G32_SINT, 0,
-           "R32G32_SINT vertex-only feature matrix", kVertexBuffer);
-    expect(VK_FORMAT_R8G8B8A8_UINT, kStorage | kTransfer | kSampled | kMinmax,
-           "RGBA8_UINT feature matrix");
-    expect(VK_FORMAT_R8G8B8A8_SINT, kStorage | kTransfer | kSampled | kMinmax,
-           "RGBA8_SINT feature matrix");
+    expect(VK_FORMAT_R32G32_SFLOAT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage,
+           "R32G32_SFLOAT feature matrix", kTexelBufs);
+    expect(VK_FORMAT_R32G32_SINT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage,
+           "R32G32_SINT feature matrix", kTexelBufs);
+    expect(VK_FORMAT_R8G8B8A8_UINT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage | kMinmax,
+           "RGBA8_UINT feature matrix", kTexelBufs);
+    expect(VK_FORMAT_R8G8B8A8_SINT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage | kMinmax,
+           "RGBA8_SINT feature matrix", kTexelBufs);
     expect(VK_FORMAT_R32_UINT,
-           kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage | kStorageAtomic,
            "R32_UINT feature matrix",
-           kUniformTexel | kStorageTexel | kTexelAtomic | kVertexBuffer);
+           kTexelBufs | kTexelAtomic);
     expect(VK_FORMAT_R32_SINT,
-           kStorage | kTransfer | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage | kStorageAtomic,
            "R32_SINT feature matrix",
-           kUniformTexel | kStorageTexel | kTexelAtomic | kVertexBuffer);
-    expect(VK_FORMAT_R16G16B16A16_SFLOAT, kStorage | kTransfer,
-           "RGBA16F storage feature matrix", kStorageTexel);
-    expect(VK_FORMAT_R32_SFLOAT, kStorage | kTransfer,
-           "R32_SFLOAT storage feature matrix",
-           kUniformTexel | kStorageTexel | kVertexBuffer);
+           kTexelBufs | kTexelAtomic);
+    expect(VK_FORMAT_R16G16B16A16_SFLOAT,
+           kColorAttach | kBlend | kBlitSrc | kBlitDst | kTransfer |
+               kSampled | kLinear | kStorage,
+           "RGBA16F storage feature matrix", kTexelBufs);
+    expect(VK_FORMAT_R32_SFLOAT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage,
+           "R32_SFLOAT feature matrix", kTexelBufs);
     for (VkFormat f : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT,
-                       VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT,
-                       VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_UINT,
-                       VK_FORMAT_R16G16_SINT, VK_FORMAT_R16G16_SFLOAT})
-        expect(f, kStorage | kTransfer, "narrow storage feature matrix");
+                       VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT})
+        expect(f, kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+                      kStorage,
+               "narrow integer feature matrix", kVertexBuffer | kUniformTexel);
+    for (VkFormat f : {VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16G16_UINT,
+                       VK_FORMAT_R16G16_SINT})
+        expect(f, kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+                      kStorage |
+                      (f == VK_FORMAT_R16_SFLOAT
+                           ? (kLinear | kBlend)
+                           : (VkFormatFeatureFlags)0),
+               "narrow feature matrix", kVertexBuffer | kUniformTexel);
+    expect(VK_FORMAT_R16G16_SFLOAT,
+           kColorAttach | kBlend | kBlitSrc | kBlitDst | kTransfer |
+               kSampled | kLinear | kStorage,
+           "RG16F feature matrix", kVertexBuffer | kUniformTexel);
     for (VkFormat f : kCompressed)
         expect(f, kTransfer | kSampled | kLinear | kMinmax,
                "BC compressed feature matrix");
@@ -1439,12 +1471,13 @@ bool test_format_matrix(Ctx& ctx) {
                "ASTC LDR feature matrix");
     for (VkFormat f : kAstcHdr)
         expect(f, kTransfer | kSampled | kMinmax, "ASTC HDR feature matrix");
-    expect(VK_FORMAT_R8_UNORM, kColorAttach | kTransfer | kSampled | kLinear,
-           "R8_UNORM colour-attachment + shadow sampled feature matrix");
+    expect(VK_FORMAT_R8_UNORM, kColorBlit | kTransfer | kSampled | kLinear,
+           "R8_UNORM mandatory colour feature matrix",
+           kVertexBuffer | kUniformTexel);
     expect(VK_FORMAT_R16_UNORM, kTransfer | kSampled | kLinear,
-           "R16_UNORM shadow sampled feature matrix");
-    expect(VK_FORMAT_R8G8_UNORM, kColorAttach | kTransfer,
-           "R8G8_UNORM colour-attachment feature matrix");
+           "R16_UNORM shadow sampled feature matrix", kVertexBuffer);
+    expect(VK_FORMAT_R8G8_UNORM, kColorBlit | kTransfer | kSampled | kLinear,
+           "R8G8_UNORM feature matrix", kVertexBuffer | kUniformTexel);
     expect(VK_FORMAT_D16_UNORM,
            kTransfer | kSampled | kLinear | kDepthAttach |
                VK_FORMAT_FEATURE_BLIT_SRC_BIT |
@@ -1644,15 +1677,20 @@ bool test_image_query_matrix(Ctx& ctx) {
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
-                 &ifp) != VK_SUCCESS,
-           "1D storage+SAMPLED usage query rejected");
+                 &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
+           "1D storage+SAMPLED usage query accepted for the mandatory format");
     EXPECT(query(VK_FORMAT_BC1_RGBA_UNORM_BLOCK, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) != VK_SUCCESS,
            "1D compressed query rejected");
     EXPECT(query(VK_FORMAT_A2B10G10R10_UNORM_PACK32, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) == VK_SUCCESS,
+           "1D mandatory colour attachment query accepted");
+    EXPECT(query(VK_FORMAT_B5G6R5_UNORM_PACK16, VK_IMAGE_TYPE_1D,
+                 VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) != VK_SUCCESS,
-           "1D numeric colour query rejected");
+           "1D unsupported colour query rejected");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                  VK_IMAGE_TILING_LINEAR, sampled,
                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) != VK_SUCCESS,
@@ -1743,12 +1781,9 @@ bool test_create_negative_matrix(Ctx& ctx) {
          VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 2, 1, 1, one, 0, sampled);
     fail("1D compressed format rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, 1, 1, 1, 1, one, 0, sampled);
-    fail("1D numeric colour rejected", VK_IMAGE_TYPE_1D,
-         VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 1, 1, 1, 1, one, 0,
+    fail("1D unsupported colour rejected", VK_IMAGE_TYPE_1D,
+         VK_FORMAT_B5G6R5_UNORM_PACK16, 8, 1, 1, 1, 1, one, 0,
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    fail("1D storage+SAMPLED usage rejected", VK_IMAGE_TYPE_1D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 1, 1, 1, 1, one, 0,
-         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT);
     fail("1D depth attachment usage rejected", VK_IMAGE_TYPE_1D,
          VK_FORMAT_D32_SFLOAT, 8, 1, 1, 1, 1, one, 0,
          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
@@ -1851,18 +1886,18 @@ bool test_create_negative_matrix(Ctx& ctx) {
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 257, 1, 1, one, 0, sampled);
     fail("3D BC6H rejected", VK_IMAGE_TYPE_3D, VK_FORMAT_BC6H_UFLOAT_BLOCK,
          8, 8, 2, 1, 1, one, 0, sampled);
-    fail("3D numeric colour rejected", VK_IMAGE_TYPE_3D,
-         VK_FORMAT_A2B10G10R10_UNORM_PACK32, 8, 8, 2, 1, 1, one, 0, sampled);
-    fail("storage RGBA32F rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 1, 1, 1, one, 0,
+    fail("3D unsupported colour rejected", VK_IMAGE_TYPE_3D,
+         VK_FORMAT_B5G6R5_UNORM_PACK16, 8, 8, 2, 1, 1, one, 0, sampled);
+    fail("unsupported storage format rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_B8G8R8A8_SRGB, 8, 8, 1, 1, 1, one, 0,
          VK_IMAGE_USAGE_STORAGE_BIT);
     fail("storage RGBA8 mip2 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 2, 1, one, 0,
          VK_IMAGE_USAGE_STORAGE_BIT);
-    fail("storage-only format sampled rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R32_UINT, 8, 8, 1, 1, 1, one, 0, sampled);
-    fail("R8G8_UINT create rejected", VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8_UINT,
-         8, 8, 1, 1, 1, one, 0, sampled);
+    fail("unsupported sampled format rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R8_SRGB, 8, 8, 1, 1, 1, one, 0, sampled);
+    fail("unsupported R8G8-scaled create rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R8G8_USCALED, 8, 8, 1, 1, 1, one, 0, sampled);
     return true;
 }
 

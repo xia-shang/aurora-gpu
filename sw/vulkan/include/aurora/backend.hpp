@@ -374,6 +374,13 @@ constexpr uint32_t TEXTURE_FORMAT_BC6H_UF16 = 92;
 constexpr uint32_t TEXTURE_FORMAT_BC6H_SF16 = 93;
 constexpr uint32_t TEXTURE_FORMAT_BC7_UNORM = 94;
 constexpr uint32_t TEXTURE_FORMAT_BC7_SRGB = 95;
+// Extended sampled-format encoding for the mandatory Vulkan 1.1 colour format
+// table: the descriptor FORMAT word carries TEXTURE_FORMAT_VULKAN_MAGIC | the
+// 16-bit VkFormat value.  The ICD writes this for table formats that have no
+// legacy 0..97 encoding; RefBackend decodes the texel with the shared format
+// codec.  Legacy encodings keep their original IDs and byte-exact contracts.
+constexpr uint32_t TEXTURE_FORMAT_VULKAN_MAGIC = 0x40000000u;
+constexpr uint32_t TEXTURE_FORMAT_VULKAN_MASK = 0x0000ffffu;
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 // Bits 2..3: CLAMP_TO_BORDER colour (0 transparent black, 1 opaque black,
@@ -1072,11 +1079,13 @@ constexpr uint32_t STORAGE_IMAGE_WIDTH = 0x08;      // u32
 constexpr uint32_t STORAGE_IMAGE_HEIGHT = 0x0c;     // u32
 constexpr uint32_t STORAGE_IMAGE_ROW_PITCH = 0x10;  // u32 bytes/row (mip 0)
 constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 see FORMAT_* below
-// u32 flags: bit 0 selects R/B byte-swap alias access for a mutable-format
-// BGRA8/RGBA8 view; the compiler wraps 4-byte storage loads/stores with the
-// byte permute when set.  Bits 1..31 reserved (must be zero).
+// u32 flags: bit 29 selects R/B byte-swap alias access for a mutable-format
+// BGRA8/RGBA8 storage image view; the compiler wraps 4-byte storage
+// loads/stores with the byte permute when set.  Bits 0..28 carry compact
+// texel-buffer format metadata for uniform/storage texel descriptors (see
+// texel_format_meta); bits 30..31 remain reserved (must be zero).
 constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;
-constexpr uint32_t STORAGE_IMAGE_FLAG_RB_SWAP = 1u << 0;
+constexpr uint32_t STORAGE_IMAGE_FLAG_RB_SWAP = 1u << 29;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
 // Formats the storage-image path deliberately rejects: RGBA32F and the
 // remaining matrix stay encoded as unsupported format IDs.
@@ -1107,6 +1116,28 @@ constexpr uint32_t STORAGE_IMAGE_FORMAT_R16_SFLOAT = 14;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_UINT = 15;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_SINT = 16;
 constexpr uint32_t STORAGE_IMAGE_FORMAT_RG16_SFLOAT = 17;
+// Mandatory Vulkan 1.1 colour storage-image formats.
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_SNORM = 18;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG32_UINT = 19;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG32_SINT = 20;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG32_SFLOAT = 21;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32_UINT = 22;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32_SINT = 23;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32_SFLOAT = 24;
+// Mandatory Vulkan 1.1 uniform texel buffer formats not covered by the
+// storage-image ids above.  A8B8G8R8_PACK32 shares the RGBA8 ids because its
+// little-endian memory layout is identical; B8G8R8A8_UNORM has its own id
+// because buffer-view memory is native B,G,R,A byte order.
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R8_UNORM = 25;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_R8_SNORM = 26;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG8_UNORM = 27;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG8_SNORM = 28;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG8_UINT = 29;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RG8_SINT = 30;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_A2B10G10R10_UNORM = 31;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_A2B10G10R10_UINT = 32;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_B10G11R11_UFLOAT = 33;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_BGRA8_UNORM = 34;
 
 // Descriptor offset for the storage-image binding at descriptor-table slot
 // `const_bank_offset` (the value returned in CompileResult::bindings).

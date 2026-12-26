@@ -1,0 +1,9 @@
+// Vulkan 1.1 mandatory colour format linear-filter probe: samples at the
+// centre of a 2x2 image (bilinear average of all four texels) at Lod 0.
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 col; } outb;
+void main() {
+    outb.col = textureLod(uTex, vec2(0.5, 0.5), 0.0);
+}

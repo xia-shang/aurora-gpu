@@ -2746,16 +2746,10 @@ bool run_negative() {
         info.regionCount = 1;
         info.pRegions = &r;
         info.filter = VK_FILTER_NEAREST;
-        // sRGB linear rejected (same format); compressed rejected (same
-        // format); mismatched formats rejected.
-        info.srcImage = sgrb.image;
-        info.dstImage = sgrb_dst.image;
-        info.filter = VK_FILTER_LINEAR;
-        vkCmdBlitImage2(ctx.cb, &info);
-        info.srcImage = sgrb.image;
-        info.dstImage = dst.image;
-        info.filter = VK_FILTER_NEAREST;
-        vkCmdBlitImage2(ctx.cb, &info);  // format mismatch
+        // Compressed rejected (same format).  sRGB linear filtering and
+        // same-size sRGB<->UNORM component conversion are supported by the
+        // generic mandatory-format blit path and belong to the positive
+        // matrix, not this negative one.
         info.srcImage = compressed.image;
         info.dstImage = compressed_dst.image;
         r.srcOffsets[1] = {8, 8, 1};

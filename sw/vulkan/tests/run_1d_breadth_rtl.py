@@ -28,7 +28,7 @@ DUMP_BYTES = 10400
 MARKERS = (
     "1D storage query/create/layout:",
     "1D array storage layout:",
-    "1D storage+SAMPLED usage rejected loudly",
+    "1D sRGB storage usage rejected loudly",
     "1D storage-only narrow non-multiple-of-4 rejected loudly",
     "1D RGBA8_UNORM storage:",
     "1D R32_UINT storage:",

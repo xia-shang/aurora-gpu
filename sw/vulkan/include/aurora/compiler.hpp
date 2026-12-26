@@ -91,6 +91,14 @@ struct BindingSlot {
         Rg16Uint = 14,
         Rg16Sint = 15,
         Rg16Sfloat = 16,
+        // Vulkan 1.1 mandatory colour storage-image formats.
+        Rgba8Snorm = 17,
+        Rg32Uint = 18,
+        Rg32Sint = 19,
+        Rg32Sfloat = 20,
+        Rgba32Uint = 21,
+        Rgba32Sint = 22,
+        Rgba32Sfloat = 23,
     };
     uint32_t set = 0;
     uint32_t binding = 0;
@@ -302,6 +310,7 @@ struct GraphicsInfo {
     // is recorded (including 32-bit ones) so the ICD can validate matching
     // types when either side uses 16-bit components.
     std::vector<StageVarying> vertex_outputs;
+    std::vector<StageVarying> vertex_inputs;
     std::vector<StageVarying> fragment_inputs;
     // Fragment input interpolation.  Flat locations forward the provoking
     // (first) vertex; noperspective locations interpolate without the 1/w

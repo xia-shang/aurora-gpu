@@ -349,13 +349,20 @@ bool test_device_and_queries(Ctx& ctx) {
                                             VK_FORMAT_R32G32B32A32_SFLOAT, &fp);
         const VkFormatFeatureFlags rgba32f_features =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
         EXPECT(fp.linearTilingFeatures == rgba32f_features &&
                    fp.optimalTilingFeatures == rgba32f_features &&
-                   fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
-               "RGBA32F reports colour-attachment/transfer and vertex-buffer "
-               "features");
+                   fp.bufferFeatures ==
+                       (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT),
+               "RGBA32F reports the mandatory colour + texel-buffer features");
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_R8G8B8A8_UNORM, &fp);
         EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
@@ -381,9 +388,15 @@ bool test_device_and_queries(Ctx& ctx) {
                "BGRA8 alias linear/optimal features match");
         vkGetPhysicalDeviceFormatProperties(ctx.phys,
                                             VK_FORMAT_B8G8R8A8_SRGB, &fp);
-        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
-                   fp.bufferFeatures == 0,
-               "unsupported BGRA8_SRGB still reports zero features");
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) &&
+                   (fp.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+                   (fp.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT),
+               "mandatory BGRA8_SRGB features advertised");
         VkImageFormatProperties bgra_ifp{};
         EXPECT_RESULT(
             vkGetPhysicalDeviceImageFormatProperties(
@@ -403,8 +416,7 @@ bool test_device_and_queries(Ctx& ctx) {
                 ctx.phys, VK_FORMAT_B8G8R8A8_SRGB, VK_IMAGE_TYPE_2D,
                 VK_IMAGE_TILING_OPTIMAL,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &bgra_ifp),
-            VK_ERROR_FORMAT_NOT_SUPPORTED,
-            "BGRA8_SRGB format query still rejected");
+            VK_SUCCESS, "mandatory BGRA8_SRGB format query accepted");
         VkImageFormatProperties ifp{};
         EXPECT_RESULT(
             vkGetPhysicalDeviceImageFormatProperties(
@@ -817,8 +829,10 @@ bool test_buffer_image_sampler(Ctx& ctx) {
         i.format = VK_FORMAT_R32G32B32A32_SFLOAT;
         i.usage = VK_IMAGE_USAGE_STORAGE_BIT;
         EXPECT_RESULT(vkCreateImage(ctx.device, &i, nullptr, &img),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "storage-only RGBA32F image rejected");
+                      VK_SUCCESS,
+                      "mandatory RGBA32F storage image accepted");
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        img = VK_NULL_HANDLE;
         i = ici;
         i.tiling = VK_IMAGE_TILING_OPTIMAL;
         img = VK_NULL_HANDLE;
@@ -2027,8 +2041,12 @@ bool test_pipelines(Ctx& ctx) {
         bpri.pColorAttachmentFormats = &bgra_srgb;
         EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
                                                 &bgpi, nullptr, &gpipe),
-                      VK_ERROR_FORMAT_NOT_SUPPORTED,
-                      "BGRA8_SRGB colour attachment pipeline still rejected");
+                      VK_SUCCESS,
+                      "mandatory BGRA8_SRGB colour attachment pipeline accepted");
+        if (gpipe) {
+            vkDestroyPipeline(ctx.device, gpipe, nullptr);
+            gpipe = VK_NULL_HANDLE;
+        }
     }
     auto expect_gfx_reject = [&](VkGraphicsPipelineCreateInfo& c,
                                  VkResult want, const char* msg) {
@@ -2321,7 +2339,7 @@ bool test_pipelines(Ctx& ctx) {
                           "minSampleShading=0 rejected");
         // Dynamic rendering format rules.
         c = gpi;
-        VkFormat bad_fmt = VK_FORMAT_R32_SFLOAT;
+        VkFormat bad_fmt = VK_FORMAT_R8_SRGB;
         VkPipelineRenderingCreateInfo pri2 = pri;
         pri2.pColorAttachmentFormats = &bad_fmt;
         c.pNext = &pri2;
@@ -2401,7 +2419,8 @@ bool test_pipelines(Ctx& ctx) {
                           "integer vertex attribute formats accepted");
             if (p) vkDestroyPipeline(ctx.device, p, nullptr);
         }
-        // Unsupported narrow integer formats stay loudly rejected.
+        // Mandatory 16-bit integer/float vertex attribute formats are now
+        // accepted by the vertex fetch path.
         c = gpi;
         VkVertexInputAttributeDescription bad_int_attr[2] = {
             {0, 0, VK_FORMAT_R16G16B16A16_SINT, 0},
@@ -2409,8 +2428,14 @@ bool test_pipelines(Ctx& ctx) {
         vis2 = vis;
         vis2.pVertexAttributeDescriptions = bad_int_attr;
         c.pVertexInputState = &vis2;
-        expect_gfx_reject(c, VK_ERROR_FEATURE_NOT_PRESENT,
-                          "16-bit integer vertex format rejected");
+        {
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT_RESULT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE,
+                                                    1, &c, nullptr, &p),
+                          VK_SUCCESS,
+                          "mandatory 16-bit integer vertex format accepted");
+            if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        }
         c = gpi;
         VkVertexInputAttributeDescription bad_attr[2] = {vattr[0], vattr[1]};
         bad_attr[1].location = 16;
@@ -2570,8 +2595,8 @@ bool test_bgra8_alias_rendering_and_transfers(Ctx& ctx) {
         bad.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VkImage bad_img = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateImage(ctx.device, &bad, nullptr, &bad_img),
-                      VK_ERROR_FORMAT_NOT_SUPPORTED,
-                      "BGRA8_SRGB image creation still rejected");
+                      VK_SUCCESS,
+                      "mandatory BGRA8_SRGB image creation accepted");
         if (bad_img) vkDestroyImage(ctx.device, bad_img, nullptr);
     }
 
@@ -2669,8 +2694,8 @@ bool test_bgra8_alias_rendering_and_transfers(Ctx& ctx) {
         bad_rpi.pAttachments = &bad;
         EXPECT_RESULT(vkCreateRenderPass(ctx.device, &bad_rpi, nullptr,
                                          &bad_rp),
-                      VK_ERROR_FORMAT_NOT_SUPPORTED,
-                      "BGRA8_SRGB render pass still rejected");
+                      VK_SUCCESS,
+                      "mandatory BGRA8_SRGB render pass accepted");
         if (bad_rp) vkDestroyRenderPass(ctx.device, bad_rp, nullptr);
     }
     if (rp) {

@@ -1136,8 +1136,9 @@ int main() {
                       {VK_FORMAT_D32_SFLOAT}) != VK_SUCCESS,
               "incompatible view format rejected");
         CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, mut,
-                      {VK_FORMAT_R8G8B8A8_SNORM}) != VK_SUCCESS,
-              "unsupported compatible-class format rejected loudly");
+                      {VK_FORMAT_R8G8B8A8_SNORM}) == VK_SUCCESS,
+              "mandatory compatible-class SNORM view format accepted");
+        if (tmp.image) destroy_image(c, tmp);
         CHECK(try_img(VK_FORMAT_R8G8B8A8_UNORM, sampled, 0,
                       {VK_FORMAT_R8G8B8A8_UNORM,
                        VK_FORMAT_R8G8B8A8_SRGB}) != VK_SUCCESS,
@@ -1150,8 +1151,9 @@ int main() {
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                       mut, {VK_FORMAT_R32_UINT,
-                            VK_FORMAT_R8G8B8A8_UNORM}) != VK_SUCCESS,
-              "R32_UINT color usage rejected without EXTENDED_USAGE");
+                            VK_FORMAT_R8G8B8A8_UNORM}) == VK_SUCCESS,
+              "mandatory R32_UINT colour usage accepted without EXTENDED_USAGE");
+        if (tmp.image) destroy_image(c, tmp);
         CHECK(try_img(VK_FORMAT_R32_UINT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
@@ -1251,8 +1253,9 @@ int main() {
                   "compatible mutable view without list accepted");
             if (iv) vkDestroyImageView(c.device, iv, nullptr);
             CHECK(try_create_view(c, no_list, VK_FORMAT_R32_UINT, nullptr,
-                                  &iv) != VK_SUCCESS,
-                  "incompatible inherited view usage rejected");
+                                  &iv) == VK_SUCCESS,
+                  "mandatory R32_UINT storage view usage accepted");
+            if (iv) vkDestroyImageView(c.device, iv, nullptr);
         }
         CHECK(try_create_view(c, no_list, VK_FORMAT_R16_UNORM, nullptr, &iv) !=
                   VK_SUCCESS,
@@ -1275,9 +1278,10 @@ int main() {
                   "valid view usage subset accepted");
             if (iv) vkDestroyImageView(c.device, iv, nullptr);
             ui.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-            CHECK(try_create_view(c, ext_img, VK_FORMAT_R32_UINT, &ui, &iv) !=
+            CHECK(try_create_view(c, ext_img, VK_FORMAT_R32_UINT, &ui, &iv) ==
                       VK_SUCCESS,
-                  "view usage unsupported by view format rejected");
+                  "mandatory R32_UINT colour-attachment view usage accepted");
+            if (iv) vkDestroyImageView(c.device, iv, nullptr);
             ui.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
             CHECK(try_create_view(c, ext_img, VK_FORMAT_R8G8B8A8_UNORM, &ui,
                                   &iv) != VK_SUCCESS,

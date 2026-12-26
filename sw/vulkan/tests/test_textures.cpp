@@ -2060,9 +2060,12 @@ bool test_integer(Ctx& ctx, const char* out_path) {
                "integer image with mipLevels > 1 rejected loudly");
         ii.mipLevels = 1;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) !=
+        VkImage int_att_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &int_att_img) ==
                    VK_SUCCESS,
-               "integer image colour-attachment usage rejected loudly");
+               "mandatory integer colour-attachment image accepted");
+        if (int_att_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, int_att_img, nullptr);
         ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
         VkImage int_store_img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &int_store_img) ==
@@ -2071,18 +2074,27 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         if (int_store_img != VK_NULL_HANDLE)
             vkDestroyImage(ctx.device, int_store_img, nullptr);
         ii.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) !=
+        VkImage int_mix_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &int_mix_img) ==
                    VK_SUCCESS,
-               "integer image storage+sampled usage rejected loudly");
+               "mandatory integer storage+sampled image accepted");
+        if (int_mix_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, int_mix_img, nullptr);
         ii.usage = usage;
         ii.format = VK_FORMAT_R8_UINT;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "R8_UINT rejected loudly (RGBA8 integer subset only)");
+        VkImage r8u_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &r8u_img) ==
+                   VK_SUCCESS,
+               "mandatory R8_UINT image accepted");
+        if (r8u_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, r8u_img, nullptr);
         ii.format = VK_FORMAT_R8G8_UINT;
-        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "R8G8_UINT rejected loudly (RGBA8 integer subset only)");
+        VkImage r8g8u_img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &r8g8u_img) ==
+                   VK_SUCCESS,
+               "mandatory R8G8_UINT image accepted");
+        if (r8g8u_img != VK_NULL_HANDLE)
+            vkDestroyImage(ctx.device, r8g8u_img, nullptr);
     }
 
     if (out_file) std::fclose(out_file);
@@ -2153,8 +2165,10 @@ bool test_1d(Ctx& ctx, const char* out_path) {
                ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
                VK_IMAGE_TILING_LINEAR,
                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
-               &ifp) != VK_SUCCESS,
-           "1D storage+SAMPLED usage query rejected loudly");
+               &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 64,
+           "1D storage+SAMPLED usage query accepted with one mip and 64 "
+           "layers");
     if (g_failures == 0)
         std::printf("ok   1D format properties/limits queried\n");
 
@@ -3385,24 +3399,28 @@ bool test_1d(Ctx& ctx, const char* out_path) {
     ok = ok && expect_image_fail("1D compressed format", 8, 1, 1, 1, 1, one,
                                  0, sampled_usage,
                                  VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
-    ok = ok && expect_image_fail("1D numeric colour", 8, 1, 1, 1, 1, one, 0,
+    ok = ok && expect_image_fail("1D non-colour-attachment format", 8, 1, 1,
+                                 1, 1, one, 0,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                 VK_FORMAT_A2B10G10R10_UNORM_PACK32);
-    ok = ok && expect_image_fail("1D storage-only format", 8, 1, 1, 1, 1,
-                                 one, 0, sampled_usage, VK_FORMAT_R32_UINT);
-    ok = ok && expect_image_fail("1D narrow R8G8", 8, 1, 1, 1, 1, one, 0,
+                                 VK_FORMAT_R16_UNORM);
+    ok = ok && expect_image_fail("1D non-sampled format", 8, 1, 1, 1, 1,
+                                 one, 0, sampled_usage,
+                                 VK_FORMAT_R16G16B16A16_UNORM);
+    ok = ok && expect_image_fail("1D non-attachment R8G8_SNORM", 8, 1, 1, 1,
+                                 1, one, 0,
                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                                 VK_FORMAT_R8G8_UNORM);
+                                 VK_FORMAT_R8G8_SNORM);
     ok = ok && expect_image_fail("1D depth D24S8", 8, 1, 1, 1, 1, one, 0,
                                  VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                  VK_FORMAT_D24_UNORM_S8_UINT);
-    ok = ok && expect_image_fail("1D storage+SAMPLED usage", 8, 1, 1, 1, 1,
-                                 one, 0,
+    ok = ok && expect_image_fail("1D storage+transient usage", 8, 1, 1, 1,
+                                 1, one, 0,
                                  VK_IMAGE_USAGE_STORAGE_BIT |
-                                     VK_IMAGE_USAGE_SAMPLED_BIT);
+                                     VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
     ok = ok && expect_image_fail("1D input-attachment usage", 8, 1, 1, 1, 1,
                                  one, 0,
-                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT);
+                                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                 VK_FORMAT_R16_UNORM);
     ok = ok && expect_image_fail(
                    "1D depth-attachment usage", 8, 1, 1, 1, 1, one, 0,
                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
@@ -9530,9 +9548,9 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
             VK_FORMAT_R8G8B8A8_UNORM);
         ok = ok && expect_image_fail(
-            "cube numeric colour format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
+            "cube non-sampled colour format", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
-            VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+            VK_FORMAT_R16G16B16A16_UNORM);
         {
             VkImageCreateInfo ii{};
             ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -11424,17 +11442,35 @@ bool test_volume(Ctx& ctx, const char* out_path) {
             "3D D24S8 depth format", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage, VK_FORMAT_D24_UNORM_S8_UINT);
         ok = ok && expect_image_fail(
-            "3D RGB10A2 numeric format", k3D, 4, 1,
+            "3D non-sampled colour format", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, 0, vol_usage,
-            VK_FORMAT_A2B10G10R10_UNORM_PACK32);
+            VK_FORMAT_R16G16B16A16_UNORM);
         ok = ok && expect_image_fail(
             "3D cube-compatible flag", k3D, 4, 1,
             VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
             vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
-        ok = ok && expect_image_fail(
-            "3D 2D_ARRAY compatible flag", k3D, 4, 1,
-            VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT,
-            vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
+        {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.flags = VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
+            ii.imageType = k3D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 8, 4};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = vol_usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r =
+                vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(r == VK_SUCCESS,
+                   "3D 2D_ARRAY compatible flag accepted (maintenance2)");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            ok = ok && r == VK_SUCCESS;
+        }
         ok = ok && expect_image_fail(
             "3D extent depth 0", k3D, 0, 1, VK_SAMPLE_COUNT_1_BIT,
             0, vol_usage, VK_FORMAT_R8G8B8A8_UNORM);
@@ -12609,8 +12645,9 @@ int main() {
             img = VK_NULL_HANDLE;
             ii.format = VK_FORMAT_R8_UINT;
             EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-                       VK_ERROR_FORMAT_NOT_SUPPORTED,
-                   "R8_UINT rejected loudly");
+                       VK_SUCCESS,
+                   "mandatory R8_UINT sampled format accepted");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
         }
 
         // 10. G6.6e depth compare and bounded anisotropy.  The RTL CTest

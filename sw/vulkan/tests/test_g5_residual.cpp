@@ -818,27 +818,34 @@ bool test_storage_formats(Ctx& ctx, std::vector<uint8_t>* dump) {
                (std::string(f.name) + " query storage/transfer bits").c_str());
         EXPECT((fp.linearTilingFeatures &
                 (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-                 VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT)) == 0,
-               (std::string(f.name) + " query no sampled/color/atomic").c_str());
+                 VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ==
+                   (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
+               (std::string(f.name) +
+                " query advertises mandatory sampled/color features").c_str());
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT) == 0,
+               (std::string(f.name) + " query no atomic").c_str());
         Image bad{};
         EXPECT(make_image_raw(ctx, 8, 4, f.vk,
                               VK_IMAGE_USAGE_SAMPLED_BIT |
                                   VK_IMAGE_USAGE_STORAGE_BIT,
-                              VK_IMAGE_LAYOUT_GENERAL, &bad) != VK_SUCCESS,
-               (std::string(f.name) + " sampled usage rejected").c_str());
+                              VK_IMAGE_LAYOUT_GENERAL, &bad) == VK_SUCCESS,
+               (std::string(f.name) +
+                " combined sampled+storage usage accepted").c_str());
         destroy_image(ctx, &bad);
         EXPECT(make_image_raw(ctx, 8, 4, f.vk,
                               VK_IMAGE_USAGE_STORAGE_BIT |
                                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                               VK_IMAGE_LAYOUT_UNDEFINED, &bad) == VK_SUCCESS,
-               (std::string(f.name) + " storage-only image creates").c_str());
+               (std::string(f.name) + " storage image creates").c_str());
         destroy_image(ctx, &bad);
         EXPECT(make_image_raw(ctx, 8, 4, f.vk,
                               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                   VK_IMAGE_USAGE_STORAGE_BIT,
-                              VK_IMAGE_LAYOUT_GENERAL, &bad) != VK_SUCCESS,
-               (std::string(f.name) + " color usage rejected").c_str());
+                              VK_IMAGE_LAYOUT_GENERAL, &bad) == VK_SUCCESS,
+               (std::string(f.name) +
+                " combined color+storage usage accepted").c_str());
         destroy_image(ctx, &bad);
         // Narrow formats require a 4-byte-multiple image byte size so the
         // 32-bit word RMW tail stays inside the allocation.
@@ -852,7 +859,7 @@ bool test_storage_formats(Ctx& ctx, std::vector<uint8_t>* dump) {
         }
         // Unsupported formats remain rejected with storage usage.
         const VkFormat unsup[] = {VK_FORMAT_R16G16_UNORM,
-                                  VK_FORMAT_R8G8B8A8_SNORM,
+                                  VK_FORMAT_R8_SRGB,
                                   VK_FORMAT_R16_UNORM};
         for (VkFormat u : unsup) {
             EXPECT(make_image_raw(ctx, 8, 4, u,

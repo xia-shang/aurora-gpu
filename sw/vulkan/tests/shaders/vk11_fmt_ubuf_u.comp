@@ -1,0 +1,6 @@
+// Vulkan 1.1 mandatory uniform texel buffer fetch (unsigned sampler).
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform usamplerBuffer uTex;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 col; } outb;
+void main() { outb.col = texelFetch(uTex, 0); }

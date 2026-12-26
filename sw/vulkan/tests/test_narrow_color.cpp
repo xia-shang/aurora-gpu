@@ -529,31 +529,33 @@ void write_dump(const std::string& prefix, const char* name,
 }
 
 bool test_contract(Ctx& c) {
+    const VkFormatFeatureFlags kBlitSrc = VK_FORMAT_FEATURE_BLIT_SRC_BIT;
+    const VkFormatFeatureFlags kBlitDst = VK_FORMAT_FEATURE_BLIT_DST_BIT;
+    const VkFormatFeatureFlags kBlend =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+    const VkFormatFeatureFlags kR8Want =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | kBlend | kBlitSrc |
+        kBlitDst | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    const VkFormatFeatureFlags kBufWant =
+        VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT;
     struct ExpectFmt {
         VkFormat fmt;
         VkFormatFeatureFlags want;
     };
     const ExpectFmt fmts[] = {
-        {VK_FORMAT_R8_UNORM,
-         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
-             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT},
-        {VK_FORMAT_R8G8_UNORM,
-         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-             VK_FORMAT_FEATURE_TRANSFER_DST_BIT},
+        {VK_FORMAT_R8_UNORM, kR8Want},
+        {VK_FORMAT_R8G8_UNORM, kR8Want},
     };
     for (const ExpectFmt& e : fmts) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(c.phys, e.fmt, &fp);
         EXPECT(fp.linearTilingFeatures == e.want &&
                    fp.optimalTilingFeatures == e.want &&
-                   fp.bufferFeatures == 0,
-               e.fmt == VK_FORMAT_R8_UNORM
-                   ? "R8_UNORM features = attachment+transfer+shadow sampled"
-                   : "R8G8_UNORM features = attachment+transfer only");
+                   fp.bufferFeatures == kBufWant,
+               "R8/R8G8 mandatory colour feature matrix");
         VkFormatProperties2 fp2{};
         fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
         VkFormatProperties3 f3{};
@@ -563,8 +565,8 @@ bool test_contract(Ctx& c) {
         EXPECT(fp2.formatProperties.linearTilingFeatures == e.want &&
                    f3.linearTilingFeatures == e.want &&
                    f3.optimalTilingFeatures == e.want &&
-                   f3.bufferFeatures == 0,
-               "FormatProperties2/3 mirrors the narrow format features");
+                   f3.bufferFeatures == kBufWant,
+               "FormatProperties2/3 mirrors the R8/R8G8 format features");
 
         for (VkImageTiling tiling :
              {VK_IMAGE_TILING_LINEAR, VK_IMAGE_TILING_OPTIMAL}) {
@@ -573,10 +575,10 @@ bool test_contract(Ctx& c) {
                 c.phys, e.fmt, VK_IMAGE_TYPE_2D, tiling,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
             EXPECT(qr == VK_SUCCESS && ifp.maxExtent.width == 4096 &&
-                       ifp.maxExtent.height == 4096 && ifp.maxMipLevels == 1 &&
-                       ifp.maxArrayLayers == 1 &&
+                       ifp.maxExtent.height == 4096 && ifp.maxMipLevels == 13 &&
+                       ifp.maxArrayLayers == 64 &&
                        ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-                   "narrow colour query is 2D 1x single-mip single-layer");
+                   "R8/R8G8 colour query is 2D 1x mip/array capable");
         }
     }
     {
@@ -590,24 +592,28 @@ bool test_contract(Ctx& c) {
                    0, &ifp) == VK_SUCCESS &&
                    ifp.maxMipLevels == 13 && ifp.maxArrayLayers == 64 &&
                    ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-               "R8 shadow sampled/transfer query contract preserved");
+               "R8 sampled/transfer query contract preserved");
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    c.phys, VK_FORMAT_R8_UNORM, VK_IMAGE_TYPE_2D,
                    VK_IMAGE_TILING_LINEAR,
                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                        VK_IMAGE_USAGE_SAMPLED_BIT,
-                   0, &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "R8 attachment+sampled mixed usage rejected");
+                   0, &ifp) == VK_SUCCESS,
+               "R8 attachment+sampled mixed usage accepted");
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   c.phys, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D,
+                   VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_SAMPLED_BIT, 0,
+                   &ifp) == VK_SUCCESS,
+               "R8G8 sampled usage query accepted");
         for (VkImageUsageFlags bad :
-             {VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT),
-              VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT),
+             {VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT),
               VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                 VK_IMAGE_USAGE_STORAGE_BIT)}) {
             EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                        c.phys, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D,
                        VK_IMAGE_TILING_LINEAR, bad, 0, &ifp) ==
                        VK_ERROR_FORMAT_NOT_SUPPORTED,
-                   "R8G8 unsupported sampled/storage usage query rejected");
+                   "R8G8 unsupported storage usage query rejected");
         }
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    c.phys, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D,
@@ -616,120 +622,85 @@ bool test_contract(Ctx& c) {
                    VK_ERROR_FORMAT_NOT_SUPPORTED,
                "R8G8 cube colour query rejected");
     }
-    // Negative creation matrix.
+    // MSAA stays bounded to 1x for R8/R8G8; mips/arrays/mixed usage work.
     for (VkFormat f : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM}) {
         const VkImageUsageFlags usage =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        struct BadCreate {
-            const char* what;
-            uint32_t mips;
-            uint32_t layers;
-            VkSampleCountFlagBits samples;
-            VkImageCreateFlags flags;
-            VkImageUsageFlags usage;
-        };
-        const BadCreate bads[] = {
-            {"narrow 4x MSAA image rejected", 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
-             usage},
-            {"narrow 8x MSAA image rejected", 1, 1, VK_SAMPLE_COUNT_8_BIT, 0,
-             usage},
-            {"narrow mipmapped image rejected", 2, 1, VK_SAMPLE_COUNT_1_BIT, 0,
-             usage},
-            {"narrow arrayed image rejected", 1, 2, VK_SAMPLE_COUNT_1_BIT, 0,
-             usage},
-            {"narrow cube image rejected", 1, 6, VK_SAMPLE_COUNT_1_BIT,
-             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, usage},
-            {"narrow attachment+sampled rejected", 1, 1,
-             VK_SAMPLE_COUNT_1_BIT, 0,
-             VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                               VK_IMAGE_USAGE_SAMPLED_BIT)},
-            {"narrow attachment+storage rejected", 1, 1,
-             VK_SAMPLE_COUNT_1_BIT, 0,
-             VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                               VK_IMAGE_USAGE_STORAGE_BIT)},
-        };
-        for (const BadCreate& b : bads) {
+        for (VkSampleCountFlagBits samples :
+             {VK_SAMPLE_COUNT_4_BIT, VK_SAMPLE_COUNT_8_BIT}) {
             VkImage im = VK_NULL_HANDLE;
-            VkResult r = c.try_create_image(
-                f, b.usage, b.mips, b.layers, b.samples, b.flags, &im);
-            EXPECT(r != VK_SUCCESS && im == VK_NULL_HANDLE, b.what);
+            EXPECT(c.try_create_image(f, usage, 1, 1, samples, 0, &im) !=
+                       VK_SUCCESS &&
+                       im == VK_NULL_HANDLE,
+                   "R8/R8G8 MSAA image rejected");
             if (im) vkDestroyImage(c.device, im, nullptr);
         }
+        VkImage im = VK_NULL_HANDLE;
+        EXPECT(c.try_create_image(f, usage, 2, 2, VK_SAMPLE_COUNT_1_BIT, 0,
+                                  &im) == VK_SUCCESS,
+               "R8/R8G8 mipmapped/arrayed image accepted");
+        if (im) vkDestroyImage(c.device, im, nullptr);
+        im = VK_NULL_HANDLE;
+        EXPECT(c.try_create_image(
+                   f,
+                   VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                     VK_IMAGE_USAGE_SAMPLED_BIT),
+                   1, 1, VK_SAMPLE_COUNT_1_BIT, 0, &im) == VK_SUCCESS,
+               "R8/R8G8 attachment+sampled image accepted");
+        if (im) vkDestroyImage(c.device, im, nullptr);
+        im = VK_NULL_HANDLE;
+        EXPECT(c.try_create_image(
+                   f,
+                   VkImageUsageFlags(VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                     VK_IMAGE_USAGE_STORAGE_BIT),
+                   1, 1, VK_SAMPLE_COUNT_1_BIT, 0, &im) != VK_SUCCESS &&
+                   im == VK_NULL_HANDLE,
+               "R8/R8G8 attachment+storage rejected (no STORAGE feature)");
+        if (im) vkDestroyImage(c.device, im, nullptr);
     }
     {
         VkImage im = VK_NULL_HANDLE;
         EXPECT(c.try_create_image(
                    VK_FORMAT_R8G8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, 1, 1,
-                   VK_SAMPLE_COUNT_1_BIT, 0, &im) != VK_SUCCESS &&
-                   im == VK_NULL_HANDLE,
-               "R8G8 sampled-only image rejected");
-        im = VK_NULL_HANDLE;
-        EXPECT(c.try_create_image(
-                   VK_FORMAT_R8G8_UNORM,
-                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 1, 1,
                    VK_SAMPLE_COUNT_1_BIT, 0, &im) == VK_SUCCESS,
-               "R8G8 colour attachment image accepted");
-        if (im) vkDestroyImage(c.device, im, nullptr);
-        im = VK_NULL_HANDLE;
-        EXPECT(c.try_create_image(
-                   VK_FORMAT_R8_UNORM,
-                   VK_IMAGE_USAGE_SAMPLED_BIT |
-                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                   2, 1, VK_SAMPLE_COUNT_1_BIT, 0, &im) == VK_SUCCESS,
-               "R8 shadow sampled mip image creation preserved");
+               "R8G8 sampled-only image accepted");
         if (im) vkDestroyImage(c.device, im, nullptr);
     }
-    // Render-pass/pipeline validation for the 1x replace-only contract.
+    // Blend/logicOp now work for R8/R8G8 through the generic ROP path;
+    // MSAA remains 1x-only.
     {
-        VkRenderPass bad_rp = VK_NULL_HANDLE;
-        VkAttachmentDescription ca{};
-        ca.format = VK_FORMAT_R8_UNORM;
-        ca.samples = VK_SAMPLE_COUNT_4_BIT;
-        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ca.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        ca.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
-        VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-        VkSubpassDescription sub{};
-        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        sub.colorAttachmentCount = 1;
-        sub.pColorAttachments = &ref;
-        VkRenderPassCreateInfo rpi{};
-        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        rpi.attachmentCount = 1;
-        rpi.pAttachments = &ca;
-        rpi.subpassCount = 1;
-        rpi.pSubpasses = &sub;
-        EXPECT(vkCreateRenderPass(c.device, &rpi, nullptr, &bad_rp) !=
-                       VK_SUCCESS &&
-                   bad_rp == VK_NULL_HANDLE,
-               "R8 4x MSAA render pass rejected");
         PipeOpts o;
         o.dynamic = true;
         o.dyn_formats = {VK_FORMAT_R8_UNORM};
         o.blend_enable = true;
-        VkPipeline bad = VK_NULL_HANDLE;
-        EXPECT(make_pipeline(c, o, &bad) != VK_SUCCESS &&
-                   bad == VK_NULL_HANDLE,
-               "R8 blendEnable pipeline rejected");
+        VkPipeline pipe = VK_NULL_HANDLE;
+        EXPECT(make_pipeline(c, o, &pipe) == VK_SUCCESS &&
+                   pipe != VK_NULL_HANDLE,
+               "R8 blendEnable pipeline accepted");
+        if (pipe) vkDestroyPipeline(c.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
         o.blend_enable = false;
         o.logic_op = true;
-        EXPECT(make_pipeline(c, o, &bad) != VK_SUCCESS &&
-                   bad == VK_NULL_HANDLE,
-               "R8 logicOp pipeline rejected");
+        EXPECT(make_pipeline(c, o, &pipe) == VK_SUCCESS &&
+                   pipe != VK_NULL_HANDLE,
+               "R8 logicOp pipeline accepted");
+        if (pipe) vkDestroyPipeline(c.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
         o.logic_op = false;
         o.dyn_formats = {VK_FORMAT_R8G8_UNORM};
         o.blend_enable = true;
-        EXPECT(make_pipeline(c, o, &bad) != VK_SUCCESS &&
-                   bad == VK_NULL_HANDLE,
-               "R8G8 blendEnable pipeline rejected");
+        EXPECT(make_pipeline(c, o, &pipe) == VK_SUCCESS &&
+                   pipe != VK_NULL_HANDLE,
+               "R8G8 blendEnable pipeline accepted");
+        if (pipe) vkDestroyPipeline(c.device, pipe, nullptr);
+        pipe = VK_NULL_HANDLE;
         o.blend_enable = false;
         o.samples = VK_SAMPLE_COUNT_4_BIT;
         o.dyn_formats = {VK_FORMAT_R8_UNORM};
-        EXPECT(make_pipeline(c, o, &bad) != VK_SUCCESS &&
-                   bad == VK_NULL_HANDLE,
+        EXPECT(make_pipeline(c, o, &pipe) != VK_SUCCESS &&
+                   pipe == VK_NULL_HANDLE,
                "R8 4x MSAA dynamic pipeline rejected");
         o.samples = VK_SAMPLE_COUNT_1_BIT;
         o.dyn_formats = {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM};

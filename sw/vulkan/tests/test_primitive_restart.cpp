@@ -669,7 +669,7 @@ bool test_format_properties() {
         EXPECT((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0,
                "supported vertex format advertises VERTEX_BUFFER_BIT");
     }
-    for (VkFormat f : {VK_FORMAT_R8G8_UINT, VK_FORMAT_R16G16_UNORM}) {
+    for (VkFormat f : {VK_FORMAT_R8_SRGB, VK_FORMAT_R8_USCALED}) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(g_phys, f, &fp);
         EXPECT((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) == 0,

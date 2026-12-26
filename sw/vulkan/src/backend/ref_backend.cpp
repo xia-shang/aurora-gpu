@@ -26,6 +26,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "aurora/format_info.hpp"
 #include "astc_decode.h"
 #include "bc_decode.h"
 #include "srgb_lut.h"
@@ -1919,6 +1920,611 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t layer_count_raw = mip_count_word >> 16;
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
+    if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0) {
+        // Generic sampled-format path for the mandatory Vulkan 1.1 colour
+        // format table.  The descriptor FORMAT word carries the VkFormat;
+        // decoded texels are high-precision float or raw integer values.
+        const VkFormat vkfmt = static_cast<VkFormat>(
+            format & abi::TEXTURE_FORMAT_VULKAN_MASK);
+        const aurora::fmt::FormatDesc* fd = aurora::fmt::find_format(vkfmt);
+        if (!fd || !fd->image_supported ||
+            !aurora::fmt::has_sampled_feature(vkfmt)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX generic sampled format " +
+                             std::to_string(static_cast<int>(vkfmt)) +
+                             " is not a sampled Vulkan colour format");
+        }
+        const bool g_arrayed = (flags & abi::TEXTURE_FLAG_ARRAYED) != 0;
+        const bool g_cube = (flags & abi::TEXTURE_FLAG_CUBE) != 0;
+        const bool g_volume = (flags & abi::TEXTURE_FLAG_VOLUME) != 0;
+        const uint32_t g_wrap_w_raw =
+            (flags >> abi::TEXTURE_ADDRESS_W_SHIFT) &
+            abi::TEXTURE_ADDRESS_W_MASK;
+        const bool g_w_mirror_clamp =
+            g_volume && (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 &&
+            g_wrap_w_raw == abi::TEXTURE_ADDRESS_MIRROR;
+        const uint32_t g_wrap_w =
+            g_w_mirror_clamp ? abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE
+                             : g_wrap_w_raw;
+        const bool g_integer = aurora::fmt::is_integer_format(vkfmt);
+        const bool g_sint = aurora::fmt::is_sint_format(vkfmt);
+        const uint32_t g_bpp = aurora::fmt::bytes_per_texel(vkfmt);
+        const uint32_t g_mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
+        const uint32_t g_layer_raw = layer_count_raw;
+        if (g_bpp == 0 || width == 0 || height == 0 || width > 4096 ||
+            height > 4096 || row_pitch < width * g_bpp || filter > 1 ||
+            wrap_u > 4 || wrap_v > 4 || g_mips > abi::TEXTURE_MAX_MIPS ||
+            mip_stride != 0 || (flags & abi::TEXTURE_FLAG_COMPARE) != 0 ||
+            (flags & abi::TEXTURE_FLAG_ASTC_HDR) != 0 ||
+            (flags & abi::TEXTURE_FLAG_SRGB) != 0) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX generic format descriptor is invalid");
+        }
+        if (g_volume) {
+            if (g_arrayed || g_cube || g_layer_raw < 1 ||
+                g_layer_raw > abi::TEXTURE_MAX_DEPTH)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX generic volume descriptor needs depth 1..256 "
+                             "and no array/cube flags");
+        } else if (g_wrap_w != 0) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX W address mode requires the volume flag");
+        }
+        if (g_cube) {
+            if (width != height)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX cube faces must be square");
+            if (g_arrayed) {
+                if (g_layer_raw < 6 || g_layer_raw > 60 ||
+                    (g_layer_raw % 6) != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "TEX cube array layer count must be 6..60 "
+                                 "multiple of 6");
+            } else if (g_layer_raw != 6) {
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX single-cube descriptor layer count must be "
+                             "6");
+            }
+        } else if (g_arrayed && !g_volume) {
+            if (g_layer_raw < 1 || g_layer_raw > abi::TEXTURE_MAX_LAYERS)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX array layer count outside 1..64");
+        } else if (!g_volume && g_layer_raw != 0) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX layer count must be 0 for non-arrayed");
+        }
+        if (g_integer && (filter != 0 || g_mips > 1 ||
+                          op == aisa::tex::TXL || grad_op ||
+                          (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX integer formats need nearest filtering, one "
+                         "mip and no LOD sampling");
+        }
+        if (!g_integer && filter == 1 &&
+            !aurora::fmt::has_linear_filter_feature(vkfmt)) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX linear filtering is not supported for format " +
+                             std::to_string(static_cast<int>(vkfmt)));
+        }
+        const uint32_t g_layer_count =
+            g_volume ? 1u : ((g_cube || g_arrayed) ? g_layer_raw : 1u);
+        const uint32_t g_depth = g_volume ? g_layer_raw : 1u;
+        const uint32_t g_border_mode =
+            (flags >> abi::TEXTURE_BORDER_SHIFT) &
+            abi::TEXTURE_BORDER_MASK;
+        const uint32_t g_reduction =
+            (flags >> abi::TEXTURE_REDUCTION_SHIFT) &
+            abi::TEXTURE_REDUCTION_MASK;
+        const uint32_t g_min_lod =
+            (flags >> abi::TEXTURE_MIN_LOD_SHIFT) &
+            abi::TEXTURE_LOD_CLAMP_MASK;
+        const uint32_t g_max_lod =
+            (flags >> abi::TEXTURE_MAX_LOD_SHIFT) &
+            abi::TEXTURE_LOD_CLAMP_MASK;
+        if (g_border_mode > 2 || g_reduction > 2 || g_min_lod > g_max_lod)
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX generic descriptor flags are invalid");
+        auto g_lw = [&](uint32_t l) { return std::max(1u, width >> l); };
+        auto g_lh = [&](uint32_t l) { return std::max(1u, height >> l); };
+        auto g_ld = [&](uint32_t l) {
+            return g_volume ? std::max(1u, g_depth >> l) : 1u;
+        };
+        auto g_pitch = [&](uint32_t l) {
+            return l == 0 ? row_pitch : g_lw(l) * g_bpp;
+        };
+        auto g_level_size = [&](uint32_t l) -> uint64_t {
+            return static_cast<uint64_t>(g_pitch(l)) * g_lh(l) * g_ld(l);
+        };
+        auto g_mip_off = [&](uint32_t l) -> uint64_t {
+            uint64_t off = 0;
+            for (uint32_t i = 0; i < l; ++i) off += g_level_size(i);
+            return off;
+        };
+        const uint64_t g_layer_stride = g_mip_off(g_mips);
+        auto g_addr = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
+                          uint32_t layer) -> uint64_t {
+            return base + static_cast<uint64_t>(layer) * g_layer_stride +
+                   g_mip_off(l) +
+                   static_cast<uint64_t>(z) * g_pitch(l) * g_lh(l) +
+                   static_cast<uint64_t>(y) * g_pitch(l) +
+                   static_cast<uint64_t>(x) * g_bpp;
+        };
+        auto floor_div64 = [](int64_t a, int64_t b) -> int64_t {
+            int64_t q = a / b;
+            const int64_t r = a % b;
+            if (r != 0 && ((r < 0) != (b < 0))) --q;
+            return q;
+        };
+        auto q16c = [](float x, uint32_t mode) -> uint32_t {
+            if (std::isnan(x)) return 0;
+            if (mode == abi::TEXTURE_ADDRESS_MIRROR_CLAMP_TO_EDGE) {
+                const double a = std::fabs(static_cast<double>(x));
+                if (a <= 0.0) return 0;
+                if (!(a < 1.0)) return 1u << 16;
+                return static_cast<uint32_t>(std::floor(a * 65536.0));
+            }
+            if (std::isinf(x)) return 0;
+            if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
+                const double f = static_cast<double>(x) -
+                                 std::floor(static_cast<double>(x));
+                return static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+            }
+            if (mode == abi::TEXTURE_ADDRESS_MIRROR) {
+                const double f = static_cast<double>(x) -
+                                 std::floor(static_cast<double>(x));
+                const uint32_t frac =
+                    static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+                const int64_t period = static_cast<int64_t>(
+                    std::floor(static_cast<double>(x)));
+                return (period & 1) ? 65536u - frac : frac;
+            }
+            if (x <= 0.0f) return 0;
+            if (x >= 1.0f) return 1u << 16;
+            return static_cast<uint32_t>(
+                std::floor(static_cast<double>(x) * 65536.0));
+        };
+        auto out01 = [](float x) {
+            return std::isnan(x) || std::isinf(x) || x < 0.0f || x > 1.0f;
+        };
+        auto deriv_mag_g = [](uint32_t bits) -> uint32_t {
+            const uint32_t exp = (bits >> 23) & 0xffu;
+            const uint32_t frac = bits & 0x007fffffu;
+            if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+            uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+            const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+            uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+            return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+        };
+        auto lod_from_rho_g = [](uint64_t rho) -> int64_t {
+            if (rho < (1ull << 16)) return 0;
+            int msb = 0;
+            for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
+            const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
+            return (static_cast<int64_t>(msb - 16) << 16) |
+                   static_cast<int64_t>(idx << 8);
+        };
+        auto clamp_idx = [](int64_t i, uint32_t n) -> uint32_t {
+            if (i < 0) i = 0;
+            if (static_cast<uint64_t>(i) >= n) i = n - 1;
+            return static_cast<uint32_t>(i);
+        };
+        auto read_bytes = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
+                              uint32_t layer, uint32_t lane, uint8_t* out) {
+            std::string err;
+            if (!ctx.memory->read(g_addr(l, x, y, z, layer), out, g_bpp,
+                                  &err)) {
+                fault(ctx, w, pc, FaultCode::PageFault, lane,
+                      "TEX texel read: " + err);
+                return false;
+            }
+            return true;
+        };
+        auto tap_f32 = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
+                           uint32_t layer, uint32_t lane,
+                           float out[4]) -> bool {
+            uint8_t raw[16] = {0};
+            if (!read_bytes(l, x, y, z, layer, lane, raw)) return false;
+            aurora::fmt::decode_f32(vkfmt, raw, out);
+            return true;
+        };
+        auto tap_i64 = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
+                           uint32_t layer, uint32_t lane,
+                           uint32_t outu[4], int32_t outs[4]) -> bool {
+            uint8_t raw[16] = {0};
+            if (!read_bytes(l, x, y, z, layer, lane, raw)) return false;
+            aurora::fmt::decode_u32(vkfmt, raw, outu);
+            aurora::fmt::decode_s32(vkfmt, raw, outs);
+            return true;
+        };
+        // Sample one level with Q16.16 normalized coordinates.  Returns
+        // component-wise float values through `out` (or raw integer values in
+        // `ou`/`os` when g_integer).
+        auto sample_level_f32 = [&](uint32_t l, uint32_t qu, uint32_t qv,
+                                    uint32_t qw, uint32_t layer,
+                                    uint32_t cube_face, uint32_t lane,
+                                    std::array<float, 4>& out) -> bool {
+            const uint32_t lw = g_lw(l);
+            const uint32_t lh = g_lh(l);
+            const uint32_t ld = g_ld(l);
+            const uint32_t cube_base = layer - cube_face;
+            const int64_t sx = static_cast<int64_t>(qu) * lw;
+            const int64_t sy = static_cast<int64_t>(qv) * lh;
+            const int64_t sz = static_cast<int64_t>(qw) * ld;
+            auto idx_x = [&](int64_t i, uint32_t* ox, uint32_t* ol) -> bool {
+                if (g_cube) {
+                    const auto ct = abi::texture_cube_seamless_tap(
+                        cube_face, i, 0, lw);
+                    *ox = ct.x;
+                    (void)ct;
+                    // The y component must be mapped together below.
+                    return true;
+                }
+                *ox = clamp_idx(i, lw);
+                *ol = layer;
+                return true;
+            };
+            (void)idx_x;
+            if (filter == 0) {
+                const int64_t rx = sx >> 16;
+                const int64_t ry = sy >> 16;
+                const int64_t rz = sz >> 16;
+                uint32_t x = 0, y = 0, tl = layer;
+                if (g_cube) {
+                    const auto ct = abi::texture_cube_seamless_tap(
+                        cube_face, rx, ry, lw);
+                    x = ct.x;
+                    y = ct.y;
+                    tl = cube_base + ct.face;
+                } else {
+                    x = clamp_idx(rx, lw);
+                    y = clamp_idx(ry, lh);
+                }
+                uint32_t z = g_volume ? clamp_idx(rz, ld) : 0;
+                float f[4];
+                if (g_integer) {
+                    uint32_t u[4];
+                    int32_t s[4];
+                    if (!tap_i64(l, x, y, z, tl, lane, u, s)) return false;
+                    if (g_sint) {
+                        for (int c = 0; c < 4; ++c)
+                            out[c] = static_cast<float>(s[c]);
+                    } else {
+                        for (int c = 0; c < 4; ++c)
+                            out[c] = static_cast<float>(u[c]);
+                    }
+                    return true;
+                }
+                if (!tap_f32(l, x, y, z, tl, lane, f)) return false;
+                for (int c = 0; c < 4; ++c) out[c] = f[c];
+                return true;
+            }
+            // Linear filtering: enumerate the 2/4/8 bilinear/trilinear taps.
+            const int64_t fx = sx - 32768;
+            const int64_t fy = sy - 32768;
+            const int64_t fz = sz - 32768;
+            const int64_t x0 = floor_div64(fx, 65536);
+            const int64_t y0 = floor_div64(fy, 65536);
+            const int64_t z0 = floor_div64(fz, 65536);
+            const uint32_t tx = static_cast<uint32_t>(fx) & 0xffffu;
+            const uint32_t ty = static_cast<uint32_t>(fy) & 0xffffu;
+            const uint32_t tz = static_cast<uint32_t>(fz) & 0xffffu;
+            const bool z_linear = g_volume;
+            const int ztaps = z_linear ? 2 : 1;
+            const uint32_t zs[2] = {static_cast<uint32_t>(z0),
+                                    static_cast<uint32_t>(z0 + 1)};
+            std::array<float, 4> acc{0, 0, 0, 0};
+            bool have = false;
+            std::array<float, 4> minv{}, maxv{};
+            double wsum = 0.0;
+            for (int kz = 0; kz < ztaps; ++kz) {
+                const double wz = z_linear
+                                      ? (kz == 0 ? (65536.0 - tz) / 65536.0
+                                                 : tz / 65536.0)
+                                      : 1.0;
+                if (wz == 0.0) continue;
+                const uint32_t iz = g_volume ? clamp_idx(zs[kz], ld) : 0;
+                for (int ky = 0; ky < 2; ++ky) {
+                    const double wy =
+                        ky == 0 ? (65536.0 - ty) / 65536.0 : ty / 65536.0;
+                    if (wy == 0.0) continue;
+                    for (int kx = 0; kx < 2; ++kx) {
+                        const double wx =
+                            kx == 0 ? (65536.0 - tx) / 65536.0 : tx / 65536.0;
+                        if (wx == 0.0) continue;
+                        const int64_t qx =
+                            x0 + kx + (kx == 0 ? 0 : 0);
+                        const int64_t qy = y0 + ky;
+                        uint32_t x = 0, y = 0, tl = layer;
+                        if (g_cube) {
+                            const auto ct = abi::texture_cube_seamless_tap(
+                                cube_face, qx, qy, lw);
+                            x = ct.x;
+                            y = ct.y;
+                            tl = cube_base + ct.face;
+                        } else {
+                            x = clamp_idx(qx, lw);
+                            y = clamp_idx(qy, lh);
+                        }
+                        float f[4];
+                        if (!tap_f32(l, x, y, iz, tl, lane, f)) return false;
+                        if (g_reduction == 1 || g_reduction == 2) {
+                            if (!have) {
+                                for (int c = 0; c < 4; ++c)
+                                    minv[c] = maxv[c] = f[c];
+                                have = true;
+                            } else {
+                                for (int c = 0; c < 4; ++c) {
+                                    minv[c] = std::min(minv[c], f[c]);
+                                    maxv[c] = std::max(maxv[c], f[c]);
+                                }
+                            }
+                        } else {
+                            const double w = wx * wy * wz;
+                            for (int c = 0; c < 4; ++c)
+                                acc[c] = static_cast<float>(
+                                    acc[c] + f[c] * static_cast<float>(w));
+                            wsum += w;
+                        }
+                    }
+                }
+            }
+            (void)wsum;
+            if (g_reduction == 1)
+                out = minv;
+            else if (g_reduction == 2)
+                out = maxv;
+            else
+                out = acc;
+            return true;
+        };
+        auto sample_level_int = [&](uint32_t l, uint32_t qu, uint32_t qv,
+                                    uint32_t qw, uint32_t layer,
+                                    uint32_t cube_face, uint32_t lane,
+                                    uint32_t outu[4],
+                                    int32_t outs[4]) -> bool {
+            const uint32_t lw = g_lw(l);
+            const uint32_t lh = g_lh(l);
+            const uint32_t ld = g_ld(l);
+            const int64_t rx = (static_cast<int64_t>(qu) * lw) >> 16;
+            const int64_t ry = (static_cast<int64_t>(qv) * lh) >> 16;
+            const int64_t rz = (static_cast<int64_t>(qw) * ld) >> 16;
+            uint32_t x = 0, y = 0, tl = layer;
+            if (g_cube) {
+                const auto ct = abi::texture_cube_seamless_tap(
+                    cube_face, rx, ry, lw);
+                x = ct.x;
+                y = ct.y;
+                tl = layer - cube_face + ct.face;
+            } else {
+                x = clamp_idx(rx, lw);
+                y = clamp_idx(ry, lh);
+            }
+            const uint32_t z = g_volume ? clamp_idx(rz, ld) : 0;
+            return tap_i64(l, x, y, z, tl, layer, outu, outs);
+        };
+        auto border_val = [&](int ch) -> float {
+            if (g_border_mode == 2) return 1.0f;
+            if (ch == 3 && g_border_mode == 1) return 1.0f;
+            return 0.0f;
+        };
+        auto border_int = [&](int ch) -> uint32_t {
+            if (g_border_mode == 2) return 1u;
+            if (ch == 3 && g_border_mode == 1) return 1u;
+            return 0u;
+        };
+        for (uint32_t lane = 0; lane < w.lanes; ++lane) {
+            if (!(mask & (1ull << lane))) continue;
+            uint32_t layer = 0;
+            uint32_t out_words[4] = {0, 0, 0, 0};
+            if (op == aisa::tex::TLD) {
+                const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
+                const int32_t y =
+                    static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+                uint32_t z = 0;
+                if (g_volume) {
+                    const int32_t zz =
+                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
+                    if (zz < 0 || static_cast<uint32_t>(zz) >= g_depth) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD z outside volume depth");
+                    }
+                    z = static_cast<uint32_t>(zz);
+                } else if (g_arrayed) {
+                    const int32_t ll =
+                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
+                    if (ll < 0 ||
+                        static_cast<uint32_t>(ll) >= g_layer_count) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD layer outside array");
+                    }
+                    layer = static_cast<uint32_t>(ll);
+                }
+                if (x < 0 || y < 0 ||
+                    static_cast<uint32_t>(x) >= width ||
+                    static_cast<uint32_t>(y) >= height) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TLD texel outside image");
+                }
+                uint32_t u[4];
+                int32_t s[4];
+                if (!tap_i64(0, static_cast<uint32_t>(x),
+                             static_cast<uint32_t>(y), z, layer, lane, u,
+                             s))
+                    return false;
+                if (g_integer) {
+                    for (int c = 0; c < 4; ++c)
+                        out_words[c] = g_sint
+                                           ? static_cast<uint32_t>(s[c])
+                                           : u[c];
+                } else {
+                    float f[4];
+                    if (!tap_f32(0, static_cast<uint32_t>(x),
+                                 static_cast<uint32_t>(y), z, layer, lane,
+                                 f))
+                        return false;
+                    for (int c = 0; c < 4; ++c)
+                        out_words[c] = as_bits(f[c]);
+                }
+                for (int c = 0; c < 4; ++c)
+                    w.r[(i.rd + c) & 31][lane] = out_words[c];
+                continue;
+            }
+            const uint32_t raw_u = w.r[i.ra][lane];
+            const uint32_t raw_v = w.r[(i.ra + 1) & 31][lane];
+            const uint32_t raw_z = w.r[(i.ra + 6) & 31][lane];
+            const uint32_t raw_w =
+                g_volume ? w.r[(i.ra + 7) & 31][lane] : 0u;
+            abi::TextureCubeCoord cube_coord{};
+            uint32_t cube_face = 0;
+            if (g_cube) {
+                if (!abi::texture_cube_map(raw_u, raw_v, raw_z,
+                                           &cube_coord)) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "cube direction is zero/NaN");
+                }
+                if (g_arrayed) {
+                    uint32_t cube_index = 0;
+                    const uint32_t bits = w.r[(i.ra + 7) & 31][lane];
+                    const uint32_t cube_count =
+                        g_layer_count / abi::TEXTURE_CUBE_FACES;
+                    if (!abi::texture_layer_from_f32(bits, cube_count,
+                                                     &cube_index)) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "cube array index outside range");
+                    }
+                    layer = cube_coord.face +
+                            cube_index * abi::TEXTURE_CUBE_FACES;
+                } else {
+                    layer = cube_coord.face;
+                }
+                cube_face = layer % abi::TEXTURE_CUBE_FACES;
+            } else if (g_arrayed) {
+                const uint32_t bits = w.r[(i.ra + 7) & 31][lane];
+                if (!abi::texture_layer_from_f32(bits, g_layer_count,
+                                                 &layer)) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TEX array layer coordinate outside range");
+                }
+            }
+            const float fu = as_float(raw_u);
+            const float fv = as_float(raw_v);
+            const float fw = as_float(raw_w);
+            if (!g_cube &&
+                ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && out01(fu)) ||
+                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER && out01(fv)) ||
+                 (g_volume && g_wrap_w == abi::TEXTURE_ADDRESS_BORDER &&
+                  out01(fw)))) {
+                if (g_integer) {
+                    for (int c = 0; c < 4; ++c) {
+                        const int32_t v =
+                            static_cast<int32_t>(border_int(c));
+                        out_words[c] = g_sint
+                                           ? static_cast<uint32_t>(v)
+                                           : static_cast<uint32_t>(
+                                                 border_int(c));
+                    }
+                } else {
+                    for (int c = 0; c < 4; ++c)
+                        out_words[c] = as_bits(border_val(c));
+                }
+                for (int c = 0; c < 4; ++c)
+                    w.r[(i.rd + c) & 31][lane] = out_words[c];
+                continue;
+            }
+            const uint32_t qu = g_cube ? cube_coord.s_q16
+                                       : q16c(fu, wrap_u);
+            const uint32_t qv = g_cube ? cube_coord.t_q16
+                                       : q16c(fv, wrap_v);
+            const uint32_t qw = g_volume ? q16c(fw, g_wrap_w) : 0u;
+            if (g_integer) {
+                const uint32_t mip = 0;
+                uint32_t u[4];
+                int32_t s[4];
+                if (!sample_level_int(mip, qu, qv, qw, layer, cube_face,
+                                      lane, u, s))
+                    return false;
+                for (int c = 0; c < 4; ++c)
+                    out_words[c] = g_sint ? static_cast<uint32_t>(s[c]) : u[c];
+                for (int c = 0; c < 4; ++c)
+                    w.r[(i.rd + c) & 31][lane] = out_words[c];
+                continue;
+            }
+            const int8_t bias_q44 = static_cast<int8_t>(
+                (flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
+            int64_t lq = 0;
+            if (grad_op) {
+                const uint64_t da = std::min<uint64_t>(
+                    static_cast<uint64_t>(
+                        deriv_mag_g(w.r[(i.ra + 2) & 31][lane])) *
+                        width,
+                    0xffffffffull);
+                const uint64_t db = std::min<uint64_t>(
+                    static_cast<uint64_t>(
+                        deriv_mag_g(w.r[(i.ra + 3) & 31][lane])) *
+                        height,
+                    0xffffffffull);
+                const uint64_t dc = std::min<uint64_t>(
+                    static_cast<uint64_t>(
+                        deriv_mag_g(w.r[(i.ra + 4) & 31][lane])) *
+                        width,
+                    0xffffffffull);
+                const uint64_t dd = std::min<uint64_t>(
+                    static_cast<uint64_t>(
+                        deriv_mag_g(w.r[(i.ra + 5) & 31][lane])) *
+                        height,
+                    0xffffffffull);
+                lq = lod_from_rho_g(
+                    std::max(std::max(da, db), std::max(dc, dd)));
+            } else if (op == aisa::tex::TXL) {
+                float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
+                if (!std::isfinite(lodf)) lodf = 0.0f;
+                lodf = std::min(std::max(lodf, 0.0f), 32.0f);
+                lq = static_cast<int64_t>(std::floor(lodf * 65536.0f));
+            }
+            lq += static_cast<int64_t>(bias_q44) * 4096;
+            if (grad_op) {
+                const int64_t lo =
+                    static_cast<int64_t>(std::min(g_min_lod, g_mips - 1))
+                    << 16;
+                const int64_t hi =
+                    static_cast<int64_t>(std::min(g_max_lod, g_mips - 1))
+                    << 16;
+                lq = std::min(std::max(lq, std::min(lo, hi)), hi);
+            } else {
+                lq = std::min<int64_t>(
+                    std::max<int64_t>(lq, 0), (g_mips - 1) << 16);
+            }
+            const bool trilinear =
+                (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 && filter == 1 &&
+                g_mips > 1;
+            std::array<float, 4> c{0, 0, 0, 0};
+            if (trilinear) {
+                const uint32_t a = static_cast<uint32_t>(lq >> 16);
+                uint32_t wgt = static_cast<uint32_t>(lq & 0xffff);
+                const uint32_t b = std::min(a + 1, g_mips - 1);
+                if (a == b) wgt = 0;
+                std::array<float, 4> ca{}, cb{};
+                if (!sample_level_f32(a, qu, qv, qw, layer, cube_face, lane,
+                                      ca) ||
+                    !sample_level_f32(b, qu, qv, qw, layer, cube_face, lane,
+                                      cb))
+                    return false;
+                for (int c2 = 0; c2 < 4; ++c2)
+                    c[c2] = static_cast<float>(
+                        ca[c2] * (65536.0 - wgt) / 65536.0 +
+                        cb[c2] * wgt / 65536.0);
+            } else {
+                const uint32_t mip = std::min<uint32_t>(
+                    static_cast<uint32_t>((lq + 0x8000) >> 16), g_mips - 1);
+                if (!sample_level_f32(mip, qu, qv, qw, layer, cube_face, lane,
+                                      c))
+                    return false;
+            }
+            for (int n = 0; n < 4; ++n)
+                w.r[(i.rd + n) & 31][lane] = as_bits(c[n]);
+        }
+        return true;
+    }
     if (ycbcr::texture_is_ycbcr_format(format)) {
         // Bounded core Vulkan 1.1 multi-planar Y'CbCr sampling with the
         // shared fixed-point conversion contract.  Validation is strict and

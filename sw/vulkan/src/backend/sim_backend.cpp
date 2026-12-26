@@ -49,6 +49,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "aurora/format_info.hpp"
 
 #if defined(AURORA_VK_SIM_BACKEND) && !AURORA_VK_SIM_BACKEND
 
@@ -927,6 +928,11 @@ bool SimBackendImpl::relocate_constant_addresses(
         } else if (format == abi::TEXTURE_FORMAT_R16_UNORM ||
                    format == abi::TEXTURE_FORMAT_D16_UNORM) {
             bpp = 2;
+        } else if ((format & abi::TEXTURE_FORMAT_VULKAN_MAGIC) != 0) {
+            const VkFormat vf = static_cast<VkFormat>(
+                format & abi::TEXTURE_FORMAT_VULKAN_MASK);
+            const uint32_t fbpp = aurora::fmt::bytes_per_texel(vf);
+            if (fbpp != 0) bpp = fbpp;
         }
         uint64_t layer_bytes = 0;
         for (uint32_t m = 0; m < mips; ++m) {

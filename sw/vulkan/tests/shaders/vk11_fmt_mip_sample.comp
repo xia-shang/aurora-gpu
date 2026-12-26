@@ -1,0 +1,9 @@
+// Vulkan 1.1 mandatory colour format explicit-Lod mip probe: samples mip 1
+// of a 4x4 (2-level) image at the centre of its (0,0) texel.
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 col; } outb;
+void main() {
+    outb.col = textureLod(uTex, vec2(0.25, 0.25), 1.0);
+}

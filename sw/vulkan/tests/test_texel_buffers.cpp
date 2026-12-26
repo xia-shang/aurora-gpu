@@ -521,22 +521,35 @@ bool test_format_queries_and_views(Ctx& ctx) {
     EXPECT(p.bufferFeatures == (kU | kS | kA | kV),
            "R32_SINT bufferFeatures = uniform+storage+atomic texel+vertex");
     p = fmt(VK_FORMAT_R8G8B8A8_UNORM);
-    EXPECT(p.bufferFeatures == kS,
-           "RGBA8_UNORM bufferFeatures = storage texel only");
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "RGBA8_UNORM bufferFeatures = uniform+storage texel+vertex");
     p = fmt(VK_FORMAT_R16G16B16A16_SFLOAT);
-    EXPECT(p.bufferFeatures == kS,
-           "RGBA16F bufferFeatures = storage texel only");
-    for (VkFormat f : {VK_FORMAT_R8G8B8A8_UINT, VK_FORMAT_R8G8B8A8_SINT,
-                       VK_FORMAT_R8_UINT, VK_FORMAT_R16G16_UINT,
-                       VK_FORMAT_D32_SFLOAT}) {
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "RGBA16F bufferFeatures = uniform+storage texel+vertex");
+    p = fmt(VK_FORMAT_R8G8B8A8_UINT);
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "RGBA8_UINT bufferFeatures = uniform+storage texel+vertex");
+    p = fmt(VK_FORMAT_R8G8B8A8_SINT);
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "RGBA8_SINT bufferFeatures = uniform+storage texel+vertex");
+    p = fmt(VK_FORMAT_R8_UINT);
+    EXPECT(p.bufferFeatures == (kU | kV),
+           "R8_UINT bufferFeatures = uniform texel+vertex");
+    p = fmt(VK_FORMAT_R16G16_UINT);
+    EXPECT(p.bufferFeatures == (kU | kV),
+           "RG16_UINT bufferFeatures = uniform texel+vertex");
+    for (VkFormat f : {VK_FORMAT_R16_UNORM, VK_FORMAT_R16_SNORM,
+                       VK_FORMAT_R8_SRGB, VK_FORMAT_D32_SFLOAT}) {
         p = fmt(f);
-        EXPECT(p.bufferFeatures == 0,
-               "format outside the bounded texel slice advertises no buffer "
-               "features");
+        const VkFormatFeatureFlags want =
+            (f == VK_FORMAT_R16_UNORM || f == VK_FORMAT_R16_SNORM) ? kV : 0;
+        EXPECT(p.bufferFeatures == want,
+               "vertex-only/non-texel format reports only its required "
+               "buffer features");
     }
     p = fmt(VK_FORMAT_R32G32B32A32_SFLOAT);
-    EXPECT(p.bufferFeatures == kV,
-           "RGBA32F advertises vertex-buffer support only");
+    EXPECT(p.bufferFeatures == (kU | kS | kV),
+           "RGBA32F bufferFeatures = uniform+storage texel+vertex");
     // FormatProperties2/3 mirror the same buffer feature bits.
     {
         VkFormatProperties2 p2{};
@@ -611,12 +624,12 @@ bool test_format_queries_and_views(Ctx& ctx) {
     expect_create(uni.buffer, VK_FORMAT_R32_UINT, 260, 4,
                   VK_ERROR_INITIALIZATION_FAILED,
                   "view offset past buffer end rejected");
-    expect_create(uni.buffer, VK_FORMAT_R32G32B32A32_SFLOAT, 0, 16,
+    expect_create(uni.buffer, VK_FORMAT_R16_UNORM, 0, 16,
                   VK_ERROR_FORMAT_NOT_SUPPORTED,
                   "unsupported texel view format rejected");
-    expect_create(uni.buffer, VK_FORMAT_R8G8B8A8_UNORM, 0, 16,
+    expect_create(uni.buffer, VK_FORMAT_R8_SRGB, 0, 4,
                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-                  "storage-only format on uniform-usage buffer rejected");
+                  "format without uniform texel support rejected");
     expect_create(plain.buffer, VK_FORMAT_R32_UINT, 0, 16,
                   VK_ERROR_FORMAT_NOT_SUPPORTED,
                   "buffer without texel usage rejected for view");

@@ -1,0 +1,42 @@
+// Vulkan 1.1 mandatory colour storage-image load/store probe.
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba8_snorm) uniform image2D imSnorm;
+layout(set = 0, binding = 1, rg32f) uniform image2D imRg32f;
+layout(set = 0, binding = 2, rg32ui) uniform uimage2D imRg32ui;
+layout(set = 0, binding = 3, rg32i) uniform iimage2D imRg32i;
+layout(set = 0, binding = 4, rgba32f) uniform image2D imRgba32f;
+layout(set = 0, binding = 5, rgba32ui) uniform uimage2D imRgba32ui;
+layout(set = 0, binding = 6, rgba32i) uniform iimage2D imRgba32i;
+layout(std430, set = 0, binding = 7) buffer Out {
+    vec4 f0;
+    vec4 f1;
+    vec4 f2;
+    uvec4 u3;
+    ivec4 i4;
+    uvec4 u5;
+    ivec4 i6;
+    vec4 oobf;
+    uvec4 oobu;
+} outb;
+void main() {
+    ivec2 p = ivec2(1, 2);
+    ivec2 oob = ivec2(100, 100);
+    outb.f0 = imageLoad(imSnorm, p);
+    outb.f1 = imageLoad(imRg32f, p);
+    outb.u3 = imageLoad(imRg32ui, p);
+    outb.i4 = imageLoad(imRg32i, p);
+    outb.f2 = imageLoad(imRgba32f, p);
+    outb.u5 = imageLoad(imRgba32ui, p);
+    outb.i6 = imageLoad(imRgba32i, p);
+    outb.oobf = imageLoad(imRg32f, oob);
+    outb.oobu = imageLoad(imRgba32ui, oob);
+    imageStore(imSnorm, p, vec4(0.5, -0.5, 0.25, 0.0));
+    imageStore(imRg32f, p, vec4(1.5, -2.25, 9.0, 9.0));
+    imageStore(imRg32ui, p, uvec4(11u, 22u, 33u, 44u));
+    imageStore(imRg32i, p, ivec4(-11, 22, -33, 44));
+    imageStore(imRgba32f, p, vec4(1.5, 2.5, 3.5, 4.5));
+    imageStore(imRgba32ui, p, uvec4(101u, 202u, 303u, 404u));
+    imageStore(imRgba32i, p, ivec4(-101, 202, -303, 404));
+    imageStore(imRg32f, oob, vec4(7.0, 8.0, 9.0, 9.0));
+}

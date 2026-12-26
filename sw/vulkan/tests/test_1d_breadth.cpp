@@ -695,31 +695,75 @@ bool test_query_create_layout(Ctx& ctx, std::vector<uint8_t>& dump) {
         if (good) std::printf("ok   %s rejected loudly\n", what);
         return good;
     };
-    ok = ok && query_bad("1D storage+SAMPLED usage",
-                         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_STORAGE_BIT |
-                             VK_IMAGE_USAGE_SAMPLED_BIT,
-                         0);
-    ok = ok && query_bad("1D storage+COLOR_ATTACHMENT usage",
-                         VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_STORAGE_BIT |
-                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-                         0);
+    {
+        VkImageFormatProperties ifp{};
+        const VkImageUsageFlags combined =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, combined, 0, &ifp) == VK_SUCCESS,
+               "1D storage+SAMPLED usage query accepted");
+        Image img{};
+        EXPECT(create_image_raw(ctx, VK_IMAGE_TYPE_1D,
+                                VK_FORMAT_R8G8B8A8_UNORM, 16, 1, 1, 1, 1,
+                                VK_SAMPLE_COUNT_1_BIT, 0, combined, &img) ==
+                   VK_SUCCESS,
+               "1D storage+SAMPLED usage create accepted");
+        destroy_image(ctx, &img);
+    }
+    {
+        VkImageFormatProperties ifp{};
+        const VkImageUsageFlags combined =
+            VK_IMAGE_USAGE_STORAGE_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, combined, 0, &ifp) == VK_SUCCESS,
+               "1D storage+COLOR_ATTACHMENT usage query accepted");
+    }
     ok = ok && query_bad("1D sRGB storage usage", VK_FORMAT_R8G8B8A8_SRGB,
                          VK_IMAGE_TYPE_1D, VK_IMAGE_USAGE_STORAGE_BIT, 0);
-    ok = ok && query_bad("1D R32_UINT sampled-only usage",
-                         VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_SAMPLED_BIT |
-                             VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                         0);
-    ok = ok && query_bad("1D R32_UINT transfer-only usage",
-                         VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                             VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                         0);
-    ok = ok && query_bad("1D RGBA32F storage usage",
-                         VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_1D,
-                         VK_IMAGE_USAGE_STORAGE_BIT, 0);
+    {
+        VkImageFormatProperties ifp{};
+        const VkImageUsageFlags sampled =
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS,
+               "1D R32_UINT sampled usage query accepted");
+    }
+    {
+        VkImageFormatProperties ifp{};
+        const VkImageUsageFlags xfer =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, xfer, 0, &ifp) == VK_SUCCESS,
+               "1D R32_UINT transfer-only usage query accepted");
+        Image img{};
+        EXPECT(create_image_raw(ctx, VK_IMAGE_TYPE_1D, VK_FORMAT_R32_UINT,
+                                16, 1, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, 0,
+                                xfer, &img) == VK_SUCCESS,
+               "1D R32_UINT transfer-only image accepted");
+        destroy_image(ctx, &img);
+    }
+    {
+        VkImageFormatProperties ifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   ctx.phys, VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_1D,
+                   VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                   &ifp) == VK_SUCCESS,
+               "1D RGBA32F storage usage query accepted");
+        Image img{};
+        EXPECT(create_image_raw(ctx, VK_IMAGE_TYPE_1D,
+                                VK_FORMAT_R32G32B32A32_SFLOAT, 16, 1, 1, 1,
+                                1, VK_SAMPLE_COUNT_1_BIT, 0,
+                                VK_IMAGE_USAGE_STORAGE_BIT, &img) ==
+                   VK_SUCCESS,
+               "1D RGBA32F storage image accepted");
+        destroy_image(ctx, &img);
+    }
     ok = ok && query_bad("1D R8G8_UNORM storage usage",
                          VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_1D,
                          VK_IMAGE_USAGE_STORAGE_BIT, 0);

@@ -1143,7 +1143,7 @@ void test_storage_image_r32() {
         aurora::CompileResult bad =
             aurora::compile_spirv(badfmt.data(), badfmt.size());
         CHECK(!bad.ok, "unsupported RGBA32UI storage image rejected");
-        CHECK(bad.error.find("format 30") != std::string::npos &&
+        CHECK(bad.error.find("format 16") != std::string::npos &&
                   bad.error.find("SINT/SFLOAT") != std::string::npos &&
                   bad.error.find("RGBA16F") != std::string::npos,
               "unsupported format diagnostic names the format and slice");
@@ -1598,7 +1598,7 @@ void test_texel_buffers() {
         if (!bad.empty()) {
             aurora::CompileResult br =
                 aurora::compile_spirv(bad.data(), bad.size());
-            CHECK(!br.ok, "RGBA8_UINT storage texel buffer rejected loudly");
+            CHECK(!br.ok, "RGBA16_SNORM storage texel buffer rejected loudly");
             CHECK(br.error.find("bounded texel formats") != std::string::npos,
                   "texel format rejection names the bounded slice");
         }
@@ -1631,10 +1631,10 @@ void test_texel_buffers() {
     }
     {
         std::vector<uint8_t> blob = read_file(u32_path);
-        if (!blob.empty() && patch_spirv_type_image_format(blob, 31)) {
+        if (!blob.empty() && patch_spirv_type_image_format(blob, 38)) {
             aurora::CompileResult br =
                 aurora::compile_spirv(blob.data(), blob.size());
-            CHECK(!br.ok, "RGBA16_UINT storage texel buffer rejected loudly");
+            CHECK(!br.ok, "R16_UINT storage texel buffer rejected loudly");
             CHECK(br.error.find("bounded texel formats") != std::string::npos,
                   "unsupported texel format diagnostic is explicit");
         } else {

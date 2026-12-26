@@ -70,7 +70,7 @@ MARKERS = (
     "3D BC6H unsupported compressed rejected loudly",
     "3D ASTC HDR SFLOAT format rejected loudly",
     "3D D24S8 depth format rejected loudly",
-    "3D RGB10A2 numeric format rejected loudly",
+    "3D non-sampled colour format rejected loudly",
     "3D cube-compatible flag rejected loudly",
     "3D 2D_ARRAY compatible flag rejected loudly",
     "3D extent depth 0 rejected loudly",

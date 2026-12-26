@@ -193,14 +193,32 @@ inline CopyTypeRule copy_image_type_rule(VkImageType src_type,
     r.ok = true;
     r.src_is_3d = src_type == VK_IMAGE_TYPE_3D;
     r.dst_is_3d = dst_type == VK_IMAGE_TYPE_3D;
-    if (src_type != VK_IMAGE_TYPE_2D && !r.src_is_3d) {
+    const bool src_is_1d = src_type == VK_IMAGE_TYPE_1D;
+    const bool dst_is_1d = dst_type == VK_IMAGE_TYPE_1D;
+    if (src_type != VK_IMAGE_TYPE_1D && src_type != VK_IMAGE_TYPE_2D &&
+        !r.src_is_3d) {
         r.ok = false;
         r.reason = "source image type is not supported for copy";
         return r;
     }
-    if (dst_type != VK_IMAGE_TYPE_2D && !r.dst_is_3d) {
+    if (dst_type != VK_IMAGE_TYPE_1D && dst_type != VK_IMAGE_TYPE_2D &&
+        !r.dst_is_3d) {
         r.ok = false;
         r.reason = "destination image type is not supported for copy";
+        return r;
+    }
+    if (src_is_1d || dst_is_1d) {
+        if (src_type != dst_type) {
+            r.ok = false;
+            r.reason = "1D image copies require matching source/destination "
+                       "image types";
+            return r;
+        }
+        if (src_layers != dst_layers) {
+            r.ok = false;
+            r.reason = "same-type copy requires matching layer counts";
+            return r;
+        }
         return r;
     }
     if (r.src_is_3d == r.dst_is_3d) {

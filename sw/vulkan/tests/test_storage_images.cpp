@@ -695,15 +695,16 @@ void check_storage_only_format(Ctx& ctx, VkFormat fmt, const char* name,
            (std::string(name) + " atomic feature claim matches slice")
                .c_str());
     EXPECT((fp.linearTilingFeatures &
-            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) == 0,
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0,
            (std::string(name) +
-            " does not advertise colour-attachment features")
+            " advertises mandatory colour-attachment features")
                .c_str());
-    EXPECT(((fp.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) !=
-            0) == sampled_path,
+    EXPECT((fp.linearTilingFeatures &
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
            (std::string(name) +
-            " sampled feature claim matches the implemented path")
+            " advertises mandatory sampled-image features")
                .c_str());
+    (void)sampled_path;
     VkImageFormatProperties ifp{};
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
@@ -719,8 +720,9 @@ void check_storage_only_format(Ctx& ctx, VkFormat fmt, const char* name,
         Image bad{};
         EXPECT(create_image(ctx, kS32W, kS32H, fmt,
                             VK_IMAGE_USAGE_SAMPLED_BIT | usage, 1,
-                            &bad) != VK_SUCCESS,
-               (std::string(name) + " with SAMPLED usage is rejected")
+                            &bad) == VK_SUCCESS,
+               (std::string(name) +
+                " combined SAMPLED+storage usage is accepted")
                    .c_str());
         destroy_image(ctx, &bad);
     }
@@ -741,23 +743,18 @@ void check_storage_only_format(Ctx& ctx, VkFormat fmt, const char* name,
         Image bad{};
         const VkResult r = create_image(ctx, kS32W, kS32H, fmt, usage, 2,
                                         &bad);
-        if (sampled_path)
-            EXPECT(r != VK_SUCCESS,
-                   (std::string(name) + " mipmapped storage image is rejected")
-                       .c_str());
-        else
-            EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED,
-                   (std::string(name) + " mipmapped storage image is rejected")
-                       .c_str());
+        EXPECT(r != VK_SUCCESS,
+               (std::string(name) + " mipmapped storage image is rejected")
+                   .c_str());
         destroy_image(ctx, &bad);
     }
     {
         Image bad{};
         EXPECT(create_image(ctx, kS32W, kS32H, fmt,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | usage, 1,
-                            &bad) != VK_SUCCESS,
+                            &bad) == VK_SUCCESS,
                (std::string(name) +
-                " colour-attachment usage is rejected")
+                " combined colour-attachment+storage usage is accepted")
                    .c_str());
         destroy_image(ctx, &bad);
     }
@@ -784,8 +781,11 @@ bool test_r32_storage_images(Ctx& ctx) {
            "R32_UINT advertises storage/atomic/transfer features");
     EXPECT((fp.linearTilingFeatures &
             (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
-             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) == 0,
-           "R32_UINT does not advertise sampled/colour-attachment features");
+             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) ==
+               (VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT),
+           "R32_UINT advertises mandatory sampled and colour-attachment "
+           "features");
     VkImageFormatProperties ifp{};
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, VK_FORMAT_R32_UINT, VK_IMAGE_TYPE_2D,
@@ -800,8 +800,8 @@ bool test_r32_storage_images(Ctx& ctx) {
         Image bad{};
         EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
                             VK_IMAGE_USAGE_SAMPLED_BIT | usage, 1,
-                            &bad) != VK_SUCCESS,
-               "R32_UINT with SAMPLED usage is rejected");
+                            &bad) == VK_SUCCESS,
+               "R32_UINT with SAMPLED usage accepted (mandatory format)");
         destroy_image(ctx, &bad);
     }
     {
@@ -817,7 +817,7 @@ bool test_r32_storage_images(Ctx& ctx) {
     {
         Image bad{};
         EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT, usage, 2,
-                            &bad) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+                            &bad) != VK_SUCCESS,
                "mipmapped R32_UINT storage image is rejected");
         destroy_image(ctx, &bad);
     }
@@ -825,8 +825,8 @@ bool test_r32_storage_images(Ctx& ctx) {
         Image bad{};
         EXPECT(create_image(ctx, kR32W, kR32H, VK_FORMAT_R32_UINT,
                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | usage, 1,
-                            &bad) != VK_SUCCESS,
-               "R32_UINT colour-attachment usage is rejected");
+                            &bad) == VK_SUCCESS,
+               "R32_UINT colour-attachment usage accepted (mandatory format)");
         destroy_image(ctx, &bad);
     }
     {
@@ -2253,13 +2253,13 @@ int main() {
         }
     }
 
-    // ---- negative: RGBA32F storage image is rejected --------------------
+    // ---- RGBA32F now supports the mandatory storage-image feature -------
     {
-        Image bad{};
+        Image r32f{};
         VkResult r = create_image(ctx, kW, kH, VK_FORMAT_R32G32B32A32_SFLOAT,
-                                  usage, 1, &bad);
-        EXPECT(r != VK_SUCCESS, "RGBA32F storage image is rejected");
-        destroy_image(ctx, &bad);
+                                  usage, 1, &r32f);
+        EXPECT(r == VK_SUCCESS, "RGBA32F storage image is accepted");
+        destroy_image(ctx, &r32f);
     }
     // ---- negative: mipmapped storage image is rejected ------------------
     {

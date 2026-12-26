@@ -1,0 +1,9 @@
+// Vulkan 1.1 mandatory storage texel buffer load/store probe (rgba16i).
+#version 450
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, rgba16i) uniform iimageBuffer im;
+layout(std430, set = 0, binding = 1) buffer Out { ivec4 val; } outb;
+void main() {
+    outb.val = imageLoad(im, 0);
+    imageStore(im, 1, ivec4(-1000, 2000, -3000, 4000));
+}

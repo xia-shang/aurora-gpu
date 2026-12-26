@@ -5438,14 +5438,23 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
     VkFormatProperties fp{};
     vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
     const VkFormatFeatureFlags want =
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+        VK_FORMAT_FEATURE_BLIT_DST_BIT |
         VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+        VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     EXPECT(fp.linearTilingFeatures == want &&
                fp.optimalTilingFeatures == want &&
-               fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
-           "RGBA32F format properties advertise colour attachment + transfer "
-           "plus vertex buffer support");
+               fp.bufferFeatures ==
+                   (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+                    VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+                    VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT),
+           "RGBA32F format properties advertise the mandatory colour/sampled/"
+           "blit/storage/transfer features plus vertex/uniform-storage-texel "
+           "buffer support");
     const VkImageUsageFlags all_attachment_usage =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -5466,9 +5475,11 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
            "RGBA32F colour attachment query reports 1x only");
     EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
-               VK_IMAGE_USAGE_STORAGE_BIT, 0, &ifp) ==
-               VK_ERROR_FORMAT_NOT_SUPPORTED,
-           "RGBA32F storage-only query remains rejected");
+               VK_IMAGE_USAGE_STORAGE_BIT, 0, &ifp) == VK_SUCCESS &&
+               ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+           "RGBA32F storage-only query is supported and bounded to one mip, "
+           "one layer, 1x");
 
     // Negative image creation: no MSAA and no mip ladder.
     {
@@ -5544,17 +5555,19 @@ bool test_rgba32f_attachment(GfxContext& ctx) {
         VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
     }
 
-    // Negative pipeline creation: RGBA32F is replace-only and 1x only.
+    // RGBA32F now supports the mandatory blend feature; MSAA remains 1x.
     {
-        VkPipeline bad = VK_NULL_HANDLE;
-        EXPECT(!create_graphics_pipeline(
-                   ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false,
-                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+        VkPipeline blend_pipe = VK_NULL_HANDLE;
+        EXPECT(create_graphics_pipeline(
+                   ctx, rp, &blend_pipe, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                   false, false, false, VK_FORMAT_R8G8B8A8_UNORM,
                    VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
                    VK_SAMPLE_COUNT_1_BIT, 1.0f, true) &&
-                   bad == VK_NULL_HANDLE,
-               "RGBA32F blend pipeline rejected loudly");
-        bad = VK_NULL_HANDLE;
+                   blend_pipe != VK_NULL_HANDLE,
+               "RGBA32F blend pipeline accepted");
+        if (blend_pipe)
+            vkDestroyPipeline(ctx.device, blend_pipe, nullptr);
+        VkPipeline bad = VK_NULL_HANDLE;
         EXPECT(!create_graphics_pipeline(
                    ctx, VK_NULL_HANDLE, &bad,
                    VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, true, true,
@@ -5727,14 +5740,22 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, fmt, &fp);
         const VkFormatFeatureFlags want =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         EXPECT(fp.linearTilingFeatures == want &&
                    fp.optimalTilingFeatures == want &&
-                   fp.bufferFeatures == VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
-               "RGBA32F properties advertise replace attachment + transfer "
-               "plus vertex buffer support");
+                   fp.bufferFeatures ==
+                       (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT),
+               "RGBA32F properties advertise the mandatory colour/sampled/"
+               "blit/storage/transfer and texel-buffer features");
         VkImageFormatProperties ifp{};
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    ctx.phys, fmt, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
@@ -5782,21 +5803,26 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
         expect_image_fail("RGBA32F mipmapped image rejected", [](VkImageCreateInfo& ii) {
             ii.mipLevels = 2;
         });
-        expect_image_fail("RGBA32F storage-only usage rejected", [](VkImageCreateInfo& ii) {
-            ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
-        });
-        expect_image_fail("RGBA32F sampled-only usage rejected", [](VkImageCreateInfo& ii) {
-            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
-        });
+        for (VkImageUsageFlags u :
+             {VkImageUsageFlags(VK_IMAGE_USAGE_STORAGE_BIT),
+              VkImageUsageFlags(VK_IMAGE_USAGE_SAMPLED_BIT)}) {
+            VkImageCreateInfo ii = base;
+            ii.usage = u;
+            VkImage okimg = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &okimg) ==
+                       VK_SUCCESS && okimg != VK_NULL_HANDLE,
+                   "RGBA32F mandatory storage/sampled usage accepted");
+            if (okimg) vkDestroyImage(ctx.device, okimg, nullptr);
+        }
         expect_image_fail("RGBA32F 3D image rejected", [](VkImageCreateInfo& ii) {
             ii.imageType = VK_IMAGE_TYPE_3D;
         });
         VkImageCreateInfo sib = base;
-        sib.format = VK_FORMAT_R32G32B32A32_SINT;
+        sib.format = VK_FORMAT_R8_SRGB;
         VkImage bad = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &sib, nullptr, &bad) != VK_SUCCESS &&
                    bad == VK_NULL_HANDLE,
-               "unsupported R32G32B32A32_SINT format rejected");
+               "unsupported colour format rejected");
     }
     {
         VkAttachmentDescription att{};
@@ -6030,16 +6056,17 @@ bool test_rgba32f_comprehensive(GfxContext& ctx, const char* outdir) {
     };
 
     {
+        VkPipeline blend_pipe = VK_NULL_HANDLE;
+        EXPECT(make_pipe(rp, false, fmt, VK_SAMPLE_COUNT_1_BIT,
+                         VK_COLOR_COMPONENT_R_BIT |
+                             VK_COLOR_COMPONENT_G_BIT |
+                             VK_COLOR_COMPONENT_B_BIT |
+                             VK_COLOR_COMPONENT_A_BIT,
+                         true, &blend_pipe, false) &&
+                   blend_pipe != VK_NULL_HANDLE,
+               "RGBA32F blend pipeline accepted (mandatory BLEND feature)");
+        if (blend_pipe) vkDestroyPipeline(ctx.device, blend_pipe, nullptr);
         VkPipeline bad = VK_NULL_HANDLE;
-        EXPECT(!make_pipe(rp, false, fmt, VK_SAMPLE_COUNT_1_BIT,
-                          VK_COLOR_COMPONENT_R_BIT |
-                              VK_COLOR_COMPONENT_G_BIT |
-                              VK_COLOR_COMPONENT_B_BIT |
-                              VK_COLOR_COMPONENT_A_BIT,
-                          true, &bad, true) &&
-                   bad == VK_NULL_HANDLE,
-               "RGBA32F blend pipeline rejected loudly");
-        bad = VK_NULL_HANDLE;
         EXPECT(!make_pipe(VK_NULL_HANDLE, true, fmt,
                           VK_SAMPLE_COUNT_4_BIT,
                           VK_COLOR_COMPONENT_R_BIT, false, &bad, true) &&
@@ -6283,7 +6310,7 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_R32G32_SFLOAT;
+        ii.format = VK_FORMAT_R8_SRGB;
         ii.extent = {8, 8, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -8500,8 +8527,14 @@ bool test_rop_v2(GfxContext& ctx, const char* outdir) {
         ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
         VkImage bad_img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
+                   VK_SUCCESS,
+               "A2B10G10R10_UNORM sampled image accepted (mandatory format)");
+        if (bad_img) vkDestroyImage(ctx.device, bad_img, nullptr);
+        bad_img = VK_NULL_HANDLE;
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "numeric colour formats are render targets only");
+               "A2B10G10R10_UNORM storage usage rejected loudly");
         if (bad_img) vkDestroyImage(ctx.device, bad_img, nullptr);
         ii.format = VK_FORMAT_D24_UNORM_S8_UINT;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
@@ -8927,22 +8960,32 @@ bool test_state_breadth(GfxContext& ctx) {
                                             VK_FORMAT_R32G32B32A32_SFLOAT,
                                             &rgba32f);
         const VkFormatFeatureFlags rgba32f_want =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
         EXPECT(rgba32f.linearTilingFeatures == rgba32f_want &&
                    rgba32f.optimalTilingFeatures == rgba32f_want &&
                    rgba32f.bufferFeatures ==
-                       VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT,
-               "RGBA32F format query reports colour-attachment/transfer and "
-               "vertex-buffer support");
+                       (VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT |
+                        VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT),
+               "RGBA32F format query reports the mandatory colour/sampled/"
+               "blit/storage/transfer and texel-buffer features");
         VkImageFormatProperties ifp{};
         EXPECT(vkGetPhysicalDeviceImageFormatProperties(
                    ctx.phys, VK_FORMAT_R8G8B8A8_SINT, VK_IMAGE_TYPE_2D,
                    VK_IMAGE_TILING_LINEAR,
                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
-                   &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "storage+sampled RGBA8_SINT combination rejected loudly");
+                   &ifp) == VK_SUCCESS &&
+                   ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1 &&
+                   ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
+               "storage+sampled RGBA8_SINT combination is supported and "
+               "bounded to one mip/layer/1x");
     }
     // ---- unsupported extension loud rejection matrix ---------------------
     {

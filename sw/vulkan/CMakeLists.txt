@@ -97,8 +97,8 @@ message(STATUS "Vulkan loader: ${VULKAN_LOADER_LIBRARY}")
 add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
 
 # ----- core libraries -------------------------------------------------------
-add_library(aurora_aisa STATIC src/aisa.cpp)
-target_include_directories(aurora_aisa PUBLIC include)
+add_library(aurora_aisa STATIC src/aisa.cpp src/format_info.cpp)
+target_include_directories(aurora_aisa PUBLIC include "${VULKAN_INCLUDE_DIR}")
 
 # ----- LLVM shader compiler (the only compiler) ----------------------------
 # The pipeline shells out to an LLVM 18 `opt` binary; no LLVM library is
@@ -124,6 +124,7 @@ add_library(aurora_compiler_llvm STATIC
   llvm/pointer_values.cpp
   llvm/spirv_to_llvm.cpp
   llvm/storage16.cpp
+  llvm/uniform_texel_decode.cpp
   llvm/llvm_ir_to_aisa.cpp
   llvm/llvm_toolchain.cpp)
 target_link_libraries(aurora_compiler_llvm PUBLIC aurora_aisa)
@@ -832,6 +833,49 @@ foreach(shader array_fetch array_fetch_i array_bad_storage
     VERBATIM)
   add_custom_target(shader_${shader} ALL
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+# Vulkan 1.1 mandatory colour format probes.
+foreach(shader vk11_fmt_linear_sample vk11_fmt_fetch_u vk11_fmt_fetch_i
+               vk11_fmt_storage vk11_fmt_ubuf_f vk11_fmt_ubuf_u
+               vk11_fmt_ubuf_i vk11_fmt_mip_sample
+               vk11_stex_rgba8 vk11_stex_rgba8_snorm vk11_stex_rgba8ui vk11_stex_rgba8i vk11_stex_rgba16ui vk11_stex_rgba16i vk11_stex_rg32ui vk11_stex_rg32i vk11_stex_rg32f vk11_stex_rgba32ui vk11_stex_rgba32i vk11_stex_rgba32f)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+foreach(spec "vk11_fmt_vfetch_f.vert:vk11_fmt_vfetch_f_vert:vertex"
+             "vk11_fmt_vfetch_f.frag:vk11_fmt_vfetch_f_frag:fragment"
+             "vk11_fmt_vfetch_u.vert:vk11_fmt_vfetch_u_vert:vertex"
+             "vk11_fmt_vfetch_u.frag:vk11_fmt_vfetch_u_frag:fragment"
+             "vk11_fmt_vfetch_i.vert:vk11_fmt_vfetch_i_vert:vertex"
+             "vk11_fmt_vfetch_i.frag:vk11_fmt_vfetch_i_frag:fragment"
+             "vk11_fmt_half.frag:vk11_fmt_half_frag:fragment"
+             "vk11_fmt_cover.vert:vk11_fmt_cover_vert:vertex"
+             "vk11_fmt_int_u.frag:vk11_fmt_int_u_frag:fragment"
+             "vk11_fmt_int_i.frag:vk11_fmt_int_i_frag:fragment"
+             "vk11_fmt_blend.frag:vk11_fmt_blend_frag:fragment")
+  string(REPLACE ":" ";" parts "${spec}")
+  list(GET parts 0 name)
+  list(GET parts 1 target)
+  list(GET parts 2 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${name}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+            -o "${DEMO_SPV_DIR}/${name}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${name}"
+    COMMENT "glslangValidator ${name} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_${target} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
 endforeach()
 
 # Vulkan 1.1 image format list / mutable views / relaxed block layout probes.
@@ -2439,6 +2483,25 @@ target_include_directories(test_depth_formats PRIVATE
   "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_depth_formats PRIVATE vulkan_aurora)
 add_test(NAME depth_formats_host COMMAND test_depth_formats)
+add_executable(test_vk11_formats_color tests/test_vk11_formats_color.cpp)
+target_include_directories(test_vk11_formats_color PRIVATE
+  "${VULKAN_INCLUDE_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_link_libraries(test_vk11_formats_color PRIVATE vulkan_aurora)
+target_compile_definitions(test_vk11_formats_color PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_vk11_formats_color
+  shader_format_list_sample shader_format_list_draw_vert
+  shader_format_list_draw_frag shader_vk11_fmt_linear_sample
+  shader_vk11_fmt_fetch_u shader_vk11_fmt_fetch_i shader_vk11_fmt_storage
+  shader_vk11_fmt_ubuf_f shader_vk11_fmt_ubuf_u shader_vk11_fmt_ubuf_i
+  shader_vk11_fmt_mip_sample
+  shader_vk11_stex_rgba8 shader_vk11_stex_rgba8_snorm shader_vk11_stex_rgba8ui shader_vk11_stex_rgba8i shader_vk11_stex_rgba16ui shader_vk11_stex_rgba16i shader_vk11_stex_rg32ui shader_vk11_stex_rg32i shader_vk11_stex_rg32f shader_vk11_stex_rgba32ui shader_vk11_stex_rgba32i shader_vk11_stex_rgba32f
+  shader_vk11_fmt_vfetch_f_vert shader_vk11_fmt_vfetch_f_frag
+  shader_vk11_fmt_vfetch_u_vert shader_vk11_fmt_vfetch_u_frag
+  shader_vk11_fmt_vfetch_i_vert shader_vk11_fmt_vfetch_i_frag
+  shader_vk11_fmt_half_frag shader_vk11_fmt_cover_vert
+  shader_vk11_fmt_int_u_frag shader_vk11_fmt_int_i_frag
+  shader_vk11_fmt_blend_frag)
 
 add_executable(test_sample_shading tests/test_sample_shading.cpp)
 target_include_directories(test_sample_shading PRIVATE

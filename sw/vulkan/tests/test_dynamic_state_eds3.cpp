@@ -1933,7 +1933,7 @@ bool test_functional(Ctx& ctx) {
         destroy_target(ctx, &t);
     }
     if (!rtl_subset()) {
-        // ---- RGBA32F dynamic blend rejected by format constraint ----------
+        // ---- RGBA32F dynamic blending is mandatory on the host path --------
         Target ft;
         if (create_target(ctx, Mode::DynamicRendering,
                           VK_FORMAT_R32G32B32A32_SFLOAT, 1, false, &ft)) {
@@ -1945,12 +1945,33 @@ bool test_functional(Ctx& ctx) {
                         VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT};
             VkPipeline p = VK_NULL_HANDLE;
             if (create_pipe(ctx, spec, VK_NULL_HANDLE, &p) == VK_SUCCESS) {
+                auto blend_add = [](Ctx& c, Buffer&) {
+                    VkBool32 en = VK_TRUE;
+                    vkCmdSetColorBlendEnableEXT(c.cb, 0, 1, &en);
+                    VkColorBlendEquationEXT eq{};
+                    eq.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                    eq.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                    eq.colorBlendOp = VK_BLEND_OP_ADD;
+                    eq.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    eq.alphaBlendOp = VK_BLEND_OP_ADD;
+                    vkCmdSetColorBlendEquationEXT(c.cb, 0, 1, &eq);
+                };
                 std::vector<uint8_t> img;
                 draw_and_read(ctx, ft, Mode::DynamicRendering, p, vb,
-                              zero_clear, set_blend_add, &img);
-                EXPECT(img == std::vector<uint8_t>(kFloatImageBytes, 0),
-                       "RGBA32F dynamic blendEnable rejected regardless of "
-                       "state");
+                              zero_clear, blend_add, &img);
+                bool blend_ok = img.size() == kFloatImageBytes;
+                for (size_t i = 0; blend_ok && i < img.size(); i += 16) {
+                    float px[4];
+                    std::memcpy(px, img.data() + i, 16);
+                    if (std::fabs(px[0]) > 1e-6f ||
+                        std::fabs(px[1]) > 1e-6f ||
+                        std::fabs(px[2] - 1.0f) > 1e-6f ||
+                        std::fabs(px[3] - 1.0f) > 1e-6f)
+                        blend_ok = false;
+                }
+                EXPECT(blend_ok,
+                       "RGBA32F dynamic blendEnable applies ONE/ONE ADD");
                 vkDestroyPipeline(ctx.device, p, nullptr);
             }
             destroy_buffer(ctx, &vb);

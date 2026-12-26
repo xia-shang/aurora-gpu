@@ -1,11 +1,11 @@
-// Batch-14 negative format matrix case: RGBA32UI storage images remain
-// outside the bounded storage-image format matrix and must reject loudly.
+// Negative storage-image format matrix case: RGBA16_SNORM storage images are
+// outside the supported storage-image format set and must reject loudly.
 #version 450
 
 layout(local_size_x = 32) in;
 
-layout(rgba32ui, set = 0, binding = 0) uniform uimage2D unsupportedImage;
+layout(rgba16_snorm, set = 0, binding = 0) uniform image2D unsupportedImage;
 
 void main() {
-    imageStore(unsupportedImage, ivec2(0, 0), uvec4(1u, 2u, 3u, 4u));
+    imageStore(unsupportedImage, ivec2(0, 0), vec4(0.5, -0.5, 0.25, 1.0));
 }
