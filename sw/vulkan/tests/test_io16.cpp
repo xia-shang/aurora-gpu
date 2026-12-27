@@ -301,10 +301,12 @@ struct Vertex16 {
     float attr[4];
 };
 
-VkResult create_pipeline(VkDevice device, VkRenderPass rp,
-                         const std::string& vert, const std::string& frag,
-                         VkPipelineLayout* layout_out,
-                         VkPipeline* pipeline_out) {
+VkResult create_pipeline_vis(
+    VkDevice device, VkRenderPass rp, const std::string& vert,
+    const std::string& frag,
+    const VkPipelineVertexInputStateCreateInfo& vis,
+    uint32_t color_attachment_count, VkPipelineLayout* layout_out,
+    VkPipeline* pipeline_out) {
     *layout_out = VK_NULL_HANDLE;
     *pipeline_out = VK_NULL_HANDLE;
     VkShaderModule vs = make_module(device, vert);
@@ -333,17 +335,6 @@ VkResult create_pipeline(VkDevice device, VkRenderPass rp,
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     stages[1].module = fs;
     stages[1].pName = "main";
-    VkVertexInputBindingDescription binding{
-        0, sizeof(Vertex16), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attrs[2]{};
-    attrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
-    attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16};
-    VkPipelineVertexInputStateCreateInfo vis{};
-    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
-    vis.vertexBindingDescriptionCount = 1;
-    vis.pVertexBindingDescriptions = &binding;
-    vis.vertexAttributeDescriptionCount = 2;
-    vis.pVertexAttributeDescriptions = attrs;
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -369,10 +360,12 @@ VkResult create_pipeline(VkDevice device, VkRenderPass rp,
     cba.blendEnable = VK_FALSE;
     cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
                          VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    std::vector<VkPipelineColorBlendAttachmentState> cbas(
+        color_attachment_count ? color_attachment_count : 1, cba);
     VkPipelineColorBlendStateCreateInfo cbs{};
     cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
-    cbs.attachmentCount = 1;
-    cbs.pAttachments = &cba;
+    cbs.attachmentCount = static_cast<uint32_t>(cbas.size());
+    cbs.pAttachments = cbas.data();
     VkGraphicsPipelineCreateInfo ci{};
     ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     ci.stageCount = 2;
@@ -390,6 +383,25 @@ VkResult create_pipeline(VkDevice device, VkRenderPass rp,
     vkDestroyShaderModule(device, vs, nullptr);
     vkDestroyShaderModule(device, fs, nullptr);
     return r;
+}
+
+VkResult create_pipeline(VkDevice device, VkRenderPass rp,
+                         const std::string& vert, const std::string& frag,
+                         VkPipelineLayout* layout_out,
+                         VkPipeline* pipeline_out) {
+    VkVertexInputBindingDescription binding{
+        0, sizeof(Vertex16), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    return create_pipeline_vis(device, rp, vert, frag, vis, 1, layout_out,
+                               pipeline_out);
 }
 
 struct Pass {
@@ -417,13 +429,21 @@ struct Pass {
     }
 };
 
-bool setup_pass(VkDevice device, const std::string& vert,
-                const std::string& frag, const Vertex16* verts, size_t bytes,
-                Pass* o) {
+bool setup_pass_custom(VkDevice device, const std::string& vert,
+                       const std::string& frag, const void* verts,
+                       size_t bytes, VkVertexInputBindingDescription binding,
+                       const std::vector<VkVertexInputAttributeDescription>& attrs,
+                       Pass* o) {
     o->rp = create_render_pass(device);
     if (!o->rp) return false;
-    if (create_pipeline(device, o->rp, vert, frag, &o->layout, &o->pipeline) !=
-        VK_SUCCESS)
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = static_cast<uint32_t>(attrs.size());
+    vis.pVertexAttributeDescriptions = attrs.data();
+    if (create_pipeline_vis(device, o->rp, vert, frag, vis, 1, &o->layout,
+                            &o->pipeline) != VK_SUCCESS)
         return false;
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -481,6 +501,18 @@ bool setup_pass(VkDevice device, const std::string& vert,
     std::memcpy(mapped, verts, bytes);
     vkUnmapMemory(device, o->vb_mem);
     return true;
+}
+
+bool setup_pass(VkDevice device, const std::string& vert,
+                const std::string& frag, const Vertex16* verts, size_t bytes,
+                Pass* o) {
+    VkVertexInputBindingDescription binding{
+        0, sizeof(Vertex16), VK_VERTEX_INPUT_RATE_VERTEX};
+    std::vector<VkVertexInputAttributeDescription> attrs(2);
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16};
+    return setup_pass_custom(device, vert, frag, verts, bytes, binding, attrs,
+                             o);
 }
 
 bool submit_and_read(GfxContext& ctx, const Pass& o, uint32_t mode,
@@ -782,6 +814,386 @@ bool test_smooth(GfxContext& ctx) {
     return ok && tie_ok;
 }
 
+
+struct Vertex16In {
+    float pos[4];
+    uint8_t attr[32];
+};
+static_assert(sizeof(Vertex16In) == 48, "Vertex16In layout");
+
+void put_u16le(uint8_t* p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+bool test_vertex_input16(GfxContext& ctx) {
+    Vertex16In vin[3] = {};
+    const float pos[3][4] = {
+        {-1.0f, -1.0f, 0.5f, 1.0f},
+        {1.0f, -1.0f, 0.5f, 1.0f},
+        {-1.0f, 1.0f, 0.5f, 1.0f},
+    };
+    Vertex16 model_v[3] = {};
+    for (int i = 0; i < 3; ++i) {
+        for (int c = 0; c < 4; ++c) {
+            vin[i].pos[c] = pos[i][c];
+            model_v[i].pos[c] = pos[i][c];
+        }
+        // f16vec4(1.0, 0.5, -0.0, 0.75)
+        put_u16le(vin[i].attr + 0, 0x3C00u);
+        put_u16le(vin[i].attr + 2, 0x3800u);
+        put_u16le(vin[i].attr + 4, 0x8000u);
+        put_u16le(vin[i].attr + 6, 0x3A00u);
+        // i16vec4(-6, -3, -2, 1234)
+        put_u16le(vin[i].attr + 8, 0xFFFAu);
+        put_u16le(vin[i].attr + 10, 0xFFFDu);
+        put_u16le(vin[i].attr + 12, 0xFFFEu);
+        put_u16le(vin[i].attr + 14, 1234u);
+        // u16vec4(2500, 65535, 0, 32768)
+        put_u16le(vin[i].attr + 16, 2500u);
+        put_u16le(vin[i].attr + 18, 65535u);
+        put_u16le(vin[i].attr + 20, 0u);
+        put_u16le(vin[i].attr + 22, 32768u);
+        // scalars: f16 1.0, i16 -1234, u16 65532
+        put_u16le(vin[i].attr + 24, 0x3C00u);
+        put_u16le(vin[i].attr + 26, static_cast<uint16_t>(-1234));
+        put_u16le(vin[i].attr + 28, 65532u);
+    }
+    VkVertexInputBindingDescription binding{
+        0, sizeof(Vertex16In), VK_VERTEX_INPUT_RATE_VERTEX};
+    std::vector<VkVertexInputAttributeDescription> attrs = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+        {2, 0, VK_FORMAT_R16G16B16A16_SFLOAT, 16},
+        {3, 0, VK_FORMAT_R16G16B16A16_SINT, 24},
+        {4, 0, VK_FORMAT_R16G16B16A16_UINT, 32},
+        {5, 0, VK_FORMAT_R16_SFLOAT, 40},
+        {6, 0, VK_FORMAT_R16_SINT, 42},
+        {7, 0, VK_FORMAT_R16_UINT, 44},
+    };
+    Pass o;
+    if (!setup_pass_custom(ctx.device, "io16_vin_flat.vert.spv",
+                           "io16_vin_flat.frag.spv", vin, sizeof(vin),
+                           binding, attrs, &o)) {
+        o.destroy(ctx.device);
+        EXPECT(false, "vertex input16 setup/pipeline");
+        return false;
+    }
+    const TriModel model = make_model(model_v);
+    const std::vector<uint8_t> want = expected_flat(model);
+    bool ok = true;
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        std::vector<uint8_t> got;
+        const std::string tag = "vin_mode" + std::to_string(mode);
+        if (!submit_and_read(ctx, o, mode, &got) || got != want) {
+            size_t first = 0;
+            while (first < got.size() && first < want.size() &&
+                   got[first] == want[first])
+                ++first;
+            std::fprintf(stderr,
+                         "FAIL: %s mismatch at byte %zu: got 0x%02x want "
+                         "0x%02x\n",
+                         tag.c_str(), first,
+                         first < got.size() ? got[first] : 0,
+                         first < want.size() ? want[first] : 0);
+            ++g_failures;
+            ok = false;
+        } else {
+            std::printf("io16: %s PASS\n", tag.c_str());
+        }
+        write_dump(tag + ".bin", got);
+    }
+    o.destroy(ctx.device);
+    return ok;
+}
+
+VkRenderPass create_render_pass_3(VkDevice device, VkFormat f1, VkFormat f2) {
+    VkAttachmentDescription att[3]{};
+    const VkFormat formats[3] = {VK_FORMAT_R8G8B8A8_UNORM, f1, f2};
+    for (int i = 0; i < 3; ++i) {
+        att[i].format = formats[i];
+        att[i].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[i].finalLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+    VkAttachmentReference refs[3]{};
+    for (int i = 0; i < 3; ++i)
+        refs[i] = {static_cast<uint32_t>(i),
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 3;
+    sub.pColorAttachments = refs;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 3;
+    rpi.pAttachments = att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (vkCreateRenderPass(device, &rpi, nullptr, &rp) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return rp;
+}
+
+bool test_fragment_output16(GfxContext& ctx) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    const std::string dev_name = props.deviceName ? props.deviceName : "";
+    if (dev_name.find("SimBackend") != std::string::npos ||
+        dev_name.find("RTL") != std::string::npos) {
+        std::printf("io16: fragment_output16 SKIP (R16 colour attachments "
+                    "are not supported by the RTL ROP)\n");
+        return true;
+    }
+    struct FCase {
+        const char* frag;
+        VkFormat vec_fmt;
+        VkFormat scalar_fmt;
+        uint8_t vec_pixel[4];
+        uint8_t scalar_pixel[2];
+    };
+    const FCase cases[] = {
+        {"io16_fout_float.frag.spv", VK_FORMAT_R16G16_SFLOAT,
+         VK_FORMAT_R16_SFLOAT, {0x00, 0x3E, 0x00, 0xB4}, {0x00, 0xB8}},
+        {"io16_fout_sint.frag.spv", VK_FORMAT_R16G16_SINT,
+         VK_FORMAT_R16_SINT, {0xFE, 0xFF, 0xD2, 0x04}, {0x2E, 0xFB}},
+        {"io16_fout_uint.frag.spv", VK_FORMAT_R16G16_UINT,
+         VK_FORMAT_R16_UINT, {0x60, 0xEA, 0x02, 0x00}, {0xFC, 0xFF}},
+    };
+    // Two full-screen triangles.
+    const float verts[6][4] = {
+        {-1.0f, -1.0f, 0.5f, 1.0f}, {1.0f, -1.0f, 0.5f, 1.0f},
+        {-1.0f, 1.0f, 0.5f, 1.0f},  {-1.0f, 1.0f, 0.5f, 1.0f},
+        {1.0f, -1.0f, 0.5f, 1.0f},  {1.0f, 1.0f, 0.5f, 1.0f},
+    };
+    const VkVertexInputBindingDescription binding{
+        0, 16, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attr{
+        0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    bool ok = true;
+    for (const FCase& fc : cases) {
+        const VkFormat fmts[3] = {VK_FORMAT_R8G8B8A8_UNORM, fc.vec_fmt,
+                                  fc.scalar_fmt};
+        const uint32_t bpps[3] = {4, 4, 2};
+        VkRenderPass rp = create_render_pass_3(ctx.device, fc.vec_fmt,
+                                               fc.scalar_fmt);
+        if (!rp) {
+            EXPECT(false, "fragment_output16 render pass");
+            ok = false;
+            continue;
+        }
+        // create_pipeline_vis builds the pipeline object and shader modules
+        // internally; pass the minimal one-attribute vertex input state.
+        VkVertexInputBindingDescription b = binding;
+        VkVertexInputAttributeDescription a = attr;
+        VkPipelineVertexInputStateCreateInfo vis{};
+        vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vis.vertexBindingDescriptionCount = 1;
+        vis.pVertexBindingDescriptions = &b;
+        vis.vertexAttributeDescriptionCount = 1;
+        vis.pVertexAttributeDescriptions = &a;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        VkResult r = create_pipeline_vis(ctx.device, rp,
+                                         "io16_fout_min.vert.spv", fc.frag,
+                                         vis, 3, &layout, &pipeline);
+        if (r != VK_SUCCESS || !pipeline) {
+            EXPECT(false, ("fragment_output16 pipeline " +
+                           std::string(fc.frag)).c_str());
+            if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+            vkDestroyRenderPass(ctx.device, rp, nullptr);
+            ok = false;
+            continue;
+        }
+        VkImage images[3]{};
+        VkDeviceMemory mems[3]{};
+        VkImageView views[3]{};
+        bool images_ok = true;
+        for (int i = 0; i < 3; ++i) {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = fmts[i];
+            ii.extent = {kW, kH, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, &images[i]) !=
+                VK_SUCCESS) {
+                images_ok = false;
+                break;
+            }
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, images[i], &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, &mems[i]) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, images[i], mems[i], 0) !=
+                    VK_SUCCESS) {
+                images_ok = false;
+                break;
+            }
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = images[i];
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = fmts[i];
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImageView(ctx.device, &vi, nullptr, &views[i]) !=
+                VK_SUCCESS) {
+                images_ok = false;
+                break;
+            }
+        }
+        EXPECT(images_ok, "fragment_output16 images");
+        if (!images_ok) {
+            for (int i = 0; i < 3; ++i) {
+                if (views[i]) vkDestroyImageView(ctx.device, views[i], nullptr);
+                if (images[i]) vkDestroyImage(ctx.device, images[i], nullptr);
+                if (mems[i]) vkFreeMemory(ctx.device, mems[i], nullptr);
+            }
+            vkDestroyPipeline(ctx.device, pipeline, nullptr);
+            vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+            vkDestroyRenderPass(ctx.device, rp, nullptr);
+            ok = false;
+            continue;
+        }
+        VkFramebufferCreateInfo fbi{};
+        fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+        fbi.renderPass = rp;
+        fbi.attachmentCount = 3;
+        fbi.pAttachments = views;
+        fbi.width = kW;
+        fbi.height = kH;
+        fbi.layers = 1;
+        VkFramebuffer fb = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb));
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = sizeof(verts);
+        bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer vb = VK_NULL_HANDLE;
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(ctx.device, &bi, nullptr, &vb));
+        VkMemoryRequirements vreq{};
+        vkGetBufferMemoryRequirements(ctx.device, vb, &vreq);
+        VkMemoryAllocateInfo vmai{};
+        vmai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        vmai.allocationSize = vreq.size;
+        vmai.memoryTypeIndex = 0;
+        VK_CHECK(vkAllocateMemory(ctx.device, &vmai, nullptr, &vb_mem));
+        VK_CHECK(vkBindBufferMemory(ctx.device, vb, vb_mem, 0));
+        void* vmap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vmap));
+        std::memcpy(vmap, verts, sizeof(verts));
+        vkUnmapMemory(ctx.device, vb_mem);
+
+        VkCommandBufferBeginInfo cbi{};
+        cbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &cbi));
+        VkClearValue clear[3]{};
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 3;
+        rbi.pClearValues = clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VkResult sr = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+        if (sr == VK_SUCCESS) sr = vkQueueWaitIdle(ctx.queue);
+        EXPECT(sr == VK_SUCCESS, "fragment_output16 submit");
+        bool case_ok = sr == VK_SUCCESS;
+        for (int t = 0; t < 3; ++t) {
+            void* mapped = nullptr;
+            VkResult mr = vkMapMemory(ctx.device, mems[t], 0, VK_WHOLE_SIZE,
+                                      0, &mapped);
+            if (mr != VK_SUCCESS || !mapped) {
+                EXPECT(false, "fragment_output16 map");
+                case_ok = false;
+                continue;
+            }
+            const size_t pixel_bytes = bpps[t];
+            const size_t bytes = static_cast<size_t>(kW) * kH * pixel_bytes;
+            std::vector<uint8_t> got(bytes);
+            std::memcpy(got.data(), mapped, bytes);
+            vkUnmapMemory(ctx.device, mems[t]);
+            std::vector<uint8_t> want(bytes, 0);
+            if (t == 1) {
+                for (uint32_t p = 0; p < kW * kH; ++p)
+                    std::memcpy(want.data() + p * 4, fc.vec_pixel, 4);
+            } else if (t == 2) {
+                for (uint32_t p = 0; p < kW * kH; ++p)
+                    std::memcpy(want.data() + p * 2, fc.scalar_pixel, 2);
+            } else {
+                uint8_t c[4] = {255, 0, 255, 255};
+                const std::string frag_name = fc.frag;
+                if (frag_name.find("sint") != std::string::npos) {
+                    c[0] = 255; c[1] = 255; c[2] = 0; c[3] = 255;
+                } else if (frag_name.find("uint") != std::string::npos) {
+                    c[0] = 0; c[1] = 255; c[2] = 255; c[3] = 255;
+                }
+                for (uint32_t p = 0; p < kW * kH; ++p)
+                    std::memcpy(want.data() + p * 4, c, 4);
+            }
+            if (got != want) {
+                size_t first = 0;
+                while (first < got.size() && first < want.size() &&
+                       got[first] == want[first])
+                    ++first;
+                std::fprintf(stderr,
+                             "FAIL: fragment_output16 %s attachment %d "
+                             "mismatch at byte %zu: got 0x%02x want 0x%02x\n",
+                             fc.frag, t, first,
+                             first < got.size() ? got[first] : 0,
+                             first < want.size() ? want[first] : 0);
+                ++g_failures;
+                case_ok = false;
+            }
+        }
+        if (case_ok) {
+            std::printf("io16: fragment_output16 %s PASS\n", fc.frag);
+            ok = true;
+        } else {
+            ok = false;
+        }
+        vkDestroyBuffer(ctx.device, vb, nullptr);
+        vkFreeMemory(ctx.device, vb_mem, nullptr);
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        for (int i = 0; i < 3; ++i) {
+            vkDestroyImageView(ctx.device, views[i], nullptr);
+            vkDestroyImage(ctx.device, images[i], nullptr);
+            vkFreeMemory(ctx.device, mems[i], nullptr);
+        }
+        vkDestroyPipeline(ctx.device, pipeline, nullptr);
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyRenderPass(ctx.device, rp, nullptr);
+    }
+    return ok;
+}
+
 bool test_pipeline_negatives(GfxContext& ctx) {
     VkRenderPass rp = create_render_pass(ctx.device);
     if (!rp) return false;
@@ -792,9 +1204,9 @@ bool test_pipeline_negatives(GfxContext& ctx) {
     };
     const Neg cases[] = {
         {"io16_bad_vertex_in.vert.spv", "io16_flat.frag.spv",
-         "16-bit vertex input rejected"},
+         "16-bit matrix vertex input rejected"},
         {"io16_flat.vert.spv", "io16_bad_frag_out.frag.spv",
-         "16-bit fragment output rejected"},
+         "16-bit array fragment output rejected"},
         {"io16_bad_matrix.vert.spv", "io16_flat.frag.spv",
          "16-bit matrix output rejected"},
         {"io16_bad_array.vert.spv", "io16_flat.frag.spv",
@@ -875,6 +1287,52 @@ bool test_feature_gating(GfxContext& ctx) {
             ok = false;
         }
     }
+    {
+        VkDevice dev = make_device(ctx.phys, true, true, false);
+        EXPECT(dev != VK_NULL_HANDLE,
+               "device without storageInputOutput16 (vertex input)");
+        if (dev) {
+            VkRenderPass rp = create_render_pass(dev);
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const VkResult r = create_pipeline(
+                dev, rp, "io16_vin_flat.vert.spv", "io16_vin_flat.frag.spv",
+                &layout, &pipeline);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                   "pipeline rejects 16-bit vertex inputs without "
+                   "storageInputOutput16");
+            if (r != VK_ERROR_FEATURE_NOT_PRESENT) ok = false;
+            if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
+            if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+            if (rp) vkDestroyRenderPass(dev, rp, nullptr);
+            vkDestroyDevice(dev, nullptr);
+        } else {
+            ok = false;
+        }
+    }
+    {
+        VkDevice dev = make_device(ctx.phys, true, true, false);
+        EXPECT(dev != VK_NULL_HANDLE,
+               "device without storageInputOutput16 (fragment output)");
+        if (dev) {
+            VkRenderPass rp = create_render_pass(dev);
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const VkResult r = create_pipeline(
+                dev, rp, "io16_fout_min.vert.spv",
+                "io16_fout_float.frag.spv", &layout, &pipeline);
+            EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                   "pipeline rejects 16-bit fragment outputs without "
+                   "storageInputOutput16");
+            if (r != VK_ERROR_FEATURE_NOT_PRESENT) ok = false;
+            if (pipeline) vkDestroyPipeline(dev, pipeline, nullptr);
+            if (layout) vkDestroyPipelineLayout(dev, layout, nullptr);
+            if (rp) vkDestroyRenderPass(dev, rp, nullptr);
+            vkDestroyDevice(dev, nullptr);
+        } else {
+            ok = false;
+        }
+    }
     if (ok) std::printf("io16: feature gating negatives PASS\n");
     return ok;
 }
@@ -895,6 +1353,8 @@ int main() {
     bool ok = true;
     ok = test_flat(ctx) && ok;
     ok = test_smooth(ctx) && ok;
+    ok = test_vertex_input16(ctx) && ok;
+    ok = test_fragment_output16(ctx) && ok;
     ok = test_pipeline_negatives(ctx) && ok;
     ok = test_feature_gating(ctx) && ok;
     if (ctx.pool) vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);

@@ -1,0 +1,46 @@
+// Vulkan 1.1 16-bit integer type/conversion breadth regression:
+// 32->16 vector conversion (packed LLVM vector bitcast), signed 16-bit
+// division/remainder, UConvert zero-extension of the high 16 bits, equality
+// comparison, shifts, clamp/min/max/sign and logical shift right.
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+layout(local_size_x = 32) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer InB {
+    ivec4 v[32];
+    int16_t a[32];
+    int16_t b[32];
+} inb;
+
+layout(std430, set = 0, binding = 1) writeonly buffer OutB {
+    i16vec4 hv[32];
+    int divv[32];
+    int remv[32];
+    int high[32];
+    int eq[32];
+    int shl[32];
+    int shr[32];
+    int clampv[32];
+    int minv[32];
+    int maxv[32];
+    int signv[32];
+} outb;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    outb.hv[i] = i16vec4(inb.v[i]);
+    int16_t x = inb.a[i];
+    int16_t y = inb.b[i];
+    outb.divv[i] = int(x / y);
+    outb.remv[i] = int(x % y);
+    uint16_t ux = uint16_t(x);
+    outb.high[i] = int(uint(ux) >> 16u);
+    outb.eq[i] = (x == y) ? 1 : 0;
+    outb.shl[i] = int(int16_t(x << 3));
+    outb.shr[i] = int(int16_t(ux >> 3u));
+    outb.clampv[i] = int(clamp(x, int16_t(-100), int16_t(100)));
+    outb.minv[i] = int(min(x, y));
+    outb.maxv[i] = int(max(x, y));
+    outb.signv[i] = int(sign(x));
+}

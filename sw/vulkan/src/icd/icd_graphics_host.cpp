@@ -293,25 +293,37 @@ uint8_t stage_varying_format_code(const aurora::StageVarying* v) {
 }
 
 bool graphics_uses_16bit_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_inputs)
+        if (v.is_16bit()) return true;
     for (const aurora::StageVarying& v : g.vertex_outputs)
         if (v.is_16bit()) return true;
     for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_16bit()) return true;
+    for (const aurora::StageVarying& v : g.fragment_outputs)
         if (v.is_16bit()) return true;
     return false;
 }
 
 bool graphics_uses_float16_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_inputs)
+        if (v.is_float16()) return true;
     for (const aurora::StageVarying& v : g.vertex_outputs)
         if (v.is_float16()) return true;
     for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_float16()) return true;
+    for (const aurora::StageVarying& v : g.fragment_outputs)
         if (v.is_float16()) return true;
     return false;
 }
 
 bool graphics_uses_int16_stage_io(const aurora::GraphicsInfo& g) {
+    for (const aurora::StageVarying& v : g.vertex_inputs)
+        if (v.is_int16()) return true;
     for (const aurora::StageVarying& v : g.vertex_outputs)
         if (v.is_int16()) return true;
     for (const aurora::StageVarying& v : g.fragment_inputs)
+        if (v.is_int16()) return true;
+    for (const aurora::StageVarying& v : g.fragment_outputs)
         if (v.is_int16()) return true;
     return false;
 }

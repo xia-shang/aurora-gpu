@@ -1,0 +1,121 @@
+; SPIR-V 1.1 unsigned16 SSBO values compared with signed predicates.
+; CTS OpSGreaterThan/OpSLessThan on a uint16_t operand must interpret the
+; declared 16-bit pattern as signed, not the zero-extended i32 promotion.
+; SPIR-V
+; Version: 1.3
+; Generator: Khronos Glslang Reference Front End; 11
+; Bound: 68
+; Schema: 0
+               OpCapability Shader
+               OpCapability Int16
+               OpCapability StorageBuffer16BitAccess
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %gl_GlobalInvocationID
+               OpExecutionMode %main LocalSize 32 1 1
+               OpSource GLSL 450
+               OpSourceExtension "GL_EXT_shader_16bit_storage"
+               OpSourceExtension "GL_EXT_shader_explicit_arithmetic_types_int16"
+               OpName %main "main"
+               OpName %i "i"
+               OpName %gl_GlobalInvocationID "gl_GlobalInvocationID"
+               OpName %x "x"
+               OpName %InB "InB"
+               OpMemberName %InB 0 "a"
+               OpMemberName %InB 1 "b"
+               OpName %inb "inb"
+               OpName %y "y"
+               OpName %OutB "OutB"
+               OpMemberName %OutB 0 "r"
+               OpName %outb "outb"
+               OpDecorate %gl_GlobalInvocationID BuiltIn GlobalInvocationId
+               OpDecorate %_arr_ushort_uint_32 ArrayStride 2
+               OpDecorate %_arr_ushort_uint_32_0 ArrayStride 2
+               OpDecorate %InB Block
+               OpMemberDecorate %InB 0 NonWritable
+               OpMemberDecorate %InB 0 Offset 0
+               OpMemberDecorate %InB 1 NonWritable
+               OpMemberDecorate %InB 1 Offset 64
+               OpDecorate %inb NonWritable
+               OpDecorate %inb Binding 0
+               OpDecorate %inb DescriptorSet 0
+               OpDecorate %_arr_int_uint_32 ArrayStride 4
+               OpDecorate %OutB Block
+               OpMemberDecorate %OutB 0 NonReadable
+               OpMemberDecorate %OutB 0 Offset 0
+               OpDecorate %outb NonReadable
+               OpDecorate %outb Binding 1
+               OpDecorate %outb DescriptorSet 0
+               OpDecorate %gl_WorkGroupSize BuiltIn WorkgroupSize
+       %void = OpTypeVoid
+          %3 = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+%_ptr_Function_uint = OpTypePointer Function %uint
+     %v3uint = OpTypeVector %uint 3
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%gl_GlobalInvocationID = OpVariable %_ptr_Input_v3uint Input
+     %uint_0 = OpConstant %uint 0
+%_ptr_Input_uint = OpTypePointer Input %uint
+     %ushort = OpTypeInt 16 0
+%_ptr_Function_ushort = OpTypePointer Function %ushort
+    %uint_32 = OpConstant %uint 32
+%_arr_ushort_uint_32 = OpTypeArray %ushort %uint_32
+%_arr_ushort_uint_32_0 = OpTypeArray %ushort %uint_32
+        %InB = OpTypeStruct %_arr_ushort_uint_32 %_arr_ushort_uint_32_0
+%_ptr_StorageBuffer_InB = OpTypePointer StorageBuffer %InB
+        %inb = OpVariable %_ptr_StorageBuffer_InB StorageBuffer
+        %int = OpTypeInt 32 1
+      %int_0 = OpConstant %int 0
+%_ptr_StorageBuffer_ushort = OpTypePointer StorageBuffer %ushort
+      %int_1 = OpConstant %int 1
+%_arr_int_uint_32 = OpTypeArray %int %uint_32
+       %OutB = OpTypeStruct %_arr_int_uint_32
+%_ptr_StorageBuffer_OutB = OpTypePointer StorageBuffer %OutB
+       %outb = OpVariable %_ptr_StorageBuffer_OutB StorageBuffer
+       %bool = OpTypeBool
+      %int_2 = OpConstant %int 2
+      %int_4 = OpConstant %int 4
+      %int_8 = OpConstant %int 8
+%_ptr_StorageBuffer_int = OpTypePointer StorageBuffer %int
+     %uint_1 = OpConstant %uint 1
+%gl_WorkGroupSize = OpConstantComposite %v3uint %uint_32 %uint_1 %uint_1
+       %main = OpFunction %void None %3
+          %5 = OpLabel
+          %i = OpVariable %_ptr_Function_uint Function
+          %x = OpVariable %_ptr_Function_ushort Function
+          %y = OpVariable %_ptr_Function_ushort Function
+         %14 = OpAccessChain %_ptr_Input_uint %gl_GlobalInvocationID %uint_0
+         %15 = OpLoad %uint %14
+               OpStore %i %15
+         %27 = OpLoad %uint %i
+         %29 = OpAccessChain %_ptr_StorageBuffer_ushort %inb %int_0 %27
+         %30 = OpLoad %ushort %29
+               OpStore %x %30
+         %33 = OpLoad %uint %i
+         %34 = OpAccessChain %_ptr_StorageBuffer_ushort %inb %int_1 %33
+         %35 = OpLoad %ushort %34
+               OpStore %y %35
+         %40 = OpLoad %uint %i
+         %41 = OpLoad %ushort %x
+         %42 = OpLoad %ushort %y
+         %44 = OpSGreaterThan %bool %41 %42
+         %45 = OpSelect %int %44 %int_1 %int_0
+         %46 = OpLoad %ushort %x
+         %47 = OpLoad %ushort %y
+         %48 = OpSGreaterThanEqual %bool %46 %47
+         %50 = OpSelect %int %48 %int_2 %int_0
+         %51 = OpBitwiseOr %int %45 %50
+         %52 = OpLoad %ushort %x
+         %53 = OpLoad %ushort %y
+         %54 = OpSLessThan %bool %52 %53
+         %56 = OpSelect %int %54 %int_4 %int_0
+         %57 = OpBitwiseOr %int %51 %56
+         %58 = OpLoad %ushort %x
+         %59 = OpLoad %ushort %y
+         %60 = OpSLessThanEqual %bool %58 %59
+         %62 = OpSelect %int %60 %int_8 %int_0
+         %63 = OpBitwiseOr %int %57 %62
+         %65 = OpAccessChain %_ptr_StorageBuffer_int %outb %int_0 %40
+               OpStore %65 %63
+               OpReturn
+               OpFunctionEnd

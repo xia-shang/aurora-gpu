@@ -843,6 +843,18 @@ namespace spirv_detail {
                 << align_of(ty) << "\n";
             os_ << "  store " << ty << " " << zero_literal(ty) << ", ptr "
                 << name << ", align " << align_of(ty) << "\n";
+            if (v.initializer) {
+                Emitted iv;
+                if (!operand(v.initializer, &iv, error)) return false;
+                if (iv.is_vector() || iv.is_matrix() || iv.ty != ty)
+                    return fail(error,
+                                "function scalar variable initializer type "
+                                "does not match the variable type");
+                std::string lit = iv.text;
+                if (ty == "i1") lit = (lit == "1") ? "true" : "false";
+                emit_line("store " + ty + " " + lit + ", ptr " + name +
+                          ", align " + std::to_string(align_of(ty)));
+            }
         }
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
@@ -1066,6 +1078,22 @@ namespace spirv_detail {
                     os_ << "  store " << ty << " " << zero_literal(ty)
                         << ", ptr " << name << ", align " << align_of(ty)
                         << "\n";
+                    if (v.initializer) {
+                        Emitted iv;
+                        if (!operand(v.initializer, &iv, error))
+                            return false;
+                        if (iv.is_vector() || iv.is_matrix() || iv.ty != ty)
+                            return fail(error,
+                                        "private scalar variable initializer "
+                                        "type does not match the variable "
+                                        "type");
+                        std::string lit = iv.text;
+                        if (ty == "i1")
+                            lit = (lit == "1") ? "true" : "false";
+                        emit_line("store " + ty + " " + lit + ", ptr " +
+                                  name + ", align " +
+                                  std::to_string(align_of(ty)));
+                    }
                     p.llvm = name;
                     break;
                 }
@@ -1241,6 +1269,12 @@ namespace spirv_detail {
             case OpLoad:
             case OpAccessChain:
             case OpInBoundsAccessChain:
+            case OpPtrAccessChain:
+            case OpInBoundsPtrAccessChain:
+            case OpArrayLength:
+            case OpPtrEqual:
+            case OpPtrNotEqual:
+            case OpPtrDiff:
             case OpCopyObject:
             case OpCopyLogical:
             case OpCompositeConstruct:
@@ -1251,6 +1285,7 @@ namespace spirv_detail {
             case OpTranspose:
             case OpOuterProduct:
             case OpMatrixTimesScalar:
+            case OpVectorTimesScalar:
             case OpMatrixTimesVector:
             case OpVectorTimesMatrix:
             case OpMatrixTimesMatrix:
@@ -1264,6 +1299,7 @@ namespace spirv_detail {
             case OpShiftRightLogical: case OpShiftRightArithmetic:
             case OpBitwiseAnd: case OpBitwiseOr: case OpBitwiseXor:
             case OpLogicalAnd: case OpLogicalOr: case OpLogicalNot:
+            case OpAll: case OpAny:
             case OpLogicalEqual: case OpLogicalNotEqual:
             case OpIEqual: case OpINotEqual:
             case OpUGreaterThan: case OpSGreaterThan:
@@ -1298,14 +1334,37 @@ namespace spirv_detail {
             case OpCooperativeMatrixLoadKHR:
             case OpCooperativeMatrixMulAddKHR:
             case OpCooperativeMatrixLengthKHR:
+            case OpExtInst:
+            case OpImage:
+            case OpSampledImage:
+            case OpImageTexelPointer:
             case OpImageRead:
             case OpImageQuerySize:
             case OpImageQuerySizeLod:
             case OpImageQueryLod:
             case OpImageQueryLevels:
             case OpImageQuerySamples:
+            case OpImageFetch:
+            case OpImageSampleImplicitLod:
+            case OpImageSampleExplicitLod:
             case OpImageSampleDrefImplicitLod:
             case OpImageSampleDrefExplicitLod:
+            case OpAtomicLoad:
+            case OpAtomicExchange:
+            case OpAtomicCompareExchange:
+            case OpAtomicCompareExchangeWeak:
+            case OpAtomicIIncrement:
+            case OpAtomicIDecrement:
+            case OpAtomicIAdd:
+            case OpAtomicISub:
+            case OpAtomicSMin:
+            case OpAtomicUMin:
+            case OpAtomicSMax:
+            case OpAtomicUMax:
+            case OpAtomicAnd:
+            case OpAtomicOr:
+            case OpAtomicXor:
+            case OpAtomicFlagTestAndSet:
             case OpGroupNonUniformElect:
             case OpGroupNonUniformAll:
             case OpGroupNonUniformAny:

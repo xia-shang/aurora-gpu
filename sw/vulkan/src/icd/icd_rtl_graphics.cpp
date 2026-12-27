@@ -811,7 +811,31 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                     std::memcpy(rec + 16ull * ad.location + 12, &one, 4);
                 }
             }
-            if (table_fmt) {
+            if (in_scalar == aurora::StageScalar::Float16 ||
+                in_scalar == aurora::StageScalar::SInt16 ||
+                in_scalar == aurora::StageScalar::UInt16) {
+                if (!table_fmt) {
+                    *error = "vkCmdDraw: vertex attribute " +
+                             std::to_string(ad.location) +
+                             " uses a 16-bit shader input with an "
+                             "unsupported legacy vertex format";
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+                }
+                uint8_t packed[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+                for (int c = 0; c < 4; ++c) {
+                    uint16_t h = 0;
+                    if (in_scalar == aurora::StageScalar::Float16) {
+                        float f = 0.0f;
+                        std::memcpy(&f, &words[c], 4);
+                        h = aurora::f16_from_double(
+                            static_cast<double>(f));
+                    } else {
+                        h = static_cast<uint16_t>(words[c] & 0xFFFFu);
+                    }
+                    std::memcpy(packed + 2 * c, &h, 2);
+                }
+                std::memcpy(rec + 16ull * ad.location, packed, 8);
+            } else if (table_fmt) {
                 std::memcpy(rec + 16ull * ad.location, words, 16);
             }
         }

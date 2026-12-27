@@ -1201,6 +1201,21 @@ namespace spirv_detail {
         };
         const bool half_result =
             t->kind == Type::Float && t->width == 16;
+        // GLSL.std.450 integer operations on 8/16-bit declared types run on
+        // the promoted i32 representation; normalize the low bits back into
+        // that representation according to the declared result signedness.
+        auto wrap_narrow_int = [&](Emitted* e) {
+            if (!e || e->ty != "i32" || t->kind != Type::Int ||
+                t->width >= 32)
+                return;
+            const uint32_t w = t->width;
+            const std::string sh = std::to_string(32 - w);
+            const std::string l =
+                tmp_expr("shl i32 " + e->text + ", " + sh);
+            e->text = tmp_expr(
+                std::string(t->is_signed ? "ashr i32 " : "lshr i32 ") + l +
+                ", " + sh);
+        };
         auto float_unary = [&](const char* fn) -> bool {
             if (!need(1)) return false;
             if (a[0].ty != "float") {
@@ -1278,6 +1293,7 @@ namespace spirv_detail {
             out->text = tmp_expr(std::string("call i32 @aurora.") + fn +
                                  "(i32 " + a[0].text + ", i32 " + a[1].text +
                                  ")");
+            wrap_narrow_int(out);
             return true;
         };
         auto find_bit = [&](uint32_t which) -> bool {
@@ -1652,6 +1668,7 @@ namespace spirv_detail {
                     out->text = tmp_expr(
                         "select i1 " + pos + ", " + ty + " 1, " + ty + " " +
                         nz);
+                    wrap_narrow_int(out);
                     return true;
                 }
             case GlslSAbs:
@@ -1675,6 +1692,7 @@ namespace spirv_detail {
                 out->uniform = a[0].uniform;
                 out->text = tmp_expr("call i32 @aurora.iabs(i32 " +
                                      a[0].text + ")");
+                wrap_narrow_int(out);
                 return true;
             case GlslFMin:
                 return float_binary("fmin");
@@ -1752,6 +1770,7 @@ namespace spirv_detail {
                     std::string("call i32 @aurora.") +
                     (sign ? "imin" : "umin") + "(i32 " + lo + ", i32 " +
                     a[2].text + ")");
+                wrap_narrow_int(out);
                 return true;
             }
             case GlslFindILsb:
@@ -2332,29 +2351,67 @@ namespace spirv_detail {
             case OpSMulExtended:
                 return extended_arith(ins, error);
             case OpNot: {
+                if (ins.args.size() < 3 || ins.args[2] == 0)
+                    return fail(error, "malformed OpNot");
                 Emitted a;
                 if (!operand(ins.args[2], &a, error)) return false;
                 const Type* rt = type_of(ins.args[0]);
-                Emitted e;
-                e.uniform = a.uniform;
-                if (a.ty == "i64") {
-                    e.ty = "i64";
-                    e.text = tmp_expr("xor i64 " + a.text + ", -1");
-                } else {
-                    e.ty = "i32";
-                    std::string raw =
-                        tmp_expr("xor i32 " + a.text + ", 4294967295");
-                    if (rt && rt->kind == Type::Int && rt->width < 32) {
+                if (!rt) return fail(error, "OpNot has an unknown result type");
+                const Type* elem =
+                    rt->kind == Type::Vector ? type_of(rt->elem) : rt;
+                if (!elem || elem->kind != Type::Int)
+                    return fail(error,
+                                "OpNot result must be an integer scalar or "
+                                "vector");
+                auto scalar_not = [&](const Emitted& ca, Emitted* out)
+                    -> bool {
+                    if (ca.ty == "i64") {
+                        out->ty = "i64";
+                        out->text =
+                            tmp_expr("xor i64 " + ca.text + ", -1");
+                        out->uniform = ca.uniform;
+                        return true;
+                    }
+                    if (ca.ty != "i32" && ca.ty != "i16" && ca.ty != "i8")
+                        return fail(error,
+                                    "OpNot operand is not an integer");
+                    out->ty = "i32";
+                    std::string raw = tmp_expr(
+                        "xor i32 " + ca.text + ", 4294967295");
+                    if (elem->width < 32) {
                         const std::string tr = tmp_expr(
                             "trunc i32 " + raw + " to i" +
-                            std::to_string(rt->width));
+                            std::to_string(elem->width));
                         raw = tmp_expr(
-                            (rt->is_signed ? "sext i" : "zext i") +
-                            std::to_string(rt->width) + " " + tr +
+                            (elem->is_signed ? "sext i" : "zext i") +
+                            std::to_string(elem->width) + " " + tr +
                             " to i32");
                     }
-                    e.text = raw;
+                    out->text = raw;
+                    out->uniform = ca.uniform;
+                    return true;
+                };
+                if (rt->kind == Type::Vector) {
+                    if (!a.is_vector() || a.count() != rt->count)
+                        return fail(error,
+                                    "OpNot vector width mismatch");
+                    Emitted out;
+                    out.ty = elem->width == 64 ? "i64"
+                           : elem->kind == Type::Int && elem->width == 16
+                               ? "i16"
+                               : "i32";
+                    out.uniform = a.uniform;
+                    for (uint32_t c = 0; c < a.count(); ++c) {
+                        Emitted ce;
+                        if (!scalar_not(a.comp(c), &ce)) return false;
+                        out.comps.push_back(ce);
+                        out.uniform = out.uniform && ce.uniform;
+                    }
+                    values_[ins.args[1]] = out;
+                    return true;
                 }
+                Emitted e;
+                if (!scalar_not(a, &e)) return false;
                 values_[ins.args[1]] = e;
                 return true;
             }

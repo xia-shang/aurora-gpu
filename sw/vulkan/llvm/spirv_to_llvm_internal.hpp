@@ -1472,8 +1472,8 @@ private:
     bool emit_f32_to_i64(const Emitted& a, bool is_signed, Emitted* out,
                          std::string* error);
 
-    bool convert_scalar(uint16_t op, uint32_t type_id, const Emitted& a,
-                        bool round_to_zero, Emitted* out,
+    bool convert_scalar(uint16_t op, uint32_t type_id, const Type* src_t,
+                        const Emitted& a, bool round_to_zero, Emitted* out,
                         std::string* error);
 
     // ----- composite / dot / cooperative matrix ---------------------------

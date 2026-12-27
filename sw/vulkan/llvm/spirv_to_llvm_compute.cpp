@@ -1316,10 +1316,10 @@ namespace spirv_detail {
         const std::string ty = is_float ? "float" : (is_i64 ? "i64" : "i32");
         std::string atext = a.text;
         std::string btext = b.text;
+        const bool shift = op == OpShiftLeftLogical ||
+                           op == OpShiftRightLogical ||
+                           op == OpShiftRightArithmetic;
         if (is_i64) {
-            const bool shift = op == OpShiftLeftLogical ||
-                               op == OpShiftRightLogical ||
-                               op == OpShiftRightArithmetic;
             if (a.ty != "i64")
                 return fail(error,
                             "64-bit integer opcode " + std::to_string(op) +
@@ -1333,6 +1333,28 @@ namespace spirv_detail {
                 return fail(error,
                             "64-bit integer opcode " + std::to_string(op) +
                             " has a non-integer shift/right operand");
+            }
+        } else if (shift) {
+            // Shift counts may be wider than the shifted operand in SPIR-V;
+            // the promoted i32 base only consumes the low 32 bits.
+            if (b.ty == "i64")
+                btext = tmp_expr("trunc i64 " + b.text + " to i32");
+            else if (b.ty != "i32")
+                return fail(error,
+                            "shift count has unsupported type " + b.ty);
+            if (t->kind == Type::Int && t->width < 32) {
+                const uint32_t width = t->width;
+                if (op == OpShiftRightLogical) {
+                    atext = tmp_expr(
+                        "and i32 " + a.text + ", " +
+                        (width == 8 ? "255" : "65535"));
+                } else if (op == OpShiftRightArithmetic) {
+                    const uint32_t sh = 32 - width;
+                    const std::string l = tmp_expr(
+                        "shl i32 " + a.text + ", " + std::to_string(sh));
+                    atext = tmp_expr(
+                        "ashr i32 " + l + ", " + std::to_string(sh));
+                }
             }
         }
         if (is_i64 && op == OpSMod) {
@@ -1474,6 +1496,15 @@ namespace spirv_detail {
                 return fail(error, "unsupported comparison opcode " +
                                        std::to_string(ins.op));
         }
+        const Type* cmp_ty = type_of(value_type_id(ins.args[2]));
+        const Type* cmp_elem =
+            cmp_ty && cmp_ty->kind == Type::Vector ? type_of(cmp_ty->elem)
+                                                   : cmp_ty;
+        const bool narrow_int_cmp =
+            !is_float && cmp_elem && cmp_elem->kind == Type::Int &&
+            cmp_elem->width < 32;
+        const bool signed_pred =
+            std::string(pred).rfind("s", 0) == 0;
         auto scalar_compare = [&](const Emitted& ca, const Emitted& cb,
                                   Emitted* out) -> bool {
             if (is_float && (ca.ty == "i16" || cb.ty == "i16") &&
@@ -1493,6 +1524,27 @@ namespace spirv_detail {
                 at = f16_to_f32_value(ca.text);
                 bt = f16_to_f32_value(cb.text);
                 aty = "float";
+            }
+            if (narrow_int_cmp && ca.ty == "i32" && cb.ty == "i32" &&
+                (pred[0] == 's' || pred[0] == 'u')) {
+                // The promoted i32 representation is normalized by the
+                // declared type signedness, but an S/U comparison predicate
+                // interprets the bit pattern by the opcode's signedness.
+                // Re-extend the declared low bits accordingly (e.g. an
+                // OpSGreaterThan on a uint16_t value).
+                const uint32_t w = cmp_elem->width;
+                const std::string mask = w == 8 ? "255" : "65535";
+                auto normalize = [&](const std::string& v) {
+                    const std::string raw = tmp_expr(
+                        "trunc i32 " + tmp_expr("and i32 " + v + ", " +
+                                                mask) +
+                        " to i" + std::to_string(w));
+                    return tmp_expr(
+                        std::string(signed_pred ? "sext i" : "zext i") +
+                        std::to_string(w) + " " + raw + " to i32");
+                };
+                at = normalize(ca.text);
+                bt = normalize(cb.text);
             }
             std::string expr;
             if (ordered_ne) {
@@ -1778,16 +1830,31 @@ namespace spirv_detail {
         if (!operand(ins.args[2], &a, error)) return false;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "conversion result has an unknown type");
+        const uint32_t src_tid = value_type_id(ins.args[2]);
+        const Type* src_t = src_tid ? type_of(src_tid) : nullptr;
+        if (!src_t)
+            return fail(error, "conversion source operand %" +
+                                   std::to_string(ins.args[2]) +
+                                   " has an unknown type");
         bool round_to_zero = false;
         auto rdit = decorations_.find(result_id);
         if (rdit != decorations_.end() && rdit->second.has_fp_rounding)
             round_to_zero = rdit->second.fp_rounding != 0;
         if (rt->kind == Type::Vector) {
+            const Type* src_elem = nullptr;
+            if (src_t->kind == Type::Vector)
+                src_elem = type_of(src_t->elem);
+            else if (src_t->kind == Type::Int || src_t->kind == Type::Float)
+                src_elem = src_t;
+            if (!src_elem || !a.is_vector())
+                return fail(error,
+                            "vector conversion source type does not match "
+                            "operand shape");
             Emitted out;
             out.ty = llvm_scalar(*type_of(rt->elem));
             for (uint32_t k = 0; k < rt->count; ++k) {
                 Emitted ce;
-                if (!convert_scalar(ins.op, rt->elem, a.comp(k),
+                if (!convert_scalar(ins.op, rt->elem, src_elem, a.comp(k),
                                     round_to_zero, &ce, error))
                     return false;
                 out.comps.push_back(ce);
@@ -1797,9 +1864,12 @@ namespace spirv_detail {
         }
         if (rt->kind == Type::Coop)
             return fail(error, "cannot convert to a cooperative matrix type");
+        if (src_t->kind == Type::Vector)
+            return fail(error,
+                        "vector conversion source for a scalar result");
         Emitted out;
-        if (!convert_scalar(ins.op, result_type, a, round_to_zero, &out,
-                            error))
+        if (!convert_scalar(ins.op, result_type, src_t, a, round_to_zero,
+                            &out, error))
             return false;
         values_[result_id] = out;
         return true;
@@ -1982,7 +2052,8 @@ namespace spirv_detail {
         return true;
     }
 
-    bool Frontend::convert_scalar(uint16_t op, uint32_t type_id, const Emitted& a,
+    bool Frontend::convert_scalar(uint16_t op, uint32_t type_id,
+                        const Type* src_t, const Emitted& a,
                         bool round_to_zero, Emitted* out,
                         std::string* error) {
         const Type* t = type_of(type_id);
@@ -2166,8 +2237,8 @@ namespace spirv_detail {
                     f.ty = "float";
                     f.uniform = a.uniform;
                     f.text = f16_to_f32_value(a.text);
-                    return convert_scalar(op, type_id, f, round_to_zero, out,
-                                          error);
+                    return convert_scalar(op, type_id, src_t, f,
+                                          round_to_zero, out, error);
                 }
                 if (t->width == 64)
                     return emit_f32_to_i64(
@@ -2189,54 +2260,95 @@ namespace spirv_detail {
                 return true;
             }
             case OpSConvert:
-            case OpUConvert:
+            case OpUConvert: {
                 if (t->kind != Type::Int ||
                     (t->width != 8 && t->width != 16 && t->width != 32 &&
                      t->width != 64))
                     return fail(error, "SConvert/UConvert result must be an "
                                        "8/16/32/64-bit integer");
-                if (t->width <= 32) {
+                if (!src_t || src_t->kind != Type::Int ||
+                    (src_t->width != 8 && src_t->width != 16 &&
+                     src_t->width != 32 && src_t->width != 64))
+                    return fail(error, "SConvert/UConvert source must be an "
+                                       "8/16/32/64-bit integer");
+                const uint32_t sw = src_t->width;
+                const bool sign_ext = op == OpSConvert;
+                const uint32_t dw = t->width;
+                if (dw <= 32 && sw <= 32) {
                     out->ty = "i32";
                     std::string base;
-                    if (a.ty == "i64") {
-                        base = tmp_expr("trunc i64 " + a.text +
-                                        " to i32");
-                    } else if (a.ty == "i32") {
-                        base = a.text;
-                    } else if (a.ty == "i16" || a.ty == "i8") {
-                        base = tmp_expr("zext " + a.ty + " " + a.text +
-                                        " to i32");
+                    if (sw < 32) {
+                        // Narrow the promoted i32 representation back to the
+                        // declared source width before extending.  This is
+                        // what distinguishes e.g. OpUConvert %u32 %i16 from a
+                        // raw sign-extended i32 value.
+                        const std::string mask =
+                            sw == 8 ? "255" : "65535";
+                        const std::string raw = tmp_expr(
+                            "and i32 " + a.text + ", " + mask);
+                        base = tmp_expr(
+                            std::string(sign_ext ? "sext i" : "zext i") +
+                            std::to_string(sw) + " " +
+                            tmp_expr("trunc i32 " + raw + " to i" +
+                                     std::to_string(sw)) +
+                            " to i32");
                     } else {
-                        return fail(error, "SConvert/UConvert unsupported "
-                                           "source type " + a.ty);
+                        base = a.text;
                     }
-                    if (t->width < 32) {
+                    if (dw < 32) {
                         const std::string raw = tmp_expr(
                             "trunc i32 " + base + " to i" +
-                            std::to_string(t->width));
-                        const bool sign =
-                            op == OpSConvert || t->is_signed;
+                            std::to_string(dw));
                         out->text = tmp_expr(
-                            (sign ? "sext i" : "zext i") +
-                            std::to_string(t->width) + " " + raw +
-                            " to i32");
+                            (t->is_signed ? "sext i" : "zext i") +
+                            std::to_string(dw) + " " + raw + " to i32");
                     } else {
                         out->text = tmp_expr("add i32 " + base + ", 0");
                     }
                     return true;
                 }
-                out->ty = "i64";
-                if (a.ty == "i64") {
-                    out->text = tmp_expr("add i64 " + a.text + ", 0");
-                } else if (a.ty == "i32" || a.ty == "i16" || a.ty == "i8") {
-                    out->text = tmp_expr(
-                        std::string(op == OpSConvert ? "sext" : "zext") +
-                        " " + a.ty + " " + a.text + " to i64");
+                // At least one side is 64-bit.  Build the 64-bit source from
+                // its declared width, then mask/truncate to the destination.
+                std::string base64;
+                if (sw == 64) {
+                    base64 = a.text;
                 } else {
-                    return fail(error, "SConvert/UConvert unsupported source "
-                                       "type " + a.ty);
+                    const std::string ext =
+                        sw == 32
+                            ? a.text
+                            : tmp_expr(
+                                  std::string(sign_ext ? "sext i" : "zext i") +
+                                  std::to_string(sw) + " " +
+                                  tmp_expr("trunc i32 " + a.text + " to i" +
+                                           std::to_string(sw)) +
+                                  " to i32");
+                    if (sign_ext)
+                        base64 = tmp_expr(
+                            "sext i32 " + ext + " to i64");
+                    else
+                        base64 = tmp_expr(
+                            "zext i32 " + ext + " to i64");
                 }
+                if (dw == 64) {
+                    out->ty = "i64";
+                    out->text = tmp_expr("add i64 " + base64 + ", 0");
+                    return true;
+                }
+                if (dw == 32) {
+                    out->ty = "i32";
+                    out->text = tmp_expr(
+                        "trunc i64 " + base64 + " to i32");
+                    return true;
+                }
+                out->ty = "i32";
+                const std::string raw64 = tmp_expr(
+                    "trunc i64 " + base64 + " to i" +
+                    std::to_string(dw));
+                out->text = tmp_expr(
+                    (t->is_signed ? "sext i" : "zext i") +
+                    std::to_string(dw) + " " + raw64 + " to i32");
                 return true;
+            }
             default:
                 return fail(error, "unsupported conversion opcode " +
                                        std::to_string(op));

@@ -2091,6 +2091,75 @@ void test_storage_input_output_16() {
     }
     {
         aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_vin_flat.vert.spv");
+        CHECK(cr.ok, ("io16_vin_flat.vert: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.uses_storage_input_output_16,
+                  "io16_vin_flat.vert records StorageInputOutput16");
+            CHECK(cr.graphics.input_stride == 128,
+                  "io16_vin_flat.vert input stride keeps 16-byte slots");
+            CHECK(cr.graphics.vertex_inputs.size() == 7,
+                  "io16_vin_flat.vert records seven vertex inputs");
+            uint32_t n16 = 0;
+            for (const aurora::StageVarying& v :
+                 cr.graphics.vertex_inputs)
+                if (v.is_16bit()) ++n16;
+            CHECK(n16 == 6, "io16_vin_flat.vert six 16-bit vertex inputs");
+            CHECK(cr.listing.find("LDG.U16") != std::string::npos,
+                  "io16_vin_flat.vert emits 16-bit input loads");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_vin_flat.frag.spv");
+        CHECK(cr.ok, ("io16_vin_flat.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.input_stride == 128,
+                  "io16_vin_flat.frag input stride");
+            CHECK(cr.graphics.fragment_inputs.size() == 6 &&
+                      cr.graphics.flat_input_locations.size() == 6,
+                  "io16_vin_flat.frag flat inputs");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_fout_float.frag.spv");
+        CHECK(cr.ok, ("io16_fout_float.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.uses_storage_input_output_16,
+                  "io16_fout_float.frag records StorageInputOutput16");
+            CHECK(cr.graphics.output_stride == 48,
+                  "io16_fout_float.frag output stride keeps 16-byte slots");
+            CHECK(cr.graphics.fragment_outputs.size() == 3,
+                  "io16_fout_float.frag records three outputs");
+            CHECK(cr.listing.find("F2F") == std::string::npos,
+                  "io16_fout_float.frag expands f16 conversion without F2F");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_fout_sint.frag.spv");
+        CHECK(cr.ok, ("io16_fout_sint.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.output_stride == 48,
+                  "io16_fout_sint.frag output stride");
+            CHECK(cr.graphics.fragment_outputs.size() == 3,
+                  "io16_fout_sint.frag records three outputs");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
+            std::string(AURORA_SPV_DIR) + "/io16_fout_uint.frag.spv");
+        CHECK(cr.ok, ("io16_fout_uint.frag: " + error_text(cr)).c_str());
+        if (cr.ok) {
+            CHECK(cr.graphics.output_stride == 48,
+                  "io16_fout_uint.frag output stride");
+            CHECK(cr.graphics.fragment_outputs.size() == 3,
+                  "io16_fout_uint.frag records three outputs");
+        }
+    }
+    {
+        aurora::CompileResult cr = compile_file(
             std::string(AURORA_SPV_DIR) + "/io16_match_bad.frag.spv");
         CHECK(cr.ok, "io16_match_bad.frag compiles individually");
     }
@@ -2100,12 +2169,10 @@ void test_storage_input_output_16() {
         const char* label;
     };
     const Neg kNeg[] = {
-        {"io16_bad_vertex_in.vert.spv",
-         "16-bit vertex shader inputs are not supported",
-         "16-bit vertex input rejected"},
-        {"io16_bad_frag_out.frag.spv",
-         "16-bit fragment shader outputs are not supported",
-         "16-bit fragment output rejected"},
+        {"io16_bad_vertex_in.vert.spv", "16-bit matrix or array",
+         "16-bit matrix vertex input rejected"},
+        {"io16_bad_frag_out.frag.spv", "16-bit matrix or array",
+         "16-bit array fragment output rejected"},
         {"io16_bad_matrix.vert.spv", "16-bit matrix or array",
          "16-bit matrix output rejected"},
         {"io16_bad_array.vert.spv", "16-bit matrix or array",

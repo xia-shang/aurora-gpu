@@ -305,7 +305,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
     EXPECT(f2.features.fragmentStoresAndAtomics == VK_TRUE &&
                f2.features.vertexPipelineStoresAndAtomics == VK_TRUE,
            "graphics-stage storage/atomic features advertised");
-    EXPECT(s16.storagePushConstant16 == VK_TRUE &&
+    EXPECT(s16.storageBuffer16BitAccess == VK_TRUE &&
+               s16.uniformAndStorageBuffer16BitAccess == VK_TRUE &&
+               s16.storagePushConstant16 == VK_TRUE &&
                s16.storageInputOutput16 == VK_TRUE &&
                s8.storagePushConstant8 == VK_TRUE,
            "16/8-bit storage and stage I/O features advertised");
@@ -1511,6 +1513,16 @@ bool test_format_matrix(Ctx& ctx) {
            kColorAttach | kBlend | kBlitSrc | kBlitDst | kTransfer |
                kSampled | kLinear | kStorage,
            "RGBA16F storage feature matrix", kTexelBufs);
+    expect(VK_FORMAT_R16G16B16A16_UINT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage,
+           "RGBA16_UINT feature matrix",
+           kTexelBufs | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
+    expect(VK_FORMAT_R16G16B16A16_SINT,
+           kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
+               kStorage,
+           "RGBA16_SINT feature matrix",
+           kTexelBufs | VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
     expect(VK_FORMAT_R32_SFLOAT,
            kColorAttach | kBlitSrc | kBlitDst | kTransfer | kSampled |
                kStorage,

@@ -5526,6 +5526,253 @@ void test_int16_breadth() {
                 lr.result.code.size());
 }
 
+void test_storage16_u16_signed_compare() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("storage16_u16_scmp.comp.spv"));
+    CHECK(!blob.empty(), "storage16_u16_scmp.comp.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok,
+          ("storage16_u16_scmp: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t in = mem.allocate(4096, 16, &err);
+    const uint64_t out = mem.allocate(4096, 16, &err);
+    CHECK(in && out, "storage16_u16_scmp allocations");
+    if (!in || !out) return;
+    const std::pair<uint16_t, uint16_t> edge[] = {
+        {0x8000u, 0x7fffu}, {0x7fffu, 0x8000u}, {0xffffu, 0x8001u},
+        {0x8000u, 0x8000u}, {0x0005u, 0x0005u}, {0xfffeu, 0xffffu},
+        {0x1234u, 0xf000u}, {0x0001u, 0xffffu},
+    };
+    uint16_t xv[32], yv[32];
+    std::vector<uint8_t> in_bytes(4096, 0);
+    for (uint32_t i = 0; i < 32; ++i) {
+        if (i < 8) {
+            xv[i] = edge[i].first;
+            yv[i] = edge[i].second;
+        } else {
+            xv[i] = static_cast<uint16_t>(i * 7919u + 0x8000u);
+            yv[i] = static_cast<uint16_t>(i * 104729u + 0x7fffu);
+        }
+        std::memcpy(in_bytes.data() + 2 * i, &xv[i], 2);
+        std::memcpy(in_bytes.data() + 64 + 2 * i, &yv[i], 2);
+    }
+    CHECK(mem.write(in, in_bytes.data(), in_bytes.size(), &err),
+          "storage16_u16_scmp input write");
+    aurora::Kernel k =
+        make_kernel(lr.result, 1, {{{0, 0}, in}, {{0, 1}, out}}, {});
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, ("storage16_u16_scmp dispatch: " + r.fault.message).c_str());
+    if (!r.ok) return;
+    std::vector<uint8_t> got(4096, 0);
+    CHECK(mem.read(out, got.data(), got.size(), &err),
+          "storage16_u16_scmp read");
+    int bad = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const int32_t x = static_cast<int16_t>(xv[i]);
+        const int32_t y = static_cast<int16_t>(yv[i]);
+        const int32_t want = (x > y ? 1 : 0) | (x >= y ? 2 : 0) |
+                             (x < y ? 4 : 0) | (x <= y ? 8 : 0);
+        int32_t v = -1;
+        std::memcpy(&v, got.data() + 4 * i, 4);
+        if (v != want) ++bad;
+    }
+    CHECK(bad == 0,
+          "storage16_u16_scmp signed predicates on uint16_t exact");
+    std::printf("  storage16_u16_scmp/LLVM: %zu AISA words, signed "
+                "comparisons on uint16_t exact\n",
+                lr.result.code.size());
+}
+
+void test_storage16_switch_phi() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("storage16_switch.comp.spv"));
+    CHECK(!blob.empty(), "storage16_switch.comp.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok,
+          ("storage16_switch: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t in = mem.allocate(4096, 16, &err);
+    const uint64_t out = mem.allocate(4096, 16, &err);
+    CHECK(in && out, "storage16_switch allocations");
+    if (!in || !out) return;
+    const int16_t v[10] = {-3221, 3210, 19597, 5, -7,
+                           10,    100, 110,   120, 32767};
+    const int16_t e[10] = {100, 110, 120, 10, 11,
+                           10,  10,  10,  10, 10};
+    std::vector<uint8_t> in_bytes(4096, 0);
+    for (int k = 0; k < 10; ++k) {
+        std::memcpy(in_bytes.data() + 2 * k, &v[k], 2);
+        std::memcpy(in_bytes.data() + 20 + 2 * k, &e[k], 2);
+    }
+    CHECK(mem.write(in, in_bytes.data(), in_bytes.size(), &err),
+          "storage16_switch input write");
+    aurora::Kernel k =
+        make_kernel(lr.result, 1, {{{0, 0}, in}, {{0, 1}, out}}, {});
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, ("storage16_switch dispatch: " + r.fault.message).c_str());
+    if (!r.ok) return;
+    std::vector<uint8_t> got(4096, 0);
+    CHECK(mem.read(out, got.data(), got.size(), &err),
+          "storage16_switch read");
+    int bad = 0;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        int32_t count = -1;
+        std::memcpy(&count, got.data() + 4 * lane, 4);
+        if (count != 1) ++bad;
+    }
+    CHECK(bad == 0,
+          "storage16_switch out-of-order loop-latch block preserves phi");
+    std::printf("  storage16_switch/LLVM: %zu AISA words, out-of-order "
+                "switch default leaf exact\n",
+                lr.result.code.size());
+}
+
+void test_storage16_type_ext() {
+    const std::vector<uint8_t> blob =
+        read_file(shader("storage16_type_ext.comp.spv"));
+    CHECK(!blob.empty(), "storage16_type_ext.comp.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok,
+          ("storage16_type_ext: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.bindings.size() == 2,
+          "storage16_type_ext two bindings");
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t in = mem.allocate(640, 16, &err);
+    const uint64_t out = mem.allocate(1536, 16, &err);
+    CHECK(in && out, "storage16_type_ext allocations");
+    if (!in || !out) return;
+    std::vector<uint8_t> in_bytes(640, 0);
+    std::vector<int16_t> av(32), bv(32);
+    const int16_t bvals[10] = {-7, -3, -1, 1, 2, 5, 13, 100, 32767, 17};
+    for (int i = 0; i < 32; ++i) {
+        const int32_t v[4] = {
+            i * 100003 - 700001,
+            -(i * 7919 + 30000),
+            0x7fff0000 + i * 3,
+            0xffff8000 - i * 5,
+        };
+        for (int c = 0; c < 4; ++c)
+            std::memcpy(in_bytes.data() + 16 * i + 4 * c, &v[c], 4);
+        av[i] = static_cast<int16_t>(
+            (i * 4321 - 16000) ^ (i << 9));
+        if (i == 0) av[i] = -32768;
+        bv[i] = bvals[i % 10];
+        if (i == 1) av[i] = bv[i];
+        std::memcpy(in_bytes.data() + 512 + 2 * i, &av[i], 2);
+        std::memcpy(in_bytes.data() + 576 + 2 * i, &bv[i], 2);
+    }
+    CHECK(mem.write(in, in_bytes.data(), in_bytes.size(), &err),
+          "storage16_type_ext input write");
+    aurora::Kernel k =
+        make_kernel(lr.result, 1, {{{0, 0}, in}, {{0, 1}, out}}, {});
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, ("storage16_type_ext dispatch: " + r.fault.message).c_str());
+    if (!r.ok) return;
+    std::vector<uint8_t> got(1536, 0);
+    CHECK(mem.read(out, got.data(), 1536, &err),
+          "storage16_type_ext read");
+    auto rd32 = [&](uint32_t off) -> int32_t {
+        int32_t v = 0;
+        std::memcpy(&v, got.data() + off, 4);
+        return v;
+    };
+    auto rd16 = [&](uint32_t off) -> int16_t {
+        int16_t v = 0;
+        std::memcpy(&v, got.data() + off, 2);
+        return v;
+    };
+    uint32_t bad = 0;
+    for (int i = 0; i < 32; ++i) {
+        const int32_t x = av[i], y = bv[i];
+        int32_t smod = x % y;
+        if (smod != 0 && ((smod < 0) != (y < 0))) smod += y;
+        const int32_t want_hv[4] = {
+            static_cast<int16_t>(static_cast<uint16_t>(i * 100003 - 700001)),
+            static_cast<int16_t>(static_cast<uint16_t>(-(i * 7919 + 30000))),
+            static_cast<int16_t>(static_cast<uint16_t>(0x7fff0000 + i * 3)),
+            static_cast<int16_t>(static_cast<uint16_t>(0xffff8000 - i * 5)),
+        };
+        const int32_t want[11] = {
+            static_cast<int16_t>(x / y),
+            static_cast<int16_t>(smod),
+            0,
+            x == y ? 1 : 0,
+            static_cast<int16_t>(static_cast<uint16_t>(x) << 3),
+            static_cast<int16_t>(static_cast<uint16_t>(x) >> 3),
+            static_cast<int16_t>(x < -100 ? -100 : (x > 100 ? 100 : x)),
+            static_cast<int16_t>(x < y ? x : y),
+            static_cast<int16_t>(x > y ? x : y),
+            x < 0 ? -1 : (x > 0 ? 1 : 0),
+        };
+        for (int c = 0; c < 4; ++c) {
+            if (rd16(8 * i + 2 * c) != want_hv[c]) {
+                if (bad < 4)
+                    std::fprintf(stderr,
+                                 "storage16_type_ext lane %d hv[%d] got %d "
+                                 "want %d\n",
+                                 i, c, rd16(8 * i + 2 * c), want_hv[c]);
+                ++bad;
+            }
+        }
+        const uint32_t offs[10] = {256, 384, 512, 640, 768,
+                                   896, 1024, 1152, 1280, 1408};
+        for (int j = 0; j < 10; ++j) {
+            if (rd32(offs[j] + 4 * i) != want[j]) {
+                if (bad < 4)
+                    std::fprintf(stderr,
+                                 "storage16_type_ext lane %d field %d got "
+                                 "%d want %d\n",
+                                 i, j, rd32(offs[j] + 4 * i), want[j]);
+                ++bad;
+            }
+        }
+    }
+    CHECK(bad == 0,
+          "storage16_type_ext vector conv/div/mod/UConvert/shift/clamp exact");
+    {
+        const std::vector<uint8_t> bad_v = read_file(
+            shader("io16_bad_vertex_in.vert.spv"));
+        const std::vector<uint8_t> bad_f = read_file(
+            shader("io16_bad_frag_out.frag.spv"));
+        CHECK(!bad_v.empty() && !bad_f.empty(),
+              "io16 negative shaders present");
+        if (!bad_v.empty()) {
+            aurora::LlvmCompileResult br = aurora::compile_spirv_llvm(
+                bad_v.data(), bad_v.size(), {});
+            CHECK(!br.result.ok &&
+                      br.result.error.find("16-bit matrix or array") !=
+                          std::string::npos,
+                  "16-bit vertex input matrix rejected");
+        }
+        if (!bad_f.empty()) {
+            aurora::LlvmCompileResult br = aurora::compile_spirv_llvm(
+                bad_f.data(), bad_f.size(), {});
+            CHECK(!br.result.ok &&
+                      br.result.error.find("16-bit matrix or array") !=
+                          std::string::npos,
+                  "16-bit fragment output array rejected");
+        }
+    }
+    std::printf("  storage16_type_ext/LLVM: %zu AISA words, vector "
+                "conversion/i16 div-mod/shift/clamp exact\n",
+                lr.result.code.size());
+}
+
 void test_sparse_layout() {
     const std::vector<uint8_t> blob = read_file(shader("vecadd.spv"));
     if (blob.empty()) return;
@@ -9456,6 +9703,9 @@ int main() {
     test_atomic_isub();
     test_atomic_load_store_extra();
     test_int16_breadth();
+    test_storage16_type_ext();
+    test_storage16_switch_phi();
+    test_storage16_u16_signed_compare();
     test_i64_alu();
     test_i64_memory();
     test_vec128_mem();

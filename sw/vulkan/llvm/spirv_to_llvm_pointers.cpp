@@ -1692,10 +1692,19 @@ namespace spirv_detail {
                         return fail(error,
                                     "dynamic vector component indexing is "
                                     "not supported for this storage class");
-                    const uint32_t comp_stride =
+                    uint32_t comp_stride =
                         (p.matrix_row_major && p.matrix_stride != 0)
                             ? p.matrix_stride
                             : size_bytes(cur->elem);
+                    if (p.space == Ptr::Space::StageOut &&
+                        exec_model_ == ExecutionModelFragment) {
+                        const Type* cet = type_of(cur->elem);
+                        if (cet &&
+                            ((cet->kind == Type::Int && cet->width == 16) ||
+                             (cet->kind == Type::Float &&
+                              cet->width == 16)))
+                            comp_stride = 4;
+                    }
                     if (comp_stride == 0)
                         return fail(error,
                                     "vector component type has unknown size");
@@ -1724,10 +1733,19 @@ namespace spirv_detail {
                 else if (!p.scalars.empty())
                     p.scalar_element += idx;
                 else {
-                    const uint32_t comp_stride =
+                    uint32_t comp_stride =
                         (p.matrix_row_major && p.matrix_stride != 0)
                             ? p.matrix_stride
                             : size_bytes(cur->elem);
+                    if (p.space == Ptr::Space::StageOut &&
+                        exec_model_ == ExecutionModelFragment) {
+                        const Type* cet = type_of(cur->elem);
+                        if (cet &&
+                            ((cet->kind == Type::Int && cet->width == 16) ||
+                             (cet->kind == Type::Float &&
+                              cet->width == 16)))
+                            comp_stride = 4;
+                    }
                     p.const_offset +=
                         static_cast<int64_t>(idx) * comp_stride;
                 }

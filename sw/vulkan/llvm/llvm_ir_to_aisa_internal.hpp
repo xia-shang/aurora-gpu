@@ -101,6 +101,14 @@ inline bool is_vec4_ty(const std::string& ty) {
     return ty == "<4 x i32>" || ty == "<4 x float>";
 }
 
+// Packed 16-bit vector produced by LLVM InstCombine when 32-bit vector loads
+// or values are narrowed to 16-bit lanes (e.g. 16-bit storage conversion):
+// the four 32-bit GPRs of a <4 x i32> window hold the eight i16 halves in
+// little-endian order (element 2k in the low half of register k).
+inline bool is_vec8_i16_ty(const std::string& ty) {
+    return ty == "<8 x i16>";
+}
+
 inline std::string vec4_elem_ty(const std::string& ty) {
     if (ty == "<4 x i32>") return "i32";
     if (ty == "<4 x float>") return "float";

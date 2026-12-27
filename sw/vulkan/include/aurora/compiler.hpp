@@ -316,11 +316,12 @@ struct GraphicsInfo {
     uint32_t output_stride = 0;
     std::vector<uint32_t> input_locations;
     std::vector<uint32_t> output_locations;
-    // Location-decorated varying types for the bounded StorageInputOutput16
-    // interface.  vertex_outputs is populated by a vertex shader and
-    // fragment_inputs by a fragment shader; every location-decorated varying
-    // is recorded (including 32-bit ones) so the ICD can validate matching
-    // types when either side uses 16-bit components.
+    // Location-decorated varying/output types for the bounded
+    // StorageInputOutput16 interface.  vertex_inputs / vertex_outputs are
+    // populated by a vertex shader and fragment_inputs / fragment_outputs by
+    // a fragment shader; every location-decorated interface variable is
+    // recorded (including 32-bit ones) so the ICD can validate matching types
+    // when either side uses 16-bit components.
     std::vector<StageVarying> vertex_outputs;
     std::vector<StageVarying> vertex_inputs;
     std::vector<StageVarying> fragment_inputs;

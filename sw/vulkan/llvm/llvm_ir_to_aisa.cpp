@@ -463,7 +463,19 @@ bool Backend::can_release_pinned(const std::string& name) const {
     if (pit == phi_last_pred_.end()) return false;
     auto cit = block_ix_.find(current_block_);
     if (cit == block_ix_.end()) return false;
-    return cit->second > pit->second;
+    if (cit->second <= pit->second) return false;
+    // A loop-body block or block reachable from it can appear textually after
+    // the header phi's last predecessor when opt emits an out-of-order
+    // default/handler block (for example LLVM lowerswitch's default leaf).
+    // The phi is still live on the path back to the latch, so keep it pinned
+    // until execution reaches a block outside the natural loop.
+    auto pb = phi_block_.find(name);
+    if (pb != phi_block_.end()) {
+        auto lp = loops_.find(pb->second);
+        if (lp != loops_.end() && lp->second.body.count(current_block_))
+            return false;
+    }
+    return true;
 }
 
 void Backend::free_val(const std::string& name) {
@@ -3481,13 +3493,19 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
         return true;
     }
-    if (name == "@llvm.smin.i32" || name == "@llvm.smax.i32" ||
+    if (name == "@llvm.smin.i8" || name == "@llvm.smax.i8" ||
+        name == "@llvm.umin.i8" || name == "@llvm.umax.i8" ||
+        name == "@llvm.smin.i16" || name == "@llvm.smax.i16" ||
+        name == "@llvm.umin.i16" || name == "@llvm.umax.i16" ||
+        name == "@llvm.smin.i32" || name == "@llvm.smax.i32" ||
         name == "@llvm.umin.i32" || name == "@llvm.umax.i32" ||
         name == "@llvm.smin.i64" || name == "@llvm.smax.i64" ||
         name == "@llvm.umin.i64" || name == "@llvm.umax.i64") {
         if (args.size() != 2)
             return fail("LLVM backend: min/max intrinsic expects 2 operands");
         const bool wide = name.find(".i64") != std::string::npos;
+        const bool narrow8 = name.find(".i8") != std::string::npos;
+        const bool narrow16 = name.find(".i16") != std::string::npos;
         const bool is_min =
             name.find("min") != std::string::npos;
         const bool is_signed =
@@ -3497,6 +3515,39 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             if (!reg_of(args[0], kScratchA, &ra) ||
                 !reg_of(args[1], kScratchB, &rb))
                 return false;
+            if (narrow8 || narrow16) {
+                const int width = narrow8 ? 8 : 16;
+                if (is_signed) {
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchC, ra,
+                                               32 - width, aisa::TYP_U32));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SAR, kScratchC,
+                                               kScratchC, 32 - width,
+                                               aisa::TYP_U32));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchD, rb,
+                                               32 - width, aisa::TYP_U32));
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SAR, kScratchD,
+                                               kScratchD, 32 - width,
+                                               aisa::TYP_U32));
+                } else {
+                    materialize_int(kScratchE, narrow8 ? 0xFF : 0xFFFF);
+                    b_.emit(aisa::make_alu(aisa::alu::AND, kScratchC, ra,
+                                           kScratchE, aisa::TYP_U32));
+                    b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD, rb,
+                                           kScratchE, aisa::TYP_U32));
+                }
+                int rd = alloc_regs(1);
+                if (rd < 0) return false;
+                b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN
+                                              : aisa::alu::MAX,
+                                       rd, kScratchC, kScratchD,
+                                       is_signed ? 0 : 1));
+                materialize_int(kScratchE, narrow8 ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchE,
+                                       aisa::TYP_U32));
+                vals_[lhs] = Val{Val::Reg, narrow8 ? "i8" : "i16", rd, 1, 0,
+                                 0, 0};
+                return true;
+            }
             int rd = alloc_regs(1);
             if (rd < 0) return false;
             b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN : aisa::alu::MAX,

@@ -2089,9 +2089,9 @@ namespace spirv_detail {
         StageScalar in_scalar = StageScalar::Float32;
         uint32_t in_components = 1;
         if (!classify_stage_varying(
-                pt, "graphics input", label, frag_in,
-                "uses 16-bit components, but 16-bit vertex shader inputs are "
-                "not supported by the bounded StorageInputOutput16 subset",
+                pt, "graphics input", label, true,
+                "uses 16-bit components, but 16-bit graphics inputs are not "
+                "supported by the bounded StorageInputOutput16 subset",
                 &in_scalar, &in_components, error))
             return false;
         if (dec->location >= 16)
@@ -2291,10 +2291,9 @@ namespace spirv_detail {
         StageScalar out_scalar = StageScalar::Float32;
         uint32_t out_components = 1;
         if (!classify_stage_varying(
-                pt, "graphics output", label, vert_out,
-                "uses 16-bit components, but 16-bit fragment shader outputs "
-                "are not supported by the bounded StorageInputOutput16 "
-                "subset",
+                pt, "graphics output", label, true,
+                "uses 16-bit components, which are not supported by the "
+                "bounded StorageInputOutput16 subset",
                 &out_scalar, &out_components, error))
             return false;
         if (frag_out && dec->location > 3)

@@ -168,6 +168,50 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         vals_[lhs] = Val{Val::Reg, "i32", out, 1, 0, 0, 0};
         return true;
     }
+    if ((ty == "i8" || ty == "i16") &&
+        (op == "udiv" || op == "sdiv" || op == "urem" || op == "srem")) {
+        const bool signed_op = op == "sdiv" || op == "srem";
+        const int width = ty == "i8" ? 8 : 16;
+        int ra = -1, rb = -1;
+        if (!reg_of(a, kScratchA, &ra) ||
+            !reg_of(b, kScratchB, &rb))
+            return false;
+        int pa = alloc_regs(2), pb = alloc_regs(2), pr = alloc_regs(2);
+        int out = alloc_regs(1);
+        if (pa < 0 || pb < 0 || pr < 0 || out < 0) return false;
+        if (signed_op) {
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchC, ra,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SAR, kScratchC, kScratchC,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchD, rb,
+                                       32 - width, aisa::TYP_U32));
+            b_.emit(aisa::make_alu_imm(aisa::alu::SAR, kScratchD, kScratchD,
+                                       32 - width, aisa::TYP_U32));
+        } else {
+            materialize_int(kScratchE, width == 8 ? 0xFF : 0xFFFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchC, ra, kScratchE,
+                                   aisa::TYP_U32));
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD, rb, kScratchE,
+                                   aisa::TYP_U32));
+        }
+        b_.emit(aisa::make_sys_ext64(signed_op, pa, kScratchC));
+        b_.emit(aisa::make_sys_ext64(signed_op, pb, kScratchD));
+        const bool quotient = op == "udiv" || op == "sdiv";
+        const uint8_t wkind = quotient ? aisa::sys::WIDE_DIV
+                                       : aisa::sys::WIDE_REM;
+        b_.emit(aisa::make_sys_wide64(wkind, pr, pa, pb,
+                                      signed_op ? 0 : 1));
+        b_.emit(aisa::make_mov(out, pr));
+        materialize_int(kScratchE, width == 8 ? 0xFF : 0xFFFF);
+        b_.emit(aisa::make_alu(aisa::alu::AND, out, out, kScratchE,
+                               aisa::TYP_U32));
+        free_regs(pa, 2);
+        free_regs(pb, 2);
+        free_regs(pr, 2);
+        vals_[lhs] = Val{Val::Reg, ty, out, 1, 0, 0, 0};
+        return true;
+    }
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     if ((ty == "i8" || ty == "i16") && (op == "ashr" || op == "lshr")) {
@@ -446,6 +490,24 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
         return true;
     }
     if (op == "bitcast") {
+        if (is_vec8_i16_ty(from_ty) || is_vec8_i16_ty(to_ty)) {
+            const bool ok =
+                (is_vec8_i16_ty(from_ty) &&
+                 (is_vec4_ty(to_ty) || is_vec8_i16_ty(to_ty))) ||
+                (is_vec4_ty(from_ty) && is_vec8_i16_ty(to_ty));
+            if (!ok)
+                return fail("LLVM backend: unsupported 16-bit packed vector "
+                            "bitcast from " + from_ty + " to " + to_ty);
+            if ((v.kind != Val::Reg && v.kind != Val::Ptr) || v.nregs != 4)
+                return fail("LLVM backend: packed 16-bit vector bitcast "
+                            "operand is not a four-register GPR window");
+            int rd = alloc_vec4();
+            if (rd < 0) return false;
+            for (int i = 0; i < 4; ++i)
+                b_.emit(aisa::make_mov(rd + i, v.reg + i));
+            vals_[lhs] = Val{Val::Reg, to_ty, rd, 4, 0, 0, 0};
+            return true;
+        }
         if (type_size(from_ty) != type_size(to_ty))
             return fail("LLVM backend: bitcast between different sizes");
         if (is_vec4_ty(from_ty) && is_vec4_ty(to_ty)) {
@@ -487,7 +549,9 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             }
             return true;
         }
-        if (from_ty == "i1" && (to_ty == "i32" || to_ty == "i64")) {
+        if (from_ty == "i1" &&
+            (to_ty == "i8" || to_ty == "i16" || to_ty == "i32" ||
+             to_ty == "i64")) {
             int r32 = alloc_regs(1);
             if (r32 < 0) return false;
             if (v.kind == Val::Pred) {
@@ -515,6 +579,13 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                                            kScratchB, aisa::TYP_U32));
                 }
             }
+            if (to_ty == "i8" || to_ty == "i16") {
+                materialize_int(kScratchB, to_ty == "i8" ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, r32, r32, kScratchB,
+                                       aisa::TYP_U32));
+                vals_[lhs] = Val{Val::Reg, to_ty, r32, 1, 0, 0, 0};
+                return true;
+            }
             if (to_ty == "i32") {
                 vals_[lhs] = Val{Val::Reg, "i32", r32, 1, 0, 0, 0};
                 return true;
@@ -535,6 +606,32 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
             int rd = alloc_regs(2);
             if (rd < 0) return false;
             b_.emit(aisa::make_sys_ext64(op == "sext", rd, ra));
+            vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+            return true;
+        }
+        if ((from_ty == "i8" || from_ty == "i16") && to_ty == "i64") {
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            const int width = from_ty == "i8" ? 8 : 16;
+            int r32 = alloc_regs(1);
+            if (r32 < 0) return false;
+            if (op == "zext") {
+                materialize_int(kScratchB, width == 8 ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, r32, ra, kScratchB,
+                                       aisa::TYP_U32));
+            } else {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, r32, ra,
+                                           32 - width, aisa::TYP_U32));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, r32, r32,
+                                           32 - width, aisa::TYP_U32));
+            }
+            int rd = alloc_regs(2);
+            if (rd < 0) {
+                free_regs(r32, 1);
+                return false;
+            }
+            b_.emit(aisa::make_sys_ext64(op == "sext", rd, r32));
+            free_regs(r32, 1);
             vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
             return true;
         }
@@ -1397,18 +1494,40 @@ bool Backend::lower_extractelement(const std::string& lhs,
     if (!parse_typed(parts[0], &vty, &vv) ||
         !parse_typed(parts[1], &ity, &iv))
         return fail("LLVM backend: malformed extractelement operands");
-    if (!is_vec4_ty(vty))
-        return fail("LLVM backend: extractelement supports only <4 x i32> / "
-                    "<4 x float>");
+    const bool packed16 = is_vec8_i16_ty(vty);
+    if (!is_vec4_ty(vty) && !packed16)
+        return fail("LLVM backend: extractelement supports only <4 x i32>, "
+                    "<4 x float> and <8 x i16>");
     Val v, idx;
     if (!resolve(vv, vty, &v)) return false;
     if ((v.kind != Val::Reg && v.kind != Val::Ptr) || v.nregs != 4)
         return fail("LLVM backend: extractelement vector is not a "
                     "four-register GPR window");
+    const int64_t max_idx = packed16 ? 7 : 3;
     if (!resolve(iv, ity, &idx) || idx.kind != Val::ImmInt ||
-        idx.imm < 0 || idx.imm > 3)
+        idx.imm < 0 || idx.imm > max_idx)
         return fail("LLVM backend: extractelement index must be constant "
-                    "0..3");
+                    "0.." + std::to_string(max_idx));
+    if (packed16) {
+        const int word = static_cast<int>(idx.imm / 2);
+        const bool high = (idx.imm & 1) != 0;
+        const int src_reg = v.reg + word;
+        if (reg_refs_[src_reg] <= 0)
+            return fail("LLVM backend: extractelement component register is "
+                        "not live");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (high) {
+            b_.emit(aisa::make_alu_imm(aisa::alu::SHR, rd, src_reg, 16,
+                                       aisa::TYP_U32));
+        } else {
+            materialize_int(kScratchA, 0xFFFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, rd, src_reg, kScratchA,
+                                   aisa::TYP_U32));
+        }
+        vals_[lhs] = Val{Val::Reg, "i16", rd, 1, 0, 0, 0};
+        return true;
+    }
     // Alias the component inside the loaded/live vector window instead of
     // copying; the reference count keeps the physical register alive until
     // both the vector value and every extracted component are released.

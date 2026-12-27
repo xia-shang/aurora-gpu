@@ -1557,7 +1557,9 @@ endforeach()
 # flat/smooth probes and the loud negative compiler/pipeline matrix).
 foreach(shader io16_flat.vert io16_flat.frag io16_smooth.vert
         io16_smooth.frag io16_match_bad.frag io16_bad_vertex_in.vert
-        io16_bad_frag_out.frag io16_bad_matrix.vert io16_bad_array.vert)
+        io16_bad_frag_out.frag io16_bad_matrix.vert io16_bad_array.vert
+        io16_vin_flat.vert io16_vin_flat.frag io16_fout_min.vert
+        io16_fout_float.frag io16_fout_sint.frag io16_fout_uint.frag)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -1617,7 +1619,37 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_storage16_compute.comp ALL
   DEPENDS "${DEMO_SPV_DIR}/storage16_compute.comp.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/storage16_type_ext.comp.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_type_ext.comp"
+          -o "${DEMO_SPV_DIR}/storage16_type_ext.comp.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_type_ext.comp"
+  COMMENT "glslangValidator storage16_type_ext.comp (vulkan1.1)"
+  VERBATIM)
+add_custom_target(shader_storage16_type_ext.comp ALL
+  DEPENDS "${DEMO_SPV_DIR}/storage16_type_ext.comp.spv")
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/storage16_switch.comp.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_switch.comp"
+          -o "${DEMO_SPV_DIR}/storage16_switch.comp.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_switch.comp"
+  COMMENT "glslangValidator storage16_switch.comp (vulkan1.1)"
+  VERBATIM)
+add_custom_target(shader_storage16_switch.comp ALL
+  DEPENDS "${DEMO_SPV_DIR}/storage16_switch.comp.spv")
 if(SPIRV_AS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/storage16_u16_scmp.comp.spv"
+    COMMAND "${SPIRV_AS}" --target-env spv1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_u16_scmp.comp.spvasm"
+            -o "${DEMO_SPV_DIR}/storage16_u16_scmp.comp.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/storage16_u16_scmp.comp.spvasm"
+    COMMENT "spirv-as storage16_u16_scmp.comp.spvasm (spv1.3)"
+    VERBATIM)
+  add_custom_target(shader_storage16_u16_scmp.comp ALL
+    DEPENDS "${DEMO_SPV_DIR}/storage16_u16_scmp.comp.spv")
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/storage16_bad_noext.comp.spv"
     COMMAND "${SPIRV_AS}" --target-env spv1.0
@@ -1629,6 +1661,7 @@ if(SPIRV_AS)
   add_custom_target(shader_storage16_bad_noext.comp ALL
     DEPENDS "${DEMO_SPV_DIR}/storage16_bad_noext.comp.spv")
 else()
+  add_custom_target(shader_storage16_u16_scmp.comp)
   add_custom_target(shader_storage16_bad_noext.comp)
 endif()
 foreach(shader storage16_round.comp storage16_ubo_only.comp
@@ -1769,7 +1802,10 @@ add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
   shader_io16_bad_vertex_in.vert shader_io16_bad_frag_out.frag
   shader_io16_bad_matrix.vert shader_io16_bad_array.vert
   shader_io16_bad_nonflat_int.frag shader_io16_bad_builtin.frag
-  shader_io16_bad_nocap.vert)
+  shader_io16_bad_nocap.vert shader_io16_vin_flat.vert
+  shader_io16_vin_flat.frag shader_io16_fout_min.vert
+  shader_io16_fout_float.frag shader_io16_fout_sint.frag
+  shader_io16_fout_uint.frag)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -1800,6 +1836,8 @@ target_link_libraries(test_llvm_compiler PRIVATE aurora_compiler_llvm
 target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
+  shader_storage16_type_ext.comp shader_storage16_switch.comp
+  shader_storage16_u16_scmp.comp
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
   shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
   shader_glsl_rtl_ops shader_uniform_switch
@@ -3043,7 +3081,10 @@ add_dependencies(test_io16 shader_io16_flat.vert shader_io16_flat.frag
   shader_io16_match_bad.frag shader_io16_bad_vertex_in.vert
   shader_io16_bad_frag_out.frag shader_io16_bad_matrix.vert
   shader_io16_bad_array.vert shader_io16_bad_nonflat_int.frag
-  shader_io16_bad_builtin.frag shader_io16_bad_nocap.vert)
+  shader_io16_bad_builtin.frag shader_io16_bad_nocap.vert
+  shader_io16_vin_flat.vert shader_io16_vin_flat.frag
+  shader_io16_fout_min.vert shader_io16_fout_float.frag
+  shader_io16_fout_sint.frag shader_io16_fout_uint.frag)
 add_test(NAME io16_host COMMAND test_io16)
 
 # Vulkan 1.1 16-bit storage completeness host tests (all four feature bits,

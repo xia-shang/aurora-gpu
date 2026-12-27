@@ -1393,10 +1393,23 @@ namespace spirv_detail {
                         return false;
                 return true;
             }
-            const uint32_t comp_stride =
+            uint32_t comp_stride =
                 (p.matrix_row_major && p.matrix_stride != 0)
                     ? p.matrix_stride
                     : size_bytes(vt->elem);
+            // Fragment shader outputs are staged in the canonical 4x32-bit
+            // per-location colour record.  16-bit outputs are converted to
+            // their 32-bit float/integer value and occupy 4 bytes per
+            // component, matching the ROP colour source layout while keeping
+            // vertex/fragment varying records packed at 2 bytes per half.
+            if (p.space == Ptr::Space::StageOut &&
+                exec_model_ == ExecutionModelFragment) {
+                const Type* et = type_of(vt->elem);
+                if (et &&
+                    ((et->kind == Type::Int && et->width == 16) ||
+                     (et->kind == Type::Float && et->width == 16)))
+                    comp_stride = 4;
+            }
             for (uint32_t c = 0; c < v.count(); ++c) {
                 Ptr q = p;
                 q.const_offset += static_cast<int64_t>(c) * comp_stride;
@@ -1460,6 +1473,21 @@ namespace spirv_detail {
             const std::string tmp =
                 tmp_expr("trunc i32 " + v.text + " to i8");
             emit_line("store i8 " + tmp + ", ptr " + store_ptr + ", align 1");
+            return true;
+        }
+        if (t && (t->kind == Type::Int || t->kind == Type::Float) &&
+            t->width == 16 && q.space == Ptr::Space::StageOut &&
+            exec_model_ == ExecutionModelFragment) {
+            // Fragment shader outputs are converted to the attachment
+            // pipeline's 32-bit source representation in the colour slot.
+            if (t->kind == Type::Float) {
+                const std::string f = f16_to_f32_value(v.text);
+                emit_line("store float " + f + ", ptr " + store_ptr +
+                          ", align 4");
+            } else {
+                emit_line("store i32 " + v.text + ", ptr " + store_ptr +
+                          ", align 4");
+            }
             return true;
         }
         if (t && t->kind == Type::Int && t->width == 16) {
