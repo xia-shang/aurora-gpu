@@ -1236,6 +1236,337 @@ bool test_blit_image2(Ctx& ctx, std::vector<uint8_t>& dump) {
     return true;
 }
 
+// 3D blits (z-axis mirror/trilinear) and compressed-format compatibility:
+// BC1 UNORM/SRGB/BC4 raw block copies, ASTC4x4 <-> R32G32B32A32 block-extent
+// scaling, and loud rejection of incompatible compressed block extents.
+bool test_transfer_3d_and_compressed_compat(Ctx& ctx) {
+    const VkImageUsageFlags xfer =
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    bool ok = true;
+
+    // ---- 3D nearest mirrored-z blit (core vkCmdBlitImage) ----------------
+    {
+        Image src{}, dst{};
+        if (!create_image(ctx, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4,
+                          4, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &src) ||
+            !create_image(ctx, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4,
+                          4, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &dst))
+            return false;
+        for (uint32_t z = 0; z < 4; ++z)
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x)
+                    for (uint32_t c = 0; c < 4; ++c)
+                        src.mapped[((z * 4 + y) * 4 + x) * 4 + c] =
+                            static_cast<uint8_t>((x * 37 + y * 19 +
+                                                  z * 61 + c * 11 + 5) &
+                                                 0xFF);
+        std::memset(dst.mapped, 0xEE, dst.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkImageBlit r{};
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffsets[0] = {0, 0, 0};
+        r.srcOffsets[1] = {4, 4, 4};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstOffsets[0] = {0, 0, 4};
+        r.dstOffsets[1] = {4, 4, 0};
+        vkCmdBlitImage(ctx.cb, src.image, VK_IMAGE_LAYOUT_GENERAL,
+                       dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r,
+                       VK_FILTER_NEAREST);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        bool exact = cmd_ok;
+        for (uint32_t z = 0; z < 4 && exact; ++z)
+            for (uint32_t y = 0; y < 4 && exact; ++y)
+                for (uint32_t x = 0; x < 4 && exact; ++x)
+                    if (std::memcmp(dst.mapped + ((z * 4 + y) * 4 + x) * 4,
+                                    src.mapped +
+                                        (((3 - z) * 4 + y) * 4 + x) * 4,
+                                    4) != 0)
+                        exact = false;
+        EXPECT(exact, "vkCmdBlitImage 3D nearest mirrored-z exact");
+        if (exact)
+            ::printf("ok   blit 3D: nearest mirrored-z 4x4x4 voxel-exact\n");
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+        ok = ok && exact;
+    }
+
+    // ---- 3D trilinear scaling blit (vkCmdBlitImage2) ---------------------
+    {
+        Image src{}, dst{};
+        if (!create_image(ctx, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 4,
+                          4, 4, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &src) ||
+            !create_image(ctx, VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, 2,
+                          2, 2, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &dst))
+            return false;
+        const uint8_t zr[4] = {0, 64, 128, 255};
+        for (uint32_t z = 0; z < 4; ++z)
+            for (uint32_t y = 0; y < 4; ++y)
+                for (uint32_t x = 0; x < 4; ++x) {
+                    uint8_t* p = src.mapped + ((z * 4 + y) * 4 + x) * 4;
+                    p[0] = zr[z];
+                    p[1] = 100;
+                    p[2] = 200;
+                    p[3] = 255;
+                }
+        std::memset(dst.mapped, 0xEE, dst.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkImageBlit2 r{};
+        r.sType = VK_STRUCTURE_TYPE_IMAGE_BLIT_2;
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffsets[0] = {0, 0, 0};
+        r.srcOffsets[1] = {4, 4, 4};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstOffsets[0] = {0, 0, 0};
+        r.dstOffsets[1] = {2, 2, 2};
+        VkBlitImageInfo2 info{};
+        info.sType = VK_STRUCTURE_TYPE_BLIT_IMAGE_INFO_2;
+        info.srcImage = src.image;
+        info.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        info.dstImage = dst.image;
+        info.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        info.regionCount = 1;
+        info.pRegions = &r;
+        info.filter = VK_FILTER_LINEAR;
+        vkCmdBlitImage2(ctx.cb, &info);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        const int expected_r[2] = {32, 192};
+        bool lin_ok = cmd_ok;
+        for (uint32_t z = 0; z < 2 && lin_ok; ++z)
+            for (uint32_t y = 0; y < 2 && lin_ok; ++y)
+                for (uint32_t x = 0; x < 2 && lin_ok; ++x) {
+                    const uint8_t* p =
+                        dst.mapped + ((z * 2 + y) * 2 + x) * 4;
+                    if (std::abs(static_cast<int>(p[0]) -
+                                 expected_r[z]) > 2 ||
+                        std::abs(static_cast<int>(p[1]) - 100) > 2 ||
+                        std::abs(static_cast<int>(p[2]) - 200) > 2 ||
+                        p[3] != 255)
+                        lin_ok = false;
+                }
+        EXPECT(lin_ok, "vkCmdBlitImage2 3D trilinear scaling 4x4x4->2x2x2");
+        if (lin_ok)
+            ::printf("ok   blit 3D: linear scaling interpolates the z axis\n");
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+        ok = ok && lin_ok;
+    }
+
+    // ---- compressed format compatibility and block-extent scaling --------
+    {
+        Image bc1{}, bcsrgb{}, bc4{}, bc2{}, astc4{}, astc8{}, r32{};
+        bool setup =
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_BC1_RGBA_UNORM_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &bc1) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_BC1_RGBA_SRGB_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &bcsrgb) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_BC4_UNORM_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &bc4) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_BC2_UNORM_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &bc2) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_ASTC_4x4_UNORM_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &astc4) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_ASTC_8x8_UNORM_BLOCK, 8, 8, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &astc8) &&
+            create_image(ctx, VK_IMAGE_TYPE_2D,
+                         VK_FORMAT_R32G32B32A32_SFLOAT, 2, 2, 1, 1, 1,
+                         VK_SAMPLE_COUNT_1_BIT, xfer, &r32);
+        if (!setup) return false;
+        auto copy_img = [&](Image& src, Image& dst, VkExtent3D extent)
+            -> bool {
+            const bool cb_ok = begin_cb(ctx);
+            VkImageCopy2 r{};
+            r.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.extent = extent;
+            VkCopyImageInfo2 ci{};
+            ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+            ci.srcImage = src.image;
+            ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.dstImage = dst.image;
+            ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ci.regionCount = 1;
+            ci.pRegions = &r;
+            vkCmdCopyImage2(ctx.cb, &ci);
+            return cb_ok && end_submit(ctx);
+        };
+        std::vector<uint8_t> pat(64);
+        for (size_t i = 0; i < pat.size(); ++i)
+            pat[i] = static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+        std::memcpy(bc1.mapped, pat.data(), 32);
+        std::memset(bcsrgb.mapped, 0xEE, bcsrgb.size);
+        bool raw_ok = copy_img(bc1, bcsrgb, {8, 8, 1});
+        raw_ok = raw_ok &&
+                 std::memcmp(bcsrgb.mapped, pat.data(), 32) == 0;
+        std::memset(bc1.mapped, 0xEE, bc1.size);
+        raw_ok = raw_ok && copy_img(bcsrgb, bc1, {8, 8, 1});
+        raw_ok = raw_ok &&
+                 std::memcmp(bc1.mapped, pat.data(), 32) == 0;
+        EXPECT(raw_ok,
+               "BC1_UNORM <-> BC1_SRGB copies are raw block exact");
+        std::memset(bc4.mapped, 0xEE, bc4.size);
+        bool compat_ok = raw_ok && copy_img(bc1, bc4, {8, 8, 1});
+        compat_ok = compat_ok &&
+                    std::memcmp(bc4.mapped, pat.data(), 32) == 0;
+        EXPECT(compat_ok, "BC1 <-> BC4 same-block-extent copy is raw exact");
+        std::memcpy(astc4.mapped, pat.data(), 64);
+        std::memset(r32.mapped, 0xEE, r32.size);
+        bool scale_ok = copy_img(astc4, r32, {8, 8, 1});
+        scale_ok = scale_ok &&
+                   std::memcmp(r32.mapped, pat.data(), 64) == 0;
+        EXPECT(scale_ok,
+               "ASTC4x4 -> R32G32B32A32 block-extent scaling exact");
+        for (size_t i = 0; i < pat.size(); ++i)
+            pat[i] = static_cast<uint8_t>((i * 53 + 11) & 0xFF);
+        std::memcpy(r32.mapped, pat.data(), 64);
+        std::memset(astc4.mapped, 0xEE, astc4.size);
+        scale_ok = copy_img(r32, astc4, {2, 2, 1}) && scale_ok;
+        scale_ok = scale_ok &&
+                   std::memcmp(astc4.mapped, pat.data(), 64) == 0;
+        EXPECT(scale_ok,
+               "R32G32B32A32 -> ASTC4x4 block-extent scaling exact");
+        if (compat_ok && scale_ok)
+            ::printf("ok   compressed compatibility: BC1 UNORM/SRGB/BC4, "
+                     "BC1<->BC4 and ASTC4x4<->RGBA32F block-extent scaling "
+                     "exact\n");
+        // Incompatible block sizes (BC1 8B vs BC2 16B) and differing
+        // compressed block extents (ASTC4x4 vs ASTC8x8) reject loudly and
+        // leave the destination untouched.
+        std::memset(bc2.mapped, 0xCC, bc2.size);
+        std::memset(astc8.mapped, 0xCC, astc8.size);
+        (void)begin_cb(ctx);
+        VkImageCopy2 r{};
+        r.sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2;
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.extent = {8, 8, 1};
+        VkCopyImageInfo2 ci{};
+        ci.sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2;
+        ci.srcImage = bc1.image;
+        ci.srcImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.dstImage = bc2.image;
+        ci.dstImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        ci.regionCount = 1;
+        ci.pRegions = &r;
+        vkCmdCopyImage2(ctx.cb, &ci);
+        ci.srcImage = astc4.image;
+        ci.dstImage = astc8.image;
+        vkCmdCopyImage2(ctx.cb, &ci);
+        const bool neg_submit = end_submit(ctx);
+        bool untouched = true;
+        for (size_t i = 0; i < static_cast<size_t>(bc2.size); ++i)
+            if (bc2.mapped[i] != 0xCC) untouched = false;
+        for (size_t i = 0; i < static_cast<size_t>(astc8.size); ++i)
+            if (astc8.mapped[i] != 0xCC) untouched = false;
+        EXPECT(neg_submit && untouched,
+               "incompatible compressed copies reject without modifying data");
+        ok = ok && compat_ok && scale_ok && neg_submit && untouched;
+        destroy_image(ctx, &r32);
+        destroy_image(ctx, &astc8);
+        destroy_image(ctx, &astc4);
+        destroy_image(ctx, &bc2);
+        destroy_image(ctx, &bc4);
+        destroy_image(ctx, &bcsrgb);
+        destroy_image(ctx, &bc1);
+    }
+    return ok;
+}
+
+// VK_WHOLE_SIZE fill rounds the remaining range down to a multiple of four
+// bytes (leaving the trailing partial word untouched), and a LINEAR blit is
+// accepted when the source format has the linear-filter feature even if the
+// destination format lacks it (destination only needs BLIT_DST).
+bool test_fill_whole_size_and_dst_linear_blit(Ctx& ctx) {
+    bool ok = true;
+
+    // ---- vkCmdFillBuffer VK_WHOLE_SIZE non-multiple-of-4 range -----------
+    {
+        Buffer buf{};
+        if (!make_buffer(ctx, 19, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &buf))
+            return false;
+        std::memset(buf.mapped, 0x5A, buf.size);
+        bool cmd_ok = begin_cb(ctx);
+        vkCmdFillBuffer(ctx.cb, buf.buffer, 4, VK_WHOLE_SIZE, 0xA1B2C3D4u);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        const uint8_t* p = static_cast<const uint8_t*>(buf.mapped);
+        const uint8_t word[4] = {0xD4, 0xC3, 0xB2, 0xA1};
+        bool exact = cmd_ok;
+        for (size_t i = 0; i < 4 && exact; ++i)
+            if (p[i] != 0x5A) exact = false;
+        for (size_t i = 16; i < 19 && exact; ++i)
+            if (p[i] != 0x5A) exact = false;
+        for (size_t i = 0; i < 12 && exact; ++i)
+            if (p[4 + i] != word[i % 4]) exact = false;
+        EXPECT(exact, "vkCmdFillBuffer VK_WHOLE_SIZE rounds down to 4 bytes");
+        if (exact)
+            ::printf("ok   fill buffer: VK_WHOLE_SIZE offset 4 size 19 fills "
+                     "12 bytes and preserves tail\n");
+        destroy_buffer(ctx, &buf);
+        ok = ok && exact;
+    }
+
+    // ---- LINEAR blit with nearest-only (no linear-filter) destination -----
+    {
+        VkFormatProperties dp{};
+        vkGetPhysicalDeviceFormatProperties(
+            ctx.phys, VK_FORMAT_R32G32B32A32_SFLOAT, &dp);
+        const bool dst_has_blit =
+            (dp.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) != 0;
+        const bool dst_has_linear =
+            (dp.linearTilingFeatures &
+             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+        EXPECT(dst_has_blit && !dst_has_linear,
+               "R32G32B32A32_SFLOAT is BLIT_DST without linear-filter");
+        const VkImageUsageFlags xfer =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        Image src{}, dst{};
+        if (!create_image(ctx, VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 2,
+                          1, 1, 1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &src) ||
+            !create_image(ctx, VK_IMAGE_TYPE_2D,
+                          VK_FORMAT_R32G32B32A32_SFLOAT, 1, 1, 1, 1, 1,
+                          VK_SAMPLE_COUNT_1_BIT, xfer, &dst))
+            return false;
+        const uint8_t px[8] = {255, 0, 0, 255, 0, 255, 0, 255};
+        std::memcpy(src.mapped, px, sizeof px);
+        std::memset(dst.mapped, 0, dst.size);
+        bool cmd_ok = begin_cb(ctx);
+        VkImageBlit r{};
+        r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.srcOffsets[0] = {0, 0, 0};
+        r.srcOffsets[1] = {2, 1, 1};
+        r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.dstOffsets[0] = {0, 0, 0};
+        r.dstOffsets[1] = {1, 1, 1};
+        vkCmdBlitImage(ctx.cb, src.image, VK_IMAGE_LAYOUT_GENERAL,
+                       dst.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r,
+                       VK_FILTER_LINEAR);
+        cmd_ok = cmd_ok && end_submit(ctx);
+        float out[4] = {};
+        std::memcpy(out, dst.mapped, sizeof out);
+        bool lin_ok = cmd_ok &&
+                      std::fabs(out[0] - 0.5f) < 1e-3f &&
+                      std::fabs(out[1] - 0.5f) < 1e-3f &&
+                      std::fabs(out[2]) < 1e-3f &&
+                      std::fabs(out[3] - 1.0f) < 1e-3f;
+        EXPECT(lin_ok,
+               "LINEAR blit to R32G32B32A32_SFLOAT destination accepted and exact");
+        if (lin_ok)
+            ::printf("ok   blit linear: nearest-only RGBA32F destination "
+                     "accepted, 2x1->1x1 average exact\n");
+        destroy_image(ctx, &dst);
+        destroy_image(ctx, &src);
+        ok = ok && lin_ok;
+    }
+    return ok;
+}
+
 // Copy/blit breadth extensions: allowed overlapping source regions in both
 // buffer/image directions, size-compatible format aliases (RGBA8_UINT ->
 // R32_UINT, RGBA8 <-> BGRA8), same-sample-count MSAA image copy regions and
@@ -1967,6 +2298,8 @@ bool run_positive() {
     ok = test_copy_buffer2(ctx, dump) && ok;
     ok = test_copy_image2(ctx, dump) && ok;
     ok = test_blit_image2(ctx, dump) && ok;
+    ok = test_transfer_3d_and_compressed_compat(ctx) && ok;
+    ok = test_fill_whole_size_and_dst_linear_blit(ctx) && ok;
     ok = test_copy_breadth_extras(ctx) && ok;
     ok = test_resolve_image2(ctx, 4, dump) && ok;
     ok = test_resolve_image2(ctx, 8, dump) && ok;
@@ -2136,7 +2469,11 @@ bool run_negative() {
     {
         Image img{}, img2{}, fourx{}, bad_usage_img{}, compressed{},
             compressed16{}, compressed_srgb{}, bc_array{}, d3d{};
-        Image srgb{};
+        Image mismatch{};
+        any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8_UNORM, 8, 8, 1,
+                          1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &mismatch,
+                          0x9A) &&
+                 any_ok;
         any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1,
                           2, 2, VK_SAMPLE_COUNT_1_BIT, xfer, &img, 0x44) &&
                  any_ok;
@@ -2204,9 +2541,6 @@ bool run_negative() {
             if (bad == VK_SUCCESS)
                 vkDestroyImage(ctx.device, vol, nullptr);
         }
-        any_ok = make_img(VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_SRGB, 8, 8, 1,
-                          1, 1, VK_SAMPLE_COUNT_1_BIT, xfer, &srgb, 0x9A) &&
-                 any_ok;
         Buffer buf{}, bad_buf{};
         any_ok = make_buffer(ctx, 512,
                              VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
@@ -2221,6 +2555,8 @@ bool run_negative() {
         const std::vector<uint8_t> img_before(img.mapped, img.mapped + img.size);
         const std::vector<uint8_t> img2_before(img2.mapped,
                                                img2.mapped + img2.size);
+        const std::vector<uint8_t> mismatch_before(
+            mismatch.mapped, mismatch.mapped + mismatch.size);
         const std::vector<uint8_t> bad_before(bad_usage_img.mapped,
                                               bad_usage_img.mapped +
                                                   bad_usage_img.size);
@@ -2515,10 +2851,10 @@ bool run_negative() {
                     return b;
                 }());
             }
-            // format mismatch (sRGB destination)
+            // format mismatch (different texel block size)
             bad_i2i(ic, [&] {
                 VkCopyImageInfo2 b = ii;
-                b.dstImage = srgb.image;
+                b.dstImage = mismatch.image;
                 return b;
             }());
             // missing transfer usage on destination
@@ -2571,7 +2907,9 @@ bool run_negative() {
                 vkCmdCopyImage2(ctx.cb, &b);
             }
             // G6.6r.5 BC partial image-to-image negatives: misaligned
-            // offsets/extents and UNORM<->SRGB/BC1<->BC2 format mismatches.
+            // offsets/extents and BC1<->BC2 block-size mismatches.  (UNORM
+            // <-> sRGB of the same compressed block layout is a valid raw
+            // block copy and is covered positively elsewhere.)
             {
                 VkImageCopy2 r2 = ic;
                 r2.srcOffset = {2, 0, 0};
@@ -2587,11 +2925,6 @@ bool run_negative() {
                 vkCmdCopyImage2(ctx.cb, &b);
                 r2 = ic;
                 r2.extent = {8, 8, 1};
-                b.dstImage = compressed_srgb.image;  // UNORM -> sRGB
-                vkCmdCopyImage2(ctx.cb, &b);
-                b.srcImage = compressed_srgb.image;
-                b.dstImage = compressed.image;  // sRGB -> UNORM
-                vkCmdCopyImage2(ctx.cb, &b);
                 b.srcImage = compressed.image;
                 b.dstImage = compressed16.image;  // BC1 -> BC2
                 vkCmdCopyImage2(ctx.cb, &b);
@@ -2646,6 +2979,9 @@ bool run_negative() {
             std::memcmp(img.mapped, img_before.data(), img.size) == 0;
         const bool u_img2 =
             std::memcmp(img2.mapped, img2_before.data(), img2.size) == 0;
+        const bool u_mismatch =
+            std::memcmp(mismatch.mapped, mismatch_before.data(),
+                        mismatch.size) == 0;
         const bool u_bad =
             std::memcmp(bad_usage_img.mapped, bad_before.data(),
                         bad_usage_img.size) == 0;
@@ -2658,8 +2994,10 @@ bool run_negative() {
                         compressed_srgb.size) == 0 &&
             std::memcmp(bc_array.mapped, bca_before.data(),
                         bc_array.size) == 0;
-        const bool untouched = u_img && u_img2 && u_bad && u_comp;
+        const bool untouched =
+            u_img && u_img2 && u_mismatch && u_bad && u_comp;
         if (!u_img) ::printf("info: img changed\n");
+        if (!u_mismatch) ::printf("info: mismatch image changed\n");
         if (!u_img2) {
             size_t at = 0;
             while (at < img2.size && img2.mapped[at] == img2_before[at]) ++at;
@@ -2678,7 +3016,7 @@ bool run_negative() {
         any_ok = any_ok && untouched;
         destroy_buffer(ctx, &bad_buf);
         destroy_buffer(ctx, &buf);
-        destroy_image(ctx, &srgb);
+        destroy_image(ctx, &mismatch);
         destroy_image(ctx, &d3d);
         destroy_image(ctx, &bc_array);
         destroy_image(ctx, &compressed_srgb);

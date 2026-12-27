@@ -1949,8 +1949,8 @@ bool test_create_negative_matrix(Ctx& ctx) {
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 0, one, 0, sampled);
     fail("arrayLayers 257 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 257, one, 0, sampled);
-    fail("cube layer count 8 rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 8, one,
+    fail("cube layer count 5 rejected", VK_IMAGE_TYPE_2D,
+         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 5, one,
          VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled);
     fail("non-square cube rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 4, 1, 1, 6, one,

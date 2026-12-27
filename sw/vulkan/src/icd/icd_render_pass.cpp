@@ -1628,10 +1628,12 @@ static VkResult validate_imageless_attachment_infos(
                   what);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (layers != 1) {
-        ICD_ERROR("%s: imageless framebuffer layers must be 1%s", what,
-                  rp->multiview ? " (multiview selects layers via the view "
-                                  "mask)" : "");
+    if (layers == 0 || layers > kMaxImageArrayLayers ||
+        (rp->multiview && layers != 1)) {
+        ICD_ERROR("%s: framebuffer layers %u is invalid%s", what, layers,
+                  rp->multiview ? " (multiview requires layers=1 and selects "
+                                  "layers via the view mask)"
+                                : "");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     for (size_t i = 0; i < expected.size(); ++i) {
@@ -1673,10 +1675,12 @@ static VkResult validate_imageless_attachment_infos(
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!rp->multiview) {
-            if (info.layer_count != 1) {
+            if ((layers == 1 && info.layer_count != 1) ||
+                (layers > 1 && info.layer_count < layers)) {
                 ICD_ERROR("%s: non-multiview %s attachment %u image info "
-                          "layerCount must be 1 (got %u)", what, e.role,
-                          e.index, info.layer_count);
+                          "layerCount must be 1 when layers=1 or at least "
+                          "framebuffer layers=%u (got %u)", what, e.role,
+                          e.index, layers, info.layer_count);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         } else {
@@ -1868,6 +1872,12 @@ VkResult resolve_imageless_framebuffer_views(
         }
         if (!layer_view_ok(v, e.min_layers, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!fb->render_pass->multiview && v->layer_count < fb->layers) {
+            ICD_ERROR("%s: %s attachment %u view layerCount %u is smaller than "
+                      "the %u framebuffer layer(s)", what, e.role, e.index,
+                      v->layer_count, fb->layers);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (!multiview_sample_ok(v, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (v->image->info.samples != e.samples) {
@@ -1984,10 +1994,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                   "(got %ux%u)", pCreateInfo->width, pCreateInfo->height);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (pCreateInfo->layers != 1) {
-        ICD_ERROR("vkCreateFramebuffer: layers must be 1%s",
-                  rp->multiview ? " (multiview selects layers via the view "
-                                  "mask)" : "");
+    if (pCreateInfo->layers == 0 || pCreateInfo->layers > kMaxImageArrayLayers ||
+        (rp->multiview && pCreateInfo->layers != 1)) {
+        ICD_ERROR("vkCreateFramebuffer: layers %u is invalid%s",
+                  pCreateInfo->layers,
+                  rp->multiview ? " (multiview requires layers=1 and selects "
+                                  "layers via the view mask)"
+                                : "");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (imageless) {
@@ -2052,6 +2065,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         fb->attachment_infos = std::move(infos);
         fb->width = pCreateInfo->width;
         fb->height = pCreateInfo->height;
+        fb->layers = pCreateInfo->layers;
         *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
         return VK_SUCCESS;
     }
@@ -2063,10 +2077,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
             if ((iv->view_type != VK_IMAGE_VIEW_TYPE_2D &&
                  iv->view_type != VK_IMAGE_VIEW_TYPE_1D &&
                  iv->view_type != VK_IMAGE_VIEW_TYPE_2D_ARRAY &&
-                 iv->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY) ||
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_1D_ARRAY &&
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_CUBE &&
+                 iv->view_type != VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) ||
                 iv->layer_count < 1) {
                 ICD_ERROR("vkCreateFramebuffer: %s attachment %u must be a "
-                          "1D or 2D view", role, index);
+                          "1D/2D array or cube view", role, index);
                 return false;
             }
             return true;
@@ -2128,6 +2144,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         }
         if (!layer_view_ok(v, e.min_layers, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (!rp->multiview && v->layer_count < pCreateInfo->layers) {
+            ICD_ERROR("vkCreateFramebuffer: %s attachment %u view layerCount "
+                      "%u is smaller than the %u framebuffer layer(s)", e.role,
+                      e.index, v->layer_count, pCreateInfo->layers);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         if (!multiview_sample_ok(v, e.role, e.index))
             return VK_ERROR_FEATURE_NOT_PRESENT;
         if (v->format != e.format) {
@@ -2192,6 +2214,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     fb->ds_resolve_view = legacy.ds_resolve_view;
     fb->width = pCreateInfo->width;
     fb->height = pCreateInfo->height;
+    fb->layers = pCreateInfo->layers;
     *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
     return VK_SUCCESS;
 }

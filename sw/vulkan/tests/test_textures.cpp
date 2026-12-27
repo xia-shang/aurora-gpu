@@ -7957,14 +7957,8 @@ bool test_bcpartial(Ctx& ctx, const char* out_path) {
             vkCmdCopyImage2(ctx.cb, &ci);
             badc = ic;
             badc.extent = {8, 8, 1};
-            ci.dstImage = compsrgb.image;
-            ci.pRegions = &badc;
-            vkCmdCopyImage2(ctx.cb, &ci);
-            ci.srcImage = compsrgb.image;
-            ci.dstImage = comp.image;
-            vkCmdCopyImage2(ctx.cb, &ci);
-            ci.srcImage = comp.image;
             ci.dstImage = comp2.image;
+            ci.pRegions = &badc;
             vkCmdCopyImage2(ctx.cb, &ci);
             badc = ic;
             badc.extent = {4, 4, 1};
@@ -9514,10 +9508,30 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             "cube flag with 5 layers", k2D, 5, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
             VK_FORMAT_R8G8B8A8_UNORM);
-        ok = ok && expect_image_fail(
-            "cube flag with 8 layers", k2D, 8, VK_SAMPLE_COUNT_1_BIT,
-            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
-            VK_FORMAT_R8G8B8A8_UNORM);
+        {
+            // Cube-compatible images require at least 6 layers; trailing
+            // layers beyond complete cube faces are legal and addressable by
+            // 2D_ARRAY views.
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = k2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 15;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = base_usage;
+            ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r == VK_SUCCESS,
+                   "cube flag with 15 layers accepted");
+            ok = ok && r == VK_SUCCESS;
+        }
         ok = ok && expect_image_fail(
             "cube flag with 64 layers", k2D, 64, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,

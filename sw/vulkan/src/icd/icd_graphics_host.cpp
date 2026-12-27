@@ -472,7 +472,7 @@ bool clamp_render_rect(const VkImage_T* image, const VkRect2D& rect,
 
 AttachmentGeometry attachment_geometry(const VkImage_T* image,
                                        const VkImageView_T* view,
-                                       uint32_t layer) {
+                                       uint32_t layer, uint32_t mip) {
     AttachmentGeometry g;
     if (view) {
         const ViewGeometry vg = image_view_geometry(view);
@@ -488,10 +488,10 @@ AttachmentGeometry attachment_geometry(const VkImage_T* image,
             return g;
         }
     }
-    g.width = image->info.extent.width;
-    g.height = image->info.extent.height;
-    g.row_pitch = image->row_pitch;
-    g.offset = image_subresource_offset(image, layer, 0);
+    g.width = image_mip_width(image, mip);
+    g.height = image_mip_height(image, mip);
+    g.row_pitch = image_mip_pitch(image, mip);
+    g.offset = image_subresource_offset(image, layer, mip);
     return g;
 }
 
@@ -585,9 +585,8 @@ bool pack_raw_clear_color(VkFormat fmt, const VkClearColorValue& color,
 VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                   const VkClearColorValue& color,
                                   const VkRect2D& rect, std::string* error,
-                                  uint32_t layer,
-                                  VkFormat format,
-                                  const VkImageView_T* view) {
+                                  uint32_t layer, VkFormat format,
+                                  const VkImageView_T* view, uint32_t mip) {
     const VkFormat fmt = format == VK_FORMAT_UNDEFINED ? image->info.format
                                                        : format;
     std::string err;
@@ -596,7 +595,7 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
         *error = "vkCmdClearColorImage: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    const AttachmentGeometry ag = attachment_geometry(image, view, layer, mip);
     pixels += ag.offset;
     uint8_t texel[16] = {0};
     if (!aurora::fmt::is_implemented_color_format(fmt)) {
@@ -616,9 +615,9 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
             is_bgra8_image_format(image->info.format))
         aurora_icd_alias::swap_rb_bytes(texel);
     const uint32_t samples = image_sample_count(image);
-    const uint32_t depth = view ? 1u : image_mip_depth(image, 0);
+    const uint32_t depth = view ? 1u : image_mip_depth(image, mip);
     const uint64_t slice_stride =
-        view ? 0ull : image_mip_slice_size(image, 0);
+        view ? 0ull : image_mip_slice_size(image, mip);
     for (uint32_t z = 0; z < depth; ++z) {
         uint8_t* slice = pixels + static_cast<uint64_t>(z) * slice_stride;
         for (uint32_t y = y0; y < y1; ++y) {
@@ -648,16 +647,15 @@ VkResult execute_clear_depth_rect(VkDevice_T* device, VkImage_T* image,
                                   float depth, uint8_t stencil,
                                   bool clear_depth, bool clear_stencil,
                                   const VkRect2D& rect, std::string* error,
-                                  uint32_t layer,
-                                  VkFormat format,
-                                  const VkImageView_T* view) {
+                                  uint32_t layer, VkFormat format,
+                                  const VkImageView_T* view, uint32_t mip) {
     std::string err;
     uint8_t* pixels = image_pixels(device, image, &err);
     if (!pixels) {
         *error = "depth clear: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    const AttachmentGeometry ag = attachment_geometry(image, view, layer, mip);
     pixels += ag.offset;
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     if (!clamp_render_rect_dims(ag.width, ag.height, rect, &x0, &y0, &x1,
@@ -670,61 +668,58 @@ VkResult execute_clear_depth_rect(VkDevice_T* device, VkImage_T* image,
     float value = depth;
     if (!(value >= 0.0f)) value = 0.0f;  // also maps NaN to 0
     if (value > 1.0f) value = 1.0f;
-    // A direct vkCmdClearDepthStencilImage on a 3D image clears every depth
-    // slice of the selected mip; an attachment-view clear is bounded to the
-    // single slice selected by the view.
-    const uint32_t depth_slices = view ? 1u : image_mip_depth(image, 0);
+    const uint32_t z_slices = view ? 1u : image_mip_depth(image, mip);
     const uint64_t slice_stride =
-        view ? 0ull : image_mip_slice_size(image, 0);
-    for (uint32_t z = 0; z < depth_slices; ++z) {
-    uint8_t* slice_pixels =
-        pixels + static_cast<uint64_t>(z) * slice_stride;
-    for (uint32_t y = y0; y < y1; ++y) {
-        uint8_t* row = slice_pixels + static_cast<uint64_t>(y) * ag.row_pitch;
-        for (uint32_t x = x0; x < x1; ++x) {
-            for (uint32_t s = 0; s < samples; ++s) {
-                uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
-                                         format_bytes_per_pixel(fmt);
-                if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
-                    uint32_t old = 0;
-                    std::memcpy(&old, dst, 4);
-                    const uint32_t depth_bits =
-                        clear_depth ? depth24_from_float(value) & 0xFFFFFFu
-                                    : (old & 0xFFFFFFu);
-                    const uint32_t stencil_byte =
-                        clear_stencil ? static_cast<uint32_t>(stencil)
-                                      : (old >> 24);
-                    const uint32_t packed =
-                        depth_bits | (stencil_byte << 24);
-                    std::memcpy(dst, &packed, 4);
-                } else if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32) {
-                    // Same low-24-bit depth packing as D24S8; the X8 byte is
-                    // padding and is preserved (or left undefined).
-                    uint32_t old = 0;
-                    std::memcpy(&old, dst, 4);
-                    const uint32_t depth_bits =
-                        clear_depth ? depth24_from_float(value) & 0xFFFFFFu
-                                    : (old & 0xFFFFFFu);
-                    const uint32_t packed =
-                        depth_bits | (old & 0xFF000000u);
-                    std::memcpy(dst, &packed, 4);
-                } else if (fmt == VK_FORMAT_S8_UINT) {
-                    if (clear_stencil) *dst = stencil;
-                } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
-                    if (clear_depth) std::memcpy(dst, &value, 4);
-                    if (clear_stencil) dst[4] = stencil;
-                } else if (fmt == VK_FORMAT_D16_UNORM) {
-                    if (clear_depth) {
-                        const uint16_t d16 = static_cast<uint16_t>(
-                            depth16_from_float(value));
-                        std::memcpy(dst, &d16, 2);
+        view ? 0ull : image_mip_slice_size(image, mip);
+    for (uint32_t z = 0; z < z_slices; ++z) {
+        uint8_t* slice = pixels + static_cast<uint64_t>(z) * slice_stride;
+        for (uint32_t y = y0; y < y1; ++y) {
+            uint8_t* row = slice + static_cast<uint64_t>(y) * ag.row_pitch;
+            for (uint32_t x = x0; x < x1; ++x) {
+                for (uint32_t s = 0; s < samples; ++s) {
+                    uint8_t* dst = row +
+                        static_cast<uint64_t>(x * samples + s) *
+                            format_bytes_per_pixel(fmt);
+                    if (fmt == VK_FORMAT_D24_UNORM_S8_UINT) {
+                        uint32_t old = 0;
+                        std::memcpy(&old, dst, 4);
+                        const uint32_t depth_bits =
+                            clear_depth ? depth24_from_float(value) & 0xFFFFFFu
+                                        : (old & 0xFFFFFFu);
+                        const uint32_t stencil_byte =
+                            clear_stencil ? static_cast<uint32_t>(stencil)
+                                          : (old >> 24);
+                        const uint32_t packed =
+                            depth_bits | (stencil_byte << 24);
+                        std::memcpy(dst, &packed, 4);
+                    } else if (fmt == VK_FORMAT_X8_D24_UNORM_PACK32) {
+                        // Same low-24-bit depth packing as D24S8; the X8 byte is
+                        // padding and is preserved (or left undefined).
+                        uint32_t old = 0;
+                        std::memcpy(&old, dst, 4);
+                        const uint32_t depth_bits =
+                            clear_depth ? depth24_from_float(value) & 0xFFFFFFu
+                                        : (old & 0xFFFFFFu);
+                        const uint32_t packed =
+                            depth_bits | (old & 0xFF000000u);
+                        std::memcpy(dst, &packed, 4);
+                    } else if (fmt == VK_FORMAT_S8_UINT) {
+                        if (clear_stencil) *dst = stencil;
+                    } else if (fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+                        if (clear_depth) std::memcpy(dst, &value, 4);
+                        if (clear_stencil) dst[4] = stencil;
+                    } else if (fmt == VK_FORMAT_D16_UNORM) {
+                        if (clear_depth) {
+                            const uint16_t d16 = static_cast<uint16_t>(
+                                depth16_from_float(value));
+                            std::memcpy(dst, &d16, 2);
+                        }
+                    } else if (clear_depth) {
+                        std::memcpy(dst, &value, 4);
                     }
-                } else if (clear_depth) {
-                    std::memcpy(dst, &value, 4);
                 }
             }
         }
-    }
     }
     return VK_SUCCESS;
 }

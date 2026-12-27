@@ -364,9 +364,7 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                  const VkClearColorValue& color,
                                  std::string* error, uint32_t layer,
                                  VkFormat format,
-                                 const VkImageView_T* view,
-                                 uint32_t z_slice,
-                                 bool z_slice_override) {
+                                 const VkImageView_T* view, uint32_t mip) {
     const VkFormat fmt = format == VK_FORMAT_UNDEFINED ? image->info.format
                                                        : format;
     uint32_t color_format = 0;
@@ -382,24 +380,9 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                                : image->info.extent.height;
         const VkRect2D full{{0, 0}, {clear_w, clear_h}};
         return execute_clear_color_rect(device, image, color, full, error, layer,
-                                        fmt, view);
+                                        fmt, view, mip);
     }
-    // A direct vkCmdClearColorImage on a 3D image clears every depth slice;
-    // an attachment view clear (view != nullptr) selects one slice.
-    if (!view && !z_slice_override &&
-        image->info.imageType == VK_IMAGE_TYPE_3D) {
-        const uint32_t slices = image_mip_depth(image, 0);
-        for (uint32_t z = 0; z < slices; ++z) {
-            VkResult r = execute_rtl_clear_color(
-                device, image, color, error, layer, format, view, z, true);
-            if (r != VK_SUCCESS) return r;
-        }
-        return VK_SUCCESS;
-    }
-    AttachmentGeometry ag = attachment_geometry(image, view, layer);
-    if (z_slice_override && image->info.imageType == VK_IMAGE_TYPE_3D)
-        ag.offset += static_cast<uint64_t>(z_slice) *
-                     image_mip_slice_size(image, 0);
+    const AttachmentGeometry ag = attachment_geometry(image, view, layer, mip);
     const uint32_t samples = image_sample_count(image);
     if (is_narrow_color_attachment_format(fmt) && samples != 1) {
         *error = "RTL colour clear: R8/R8G8 colour attachments are 1x only";
@@ -411,34 +394,41 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
         is_bgra8_image_format(fmt) !=
             is_bgra8_image_format(image->info.format))
         w0 = aurora_icd_alias::swap_rb_word(w0);
-    aurora::RopJob job;
-    job.width = ag.width;
-    job.height = ag.height;
-    job.color_base = image->device_address + ag.offset;
-    job.color_format = color_format;
-    job.samples = samples;
-    job.sample_mask = samples == 8 ? 0xFFu
-                     : (samples == 4 ? 0xFu : 0x1u);
-    job.clear_mask = 1;
-    if (is_rgba32f_image_format(fmt)) {
-        // Four raw IEEE-754 words: R/B in the existing clear words and G/A in
-        // the high halves of the widened ROP clear-colour registers.
-        uint32_t fw[4] = {0, 0, 0, 0};
-        std::memcpy(fw, color.float32, sizeof fw);
-        job.clear_color0 = fw[0];
-        job.clear_color0_hi = fw[1];
-        job.clear_color1 = fw[2];
-        job.clear_color1_hi = fw[3];
-    } else {
-        job.clear_color0 = w0;
-        job.clear_color1 = w1;
-    }
-    job.protected_operation = g_protected_operation;
-    const aurora::DispatchResult result =
-        device->backend->rop(job, device->memory);
-    if (!result.ok) {
-        *error = "RTL colour clear: " + result.fault.message;
-        return VK_ERROR_DEVICE_LOST;
+    const uint32_t z_slices = view ? 1u : image_mip_depth(image, mip);
+    const uint64_t slice_stride =
+        view ? 0ull : image_mip_slice_size(image, mip);
+    for (uint32_t z = 0; z < z_slices; ++z) {
+        aurora::RopJob job;
+        job.width = ag.width;
+        job.height = ag.height;
+        job.color_base = image->device_address + ag.offset +
+                         static_cast<uint64_t>(z) * slice_stride;
+        job.color_format = color_format;
+        job.samples = samples;
+        job.sample_mask = samples == 8 ? 0xFFu
+                         : (samples == 4 ? 0xFu : 0x1u);
+        job.clear_mask = 1;
+        if (is_rgba32f_image_format(fmt)) {
+            // Four raw IEEE-754 words: R/B in the existing clear words and
+            // G/A in the high halves of the widened ROP clear-colour
+            // registers.
+            uint32_t fw[4] = {0, 0, 0, 0};
+            std::memcpy(fw, color.float32, sizeof fw);
+            job.clear_color0 = fw[0];
+            job.clear_color0_hi = fw[1];
+            job.clear_color1 = fw[2];
+            job.clear_color1_hi = fw[3];
+        } else {
+            job.clear_color0 = w0;
+            job.clear_color1 = w1;
+        }
+        job.protected_operation = g_protected_operation;
+        const aurora::DispatchResult result =
+            device->backend->rop(job, device->memory);
+        if (!result.ok) {
+            *error = "RTL colour clear: " + result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
     }
     return VK_SUCCESS;
 }
@@ -448,9 +438,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  bool clear_depth, bool clear_stencil,
                                  std::string* error, uint32_t layer,
                                  VkFormat format,
-                                 const VkImageView_T* view,
-                                 uint32_t z_slice,
-                                 bool z_slice_override) {
+                                 const VkImageView_T* view, uint32_t mip) {
     const VkFormat fmt = format == VK_FORMAT_UNDEFINED ? image->info.format
                                                        : format;
     uint32_t depth_format = 0;
@@ -470,24 +458,10 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!clear_depth && !clear_stencil) return VK_SUCCESS;
-    if (!view && !z_slice_override &&
-        image->info.imageType == VK_IMAGE_TYPE_3D) {
-        const uint32_t slices = image_mip_depth(image, 0);
-        for (uint32_t z = 0; z < slices; ++z) {
-            VkResult r = execute_rtl_clear_depth(
-                device, image, depth, stencil, clear_depth, clear_stencil,
-                error, layer, format, view, z, true);
-            if (r != VK_SUCCESS) return r;
-        }
-        return VK_SUCCESS;
-    }
     float value = depth;
     if (!(value >= 0.0f)) value = 0.0f;
     if (value > 1.0f) value = 1.0f;
-    AttachmentGeometry ag = attachment_geometry(image, view, layer);
-    if (z_slice_override && image->info.imageType == VK_IMAGE_TYPE_3D)
-        ag.offset += static_cast<uint64_t>(z_slice) *
-                     image_mip_slice_size(image, 0);
+    const AttachmentGeometry ag = attachment_geometry(image, view, layer, mip);
     const uint32_t width = ag.width;
     const uint32_t height = ag.height;
     const uint32_t samples = image_sample_count(image);
@@ -504,7 +478,13 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
     job.clear_stencil = stencil;
     job.clear_mask = (clear_depth ? 2u : 0u) | (clear_stencil ? 4u : 0u);
 
-    const uint64_t layer_offset = ag.offset;
+    const uint32_t z_slices = view ? 1u : image_mip_depth(image, mip);
+    const uint64_t slice_stride =
+        view ? 0ull : image_mip_slice_size(image, mip);
+    // The ROP job is 2D; clear each z slice of a 3D mip in turn.
+    for (uint32_t z = 0; z < z_slices; ++z) {
+    const uint64_t layer_offset =
+        ag.offset + static_cast<uint64_t>(z) * slice_stride;
     if (depth_format == 1 || depth_format == 4) {
         // Packed D24S8 (format 1) or X8_D24 (format 4), both u32/pixel.
         // Run the ROP clear in place with the low-24 depth strobe (and the
@@ -518,7 +498,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
             *error = "RTL depth/stencil clear: " + result.fault.message;
             return VK_ERROR_DEVICE_LOST;
         }
-        return VK_SUCCESS;
+        continue;
     }
 
     if (depth_format == 3) {
@@ -533,7 +513,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
             *error = "RTL D16 depth clear: " + result.fault.message;
             return VK_ERROR_DEVICE_LOST;
         }
-        return VK_SUCCESS;
+        continue;
     }
 
     if (depth_format == 5) {
@@ -548,7 +528,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
             *error = "RTL S8 stencil clear: " + result.fault.message;
             return VK_ERROR_DEVICE_LOST;
         }
-        return VK_SUCCESS;
+        continue;
     }
 
     if (depth_format == 0) {
@@ -588,7 +568,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                        layer_offset);
         for (size_t i = 0; i < d24.size(); ++i)
             dst[i] = depth_from_24(d24[i]);
-        return VK_SUCCESS;
+        continue;
     }
 
     // D32_SFLOAT_S8_UINT (format 2): interleaved image (8 bytes/sample),
@@ -648,6 +628,8 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         const float d = depth_from_32(d32[static_cast<size_t>(i)]);
         std::memcpy(dst + i * 8, &d, 4);
         dst[i * 8 + 4] = st[static_cast<size_t>(i)];
+    }
+    continue;
     }
     return VK_SUCCESS;
 }

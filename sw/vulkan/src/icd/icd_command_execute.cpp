@@ -307,17 +307,24 @@ bool validate_image_barrier_layout_and_range(
     const VkImageAspectFlags allowed_aspect = image_allowed_aspect_mask(img);
     const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t layers = image_array_layers(img);
+    const uint32_t mip_count =
+        r.levelCount == VK_REMAINING_MIP_LEVELS
+            ? (r.baseMipLevel < mips ? mips - r.baseMipLevel : 0u)
+            : r.levelCount;
+    const uint32_t layer_count =
+        r.layerCount == VK_REMAINING_ARRAY_LAYERS
+            ? (r.baseArrayLayer < layers ? layers - r.baseArrayLayer : 0u)
+            : r.layerCount;
     if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
-        r.baseMipLevel != 0 ||
-        (r.levelCount != 1 && r.levelCount != mips &&
-         r.levelCount != VK_REMAINING_MIP_LEVELS) ||
-        r.baseArrayLayer != 0 ||
-        (r.layerCount != 1 && r.layerCount != layers &&
-         r.layerCount != VK_REMAINING_ARRAY_LAYERS)) {
-        ICD_ERROR("%s: %s image barriers need base mip 0, 1/all %u mips or "
-                  "REMAINING_MIP_LEVELS, base layer 0 and 1/all %u layers or "
-                  "REMAINING_ARRAY_LAYERS",
-                  api, which, mips, layers);
+        r.baseMipLevel >= mips || mip_count == 0 ||
+        mip_count > mips - r.baseMipLevel ||
+        r.baseArrayLayer >= layers || layer_count == 0 ||
+        layer_count > layers - r.baseArrayLayer) {
+        ICD_ERROR("%s: %s image barrier has an invalid subresource range "
+                  "(base mip %u, %u mip(s) of %u; base layer %u, %u layer(s) "
+                  "of %u)",
+                  api, which, r.baseMipLevel, mip_count, mips,
+                  r.baseArrayLayer, layer_count, layers);
         return false;
     }
     if (depth_image &&
@@ -1938,51 +1945,60 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             for (const VkClearRect& cr : rec.rects) {
                 uint32_t bits = view_mask ? view_mask : 1u;
+                const uint32_t rect_layers =
+                    view_mask ? 1u : cr.layerCount;
                 while (bits) {
                     const uint32_t view_index =
                         view_mask ? static_cast<uint32_t>(__builtin_ctz(bits))
                                   : 0u;
                     bits &= bits - 1;
-                    const uint32_t layer =
-                        target->base_array_layer + view_index +
-                        (view_mask ? 0u : cr.baseArrayLayer);
-                    const VkRect2D rrect = cr.rect;
-                    const bool full_area = rect_is_full_image(img, rrect);
-                    VkResult r;
-                    if (color_aspect) {
-                        if (device->backend->rtl_graphics() && full_area) {
-                            r = execute_rtl_clear_color(
-                                device, img, a.clearValue.color, error, layer,
-                                target->format, target);
+                    for (uint32_t cl = 0; cl < rect_layers; ++cl) {
+                        const uint32_t layer =
+                            target->base_array_layer + view_index +
+                            (view_mask ? 0u
+                                       : cr.baseArrayLayer + cl);
+                        const VkRect2D rrect = cr.rect;
+                        const bool full_area = rect_is_full_image(img, rrect);
+                        VkResult r;
+                        if (color_aspect) {
+                            if (device->backend->rtl_graphics() && full_area) {
+                                r = execute_rtl_clear_color(
+                                    device, img, a.clearValue.color, error,
+                                    layer, target->format, target);
+                            } else {
+                                r = execute_clear_color_rect(
+                                    device, img, a.clearValue.color, rrect,
+                                    error, layer, target->format, target);
+                            }
                         } else {
-                            r = execute_clear_color_rect(
-                                device, img, a.clearValue.color, rrect, error,
-                                layer, target->format, target);
+                            const bool clear_depth =
+                                (a.aspectMask &
+                                 VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
+                                format_has_depth_aspect(target->format);
+                            const bool clear_stencil =
+                                (a.aspectMask &
+                                 VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
+                                format_has_stencil_aspect(target->format);
+                            if (device->backend->rtl_graphics() && full_area) {
+                                r = execute_rtl_clear_depth(
+                                    device, img,
+                                    a.clearValue.depthStencil.depth,
+                                    static_cast<uint8_t>(
+                                        a.clearValue.depthStencil.stencil),
+                                    clear_depth, clear_stencil, error, layer,
+                                    target->format, target);
+                            } else {
+                                r = execute_clear_depth_rect(
+                                    device, img,
+                                    a.clearValue.depthStencil.depth,
+                                    static_cast<uint8_t>(
+                                        a.clearValue.depthStencil.stencil),
+                                    clear_depth, clear_stencil, rrect, error,
+                                    layer, target->format, target);
+                            }
                         }
-                    } else {
-                        const bool clear_depth =
-                            (a.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0 &&
-                            format_has_depth_aspect(target->format);
-                        const bool clear_stencil =
-                            (a.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0 &&
-                            format_has_stencil_aspect(target->format);
-                        if (device->backend->rtl_graphics() && full_area) {
-                            r = execute_rtl_clear_depth(
-                                device, img, a.clearValue.depthStencil.depth,
-                                static_cast<uint8_t>(
-                                    a.clearValue.depthStencil.stencil),
-                                clear_depth, clear_stencil, error, layer,
-                                target->format, target);
-                        } else {
-                            r = execute_clear_depth_rect(
-                                device, img, a.clearValue.depthStencil.depth,
-                                static_cast<uint8_t>(
-                                    a.clearValue.depthStencil.stencil),
-                                clear_depth, clear_stencil, rrect, error,
-                                layer, target->format, target);
-                        }
+                        if (r != VK_SUCCESS) return r;
                     }
-                    if (r != VK_SUCCESS) return r;
                 }
             }
         }
@@ -2216,8 +2232,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 // Load operations for attachments whose first use is subpass
                 // 0 (others execute at vkCmdNextSubpass when first used).
                 VkResult cr = clear_subpass_attachments(
-                    device, rp, *rp_views, 0, exec_clear_values,
-                    c.render_area, exec_pending_clear, error);
+                    device, rp, *rp_views, c.framebuffer->layers, 0,
+                    exec_clear_values, c.render_area, exec_pending_clear,
+                    error);
                 if (cr != VK_SUCCESS) return cr;
                 // Transition attachment software layouts into the first
                 // subpass reference layouts.
@@ -2282,8 +2299,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 const uint64_t start = gpu_start();
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 VkResult rr = resolve_subpass_attachments(
-                    device, exec_render_pass, exec_fb_views, exec_subpass,
-                    exec_render_area, error);
+                    device, exec_render_pass, exec_fb_views,
+                    exec_framebuffer ? exec_framebuffer->layers : 1u,
+                    exec_subpass, exec_render_area, error);
                 if (rr != VK_SUCCESS) return rr;
                 const VkRenderSubpassDesc& next =
                     exec_render_pass->subpasses[c.next_subpass];
@@ -2318,9 +2336,10 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 exec_subpass = c.next_subpass;
                 VkResult cr = clear_subpass_attachments(
-                    device, exec_render_pass, exec_fb_views, exec_subpass,
-                    exec_clear_values, exec_render_area, exec_pending_clear,
-                    error);
+                    device, exec_render_pass, exec_fb_views,
+                    exec_framebuffer ? exec_framebuffer->layers : 1u,
+                    exec_subpass, exec_clear_values, exec_render_area,
+                    exec_pending_clear, error);
                 if (cr != VK_SUCCESS) return cr;
                 gpu_event("NextSubpass", start,
                           aurora::trace::Args().num("subpass",
@@ -2341,8 +2360,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     const uint32_t last_subpass = static_cast<uint32_t>(
                         rp->subpasses.size() - 1);
                     VkResult rr = resolve_subpass_attachments(
-                        device, rp, *end_views, last_subpass,
-                        exec_render_area, error);
+                        device, rp, *end_views,
+                        c.framebuffer ? c.framebuffer->layers : 1u,
+                        last_subpass, exec_render_area, error);
                     if (rr != VK_SUCCESS) return rr;
                     for (uint32_t a = 0; a < rp->attachments.size() &&
                                          a < end_views->attachments.size();

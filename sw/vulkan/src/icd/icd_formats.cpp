@@ -633,6 +633,23 @@ bool is_s8_uint_format(VkFormat format) {
     return format == VK_FORMAT_S8_UINT;
 }
 
+bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage) {
+    if (is_rgba32f_image_format(format))
+        return true;  // bounded RGBA32F render target stays single-mip
+    if (format == VK_FORMAT_D16_UNORM &&
+        !format_uses_depth_aspect(format, usage))
+        return false;  // bounded D16 shadow sampled/transfer mip ladder
+    const bool sampled = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+    const bool depth_attachment =
+        is_depth_image_format(format) &&
+        (usage & (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                  VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) != 0;
+    if (is_depth_image_format(format)) return sampled || depth_attachment;
+    if (is_integer_sampled_format(format) || is_numeric_color_format(format))
+        return sampled;
+    return false;
+}
+
 // Storage bytes per pixel for the linear image layout the ICD uses. The ROP
 // staging matches this layout for RGBA8/RGB10A2/sRGB (4) and RGBA16 (8);
 // D24S8 is a packed u32 and D32S8 is depth float + stencil byte (8).

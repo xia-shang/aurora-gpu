@@ -101,10 +101,14 @@ VkResult execute_transfer_command(VkDevice_T* device, const Cmd& c,
             if (device->backend->rtl_graphics() &&
                 is_color_attachment_format(c.image->info.format)) {
                 r = execute_rtl_clear_color(device, c.image, c.clear_color,
-                                            error, c.clear_layer);
+                                            error, c.clear_layer,
+                                            VK_FORMAT_UNDEFINED, nullptr,
+                                            c.clear_mip);
             } else {
                 r = execute_clear_color_rect(device, c.image, c.clear_color,
-                                             full_rect, error, c.clear_layer);
+                                             full_rect, error, c.clear_layer,
+                                             VK_FORMAT_UNDEFINED, nullptr,
+                                             c.clear_mip);
             }
             if (r != VK_SUCCESS) return r;
             c.image->layout = c.image_layout;
@@ -136,12 +140,14 @@ VkResult execute_transfer_command(VkDevice_T* device, const Cmd& c,
                 r = execute_rtl_clear_depth(
                     device, c.image, c.depth_clear.depthStencil.depth,
                     c.depth_clear.depthStencil.stencil, clear_depth,
-                    clear_stencil, error, c.clear_layer);
+                    clear_stencil, error, c.clear_layer,
+                    VK_FORMAT_UNDEFINED, nullptr, c.clear_mip);
             } else {
                 r = execute_clear_depth_rect(
                     device, c.image, c.depth_clear.depthStencil.depth,
                     c.depth_clear.depthStencil.stencil, clear_depth,
-                    clear_stencil, full_rect, error, c.clear_layer);
+                    clear_stencil, full_rect, error, c.clear_layer,
+                    VK_FORMAT_UNDEFINED, nullptr, c.clear_mip);
             }
             if (r != VK_SUCCESS) return r;
             c.image->layout = c.image_layout;

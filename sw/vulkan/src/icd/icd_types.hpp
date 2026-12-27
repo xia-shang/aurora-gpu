@@ -685,6 +685,7 @@ struct VkFramebuffer_T {
     std::vector<AttachmentImageInfo> attachment_infos;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t layers = 1;
 };
 
 inline FramebufferViewSet framebuffer_view_set(const VkFramebuffer_T* fb) {
@@ -1320,9 +1321,10 @@ struct Cmd {
     };
     std::vector<ImageLayoutTransition> image_layout_transitions;
     VkClearColorValue clear_color{};
-    // Array layer selected by a vkCmdClearColorImage/DepthStencilImage range
-    // (one Cmd per cleared layer; 0 for single-layer images).
+    // Array layer/mip level selected by a vkCmdClearColorImage/
+    // ClearDepthStencilImage range (one Cmd per cleared mip/layer pair).
     uint32_t clear_layer = 0;
+    uint32_t clear_mip = 0;
     bool clear_depth = true;
     bool clear_stencil = false;
     VkBuffer_T* image_buffer = nullptr;

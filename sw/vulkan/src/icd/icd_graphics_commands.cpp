@@ -188,6 +188,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     commandBuffer->active_framebuffer = fb;
     commandBuffer->active_fb_views = resolved_views;
     commandBuffer->active_fb_views_valid = true;
+    commandBuffer->active_layer_count = fb->layers;
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_render_area_valid = true;
@@ -247,6 +248,7 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->active_framebuffer = nullptr;
     commandBuffer->active_fb_views = FramebufferViewSet{};
     commandBuffer->active_fb_views_valid = false;
+    commandBuffer->active_layer_count = 1;
     commandBuffer->active_subpass = 0;
     commandBuffer->active_render_pass_drew = false;
     commandBuffer->active_secondary_contents = false;
@@ -3012,34 +3014,44 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         const VkImageSubresourceRange& r = pRanges[i];
         const uint32_t layers =
             r.layerCount == VK_REMAINING_ARRAY_LAYERS
-                ? img_layers - std::min(r.baseArrayLayer, img_layers)
+                ? (r.baseArrayLayer < img_layers
+                       ? img_layers - r.baseArrayLayer
+                       : 0u)
                 : r.layerCount;
+        const uint32_t mips =
+            r.levelCount == VK_REMAINING_MIP_LEVELS
+                ? (r.baseMipLevel < img_mips ? img_mips - r.baseMipLevel
+                                             : 0u)
+                : r.levelCount;
         const bool valid_color_range =
             r.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
-            r.baseMipLevel == 0 &&
-            (r.levelCount == 1 ||
-             (r.levelCount == VK_REMAINING_MIP_LEVELS && img_mips == 1)) &&
+            r.baseMipLevel < img_mips && mips > 0 &&
+            mips <= img_mips - r.baseMipLevel &&
             r.baseArrayLayer < img_layers && layers > 0 &&
             layers <= img_layers - r.baseArrayLayer;
         if (!valid_color_range) {
-            ICD_ERROR("vkCmdClearColorImage: colour clear supports mip 0 with "
-                      "one level and a valid array-layer range (aspect 0x%x, "
-                      "base layer %u, layers %u of %u)",
-                      static_cast<unsigned>(r.aspectMask),
-                      r.baseArrayLayer, layers, img_layers);
+            ICD_ERROR("vkCmdClearColorImage: colour clear requires the colour "
+                      "aspect, a valid mip range and a valid array-layer range "
+                      "(aspect 0x%x, base mip %u, mips %u of %u, base layer "
+                      "%u, layers %u of %u)",
+                      static_cast<unsigned>(r.aspectMask), r.baseMipLevel,
+                      mips, img_mips, r.baseArrayLayer, layers, img_layers);
             return;
         }
-        for (uint32_t l = 0; l < layers; ++l) {
-            Cmd c;
-            c.kind = Cmd::Kind::ClearColorImage;
-            c.image = img;
-            c.clear_color = *pColor;
-            c.image_layout = imageLayout;
-            c.clear_layer = r.baseArrayLayer + l;
-            if (!validate_protected_record(commandBuffer, c,
-                                           "vkCmdClearColorImage"))
-                return;
-            commandBuffer->cmds.push_back(std::move(c));
+        for (uint32_t m = 0; m < mips; ++m) {
+            for (uint32_t l = 0; l < layers; ++l) {
+                Cmd c;
+                c.kind = Cmd::Kind::ClearColorImage;
+                c.image = img;
+                c.clear_color = *pColor;
+                c.image_layout = imageLayout;
+                c.clear_layer = r.baseArrayLayer + l;
+                c.clear_mip = r.baseMipLevel + m;
+                if (!validate_protected_record(commandBuffer, c,
+                                               "vkCmdClearColorImage"))
+                    return;
+                commandBuffer->cmds.push_back(std::move(c));
+            }
         }
     }
 }
@@ -3085,46 +3097,60 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
                   static_cast<int>(img->info.format));
         return;
     }
+    const uint32_t img_mips =
+        img->info.mipLevels ? img->info.mipLevels : 1;
     const uint32_t img_layers = image_array_layers(img);
     for (uint32_t i = 0; i < rangeCount; ++i) {
         const VkImageSubresourceRange& r = pRanges[i];
         const uint32_t layers =
             r.layerCount == VK_REMAINING_ARRAY_LAYERS
-                ? img_layers - std::min(r.baseArrayLayer, img_layers)
+                ? (r.baseArrayLayer < img_layers
+                       ? img_layers - r.baseArrayLayer
+                       : 0u)
                 : r.layerCount;
+        const uint32_t mips =
+            r.levelCount == VK_REMAINING_MIP_LEVELS
+                ? (r.baseMipLevel < img_mips ? img_mips - r.baseMipLevel
+                                             : 0u)
+                : r.levelCount;
         if (r.aspectMask == 0 ||
             (r.aspectMask & ~allowed_aspects) != 0 ||
             !depth_layout_valid_for_aspects(imageLayout, r.aspectMask,
                                             separate_ds) ||
-            r.baseMipLevel != 0 || r.levelCount != 1 ||
+            r.baseMipLevel >= img_mips || mips == 0 ||
+            mips > img_mips - r.baseMipLevel ||
             r.baseArrayLayer >= img_layers || layers == 0 ||
             layers > img_layers - r.baseArrayLayer) {
-            ICD_ERROR("vkCmdClearDepthStencilImage: only mip 0 / one level and "
-                      "valid array-layer ranges matching the image aspects are "
-                      "supported (aspect 0x%x, layout %d, format %d, base "
-                      "layer %u, layers %u of %u)",
+            ICD_ERROR("vkCmdClearDepthStencilImage: requires valid mip and "
+                      "array-layer ranges matching the image aspects (aspect "
+                      "0x%x, layout %d, format %d, base mip %u, mips %u of %u, "
+                      "base layer %u, layers %u of %u)",
                       static_cast<unsigned>(r.aspectMask),
                       static_cast<int>(imageLayout),
-                      static_cast<int>(img->info.format), r.baseArrayLayer,
-                      layers, img_layers);
+                      static_cast<int>(img->info.format), r.baseMipLevel,
+                      mips, img_mips, r.baseArrayLayer, layers, img_layers);
             return;
         }
-        for (uint32_t l = 0; l < layers; ++l) {
-            Cmd c;
-            c.kind = Cmd::Kind::ClearDepthStencilImage;
-            c.image = img;
-            c.clear_layer = r.baseArrayLayer + l;
-            c.clear_aspects = r.aspectMask;
-            c.clear_depth = (r.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-            c.clear_stencil =
-                (r.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
-            c.depth_clear.depthStencil.depth = pDepthStencil->depth;
-            c.depth_clear.depthStencil.stencil = pDepthStencil->stencil;
-            c.image_layout = imageLayout;
-            if (!validate_protected_record(
-                    commandBuffer, c, "vkCmdClearDepthStencilImage"))
-                return;
-            commandBuffer->cmds.push_back(std::move(c));
+        for (uint32_t m = 0; m < mips; ++m) {
+            for (uint32_t l = 0; l < layers; ++l) {
+                Cmd c;
+                c.kind = Cmd::Kind::ClearDepthStencilImage;
+                c.image = img;
+                c.clear_layer = r.baseArrayLayer + l;
+                c.clear_mip = r.baseMipLevel + m;
+                c.clear_aspects = r.aspectMask;
+                c.clear_depth =
+                    (r.aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
+                c.clear_stencil =
+                    (r.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+                c.depth_clear.depthStencil.depth = pDepthStencil->depth;
+                c.depth_clear.depthStencil.stencil = pDepthStencil->stencil;
+                c.image_layout = imageLayout;
+                if (!validate_protected_record(
+                        commandBuffer, c, "vkCmdClearDepthStencilImage"))
+                    return;
+                commandBuffer->cmds.push_back(std::move(c));
+            }
         }
     }
 }

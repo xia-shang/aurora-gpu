@@ -1269,6 +1269,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         // valid no-op.
     }
     const VkRect2D active_area = commandBuffer->active_render_area;
+    const uint32_t render_layers =
+        dynamic
+            ? (view_mask ? 1u : commandBuffer->active_layer_count)
+            : (fb ? fb->layers : 1u);
     for (uint32_t r = 0; r < rectCount; ++r) {
         const VkClearRect& cr = pRects[r];
         if (cr.rect.offset.x < 0 || cr.rect.offset.y < 0 ||
@@ -1292,10 +1296,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
                       "render area", r);
             return;
         }
-        if (cr.baseArrayLayer != 0 || cr.layerCount != 1) {
-            ICD_ERROR("vkCmdClearAttachments: only single-layer clears are "
-                      "supported (baseArrayLayer 0, layerCount 1; got %u/%u)",
+        if (cr.layerCount == 0) {
+            ICD_ERROR("vkCmdClearAttachments: rect %u layerCount must not be "
+                      "0", r);
+            return;
+        }
+        if (view_mask != 0 && (cr.baseArrayLayer != 0 || cr.layerCount != 1)) {
+            ICD_ERROR("vkCmdClearAttachments: multiview requires "
+                      "baseArrayLayer=0 and layerCount=1 (got %u/%u)",
                       cr.baseArrayLayer, cr.layerCount);
+            return;
+        }
+        if (cr.baseArrayLayer >= render_layers ||
+            cr.layerCount > render_layers - cr.baseArrayLayer) {
+            ICD_ERROR("vkCmdClearAttachments: rect %u layer range %u+%u is "
+                      "outside the %u rendered layer(s)", r,
+                      cr.baseArrayLayer, cr.layerCount, render_layers);
             return;
         }
     }

@@ -264,7 +264,10 @@ VkResult try_create_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
                           VkImageUsageFlags usage, VkImageCreateFlags flags,
                           const std::vector<VkFormat>& list,
                           VkImageLayout initial, Image* out,
-                          uint32_t samples = 1) {
+                          uint32_t samples = 1, uint32_t mips = 1,
+                          uint32_t layers = 1,
+                          VkImageType type = VK_IMAGE_TYPE_2D,
+                          uint32_t depth = 1) {
     *out = Image{};
     VkImageFormatListCreateInfo fl{};
     fl.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO;
@@ -274,11 +277,11 @@ VkResult try_create_image(Ctx& c, VkFormat fmt, uint32_t w, uint32_t h,
     ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ci.pNext = list.empty() ? nullptr : &fl;
     ci.flags = flags;
-    ci.imageType = VK_IMAGE_TYPE_2D;
+    ci.imageType = type;
     ci.format = fmt;
-    ci.extent = {w, h, 1};
-    ci.mipLevels = 1;
-    ci.arrayLayers = 1;
+    ci.extent = {w, h, depth};
+    ci.mipLevels = mips;
+    ci.arrayLayers = layers;
     ci.samples = samples >= 8   ? VK_SAMPLE_COUNT_8_BIT
                  : samples >= 4 ? VK_SAMPLE_COUNT_4_BIT
                                 : VK_SAMPLE_COUNT_1_BIT;
@@ -1431,6 +1434,415 @@ int main() {
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     }
     std::printf("formats_layout clear format matrix PASS\n");
+
+    // ---- multi-mip/array clears, partial-mip views, layered clearAttachments
+    {
+        const uint32_t W = 8, H = 8, M = 4, L = 2;
+        Image im{};
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        const VkResult ir = try_create_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, W, H, usage, 0, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &im, 1, M, L);
+        CHECK(ir == VK_SUCCESS, "multi-mip/layer clear image created");
+        if (ir == VK_SUCCESS) {
+            uint32_t mip_bytes[M] = {};
+            uint32_t total = 0;
+            for (uint32_t m = 0; m < M; ++m) {
+                const uint32_t mw = std::max(1u, W >> m);
+                const uint32_t mh = std::max(1u, H >> m);
+                mip_bytes[m] = mw * mh * 4u;
+                total += mip_bytes[m];
+            }
+            Buffer dst = make_buffer(c, static_cast<VkDeviceSize>(total) * L,
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            VkClearColorValue ca{};
+            ca.float32[0] = 0.25f; ca.float32[1] = 0.5f;
+            ca.float32[2] = 0.75f; ca.float32[3] = 1.0f;
+            VkClearColorValue cb{};
+            cb.float32[0] = 0.5f; cb.float32[1] = 0.25f;
+            cb.float32[2] = 1.0f; cb.float32[3] = 1.0f;
+            const VkImageSubresourceRange all{
+                VK_IMAGE_ASPECT_COLOR_BIT, 0, M, 0, L};
+            const VkImageSubresourceRange upper{
+                VK_IMAGE_ASPECT_COLOR_BIT, 2, 2, 1, 1};
+            c.begin();
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.image = im.image;
+            b.subresourceRange = all;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b);
+            vkCmdClearColorImage(c.cb, im.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &ca, 1, &all);
+            vkCmdClearColorImage(c.cb, im.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &cb, 1, &upper);
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b);
+            uint32_t off = 0;
+            for (uint32_t l = 0; l < L; ++l)
+                for (uint32_t m = 0; m < M; ++m) {
+                    VkBufferImageCopy cp{};
+                    cp.bufferOffset = off;
+                    cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, l,
+                                           1};
+                    cp.imageExtent = {std::max(1u, W >> m),
+                                      std::max(1u, H >> m), 1};
+                    vkCmdCopyImageToBuffer(
+                        c.cb, im.image,
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst.buffer, 1,
+                        &cp);
+                    off += mip_bytes[m];
+                }
+            c.submit();
+            std::vector<uint8_t> got =
+                read_buffer(c, dst, static_cast<size_t>(total) * L);
+            bool exact = true;
+            const uint8_t want_a[4] = {64, 128, 191, 255};
+            const uint8_t want_b[4] = {128, 64, 255, 255};
+            uint32_t pos = 0;
+            for (uint32_t l = 0; l < L; ++l)
+                for (uint32_t m = 0; m < M; ++m) {
+                    const uint32_t mw = std::max(1u, W >> m);
+                    const uint32_t mh = std::max(1u, H >> m);
+                    const uint8_t* want =
+                        (l == 1 && m >= 2) ? want_b : want_a;
+                    for (uint32_t i = 0; i < mw * mh; ++i)
+                        if (std::memcmp(got.data() + pos + i * 4, want,
+                                        4) != 0)
+                            exact = false;
+                    pos += mip_bytes[m];
+                }
+            CHECK(exact,
+                  "vkCmdClearColorImage multi-mip/array ranges exact");
+            destroy_buffer(c, dst);
+
+            // Non-sampled array views may select a partial mip range.
+            VkImageView partial_view = VK_NULL_HANDLE;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = im.image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, L};
+            const VkResult pvr = vkCreateImageView(
+                c.device, &vi, nullptr, &partial_view);
+            CHECK(pvr == VK_SUCCESS,
+                  "non-sampled array view with partial mip range accepted");
+            if (partial_view)
+                vkDestroyImageView(c.device, partial_view, nullptr);
+
+            // Layered framebuffer clearAttachments broadcast across layers.
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_R8G8B8A8_UNORM;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            VkAttachmentReference ref{0,
+                                      VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+            VkImageView fb_view = VK_NULL_HANDLE;
+            VkImageViewCreateInfo fvi{};
+            fvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            fvi.image = im.image;
+            fvi.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+            fvi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            fvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, L};
+            VK_CHECK(vkCreateImageView(c.device, &fvi, nullptr, &fb_view));
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            VkFramebufferCreateInfo fbi{};
+            fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+            fbi.renderPass = rp;
+            fbi.attachmentCount = 1;
+            fbi.pAttachments = &fb_view;
+            fbi.width = W;
+            fbi.height = H;
+            fbi.layers = L;
+            VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+            VkClearAttachment clr{};
+            clr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            clr.colorAttachment = 0;
+            clr.clearValue.color.float32[0] = 0.125f;
+            clr.clearValue.color.float32[1] = 0.375f;
+            clr.clearValue.color.float32[2] = 0.625f;
+            clr.clearValue.color.float32[3] = 1.0f;
+            VkClearRect rect{};
+            rect.rect = {{0, 0}, {W, H}};
+            rect.baseArrayLayer = 0;
+            rect.layerCount = L;
+            VkRenderPassBeginInfo rbi{};
+            rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+            rbi.renderPass = rp;
+            rbi.framebuffer = fb;
+            rbi.renderArea = {{0, 0}, {W, H}};
+            VkClearValue rpcv{};
+            rpcv.color.float32[3] = 1.0f;
+            rbi.clearValueCount = 1;
+            rbi.pClearValues = &rpcv;
+            c.begin();
+            vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+            vkCmdClearAttachments(c.cb, 1, &clr, 1, &rect);
+            vkCmdEndRenderPass(c.cb);
+            VkImageMemoryBarrier post{};
+            post.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            post.image = im.image;
+            post.subresourceRange = all;
+            post.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            post.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            post.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            post.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &post);
+            Buffer out = make_buffer(c, W * H * 4u * L,
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            VkBufferImageCopy cp{};
+            cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, L};
+            cp.imageExtent = {W, H, 1};
+            vkCmdCopyImageToBuffer(c.cb, im.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   out.buffer, 1, &cp);
+            c.submit();
+            std::vector<uint8_t> layer_bytes =
+                read_buffer(c, out, W * H * 4u * L);
+            bool layer_ok = true;
+            const uint8_t want_c[4] = {32, 96, 159, 255};
+            for (uint32_t l = 0; l < L; ++l)
+                for (uint32_t i = 0; i < W * H; ++i)
+                    if (std::memcmp(layer_bytes.data() + (l * W * H + i) * 4,
+                                    want_c, 4) != 0)
+                        layer_ok = false;
+            CHECK(layer_ok,
+                  "layered framebuffer vkCmdClearAttachments clears all layers");
+            destroy_buffer(c, out);
+            vkDestroyFramebuffer(c.device, fb, nullptr);
+            vkDestroyImageView(c.device, fb_view, nullptr);
+            vkDestroyRenderPass(c.device, rp, nullptr);
+        }
+        destroy_image(c, im);
+    }
+    std::printf("formats_layout multi-mip/layer clear and clearAttachments "
+                "PASS\n");
+
+    // ---- 3D multi-mip clear + cube-compatible view clearAttachments -----
+    {
+        const uint32_t W = 4, H = 4, D = 3, M = 2;
+        Image im{};
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        const VkResult ir = try_create_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, W, H, usage, 0, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &im, 1, M, 1,
+            VK_IMAGE_TYPE_3D, D);
+        CHECK(ir == VK_SUCCESS, "3D multi-mip clear image created");
+        if (ir == VK_SUCCESS) {
+            const uint32_t m0 = W * H * D * 4u;
+            const uint32_t m1 = (W >> 1) * (H >> 1) * 1u * 4u;
+            Buffer dst = make_buffer(c, m0 + m1,
+                                     VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            VkClearColorValue ca{};
+            ca.float32[0] = 0.25f; ca.float32[1] = 0.5f;
+            ca.float32[2] = 0.75f; ca.float32[3] = 1.0f;
+            VkClearColorValue cb{};
+            cb.float32[0] = 1.0f; cb.float32[1] = 0.25f;
+            cb.float32[2] = 0.5f; cb.float32[3] = 1.0f;
+            const VkImageSubresourceRange all{
+                VK_IMAGE_ASPECT_COLOR_BIT, 0, M, 0, 1};
+            const VkImageSubresourceRange top{
+                VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+            c.begin();
+            VkImageMemoryBarrier b{};
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.image = im.image;
+            b.subresourceRange = all;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b);
+            vkCmdClearColorImage(c.cb, im.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &ca, 1, &all);
+            vkCmdClearColorImage(c.cb, im.image,
+                                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                 &cb, 1, &top);
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &b);
+            VkBufferImageCopy cp0{};
+            cp0.bufferOffset = 0;
+            cp0.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp0.imageExtent = {W, H, D};
+            vkCmdCopyImageToBuffer(c.cb, im.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dst.buffer, 1, &cp0);
+            VkBufferImageCopy cp1{};
+            cp1.bufferOffset = m0;
+            cp1.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 0, 1};
+            cp1.imageExtent = {W >> 1, H >> 1, 1};
+            vkCmdCopyImageToBuffer(c.cb, im.image,
+                                   VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                   dst.buffer, 1, &cp1);
+            c.submit();
+            std::vector<uint8_t> got = read_buffer(c, dst, m0 + m1);
+            bool ok3d = true;
+            const uint8_t wa[4] = {64, 128, 191, 255};
+            const uint8_t wb[4] = {255, 64, 128, 255};
+            for (uint32_t i = 0; i < W * H * D; ++i)
+                if (std::memcmp(got.data() + i * 4, wa, 4) != 0)
+                    ok3d = false;
+            for (uint32_t i = 0; i < (W >> 1) * (H >> 1); ++i)
+                if (std::memcmp(got.data() + m0 + i * 4, wb, 4) != 0)
+                    ok3d = false;
+            CHECK(ok3d,
+                  "3D multi-mip vkCmdClearColorImage clears all z slices and mips");
+            destroy_buffer(c, dst);
+        }
+        destroy_image(c, im);
+
+        // Cube-compatible image (6 layers) attached as a CUBE view to a
+        // layered framebuffer; vkCmdClearAttachments clears every face.
+        const uint32_t S = 4, L = 6;
+        Image cube{};
+        const VkImageUsageFlags cube_usage =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        const VkResult cr = try_create_image(
+            c, VK_FORMAT_R8G8B8A8_UNORM, S, S, cube_usage,
+            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &cube, 1, 1, L);
+        CHECK(cr == VK_SUCCESS, "cube-compatible 6-layer image created");
+        if (cr == VK_SUCCESS) {
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_R8G8B8A8_UNORM;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            VkAttachmentReference ref{
+                0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+            VkRenderPassCreateInfo rpi{};
+            rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+            rpi.attachmentCount = 1;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1;
+            rpi.pSubpasses = &sub;
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateRenderPass(c.device, &rpi, nullptr, &rp));
+            VkImageView cube_view = VK_NULL_HANDLE;
+            VkImageViewCreateInfo cvi{};
+            cvi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            cvi.image = cube.image;
+            cvi.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+            cvi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            cvi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, L};
+            const VkResult cvr = vkCreateImageView(c.device, &cvi, nullptr,
+                                                   &cube_view);
+            CHECK(cvr == VK_SUCCESS, "cube view accepted for clear");
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            if (cvr == VK_SUCCESS) {
+                VkFramebufferCreateInfo fbi{};
+                fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+                fbi.renderPass = rp;
+                fbi.attachmentCount = 1;
+                fbi.pAttachments = &cube_view;
+                fbi.width = S;
+                fbi.height = S;
+                fbi.layers = L;
+                VK_CHECK(vkCreateFramebuffer(c.device, &fbi, nullptr, &fb));
+            }
+            if (fb) {
+                VkClearAttachment clr{};
+                clr.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                clr.colorAttachment = 0;
+                clr.clearValue.color.float32[0] = 0.5f;
+                clr.clearValue.color.float32[1] = 0.25f;
+                clr.clearValue.color.float32[2] = 0.75f;
+                clr.clearValue.color.float32[3] = 1.0f;
+                VkClearRect rect{};
+                rect.rect = {{0, 0}, {S, S}};
+                rect.baseArrayLayer = 0;
+                rect.layerCount = L;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = rp;
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, {S, S}};
+                Buffer out = make_buffer(c, S * S * 4u * L,
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+                c.begin();
+                vkCmdBeginRenderPass(c.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdClearAttachments(c.cb, 1, &clr, 1, &rect);
+                vkCmdEndRenderPass(c.cb);
+                VkBufferImageCopy cp{};
+                cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, L};
+                cp.imageExtent = {S, S, 1};
+                vkCmdCopyImageToBuffer(c.cb, cube.image,
+                                       VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                       out.buffer, 1, &cp);
+                c.submit();
+                std::vector<uint8_t> got = read_buffer(c, out, S * S * 4u * L);
+                bool cube_ok = true;
+                const uint8_t want[4] = {128, 64, 191, 255};
+                for (uint32_t l = 0; l < L; ++l)
+                    for (uint32_t i = 0; i < S * S; ++i)
+                        if (std::memcmp(got.data() + (l * S * S + i) * 4,
+                                        want, 4) != 0)
+                            cube_ok = false;
+                CHECK(cube_ok,
+                      "cube view layered vkCmdClearAttachments clears all 6 faces");
+                destroy_buffer(c, out);
+                vkDestroyFramebuffer(c.device, fb, nullptr);
+            }
+            if (cube_view)
+                vkDestroyImageView(c.device, cube_view, nullptr);
+            vkDestroyRenderPass(c.device, rp, nullptr);
+        }
+        destroy_image(c, cube);
+    }
+    std::printf("formats_layout 3D clear and cube clearAttachments PASS\n");
 
     // ---- mutable-format sampling compute --------------------------------
     {

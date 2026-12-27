@@ -1237,6 +1237,10 @@ uint32_t format_bytes_per_pixel(VkFormat format);  // defined below;
 bool depth_copy_aspect_layout(VkFormat fmt, VkImageAspectFlags aspect,
                               uint32_t* copy_bpp);  // defined below;
 
+// True when the format/usage combination is bounded to a single mip level
+// (sampled integer/numeric/RGBA32F and sampled/attachment depth formats).
+bool format_single_mip_for_usage(VkFormat format, VkImageUsageFlags usage);
+
 bool is_bc_image_format(VkFormat format);
 
 uint32_t bc_block_bytes(VkFormat format);
@@ -1610,7 +1614,7 @@ bool clamp_render_rect(const VkImage_T* image, const VkRect2D& rect,
 
 AttachmentGeometry attachment_geometry(const VkImage_T* image,
                                        const VkImageView_T* view,
-                                       uint32_t layer);
+                                       uint32_t layer, uint32_t mip = 0);
 
 bool is_clearable_color_format(VkFormat format);
 
@@ -1622,7 +1626,8 @@ VkResult execute_clear_color_rect(VkDevice_T* device, VkImage_T* image,
                                   const VkRect2D& rect, std::string* error,
                                   uint32_t layer = 0,
                                   VkFormat format = VK_FORMAT_UNDEFINED,
-                                  const VkImageView_T* view = nullptr);
+                                  const VkImageView_T* view = nullptr,
+                                  uint32_t mip = 0);
 
 VkResult execute_clear_color(VkDevice_T* device, VkImage_T* image,
                              const VkClearColorValue& color,
@@ -1634,7 +1639,8 @@ VkResult execute_clear_depth_rect(VkDevice_T* device, VkImage_T* image,
                                   const VkRect2D& rect, std::string* error,
                                   uint32_t layer = 0,
                                   VkFormat format = VK_FORMAT_UNDEFINED,
-                                  const VkImageView_T* view = nullptr);
+                                  const VkImageView_T* view = nullptr,
+                                  uint32_t mip = 0);
 
 VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
                              float depth, uint8_t stencil, bool clear_depth,
@@ -1869,8 +1875,7 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                  std::string* error, uint32_t layer = 0,
                                  VkFormat format = VK_FORMAT_UNDEFINED,
                                  const VkImageView_T* view = nullptr,
-                                 uint32_t z_slice = 0,
-                                 bool z_slice_override = false);
+                                 uint32_t mip = 0);
 
 VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  float depth, uint8_t stencil,
@@ -1878,8 +1883,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  std::string* error, uint32_t layer = 0,
                                  VkFormat format = VK_FORMAT_UNDEFINED,
                                  const VkImageView_T* view = nullptr,
-                                 uint32_t z_slice = 0,
-                                 bool z_slice_override = false);
+                                 uint32_t mip = 0);
 
 VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                                   const Cmd& cmd, uint32_t first_vertex,
@@ -1958,13 +1962,15 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
 
 VkResult clear_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp,
-    const FramebufferViewSet& views, uint32_t subpass_index,
-    const std::vector<VkClearValue>& clear_values, const VkRect2D& area,
-    std::vector<uint32_t>& pending, std::string* error);
+    const FramebufferViewSet& views, uint32_t fb_layers,
+    uint32_t subpass_index, const std::vector<VkClearValue>& clear_values,
+    const VkRect2D& area, std::vector<uint32_t>& pending,
+    std::string* error);
 
 VkResult resolve_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp, const FramebufferViewSet& views,
-    uint32_t subpass_index, const VkRect2D& area, std::string* error);
+    uint32_t fb_layers, uint32_t subpass_index, const VkRect2D& area,
+    std::string* error);
 
 void complete_pending_submissions(VkDevice_T* d, VkEvent_T* event);
 

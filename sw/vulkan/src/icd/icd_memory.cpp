@@ -1106,23 +1106,13 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->mipLevels != 1 &&
-        (is_numeric_color_format(pCreateInfo->format) ||
-         is_rgba32f_image_format(pCreateInfo->format) ||
-         is_depth_image_format(pCreateInfo->format) ||
-         is_integer_sampled_format(pCreateInfo->format))) {
-        // D16_UNORM shadow sampled/transfer images keep the legacy scalar mip
-        // ladder; only the depth-attachment role is bounded to one mip.
-        const bool d16_shadow_mips =
-            pCreateInfo->format == VK_FORMAT_D16_UNORM &&
-            !format_uses_depth_aspect(pCreateInfo->format,
-                                      pCreateInfo->usage);
-        if (!d16_shadow_mips) {
-            ICD_ERROR("vkCreateImage: %d mip levels are not supported for "
-                      "numeric/RGBA32F colour / depth / integer sampled images "
-                      "(mipLevels must be 1)",
-                      pCreateInfo->mipLevels);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
+        format_single_mip_for_usage(pCreateInfo->format,
+                                    pCreateInfo->usage)) {
+        ICD_ERROR("vkCreateImage: %d mip levels are not supported for this "
+                  "format/usage (sampled numeric/RGBA32F/integer or "
+                  "sampled/attachment depth images require mipLevels=1)",
+                  pCreateInfo->mipLevels);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     // RGBA32F render targets support layered 2D colour attachments for the
     // multiview MSAA path (single mip level enforced above).
@@ -1422,28 +1412,22 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (pCreateInfo->mipLevels != 1 &&
-            (is_numeric_color_format(pCreateInfo->format) ||
-             is_depth_image_format(pCreateInfo->format) ||
-             is_integer_sampled_format(pCreateInfo->format))) {
-            const bool d16_shadow_mips =
-                pCreateInfo->format == VK_FORMAT_D16_UNORM &&
-                !format_uses_depth_aspect(pCreateInfo->format,
-                                          pCreateInfo->usage);
-            if (!d16_shadow_mips) {
-                ICD_ERROR("vkCreateImage: arrayed %d images do not support mip "
-                          "levels (mipLevels must be 1)",
-                          static_cast<int>(pCreateInfo->format));
-                return VK_ERROR_FEATURE_NOT_PRESENT;
-            }
+            format_single_mip_for_usage(pCreateInfo->format,
+                                        pCreateInfo->usage)) {
+            ICD_ERROR("vkCreateImage: arrayed %d images do not support mip "
+                      "levels for this sampled/attachment role "
+                      "(mipLevels must be 1)",
+                      static_cast<int>(pCreateInfo->format));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
     if (!volume_image && cube_compatible) {
-        // G6.6k: cube-compatible images are 2D images with a face layer count
-        // that is a non-zero multiple of 6 up to the bounded 60-layer limit.
-        if (array_layers < 6 || array_layers > 60 ||
-            (array_layers % 6) != 0) {
+        // Cube-compatible images are 2D images with arrayLayers >= 6; any
+        // trailing layers beyond the cube faces remain addressable by
+        // non-cube array views.
+        if (array_layers < 6 || array_layers > 60) {
             ICD_ERROR("vkCreateImage: cube-compatible arrayLayers %u must be "
-                      "6..60 and a multiple of 6",
+                      "6..60",
                       array_layers);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -1905,9 +1889,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     }
     const bool single_level_view =
         view_3d_2d_array || block_texel_view_is_uncompressed;
-    const bool base_mip_ok =
-        r.baseMipLevel < image_mips &&
-        (r.baseMipLevel == 0 || single_level_view);
+    const bool base_mip_ok = r.baseMipLevel < image_mips;
     const uint32_t mip_depth_for_view =
         view_3d_2d_array
             ? aurora::vk11::maint::image_mip_depth_sized(img->info.extent.depth,
@@ -1921,50 +1903,53 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     const uint32_t remaining_mips =
         base_mip_ok ? image_mips - r.baseMipLevel : 0u;
     const uint32_t remaining_view_layers =
-        view_3d_2d_array
-            ? mip_depth_for_view
-            : image_layers;
-    const uint32_t effective_levels =
+        view_3d_2d_array ? mip_depth_for_view : image_layers;
+    const uint32_t resolved_levels =
         r.levelCount == VK_REMAINING_MIP_LEVELS
             ? remaining_mips
             : r.levelCount;
-    const uint32_t remaining_layers =
-        r.baseArrayLayer < remaining_view_layers
-            ? remaining_view_layers - r.baseArrayLayer
-            : 0u;
-    const uint32_t effective_layers =
+    const uint32_t resolved_layers =
         r.layerCount == VK_REMAINING_ARRAY_LAYERS
-            ? remaining_layers
+            ? (r.baseArrayLayer < remaining_view_layers
+                   ? remaining_view_layers - r.baseArrayLayer
+                   : 0u)
             : r.layerCount;
+    // The sampled-image descriptor ABI relies on a packed mip ladder and
+    // derives the array layer stride from the view's mip count, so arrayed
+    // sampled views keep the full mip range.  Non-sampled views (transfers,
+    // clears, attachments) may select any valid mip/layer subresource range.
+    const bool sampled_array_view =
+        array_view && (view_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
     const bool layer_ok =
         view_3d_2d_array
             ? (aurora::vk11::maint::view_3d_layer_range_ok(
-                   mip_depth_for_view, r.baseArrayLayer, effective_layers) &&
+                   mip_depth_for_view, r.baseArrayLayer, resolved_layers) &&
                (pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY ||
-                effective_layers == 1u))
-            : (r.baseArrayLayer < image_layers && effective_layers != 0 &&
-               effective_layers <= image_layers - r.baseArrayLayer &&
+                resolved_layers == 1u))
+            : (r.baseArrayLayer < image_layers && resolved_layers != 0 &&
+               resolved_layers <= image_layers - r.baseArrayLayer &&
                (volume_view
-                    ? (r.baseArrayLayer == 0 && effective_layers == 1)
-                    : (!array_view ? effective_layers == 1
+                    ? (r.baseArrayLayer == 0 && resolved_layers == 1)
+                    : (!array_view ? resolved_layers == 1
                                    : (single_level_view
-                                          ? effective_layers == 1
-                                          : effective_levels == image_mips))));
+                                          ? resolved_layers == 1
+                                          : (!sampled_array_view ||
+                                             resolved_levels == image_mips)))));
     const bool level_ok =
-        effective_levels != 0 && effective_levels <= image_mips &&
-        (single_level_view
-             ? effective_levels == 1u
-             : (!array_view || effective_levels == image_mips));
+        resolved_levels != 0 && base_mip_ok &&
+        r.baseMipLevel + resolved_levels <= image_mips &&
+        (single_level_view ? resolved_levels == 1
+                           : (!sampled_array_view ||
+                              resolved_levels == image_mips));
     if (r.aspectMask == 0 || (r.aspectMask & ~allowed_aspect) != 0 ||
         !base_mip_ok || !level_ok || !layer_ok ||
         (view_3d_2d_array &&
-         !aurora::vk11::maint::view_3d_layer_range_ok(mip_depth_for_view,
-                                                      r.baseArrayLayer,
-                                                      effective_layers))) {
+         !aurora::vk11::maint::view_3d_layer_range_ok(
+             mip_depth_for_view, r.baseArrayLayer, resolved_layers))) {
         ICD_ERROR("vkCreateImageView: unsupported %s subresource (base mip %u, "
                   "levels %u of %u, layers %u+%u of %u; 2D/2D_ARRAY views of "
                   "3D images require levelCount=1 and layers within the mip "
-                  "depth; ordinary array views need the full mip range; 3D "
+                  "depth; sampled array views need the full mip range; 3D "
                   "views select layer 0 only; uncompressed block-texel views "
                   "require levelCount=1, layerCount=1)",
                   image_allowed_aspect_mask(img) == VK_IMAGE_ASPECT_COLOR_BIT
@@ -1978,8 +1963,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     }
     if (block_texel_view_is_uncompressed) {
         if (!aurora::vk11::maint::block_texel_view_subresource_ok(
-                true, effective_levels,
-                effective_layers)) {
+                true, resolved_levels,
+                resolved_layers)) {
             ICD_ERROR("vkCreateImageView: uncompressed block-texel view "
                       "requires levelCount=1 and layerCount=1 (maintenance6 "
                       "multi-layer block-texel views are not advertised)");
@@ -1988,8 +1973,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     }
     if (is_astc_hdr_image_format(view_format) &&
         (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D ||
-         effective_levels != 1 || r.baseArrayLayer != 0 ||
-         effective_layers != 1)) {
+         resolved_levels != 1 || r.baseArrayLayer != 0 ||
+         resolved_layers != 1)) {
         ICD_ERROR("vkCreateImageView: ASTC HDR SFLOAT views are bounded to a "
                   "single 2D layer/mip");
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2003,13 +1988,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                       "VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if ((r.baseArrayLayer % 6) != 0 ||
-            (cube_view && effective_layers != 6) ||
-            (cube_array_view && (effective_layers % 6) != 0)) {
-            ICD_ERROR("vkCreateImageView: cube view baseArrayLayer %u must be "
-                      "a multiple of 6; CUBE layerCount must be 6 and "
-                      "CUBE_ARRAY layerCount a multiple of 6 (got %u)",
-                      r.baseArrayLayer, static_cast<unsigned>(effective_layers));
+        const bool sampled_cube_view =
+            (view_usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0;
+        if ((sampled_cube_view && (r.baseArrayLayer % 6) != 0) ||
+            (cube_view && resolved_layers != 6) ||
+            (cube_array_view && (resolved_layers % 6) != 0)) {
+            ICD_ERROR("vkCreateImageView: sampled cube view baseArrayLayer "
+                      "%u must be a multiple of 6; CUBE layerCount must be 6 "
+                      "and CUBE_ARRAY layerCount a multiple of 6 (got %u)",
+                      r.baseArrayLayer, static_cast<unsigned>(resolved_layers));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -2118,9 +2105,9 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
     v->format = pCreateInfo->format;
     v->view_type = pCreateInfo->viewType;
     v->base_mip_level = r.baseMipLevel;
-    v->mip_levels = effective_levels ? effective_levels : 1;
+    v->mip_levels = r.levelCount ? resolved_levels : 1;
     v->base_array_layer = r.baseArrayLayer;
-    v->layer_count = effective_layers ? effective_layers : 1;
+    v->layer_count = r.layerCount ? resolved_layers : 1;
     v->aspect_mask = r.aspectMask;
     v->block_texel_view = block_texel_view_is_uncompressed;
     v->usage = view_usage;

@@ -375,12 +375,8 @@ static VkResult query_image_format_properties_impl(
         }
         out.maxExtent = {4096, 1, 1};
         const bool one_d_mips_bounded =
-            is_integer_sampled_format(format) ||
-            is_numeric_color_format(format) ||
-            is_rgba32f_image_format(format) ||
-            (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0 ||
-            (is_depth_image_format(format) &&
-             format != VK_FORMAT_D16_UNORM);
+            format_single_mip_for_usage(format, usage) ||
+            (usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0;
         out.maxMipLevels =
             one_d_mips_bounded ? 1u : max_mip_levels_for(4096, 1);
         out.maxArrayLayers =
@@ -432,16 +428,8 @@ static VkResult query_image_format_properties_impl(
         return VK_SUCCESS;
     }
     const bool depth_format = is_depth_image_format(format);
-    const bool d16_shadow_role =
-        format == VK_FORMAT_D16_UNORM &&
-        !format_uses_depth_aspect(format, usage);
     auto volume_mip_levels = [&]() -> uint32_t {
-        // D32 (and other depth formats) stay single-mip; only the legacy
-        // D16_UNORM shadow-sampled scalar volume keeps its packed mip ladder.
-        const bool bounded = is_integer_sampled_format(format) ||
-                             is_numeric_color_format(format) ||
-                             is_rgba32f_image_format(format) ||
-                             (depth_format && !d16_shadow_role);
+        const bool bounded = format_single_mip_for_usage(format, usage);
         return bounded
                    ? 1u
                    : max_mip_levels_for(4096, 4096,
@@ -474,17 +462,13 @@ static VkResult query_image_format_properties_impl(
         *pImageFormatProperties = out;
         return VK_SUCCESS;
     }
-    const bool d16_depth_query = depth_format && !d16_shadow_role;
     // R8/R8G8 are now full mandatory colour formats (mips, arrays, 1x in the
     // current implementation).
     const bool narrow_attachment_role = false;
     out.maxExtent = {4096, 4096, 1};
     out.maxMipLevels =
-        (d16_depth_query ||
+        (format_single_mip_for_usage(format, usage) ||
          ((usage & VK_IMAGE_USAGE_STORAGE_BIT) && !query_block_texel) ||
-         is_integer_sampled_format(format) ||
-         is_numeric_color_format(format) ||
-         is_rgba32f_image_format(format) ||
          (is_storage_only_format(format) && !query_block_texel))
             ? 1u
             : max_mip_levels_for(4096, 4096);

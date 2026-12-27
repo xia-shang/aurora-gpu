@@ -356,6 +356,15 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
                   what);
         return false;
     }
+    if (cb->active_render_pass && cb->active_framebuffer &&
+        cb->active_framebuffer->layers > 1 &&
+        !cb->active_render_pass->multiview) {
+        ICD_ERROR("%s: drawing into a layered non-multiview framebuffer is "
+                  "not supported (layered framebuffers are clear-only; "
+                  "framebuffer layers=%u)", what,
+                  cb->active_framebuffer->layers);
+        return false;
+    }
     if (cb->active_dynamic_rendering) {
         if (!p->dynamic_rendering) {
             ICD_ERROR("%s: the bound pipeline was created with a render pass, "
@@ -2158,9 +2167,21 @@ bool record_buffer_image_copy(VkCommandBuffer_T* cb, VkImage_T* image,
 // Two uncompressed colour/depth images with the same texel block size are
 // size-compatible for vkCmdCopyImage (raw texel-block copies): for example
 // RGBA8_UNORM/BGRA8_UNORM/R32_UINT/R16G16_* are all 4-byte color formats.
+// Texel block extent of a colour format (1x1 for uncompressed formats).
+void image_copy_block_extent(VkFormat format, uint32_t* bw, uint32_t* bh) {
+    if (!is_compressed_image_format(format)) {
+        *bw = 1;
+        *bh = 1;
+        return;
+    }
+    compressed_block_dims(format, bw, bh);
+}
+
 bool image_copy_formats_compatible(const VkImage_T* src,
                                    const VkImage_T* dst) {
-    if (src->info.format == dst->info.format) return true;
+    const VkFormat sf = src->info.format;
+    const VkFormat df = dst->info.format;
+    if (sf == df) return true;
     // Depth/stencil formats are compatible only with themselves; never copy a
     // depth/stencil format through a same-size colour format or across
     // distinct depth/stencil formats.
@@ -2340,6 +2361,9 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "VK_KHR_maintenance1", what);
         return false;
     }
+    uint32_t src_bw = 1, src_bh = 1, dst_bw = 1, dst_bh = 1;
+    image_copy_block_extent(src->info.format, &src_bw, &src_bh);
+    image_copy_block_extent(dst->info.format, &dst_bw, &dst_bh);
     std::vector<ImageRectSpan> src_spans, dst_spans;
     src_spans.reserve(regions.size());
     dst_spans.reserve(regions.size());
@@ -2456,13 +2480,10 @@ bool blit_format_supported(VkFormat format, VkFilter filter) {
         // table formats now), reject depth/YCbCr.
         return false;
     }
-    if (filter == VK_FILTER_NEAREST) return true;
-    // Linear filtering follows the format feature: normalized/float/sRGB
-    // formats advertising linear filtering; integer formats cannot filter.
-    if (filter == VK_FILTER_LINEAR)
-        return aurora::fmt::has_linear_filter_feature(format) &&
-               !aurora::fmt::is_integer_format(format);
-    return false;
+    // Vulkan 1.1 vkCmdBlitImage supports NEAREST and LINEAR.  The linear
+    // filter feature requirement applies to the source format only (see
+    // record_blit_image); the destination only needs BLIT_DST.
+    return filter == VK_FILTER_NEAREST || filter == VK_FILTER_LINEAR;
 }
 
 bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
@@ -2569,17 +2590,23 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   static_cast<int>(filter));
         return false;
     }
-    const bool blit_1d = src->info.imageType == VK_IMAGE_TYPE_1D;
-    const bool dst_1d = dst->info.imageType == VK_IMAGE_TYPE_1D;
-    if (blit_1d != dst_1d ||
-        (!blit_1d && (src->info.imageType != VK_IMAGE_TYPE_2D ||
-                      dst->info.imageType != VK_IMAGE_TYPE_2D))) {
-        ICD_ERROR("%s: bounded blits support matching 1D/1D_ARRAY images "
-                  "(height-1 regions) or 2D images (including array layers); "
-                  "1D/2D mixing and 3D blits are rejected", what);
+    const VkImageType src_type = src->info.imageType;
+    const VkImageType dst_type = dst->info.imageType;
+    const bool both_1d = src_type == VK_IMAGE_TYPE_1D &&
+                         dst_type == VK_IMAGE_TYPE_1D;
+    const bool both_2d = src_type == VK_IMAGE_TYPE_2D &&
+                         dst_type == VK_IMAGE_TYPE_2D;
+    const bool both_3d = src_type == VK_IMAGE_TYPE_3D &&
+                         dst_type == VK_IMAGE_TYPE_3D;
+    if (!both_1d && !both_2d && !both_3d) {
+        ICD_ERROR("%s: blits require matching image types (1D/1D_ARRAY, "
+                  "2D/2D_ARRAY or 3D/3D); mixing 1D/2D/3D images is rejected",
+                  what);
         return false;
-        }
     }
+    }
+    const bool volume_blit = src->info.imageType == VK_IMAGE_TYPE_3D &&
+                             dst->info.imageType == VK_IMAGE_TYPE_3D;
     if (regions.empty()) {
         ICD_ERROR("%s: null or empty region list", what);
         return false;
@@ -2616,15 +2643,15 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
                       sub.layerCount, layers);
             return false;
         }
-        const bool depth_volume =
-            depth_blit && image->info.imageType == VK_IMAGE_TYPE_3D;
+        const bool volume_side =
+            volume_blit && image->info.imageType == VK_IMAGE_TYPE_3D;
         if (offsets[0].x < 0 || offsets[0].y < 0 || offsets[1].x < 0 ||
             offsets[1].y < 0 ||
-            (depth_volume ? (offsets[0].z < 0 || offsets[1].z < 0)
-                          : (offsets[0].z != 0 || offsets[1].z != 1))) {
+            (volume_side ? (offsets[0].z < 0 || offsets[1].z < 0)
+                         : (offsets[0].z != 0 || offsets[1].z != 1))) {
             ICD_ERROR("%s: region %u %s offsets must have non-negative x/y "
                       "and %s", what, index, side,
-                      depth_volume ? "non-negative z" : "z=(0,1)");
+                      volume_side ? "non-negative z" : "z=(0,1)");
             return false;
         }
         if (image->info.imageType == VK_IMAGE_TYPE_1D &&
@@ -2657,7 +2684,7 @@ bool record_blit_image(VkCommandBuffer_T* cb, VkImage_T* src,
             return false;
         }
         int32_t z0 = 0, z1 = 1;
-        if (depth_volume) {
+        if (volume_side) {
             if (sub.baseArrayLayer != 0 || sub.layerCount != 1) {
                 ICD_ERROR("%s: region %u %s 3D blits require baseArrayLayer=0 "
                           "and layerCount=1", what, index, side);
@@ -3607,7 +3634,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
             ICD_ERROR("vkCmdFillBuffer: offset out of range");
             return;
         }
-        size = dst->size - dstOffset;
+        // VUID-vkCmdFillBuffer-size-00003: VK_WHOLE_SIZE fills the range
+        // from dstOffset to the end of the buffer rounded down to the
+        // nearest 4-byte multiple.
+        size = (dst->size - dstOffset) & ~static_cast<VkDeviceSize>(3);
     }
     if (dstOffset % 4 != 0 || size % 4 != 0) {
         ICD_ERROR("vkCmdFillBuffer: offset and size must be 4-byte aligned");

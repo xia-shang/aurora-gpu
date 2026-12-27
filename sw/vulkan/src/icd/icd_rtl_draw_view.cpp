@@ -380,6 +380,12 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     const uint32_t dst_mip = r.dst_subresource.mipLevel;
     uint64_t src_pitch = image_mip_pitch(src, src_mip);
     const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
+    const bool is_3d = src->info.imageType == VK_IMAGE_TYPE_3D &&
+                       dst->info.imageType == VK_IMAGE_TYPE_3D;
+    const uint64_t src_slice =
+        is_3d ? image_mip_slice_size(src, src_mip) : 0ull;
+    const uint64_t dst_slice =
+        is_3d ? image_mip_slice_size(dst, dst_mip) : 0ull;
     int64_t s0x = r.src_offsets[0].x;
     int64_t s0y = r.src_offsets[0].y;
     int64_t s1x = r.src_offsets[1].x;
@@ -388,22 +394,36 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     const int64_t d0y = r.dst_offsets[0].y;
     const int64_t d1x = r.dst_offsets[1].x;
     const int64_t d1y = r.dst_offsets[1].y;
+    const int64_t s0z = is_3d ? r.src_offsets[0].z : 0;
+    const int64_t s1z = is_3d ? r.src_offsets[1].z : 1;
+    const int64_t d0z = is_3d ? r.dst_offsets[0].z : 0;
+    const int64_t d1z = is_3d ? r.dst_offsets[1].z : 1;
     int64_t s_min_x = std::min(s0x, s1x);
     int64_t s_min_y = std::min(s0y, s1y);
+    const int64_t s_min_z = std::min(s0z, s1z);
     int64_t s_max_x = std::max(s0x, s1x);
     int64_t s_max_y = std::max(s0y, s1y);
+    const int64_t s_max_z = std::max(s0z, s1z);
     const int64_t d_min_x = std::min(d0x, d1x);
     const int64_t d_min_y = std::min(d0y, d1y);
+    const int64_t d_min_z = std::min(d0z, d1z);
     const int64_t d_max_x = std::max(d0x, d1x);
     const int64_t d_max_y = std::max(d0y, d1y);
+    const int64_t d_max_z = std::max(d0z, d1z);
     const int64_t d_span_x = d1x - d0x;
     const int64_t d_span_y = d1y - d0y;
+    const int64_t d_span_z = d1z - d0z;
     const int64_t s_span_x = s1x - s0x;
     const int64_t s_span_y = s1y - s0y;
-    const uint32_t layers = r.src_subresource.layerCount;
+    const uint32_t blit_layers = r.src_subresource.layerCount;
     std::vector<uint8_t> decoded_src;
     uint64_t decoded_layer_size = 0;
     if (is_compressed_image_format(sfmt)) {
+        if (is_3d) {
+            *error = "compressed 3D blits are not supported by the bounded "
+                     "transfer path";
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         if (is_compressed_image_format(dfmt) ||
             is_astc_hdr_image_format(sfmt)) {
             *error = "compressed blit supports ASTC LDR/BC1_RGBA/BC2/BC3/"
@@ -431,9 +451,9 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         decoded_layer_size = static_cast<uint64_t>(box_w) * box_h * 4u;
-        decoded_src.resize(static_cast<size_t>(decoded_layer_size) * layers);
+        decoded_src.resize(static_cast<size_t>(decoded_layer_size) * blit_layers);
         const bool src_astc = is_astc_image_format(sfmt);
-        for (uint32_t layer = 0; layer < layers; ++layer) {
+        for (uint32_t layer = 0; layer < blit_layers; ++layer) {
             const uint64_t layer_base = image_subresource_offset(
                 src, r.src_subresource.baseArrayLayer + layer, src_mip);
             uint8_t* dbase =
@@ -490,6 +510,7 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
         s_min_y = 0;
         s_max_y = box_h;
     }
+    const int64_t s_span_z = s1z - s0z;
     if (is_depth_image_format(src->info.format)) {
         const auto* di = aurora::depthfmt::info(src->info.format);
         if (!di || dst->info.format != src->info.format ||
@@ -537,6 +558,7 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     }
     const int64_t dw = d_max_x - d_min_x;
     const int64_t dh = d_max_y - d_min_y;
+    const int64_t dhz = d_max_z - d_min_z;
     auto floor_div = [](int64_t a, int64_t b) -> int64_t {
         int64_t q = a / b;
         const int64_t rem = a % b;
@@ -545,13 +567,13 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
     };
     const bool src_int = aurora::fmt::is_integer_format(sfmt);
     const bool src_sint = aurora::fmt::is_sint_format(sfmt);
-    const bool dst_sint = aurora::fmt::is_sint_format(dfmt);
     const bool fast_rgba8_linear =
-        filter == VK_FILTER_LINEAR &&
+        !is_3d && filter == VK_FILTER_LINEAR &&
         (sfmt == VK_FORMAT_R8G8B8A8_UNORM ||
          sfmt == VK_FORMAT_B8G8R8A8_UNORM) &&
         (dfmt == VK_FORMAT_R8G8B8A8_UNORM ||
          dfmt == VK_FORMAT_B8G8R8A8_UNORM);
+    const uint32_t layers = is_3d ? 1u : r.src_subresource.layerCount;
     for (uint32_t layer = 0; layer < layers; ++layer) {
         const uint64_t src_base =
             decoded_src.empty()
@@ -560,6 +582,31 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                 : static_cast<uint64_t>(layer) * decoded_layer_size;
         const uint64_t dst_base = image_subresource_offset(
             dst, r.dst_subresource.baseArrayLayer + layer, dst_mip);
+        for (int64_t z = 0; z < dhz; ++z) {
+        const int64_t abs_z = d_min_z + z;
+        const int64_t rz2 = 2 * abs_z + 1 - 2 * d0z;
+        int64_t iz = s0z + floor_div(rz2 * s_span_z, 2 * d_span_z);
+        iz = std::max(s_min_z, std::min(iz, s_max_z - 1));
+        const uint64_t src_z_off =
+            is_3d ? static_cast<uint64_t>(iz) * src_slice : 0ull;
+        const uint64_t dst_z_off =
+            is_3d ? static_cast<uint64_t>(abs_z) * dst_slice : 0ull;
+        const int64_t uz_q =
+            s0z * 65536 +
+            floor_div(rz2 * s_span_z * 65536, 2 * d_span_z) - 32768;
+        const int64_t min_z_q = s_min_z * 65536;
+        const int64_t max_z_q = (s_max_z - 1) * 65536;
+        const int64_t uz = std::max<int64_t>(
+            min_z_q, std::min<int64_t>(uz_q, max_z_q));
+        const int64_t iz0 = uz / 65536;
+        const int64_t iz1 = std::min<int64_t>(iz0 + 1, s_max_z - 1);
+        const uint32_t fz = static_cast<uint32_t>(uz - iz0 * 65536);
+        const uint64_t src_z_base0 =
+            src_base + (is_3d ? static_cast<uint64_t>(iz0) * src_slice : 0ull);
+        const uint64_t src_z_base1 =
+            src_base + (is_3d ? static_cast<uint64_t>(iz1) * src_slice : 0ull);
+        const double wz0 = static_cast<double>(65536 - fz) / 65536.0;
+        const double wz1 = static_cast<double>(fz) / 65536.0;
         for (int64_t y = 0; y < dh; ++y) {
             const int64_t abs_y = d_min_y + y;
             const int64_t ry2 = 2 * abs_y + 1 - 2 * d0y;
@@ -575,7 +622,8 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                     ix = std::max(s_min_x, std::min(ix, s_max_x - 1));
                     iy = std::max(s_min_y, std::min(iy, s_max_y - 1));
                     const uint64_t off =
-                        src_base + static_cast<uint64_t>(iy) * src_pitch +
+                        src_base + src_z_off +
+                        static_cast<uint64_t>(iy) * src_pitch +
                         static_cast<uint64_t>(ix) * src_bpp;
                     uint8_t stex[16] = {0};
                     std::memcpy(stex, sp + off, src_bpp);
@@ -683,42 +731,53 @@ VkResult execute_blit_image_region(VkDevice_T* device, VkImage_T* src,
                                        static_cast<double>(fy) / 4294967296.0;
                     const double w11 = static_cast<double>(fx) *
                                        static_cast<double>(fy) / 4294967296.0;
-                    const uint64_t off00 = src_base +
-                        static_cast<uint64_t>(iy0) * src_pitch +
-                        static_cast<uint64_t>(ix0) * src_bpp;
-                    const uint64_t off10 = src_base +
-                        static_cast<uint64_t>(iy0) * src_pitch +
-                        static_cast<uint64_t>(ix1) * src_bpp;
-                    const uint64_t off01 = src_base +
-                        static_cast<uint64_t>(iy1) * src_pitch +
-                        static_cast<uint64_t>(ix0) * src_bpp;
-                    const uint64_t off11 = src_base +
-                        static_cast<uint64_t>(iy1) * src_pitch +
-                        static_cast<uint64_t>(ix1) * src_bpp;
-                    uint8_t t00[16], t10[16], t01[16], t11[16];
-                    std::memcpy(t00, sp + off00, src_bpp);
-                    std::memcpy(t10, sp + off10, src_bpp);
-                    std::memcpy(t01, sp + off01, src_bpp);
-                    std::memcpy(t11, sp + off11, src_bpp);
-                    float f00[4], f10[4], f01[4], f11[4];
-                    aurora::fmt::decode_f32(sfmt, t00, f00);
-                    aurora::fmt::decode_f32(sfmt, t10, f10);
-                    aurora::fmt::decode_f32(sfmt, t01, f01);
-                    aurora::fmt::decode_f32(sfmt, t11, f11);
+                    auto bilinear2d = [&](uint64_t plane_base,
+                                          float sum[4]) {
+                        const uint64_t off00 = plane_base +
+                            static_cast<uint64_t>(iy0) * src_pitch +
+                            static_cast<uint64_t>(ix0) * src_bpp;
+                        const uint64_t off10 = plane_base +
+                            static_cast<uint64_t>(iy0) * src_pitch +
+                            static_cast<uint64_t>(ix1) * src_bpp;
+                        const uint64_t off01 = plane_base +
+                            static_cast<uint64_t>(iy1) * src_pitch +
+                            static_cast<uint64_t>(ix0) * src_bpp;
+                        const uint64_t off11 = plane_base +
+                            static_cast<uint64_t>(iy1) * src_pitch +
+                            static_cast<uint64_t>(ix1) * src_bpp;
+                        uint8_t t00[16], t10[16], t01[16], t11[16];
+                        std::memcpy(t00, sp + off00, src_bpp);
+                        std::memcpy(t10, sp + off10, src_bpp);
+                        std::memcpy(t01, sp + off01, src_bpp);
+                        std::memcpy(t11, sp + off11, src_bpp);
+                        float f00[4], f10[4], f01[4], f11[4];
+                        aurora::fmt::decode_f32(sfmt, t00, f00);
+                        aurora::fmt::decode_f32(sfmt, t10, f10);
+                        aurora::fmt::decode_f32(sfmt, t01, f01);
+                        aurora::fmt::decode_f32(sfmt, t11, f11);
+                        for (int c = 0; c < 4; ++c)
+                            sum[c] = static_cast<float>(
+                                f00[c] * w00 + f10[c] * w10 +
+                                f01[c] * w01 + f11[c] * w11);
+                    };
                     float sum[4];
-                    for (int c = 0; c < 4; ++c)
-                        sum[c] = static_cast<float>(f00[c] * w00 +
-                                                    f10[c] * w10 +
-                                                    f01[c] * w01 +
-                                                    f11[c] * w11);
+                    bilinear2d(src_z_base0, sum);
+                    if (is_3d) {
+                        float sum1[4];
+                        bilinear2d(src_z_base1, sum1);
+                        for (int c = 0; c < 4; ++c)
+                            sum[c] = static_cast<float>(
+                                sum[c] * wz0 + sum1[c] * wz1);
+                    }
                     aurora::fmt::encode_f32(dfmt, sum, out);
                 }
                 const uint64_t dst_off =
-                    dst_base +
+                    dst_base + dst_z_off +
                     static_cast<uint64_t>(abs_y) * dst_pitch +
                     static_cast<uint64_t>(abs_x) * dst_bpp;
                 std::memcpy(dp + dst_off, out, dst_bpp);
             }
+        }
         }
     }
     return VK_SUCCESS;
@@ -2073,11 +2132,13 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
 // is consumed only for views present in the subpass view mask.
 VkResult clear_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp,
-    const FramebufferViewSet& views, uint32_t subpass_index,
-    const std::vector<VkClearValue>& clear_values, const VkRect2D& area,
-    std::vector<uint32_t>& pending, std::string* error) {
+    const FramebufferViewSet& views, uint32_t fb_layers,
+    uint32_t subpass_index, const std::vector<VkClearValue>& clear_values,
+    const VkRect2D& area, std::vector<uint32_t>& pending,
+    std::string* error) {
     const VkRenderSubpassDesc& sub = rp->subpasses[subpass_index];
     const uint32_t mask = rp->multiview ? sub.view_mask : 1u;
+    const uint32_t layer_total = rp->multiview ? 1u : (fb_layers ? fb_layers : 1u);
     for (uint32_t a = 0; a < rp->attachments.size() && a < pending.size();
          ++a) {
         if (!attachment_used_by_subpass(sub, a, rp->attachments[a].roles))
@@ -2098,41 +2159,45 @@ VkResult clear_subpass_attachments(
         const bool clear_stencil =
             depth_format && format_has_stencil_aspect(desc.format) &&
             desc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
-        while (bits) {
-            const uint32_t view_index =
-                static_cast<uint32_t>(__builtin_ctz(bits));
-            bits &= bits - 1;
-            const uint32_t layer =
-                view->base_array_layer + (rp->multiview ? view_index : 0u);
+        auto clear_one_layer = [&](uint32_t layer) -> VkResult {
             const bool full_area = rect_is_full_image(img, area);
-            VkResult r;
             if (!depth_format) {
                 const VkClearColorValue clear = cv.color;
                 if (device->backend->rtl_graphics() && full_area) {
-                    r = execute_rtl_clear_color(device, img, clear, error,
-                                                layer, view->format, view);
-                } else {
-                    r = execute_clear_color_rect(device, img, clear, area,
-                                                 error, layer,
-                                                 view->format, view);
+                    return execute_rtl_clear_color(device, img, clear, error,
+                                                   layer, view->format, view);
                 }
-            } else {
-                const float depth = cv.depthStencil.depth;
-                const uint8_t stencil =
-                    static_cast<uint8_t>(cv.depthStencil.stencil);
-                if (device->backend->rtl_graphics() && full_area) {
-                    r = execute_rtl_clear_depth(device, img, depth, stencil,
-                                                clear_depth, clear_stencil,
+                return execute_clear_color_rect(device, img, clear, area,
                                                 error, layer, view->format,
                                                 view);
-                } else {
-                    r = execute_clear_depth_rect(device, img, depth, stencil,
-                                                 clear_depth, clear_stencil,
-                                                 area, error, layer,
-                                                 view->format, view);
-                }
             }
-            if (r != VK_SUCCESS) return r;
+            const float depth = cv.depthStencil.depth;
+            const uint8_t stencil =
+                static_cast<uint8_t>(cv.depthStencil.stencil);
+            if (device->backend->rtl_graphics() && full_area) {
+                return execute_rtl_clear_depth(device, img, depth, stencil,
+                                               clear_depth, clear_stencil,
+                                               error, layer, view->format,
+                                               view);
+            }
+            return execute_clear_depth_rect(device, img, depth, stencil,
+                                            clear_depth, clear_stencil, area,
+                                            error, layer, view->format, view);
+        };
+        if (!rp->multiview) {
+            for (uint32_t l = 0; l < layer_total; ++l) {
+                VkResult r = clear_one_layer(view->base_array_layer + l);
+                if (r != VK_SUCCESS) return r;
+            }
+        } else {
+            while (bits) {
+                const uint32_t view_index =
+                    static_cast<uint32_t>(__builtin_ctz(bits));
+                bits &= bits - 1;
+                VkResult r =
+                    clear_one_layer(view->base_array_layer + view_index);
+                if (r != VK_SUCCESS) return r;
+            }
         }
         pending[a] &= ~mask;
     }
@@ -2144,7 +2209,8 @@ VkResult clear_subpass_attachments(
 // point the subpass ends (vkCmdNextSubpass or vkCmdEndRenderPass).
 VkResult resolve_subpass_attachments(
     VkDevice_T* device, VkRenderPass_T* rp, const FramebufferViewSet& views,
-    uint32_t subpass_index, const VkRect2D& area, std::string* error) {
+    uint32_t fb_layers, uint32_t subpass_index, const VkRect2D& area,
+    std::string* error) {
     if (!rp || subpass_index >= rp->subpasses.size()) {
         *error = "resolve: invalid subpass";
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2220,42 +2286,46 @@ VkResult resolve_subpass_attachments(
                     dsts[i]->info.extent.height != rtl_h)
                     rtl_full = false;
             }
+            const uint32_t resolve_layers =
+                rp->multiview ? 1u : (fb_layers ? fb_layers : 1u);
             if (device->backend->rtl_graphics() && rtl_full) {
+                for (uint32_t li = 0; li < resolve_layers; ++li) {
                 uint32_t bits = resolve_mask;
                 while (bits) {
                     const uint32_t v =
                         static_cast<uint32_t>(__builtin_ctz(bits));
                     bits &= bits - 1;
+                    const uint32_t layer_off = rp->multiview ? v : li;
                     std::vector<uint32_t> sl(srcs.size()), dl(dsts.size());
                     for (size_t i = 0; i < srcs.size(); ++i) {
-                        sl[i] = src_views[i]->base_array_layer +
-                                (rp->multiview ? v : 0u);
-                        dl[i] = dst_views[i]->base_array_layer +
-                                (rp->multiview ? v : 0u);
+                        sl[i] = src_views[i]->base_array_layer + layer_off;
+                        dl[i] = dst_views[i]->base_array_layer + layer_off;
                     }
                     VkResult r = execute_rtl_resolve_color_job(
                         device, srcs, dsts, rtl_samples, error, &src_formats,
                         &dst_formats, sl, dl);
                     if (r != VK_SUCCESS) return r;
                 }
+                }
             } else {
+                for (uint32_t li = 0; li < resolve_layers; ++li) {
                 uint32_t bits = resolve_mask;
                 while (bits) {
                     const uint32_t v =
                         static_cast<uint32_t>(__builtin_ctz(bits));
                     bits &= bits - 1;
+                    const uint32_t layer_off = rp->multiview ? v : li;
                     for (size_t i = 0; i < srcs.size(); ++i) {
                         const uint32_t sl =
-                            src_views[i]->base_array_layer +
-                            (rp->multiview ? v : 0u);
+                            src_views[i]->base_array_layer + layer_off;
                         const uint32_t dl =
-                            dst_views[i]->base_array_layer +
-                            (rp->multiview ? v : 0u);
+                            dst_views[i]->base_array_layer + layer_off;
                         VkResult r = execute_resolve_color_rect(
                             device, srcs[i], dsts[i], area, error,
                             src_formats[i], dst_formats[i], sl, dl);
                         if (r != VK_SUCCESS) return r;
                     }
+                }
                 }
             }
         }
