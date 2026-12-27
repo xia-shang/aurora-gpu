@@ -485,6 +485,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         opts.shader_zero_initialize_workgroup_memory =
             d->shader_zero_initialize_workgroup_memory;
         opts.entry_point_name = stage.pName;
+        opts.execution_model = 5;  // SPIR-V GLCompute
         // Keep the simulator's narrow-address compile mode; compile
         // storage-buffer addressing with 32-bit adds when that backend is
         // active.
@@ -902,6 +903,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     }
                     feedback = reinterpret_cast<
                         const VkPipelineCreationFeedbackCreateInfo*>(b);
+                } else if (b->sType ==
+                           VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO) {
+                    // Vulkan allows VkPipelineRenderingCreateInfo in the
+                    // pNext chain when renderPass is non-null; the structure
+                    // is ignored because the render pass defines attachment
+                    // formats.
                 } else {
                     ICD_ERROR("vkCreateGraphicsPipelines: pNext structure "
                               "sType %u is not supported when the pipeline "
@@ -1056,7 +1063,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         bool dyn_color_write_mask = false;
         bool dyn_color_write_enable = false;
         // Static VkPipelineRasterizationProvokingVertexStateCreateInfoEXT.
-        bool pipeline_provoking_last = true;
+        // Vulkan's core default is FIRST_VERTEX; the extension can select
+        // LAST_VERTEX when the provokingVertexLast feature is enabled.
+        bool pipeline_provoking_last = false;
         if (ci.pDynamicState) {
             if (ci.pDynamicState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO ||
@@ -2507,6 +2516,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // the narrow-address codegen; the host reference keeps 64.
         aurora::CompileOptions opts;
         opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
+        opts.fragment_samples =
+            pipeline_samples == VK_SAMPLE_COUNT_4_BIT
+                ? 4u
+                : (pipeline_samples == VK_SAMPLE_COUNT_8_BIT ? 8u : 1u);
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         opts.binding_offsets = layout->slot_offsets;
         collect_binding_counts(layout, &opts);
@@ -2535,7 +2548,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
             VkShaderModule_T* m =
                 reinterpret_cast<VkShaderModule_T*>(st->module);
-            opts.entry_point_name = st->pName;
+            stage_opts.entry_point_name = st->pName;
+            stage_opts.execution_model =
+                st->stage == VK_SHADER_STAGE_VERTEX_BIT ? 0 : 4;
             *out = compile_shader(
                 reinterpret_cast<const uint8_t*>(m->code.data()),
                 m->code.size() * 4, stage_opts);

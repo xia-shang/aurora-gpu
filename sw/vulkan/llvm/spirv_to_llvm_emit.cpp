@@ -22,9 +22,9 @@ namespace spirv_detail {
         }
         if (t->kind == Type::Struct) {
             uint32_t total = 0;
-            for (uint32_t member : t->members) {
-                const uint32_t n = value_scalars(type_of(member));
-                if (n == 0) return 0;
+            for (uint32_t m : t->members) {
+                const uint32_t n = value_scalars(type_of(m));
+                if (n == 0 || total > 4096 - n) return 0;
                 total += n;
             }
             return total;
@@ -438,6 +438,7 @@ namespace spirv_detail {
             }
             first = false;
         }
+        bool output_init_done = false;
         for (const Block& b : f.blocks) {
             ++block_serial_;
             os_ << "bb" << b.id << ":\n";
@@ -448,6 +449,31 @@ namespace spirv_detail {
                         << cache_policy_ << ")\n";
                 }
                 first = false;
+            }
+            // Output variables with an OpVariable initializer start their
+            // staging slot at the constant value.  Emit this after the
+            // graphics invocation guard so padded lanes never write the
+            // staging record.
+            if (entry && graphics_ && !output_init_done) {
+                output_init_done = true;
+                for (const auto& kv : variables_) {
+                    if (kv.second.storage != StorageOutput ||
+                        !kv.second.initializer)
+                        continue;
+                    if (!active_variable_ids_.count(kv.first)) continue;
+                    const Type* vt = type_of(kv.second.type);
+                    if (!vt || vt->kind != Type::Pointer)
+                        return fail(error,
+                                    "output variable has a non-pointer type");
+                    auto pit = ptrs_.find(kv.first);
+                    if (pit == ptrs_.end())
+                        return fail(error,
+                                    "output variable has no staging pointer");
+                    Insn st;
+                    st.op = OpStore;
+                    st.args = {kv.first, kv.second.initializer};
+                    if (!store(st, error)) return false;
+                }
             }
             for (const Insn& ins : b.insns) {
                 if (ins.op == OpVariable) continue;
@@ -809,6 +835,7 @@ namespace spirv_detail {
         // Helper functions first (in any order; calls may be forward).
         for (const Function& f : functions_) {
             if (f.id == entry_id_) continue;
+            if (entry_point_function_ids_.count(f.id)) continue;
             if (!emit_function(f, false, error)) return false;
             os_ << "\n";
         }
@@ -1133,6 +1160,10 @@ namespace spirv_detail {
         }
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
+            const bool io_storage = v.storage == StorageInput ||
+                                    v.storage == StorageOutput;
+            if (io_storage && !active_variable_ids_.count(kv.first))
+                continue;
             const bool descriptor_storage =
                 v.storage == StorageStorageBuffer ||
                 v.storage == StorageUniform ||
@@ -1396,12 +1427,24 @@ namespace spirv_detail {
                         }
                     } else {
                         p.space = Ptr::Space::StageIn;
-                        const Decoration& d = decorations_.at(kv.first);
+                        uint32_t loc = 0;
+                        auto blit = stage_var_base_loc_.find(kv.first);
+                        if (blit != stage_var_base_loc_.end()) {
+                            loc = blit->second;
+                        } else {
+                            auto dit = decorations_.find(kv.first);
+                            if (dit == decorations_.end() ||
+                                !dit->second.has_location)
+                                return fail(error,
+                                            "graphics input variable has no "
+                                            "location");
+                            loc = dit->second.location;
+                        }
                         const uint32_t base =
                             exec_model_ == ExecutionModelVertex
-                                ? 16 * d.location
-                                : 32 + 16 * d.location;
-                        p.location = static_cast<int32_t>(d.location);
+                                ? 16 * loc
+                                : 32 + 16 * loc;
+                        p.location = static_cast<int32_t>(loc);
                         p.stage_base = base;
                     }
                     break;
@@ -1429,19 +1472,35 @@ namespace spirv_detail {
                                odit->second.builtin == BuiltInFragDepth) {
                         p.builtin = BuiltInFragDepth;
                         base = frag_depth_offset_;
-                    } else if (pt->kind != Type::Struct) {
+                    } else if (pt->kind != Type::Struct ||
+                               stage_var_base_loc_.count(kv.first) != 0) {
+                        uint32_t loc = 0;
+                        auto blit = stage_var_base_loc_.find(kv.first);
+                        if (blit != stage_var_base_loc_.end()) {
+                            loc = blit->second;
+                        } else if (odit != decorations_.end() &&
+                                   odit->second.has_location) {
+                            loc = odit->second.location;
+                        } else {
+                            return fail(error,
+                                        "graphics output variable has no "
+                                        "location");
+                        }
                         const Decoration& d = decorations_.at(kv.first);
                         const uint32_t component_off =
                             (d.has_component ? d.component : 0u) * 4u;
+                        p.location = static_cast<int32_t>(loc);
                         if (exec_model_ == ExecutionModelVertex) {
                             base = 16u +
                                    (vertex_point_size_output_ ? 16u : 0u) +
                                    (vertex_viewport_index_output_ ? 16u : 0u) +
-                                   16 * d.location;
-                        } else if (d.has_index && d.index == 1) {
+                                   16 * loc;
+                        } else if (odit != decorations_.end() &&
+                                   odit->second.has_index &&
+                                   odit->second.index == 1) {
                             base = dual_source_offset_ + component_off;
                         } else {
-                            base = 16 * d.location + component_off;
+                            base = 16 * loc + component_off;
                         }
                     }
                     p.stage_base = base;
@@ -1519,23 +1578,6 @@ namespace spirv_detail {
             if (!init_pointer_var(kv.first, kv.second)) return false;
         for (const auto& kv : variables_)
             if (!init_pointer_var(kv.first, kv.second)) return false;
-        // Module-scope output variables with an initializer are initialized at
-        // entry: lower the initial value through the ordinary Output store
-        // path (e.g. an initialized gl_FragDepth/gl_FragStencilRef output
-        // still observes OpKill/OpDemote/OpTerminate discard semantics).
-        if (entry && graphics_) {
-            for (const auto& kv : variables_) {
-                const Variable& v = kv.second;
-                if (v.storage != StorageOutput || v.initializer == 0)
-                    continue;
-                if (ptrs_.find(kv.first) == ptrs_.end()) continue;
-                Insn st;
-                st.op = OpStore;
-                st.args.push_back(kv.first);
-                st.args.push_back(v.initializer);
-                if (!store(st, error)) return false;
-            }
-        }
         return true;
     }
 

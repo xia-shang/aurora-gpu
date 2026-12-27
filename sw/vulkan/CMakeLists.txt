@@ -638,7 +638,7 @@ foreach(spec "primitive_id.vert:primitive_id_vert:vertex" "primitive_id_instance
 endforeach()
 
 # Core rasterization/ROP feature slice shaders.
-foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_frag:fragment" "core_pointsize.vert:core_pointsize_vert:vertex" "core_dual.frag:core_dual_frag:fragment")
+foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_frag:fragment" "core_pointsize.vert:core_pointsize_vert:vertex" "core_dual.frag:core_dual_frag:fragment" "core_point_coord.frag:core_point_coord_frag:fragment" "core_interface.vert:core_interface_vert:vertex" "core_interface.frag:core_interface_frag:fragment" "fragment_interp_offset.frag:fragment_interp_offset_frag:fragment" "fragment_interp_centroid_bad.frag:fragment_interp_centroid_bad_frag:fragment")
   string(REPLACE ":" ";" parts "${spec}")
   list(GET parts 0 name)
   list(GET parts 1 target)
@@ -654,6 +654,33 @@ foreach(spec "core_rast.vert:core_rast_vert:vertex" "core_rast.frag:core_rast_fr
   add_custom_target(shader_${target} ALL
     DEPENDS "${DEMO_SPV_DIR}/${name}.spv")
 endforeach()
+
+# Hand-written SPIR-V probes for output variable initializers, decoration
+# groups, multi-entry modules and Private scalar initializers/OpCopyMemory.
+if(SPIRV_AS)
+  foreach(spec "core_output_init.vert.spvasm:core_output_init_vert:core_output_init.vert.spv" "core_output_init.frag.spvasm:core_output_init_frag:core_output_init.frag.spv" "fragment_decoration_group.spvasm:fragment_decoration_group:fragment_decoration_group.spv" "fragment_two_entries.spvasm:fragment_two_entries:fragment_two_entries.spv" "fragment_private_init.comp.spvasm:fragment_private_init:fragment_private_init.spv")
+    string(REPLACE ":" ";" parts "${spec}")
+    list(GET parts 0 src)
+    list(GET parts 1 target)
+    list(GET parts 2 outname)
+    add_custom_command(
+      OUTPUT "${DEMO_SPV_DIR}/${outname}"
+      COMMAND "${SPIRV_AS}" --target-env spv1.3
+              "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${src}"
+              -o "${DEMO_SPV_DIR}/${outname}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${src}"
+      COMMENT "spirv-as ${src} (fragment builtins)"
+      VERBATIM)
+    add_custom_target(shader_${target} ALL
+      DEPENDS "${DEMO_SPV_DIR}/${outname}")
+  endforeach()
+else()
+  foreach(target core_output_init_vert core_output_init_frag
+          fragment_decoration_group fragment_two_entries
+          fragment_private_init)
+    add_custom_target(shader_${target})
+  endforeach()
+endif()
 
 # ----- depth-test shaders (graphics_pipeline test) --------------------------
 foreach(pair "vert:vertex" "frag:fragment")
@@ -1943,6 +1970,11 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_frag_out_pack_u.frag shader_frag_out_dual_pack.frag
   shader_frag_out_partial.frag shader_frag_out_two_types.frag
   shader_frag_out_in_component.frag shader_frag_out_vert_component.vert
+  shader_core_point_coord_frag shader_core_interface_vert
+  shader_core_interface_frag shader_core_output_init_vert
+  shader_core_output_init_frag shader_fragment_interp_offset_frag
+  shader_fragment_interp_centroid_bad_frag shader_fragment_decoration_group
+  shader_fragment_two_entries shader_fragment_private_init
   ${AURORA_DRAW_PARAMS_SHADER_TARGETS})
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -2481,7 +2513,10 @@ target_compile_definitions(test_core_raster_rop PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_core_raster_rop shader_core_rast_vert
   shader_core_rast_frag shader_core_pointsize_vert shader_core_dual_frag
-  shader_frag_out_dual_pack.frag)
+  shader_frag_out_dual_pack.frag
+  shader_core_point_coord_frag shader_core_interface_vert
+  shader_core_interface_frag shader_core_output_init_vert
+  shader_core_output_init_frag)
 add_test(NAME core_raster_rop_host COMMAND test_core_raster_rop)
 
 add_executable(test_narrow_color tests/test_narrow_color.cpp)

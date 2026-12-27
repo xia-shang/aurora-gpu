@@ -231,7 +231,7 @@ void test_environment() {
         MinimalSpec s;
         s.exts = {"SPV_KHR_multiview", "SPV_KHR_multiview"};
         aurora::CompileResult r = compile_words(minimal_module(s));
-        CHECK(error_has(r, "duplicate"), "duplicate OpExtension rejected");
+        CHECK(r.ok, ("duplicate OpExtension accepted: " + r.error).c_str());
     }
     {
         MinimalSpec s;

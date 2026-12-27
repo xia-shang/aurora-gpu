@@ -621,6 +621,13 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "input record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (fi.has_point_coord &&
+        (fi.point_coord_offset < 32 || (fi.point_coord_offset % 4) != 0 ||
+         fi.point_coord_offset + 16u > fs_stride)) {
+        *error = "vkCmdDraw: point coordinate staging does not fit the "
+                 "fragment input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
     const bool depth_test_used = depth_aspect &&
         (p->graphics.depth_test_enable || p->graphics.depth_write_enable);
@@ -1615,6 +1622,41 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             // (instance * input_tris + local_prim), so reduce it per instance.
             const int32_t prim_id = static_cast<int32_t>(local_prim);
             std::memcpy(fin_rec + fi.primitive_id_offset, &prim_id, 4);
+        }
+        if (fi.has_point_coord) {
+            if (fi.point_coord_offset + 16u > fs_stride) {
+                *error = "vkCmdDraw: point coordinate staging does not fit "
+                         "the fragment input record";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            float pcu = 0.0f, pcv = 0.0f;
+            if (is_point) {
+                double ps = 1.0;
+                if (vi.has_point_size) {
+                    const size_t pvtx =
+                        static_cast<size_t>(frag_inst) * vpadded +
+                        prim_slot(0);
+                    float raw_ps = 1.0f;
+                    std::memcpy(&raw_ps,
+                                vdata.data() + pvtx * out_stride +
+                                    vi.point_size_offset,
+                                4);
+                    if (!std::isfinite(raw_ps)) raw_ps = 1.0f;
+                    if (raw_ps < 1.0f) raw_ps = 1.0f;
+                    if (raw_ps > 64.0f) raw_ps = 64.0f;
+                    ps = std::llround(static_cast<double>(raw_ps) * 16.0) /
+                         16.0;
+                }
+                const double half = ps * 0.5;
+                const double u = (px - (sx[0] - half)) / ps;
+                const double v = (py - (sy[0] - half)) / ps;
+                pcu = static_cast<float>(
+                    std::min(1.0, std::max(0.0, u)));
+                pcv = static_cast<float>(
+                    std::min(1.0, std::max(0.0, v)));
+            }
+            std::memcpy(fin_rec + fi.point_coord_offset, &pcu, 4);
+            std::memcpy(fin_rec + fi.point_coord_offset + 4, &pcv, 4);
         }
         // Blocks 0/1 are inline at bytes 32/48 of line 0; blocks 2/3 live
         // in the final 64-byte extension line after the MSAA/derivative side

@@ -512,6 +512,16 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             return false;
         }
     }
+    if (config.point_coord_offset != 0) {
+        if (config.point_coord_offset < 32 ||
+            (config.point_coord_offset % 4) != 0 ||
+            config.point_coord_offset + 16u > fragment_stride) {
+            *error = "point coordinate offset " +
+                     std::to_string(config.point_coord_offset) +
+                     " is outside the fragment record";
+            return false;
+        }
+    }
     if (vertex_count > vertices.size()) {
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
@@ -541,6 +551,23 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         // all instances in the supplied vertex stream.
         const uint32_t id = prim % config.primitives_per_instance;
         std::memcpy(rec + config.primitive_id_offset, &id, 4);
+    };
+    auto write_point_coord = [&](uint8_t* rec, int64_t px, int64_t py,
+                                 double pcx, double pcy, double psize) {
+        if (config.point_coord_offset == 0) return;
+        float u = 0.0f, v = 0.0f;
+        if (psize > 0.0) {
+            u = static_cast<float>(
+                (static_cast<double>(px) + 0.5 - (pcx - psize * 0.5)) / psize);
+            v = static_cast<float>(
+                (static_cast<double>(py) + 0.5 - (pcy - psize * 0.5)) / psize);
+            if (u < 0.0f) u = 0.0f;
+            if (u > 1.0f) u = 1.0f;
+            if (v < 0.0f) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+        }
+        std::memcpy(rec + config.point_coord_offset, &u, 4);
+        std::memcpy(rec + config.point_coord_offset + 4, &v, 4);
     };
     // Pack one varying component into the fragment record according to its
     // declared format.  16-bit components are packed little-endian at the
@@ -679,7 +706,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             };
             auto emit = [&](int64_t px, int64_t py, double depth,
                             double frag_w, const std::vector<double>& vary,
-                            uint32_t varying_count) {
+                            uint32_t varying_count, double pcx = 0.0,
+                            double pcy = 0.0, double psize = 0.0) {
                 if (local.fragments >= config.max_fragments) {
                     *error = "fragment budget " +
                              std::to_string(config.max_fragments) +
@@ -705,6 +733,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     }
                 }
                 write_primitive_id(rec, t);
+                write_point_coord(rec, px, py, pcx, pcy, psize);
                 if (sample_info) {
                     RasterSampleInfo info;
                     info.coverage_mask = 1;
@@ -767,7 +796,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             dy < sv.y - half || dy >= sv.y + half)
                             continue;
                         if (!emit(px, py, depth, invw, p.vary,
-                                  varying_count))
+                                  varying_count, sv.x, sv.y, ps))
                             return false;
                     }
                 }
@@ -1053,7 +1082,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 // derivatives (validated above).
                 auto emit_poly = [&](int64_t px, int64_t py, double depth,
                                      double frag_w, bool facing,
-                                     const double* vary) -> bool {
+                                     const double* vary, double pcx = 0.0,
+                                     double pcy = 0.0, double psize = 0.0) -> bool {
                     if (local.fragments >= config.max_fragments) {
                         *error = "fragment budget " +
                                  std::to_string(config.max_fragments) +
@@ -1089,6 +1119,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         std::memcpy(rec + off + 12, &mask_in, 4);
                     }
                     write_primitive_id(rec, t);
+                    write_point_coord(rec, px, py, pcx, pcy, psize);
                     if (sample_info) {
                         RasterSampleInfo info;
                         info.coverage_mask = 1;
@@ -1144,7 +1175,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                     qy < p.y - half || qy >= p.y + half)
                                     continue;
                                 if (!emit_poly(px2, py2, depth, 1.0 / p.w,
-                                               front, vary.data()))
+                                               front, vary.data(), p.x, p.y,
+                                               ps))
                                     return false;
                             }
                         }

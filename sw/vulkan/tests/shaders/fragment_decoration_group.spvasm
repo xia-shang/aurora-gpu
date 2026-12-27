@@ -1,0 +1,27 @@
+; Compute shader applying DescriptorSet/Binding through a decoration group.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+%grp = OpDecorationGroup
+OpDecorate %grp DescriptorSet 0
+OpDecorate %grp Binding 0
+OpGroupDecorate %grp %out
+OpDecorate %buf Block
+OpMemberDecorate %buf 0 Offset 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%zero = OpConstant %int 0
+%val = OpConstant %uint 42
+%buf = OpTypeStruct %uint
+%ptr_buf = OpTypePointer StorageBuffer %buf
+%ptr_uint = OpTypePointer StorageBuffer %uint
+%out = OpVariable %ptr_buf StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%p = OpAccessChain %ptr_uint %out %zero
+OpStore %p %val
+OpReturn
+OpFunctionEnd

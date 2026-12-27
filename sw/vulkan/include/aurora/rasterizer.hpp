@@ -102,6 +102,11 @@ struct RasterConfig {
     // by primitive restart), computed as triangle_index % primitives_per_instance.
     uint32_t primitive_id_offset = 0;
     uint32_t primitives_per_instance = 0;
+    // Byte offset of the optional fragment gl_PointCoord block (0 = absent):
+    // +0 f32 u, +4 f32 v, +8..+15 zero padding.  Filled for point primitives
+    // (upper-left origin, [0,1] across the clamped point square); non-point
+    // primitives leave zero.
+    uint32_t point_coord_offset = 0;
     // G6.11 primitive kind: 0 triangle (default), 1 point, 2 line. The caller
     // packs one/two/three vertices per primitive into a three-vertex record, so
     // points use vertex 0 and lines use vertices 0/1. Point/line jobs are 1x

@@ -654,12 +654,10 @@ std::vector<uint8_t> expected_color(const VaryModel& t, bool four_locs,
                 eval_block(t, false, cx, cy));
             const float cent_lin_v = static_cast<float>(
                 eval_block(t, true, cx, cy));
-            // Core default LAST_VERTEX on a triangle list selects the third
-            // vertex of the primitive (public test geometry follows the
-            // published indexing; keep this independent-model contract in
-            // sync with the topologies exercised by test_provoking_vertex).
-            const float flat_add = t.attr[2] > 0.5 ? 0.125f : 0.0f;
-            const float flat_a = t.attr[2] > 0.5 ? 0.5f : 0.0f;
+            // Core default FIRST_VERTEX on a triangle list selects the first
+            // vertex of the primitive.
+            const float flat_add = t.attr[0] > 0.5 ? 0.125f : 0.0f;
+            const float flat_a = t.attr[0] > 0.5 ? 0.5f : 0.0f;
             uint8_t rgba[4];
             rgba[0] = unorm8f(band25(smooth_v) + flat_add);
             rgba[1] = unorm8f(band25(linear_v));

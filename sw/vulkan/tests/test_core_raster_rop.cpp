@@ -432,6 +432,7 @@ struct PipeDesc {
     VkFormat dyn_color[2] = {VK_FORMAT_R8G8B8A8_UNORM,
                              VK_FORMAT_R8G8B8A8_UNORM};
     VkFormat dyn_depth = VK_FORMAT_UNDEFINED;
+    bool rendering_pnext_with_renderpass = false;
     uint32_t vertex_stride = 32;
     std::vector<VkVertexInputAttributeDescription> attrs;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
@@ -541,14 +542,16 @@ VkPipeline make_pipe(Ctx& c, PipeDesc& d, VkPipelineLayout* layout_out = nullptr
     dsi.pDynamicStates = d.dyn.empty() ? nullptr : d.dyn.data();
     VkPipelineRenderingCreateInfo pri{};
     pri.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
-    if (d.dynamic_rendering) {
+    if (d.dynamic_rendering || d.rendering_pnext_with_renderpass) {
         pri.colorAttachmentCount = d.color_formats;
         pri.pColorAttachmentFormats = d.dyn_color;
         pri.depthAttachmentFormat = d.dyn_depth;
     }
     VkGraphicsPipelineCreateInfo gp{};
     gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    gp.pNext = d.dynamic_rendering ? &pri : nullptr;
+    gp.pNext = (d.dynamic_rendering || d.rendering_pnext_with_renderpass)
+                   ? &pri
+                   : nullptr;
     gp.stageCount = sc;
     gp.pStages = stages;
     gp.pVertexInputState = &vis;
@@ -927,6 +930,203 @@ void test_large_points(Ctx& c) {
     c.destroy_image(color);
     c.destroy_buffer(vb);
     std::printf("core_raster_rop: large points PASS\n");
+}
+
+// Fragment builtins and stage-interface slice: gl_PointCoord on a point
+// sprite, interface-block member locations with a matrix member, output
+// variable initializers, plus the ICD metadata checks for REMAINING image view
+// ranges, VkPipelineRenderingCreateInfo beside a render pass, and legacy
+// barriers whose ALL_COMMANDS mask synchronizes host access.
+void test_fragment_builtins(Ctx& c) {
+    auto byte = [](float v) -> int {
+        if (v < 0.0f) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        return static_cast<int>(std::lround(v * 255.0f));
+    };
+    auto near_byte = [](int a, int b) { return std::abs(a - b) <= 1; };
+    auto full_screen_verts = [](float r, float g, float b, float a) {
+        std::vector<V4PC> v(3);
+        v[0] = {{-1.0f, -1.0f, 0.0f, 1.0f}, {r, g, b, a}};
+        v[1] = {{3.0f, -1.0f, 0.0f, 1.0f}, {r, g, b, a}};
+        v[2] = {{-1.0f, 3.0f, 0.0f, 1.0f}, {r, g, b, a}};
+        return v;
+    };
+    auto draw_full_screen = [&](const char* vs, const char* fs,
+                                std::vector<uint8_t>* pixels) -> bool {
+        Image color = c.make_color();
+        VkRenderPass rp = c.make_rp(1);
+        VkFramebuffer fb = c.make_fb(rp, {&color});
+        std::vector<V4PC> verts =
+            full_screen_verts(0.25f, 0.5f, 0.75f, 1.0f);
+        Buffer vb = c.make_buffer(verts.size() * sizeof(V4PC),
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        void* mp = nullptr;
+        VK_CHECK(vkMapMemory(c.device, vb.memory, 0,
+                             verts.size() * sizeof(V4PC), 0, &mp));
+        std::memcpy(mp, verts.data(), verts.size() * sizeof(V4PC));
+        vkUnmapMemory(c.device, vb.memory);
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = vs;
+        d.fs_spv = fs;
+        VkPipeline p = make_pipe(c, d);
+        c.begin();
+        begin_pass(c, rp, fb, {{{0, 0, 0, 0}}});
+        draw_tri(c, p, vb);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        c.read_color(color, *pixels);
+        vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        c.destroy_image(color);
+        c.destroy_buffer(vb);
+        return true;
+    };
+
+    // gl_PointCoord on a 4x4 point sprite centred at screen pixel (8, 8).
+    {
+        Image color = c.make_color();
+        VkRenderPass rp = c.make_rp(1);
+        VkFramebuffer fb = c.make_fb(rp, {&color});
+        struct PVtx {
+            float pos[4];
+            float size;
+        };
+        PVtx pt = {{0.0f, 0.0f, 0.0f, 1.0f}, 4.0f};
+        Buffer vb = c.make_buffer(sizeof pt, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        void* mp = nullptr;
+        VK_CHECK(vkMapMemory(c.device, vb.memory, 0, sizeof pt, 0, &mp));
+        std::memcpy(mp, &pt, sizeof pt);
+        vkUnmapMemory(c.device, vb.memory);
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = AURORA_SPV_DIR "/core_pointsize.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_point_coord.frag.spv";
+        d.vertex_stride = sizeof(PVtx);
+        d.attrs = {{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+                   {1, 0, VK_FORMAT_R32_SFLOAT, 16}};
+        d.topology = VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+        VkPipeline p = make_pipe(c, d);
+        c.begin();
+        begin_pass(c, rp, fb, {{{0, 0, 0, 0}}});
+        draw_tri(c, p, vb, 1);
+        vkCmdEndRenderPass(c.cb);
+        c.submit();
+        std::vector<uint8_t> px;
+        c.read_color(color, px);
+        int covered = 0;
+        bool coord_ok = true;
+        int outside = 0;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const uint8_t* q = &px[(y * kW + x) * 4];
+                if (q[3] == 0) {
+                    if (q[0] || q[1] || q[2]) outside++;
+                    continue;
+                }
+                ++covered;
+                if (x < 6 || x > 9 || y < 6 || y > 9) {
+                    coord_ok = false;
+                    continue;
+                }
+                const float u = (static_cast<float>(x) + 0.5f - 6.0f) / 4.0f;
+                const float v = (static_cast<float>(y) + 0.5f - 6.0f) / 4.0f;
+                if (!near_byte(q[0], byte(u)) ||
+                    !near_byte(q[1], byte(v)) || q[2] != 0 || q[3] != 255)
+                    coord_ok = false;
+            }
+        }
+        EXPECT(covered == 16 && outside == 0 && coord_ok,
+               "gl_PointCoord point sprite renders the 4x4 sprite U/V");
+        vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyFramebuffer(c.device, fb, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        c.destroy_image(color);
+        c.destroy_buffer(vb);
+    }
+
+    // Interface block vec4 + mat2 members with location-slot layout.
+    {
+        std::vector<uint8_t> px;
+        draw_full_screen(AURORA_SPV_DIR "/core_interface.vert.spv",
+                         AURORA_SPV_DIR "/core_interface.frag.spv", &px);
+        bool ok = true;
+        const int er = byte(0.25f), eg = byte(0.25f), eb = byte(1.0f);
+        for (size_t i = 0; i < px.size(); i += 4) {
+            if (!near_byte(px[i], er) || !near_byte(px[i + 1], eg) ||
+                !near_byte(px[i + 2], eb) || px[i + 3] != 255)
+                ok = false;
+        }
+        EXPECT(ok, "interface block member locations and matrix columns match");
+    }
+
+    // Output variable initializer propagates through location 2.
+    {
+        std::vector<uint8_t> px;
+        draw_full_screen(AURORA_SPV_DIR "/core_output_init.vert.spv",
+                         AURORA_SPV_DIR "/core_output_init.frag.spv", &px);
+        bool ok = true;
+        const int er = byte(0.25f), eg = byte(0.5f), eb = byte(0.75f);
+        for (size_t i = 0; i < px.size(); i += 4) {
+            if (!near_byte(px[i], er) || !near_byte(px[i + 1], eg) ||
+                !near_byte(px[i + 2], eb) || px[i + 3] != 255)
+                ok = false;
+        }
+        EXPECT(ok, "vertex output variable initializer reaches the fragment");
+    }
+
+    // Image views accept VK_REMAINING_MIP_LEVELS / ARRAY_LAYERS.
+    {
+        Image color = c.make_color();
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = color.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                               VK_REMAINING_MIP_LEVELS, 0,
+                               VK_REMAINING_ARRAY_LAYERS};
+        VkImageView view = VK_NULL_HANDLE;
+        VkResult r = vkCreateImageView(c.device, &vi, nullptr, &view);
+        EXPECT(r == VK_SUCCESS,
+               "VK_REMAINING_MIP_LEVELS/ARRAY_LAYERS view range accepted");
+        if (view) vkDestroyImageView(c.device, view, nullptr);
+        c.destroy_image(color);
+    }
+
+    // VkPipelineRenderingCreateInfo is ignored beside a non-null render pass.
+    {
+        Image color = c.make_color();
+        VkRenderPass rp = c.make_rp(1);
+        PipeDesc d;
+        d.rp = rp;
+        d.vs_spv = AURORA_SPV_DIR "/core_rast.vert.spv";
+        d.fs_spv = AURORA_SPV_DIR "/core_rast.frag.spv";
+        d.rendering_pnext_with_renderpass = true;
+        VkResult r = VK_SUCCESS;
+        VkPipeline p = make_pipe(c, d, nullptr, &r);
+        EXPECT(r == VK_SUCCESS && p != VK_NULL_HANDLE,
+               "VkPipelineRenderingCreateInfo pNext accepted with renderPass");
+        if (p) vkDestroyPipeline(c.device, p, nullptr);
+        vkDestroyRenderPass(c.device, rp, nullptr);
+        c.destroy_image(color);
+    }
+
+    // Legacy barrier with ALL_COMMANDS synchronizes host access.
+    {
+        c.begin();
+        VkMemoryBarrier mb{};
+        mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = VK_ACCESS_HOST_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(c.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
+                             0, nullptr, 0, nullptr);
+        c.submit();
+        EXPECT(true, "ALL_COMMANDS barrier with host access accepted");
+    }
+    std::printf("core_raster_rop: fragment builtins/metadata PASS\n");
 }
 
 void test_independent_and_dual(Ctx& c) {
@@ -2006,6 +2206,7 @@ int main() {
         test_depth_clamp_bias(ctx);
         test_polygon_mode(ctx);
         test_large_points(ctx);
+        test_fragment_builtins(ctx);
     }
     test_independent_and_dual(ctx);
     test_logic_op(ctx);

@@ -33,6 +33,8 @@ void usage() {
         "  --meta FILE             write JSON metadata (bindings, local size)\n"
         "  --const FILE            write a zero-filled 64 KiB constant bank\n"
         "  --entry NAME            require the SPIR-V entry point NAME\n"
+        "  --stage STAGE           select entry point by execution model\n"
+        "                          (vertex, fragment or compute)\n"
         "  --binding S:B:OFFSET    descriptor (set,binding) -> constant-bank\n"
         "                          slot offset (repeatable)\n"
         "  --binding-count S:B:N   pipeline-layout descriptorCount for a\n"
@@ -117,6 +119,19 @@ int main(int argc, char** argv) {
             output = need("-o");
         } else if (a == "--entry") {
             opts.entry_point_name = need("--entry");
+        } else if (a == "--stage") {
+            const std::string v = need("--stage");
+            if (v == "vertex")
+                opts.execution_model = 0;
+            else if (v == "fragment")
+                opts.execution_model = 4;
+            else if (v == "compute")
+                opts.execution_model = 5;
+            else {
+                std::fprintf(stderr, "spirv2aisa: bad --stage '%s'\n",
+                             v.c_str());
+                return 2;
+            }
         } else if (a == "--listing") {
             listing_path = need("--listing");
         } else if (a == "--meta") {

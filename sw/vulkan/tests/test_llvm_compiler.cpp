@@ -1153,6 +1153,163 @@ void test_spec_constants() {
                 static_cast<unsigned long long>(insns));
 }
 
+void test_fragment_builtins_compiler() {
+    // Interface block with a matrix member: member locations and matrix
+    // columns occupy consecutive 16-byte location slots.
+    {
+        const std::vector<uint8_t> vb =
+            read_file(shader("core_interface.vert.spv"));
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(vb.data(), vb.size(), {});
+        CHECK(lr.result.ok,
+              ("core_interface.vert: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint32_t> locs =
+                lr.result.graphics.output_locations;
+            std::sort(locs.begin(), locs.end());
+            CHECK(locs == std::vector<uint32_t>({0, 1, 2, 3}),
+                  "interface block/matrix vertex outputs map to locations "
+                  "0,1,2,3");
+        }
+        const std::vector<uint8_t> fb =
+            read_file(shader("core_interface.frag.spv"));
+        aurora::LlvmCompileResult fr =
+            aurora::compile_spirv_llvm(fb.data(), fb.size(), {});
+        CHECK(fr.result.ok,
+              ("core_interface.frag: " + fr.result.error).c_str());
+        if (fr.result.ok) {
+            std::vector<uint32_t> locs =
+                fr.result.graphics.input_locations;
+            std::sort(locs.begin(), locs.end());
+            CHECK(locs == std::vector<uint32_t>({0, 1, 2, 3}),
+                  "interface block/matrix fragment inputs map to locations "
+                  "0,1,2,3");
+        }
+    }
+    // Output variable initializer compiles on both stages.
+    {
+        const std::vector<uint8_t> vb =
+            read_file(shader("core_output_init.vert.spv"));
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(vb.data(), vb.size(), {});
+        CHECK(lr.result.ok,
+              ("core_output_init.vert: " + lr.result.error).c_str());
+        const std::vector<uint8_t> fb =
+            read_file(shader("core_output_init.frag.spv"));
+        aurora::LlvmCompileResult fr =
+            aurora::compile_spirv_llvm(fb.data(), fb.size(), {});
+        CHECK(fr.result.ok,
+              ("core_output_init.frag: " + fr.result.error).c_str());
+    }
+    // gl_PointCoord metadata and fragment staging block.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("core_point_coord.frag.spv"));
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok,
+              ("core_point_coord.frag: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.graphics.has_point_coord &&
+                      lr.result.graphics.point_coord_offset >= 32,
+                  "gl_PointCoord reserves its fragment staging block");
+        }
+    }
+    // InterpolateAtOffset/Sample compile at 4x; InterpolateAtCentroid is
+    // rejected loudly.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("fragment_interp_offset.frag.spv"));
+        aurora::CompileOptions opts;
+        opts.fragment_samples = 4;
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), opts);
+        CHECK(lr.result.ok,
+              ("fragment_interp_offset.frag: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.graphics.has_sample_builtins &&
+                      lr.result.graphics.has_derivatives,
+                  "InterpolateAtOffset/Sample reserve derivative and "
+                  "sample-anchor staging");
+        }
+        const std::vector<uint8_t> bad =
+            read_file(shader("fragment_interp_centroid_bad.frag.spv"));
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(bad.data(), bad.size(), opts);
+        CHECK(!br.result.ok &&
+                  br.result.error.find("InterpolateAtCentroid") !=
+                      std::string::npos,
+              "InterpolateAtCentroid rejected loudly");
+    }
+    // Private scalar initializer + OpCopyMemory execute with the initialized
+    // value (the graphics variable_init.private.float regression).
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("fragment_private_init.spv"));
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok,
+              ("fragment_private_init.spv: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint32_t> offsets;
+            for (const auto& slot : lr.result.bindings)
+                offsets.push_back(slot.const_bank_offset);
+            std::vector<uint32_t> out;
+            CHECK(run_single_buffer(lr.result.code, offsets,
+                                    lr.result.local_size[0], &out),
+                  "private initializer/OpCopyMemory dispatch");
+            CHECK(!out.empty() && out[0] == 1,
+                  "Private scalar initializer and OpCopyMemory produce 1");
+        }
+    }
+    // Decoration group expands DescriptorSet/Binding onto the target.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("fragment_decoration_group.spv"));
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok,
+              ("fragment_decoration_group.spv: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.bindings.size() == 1 &&
+                      lr.result.bindings[0].set == 0 &&
+                      lr.result.bindings[0].binding == 0,
+                  "decoration group applies DescriptorSet 0/Binding 0");
+        }
+    }
+    // A module with both vertex and fragment entry points selects by
+    // execution model and rejects ambiguous selection.
+    {
+        const std::vector<uint8_t> blob =
+            read_file(shader("fragment_two_entries.spv"));
+        aurora::LlvmCompileResult amb =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!amb.result.ok &&
+                  amb.result.error.find("multiple OpEntryPoint") !=
+                      std::string::npos,
+              "two-entry module requires stage/entry selection");
+        aurora::CompileOptions vo;
+        vo.execution_model = 0;  // Vertex
+        aurora::LlvmCompileResult vr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), vo);
+        CHECK(vr.result.ok &&
+                  static_cast<uint32_t>(vr.result.graphics.stage) ==
+                      aurora::GraphicsInfo::Vertex,
+              ("two-entry module selects vertex: " + vr.result.error).c_str());
+        aurora::CompileOptions fo;
+        fo.execution_model = 4;  // Fragment
+        aurora::LlvmCompileResult fr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), fo);
+        CHECK(fr.result.ok &&
+                  static_cast<uint32_t>(fr.result.graphics.stage) ==
+                      aurora::GraphicsInfo::Fragment,
+              ("two-entry module selects fragment: " + fr.result.error).c_str());
+    }
+    std::printf("  fragment builtins: interface matrix, output init, "
+                "PointCoord, InterpolateAt, decoration groups, multi-entry "
+                "ok\n");
+}
+
 void test_matrix_graphics() {
     aurora::LlvmCompileResult lr =
         llvm_compile(shader("mat_transform.vert.spv"));
@@ -10282,6 +10439,7 @@ int main() {
     test_helper_functions();
     test_spec_constants();
     test_matrix_graphics();
+    test_fragment_builtins_compiler();
     test_llm();
     test_graphics();
     test_textures();

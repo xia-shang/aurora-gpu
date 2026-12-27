@@ -1,0 +1,38 @@
+; Vertex output varying with an OpVariable initializer; main never stores it.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %main "main" %_ %position %outData
+OpMemberDecorate %gl_PerVertex 0 BuiltIn Position
+OpMemberDecorate %gl_PerVertex 1 BuiltIn PointSize
+OpMemberDecorate %gl_PerVertex 2 BuiltIn ClipDistance
+OpDecorate %gl_PerVertex Block
+OpDecorate %position Location 0
+OpDecorate %outData Location 2
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%uint = OpTypeInt 32 0
+%u1 = OpConstant %uint 1
+%arr = OpTypeArray %f32 %u1
+%gl_PerVertex = OpTypeStruct %v4 %f32 %arr
+%ptr_pervertex = OpTypePointer Output %gl_PerVertex
+%_ = OpVariable %ptr_pervertex Output
+%ptr_in_v4 = OpTypePointer Input %v4
+%position = OpVariable %ptr_in_v4 Input
+%c025 = OpConstant %f32 0.25
+%c05 = OpConstant %f32 0.5
+%c075 = OpConstant %f32 0.75
+%c1 = OpConstant %f32 1.0
+%init = OpConstantComposite %v4 %c025 %c05 %c075 %c1
+%ptr_out_v4 = OpTypePointer Output %v4
+%outData = OpVariable %ptr_out_v4 Output %init
+%int = OpTypeInt 32 1
+%c0 = OpConstant %int 0
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%pos = OpLoad %v4 %position
+%posPtr = OpAccessChain %ptr_out_v4 %_ %c0
+OpStore %posPtr %pos
+OpReturn
+OpFunctionEnd

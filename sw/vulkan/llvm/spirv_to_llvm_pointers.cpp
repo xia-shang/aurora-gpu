@@ -1582,10 +1582,49 @@ namespace spirv_detail {
                                 "struct access-chain index must be constant");
                 if (!p.scalars.empty()) {
                     uint32_t scalar_off = 0;
-                    for (uint32_t m = 0; m < member; ++m) {
+                    for (uint32_t m = 0; m < member; ++m)
                         scalar_off += value_scalars(type_of(cur->members[m]));
-                    }
                     p.scalar_element += scalar_off;
+                    p.cur_type = cur->members.at(member);
+                    p.matrix_stride = 0;
+                    p.matrix_row_major = false;
+                    p.pending_matrix_layout = false;
+                    continue;
+                }
+                if (p.space == Ptr::Space::StageIn ||
+                    p.space == Ptr::Space::StageOut) {
+                    auto sdit = decorations_.find(p.cur_type);
+                    if (sdit != decorations_.end() &&
+                        !sdit->second.member_locations.empty()) {
+                        auto mlit =
+                            sdit->second.member_locations.find(member);
+                        if (mlit == sdit->second.member_locations.end())
+                            return fail(error,
+                                        "interface block member " +
+                                            std::to_string(member) +
+                                            " has no Location decoration");
+                        const int64_t base_loc =
+                            p.location >= 0 ? p.location : 0;
+                        const int64_t off =
+                            16 * (static_cast<int64_t>(mlit->second) -
+                                  base_loc);
+                        p.const_offset += off;
+                        flush_ptr(&p);
+                        p.location = static_cast<int32_t>(mlit->second);
+                    } else {
+                        // Interface blocks without per-member Location
+                        // decorations assign consecutive location slots to
+                        // the members in declaration order.  The staging
+                        // layout is location-based (16 bytes per slot), not
+                        // the memory Offset layout.
+                        uint32_t span_before = 0;
+                        for (uint32_t m = 0; m < member; ++m)
+                            span_before += location_span(cur->members[m]);
+                        p.const_offset +=
+                            static_cast<int64_t>(span_before) * 16;
+                        if (p.location >= 0)
+                            p.location += static_cast<int32_t>(span_before);
+                    }
                     p.cur_type = cur->members.at(member);
                     p.matrix_stride = 0;
                     p.matrix_row_major = false;
@@ -1641,6 +1680,25 @@ namespace spirv_detail {
                         return fail(error,
                                     "gl_SampleMask/gl_SampleMaskIn supports "
                                     "only element 0");
+                    p.cur_type = cur->elem;
+                    continue;
+                }
+                if (p.space == Ptr::Space::StageIn ||
+                    p.space == Ptr::Space::StageOut) {
+                    // Location arrays occupy one 16-byte slot per element
+                    // regardless of the element's scalar/vector size.
+                    uint32_t idx = 0;
+                    if (constant_u32(idx_id, &idx)) {
+                        if (cur->count != 0 && idx >= cur->count)
+                            return fail(error, "array index out of range");
+                        p.const_offset += static_cast<int64_t>(idx) * 16;
+                        flush_ptr(&p);
+                        if (p.location >= 0) p.location += idx;
+                    } else {
+                        if (!append_dynamic_index(&p, idx_id, 16, error))
+                            return false;
+                        p.location = -1;
+                    }
                     p.cur_type = cur->elem;
                     continue;
                 }
@@ -1714,10 +1772,14 @@ namespace spirv_detail {
             }
             if (cur->kind == Type::Matrix) {
                 const uint32_t rows = matrix_rows(p.cur_type);
-                const bool row_major = p.matrix_row_major;
-                const uint32_t stride = p.matrix_stride
-                                            ? p.matrix_stride
-                                            : matrix_stride(p.cur_type);
+                const bool stage_io = p.space == Ptr::Space::StageIn ||
+                                      p.space == Ptr::Space::StageOut;
+                const bool row_major = stage_io ? false : p.matrix_row_major;
+                const uint32_t stride =
+                    stage_io ? 16u
+                             : (p.matrix_stride
+                                    ? p.matrix_stride
+                                    : matrix_stride(p.cur_type));
                 if (stride == 0)
                     return fail(error, "matrix column stride is unknown");
                 const Type* colvec = type_of(cur->elem);
@@ -1750,9 +1812,12 @@ namespace spirv_detail {
                         return fail(error, "matrix column out of range");
                     if (!p.scalars.empty())
                         p.scalar_element += idx * rows;
-                    else
+                    else {
                         p.const_offset +=
                             static_cast<int64_t>(idx) * column_stride;
+                        if (stage_io && p.location >= 0)
+                            p.location += static_cast<int32_t>(idx);
+                    }
                 }
                 p.cur_type = cur->elem;
                 p.matrix_stride = stride;
@@ -2221,11 +2286,15 @@ namespace spirv_detail {
         e.ty = promoted_ty(*st);
         e.uniform = p.space == Ptr::Space::Push ||
                     p.space == Ptr::Space::InlineUniform;
+        const bool stage_io = p.space == Ptr::Space::StageIn ||
+                              p.space == Ptr::Space::StageOut;
         const uint32_t stride =
-            p.matrix_stride ? p.matrix_stride : matrix_stride(type_id);
+            stage_io ? 16u
+                     : (p.matrix_stride ? p.matrix_stride
+                                        : matrix_stride(type_id));
         if (stride == 0) return fail(error, "matrix column stride is unknown");
         const uint32_t elem_size = size_bytes(scalar_id);
-        const bool row_major = p.matrix_row_major;
+        const bool row_major = stage_io ? false : p.matrix_row_major;
         for (uint32_t c = 0; c < cols; ++c) {
             for (uint32_t r = 0; r < rows; ++r) {
                 const int64_t off =

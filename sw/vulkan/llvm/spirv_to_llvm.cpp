@@ -88,6 +88,9 @@ namespace spirv_detail {
             r.graphics.has_primitive_id = uses_primitive_id_;
             r.graphics.primitive_id_offset =
                 uses_primitive_id_ ? primitive_id_offset_ : 0u;
+            r.graphics.has_point_coord = has_point_coord_;
+            r.graphics.point_coord_offset =
+                has_point_coord_ ? point_coord_offset_ : 0u;
             r.graphics.has_sample_mask = has_sample_mask_;
             r.graphics.sample_mask_offset = sample_mask_offset_;
             r.graphics.has_position = has_position_;
@@ -148,10 +151,170 @@ namespace spirv_detail {
             i += wc;
         }
         if (in_function_) return fail(error, "SPIR-V function is not terminated");
-        if (!saw_entry_) return fail(error, "shader has no entry point");
+        if (!select_entry_point(error)) return false;
+        if (!apply_decorations(error)) return false;
         if (!env_.finalize(error)) return false;
         if (!validate_entry_point_interface(error)) return false;
         return true;
+    }
+
+    // Select the entry point matching CompileOptions (entry_point_name and,
+    // when set, execution_model).  A module may declare several entry points
+    // for different pipeline stages (for example the same SPIR-V module bound
+    // to both vertex and fragment stages).
+    bool Frontend::select_entry_point(std::string* error) {
+        if (entry_points_.empty())
+            return fail(error, "shader has no entry point");
+        std::vector<size_t> matches;
+        for (size_t i = 0; i < entry_points_.size(); ++i) {
+            const EntryPointSpec& ep = entry_points_[i];
+            if (!opts_.entry_point_name.empty() &&
+                ep.name != opts_.entry_point_name)
+                continue;
+            if (opts_.execution_model >= 0 &&
+                ep.model != static_cast<uint32_t>(opts_.execution_model))
+                continue;
+            matches.push_back(i);
+        }
+        if (matches.empty()) {
+            if (!opts_.entry_point_name.empty())
+                return fail(error,
+                            "requested entry point '" +
+                                opts_.entry_point_name +
+                                "' not found in SPIR-V module (module "
+                                "declares '" +
+                                entry_points_[0].name + "')");
+            return fail(error,
+                        "no SPIR-V entry point matches the requested "
+                        "execution model");
+        }
+        if (matches.size() > 1)
+            return fail(error,
+                        "multiple OpEntryPoint declarations match the "
+                        "requested entry point");
+        const EntryPointSpec& ep = entry_points_[matches[0]];
+        saw_entry_ = true;
+        exec_model_ = ep.model;
+        entry_id_ = ep.function_id;
+        entry_name_ = ep.name;
+        entry_interface_ = ep.interface_ids;
+        entry_interface_seen_.clear();
+        entry_interface_seen_.insert(ep.interface_ids.begin(),
+                                     ep.interface_ids.end());
+        for (const ExecutionModeSpec& mode : execution_modes_) {
+            if (mode.target != entry_id_) continue;
+            if (!apply_execution_mode(mode, error)) return false;
+        }
+        return true;
+    }
+
+    bool Frontend::apply_execution_mode(const ExecutionModeSpec& mode,
+                                        std::string* error) {
+        if (mode.is_id) {
+            if (mode.mode != 38)
+                return fail(error,
+                            "OpExecutionModeId execution mode " +
+                                std::to_string(mode.mode) +
+                                " is not supported (LocalSizeId only)");
+            if (exec_model_ != ExecutionModelGLCompute)
+                return fail(error,
+                            "LocalSizeId execution mode is only valid in "
+                            "GLCompute shaders");
+            if (mode.operands.size() != 3)
+                return fail(error, "malformed LocalSizeId execution mode");
+            if (has_local_size_literal_ || has_local_size_id_)
+                return fail(error,
+                            "LocalSize/LocalSizeId execution mode is "
+                            "declared more than once");
+            local_size_id_[0] = mode.operands[0];
+            local_size_id_[1] = mode.operands[1];
+            local_size_id_[2] = mode.operands[2];
+            has_local_size_id_ = true;
+            return true;
+        }
+        switch (mode.mode) {
+            case 17:
+                if (exec_model_ != ExecutionModelGLCompute)
+                    return fail(error,
+                                "LocalSize execution mode is only valid in "
+                                "GLCompute shaders");
+                if (mode.operands.size() != 3)
+                    return fail(error, "malformed LocalSize execution mode");
+                if (has_local_size_literal_ || has_local_size_id_)
+                    return fail(error,
+                                "LocalSize/LocalSizeId execution mode is "
+                                "declared more than once");
+                local_size_[0] = mode.operands[0];
+                local_size_[1] = mode.operands[1];
+                local_size_[2] = mode.operands[2];
+                has_local_size_literal_ = true;
+                return true;
+            case 7:
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "OriginUpperLeft execution mode is only "
+                                "valid in fragment shaders");
+                origin_upper_left_ = true;
+                return true;
+            case 8:
+                return fail(error,
+                            "OriginLowerLeft execution mode is not allowed "
+                            "in the Vulkan SPIR-V environment");
+            case 9:
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error, "EarlyFragmentTests execution mode "
+                                       "is only valid in fragment shaders");
+                early_fragment_tests_ = true;
+                return true;
+            case 12:
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "DepthReplacing execution mode is only valid "
+                                "in fragment shaders");
+                return true;
+            case 14:
+            case 15:
+            case 16:
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "depth relation execution mode " +
+                                    std::to_string(mode.mode) +
+                                    " is only valid in fragment shaders");
+                if (depth_relation_ != 0 && depth_relation_ != mode.mode)
+                    return fail(error,
+                                "conflicting fragment depth relation "
+                                "execution modes");
+                depth_relation_ = mode.mode;
+                return true;
+            case 4461:
+                // SignedZeroInfNanPreserve (validated at parse time).
+                return true;
+            default:
+                return fail(error, "unsupported execution mode " +
+                                       std::to_string(mode.mode));
+        }
+    }
+
+    void Frontend::collect_reachable_functions(
+        uint32_t entry_id, std::set<uint32_t>* out) const {
+        if (!out) return;
+        std::vector<uint32_t> work{entry_id};
+        while (!work.empty()) {
+            const uint32_t fid = work.back();
+            work.pop_back();
+            if (!out->insert(fid).second) continue;
+            const Function* f = nullptr;
+            for (const Function& cf : functions_)
+                if (cf.id == fid) {
+                    f = &cf;
+                    break;
+                }
+            if (!f) continue;
+            for (const Block& b : f->blocks)
+                for (const Insn& ins : b.insns)
+                    if (ins.op == OpFunctionCall && ins.args.size() >= 3)
+                        work.push_back(ins.args[2]);
+        }
     }
 
     bool Frontend::validate_entry_point_interface(std::string* error) {
@@ -177,11 +340,15 @@ namespace spirv_detail {
             if (kv.second.storage == StorageInput ||
                 kv.second.storage == StorageOutput)
                 io_vars.insert(kv.first);
-        for (const Function& f : functions_)
+        std::set<uint32_t> reachable;
+        collect_reachable_functions(entry_id_, &reachable);
+        for (const Function& f : functions_) {
+            if (!reachable.count(f.id)) continue;
             for (const Block& b : f.blocks)
                 for (const Insn& ins : b.insns)
                     for (uint32_t arg : ins.args)
                         if (io_vars.count(arg)) used_io.insert(arg);
+        }
         for (uint32_t id : used_io)
             if (!entry_interface_seen_.count(id))
                 return fail(error,
@@ -235,26 +402,32 @@ namespace spirv_detail {
                                     " is not supported (GLCompute, Vertex and "
                                     "Fragment only)");
                 }
-                if (saw_entry_)
-                    return fail(error, "multiple OpEntryPoint declarations");
                 if (!env_.has_memory_model())
                     return fail(error,
                                 "OpEntryPoint appears before OpMemoryModel");
-                saw_entry_ = true;
-                exec_model_ = model;
-                entry_id_ = a[1];
+                if (entry_point_by_function_.count(a[1]) != 0)
+                    return fail(error,
+                                "duplicate OpEntryPoint for function id " +
+                                    std::to_string(a[1]));
+                EntryPointSpec ep;
+                ep.model = model;
+                ep.function_id = a[1];
                 size_t pos = 2;
-                entry_name_ = decode_string(a, &pos);
-                if (entry_name_.empty())
+                ep.name = decode_string(a, &pos);
+                if (ep.name.empty())
                     return fail(error, "OpEntryPoint name must not be empty");
+                std::set<uint32_t> seen;
                 for (size_t k = pos; k < a.size(); ++k) {
-                    if (!entry_interface_seen_.insert(a[k]).second)
+                    if (!seen.insert(a[k]).second)
                         return fail(error,
                                     "duplicate OpEntryPoint interface id %" +
                                         std::to_string(a[k]));
-                    entry_interface_.push_back(a[k]);
-                    interface_.insert(a[k]);
+                    ep.interface_ids.push_back(a[k]);
                 }
+                saw_entry_ = true;
+                entry_point_by_function_[ep.function_id] = entry_points_.size();
+                entry_point_function_ids_.insert(ep.function_id);
+                entry_points_.push_back(std::move(ep));
                 return true;
             }
             case OpExecutionMode: {
@@ -262,80 +435,50 @@ namespace spirv_detail {
                 if (!saw_entry_)
                     return fail(error,
                                 "OpExecutionMode appears before OpEntryPoint");
-                if (a[0] != entry_id_)
+                auto eit = entry_point_by_function_.find(a[0]);
+                if (eit == entry_point_by_function_.end())
                     return fail(error,
-                                "OpExecutionMode targets id %" +
+                                "OpExecutionMode targets id " +
                                     std::to_string(a[0]) +
                                     " which is not the entry point");
+                const uint32_t target_model =
+                    entry_points_[eit->second].model;
                 if (a[1] == 38)
                     return fail(error,
                                 "LocalSizeId execution mode must be encoded "
                                 "with OpExecutionModeId");
                 if (a[1] == 17) {
-                    if (exec_model_ != ExecutionModelGLCompute)
+                    if (target_model != ExecutionModelGLCompute)
                         return fail(error,
                                     "LocalSize execution mode is only valid in "
                                     "GLCompute shaders");
                     if (a.size() != 5)
                         return fail(error, "malformed LocalSize execution mode");
-                    if (has_local_size_literal_ || has_local_size_id_)
+                } else if (a[1] == 7 || a[1] == 8 || a[1] == 9 || a[1] == 12 ||
+                           a[1] == 14 || a[1] == 15 || a[1] == 16) {
+                    if (target_model != ExecutionModelFragment) {
+                        const std::string name =
+                            a[1] == 7
+                                ? "OriginUpperLeft"
+                                : (a[1] == 8
+                                       ? "OriginLowerLeft"
+                                       : (a[1] == 9
+                                              ? "EarlyFragmentTests"
+                                              : (a[1] == 12
+                                                     ? "DepthReplacing"
+                                                     : "depth relation " +
+                                                           std::to_string(
+                                                               a[1]))));
                         return fail(error,
-                                    "LocalSize/LocalSizeId execution mode is "
-                                    "declared more than once");
-                    local_size_[0] = a[2];
-                    local_size_[1] = a[3];
-                    local_size_[2] = a[4];
-                    has_local_size_literal_ = true;
-                    return true;
-                }
-                if (a[1] == 7) {  // OriginUpperLeft
-                    if (exec_model_ != ExecutionModelFragment)
+                                    name +
+                                        " execution mode is only valid in "
+                                        "fragment shaders");
+                    }
+                    if (a[1] == 8)
                         return fail(error,
-                                    "OriginUpperLeft execution mode is only "
-                                    "valid in fragment shaders");
-                    origin_upper_left_ = true;
-                    return true;
-                }
-                if (a[1] == 8)  // OriginLowerLeft
-                    return fail(error,
-                                "OriginLowerLeft execution mode is not "
-                                "allowed in the Vulkan SPIR-V environment");
-                if (a[1] == 9) {  // EarlyFragmentTests
-                    // Perform depth bounds/stencil/depth tests and occlusion
-                    // sample counting before fragment shading.  The ICD
-                    // implements the generic semantics on both backends; any
-                    // FragDepth write has no effect on those early tests.
-                    if (exec_model_ != ExecutionModelFragment)
-                        return fail(error, "EarlyFragmentTests execution mode "
-                                           "is only valid in fragment shaders");
-                    early_fragment_tests_ = true;
-                    return true;
-                }
-                if (a[1] == 12) {  // DepthReplacing (gl_FragDepth write)
-                    if (exec_model_ != ExecutionModelFragment)
-                        return fail(error, "DepthReplacing execution mode is "
-                                           "only valid in fragment shaders");
-                    return true;
-                }
-                if (a[1] == 14 || a[1] == 15 || a[1] == 16) {
-                    // DepthGreater / DepthLess / DepthUnchanged are promises
-                    // about FragDepth relative to the interpolated depth.
-                    // They are accepted for fragment stages and may be
-                    // combined with DepthReplacing; at most one relation is
-                    // valid (SPIR-V validation rule).
-                    if (exec_model_ != ExecutionModelFragment)
-                        return fail(error, "depth relation execution mode " +
-                                           std::to_string(a[1]) +
-                                           " is only valid in fragment "
-                                           "shaders");
-                    if (depth_relation_ != 0 && depth_relation_ != a[1])
-                        return fail(error,
-                                    "conflicting fragment depth relation "
-                                    "execution modes");
-                    depth_relation_ = a[1];
-                    return true;
-                }
-                if (a[1] == 4461) {  // SignedZeroInfNanPreserve
+                                    "OriginLowerLeft execution mode is not "
+                                    "allowed in the Vulkan SPIR-V environment");
+                } else if (a[1] == 4461) {
                     if (!env_.has_capability(4466))
                         return fail(error,
                                     "SignedZeroInfNanPreserve execution mode "
@@ -349,10 +492,18 @@ namespace spirv_detail {
                         return fail(error,
                                     "SignedZeroInfNanPreserve width must be "
                                     "16 or 32 (Float64 is not supported)");
-                    return true;
+                } else {
+                    return fail(error, "unsupported execution mode " +
+                                           std::to_string(a[1]));
                 }
-                return fail(error, "unsupported execution mode " +
-                                       std::to_string(a[1]));
+                ExecutionModeSpec spec;
+                spec.target = a[0];
+                spec.mode = a[1];
+                spec.is_id = false;
+                for (size_t k = 2; k < a.size(); ++k)
+                    spec.operands.push_back(a[k]);
+                execution_modes_.push_back(std::move(spec));
+                return true;
             }
             case OpExecutionModeId: {
                 if (a.size() < 2)
@@ -365,33 +516,33 @@ namespace spirv_detail {
                     return fail(error,
                                 "OpExecutionModeId appears before "
                                 "OpEntryPoint");
-                if (a[0] != entry_id_)
+                auto eit = entry_point_by_function_.find(a[0]);
+                if (eit == entry_point_by_function_.end())
                     return fail(error,
-                                "OpExecutionModeId targets id %" +
+                                "OpExecutionModeId targets id " +
                                     std::to_string(a[0]) +
                                     " which is not the entry point");
-                if (a[1] == 38) {  // LocalSizeId
-                    if (exec_model_ != ExecutionModelGLCompute)
-                        return fail(error,
-                                    "LocalSizeId execution mode is only valid "
-                                    "in GLCompute shaders");
-                    if (a.size() != 5)
-                        return fail(error, "malformed LocalSizeId execution "
-                                           "mode");
-                    if (has_local_size_literal_ || has_local_size_id_)
-                        return fail(error,
-                                    "LocalSize/LocalSizeId execution mode is "
-                                    "declared more than once");
-                    local_size_id_[0] = a[2];
-                    local_size_id_[1] = a[3];
-                    local_size_id_[2] = a[4];
-                    has_local_size_id_ = true;
-                    return true;
-                }
-                return fail(error,
-                            "OpExecutionModeId execution mode " +
-                                std::to_string(a[1]) +
-                                " is not supported (LocalSizeId only)");
+                if (a[1] != 38)
+                    return fail(error,
+                                "OpExecutionModeId execution mode " +
+                                    std::to_string(a[1]) +
+                                    " is not supported (LocalSizeId only)");
+                if (entry_points_[eit->second].model !=
+                    ExecutionModelGLCompute)
+                    return fail(error,
+                                "LocalSizeId execution mode is only valid "
+                                "in GLCompute shaders");
+                if (a.size() != 5)
+                    return fail(error,
+                                "malformed LocalSizeId execution mode");
+                ExecutionModeSpec spec;
+                spec.target = a[0];
+                spec.mode = a[1];
+                spec.is_id = true;
+                for (size_t k = 2; k < a.size(); ++k)
+                    spec.operands.push_back(a[k]);
+                execution_modes_.push_back(std::move(spec));
+                return true;
             }
             case OpName: {
                 if (a.size() >= 2) {
@@ -526,7 +677,28 @@ namespace spirv_detail {
             }
             case OpDecorate:
             case OpMemberDecorate:
-                return handle_decoration(op, a, error);
+                if (a.size() < 2)
+                    return fail(error, "malformed decoration instruction");
+                raw_decorations_.push_back({op, a});
+                return true;
+            case OpDecorationGroup:
+                if (a.size() != 1)
+                    return fail(error, "malformed OpDecorationGroup");
+                if (!decoration_groups_.insert(a[0]).second)
+                    return fail(error,
+                                "duplicate OpDecorationGroup result id " +
+                                    std::to_string(a[0]));
+                return true;
+            case OpGroupDecorate:
+                if (a.size() < 1)
+                    return fail(error, "malformed OpGroupDecorate");
+                raw_decorations_.push_back({op, a});
+                return true;
+            case OpGroupMemberDecorate:
+                if (a.size() < 3 || (a.size() % 2) != 1)
+                    return fail(error, "malformed OpGroupMemberDecorate");
+                raw_decorations_.push_back({op, a});
+                return true;
             case OpDecorateId:
                 if (a.size() < 3)
                     return fail(error, "malformed OpDecorateId");
@@ -1126,6 +1298,84 @@ namespace spirv_detail {
         return true;
     }
 
+    bool Frontend::apply_decorations(std::string* error) {
+        // First collect each OpDecorationGroup's templates (OpDecorate
+        // instructions whose target is the group id; offsets/flat/etc. are
+        // valid as templates even though they are member/fragment-only on a
+        // real target).
+        group_decorations_.clear();
+        for (const RawDecoration& rec : raw_decorations_) {
+            if (rec.op != OpDecorate || rec.args.size() < 3) continue;
+            if (!decoration_groups_.count(rec.args[0])) continue;
+            const uint32_t dec = rec.args[1];
+            const bool known =
+                dec == DecRelaxedPrecision || dec == DecRowMajor ||
+                dec == DecColMajor || dec == DecArrayStride ||
+                dec == DecMatrixStride || dec == DecBuiltIn ||
+                dec == DecNoPerspective || dec == DecFlat ||
+                dec == DecCentroid || dec == DecSample ||
+                dec == DecInvariant || dec == DecRestrict ||
+                dec == DecAliased || dec == DecVolatile ||
+                dec == DecCoherent || dec == DecNonWritable ||
+                dec == DecNonReadable || dec == DecLocation ||
+                dec == DecComponent || dec == DecIndex ||
+                dec == DecBinding || dec == DecDescriptorSet ||
+                dec == DecOffset || dec == DecNoContraction ||
+                dec == DecNoSignedWrap || dec == DecNoUnsignedWrap ||
+                dec == DecNonUniform || dec == DecRestrictPointer ||
+                dec == DecAliasedPointer;
+            if (!known)
+                return fail(error,
+                            "unsupported SPIR-V decoration " +
+                                std::to_string(dec) +
+                                " on a decoration group");
+            group_decorations_[rec.args[0]].push_back(rec);
+        }
+        for (const RawDecoration& rec : raw_decorations_) {
+            if (rec.op == OpDecorate || rec.op == OpMemberDecorate) {
+                if (!rec.args.empty() &&
+                    decoration_groups_.count(rec.args[0]))
+                    continue;
+                if (!handle_decoration(rec.op, rec.args, error)) return false;
+                continue;
+            }
+            if (rec.op == OpGroupDecorate) {
+                const uint32_t group = rec.args[0];
+                auto git = group_decorations_.find(group);
+                for (size_t k = 1; k < rec.args.size(); ++k) {
+                    const uint32_t target = rec.args[k];
+                    if (git == group_decorations_.end()) continue;
+                    for (const RawDecoration& t : git->second) {
+                        std::vector<uint32_t> a = t.args;
+                        a[0] = target;
+                        if (!handle_decoration(OpDecorate, a, error))
+                            return false;
+                    }
+                }
+                continue;
+            }
+            if (rec.op == OpGroupMemberDecorate) {
+                const uint32_t group = rec.args[0];
+                auto git = group_decorations_.find(group);
+                for (size_t k = 1; k + 1 < rec.args.size(); k += 2) {
+                    const uint32_t structure = rec.args[k];
+                    const uint32_t member = rec.args[k + 1];
+                    if (git == group_decorations_.end()) continue;
+                    for (const RawDecoration& t : git->second) {
+                        const uint32_t dec = t.args[1];
+                        std::vector<uint32_t> a{structure, member, dec};
+                        for (size_t p = 2; p < t.args.size(); ++p)
+                            a.push_back(t.args[p]);
+                        if (!handle_decoration(OpMemberDecorate, a, error))
+                            return false;
+                    }
+                }
+                continue;
+            }
+        }
+        return true;
+    }
+
     bool Frontend::known_benign_decoration(uint32_t dec) {
         switch (dec) {
             case DecRelaxedPrecision:
@@ -1189,6 +1439,29 @@ namespace spirv_detail {
                 decorations_[target].member_matrix_strides[member] = a[3];
             } else if (dec == DecRowMajor) {
                 decorations_[target].member_row_major.insert(member);
+            } else if (dec == DecLocation) {
+                if (a.size() < 4)
+                    return fail(error, "malformed Location member decoration");
+                decorations_[target].member_locations[member] = a[3];
+            } else if (dec == DecIndex) {
+                if (a.size() < 4)
+                    return fail(error, "malformed Index member decoration");
+                decorations_[target].member_indices[member] = a[3];
+            } else if (dec == DecFlat) {
+                decorations_[target].member_flat.insert(member);
+            } else if (dec == DecNoPerspective) {
+                decorations_[target].member_noperspective.insert(member);
+            } else if (dec == DecCentroid) {
+                decorations_[target].member_centroid.insert(member);
+            } else if (dec == DecSample) {
+                decorations_[target].member_sample.insert(member);
+            } else if (dec == DecComponent) {
+                if (a.size() < 4)
+                    return fail(error, "malformed Component member decoration");
+                if (a[3] != 0)
+                    return fail(error,
+                                "non-zero Component member decorations are "
+                                "not supported");
             } else if (!known_benign_decoration(dec)) {
                 return fail(error,
                             "unsupported SPIR-V member decoration " +
@@ -2350,6 +2623,19 @@ namespace spirv_detail {
                     c.is_array() || c.is_struct() || c.ty != sty)
                     return false;
             }
+            return true;
+        }
+        if (t->kind == Type::Struct) {
+            if (!v.struct_value) return false;
+            const uint32_t expected = value_scalars(t);
+            if (expected == 0 || v.comps.size() != expected) return false;
+            const Type* st = scalar_of(t);
+            if (!st) return false;
+            const std::string sty = promoted_ty(*st);
+            if (sty.empty()) return false;
+            for (const Emitted& c : v.comps)
+                if (c.is_vector() || c.is_matrix() || c.ty != sty)
+                    return false;
             return true;
         }
         if (t->kind == Type::Bool || t->kind == Type::Int ||

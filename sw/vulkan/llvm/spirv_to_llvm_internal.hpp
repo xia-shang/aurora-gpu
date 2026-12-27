@@ -77,6 +77,7 @@ enum SpvOp : uint16_t {
     OpLoad = 61,
     OpStore = 62,
     OpCopyMemory = 63,
+    OpCopyMemorySized = 64,
     OpAccessChain = 65,
     OpInBoundsAccessChain = 66,
     OpPtrAccessChain = 67,
@@ -99,6 +100,9 @@ enum SpvOp : uint16_t {
     OpImageQuerySamples = 107,
     OpDecorate = 71,
     OpMemberDecorate = 72,
+    OpDecorationGroup = 73,
+    OpGroupDecorate = 74,
+    OpGroupMemberDecorate = 75,
     OpVectorExtractDynamic = 77,
     OpVectorInsertDynamic = 78,
     OpVectorShuffle = 79,
@@ -339,6 +343,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInPrimitiveId = 7,
     BuiltInLayer = 9,
     BuiltInViewportIndex = 10,
+    BuiltInPointCoord = 16,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInFragDepth = 22,
@@ -425,6 +430,9 @@ enum GlslStd450 : uint32_t {
     GlslFindILsb = 73,
     GlslFindSMsb = 74,
     GlslFindUMsb = 75,
+    GlslInterpolateAtCentroid = 76,
+    GlslInterpolateAtSample = 77,
+    GlslInterpolateAtOffset = 78,
     GlslNMin = 79,
     GlslNMax = 80,
     GlslNClamp = 81,
@@ -545,6 +553,15 @@ struct Decoration {
     uint32_t input_attachment_index = 0;
     std::map<uint32_t, uint32_t> member_offsets;
     std::map<uint32_t, uint32_t> member_builtins;
+    // Interface-block member decorations (multiple_interpolation / enhanced
+    // layouts): each member carries its own Location/Index and interpolation
+    // qualifiers.
+    std::map<uint32_t, uint32_t> member_locations;
+    std::map<uint32_t, uint32_t> member_indices;
+    std::set<uint32_t> member_flat;
+    std::set<uint32_t> member_noperspective;
+    std::set<uint32_t> member_centroid;
+    std::set<uint32_t> member_sample;
     // MatrixStride for struct members (std430/std140 column stride).
     std::map<uint32_t, uint32_t> member_matrix_strides;
     std::set<uint32_t> member_row_major;
@@ -651,9 +668,12 @@ struct Emitted {
     // OpTypeArray): `comps` holds the scalar components in element order.
     bool array_value = false;
     uint32_t array_count = 0;
-    // Flattened structure value (OpConstantComposite/OpLoad/OpCopyMemory of
-    // an OpTypeStruct): `comps` holds the scalar components in member order.
+    // Flattened structure value (OpLoad/OpConstantComposite/
+    // OpCompositeConstruct of an OpTypeStruct).  `comps` holds the scalar
+    // leaves in declaration order; `aggregate_type` records the SPIR-V type
+    // id when the value came from an aggregate.
     bool struct_value = false;
+    uint32_t aggregate_type = 0;
     // Two-field aggregate result of OpIAddCarry/OpISubBorrow/OpUMulExtended/
     // OpSMulExtended.  `comps` holds the two field values (each may be a
     // scalar or a scalarised vector); OpCompositeExtract selects a field.
@@ -686,6 +706,7 @@ struct Emitted {
     bool is_array() const { return array_value; }
     bool is_struct() const { return struct_value; }
     bool is_matrix() const { return matrix; }
+    bool is_aggregate() const { return array_value || struct_value; }
     uint32_t count() const {
         if (is_matrix() || array_value || struct_value)
             return static_cast<uint32_t>(comps.size());
@@ -1119,12 +1140,28 @@ private:
     // 32-bit int in GLSL; accept a scalar as a bounded convenience.
     bool is_sample_mask_type(const Type* pt) const;
 
-    bool prepare_input(uint32_t id, const Type* pt, const Decoration* dec,
-                       const std::string& label, std::string* error);
+    bool prepare_input(uint32_t id, uint32_t type_id, const Type* pt,
+                       const Decoration* dec, const std::string& label,
+                       std::string* error);
 
     bool prepare_output(uint32_t id, const Variable& v, uint32_t vt_pointee,
                         const Type* pt, const Decoration* dec,
                         const std::string& label, std::string* error);
+
+    // Register one location-varying (recursively expanding a location array
+    // of scalar/vector elements).  Used by standalone variables and interface
+    // block members.
+    bool register_stage_input_varying(uint32_t location, const Type* pt,
+                                      bool flat, bool noperspective,
+                                      bool centroid, bool sample,
+                                      const std::string& label,
+                                      std::string* error);
+    bool register_stage_output_varying(uint32_t location, const Type* pt,
+                                       bool has_index, uint32_t index,
+                                       const std::string& label,
+                                       std::string* error,
+                                       bool has_component = false,
+                                       uint32_t component = 0);
 
     bool finalize_graphics(std::string* error);
 
@@ -1339,6 +1376,34 @@ private:
     bool store_typed_value(const Ptr& p, uint32_t type_id, const Emitted& v,
                            size_t* comp_index, std::string* error);
     bool copy_memory(const Insn& ins, std::string* error);
+
+    // Aggregate-value helpers shared by OpLoad/OpStore/OpCopyMemory and
+    // graphics output initialization.  Array/struct values are flattened to
+    // scalar Emitted components in declaration order; each component retains
+    // its own promoted LLVM type.
+    void append_flat_scalar_types(uint32_t type_id,
+                                  std::vector<uint32_t>* out) const;
+    bool validate_emitted_comps(uint32_t type_id,
+                                const std::vector<Emitted>& comps,
+                                std::string* error) const;
+    bool build_aggregate_emitted(uint32_t type_id,
+                                 const std::vector<Emitted>& comps,
+                                 Emitted* out, std::string* error) const;
+    void flatten_emitted_comps(const Emitted& v,
+                               std::vector<Emitted>* out) const;
+    bool flatten_emitted_for_type(const Emitted& v, uint32_t type_id,
+                                  std::vector<Emitted>* out,
+                                  std::string* error) const;
+    bool load_ptr_value(const Ptr& p, uint32_t type_id, Emitted* out,
+                        std::string* error);
+    bool store_ptr_value(const Ptr& p, uint32_t type_id, const Emitted& v,
+                         std::string* error);
+    bool descend_aggregate_member(const Ptr& p, uint32_t struct_type_id,
+                                  uint32_t member, Ptr* out,
+                                  std::string* error) const;
+    Ptr descend_aggregate_array(const Ptr& p, uint32_t array_type_id,
+                                uint32_t index, std::string* error) const;
+    uint32_t location_span(uint32_t type_id) const;
 
     // ----- PhysicalStorageBuffer (VK_KHR_buffer_device_address) ----------
     // OpConvertUToPtr turns a 64-bit device address into a shader pointer.
@@ -1722,6 +1787,13 @@ private:
 
     bool glsl_ext_inst(const Insn& ins, std::string* error);
 
+    // InterpolateAtOffset / InterpolateAtSample / InterpolateAtCentroid:
+    // evaluates a float interpolant at an explicit fragment-local position
+    // from the anchor value and the rasterizer derivative plane.
+    bool interpolation_ext_inst(const Insn& ins, uint32_t op,
+                                uint32_t result_type, uint32_t result_id,
+                                std::string* error);
+
     bool lower_switch(const Insn& ins, std::string* error);
 
     // ----- G6.2d fragment derivatives --------------------------------------
@@ -1760,6 +1832,16 @@ private:
     std::map<uint32_t, Type> types_;
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
+    // SPIR-V 1.0 decoration groups are expanded after parsing: raw module
+    // decoration records in order, plus the set of OpDecorationGroup ids.
+    struct RawDecoration {
+        uint16_t op = 0;
+        std::vector<uint32_t> args;
+    };
+    std::vector<RawDecoration> raw_decorations_;
+    std::set<uint32_t> decoration_groups_;
+    std::map<uint32_t, std::vector<RawDecoration>> group_decorations_;
+    bool apply_decorations(std::string* error);
     bool uses_bda_ = false;
     bool uses_int64_buffer_atomics_ = false;
     bool uses_int64_shared_atomics_ = false;
@@ -1795,6 +1877,28 @@ private:
     uint32_t exec_model_ = ExecutionModelGLCompute;
     uint32_t entry_id_ = 0;
     std::string entry_name_;
+    struct EntryPointSpec {
+        uint32_t model = 0;
+        uint32_t function_id = 0;
+        std::string name;
+        std::vector<uint32_t> interface_ids;
+    };
+    struct ExecutionModeSpec {
+        uint32_t target = 0;
+        uint32_t mode = 0;
+        bool is_id = false;
+        std::vector<uint32_t> operands;
+    };
+    std::vector<EntryPointSpec> entry_points_;
+    std::map<uint32_t, size_t> entry_point_by_function_;
+    std::set<uint32_t> entry_point_function_ids_;
+    std::vector<ExecutionModeSpec> execution_modes_;
+    bool select_entry_point(std::string* error);
+    bool apply_execution_mode(const ExecutionModeSpec& mode,
+                              std::string* error);
+    void collect_reachable_functions(uint32_t entry_id,
+                                     std::set<uint32_t>* out) const;
+    std::set<uint32_t> active_variable_ids_;
     uint32_t local_size_[3] = {1, 1, 1};
     uint32_t local_size_id_[3] = {0, 0, 0};
     bool has_local_size_id_ = false;
@@ -1845,6 +1949,9 @@ private:
     std::map<uint32_t, std::string> call_ret_slots_;
     bool has_derivatives_ = false;
     bool has_sample_builtins_ = false;
+    bool has_point_coord_ = false;
+    uint32_t point_coord_offset_ = 0;
+    bool uses_interpolate_at_ = false;
     bool uses_sample_id_ = false;
     bool uses_sample_position_ = false;
     bool uses_sample_mask_in_ = false;
@@ -1911,6 +2018,9 @@ private:
     std::vector<StageVarying> fragment_outputs_;
     std::map<uint32_t, StageScalar> fragment_output_location_scalar_;
     std::map<uint64_t, uint32_t> fragment_output_component_masks_;
+    // Base location of each location-decorated stage variable (including
+    // interface blocks and location arrays), keyed by variable result id.
+    std::map<uint32_t, uint32_t> stage_var_base_loc_;
 
     uint32_t smem_bytes_ = 0;
     uint32_t next_coop_tile_ = 0;

@@ -1291,6 +1291,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     cfg.sample_builtins_offset = fi.sample_builtins_offset;
     cfg.primitive_id_offset =
         fi.has_primitive_id ? fi.primitive_id_offset : 0;
+    cfg.point_coord_offset =
+        fi.has_point_coord ? fi.point_coord_offset : 0;
     cfg.primitives_per_instance = din.prim_count;
     cfg.prim_kind =
         p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u
@@ -1366,6 +1368,13 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
          fi.primitive_id_offset + 16u > frag_stride)) {
         *error = "vkCmdDraw: primitive id staging does not fit the fragment "
                  "input record";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fi.has_point_coord &&
+        (fi.point_coord_offset < 32 || (fi.point_coord_offset % 4) != 0 ||
+         fi.point_coord_offset + 16u > frag_stride)) {
+        *error = "vkCmdDraw: point coordinate staging does not fit the "
+                 "fragment input record";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     // G6.2d: the host rasterizer consumes the same derivative offsets the RTL

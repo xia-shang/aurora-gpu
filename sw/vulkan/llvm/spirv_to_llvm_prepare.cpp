@@ -27,6 +27,25 @@ namespace spirv_detail {
             return fail(error, "the entry point must return void");
         if (!entry_fn_->param_types.empty())
             return fail(error, "the entry point must not take parameters");
+        // Only variables belonging to the selected entry point's interface or
+        // referenced by its reachable call graph participate in stage I/O,
+        // binding and layout validation.  Other OpEntryPoint declarations in
+        // the same module may use their own stage-specific interface.
+        active_variable_ids_.clear();
+        {
+            std::set<uint32_t> reachable;
+            collect_reachable_functions(entry_id_, &reachable);
+            for (uint32_t id : entry_interface_)
+                active_variable_ids_.insert(id);
+            for (const Function& f : functions_) {
+                if (!reachable.count(f.id)) continue;
+                for (const Block& b : f.blocks)
+                    for (const Insn& ins : b.insns)
+                        for (uint32_t id : ins.args)
+                            if (variables_.count(id))
+                                active_variable_ids_.insert(id);
+            }
+        }
         for (const Function& f : functions_) {
             if (f.id == entry_id_) continue;
             for (const Type* bad : {type_of(f.return_type)})
@@ -271,13 +290,19 @@ namespace spirv_detail {
             }
         }
         static_used_ids_.clear();
-        for (const Function& f : functions_) {
-            for (const Block& b : f.blocks)
-                for (const Insn& ins : b.insns)
-                    for (uint32_t id : ins.args) static_used_ids_.insert(id);
-            for (const auto& kv : f.vars)
-                if (kv.second.initializer)
-                    static_used_ids_.insert(kv.second.initializer);
+        {
+            std::set<uint32_t> reachable;
+            collect_reachable_functions(entry_id_, &reachable);
+            for (const Function& f : functions_) {
+                if (!reachable.count(f.id)) continue;
+                for (const Block& b : f.blocks)
+                    for (const Insn& ins : b.insns)
+                        for (uint32_t id : ins.args)
+                            static_used_ids_.insert(id);
+                for (const auto& kv : f.vars)
+                    if (kv.second.initializer)
+                        static_used_ids_.insert(kv.second.initializer);
+            }
         }
         for (const auto& kv : variables_)
             if (kv.second.initializer)
@@ -391,6 +416,10 @@ namespace spirv_detail {
 
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
+            const bool io_storage = v.storage == StorageInput ||
+                                    v.storage == StorageOutput;
+            if (io_storage && !active_variable_ids_.count(kv.first))
+                continue;
             const bool descriptor_storage =
                 v.storage == StorageStorageBuffer ||
                 v.storage == StorageUniform ||
@@ -616,7 +645,8 @@ namespace spirv_detail {
                     break;
                 }
                 case StorageInput:
-                    if (!prepare_input(kv.first, pt, dec, label, error))
+                    if (!prepare_input(kv.first, vt->elem, pt, dec, label,
+                                       error))
                         return false;
                     break;
                 case StorageOutput:
@@ -679,6 +709,22 @@ namespace spirv_detail {
                         ins.op == OpImageQueryLevels ||
                         ins.op == OpImageQuerySamples)
                         uses_image_query = true;
+                    if (ins.op == OpExtInst && ins.args.size() >= 4) {
+                        auto eit = ext_imports_.find(ins.args[2]);
+                        if (eit != ext_imports_.end() &&
+                            eit->second == "GLSL.std.450") {
+                            const uint32_t eop = ins.args[3];
+                            if (eop == GlslInterpolateAtCentroid ||
+                                eop == GlslInterpolateAtSample ||
+                                eop == GlslInterpolateAtOffset) {
+                                uses_interpolate_at_ = true;
+                                if (eop != GlslInterpolateAtCentroid) {
+                                    has_derivatives_ = true;
+                                    has_sample_builtins_ = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1753,7 +1799,246 @@ namespace spirv_detail {
         return is_32bit_int(pt);
     }
 
-    bool Frontend::prepare_input(uint32_t id, const Type* pt, const Decoration* dec,
+    bool Frontend::register_stage_input_varying(
+        uint32_t location, const Type* pt, bool has_flat,
+        bool has_noperspective, bool has_centroid, bool has_sample,
+        const std::string& label, std::string* error) {
+        if (!pt) return fail(error, "graphics input '" + label +
+                                        "' has an unknown type");
+        if (pt->kind == Type::Array || pt->kind == Type::Matrix) {
+            if (type_contains_16bit(pt->elem))
+                return fail(error,
+                            "graphics input '" + label +
+                                "' uses a 16-bit matrix or array, which is "
+                                "not supported by the bounded "
+                                "StorageInputOutput16 subset");
+            if (pt->kind == Type::Array) {
+                if (pt->count == 0 || pt->count > 16)
+                    return fail(error, "graphics input array '" + label +
+                                           "' has an unsupported length " +
+                                           std::to_string(pt->count));
+                const Type* elem = type_of(pt->elem);
+                if (!elem)
+                    return fail(error, "graphics input array '" + label +
+                                           "' has an unknown element type");
+                for (uint32_t e = 0; e < pt->count; ++e)
+                    if (!register_stage_input_varying(
+                            location + e, elem, has_flat, has_noperspective,
+                            has_centroid, has_sample, label, error))
+                        return false;
+                return true;
+            }
+            const Type* col = type_of(pt->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "graphics input matrix '" + label +
+                                       "' has a non-vector column type");
+            for (uint32_t c = 0; c < pt->count; ++c)
+                if (!register_stage_input_varying(
+                        location + c, col, has_flat, has_noperspective,
+                        has_centroid, has_sample, label, error))
+                    return false;
+            return true;
+        }
+        if (pt->kind == Type::Struct)
+            return fail(error, "graphics input interface block member '" +
+                                   label +
+                                   "' must be a scalar, vector or array of "
+                                   "scalars/vectors");
+        const bool frag_in = exec_model_ == ExecutionModelFragment;
+        StageScalar in_scalar = StageScalar::Float32;
+        uint32_t in_components = 1;
+        if (!classify_stage_varying(
+                pt, "graphics input", label, true,
+                "uses 16-bit components, which are not supported by the "
+                "bounded StorageInputOutput16 subset",
+                &in_scalar, &in_components, error))
+            return false;
+        if (location >= 16)
+            return fail(error, "graphics input location " +
+                                   std::to_string(location) +
+                                   " is outside the 0..15 subset");
+        if (frag_in) {
+            if (stage_is_int(pt) && !has_flat)
+                return fail(error, "integer fragment input '" + label +
+                                       "' must use a flat interpolation "
+                                       "qualifier");
+            if (has_flat) {
+                flat_input_locations_.insert(location);
+            } else {
+                if (has_centroid && has_sample)
+                    return fail(error, "fragment input '" + label +
+                                           "' combines Centroid and Sample "
+                                           "interpolation decorations");
+                if (has_noperspective)
+                    noperspective_input_locations_.insert(location);
+                if (has_centroid) centroid_input_locations_.insert(location);
+                if (has_sample) sample_input_locations_.insert(location);
+            }
+            StageVarying sv;
+            sv.location = location;
+            sv.components = in_components;
+            sv.scalar = in_scalar;
+            fragment_inputs_[location] = sv;
+        } else {
+            StageVarying sv;
+            sv.location = location;
+            sv.components = in_components;
+            sv.scalar = in_scalar;
+            vertex_inputs_[location] = sv;
+        }
+        input_locations_.insert(location);
+        max_in_location_ = std::max(max_in_location_, location);
+        return true;
+    }
+
+    bool Frontend::register_stage_output_varying(
+        uint32_t location, const Type* pt, bool has_index, uint32_t index,
+        const std::string& label, std::string* error, bool has_component,
+        uint32_t component) {
+        if (!pt) return fail(error, "graphics output '" + label +
+                                        "' has an unknown type");
+        if (pt->kind == Type::Array || pt->kind == Type::Matrix) {
+            if (type_contains_16bit(pt->elem))
+                return fail(error,
+                            "graphics output '" + label +
+                                "' uses a 16-bit matrix or array, which is "
+                                "not supported by the bounded "
+                                "StorageInputOutput16 subset");
+            if (has_index)
+                return fail(error,
+                            "graphics output matrix/array '" + label +
+                                "' must not carry an Index decoration");
+            if (has_component)
+                return fail(error,
+                            "graphics output matrix/array '" + label +
+                                "' must not carry a Component decoration");
+            if (pt->kind == Type::Array) {
+                if (pt->count == 0 || pt->count > 16)
+                    return fail(error, "graphics output array '" + label +
+                                           "' has an unsupported length " +
+                                           std::to_string(pt->count));
+                const Type* elem = type_of(pt->elem);
+                if (!elem)
+                    return fail(error, "graphics output array '" + label +
+                                           "' has an unknown element type");
+                for (uint32_t e = 0; e < pt->count; ++e)
+                    if (!register_stage_output_varying(
+                            location + e, elem, false, 0, label, error))
+                        return false;
+                return true;
+            }
+            const Type* col = type_of(pt->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "graphics output matrix '" + label +
+                                       "' has a non-vector column type");
+            for (uint32_t c = 0; c < pt->count; ++c)
+                if (!register_stage_output_varying(
+                        location + c, col, false, 0, label, error))
+                    return false;
+            return true;
+        }
+        if (pt->kind == Type::Struct)
+            return fail(error, "graphics output interface block member '" +
+                                   label +
+                                   "' must be a scalar, vector or array of "
+                                   "scalars/vectors");
+        const bool frag_out = exec_model_ == ExecutionModelFragment;
+        const bool vert_out = exec_model_ == ExecutionModelVertex;
+        StageScalar out_scalar = StageScalar::Float32;
+        uint32_t out_components = 1;
+        if (!classify_stage_varying(
+                pt, "graphics output", label, true,
+                "uses 16-bit components, which are not supported by the "
+                "bounded StorageInputOutput16 subset",
+                &out_scalar, &out_components, error))
+            return false;
+        if (frag_out && location > 3)
+            return fail(error, "fragment outputs support only locations 0..3 "
+                               "(maxFragmentOutputAttachments=4)");
+        if (has_index) {
+            if (!frag_out || index > 1)
+                return fail(error,
+                            "fragment output Index must be 0 or 1");
+            if (index == 1 && location != 0)
+                return fail(error,
+                            "dual-source output Index=1 requires Location 0");
+        }
+        if (location >= 16)
+            return fail(error, "graphics output location " +
+                                   std::to_string(location) +
+                                   " is outside the 0..15 subset");
+        if (vert_out) {
+            StageVarying sv;
+            sv.location = location;
+            sv.components = out_components;
+            sv.scalar = out_scalar;
+            vertex_outputs_[location] = sv;
+            output_locations_.insert(location);
+            max_out_location_ = std::max(max_out_location_, location);
+            return true;
+        }
+        if (!frag_out) {
+            // Only Vertex and Fragment graphics stages are accepted by the
+            // front-end; reaching here would be an internal inconsistency.
+            return fail(error, "unsupported graphics output stage on '" +
+                                   label + "'");
+        }
+        const uint32_t out_index = has_index ? index : 0u;
+        uint32_t out_component = 0;
+        if (has_component) {
+            out_component = component;
+            if (out_component > 3)
+                return fail(error,
+                            "Component decoration value " +
+                                std::to_string(out_component) +
+                                " on fragment output '" + label +
+                                "' must be 0..3");
+            if (out_component + out_components > 4)
+                return fail(error,
+                            "fragment output '" + label +
+                                "' Component " + std::to_string(out_component) +
+                                " plus " + std::to_string(out_components) +
+                                " component(s) exceeds the 4-component "
+                                "Location width");
+        }
+        auto scalar_it = fragment_output_location_scalar_.find(location);
+        if (scalar_it != fragment_output_location_scalar_.end() &&
+            scalar_it->second != out_scalar) {
+            return fail(error,
+                        "fragment outputs at Location " +
+                            std::to_string(location) +
+                            " must have the same numeric type (component "
+                            "type/signedness mismatch between '" + label +
+                            "' and another output at that Location)");
+        }
+        fragment_output_location_scalar_[location] = out_scalar;
+        const uint32_t comp_mask =
+            ((1u << out_components) - 1u) << out_component;
+        const uint64_t slot_key =
+            (static_cast<uint64_t>(location) << 32) | out_index;
+        uint32_t& used_mask = fragment_output_component_masks_[slot_key];
+        if ((used_mask & comp_mask) != 0)
+            return fail(error,
+                        "fragment output '" + label + "' at Location " +
+                            std::to_string(location) + " Index " +
+                            std::to_string(out_index) + " overlaps another "
+                            "fragment output's Component slots");
+        used_mask |= comp_mask;
+        if (out_index == 1) fragment_dual_source_output_ = true;
+        StageVarying sv;
+        sv.location = location;
+        sv.component = out_component;
+        sv.components = out_components;
+        sv.index = out_index;
+        sv.scalar = out_scalar;
+        fragment_outputs_.push_back(sv);
+        output_locations_.insert(location);
+        max_out_location_ = std::max(max_out_location_, location);
+        return true;
+    }
+
+    bool Frontend::prepare_input(uint32_t id, uint32_t type_id, const Type* pt,
+                       const Decoration* dec,
                        const std::string& label, std::string* error) {
         if (dec && dec->has_component)
             return fail(error,
@@ -1975,6 +2260,26 @@ namespace spirv_detail {
                 uses_view_index_ = true;
                 return true;
             }
+            if (builtin == BuiltInPointCoord) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "PointCoord is a fragment-stage builtin");
+                if (!pt || pt->kind != Type::Vector || pt->count != 2)
+                    return fail(error,
+                                "PointCoord must be a two-component float "
+                                "vector");
+                const Type* et = type_of(pt->elem);
+                if (!et || et->kind != Type::Float || et->width != 32)
+                    return fail(error,
+                                "PointCoord must be a vec2 of 32-bit float");
+                if (dec->has_location || dec->has_index)
+                    return fail(error,
+                                "PointCoord must not carry a Location/Index "
+                                "decoration");
+                input_builtins_[id] = builtin;
+                has_point_coord_ = true;
+                return true;
+            }
             if (builtin == BuiltInFragCoord ||
                 builtin == BuiltInFrontFacing) {
                 if (exec_model_ != ExecutionModelFragment)
@@ -2082,56 +2387,89 @@ namespace spirv_detail {
         if (!graphics_)
             return fail(error, "input variable '" + label +
                                    "' has no BuiltIn decoration");
+        auto register_input = [&](uint32_t loc, const Type* t, bool flat,
+                                  bool np, bool cent, bool samp) -> bool {
+            if (!register_stage_input_varying(loc, t, flat, np, cent, samp,
+                                              label, error))
+                return false;
+            return true;
+        };
+        if (pt->kind == Type::Struct) {
+            auto sdit = decorations_.find(type_id);
+            if (sdit == decorations_.end() || !sdit->second.block)
+                return fail(error, "graphics input interface block '" + label +
+                                       "' must carry the Block decoration");
+            const Decoration& sd = sdit->second;
+            if (!sd.member_builtins.empty())
+                return fail(error, "graphics input interface block '" + label +
+                                       "' must not contain BuiltIn members");
+            const bool has_base = dec && dec->has_location;
+            if (sd.member_locations.empty() && !has_base)
+                return fail(error, "graphics input interface block '" + label +
+                                       "' is missing member Location "
+                                       "decorations");
+            uint32_t cursor = has_base ? dec->location : 0;
+            uint32_t min_loc = UINT32_MAX;
+            for (size_t m = 0; m < pt->members.size(); ++m) {
+                const uint32_t mi = static_cast<uint32_t>(m);
+                auto mlit = sd.member_locations.find(mi);
+                uint32_t loc = 0;
+                if (mlit != sd.member_locations.end())
+                    loc = mlit->second;
+                else if (has_base)
+                    loc = cursor;
+                else
+                    return fail(error,
+                                "graphics input interface block member " +
+                                    std::to_string(mi) + " of '" + label +
+                                    "' is missing a Location decoration");
+                const Type* mt = type_of(pt->members[m]);
+                if (!mt)
+                    return fail(error,
+                                "graphics input interface block member " +
+                                    std::to_string(mi) + " has an unknown "
+                                    "type");
+                const std::string mlabel =
+                    label + "." + std::to_string(mi);
+                if (!register_input(loc, mt,
+                                    sd.member_flat.count(mi) != 0,
+                                    sd.member_noperspective.count(mi) != 0,
+                                    sd.member_centroid.count(mi) != 0,
+                                    sd.member_sample.count(mi) != 0))
+                    return false;
+                min_loc = std::min(min_loc, loc);
+                if (has_base && mlit == sd.member_locations.end()) {
+                    const uint32_t span = location_span(pt->members[m]);
+                    if (span == 0)
+                        return fail(error,
+                                    "graphics input interface block member " +
+                                        std::to_string(mi) + " of '" + label +
+                                        "' has an unsupported Location span");
+                    cursor = loc + span;
+                }
+            }
+            if (min_loc == UINT32_MAX)
+                return fail(error, "empty graphics input interface block '" +
+                                       label + "'");
+            stage_var_base_loc_[id] = min_loc;
+            return true;
+        }
+        if (pt->kind == Type::Array) {
+            if (!dec || !dec->has_location)
+                return fail(error, "graphics input '" + label +
+                                       "' is missing a Location decoration");
+            stage_var_base_loc_[id] = dec->location;
+            return register_input(dec->location, pt, dec->has_flat,
+                                  dec->has_noperspective, dec->has_centroid,
+                                  dec->has_sample);
+        }
         if (!dec || !dec->has_location)
             return fail(error, "graphics input '" + label +
                                    "' is missing a Location decoration");
-        const bool frag_in = exec_model_ == ExecutionModelFragment;
-        StageScalar in_scalar = StageScalar::Float32;
-        uint32_t in_components = 1;
-        if (!classify_stage_varying(
-                pt, "graphics input", label, true,
-                "uses 16-bit components, but 16-bit graphics inputs are not "
-                "supported by the bounded StorageInputOutput16 subset",
-                &in_scalar, &in_components, error))
-            return false;
-        if (dec->location >= 16)
-            return fail(error, "graphics input location " +
-                                   std::to_string(dec->location) +
-                                   " is outside the 0..15 subset");
-        if (frag_in) {
-            if (stage_is_int(pt) && !dec->has_flat)
-                return fail(error, "integer fragment input '" + label +
-                                       "' must use a flat interpolation "
-                                       "qualifier");
-            if (dec->has_flat) {
-                flat_input_locations_.insert(dec->location);
-            } else {
-                if (dec->has_centroid && dec->has_sample)
-                    return fail(error, "fragment input '" + label +
-                                           "' combines Centroid and Sample "
-                                           "interpolation decorations");
-                if (dec->has_noperspective)
-                    noperspective_input_locations_.insert(dec->location);
-                if (dec->has_centroid)
-                    centroid_input_locations_.insert(dec->location);
-                if (dec->has_sample)
-                    sample_input_locations_.insert(dec->location);
-            }
-            StageVarying sv;
-            sv.location = dec->location;
-            sv.components = in_components;
-            sv.scalar = in_scalar;
-            fragment_inputs_[dec->location] = sv;
-        } else {
-            StageVarying sv;
-            sv.location = dec->location;
-            sv.components = in_components;
-            sv.scalar = in_scalar;
-            vertex_inputs_[dec->location] = sv;
-        }
-        input_locations_.insert(dec->location);
-        max_in_location_ = std::max(max_in_location_, dec->location);
-        return true;
+        stage_var_base_loc_[id] = dec->location;
+        return register_input(dec->location, pt, dec->has_flat,
+                              dec->has_noperspective, dec->has_centroid,
+                              dec->has_sample);
     }
 
     bool Frontend::prepare_output(uint32_t id, const Variable& v, uint32_t vt_pointee,
@@ -2225,12 +2563,83 @@ namespace spirv_detail {
                                    " on '" + label + "'");
         }
         const bool frag_out = exec_model_ == ExecutionModelFragment;
-        const bool vert_out = exec_model_ == ExecutionModelVertex;
         if (dec && dec->has_component && !frag_out)
             return fail(error,
                         "Component decoration on graphics output '" + label +
                             "' is only supported on fragment outputs");
         if (pt->kind == Type::Struct) {
+            auto sdit = decorations_.find(vt_pointee);
+            const bool has_position =
+                sdit != decorations_.end() &&
+                sdit->second.member_builtins.count(0) != 0 &&
+                sdit->second.member_builtins.at(0) == BuiltInPosition;
+            if (!has_position) {
+                // Location-decorated interface block (ARB_enhanced_layouts /
+                // Vulkan multiple interpolation blocks).
+                if (sdit == decorations_.end() || !sdit->second.block)
+                    return fail(error, "graphics output interface block '" +
+                                           label +
+                                           "' must carry the Block "
+                                           "decoration");
+                const Decoration& sd = sdit->second;
+                if (!sd.member_builtins.empty())
+                    return fail(error,
+                                "graphics output interface block '" + label +
+                                    "' must not contain BuiltIn members");
+                const bool has_base = dec && dec->has_location;
+                if (sd.member_locations.empty() && !has_base)
+                    return fail(error,
+                                "graphics output interface block '" + label +
+                                    "' is missing member Location "
+                                    "decorations");
+                uint32_t cursor = has_base ? dec->location : 0;
+                uint32_t min_loc = UINT32_MAX;
+                for (size_t m = 0; m < pt->members.size(); ++m) {
+                    const uint32_t mi = static_cast<uint32_t>(m);
+                    auto mlit = sd.member_locations.find(mi);
+                    uint32_t loc = 0;
+                    if (mlit != sd.member_locations.end())
+                        loc = mlit->second;
+                    else if (has_base)
+                        loc = cursor;
+                    else
+                        return fail(error,
+                                    "graphics output interface block member " +
+                                        std::to_string(mi) + " of '" + label +
+                                        "' is missing a Location decoration");
+                    const Type* mt = type_of(pt->members[m]);
+                    if (!mt)
+                        return fail(error,
+                                    "graphics output interface block member " +
+                                        std::to_string(mi) +
+                                        " has an unknown type");
+                    auto iit = sd.member_indices.find(mi);
+                    if (!register_stage_output_varying(
+                            loc, mt, iit != sd.member_indices.end(),
+                            iit != sd.member_indices.end() ? iit->second : 0,
+                            label, error))
+                        return false;
+                    min_loc = std::min(min_loc, loc);
+                    if (has_base && mlit == sd.member_locations.end()) {
+                        const uint32_t span = location_span(pt->members[m]);
+                        if (span == 0)
+                            return fail(error,
+                                        "graphics output interface block "
+                                        "member " +
+                                            std::to_string(mi) + " of '" +
+                                            label +
+                                            "' has an unsupported Location "
+                                            "span");
+                        cursor = loc + span;
+                    }
+                }
+                if (min_loc == UINT32_MAX)
+                    return fail(error,
+                                "empty graphics output interface block '" +
+                                    label + "'");
+                stage_var_base_loc_[id] = min_loc;
+                return true;
+            }
             if (exec_model_ != ExecutionModelVertex)
                 return fail(error, "fragment outputs must be "
                                    "location-decorated vectors, not structs");
@@ -2241,14 +2650,6 @@ namespace spirv_detail {
                                     label + "' are not supported by the "
                                     "bounded StorageInputOutput16 subset");
             }
-            auto sdit = decorations_.find(vt_pointee);
-            const bool has_position =
-                sdit != decorations_.end() &&
-                sdit->second.member_builtins.count(0) != 0 &&
-                sdit->second.member_builtins.at(0) == BuiltInPosition;
-            if (!has_position)
-                return fail(error, "vertex output structs must carry "
-                                   "gl_Position (BuiltIn Position) at member 0");
             const Type* pos_t =
                 pt->members.empty() ? nullptr : type_of(pt->members[0]);
             if (!pos_t || pos_t->kind != Type::Vector || pos_t->count != 4) {
@@ -2285,100 +2686,17 @@ namespace spirv_detail {
             }
             return true;
         }
+        if (pt->kind != Type::Array &&
+            (!dec || !dec->has_location))
+            return fail(error, "graphics output '" + label +
+                                   "' is missing a Location decoration");
         if (!dec || !dec->has_location)
             return fail(error, "graphics output '" + label +
                                    "' is missing a Location decoration");
-        StageScalar out_scalar = StageScalar::Float32;
-        uint32_t out_components = 1;
-        if (!classify_stage_varying(
-                pt, "graphics output", label, true,
-                "uses 16-bit components, which are not supported by the "
-                "bounded StorageInputOutput16 subset",
-                &out_scalar, &out_components, error))
-            return false;
-        if (frag_out && dec->location > 3)
-            return fail(error, "fragment outputs support only locations 0..3 "
-                               "(maxFragmentOutputAttachments=4)");
-        if (dec->has_index) {
-            if (!frag_out || dec->index > 1)
-                return fail(error,
-                            "fragment output Index must be 0 or 1");
-            if (dec->index == 1 && dec->location != 0)
-                return fail(error,
-                            "dual-source output Index=1 requires Location 0");
-        }
-        if (dec->location >= 16)
-            return fail(error, "graphics output location " +
-                                   std::to_string(dec->location) +
-                                   " is outside the 0..15 subset");
-        if (vert_out) {
-            StageVarying sv;
-            sv.location = dec->location;
-            sv.components = out_components;
-            sv.scalar = out_scalar;
-            vertex_outputs_[dec->location] = sv;
-            output_locations_.insert(dec->location);
-            max_out_location_ = std::max(max_out_location_, dec->location);
-            return true;
-        }
-        if (!frag_out) {
-            // Only Vertex and Fragment graphics stages are accepted by the
-            // front-end; reaching here would be an internal inconsistency.
-            return fail(error, "unsupported graphics output stage on '" +
-                                   label + "'");
-        }
-        const uint32_t out_index = dec->has_index ? dec->index : 0u;
-        uint32_t out_component = 0;
-        if (dec->has_component) {
-            out_component = dec->component;
-            if (out_component > 3)
-                return fail(error,
-                            "Component decoration value " +
-                                std::to_string(out_component) +
-                                " on fragment output '" + label +
-                                "' must be 0..3");
-            if (out_component + out_components > 4)
-                return fail(error,
-                            "fragment output '" + label +
-                                "' Component " + std::to_string(out_component) +
-                                " plus " + std::to_string(out_components) +
-                                " component(s) exceeds the 4-component "
-                                "Location width");
-        }
-        auto scalar_it = fragment_output_location_scalar_.find(dec->location);
-        if (scalar_it != fragment_output_location_scalar_.end() &&
-            scalar_it->second != out_scalar) {
-            return fail(error,
-                        "fragment outputs at Location " +
-                            std::to_string(dec->location) +
-                            " must have the same numeric type (component "
-                            "type/signedness mismatch between '" + label +
-                            "' and another output at that Location)");
-        }
-        fragment_output_location_scalar_[dec->location] = out_scalar;
-        const uint32_t comp_mask =
-            ((1u << out_components) - 1u) << out_component;
-        const uint64_t slot_key =
-            (static_cast<uint64_t>(dec->location) << 32) | out_index;
-        uint32_t& used_mask = fragment_output_component_masks_[slot_key];
-        if ((used_mask & comp_mask) != 0)
-            return fail(error,
-                        "fragment output '" + label + "' at Location " +
-                            std::to_string(dec->location) + " Index " +
-                            std::to_string(out_index) + " overlaps another "
-                            "fragment output's Component slots");
-        used_mask |= comp_mask;
-        if (out_index == 1) fragment_dual_source_output_ = true;
-        StageVarying sv;
-        sv.location = dec->location;
-        sv.component = out_component;
-        sv.components = out_components;
-        sv.index = out_index;
-        sv.scalar = out_scalar;
-        fragment_outputs_.push_back(sv);
-        output_locations_.insert(dec->location);
-        max_out_location_ = std::max(max_out_location_, dec->location);
-        return true;
+        stage_var_base_loc_[id] = dec->location;
+        return register_stage_output_varying(
+            dec->location, pt, dec->has_index, dec->index, label, error,
+            dec->has_component, dec->component);
     }
 
     bool Frontend::finalize_graphics(std::string* error) {
@@ -2431,6 +2749,12 @@ namespace spirv_detail {
                 builtin_cursor += 16;
             } else {
                 primitive_id_offset_ = 0;
+            }
+            if (has_point_coord_) {
+                point_coord_offset_ = builtin_cursor;
+                builtin_cursor += 16;
+            } else {
+                point_coord_offset_ = 0;
             }
             graphics_in_stride_ = builtin_cursor;
             // Colour outputs occupy 16*location; a shader with outputs at

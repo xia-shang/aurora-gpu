@@ -1,0 +1,119 @@
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Vertex %vert_main "main" %vert_Position %vert_vtxColor %vert_color %vert_glPerVertex %vert_vertex_id %vert_instance_id
+OpEntryPoint Fragment %frag_main "main" %frag_vtxColor %frag_fragColor
+OpExecutionMode %frag_main OriginUpperLeft
+; Vertex decorations
+OpDecorate %vert_Position Location 0
+OpDecorate %vert_vtxColor Location 1
+OpDecorate %vert_color Location 1
+OpDecorate %vert_vertex_id BuiltIn VertexIndex
+OpDecorate %vert_instance_id BuiltIn InstanceIndex
+OpMemberDecorate %vert_per_vertex_out 0 BuiltIn Position
+OpMemberDecorate %vert_per_vertex_out 1 BuiltIn PointSize
+OpMemberDecorate %vert_per_vertex_out 2 BuiltIn ClipDistance
+OpMemberDecorate %vert_per_vertex_out 3 BuiltIn CullDistance
+OpDecorate %vert_per_vertex_out Block
+; Fragment decorations
+OpDecorate %frag_fragColor Location 0
+OpDecorate %frag_vtxColor Location 1
+%void = OpTypeVoid
+%bool = OpTypeBool
+%i32 = OpTypeInt 32 1
+%u32 = OpTypeInt 32 0
+%f32 = OpTypeFloat 32
+%v2i32 = OpTypeVector %i32 2
+%v2u32 = OpTypeVector %u32 2
+%v2f32 = OpTypeVector %f32 2
+%v3i32 = OpTypeVector %i32 3
+%v3u32 = OpTypeVector %u32 3
+%v3f32 = OpTypeVector %f32 3
+%v4i32 = OpTypeVector %i32 4
+%v4u32 = OpTypeVector %u32 4
+%v4f32 = OpTypeVector %f32 4
+%v4bool = OpTypeVector %bool 4
+%v4f32_v4f32_function = OpTypeFunction %v4f32 %v4f32
+%bool_function = OpTypeFunction %bool
+%voidf = OpTypeFunction %void
+%ip_f32 = OpTypePointer Input %f32
+%ip_i32 = OpTypePointer Input %i32
+%ip_u32 = OpTypePointer Input %u32
+%ip_v2f32 = OpTypePointer Input %v2f32
+%ip_v2i32 = OpTypePointer Input %v2i32
+%ip_v2u32 = OpTypePointer Input %v2u32
+%ip_v3f32 = OpTypePointer Input %v3f32
+%ip_v4f32 = OpTypePointer Input %v4f32
+%ip_v4i32 = OpTypePointer Input %v4i32
+%ip_v4u32 = OpTypePointer Input %v4u32
+%op_f32 = OpTypePointer Output %f32
+%op_i32 = OpTypePointer Output %i32
+%op_u32 = OpTypePointer Output %u32
+%op_v2f32 = OpTypePointer Output %v2f32
+%op_v2i32 = OpTypePointer Output %v2i32
+%op_v2u32 = OpTypePointer Output %v2u32
+%op_v4f32 = OpTypePointer Output %v4f32
+%op_v4i32 = OpTypePointer Output %v4i32
+%op_v4u32 = OpTypePointer Output %v4u32
+%fp_f32   = OpTypePointer Function %f32
+%fp_i32   = OpTypePointer Function %i32
+%fp_v4f32 = OpTypePointer Function %v4f32
+%c_f32_1 = OpConstant %f32 1.0
+%c_f32_0 = OpConstant %f32 0.0
+%c_f32_0_5 = OpConstant %f32 0.5
+%c_f32_n1  = OpConstant %f32 -1.
+%c_f32_7 = OpConstant %f32 7.0
+%c_f32_8 = OpConstant %f32 8.0
+%c_i32_0 = OpConstant %i32 0
+%c_i32_1 = OpConstant %i32 1
+%c_i32_2 = OpConstant %i32 2
+%c_i32_3 = OpConstant %i32 3
+%c_i32_4 = OpConstant %i32 4
+%c_u32_0 = OpConstant %u32 0
+%c_u32_1 = OpConstant %u32 1
+%c_u32_2 = OpConstant %u32 2
+%c_u32_3 = OpConstant %u32 3
+%c_u32_32 = OpConstant %u32 32
+%c_u32_4 = OpConstant %u32 4
+%c_u32_31_bits = OpConstant %u32 0x7FFFFFFF
+%c_v4f32_1_1_1_1 = OpConstantComposite %v4f32 %c_f32_1 %c_f32_1 %c_f32_1 %c_f32_1
+%c_v4f32_1_0_0_1 = OpConstantComposite %v4f32 %c_f32_1 %c_f32_0 %c_f32_0 %c_f32_1
+%c_v4f32_0_5_0_5_0_5_0_5 = OpConstantComposite %v4f32 %c_f32_0_5 %c_f32_0_5 %c_f32_0_5 %c_f32_0_5
+%a1f32 = OpTypeArray %f32 %c_u32_1
+%a2f32 = OpTypeArray %f32 %c_u32_2
+%a3v4f32 = OpTypeArray %v4f32 %c_u32_3
+%a4f32 = OpTypeArray %f32 %c_u32_4
+%a32v4f32 = OpTypeArray %v4f32 %c_u32_32
+%ip_a3v4f32 = OpTypePointer Input %a3v4f32
+%ip_a32v4f32 = OpTypePointer Input %a32v4f32
+%op_a2f32 = OpTypePointer Output %a2f32
+%op_a3v4f32 = OpTypePointer Output %a3v4f32
+%op_a4f32 = OpTypePointer Output %a4f32
+; Vertex Variables
+%vert_Position = OpVariable %ip_v4f32 Input
+%vert_vtxColor = OpVariable %op_v4f32 Output
+%vert_color = OpVariable %ip_v4f32 Input
+%vert_vertex_id = OpVariable %ip_i32 Input
+%vert_instance_id = OpVariable %ip_i32 Input
+%vert_per_vertex_out = OpTypeStruct %v4f32 %f32 %a1f32 %a1f32
+%vert_op_per_vertex_out = OpTypePointer Output %vert_per_vertex_out
+%vert_glPerVertex = OpVariable %vert_op_per_vertex_out Output
+; Fragment Variables
+%frag_fragColor = OpVariable %op_v4f32 Output
+%frag_vtxColor = OpVariable %ip_v4f32 Input
+; Vertex Entry
+%vert_main = OpFunction %void None %voidf
+%vert_label = OpLabel
+%vert_tmp_position = OpLoad %v4f32 %vert_Position
+%vert_out_pos_ptr = OpAccessChain %op_v4f32 %vert_glPerVertex %c_i32_0
+OpStore %vert_out_pos_ptr %vert_tmp_position
+%vert_tmp_color = OpLoad %v4f32 %vert_color
+OpStore %vert_vtxColor %vert_tmp_color
+OpReturn
+OpFunctionEnd
+; Fragment Entry
+%frag_main = OpFunction %void None %voidf
+%frag_label_main = OpLabel
+%frag_tmp1 = OpLoad %v4f32 %frag_vtxColor
+OpStore %frag_fragColor %frag_tmp1
+OpReturn
+OpFunctionEnd

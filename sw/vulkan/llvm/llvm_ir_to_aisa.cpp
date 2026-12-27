@@ -3089,51 +3089,25 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (!int_arg(3, &comp)) return false;
         if (comp < 0 || comp > 3)
             return fail("LLVM backend: TEX component out of range");
-        int a = -1, b = -1;
-        if (!reg_arg(1, kScratchA, &a) || !reg_arg(2, kScratchB, &b))
+        // ra/ra+1 hold (u,v) or (x,y) in the reserved R24..R31 scratch
+        // window; rd..rd+3 receive RGBA as F32 bits.  Using the reserved
+        // window keeps the four-register TEX tuple and operand slots out of
+        // the 23-GPR SSA pool, so vector-heavy fragment shaders (for example
+        // two-sample verify shaders) do not exhaust the live-register budget.
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2))
             return false;
-        // ra/ra+1 hold (u,v) or (x,y); rd..rd+3 receive RGBA as F32 bits.
-        const int uv = alloc_regs(2);
-        if (uv < 0) return false;
-        b_.emit(aisa::make_mov(uv, a));
-        b_.emit(aisa::make_mov(uv + 1, b));
-        const int desc_reg = alloc_regs(1);
-        if (desc_reg < 0) {
-            free_regs(uv, 2);
-            return false;
-        }
-        if (!put_desc(desc_reg, 0)) {
-            free_regs(desc_reg, 1);
-            free_regs(uv, 2);
-            return false;
-        }
-        const int rd = alloc_regs(4);
-        if (rd < 0) {
-            free_regs(desc_reg, 1);
-            free_regs(uv, 2);
-            return false;
-        }
+        if (!put_desc(kArrBlock + 2, 0)) return false;
         b_.emit(sample
-                    ? aisa::make_tex(aisa::tex::TEX, rd, uv, desc_reg,
-                                     aisa::TYP_F32)
-                    : aisa::make_tld(rd, uv, desc_reg));
+                    ? aisa::make_tex(aisa::tex::TEX, kArrRd, kArrBlock,
+                                     kArrBlock + 2, aisa::TYP_F32)
+                    : aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 2));
         const int out = alloc_regs(1);
-        if (out < 0) {
-            free_regs(rd, 4);
-            free_regs(desc_reg, 1);
-            free_regs(uv, 2);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) {
+            free_regs(out, 1);
             return false;
         }
-        b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
-        if (!emit_tex_alias_swap(out, rd, comp, args[0])) {
-            free_regs(rd, 4);
-            free_regs(desc_reg, 1);
-            free_regs(uv, 2);
-            return false;
-        }
-        free_regs(rd, 4);
-        free_regs(desc_reg, 1);
-        free_regs(uv, 2);
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
@@ -3147,7 +3121,26 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         if (!dref && !int_arg(7, &comp)) return false;
         if (!dref && (comp < 0 || comp > 3))
             return fail("LLVM backend: TEX.GRAD component out of range");
-        const int nreg = dref ? 7 : 6;
+        if (!dref) {
+            for (size_t i = 0; i < 6; ++i) {
+                if (!put_arg(kArrBlock + static_cast<int>(i),
+                             static_cast<size_t>(i + 1)))
+                    return false;
+            }
+            if (!put_desc(kArrBlock + 6, 0)) return false;
+            b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, kArrRd, kArrBlock,
+                                   kArrBlock + 6, aisa::TYP_F32));
+            const int out = alloc_regs(1);
+            if (out < 0) return false;
+            b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+            if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) {
+                free_regs(out, 1);
+                return false;
+            }
+            vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+            return true;
+        }
+        const int nreg = 7;
         const int uv = alloc_regs(nreg);
         if (uv < 0) return false;
         for (int i = 0; i < nreg; ++i) {
@@ -3176,28 +3169,9 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         }
         b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, rd, uv, desc_reg,
                                aisa::TYP_F32));
-        if (dref) {
-            // The scalar compare result is rd; rd+1..rd+3 are dead.
-            free_regs(rd + 1, 3);
-            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
-        } else {
-            const int out = alloc_regs(1);
-            if (out < 0) {
-                free_regs(rd, 4);
-                free_regs(desc_reg, 1);
-                free_regs(uv, nreg);
-                return false;
-            }
-            b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
-            if (!emit_tex_alias_swap(out, rd, comp, args[0])) {
-                free_regs(rd, 4);
-                free_regs(desc_reg, 1);
-                free_regs(uv, nreg);
-                return false;
-            }
-            free_regs(rd, 4);
-            vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
-        }
+        // The scalar compare result is rd; rd+1..rd+3 are dead.
+        free_regs(rd + 1, 3);
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         free_regs(desc_reg, 1);
         free_regs(uv, nreg);
         return true;

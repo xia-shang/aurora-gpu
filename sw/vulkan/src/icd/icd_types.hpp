@@ -987,7 +987,7 @@ struct GraphicsPipelineState {
     // VK_EXT_provoking_vertex (and core default): true selects LAST_VERTEX,
     // false FIRST_VERTEX.  Each primitive's topology chooses its own
     // first/last vertex corner.
-    bool provoking_last = true;
+    bool provoking_last = false;
     // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
     float line_width = 1.0f;
     uint32_t line_width_fixed = 65536u;

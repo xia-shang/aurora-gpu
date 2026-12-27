@@ -154,6 +154,7 @@ bool capability_supported(uint32_t cap) {
         case 49:  // StorageImageExtendedFormats
         case 50:  // ImageQuery
         case 51:  // DerivativeControl
+        case 52:  // InterpolationFunction
         case 55:  // StorageImageReadWithoutFormat
         case 56:  // StorageImageWriteWithoutFormat
         case 57:  // MultiViewport
@@ -336,8 +337,9 @@ bool SpirvEnvironment::add_extension(const std::string& extension,
         return fail("empty OpExtension name");
     if (!extension_supported(extension))
         return fail("unsupported SPIR-V extension '" + extension + "'");
-    if (extensions_.count(extension))
-        return fail("duplicate OpExtension '" + extension + "'");
+    // Re-declaring an already supported extension is harmless (glslang emits
+    // one OpExtension per storage-buffer declaration in some versions, and
+    // SPIR-V places no uniqueness requirement on OpExtension declarations).
     extensions_.insert(extension);
     return true;
 }

@@ -7,6 +7,578 @@ namespace aurora {
 namespace llvm_backend {
 namespace spirv_detail {
 
+    void Frontend::append_flat_scalar_types(uint32_t type_id,
+                                        std::vector<uint32_t>* out) const {
+        if (!out || !type_of(type_id)) return;
+        if (out->size() > 4096) return;
+        const Type* t = type_of(type_id);
+        switch (t->kind) {
+            case Type::Vector:
+                for (uint32_t c = 0; c < t->count && out->size() <= 4096; ++c)
+                    out->push_back(t->elem);
+                break;
+            case Type::Matrix: {
+                const Type* col = type_of(t->elem);
+                if (!col || col->kind != Type::Vector) break;
+                for (uint32_t c = 0; c < t->count && out->size() <= 4096; ++c)
+                    for (uint32_t r = 0;
+                         r < col->count && out->size() <= 4096; ++r)
+                        out->push_back(col->elem);
+                break;
+            }
+            case Type::Array:
+                for (uint32_t i = 0; i < t->count && out->size() <= 4096; ++i)
+                    append_flat_scalar_types(t->elem, out);
+                break;
+            case Type::Struct:
+                for (uint32_t m : t->members)
+                    if (out->size() <= 4096)
+                        append_flat_scalar_types(m, out);
+                break;
+            default:
+                out->push_back(type_id);
+                break;
+        }
+    }
+
+    bool Frontend::validate_emitted_comps(uint32_t type_id,
+                                          const std::vector<Emitted>& comps,
+                                          std::string* error) const {
+        std::vector<uint32_t> flat;
+        append_flat_scalar_types(type_id, &flat);
+        if (flat.empty())
+            return fail(error,
+                        "aggregate type " + std::to_string(type_id) +
+                            " has no scalar components");
+        if (comps.size() != flat.size())
+            return fail(error,
+                        "aggregate value has " + std::to_string(comps.size()) +
+                            " scalar components but type " +
+                            std::to_string(type_id) + " requires " +
+                            std::to_string(flat.size()));
+        for (size_t k = 0; k < comps.size(); ++k) {
+            const Emitted& c = comps[k];
+            if (!c.comps.empty() || c.matrix || c.array_value ||
+                c.struct_value || c.tuple || c.coop || c.sampled_image ||
+                c.storage_image || c.texel_buffer)
+                return fail(error,
+                            "aggregate scalar component " +
+                                std::to_string(k) +
+                                " is not a scalar value");
+            const Type* st = type_of(flat[k]);
+            const std::string sty = st ? promoted_ty(*st) : "";
+            if (sty.empty() || sty == "ptr")
+                return fail(error,
+                            "aggregate scalar component type is not "
+                            "supported");
+            if (c.ty != sty)
+                return fail(error,
+                            "aggregate scalar component " +
+                                std::to_string(k) + " has type " + c.ty +
+                                ", expected " + sty);
+        }
+        return true;
+    }
+
+    bool Frontend::build_aggregate_emitted(uint32_t type_id,
+                                           const std::vector<Emitted>& comps,
+                                           Emitted* out,
+                                           std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "aggregate has an unknown type");
+        if (!validate_emitted_comps(type_id, comps, error)) return false;
+        if (t->kind == Type::Bool || t->kind == Type::Int ||
+            t->kind == Type::Float) {
+            if (comps.size() != 1)
+                return fail(error, "scalar value has multiple components");
+            *out = comps[0];
+            return true;
+        }
+        Emitted e;
+        e.comps = comps;
+        e.uniform = true;
+        for (const Emitted& c : comps) e.uniform = e.uniform && c.uniform;
+        if (t->kind == Type::Vector) {
+            const Type* et = type_of(t->elem);
+            e.ty = et ? promoted_ty(*et) : "";
+        } else if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            const Type* st = col ? type_of(col->elem) : nullptr;
+            e.matrix = true;
+            e.rows = col && col->kind == Type::Vector ? col->count : 0;
+            e.ty = st ? promoted_ty(*st) : "";
+        } else if (t->kind == Type::Array) {
+            e.array_value = true;
+            e.array_count = t->count;
+            e.aggregate_type = type_id;
+            e.ty = comps.empty() ? "" : comps[0].ty;
+        } else if (t->kind == Type::Struct) {
+            e.struct_value = true;
+            e.aggregate_type = type_id;
+            e.ty = comps.empty() ? "" : comps[0].ty;
+        } else {
+            return fail(error, "aggregate type is not assignable");
+        }
+        *out = e;
+        return true;
+    }
+
+    void Frontend::flatten_emitted_comps(const Emitted& v,
+                                         std::vector<Emitted>* out) const {
+        if (!out) return;
+        if (v.is_vector() || v.is_matrix() || v.is_array() ||
+            v.is_struct()) {
+            for (const Emitted& c : v.comps) out->push_back(c);
+            return;
+        }
+        out->push_back(v);
+    }
+
+    bool Frontend::flatten_emitted_for_type(const Emitted& v,
+                                            uint32_t type_id,
+                                            std::vector<Emitted>* out,
+                                            std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "value type is unknown");
+        out->clear();
+        if (t->kind == Type::Vector) {
+            if (!v.is_vector())
+                return fail(error, "value is not a vector of the expected type");
+            flatten_emitted_comps(v, out);
+        } else if (t->kind == Type::Matrix) {
+            if (!v.is_matrix())
+                return fail(error, "value is not a matrix of the expected type");
+            flatten_emitted_comps(v, out);
+        } else if (t->kind == Type::Array) {
+            if (!v.is_array())
+                return fail(error, "value is not an array of the expected type");
+            flatten_emitted_comps(v, out);
+        } else if (t->kind == Type::Struct) {
+            if (!v.is_struct())
+                return fail(error,
+                            "value is not a struct of the expected type");
+            flatten_emitted_comps(v, out);
+        } else if (v.is_vector() || v.is_matrix() || v.is_array() ||
+                   v.is_struct() || v.tuple) {
+            return fail(error, "aggregate value used where a scalar is "
+                               "required");
+        } else {
+            out->push_back(v);
+        }
+        return validate_emitted_comps(type_id, *out, error);
+    }
+
+    uint32_t Frontend::location_span(uint32_t type_id) const {
+        const Type* t = type_of(type_id);
+        if (!t) return 0;
+        switch (t->kind) {
+            case Type::Array: {
+                if (t->count == 0 || t->count > 64) return 0;
+                const uint32_t s = location_span(t->elem);
+                if (s == 0 || s > 64 / t->count) return 0;
+                return t->count * s;
+            }
+            case Type::Matrix:
+                return t->count;
+            case Type::Struct: {
+                uint32_t total = 0;
+                for (uint32_t m : t->members) {
+                    const uint32_t s = location_span(m);
+                    if (s == 0 || total > 64 - s) return 0;
+                    total += s;
+                }
+                return total;
+            }
+            case Type::Vector:
+            case Type::Bool:
+            case Type::Int:
+            case Type::Float:
+                return 1;
+            default:
+                return 0;
+        }
+    }
+
+    Ptr Frontend::descend_aggregate_array(const Ptr& p,
+                                          uint32_t array_type_id,
+                                          uint32_t index,
+                                          std::string* error) const {
+        (void)error;
+        Ptr q = p;
+        const Type* at = type_of(array_type_id);
+        if (!at) return q;
+        const Type* et = type_of(at->elem);
+        if (!q.scalars.empty()) {
+            const uint32_t elem_scalars = et ? value_scalars(et) : 0;
+            q.scalar_element += index * elem_scalars;
+        } else if (q.space == Ptr::Space::StageIn ||
+                   q.space == Ptr::Space::StageOut) {
+            q.const_offset += static_cast<int64_t>(index) * 16;
+            if (q.location >= 0)
+                q.location += static_cast<int32_t>(index);
+        } else {
+            const uint32_t stride = array_stride(array_type_id);
+            q.const_offset += static_cast<int64_t>(index) *
+                              static_cast<int64_t>(stride);
+            if (stride != 0 && (stride % 16) != 0) q.aligned16 = false;
+        }
+        q.cur_type = at->elem;
+        if (et && et->kind == Type::Matrix) {
+            if (!q.pending_matrix_layout) {
+                q.matrix_stride =
+                    (q.space == Ptr::Space::StageIn ||
+                     q.space == Ptr::Space::StageOut)
+                        ? 16u
+                        : matrix_stride(at->elem);
+                q.matrix_row_major = false;
+            }
+        } else if (!et || (et->kind != Type::Array &&
+                           et->kind != Type::RuntimeArray)) {
+            q.matrix_stride = 0;
+            q.matrix_row_major = false;
+            q.pending_matrix_layout = false;
+        }
+        return q;
+    }
+
+    bool Frontend::descend_aggregate_member(const Ptr& p,
+                                            uint32_t struct_type_id,
+                                            uint32_t member, Ptr* out,
+                                            std::string* error) const {
+        const Type* st = type_of(struct_type_id);
+        if (!st || st->kind != Type::Struct)
+            return fail(error, "aggregate member parent is not a struct");
+        if (member >= st->members.size())
+            return fail(error, "aggregate struct member out of range");
+        const uint32_t member_type = st->members[member];
+        Ptr q = p;
+        if (!q.scalars.empty()) {
+            uint32_t flat = 0;
+            for (uint32_t m = 0; m < member; ++m) {
+                const Type* mt = type_of(st->members[m]);
+                flat += mt ? value_scalars(mt) : 0;
+            }
+            q.scalar_element += flat;
+        } else if (q.space == Ptr::Space::StageIn ||
+                   q.space == Ptr::Space::StageOut) {
+            auto sdit = decorations_.find(struct_type_id);
+            if (sdit != decorations_.end() &&
+                !sdit->second.member_locations.empty()) {
+                auto mlit = sdit->second.member_locations.find(member);
+                if (mlit == sdit->second.member_locations.end())
+                    return fail(error,
+                                "interface block member " +
+                                    std::to_string(member) +
+                                    " has no Location decoration");
+                const int64_t base_loc = q.location >= 0 ? q.location : 0;
+                q.const_offset +=
+                    16 * (static_cast<int64_t>(mlit->second) - base_loc);
+                q.location = static_cast<int32_t>(mlit->second);
+            } else {
+                uint32_t span_before = 0;
+                for (uint32_t m = 0; m < member; ++m)
+                    span_before += location_span(st->members[m]);
+                q.const_offset += static_cast<int64_t>(span_before) * 16;
+                if (q.location >= 0)
+                    q.location += static_cast<int32_t>(span_before);
+            }
+        } else {
+            uint32_t off = 0;
+            auto dit = decorations_.find(struct_type_id);
+            if (dit != decorations_.end() &&
+                dit->second.member_offsets.count(member)) {
+                off = dit->second.member_offsets.at(member);
+            } else {
+                for (uint32_t m = 0; m < member; ++m) {
+                    const uint32_t sz = size_bytes(st->members[m]);
+                    const uint32_t align = sz >= 16 || sz == 0 ? 16 : sz;
+                    off += sz;
+                    off = (off + align - 1) & ~(align - 1);
+                }
+            }
+            q.const_offset += static_cast<int64_t>(off);
+        }
+        q.cur_type = member_type;
+        q.matrix_stride = 0;
+        q.matrix_row_major = false;
+        q.pending_matrix_layout = false;
+        const uint32_t mid = matrix_leaf_type(member_type);
+        if (mid != 0) {
+            if (q.space == Ptr::Space::StageIn ||
+                q.space == Ptr::Space::StageOut) {
+                q.matrix_stride = 16;
+                q.matrix_row_major = false;
+                q.pending_matrix_layout = true;
+            } else {
+                auto dit = decorations_.find(struct_type_id);
+                const bool configured =
+                    dit != decorations_.end() &&
+                    (dit->second.member_matrix_strides.count(member) ||
+                     dit->second.member_row_major.count(member));
+                if (configured) {
+                    if (dit->second.member_matrix_strides.count(member))
+                        q.matrix_stride =
+                            dit->second.member_matrix_strides.at(member);
+                    else
+                        q.matrix_stride = matrix_stride(mid);
+                    q.matrix_row_major =
+                        dit->second.member_row_major.count(member) != 0;
+                    q.pending_matrix_layout = true;
+                } else {
+                    q.matrix_stride = matrix_stride(mid);
+                }
+            }
+        }
+        *out = q;
+        return true;
+    }
+
+    bool Frontend::load_ptr_value(const Ptr& p, uint32_t type_id,
+                                  Emitted* out, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "load value has an unknown type");
+        if (p.dynamic_scalar || !p.dyn_index.empty())
+            return fail(error,
+                        "dynamic aggregate pointer load is not supported");
+        if ((t->kind == Type::Array || t->kind == Type::Struct) &&
+            !p.scalars.empty()) {
+            std::vector<uint32_t> flat;
+            append_flat_scalar_types(type_id, &flat);
+            if (flat.empty())
+                return fail(error, "aggregate type has no scalar leaves");
+            std::vector<Emitted> comps;
+            comps.reserve(flat.size());
+            for (size_t k = 0; k < flat.size(); ++k) {
+                Emitted ce;
+                if (!load_slot(p, p.scalar_element +
+                                      static_cast<uint32_t>(k),
+                               flat[k], &ce, error))
+                    return false;
+                comps.push_back(ce);
+            }
+            return build_aggregate_emitted(type_id, comps, out, error);
+        }
+        if (t->kind == Type::Array) {
+            std::vector<Emitted> comps;
+            for (uint32_t i = 0; i < t->count; ++i) {
+                const Ptr q =
+                    descend_aggregate_array(p, type_id, i, error);
+                Emitted e;
+                if (!load_ptr_value(q, t->elem, &e, error)) return false;
+                flatten_emitted_comps(e, &comps);
+            }
+            return build_aggregate_emitted(type_id, comps, out, error);
+        }
+        if (t->kind == Type::Struct) {
+            std::vector<Emitted> comps;
+            for (size_t m = 0; m < t->members.size(); ++m) {
+                Ptr q;
+                if (!descend_aggregate_member(
+                        p, type_id, static_cast<uint32_t>(m), &q, error))
+                    return false;
+                Emitted e;
+                if (!load_ptr_value(q, t->members[m], &e, error))
+                    return false;
+                flatten_emitted_comps(e, &comps);
+            }
+            return build_aggregate_emitted(type_id, comps, out, error);
+        }
+        if (t->kind == Type::Matrix) {
+            Ptr q = p;
+            if (q.matrix_stride == 0 && q.space != Ptr::Space::StageIn &&
+                q.space != Ptr::Space::StageOut)
+                q.matrix_stride = matrix_stride(type_id);
+            return load_matrix(q, type_id, out, error);
+        }
+        if (t->kind == Type::Vector) {
+            std::vector<Emitted> comps;
+            if (!p.scalars.empty()) {
+                for (uint32_t c = 0; c < t->count; ++c) {
+                    Emitted ce;
+                    if (!load_slot(p, p.scalar_element + c, t->elem, &ce,
+                                   error))
+                        return false;
+                    comps.push_back(ce);
+                }
+            } else {
+                const uint32_t comp_stride =
+                    (p.matrix_row_major && p.matrix_stride != 0)
+                        ? p.matrix_stride
+                        : size_bytes(t->elem);
+                for (uint32_t c = 0; c < t->count; ++c) {
+                    Ptr q = p;
+                    q.const_offset +=
+                        static_cast<int64_t>(c) * comp_stride;
+                    Emitted ce;
+                    if (!load_scalar(q, t->elem, &ce, error)) return false;
+                    comps.push_back(ce);
+                }
+            }
+            return build_aggregate_emitted(type_id, comps, out, error);
+        }
+        if (t->kind == Type::Bool || t->kind == Type::Int ||
+            t->kind == Type::Float) {
+            if (p.space == Ptr::Space::Push && p.scalars.empty())
+                return load_push_scalar(type_id, p.const_offset, out, error);
+            if (p.space == Ptr::Space::InlineUniform && p.scalars.empty())
+                return load_inline_scalar(type_id, p, p.const_offset, out,
+                                          error);
+            if (!p.scalars.empty())
+                return load_slot(p, p.scalar_element, type_id, out, error);
+            return load_scalar(p, type_id, out, error);
+        }
+        return fail(error,
+                    "aggregate load of this type is not supported");
+    }
+
+    bool Frontend::store_ptr_value(const Ptr& p, uint32_t type_id,
+                                   const Emitted& v, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "store value has an unknown type");
+        std::vector<Emitted> flat;
+        if (!flatten_emitted_for_type(v, type_id, &flat, error))
+            return false;
+        if (p.space == Ptr::Space::Storage ||
+            p.space == Ptr::Space::Physical)
+            has_storage_side_effects_ = true;
+        if (p.space == Ptr::Space::Push ||
+            p.space == Ptr::Space::InputBuiltin ||
+            p.space == Ptr::Space::InlineUniform)
+            return fail(error, "store to a read-only storage class");
+        if (p.space == Ptr::Space::Storage &&
+            p.storage == StorageUniform)
+            return fail(error,
+                        "store to a uniform block is not allowed (uniform "
+                        "blocks are read-only; use a storage buffer)");
+        if (p.space == Ptr::Space::Function && p.helper_aggregate &&
+            p.scalars.empty())
+            return fail(error,
+                        "writes to vector/matrix helper parameters are not "
+                        "supported (the caller's aggregate is passed as a "
+                        "read-in copy; use out scalars or a buffer pointer)");
+        if (!p.scalars.empty()) {
+            if (p.dynamic_scalar || !p.dyn_index.empty())
+                return fail(error,
+                            "dynamic scalarized aggregate store is not "
+                            "supported by this path");
+            std::vector<uint32_t> stypes;
+            append_flat_scalar_types(type_id, &stypes);
+            if (stypes.size() != flat.size())
+                return fail(error, "aggregate store slot count mismatch");
+            for (size_t k = 0; k < flat.size(); ++k)
+                if (!store_slot(p, p.scalar_element +
+                                       static_cast<uint32_t>(k),
+                                stypes[k], flat[k], error))
+                    return false;
+            return true;
+        }
+        if (t->kind == Type::Bool || t->kind == Type::Int ||
+            t->kind == Type::Float)
+            return store_scalar(p, type_id, flat[0], error);
+        if (t->kind == Type::Vector) {
+            const uint32_t comp_stride =
+                (p.matrix_row_major && p.matrix_stride != 0)
+                    ? p.matrix_stride
+                    : size_bytes(t->elem);
+            if (comp_stride == 0)
+                return fail(error,
+                            "vector element type has unknown size");
+            for (uint32_t c = 0; c < t->count; ++c) {
+                Ptr q = p;
+                q.const_offset += static_cast<int64_t>(c) * comp_stride;
+                q.cur_type = t->elem;
+                if (!store_scalar(q, t->elem, flat[c], error)) return false;
+            }
+            return true;
+        }
+        if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "matrix has a bad column type");
+            const uint32_t rows = col->count;
+            const uint32_t cols = t->count;
+            const uint32_t scalar_id = col->elem;
+            const uint32_t elem_size = size_bytes(scalar_id);
+            const uint32_t stride =
+                p.matrix_stride
+                    ? p.matrix_stride
+                    : ((p.space == Ptr::Space::StageIn ||
+                        p.space == Ptr::Space::StageOut)
+                           ? 16u
+                           : matrix_stride(type_id));
+            if (stride == 0 || elem_size == 0)
+                return fail(error, "matrix layout stride is unknown");
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    const int64_t off =
+                        p.matrix_row_major
+                            ? static_cast<int64_t>(r) * stride +
+                                  static_cast<int64_t>(c) * elem_size
+                            : static_cast<int64_t>(c) * stride +
+                                  static_cast<int64_t>(r) * elem_size;
+                    Ptr q = p;
+                    q.const_offset += off;
+                    q.cur_type = scalar_id;
+                    if (!store_scalar(q, scalar_id, flat[c * rows + r],
+                                      error))
+                        return false;
+                }
+            }
+            return true;
+        }
+        if (t->kind == Type::Array) {
+            const Type* et = type_of(t->elem);
+            const uint32_t part = et ? value_scalars(et) : 0;
+            if (part == 0 || flat.size() != static_cast<size_t>(t->count) *
+                                               part)
+                return fail(error,
+                            "array store scalar count does not match type");
+            for (uint32_t i = 0; i < t->count; ++i) {
+                const Ptr q =
+                    descend_aggregate_array(p, type_id, i, error);
+                std::vector<Emitted> slice(
+                    flat.begin() + static_cast<size_t>(i) * part,
+                    flat.begin() + static_cast<size_t>(i + 1) * part);
+                Emitted sub;
+                if (!build_aggregate_emitted(t->elem, slice, &sub, error))
+                    return false;
+                if (!store_ptr_value(q, t->elem, sub, error)) return false;
+            }
+            return true;
+        }
+        if (t->kind == Type::Struct) {
+            uint32_t offset = 0;
+            for (size_t m = 0; m < t->members.size(); ++m) {
+                const Type* mt = type_of(t->members[m]);
+                const uint32_t count = mt ? value_scalars(mt) : 0;
+                if (count == 0 ||
+                    offset + count > flat.size())
+                    return fail(error,
+                                "struct store scalar count does not match "
+                                "type");
+                Ptr q;
+                if (!descend_aggregate_member(
+                        p, type_id, static_cast<uint32_t>(m), &q, error))
+                    return false;
+                std::vector<Emitted> slice(flat.begin() + offset,
+                                           flat.begin() + offset + count);
+                Emitted sub;
+                if (!build_aggregate_emitted(t->members[m], slice, &sub,
+                                             error))
+                    return false;
+                if (!store_ptr_value(q, t->members[m], sub, error))
+                    return false;
+                offset += count;
+            }
+            if (offset != flat.size())
+                return fail(error,
+                            "struct store scalar count does not match type");
+            return true;
+        }
+        return fail(error,
+                    "aggregate store of this type is not supported");
+    }
+
     bool Frontend::load_typed_value(const Ptr& p, uint32_t type_id,
                                     Emitted* out, std::string* error) {
         const Type* t = type_of(type_id);
@@ -908,6 +1480,44 @@ namespace spirv_detail {
                 values_[result_id] = e;
                 return true;
             }
+            if (p.builtin == BuiltInPointCoord) {
+                auto point_component = [&](uint32_t c, Emitted* out) -> bool {
+                    if (c > 1)
+                        return fail(error,
+                                    "PointCoord component out of range");
+                    if (point_coord_offset_ == 0)
+                        return fail(error,
+                                    "PointCoord staging block is missing");
+                    const std::string sp = tmp_expr(
+                        "call ptr @aurora.stage_in(i32 " +
+                        std::to_string(point_coord_offset_ + 4 * c) + ")");
+                    out->ty = "float";
+                    out->uniform = false;
+                    out->text = tmp_expr("load float, ptr " + sp +
+                                         ", align 4");
+                    return true;
+                };
+                if (rt->kind == Type::Vector) {
+                    if (rt->count != 2)
+                        return fail(error,
+                                    "PointCoord must be a two-component "
+                                    "vector");
+                    Emitted v;
+                    v.ty = "float";
+                    v.uniform = false;
+                    for (uint32_t c = 0; c < rt->count; ++c) {
+                        Emitted ce;
+                        if (!point_component(c, &ce)) return false;
+                        v.comps.push_back(ce);
+                    }
+                    values_[result_id] = v;
+                    return true;
+                }
+                Emitted e;
+                if (!point_component(p.component, &e)) return false;
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInFrontFacing) {
                 if (rt->kind != Type::Bool)
                     return fail(error,
@@ -1001,9 +1611,9 @@ namespace spirv_detail {
             values_[result_id] = e;
             return true;
         }
-        if (rt->kind == Type::Struct) {
+        if (rt->kind == Type::Array || rt->kind == Type::Struct) {
             Emitted e;
-            if (!load_typed_value(p, result_type, &e, error)) return false;
+            if (!load_ptr_value(p, result_type, &e, error)) return false;
             values_[result_id] = e;
             return true;
         }
@@ -1549,37 +2159,7 @@ namespace spirv_detail {
                          whole_st->kind == Type::Struct)) {
             Emitted v;
             if (!operand(value_id, &v, error)) return false;
-            std::vector<Emitted> vals;
-            if (!flatten_emitted_scalars(v, &vals, error)) return false;
-            std::vector<uint32_t> leaf_ids;
-            if (!leaf_scalar_types(p.cur_type, &leaf_ids, error))
-                return false;
-            if (vals.size() != leaf_ids.size())
-                return fail(error,
-                            "whole-aggregate store initializer size "
-                            "mismatch");
-            if (!p.scalars.empty()) {
-                if (p.dyn_index.size() != 0 ||
-                    p.scalar_element + leaf_ids.size() > p.scalars.size())
-                    return fail(error,
-                                "whole-aggregate slot store range is out of "
-                                "bounds");
-                for (size_t k = 0; k < leaf_ids.size(); ++k) {
-                    if (!store_slot(p, p.scalar_element + k, leaf_ids[k],
-                                    vals[k], error))
-                        return false;
-                }
-                return true;
-            }
-            size_t pos = 0;
-            if (!store_aggregate_flat(p, p.cur_type, vals, &pos,
-                                      p.matrix_stride, p.matrix_row_major,
-                                      error))
-                return false;
-            if (pos != vals.size())
-                return fail(error,
-                            "whole-aggregate store component count mismatch");
-            return true;
+            return store_ptr_value(p, p.cur_type, v, error);
         }
         {
             const Type* pst = type_of(p.cur_type);
@@ -1660,12 +2240,16 @@ namespace spirv_detail {
                 return fail(error, "matrix store shape mismatch");
             const Type* ct = type_of(vt->elem);
             if (!ct) return fail(error, "matrix store has a bad column type");
+            const bool stage_io = p.space == Ptr::Space::StageIn ||
+                                  p.space == Ptr::Space::StageOut;
             const uint32_t stride =
-                p.matrix_stride ? p.matrix_stride : matrix_stride(p.cur_type);
+                stage_io ? 16u
+                         : (p.matrix_stride ? p.matrix_stride
+                                            : matrix_stride(p.cur_type));
             if (stride == 0)
                 return fail(error, "matrix column stride is unknown");
             const uint32_t elem_size = size_bytes(ct->elem);
-            const bool row_major = p.matrix_row_major;
+            const bool row_major = stage_io ? false : p.matrix_row_major;
             for (uint32_t c = 0; c < cols; ++c) {
                 for (uint32_t r = 0; r < rows; ++r) {
                     const int64_t off =

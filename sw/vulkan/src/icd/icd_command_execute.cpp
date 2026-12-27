@@ -162,8 +162,12 @@ bool sync2_access_supported_by_stage(VkAccessFlags2 access,
         return false;
     if ((access & VK_ACCESS_2_TRANSFER_WRITE_BIT) && !any(transfer_write))
         return false;
+    // ACCESS_2_HOST_READ/WRITE is synchronized by either the explicit HOST
+    // stage or the ALL_COMMANDS shorthand (which includes every command and
+    // host-synchronization scope in the legacy barrier contract).
     if ((access & (VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT)) &&
-        !any(VK_PIPELINE_STAGE_2_HOST_BIT))
+        !any(VK_PIPELINE_STAGE_2_HOST_BIT |
+             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT))
         return false;
     if ((access & VK_ACCESS_2_CONDITIONAL_RENDERING_READ_BIT_EXT) &&
         !any(VK_PIPELINE_STAGE_2_CONDITIONAL_RENDERING_BIT_EXT |

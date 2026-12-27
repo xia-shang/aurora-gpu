@@ -1,0 +1,21 @@
+; Fragment input from the vertex output initializer at location 2.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %fragColor %inData
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %fragColor Location 0
+OpDecorate %inData Location 2
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v4 = OpTypeVector %f32 4
+%ptr_out_v4 = OpTypePointer Output %v4
+%fragColor = OpVariable %ptr_out_v4 Output
+%ptr_in_v4 = OpTypePointer Input %v4
+%inData = OpVariable %ptr_in_v4 Input
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%data = OpLoad %v4 %inData
+OpStore %fragColor %data
+OpReturn
+OpFunctionEnd

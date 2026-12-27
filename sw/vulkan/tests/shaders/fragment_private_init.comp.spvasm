@@ -1,0 +1,35 @@
+; Compute shader checking a Private scalar initializer plus OpCopyMemory
+; between Function variables.  The result word must be 1.
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %out
+OpExecutionMode %main LocalSize 1 1 1
+OpDecorate %buf Block
+OpMemberDecorate %buf 0 Offset 0
+OpDecorate %out DescriptorSet 0
+OpDecorate %out Binding 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+%int = OpTypeInt 32 1
+%zero = OpConstant %int 0
+%one = OpConstant %uint 1
+%buf = OpTypeStruct %uint
+%ptr_buf = OpTypePointer StorageBuffer %buf
+%ptr_u = OpTypePointer StorageBuffer %uint
+%priv_ptr = OpTypePointer Private %uint
+%priv = OpVariable %priv_ptr Private %one
+%func_ptr = OpTypePointer Function %uint
+%out = OpVariable %ptr_buf StorageBuffer
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpVariable %func_ptr Function
+%b = OpVariable %func_ptr Function
+%v = OpLoad %uint %priv
+OpStore %a %v
+OpCopyMemory %b %a
+%v2 = OpLoad %uint %b
+%p = OpAccessChain %ptr_u %out %zero
+OpStore %p %v2
+OpReturn
+OpFunctionEnd

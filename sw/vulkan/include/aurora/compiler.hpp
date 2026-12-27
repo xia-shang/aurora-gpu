@@ -257,6 +257,14 @@ struct CompileOptions {
     // when non-empty it must match the module entry point name or compilation
     // fails loudly.
     std::string entry_point_name;
+    // Fragment pipeline sample count (1, 4 or 8) for InterpolateAtSample.
+    // The ICD sets this from VkPipelineMultisampleStateCreateInfo at pipeline
+    // creation; standalone compilation defaults to 1x (only sample 0).
+    uint32_t fragment_samples = 1;
+    // Selected SPIR-V execution model (0 Vertex, 4 Fragment, 5 GLCompute) for
+    // modules declaring more than one OpEntryPoint.  -1 leaves selection to
+    // entry_point_name or the sole entry point.
+    int32_t execution_model = -1;
 };
 
 // Scalar type of a location-decorated graphics varying.  Vulkan 1.1
@@ -383,6 +391,13 @@ struct GraphicsInfo {
     bool has_sample_mask = false;
     uint32_t sample_mask_offset = 0;
     bool has_position = false;
+    // Fragment shader reads BuiltIn PointCoord (gl_PointCoord): the fragment
+    // input record ends with a 16-byte block at `point_coord_offset`:
+    // +0 f32 u, +4 f32 v, +8..+15 zero padding.  The host/RTL rasterizer
+    // computes the point-sprite coordinate for point primitives; non-point
+    // primitives leave the block zeroed (the Vulkan value is undefined).
+    bool has_point_coord = false;
+    uint32_t point_coord_offset = 0;
     // Vertex shader writes gl_PointSize (BuiltIn PointSize).  The float
     // point size lives in its own 16-byte slot at point_size_offset; vertex
     // varyings start after it at 32 + 16*location (otherwise they start at
