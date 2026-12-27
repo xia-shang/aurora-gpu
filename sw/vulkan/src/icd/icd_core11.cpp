@@ -89,27 +89,13 @@ bool validate_bind_device_group_pnext(const void* pNext, bool image,
                            "group";
                 return false;
             }
-            if (dg->splitInstanceBindRegionCount > 1) {
+            if (dg->splitInstanceBindRegionCount != 0) {
                 if (err)
-                    *err = "split-instance bind regions beyond the single "
-                           "region of the single-device group are not "
-                           "supported";
+                    *err = "split-instance bind regions require "
+                           "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT, "
+                           "which is not available for the single-physical-"
+                           "device group";
                 return false;
-            }
-            if (dg->splitInstanceBindRegionCount == 1) {
-                if (dg->deviceIndexCount != 0) {
-                    if (err)
-                        *err = "deviceIndexCount and "
-                               "splitInstanceBindRegionCount must not both "
-                               "be non-zero";
-                    return false;
-                }
-                if (!dg->pSplitInstanceBindRegions) {
-                    if (err)
-                        *err = "null pSplitInstanceBindRegions with "
-                               "splitInstanceBindRegionCount 1";
-                    return false;
-                }
             }
             continue;
         }
@@ -327,8 +313,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::set<VkImage_T*> seen;
-    std::vector<const VkBindImageMemoryDeviceGroupInfo*> group_infos(
-        bindInfoCount, nullptr);
     for (uint32_t i = 0; i < bindInfoCount; ++i) {
         const VkBindImageMemoryInfo& bi = pBindInfos[i];
         if (bi.sType != VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO) {
@@ -378,11 +362,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
                           "requires Vulkan 1.1 or VK_KHR_device_group");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            if (gi->splitInstanceBindRegionCount > 1) {
+            if (gi->splitInstanceBindRegionCount != 0) {
                 ICD_ERROR("vkBindImageMemory2: bind info %u split instance "
-                          "bind region count %u is not supported by the "
-                          "single-device group (only 0 or 1 = N^2 allowed)",
-                          i, gi->splitInstanceBindRegionCount);
+                          "bind region count %u requires "
+                          "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT, "
+                          "which is not available for the single-physical-"
+                          "device group", i, gi->splitInstanceBindRegionCount);
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (gi->deviceIndexCount > 1) {
@@ -398,23 +383,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
                           "is null or outside the single-device group", i);
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (gi->splitInstanceBindRegionCount != 0 &&
-                gi->deviceIndexCount != 0) {
-                ICD_ERROR("vkBindImageMemory2: bind info %u "
-                          "VkBindImageMemoryDeviceGroupInfo has both "
-                          "deviceIndexCount (%u) and "
-                          "splitInstanceBindRegionCount (%u) non-zero", i,
-                          gi->deviceIndexCount,
-                          gi->splitInstanceBindRegionCount);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            if (gi->splitInstanceBindRegionCount == 1 &&
-                gi->pSplitInstanceBindRegions == nullptr) {
-                ICD_ERROR("vkBindImageMemory2: bind info %u null "
-                          "pSplitInstanceBindRegions with count 1", i);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            group_infos[i] = gi;
         }
         VkImage_T* img = reinterpret_cast<VkImage_T*>(bi.image);
         VkDeviceMemory_T* m =
@@ -424,30 +392,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory2(
             ICD_ERROR("vkBindImageMemory2: bind info %u has invalid handles",
                       i);
             return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        const VkBindImageMemoryDeviceGroupInfo* gi = group_infos[i];
-        if (gi && gi->splitInstanceBindRegionCount == 1) {
-            if ((img->info.flags &
-                 VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT) == 0) {
-                ICD_ERROR("vkBindImageMemory2: bind info %u supplies a split "
-                          "instance bind region for an image without "
-                          "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT",
-                          i);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            const VkRect2D& region = gi->pSplitInstanceBindRegions[0];
-            if (region.offset.x != 0 || region.offset.y != 0 ||
-                region.extent.width != img->info.extent.width ||
-                region.extent.height != img->info.extent.height) {
-                ICD_ERROR("vkBindImageMemory2: bind info %u split instance "
-                          "bind region {%d,%d %ux%u} must cover the full "
-                          "%ux%u image at offset 0 for the single-device "
-                          "group", i, region.offset.x, region.offset.y,
-                          region.extent.width, region.extent.height,
-                          img->info.extent.width,
-                          img->info.extent.height);
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
         }
         if (!seen.insert(img).second) {
             ICD_ERROR("vkBindImageMemory2: image appears more than once in "

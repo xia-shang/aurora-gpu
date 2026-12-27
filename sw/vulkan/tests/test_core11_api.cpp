@@ -955,10 +955,11 @@ bool test_device_group_contract(Ctx& c) {
         dg.pNext = nullptr;
     }
     // Core Vulkan 1.1 VK_IMAGE_CREATE_ALIAS_BIT is accepted for aliased
-    // image bindings (the flat UMA address space aliases naturally).
-    // VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is accepted for the
-    // bounded 2D optimal, single-mip, single-layer subset and reflected by the
-    // format-property query; invalid shapes reject loudly.
+    // image bindings (the flat UMA address space aliases naturally).  The
+    // sole supported logical device group has physicalDeviceCount == 1, so
+    // VUID-VkImageCreateInfo-physicalDeviceCount-01421 forbids the
+    // split-instance flag on create and the format-property query does not
+    // advertise it.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -985,44 +986,16 @@ bool test_device_group_contract(Ctx& c) {
                 g_phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                 VK_IMAGE_TILING_OPTIMAL,
                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ii.flags, &ifp),
-            VK_SUCCESS,
-            "SPLIT_INSTANCE_BIND_REGIONS format property query accepted");
-        EXPECT(ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1,
-               "split-region format query clamps mips/layers to 1");
-        EXPECT_RESULT(
-            vkGetPhysicalDeviceImageFormatProperties(
-                g_phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
-                VK_IMAGE_TILING_LINEAR,
-                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ii.flags, &ifp),
             VK_ERROR_FORMAT_NOT_SUPPORTED,
-            "split-region linear-tiling format query rejected");
-        img = VK_NULL_HANDLE;
-        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
-                      VK_SUCCESS,
-                      "SPLIT_INSTANCE_BIND_REGIONS_BIT 2D optimal image "
-                      "accepted for the single-device group");
-        if (img) vkDestroyImage(c.device, img, nullptr);
-
-        // VUID-VkImageCreateInfo-flags-02259 rejects linear/mip/layer shapes.
-        ii.tiling = VK_IMAGE_TILING_LINEAR;
+            "SPLIT_INSTANCE_BIND_REGIONS format property query not "
+            "advertised");
         img = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "split-region linear image rejected");
+                      "SPLIT_INSTANCE_BIND_REGIONS_BIT image rejected for "
+                      "single-device logical group (VUID-01421)");
         EXPECT(img == VK_NULL_HANDLE,
                "rejected split-region image leaves null");
-        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.mipLevels = 2;
-        img = VK_NULL_HANDLE;
-        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "split-region mipmapped image rejected");
-        ii.mipLevels = 1;
-        ii.arrayLayers = 2;
-        img = VK_NULL_HANDLE;
-        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "split-region layered image rejected");
     }
     std::printf("core11 device group contract/negative PASS\n");
     return true;
@@ -1436,79 +1409,30 @@ bool test_submit_and_bind_contract(Ctx& c) {
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "multi-device bind image index count rejected");
 
+        // Split-instance bind regions cannot be exercised validly on the
+        // single-physical-device group because VUID-01421 forbids the image
+        // create flag; any non-zero split region rejects loudly.
         VkRect2D region{{0, 0}, {4, 4}};
         ig.deviceIndexCount = 0;
         ig.splitInstanceBindRegionCount = 1;
         ig.pSplitInstanceBindRegions = &region;
         EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi2),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "split region on image without SPLIT_INSTANCE flag "
-                      "rejected");
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "split instance bind region rejected for the "
+                      "single-device group");
+        VkRect2D regions[2] = {region, region};
+        ig.splitInstanceBindRegionCount = 2;
+        ig.pSplitInstanceBindRegions = regions;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi2),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "multi-device split bind regions rejected for the "
+                      "single-device group");
         ig.splitInstanceBindRegionCount = 0;
         ig.pSplitInstanceBindRegions = nullptr;
         VkBindImageMemoryInfo dup[2] = {bi2, bi2};
         EXPECT_RESULT(vkBindImageMemory2(c.device, 2, dup),
                       VK_ERROR_INITIALIZATION_FAILED,
                       "duplicate image in bind image 2 rejected");
-
-        // Single-device-group split-instance bind region: N^2 == 1 region
-        // covering the whole image at offset 0.  Out-of-range counts, combined
-        // device indices, malformed/partial regions, and images without the
-        // SPLIT_INSTANCE flag reject loudly.
-        VkImageCreateInfo split_ii = ii;
-        split_ii.flags =
-            VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
-        VkImage img_split = VK_NULL_HANDLE;
-        VK_CHECK(vkCreateImage(c.device, &split_ii, nullptr, &img_split));
-        VkMemoryAllocateInfo split_ai = ai;
-        VkDeviceMemory mem_split = VK_NULL_HANDLE;
-        VK_CHECK(vkAllocateMemory(c.device, &split_ai, nullptr, &mem_split));
-        VkBindImageMemoryInfo bi_split{};
-        bi_split.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
-        bi_split.image = img_split;
-        bi_split.memory = mem_split;
-        bi_split.memoryOffset = 0;
-        bi_split.pNext = &ig;
-
-        ig.deviceIndexCount = 0;
-        ig.splitInstanceBindRegionCount = 1;
-        ig.pSplitInstanceBindRegions = nullptr;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "null split-region pointer rejected");
-
-        VkRect2D wrong_offset{{1, 0}, {4, 4}};
-        ig.pSplitInstanceBindRegions = &wrong_offset;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "non-zero split-region offset rejected");
-
-        VkRect2D wrong_extent{{0, 0}, {3, 4}};
-        ig.pSplitInstanceBindRegions = &wrong_extent;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "partial split-region extent rejected");
-
-        ig.pSplitInstanceBindRegions = &region;
-        ig.deviceIndexCount = 1;
-        ig.pDeviceIndices = &idx;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
-                      VK_ERROR_INITIALIZATION_FAILED,
-                      "deviceIndexCount and split region both set rejected");
-
-        VkRect2D regions[2] = {region, region};
-        ig.deviceIndexCount = 0;
-        ig.splitInstanceBindRegionCount = 2;
-        ig.pSplitInstanceBindRegions = regions;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "multi-device split region count rejected");
-
-        ig.splitInstanceBindRegionCount = 1;
-        ig.pSplitInstanceBindRegions = &region;
-        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split), VK_SUCCESS,
-                      "single split-instance bind region covering image "
-                      "accepted");
 
         // Before distribution: VkBindImageMemorySwapchainInfoKHR and
         // VkImageSwapchainCreateInfoKHR reject loudly without WSI.
@@ -1542,8 +1466,6 @@ bool test_submit_and_bind_contract(Ctx& c) {
                "rejected swapchain image leaves null");
 
         vkDestroyImage(c.device, img_unbound, nullptr);
-        vkDestroyImage(c.device, img_split, nullptr);
-        vkFreeMemory(c.device, mem_split, nullptr);
         ig.splitInstanceBindRegionCount = 0;
         ig.pSplitInstanceBindRegions = nullptr;
         ig.deviceIndexCount = 0;

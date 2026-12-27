@@ -285,8 +285,7 @@ static VkResult query_image_format_properties_impl(
         VK_IMAGE_CREATE_EXTENDED_USAGE_BIT |
         VK_IMAGE_CREATE_ALIAS_BIT |
         VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
-        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
-        VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT;
     const bool volume_query = type == VK_IMAGE_TYPE_3D;
     const bool one_d_query = type == VK_IMAGE_TYPE_1D;
     if (!is_supported_image_format(format) ||
@@ -307,16 +306,9 @@ static VkResult query_image_format_properties_impl(
         (flags & VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT) != 0;
     const bool query_block_texel =
         (flags & VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) != 0;
-    const bool query_split_regions =
-        (flags & VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT) != 0;
-    if (query_split_regions &&
-        (type != VK_IMAGE_TYPE_2D ||
-         tiling != VK_IMAGE_TILING_OPTIMAL)) {
-        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
-                 "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT requires a "
-                 "2D optimal-tiling image");
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
+    // VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is not advertised:
+    // this ICD only exposes a single-physical-device group, where
+    // VUID-VkImageCreateInfo-physicalDeviceCount-01421 forbids the flag.
     if (query_array_compatible && type != VK_IMAGE_TYPE_3D) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
                  "VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT requires a 3D "
@@ -519,10 +511,6 @@ static VkResult query_image_format_properties_impl(
     }
     out.maxArrayLayers =
         cube_flags ? 60u : (array_capable ? kMaxImageArrayLayers : 1u);
-    if (query_split_regions) {
-        out.maxMipLevels = 1;
-        out.maxArrayLayers = 1;
-    }
     const VkImageUsageFlags msaa_color_allowed =
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
         VK_IMAGE_USAGE_TRANSFER_SRC_BIT |

@@ -886,45 +886,25 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
         VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
         VK_IMAGE_CREATE_PROTECTED_BIT |
-        VK_IMAGE_CREATE_ALIAS_BIT |
-        VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+        VK_IMAGE_CREATE_ALIAS_BIT;
     if ((pCreateInfo->flags & ~allowed_create_flags) != 0) {
-        ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
-                  "supported (allowed: CUBE_COMPATIBLE, MUTABLE_FORMAT, "
-                  "EXTENDED_USAGE, 2D_ARRAY_COMPATIBLE, "
-                  "BLOCK_TEXEL_VIEW_COMPATIBLE, PROTECTED, ALIAS, "
-                  "SPLIT_INSTANCE_BIND_REGIONS)",
-                  static_cast<unsigned>(pCreateInfo->flags));
+        if ((pCreateInfo->flags &
+             VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT) != 0)
+            // Every logical device this ICD creates belongs to the sole
+            // single-physical-device group, so VUID-VkImageCreateInfo-
+            // physicalDeviceCount-01421 forbids the split-instance flag.
+            ICD_ERROR("vkCreateImage: "
+                      "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is "
+                      "forbidden when the logical device group has "
+                      "physicalDeviceCount 1 "
+                      "(VUID-VkImageCreateInfo-physicalDeviceCount-01421)");
+        else
+            ICD_ERROR("vkCreateImage: image create flags 0x%x are not "
+                      "supported (allowed: CUBE_COMPATIBLE, MUTABLE_FORMAT, "
+                      "EXTENDED_USAGE, 2D_ARRAY_COMPATIBLE, "
+                      "BLOCK_TEXEL_VIEW_COMPATIBLE, PROTECTED, ALIAS)",
+                      static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
-    }
-    const bool split_instance_regions =
-        (pCreateInfo->flags &
-         VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT) != 0;
-    if (split_instance_regions) {
-        if (!device_has_device_group(dev)) {
-            ICD_ERROR("vkCreateImage: "
-                      "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT "
-                      "requires Vulkan 1.1 or VK_KHR_device_group");
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        // VUID-VkImageCreateInfo-flags-02259: split-instance bind regions are
-        // bounded to non-linear single-mip single-layer 2D images.  The
-        // single-physical-device group accepts the single N^2=1 region that
-        // covers the whole image.
-        if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
-            pCreateInfo->mipLevels != 1 ||
-            pCreateInfo->arrayLayers != 1 ||
-            pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL) {
-            ICD_ERROR("vkCreateImage: "
-                      "VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT "
-                      "requires VK_IMAGE_TYPE_2D, mipLevels=1, arrayLayers=1 "
-                      "and VK_IMAGE_TILING_OPTIMAL (got type=%d, mips=%u, "
-                      "layers=%u, tiling=%d)",
-                      static_cast<int>(pCreateInfo->imageType),
-                      pCreateInfo->mipLevels, pCreateInfo->arrayLayers,
-                      static_cast<int>(pCreateInfo->tiling));
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
     }
     const bool extended_usage =
         (pCreateInfo->flags & VK_IMAGE_CREATE_EXTENDED_USAGE_BIT) != 0;
