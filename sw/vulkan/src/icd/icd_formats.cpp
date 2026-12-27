@@ -315,6 +315,26 @@ uint32_t compressed_block_bytes(VkFormat format) {
                : bc_block_bytes(format);
 }
 
+// Texel block extent of a format: compressed formats have their footprint
+// (e.g. 4x4x1 for BC, 5x4x1 for ASTC_5x4) and uncompressed formats are 1x1x1.
+void format_texel_block_extent(VkFormat format, uint32_t* bw, uint32_t* bh,
+                               uint32_t* bz) {
+    uint32_t w = 1, h = 1;
+    if (is_compressed_image_format(format))
+        compressed_block_dims(format, &w, &h);
+    if (bw) *bw = w;
+    if (bh) *bh = h;
+    if (bz) *bz = 1u;
+}
+
+// Texel block size in bytes (compressed block bytes or uncompressed texel
+// bytes), used by size-compatible image copies and block-texel views.
+uint32_t format_texel_block_bytes(VkFormat format) {
+    if (is_compressed_image_format(format))
+        return compressed_block_bytes(format);
+    return format_bytes_per_pixel(format);
+}
+
 // Bytes on one storage row: pixels are packed 4-byte RGBA8, compressed rows
 // hold ceil(width/block_w) blocks.
 uint64_t format_row_bytes(VkFormat format, uint32_t width) {

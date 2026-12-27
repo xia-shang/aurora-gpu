@@ -2617,7 +2617,7 @@ target_compile_definitions(test_maintenance123 PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_maintenance123 shader_provoking_vert
   shader_provoking_frag shader_format_list_sample shader_array_fetch
-  shader_maint_block_texel)
+  shader_integer_fetch_u shader_storage_image shader_maint_block_texel)
 add_test(NAME maintenance123_host COMMAND test_maintenance123)
 add_test(NAME formats_layout_compiler
   COMMAND Python3::Interpreter

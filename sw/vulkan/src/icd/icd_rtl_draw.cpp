@@ -63,31 +63,61 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // ROP assumes a row stride of image_width * bpp, so drive the ROP job
     // with the attachment extent while the rasterizer stays clipped to the
     // framebuffer dimensions.  All active attachments must share one extent.
+    auto view_extent = [](VkImage_T* img, VkImageView_T* view,
+                          uint32_t* w, uint32_t* h) {
+        if (view) {
+            const ViewGeometry vg = image_view_geometry(view);
+            if (!vg.ok) return false;
+            *w = vg.width;
+            *h = vg.height;
+            return true;
+        }
+        *w = img->info.extent.width;
+        *h = img->info.extent.height;
+        return true;
+    };
     uint32_t rop_width = width;
     uint32_t rop_height = height;
     if (!target.colors.empty() && target.colors[0]) {
-        rop_width = target.colors[0]->info.extent.width;
-        rop_height = target.colors[0]->info.extent.height;
+        VkImageView_T* v0 = !target.color_views.empty()
+                                ? target.color_views[0]
+                                : nullptr;
+        if (!view_extent(target.colors[0], v0, &rop_width, &rop_height)) {
+            *error = "vkCmdDraw: invalid colour attachment view geometry";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
         for (size_t c = 1; c < target.colors.size(); ++c) {
-            if (target.colors[c]->info.extent.width != rop_width ||
-                target.colors[c]->info.extent.height != rop_height) {
-                *error = "vkCmdDraw: differing colour attachment extents are "
-                         "not supported on the RTL ROP (the hardware job has "
-                         "one target row stride); use RefBackend for "
+            VkImageView_T* vc = c < target.color_views.size()
+                                    ? target.color_views[c]
+                                    : nullptr;
+            uint32_t cw = 0, ch = 0;
+            if (!view_extent(target.colors[c], vc, &cw, &ch)) {
+                *error = "vkCmdDraw: invalid colour attachment view geometry";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (cw != rop_width || ch != rop_height) {
+                *error = "vkCmdDraw: differing colour attachment view extents "
+                         "are not supported on the RTL ROP (the hardware job "
+                         "has one target row stride); use RefBackend for "
                          "different-size MRT attachments";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
-        if (target.has_depth && target.depth &&
-            (target.depth->info.extent.width != rop_width ||
-             target.depth->info.extent.height != rop_height)) {
-            *error = "vkCmdDraw: active colour and depth attachments must "
-                     "share one extent on the RTL backend";
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        if (target.has_depth && target.depth) {
+            uint32_t dw = 0, dh = 0;
+            if (!view_extent(target.depth, target.depth_view, &dw, &dh) ||
+                dw != rop_width || dh != rop_height) {
+                *error = "vkCmdDraw: active colour and depth view extents "
+                         "must match on the RTL backend";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
     } else if (target.has_depth && target.depth) {
-        rop_width = target.depth->info.extent.width;
-        rop_height = target.depth->info.extent.height;
+        if (!view_extent(target.depth, target.depth_view, &rop_width,
+                         &rop_height)) {
+            *error = "vkCmdDraw: invalid depth attachment view geometry";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (width == 0 || height == 0 || rop_width == 0 ||
         rop_height == 0 || width > kRtlMaxDimension ||

@@ -2167,13 +2167,28 @@ bool image_copy_formats_compatible(const VkImage_T* src,
     if (is_depth_image_format(src->info.format) ||
         is_depth_image_format(dst->info.format))
         return false;
-    if (is_compressed_image_format(src->info.format) ||
-        is_compressed_image_format(dst->info.format))
-        return false;
+    const bool src_compressed = is_compressed_image_format(src->info.format);
+    const bool dst_compressed = is_compressed_image_format(dst->info.format);
+    const uint32_t src_block = format_texel_block_bytes(src->info.format);
+    const uint32_t dst_block = format_texel_block_bytes(dst->info.format);
+    if (src_block == 0 || src_block != dst_block) return false;
+    if (src_compressed || dst_compressed) {
+        // Compressed/compressed copies additionally require the same texel
+        // block extent (VUID-vkCmdCopyImage-srcImage-09247), while
+        // compressed/uncompressed copies are size-compatible by matching
+        // block byte size with size-adjusted destination coordinates.
+        if (src_compressed && dst_compressed) {
+            uint32_t sbw = 0, sbh = 0, sbz = 0;
+            uint32_t dbw = 0, dbh = 0, dbz = 0;
+            format_texel_block_extent(src->info.format, &sbw, &sbh, &sbz);
+            format_texel_block_extent(dst->info.format, &dbw, &dbh, &dbz);
+            if (sbw != dbw || sbh != dbh || sbz != dbz) return false;
+        }
+        return true;
+    }
     if (image_uses_depth_aspect(src) != image_uses_depth_aspect(dst))
         return false;
-    return format_bytes_per_pixel(src->info.format) ==
-           format_bytes_per_pixel(dst->info.format);
+    return src_block == dst_block;
 }
 
 bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
@@ -2341,12 +2356,40 @@ bool record_copy_image(VkCommandBuffer_T* cb, VkImage_T* src,
                                   : "unsupported image type/layer copy");
             return false;
         }
+        // Size-adjust the destination offset/extent when the source and
+        // destination formats have different texel block extents (e.g. a
+        // 4x4 compressed block and a 1x1 uncompressed texel), per the
+        // vkCmdCopyImage addressing rules.
+        uint32_t sbw = 1, sbh = 1, sbz = 1;
+        uint32_t dbw = 1, dbh = 1, dbz = 1;
+        format_texel_block_extent(src->info.format, &sbw, &sbh, &sbz);
+        format_texel_block_extent(dst->info.format, &dbw, &dbh, &dbz);
+        VkOffset3D dst_offset = r.dst_offset;
+        VkExtent3D dst_extent = r.extent;
+        if (sbw != dbw || sbh != dbh || sbz != dbz) {
+            int64_t ex = 0, ey = 0, ez = 0;
+            if (!aurora::vk11::maint::copy_adjust_dst_extent(
+                    r.extent.width, sbw, dbw, &ex) ||
+                !aurora::vk11::maint::copy_adjust_dst_extent(
+                    r.extent.height, sbh, dbh, &ey) ||
+                !aurora::vk11::maint::copy_adjust_dst_extent(
+                    r.extent.depth, sbz, dbz, &ez)) {
+                ICD_ERROR("%s: region %u destination extent cannot be "
+                          "size-adjusted between source block extent %ux%ux%u "
+                          "and destination block extent %ux%ux%u", what, i,
+                          sbw, sbh, sbz, dbw, dbh, dbz);
+                return false;
+            }
+            dst_extent = {static_cast<uint32_t>(ex),
+                          static_cast<uint32_t>(ey),
+                          static_cast<uint32_t>(ez)};
+        }
         ImageRectSpan ss, ds;
         if (!image_copy_side_valid(
                 src, r.src_subresource, r.src_offset, r.extent, what, i,
                 "source", &ss, rule.cross_type && !rule.src_is_3d) ||
             !image_copy_side_valid(
-                dst, r.dst_subresource, r.dst_offset, r.extent, what, i,
+                dst, r.dst_subresource, dst_offset, dst_extent, what, i,
                 "destination", &ds, rule.cross_type && !rule.dst_is_3d)) {
             return false;
         }

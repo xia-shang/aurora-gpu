@@ -670,8 +670,17 @@ VkResult execute_clear_depth_rect(VkDevice_T* device, VkImage_T* image,
     float value = depth;
     if (!(value >= 0.0f)) value = 0.0f;  // also maps NaN to 0
     if (value > 1.0f) value = 1.0f;
+    // A direct vkCmdClearDepthStencilImage on a 3D image clears every depth
+    // slice of the selected mip; an attachment-view clear is bounded to the
+    // single slice selected by the view.
+    const uint32_t depth_slices = view ? 1u : image_mip_depth(image, 0);
+    const uint64_t slice_stride =
+        view ? 0ull : image_mip_slice_size(image, 0);
+    for (uint32_t z = 0; z < depth_slices; ++z) {
+    uint8_t* slice_pixels =
+        pixels + static_cast<uint64_t>(z) * slice_stride;
     for (uint32_t y = y0; y < y1; ++y) {
-        uint8_t* row = pixels + static_cast<uint64_t>(y) * ag.row_pitch;
+        uint8_t* row = slice_pixels + static_cast<uint64_t>(y) * ag.row_pitch;
         for (uint32_t x = x0; x < x1; ++x) {
             for (uint32_t s = 0; s < samples; ++s) {
                 uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
@@ -715,6 +724,7 @@ VkResult execute_clear_depth_rect(VkDevice_T* device, VkImage_T* image,
                 }
             }
         }
+    }
     }
     return VK_SUCCESS;
 }
@@ -2261,10 +2271,13 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  const GraphicsPipelineState* gfx, uint32_t src1_word0,
                  uint32_t src1_word1,
                  uint32_t sample_index, uint32_t sample_count,
-                 const std::vector<VkFormat>* view_formats) {
+                 const std::vector<VkFormat>* view_formats,
+                 const std::vector<uint32_t>* color_row_pitches,
+                 uint32_t depth_row_pitch) {
     uint32_t* depth32_ptr = nullptr;
     uint8_t* stencil_ptr = nullptr;
     uint8_t* depth16_ptr = nullptr;
+    if (depth && depth_row_pitch == 0) depth_row_pitch = depth->row_pitch;
     // MSAA storage is interleaved per pixel: slot = x * samples + sample.
     const uint64_t slot =
         static_cast<uint64_t>(x) * sample_count + sample_index;
@@ -2272,19 +2285,19 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
         if (depth_format == 3) {
             // S8_UINT stencil-only: one byte per pixel, no depth aspect.
             stencil_ptr = depth_pixels +
-                          static_cast<uint64_t>(y) * depth->row_pitch + slot;
+                          static_cast<uint64_t>(y) * depth_row_pitch + slot;
         } else if (depth_format == 4) {
             // D16_UNORM host-only depth: 16-bit UNORM storage.
             depth16_ptr =
-                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                depth_pixels + static_cast<uint64_t>(y) * depth_row_pitch +
                 slot * 2;
         } else if (depth_format == 0 || depth_format == 1) {
             depth32_ptr = reinterpret_cast<uint32_t*>(
-                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                depth_pixels + static_cast<uint64_t>(y) * depth_row_pitch +
                 slot * 4);
         } else {
             depth32_ptr = reinterpret_cast<uint32_t*>(
-                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                depth_pixels + static_cast<uint64_t>(y) * depth_row_pitch +
                 slot * 8);
             stencil_ptr = reinterpret_cast<uint8_t*>(depth32_ptr) + 4;
         }
@@ -2386,8 +2399,13 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                 ? (*view_formats)[t]
                 : color->info.format;
         const uint32_t color_bpp = format_bytes_per_pixel(vfmt);
+        const uint32_t row_pitch =
+            (color_row_pitches && t < color_row_pitches->size() &&
+             (*color_row_pitches)[t] != 0)
+                ? (*color_row_pitches)[t]
+                : color->row_pitch;
         uint8_t* cp = color_pixels[t] +
-                      static_cast<uint64_t>(y) * color->row_pitch +
+                      static_cast<uint64_t>(y) * row_pitch +
                       static_cast<uint64_t>(x) * color_bpp;
         if (color_format == 100 || color_format == 4) {
             const float* sf = t < color_f32.size() / 4

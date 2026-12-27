@@ -1239,6 +1239,9 @@ bool is_compressed_image_format(VkFormat format);
 void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh);
 
 uint32_t compressed_block_bytes(VkFormat format);
+void format_texel_block_extent(VkFormat format, uint32_t* bw, uint32_t* bh,
+                               uint32_t* bz);
+uint32_t format_texel_block_bytes(VkFormat format);
 
 uint64_t format_row_bytes(VkFormat format, uint32_t width);
 
@@ -1782,7 +1785,9 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  const GraphicsPipelineState* gfx, uint32_t src1_word0,
                  uint32_t src1_word1,
                  uint32_t sample_index = 0, uint32_t sample_count = 1,
-                 const std::vector<VkFormat>* view_formats = nullptr);
+                 const std::vector<VkFormat>* view_formats = nullptr,
+                 const std::vector<uint32_t>* color_row_pitches = nullptr,
+                 uint32_t depth_row_pitch = 0);
 
 VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 const VkPipeline_T* pipeline,
@@ -1850,14 +1855,18 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                  const VkClearColorValue& color,
                                  std::string* error, uint32_t layer = 0,
                                  VkFormat format = VK_FORMAT_UNDEFINED,
-                                 const VkImageView_T* view = nullptr);
+                                 const VkImageView_T* view = nullptr,
+                                 uint32_t z_slice = 0,
+                                 bool z_slice_override = false);
 
 VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  float depth, uint8_t stencil,
                                  bool clear_depth, bool clear_stencil,
                                  std::string* error, uint32_t layer = 0,
                                  VkFormat format = VK_FORMAT_UNDEFINED,
-                                 const VkImageView_T* view = nullptr);
+                                 const VkImageView_T* view = nullptr,
+                                 uint32_t z_slice = 0,
+                                 bool z_slice_override = false);
 
 VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                                   const Cmd& cmd, uint32_t first_vertex,

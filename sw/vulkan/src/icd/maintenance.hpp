@@ -112,7 +112,7 @@ inline bool block_texel_create_flag_ok(bool image_format_compressed,
 // Bytes per texel for the uncompressed view formats the ICD supports.  A
 // compressed block-texel view is size-compatible when its block byte size
 // equals the uncompressed view format's texel size (e.g. BC1/BC4 8-byte blocks
-// with R16G16B16A16_* and BC2/BC3/BC5/ASTC 16-byte blocks with
+// with R16G16B16A16_* or R32G32_*, and BC2/BC3/BC5/ASTC 16-byte blocks with
 // R32G32B32A32_*).  Returns 0 for compressed/depth/unsupported formats.
 inline uint32_t uncompressed_view_texel_bytes(VkFormat format) {
     switch (format) {
@@ -143,12 +143,41 @@ inline uint32_t uncompressed_view_texel_bytes(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_SFLOAT:
         case VK_FORMAT_R16G16B16A16_UINT:
         case VK_FORMAT_R16G16B16A16_SINT:
+        case VK_FORMAT_R32G32_UINT:
+        case VK_FORMAT_R32G32_SINT:
+        case VK_FORMAT_R32G32_SFLOAT:
             return 8;
         case VK_FORMAT_R32G32B32A32_SFLOAT:
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
             return 16;
         default:
             return 0;
     }
+}
+
+// Size-adjust a source extent for the destination block extent per Vulkan's
+// vkCmdCopyImage size-compatibility rules.  Compressed edge blocks are rounded
+// up so the final partial source block (which is always transferred whole)
+// maps to one destination texel block.
+inline bool copy_adjust_dst_extent(int64_t src_extent, uint32_t src_block,
+                                   uint32_t dst_block, int64_t* out) {
+    if (!out) return false;
+    if (src_extent < 0 || src_block == 0 || dst_block == 0) return false;
+    if (src_block == dst_block) {
+        *out = src_extent;
+        return true;
+    }
+    if (dst_block % src_block == 0) {
+        *out = src_extent * static_cast<int64_t>(dst_block / src_block);
+        return true;
+    }
+    if (src_block % dst_block == 0) {
+        const int64_t div = static_cast<int64_t>(src_block / dst_block);
+        *out = (src_extent + div - 1) / div;
+        return true;
+    }
+    return false;
 }
 
 // Spec rule for an uncompressed view of a block-texel-compatible compressed

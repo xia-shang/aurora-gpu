@@ -364,7 +364,9 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
                                  const VkClearColorValue& color,
                                  std::string* error, uint32_t layer,
                                  VkFormat format,
-                                 const VkImageView_T* view) {
+                                 const VkImageView_T* view,
+                                 uint32_t z_slice,
+                                 bool z_slice_override) {
     const VkFormat fmt = format == VK_FORMAT_UNDEFINED ? image->info.format
                                                        : format;
     uint32_t color_format = 0;
@@ -373,13 +375,31 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
         // (for example R32/RGBA16 storage formats and RGBA8 integer views)
         // are cleared through the same format conversion used by the host
         // reference backend.
-        const VkRect2D full{{0, 0},
-                            {image->info.extent.width,
-                             image->info.extent.height}};
+        const ViewGeometry vg = image_view_geometry(view);
+        const uint32_t clear_w = view && vg.ok ? vg.width
+                                               : image->info.extent.width;
+        const uint32_t clear_h = view && vg.ok ? vg.height
+                                               : image->info.extent.height;
+        const VkRect2D full{{0, 0}, {clear_w, clear_h}};
         return execute_clear_color_rect(device, image, color, full, error, layer,
-                                        fmt);
+                                        fmt, view);
     }
-    const AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    // A direct vkCmdClearColorImage on a 3D image clears every depth slice;
+    // an attachment view clear (view != nullptr) selects one slice.
+    if (!view && !z_slice_override &&
+        image->info.imageType == VK_IMAGE_TYPE_3D) {
+        const uint32_t slices = image_mip_depth(image, 0);
+        for (uint32_t z = 0; z < slices; ++z) {
+            VkResult r = execute_rtl_clear_color(
+                device, image, color, error, layer, format, view, z, true);
+            if (r != VK_SUCCESS) return r;
+        }
+        return VK_SUCCESS;
+    }
+    AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    if (z_slice_override && image->info.imageType == VK_IMAGE_TYPE_3D)
+        ag.offset += static_cast<uint64_t>(z_slice) *
+                     image_mip_slice_size(image, 0);
     const uint32_t samples = image_sample_count(image);
     if (is_narrow_color_attachment_format(fmt) && samples != 1) {
         *error = "RTL colour clear: R8/R8G8 colour attachments are 1x only";
@@ -428,7 +448,9 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
                                  bool clear_depth, bool clear_stencil,
                                  std::string* error, uint32_t layer,
                                  VkFormat format,
-                                 const VkImageView_T* view) {
+                                 const VkImageView_T* view,
+                                 uint32_t z_slice,
+                                 bool z_slice_override) {
     const VkFormat fmt = format == VK_FORMAT_UNDEFINED ? image->info.format
                                                        : format;
     uint32_t depth_format = 0;
@@ -448,10 +470,24 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!clear_depth && !clear_stencil) return VK_SUCCESS;
+    if (!view && !z_slice_override &&
+        image->info.imageType == VK_IMAGE_TYPE_3D) {
+        const uint32_t slices = image_mip_depth(image, 0);
+        for (uint32_t z = 0; z < slices; ++z) {
+            VkResult r = execute_rtl_clear_depth(
+                device, image, depth, stencil, clear_depth, clear_stencil,
+                error, layer, format, view, z, true);
+            if (r != VK_SUCCESS) return r;
+        }
+        return VK_SUCCESS;
+    }
     float value = depth;
     if (!(value >= 0.0f)) value = 0.0f;
     if (value > 1.0f) value = 1.0f;
-    const AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    AttachmentGeometry ag = attachment_geometry(image, view, layer);
+    if (z_slice_override && image->info.imageType == VK_IMAGE_TYPE_3D)
+        ag.offset += static_cast<uint64_t>(z_slice) *
+                     image_mip_slice_size(image, 0);
     const uint32_t width = ag.width;
     const uint32_t height = ag.height;
     const uint32_t samples = image_sample_count(image);

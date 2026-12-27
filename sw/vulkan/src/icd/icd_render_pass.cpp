@@ -2164,14 +2164,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
                       v->mip_levels);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (v->image->info.extent.width < pCreateInfo->width ||
-            v->image->info.extent.height < pCreateInfo->height) {
-            ICD_ERROR("vkCreateFramebuffer: %s attachment %u extent %ux%u is "
-                      "smaller than the framebuffer %ux%u", e.role, e.index,
-                      v->image->info.extent.width,
-                      v->image->info.extent.height, pCreateInfo->width,
-                      pCreateInfo->height);
-            return VK_ERROR_FEATURE_NOT_PRESENT;
+        {
+            const ViewGeometry vg = image_view_geometry(v);
+            if (!vg.ok || vg.width < pCreateInfo->width ||
+                vg.height < pCreateInfo->height) {
+                ICD_ERROR("vkCreateFramebuffer: %s attachment %u view "
+                          "extent %ux%u is smaller than the framebuffer "
+                          "%ux%u", e.role, e.index,
+                          vg.ok ? vg.width : 0u, vg.ok ? vg.height : 0u,
+                          pCreateInfo->width, pCreateInfo->height);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
         }
         views[i] = v;
     }

@@ -1074,6 +1074,387 @@ void test_maintenance2_3d_views(Ctx& c) {
         vkDestroyImageView(c.device, view, nullptr);
         c.destroy_image(target);
     }
+
+    // VK_REMAINING_MIP_LEVELS / VK_REMAINING_ARRAY_LAYERS are normalized on
+    // image views, including the 2D_ARRAY view layer range of a 3D image.
+    {
+        VkResult r = VK_SUCCESS;
+        VkImageView v = c.make_view(
+            img.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1,
+            VK_REMAINING_ARRAY_LAYERS, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "3D image 2D_ARRAY view accepts VK_REMAINING_ARRAY_LAYERS");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+
+        // At mip 1 the 3D depth is 2; base layer 1 remaining is one layer.
+        r = VK_SUCCESS;
+        v = c.make_view(img.image, VK_IMAGE_VIEW_TYPE_2D,
+                        VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
+                        1, 1, 1, VK_REMAINING_ARRAY_LAYERS, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "3D image 2D view accepts remaining single slice at mip 1");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+
+        // A 2D view may only expose one slice, even with the remaining macro.
+        r = VK_SUCCESS;
+        v = c.make_view(img.image, VK_IMAGE_VIEW_TYPE_2D,
+                        VK_FORMAT_R8G8B8A8_UNORM,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0,
+                        VK_REMAINING_ARRAY_LAYERS, nullptr, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "3D image 2D view rejects remaining layerCount > 1");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+
+        Image arr2d = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 1}, 2, 4,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+        r = VK_SUCCESS;
+        v = c.make_view(arr2d.image, VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+                        VK_FORMAT_R8G8B8A8_UNORM,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                        VK_REMAINING_MIP_LEVELS, 1,
+                        VK_REMAINING_ARRAY_LAYERS, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "2D_ARRAY view accepts remaining mip and layer macros");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        c.destroy_image(arr2d);
+
+        // 2D_ARRAY_COMPATIBLE is only valid on 3D images.
+        Image bad1d = c.make_image(
+            VK_IMAGE_TYPE_1D, VK_FORMAT_R8G8B8A8_UNORM, {8, 1, 1}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+               "2D_ARRAY_COMPATIBLE rejects 1D image type");
+        if (bad1d.image) c.destroy_image(bad1d);
+    }
+
+    // 2D view of a 3D image as a storage image: the view descriptor addresses
+    // the selected z slice through the existing image2D storage path.
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c.phys, VK_FORMAT_R8G8B8A8_UNORM,
+                                            &fp);
+        VkImageFormatProperties ifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   c.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                   VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT,
+                   VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &ifp) ==
+                   VK_SUCCESS && ifp.maxMipLevels == 1 &&
+                   ifp.maxArrayLayers == 1,
+               "3D array-compatible STORAGE format query succeeds with "
+               "single mip/layer limits");
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   c.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_3D,
+                   VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_STORAGE_BIT, 0,
+                   &ifp) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "3D STORAGE query without 2D_ARRAY_COMPATIBLE rejected");
+
+        VkResult r = VK_SUCCESS;
+        Image vol = c.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 3}, 1, 1,
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, {},
+            VK_IMAGE_LAYOUT_UNDEFINED, &r);
+        EXPECT(r == VK_SUCCESS,
+               "3D image with 2D_ARRAY_COMPATIBLE accepts STORAGE usage");
+        if (r == VK_SUCCESS) {
+            std::vector<uint8_t> src(8 * 8 * 3 * 4);
+            for (size_t z = 0; z < 3; ++z)
+                for (size_t i = 0; i < 64; ++i) {
+                    uint8_t* p = src.data() + (z * 64 + i) * 4;
+                    p[0] = static_cast<uint8_t>(0x10 + z * 0x40 + i);
+                    p[1] = static_cast<uint8_t>(0x20 + z * 0x20 + i);
+                    p[2] = static_cast<uint8_t>(0x30 + z * 0x10 + i);
+                    p[3] = 0xA5;
+                }
+            c.fill_image(vol, src);
+            c.transition(vol.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+
+            VkImageView slice_view = c.make_view(
+                vol.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1, nullptr, &r);
+            EXPECT(r == VK_SUCCESS, "3D STORAGE 2D slice view created");
+
+            Image dst = c.make_image(
+                VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 1}, 1, 1,
+                VK_IMAGE_USAGE_STORAGE_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT, 0);
+            std::vector<uint8_t> zero(8 * 8 * 4, 0);
+            c.fill_image(dst, zero);
+            c.transition(dst.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+            VkImageView dst_view = c.make_view(
+                dst.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+            EXPECT(r == VK_SUCCESS, "2D STORAGE destination view created");
+
+            VkDescriptorSetLayout dsl =
+                make_dsl(c, {binding(0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                      VK_SHADER_STAGE_COMPUTE_BIT),
+                             binding(1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1,
+                                      VK_SHADER_STAGE_COMPUTE_BIT)});
+            VkPipelineLayout pl = c.make_layout({dsl});
+            VkPipeline pipe = make_compute(c, pl, "storage_image.spv");
+            VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2};
+            VkDescriptorPoolCreateInfo pci{};
+            pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+            pci.maxSets = 1;
+            pci.poolSizeCount = 1;
+            pci.pPoolSizes = &ps;
+            VkDescriptorPool dp = VK_NULL_HANDLE;
+            VK_CHECK(vkCreateDescriptorPool(c.device, &pci, nullptr, &dp));
+            VkDescriptorSetAllocateInfo dsai{};
+            dsai.sType =
+                VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            dsai.descriptorPool = dp;
+            dsai.descriptorSetCount = 1;
+            dsai.pSetLayouts = &dsl;
+            VkDescriptorSet set = VK_NULL_HANDLE;
+            VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set));
+            VkDescriptorImageInfo ii[2]{};
+            ii[0].imageView = slice_view;
+            ii[0].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ii[1].imageView = dst_view;
+            ii[1].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            VkWriteDescriptorSet w[2]{};
+            w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[0].dstSet = set;
+            w[0].dstBinding = 0;
+            w[0].descriptorCount = 1;
+            w[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w[0].pImageInfo = &ii[0];
+            w[1] = w[0];
+            w[1].dstBinding = 1;
+            w[1].pImageInfo = &ii[1];
+            vkUpdateDescriptorSets(c.device, 2, w, 0, nullptr);
+            c.begin();
+            vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                                    0, 1, &set, 0, nullptr);
+            vkCmdDispatch(c.cb, 1, 1, 1);
+            c.submit();
+            std::vector<uint8_t> got = c.map_image(dst, zero.size());
+            write_dump("maint3d_storage_slice.bin", got);
+            const uint8_t* slice_src = src.data() + 64 * 4;
+            EXPECT(got ==
+                       std::vector<uint8_t>(slice_src, slice_src + 64 * 4),
+                   "STORAGE 2D view reads the selected z slice of a 3D image");
+            EXPECT(c.map_image(vol, src.size()) == src,
+                   "STORAGE 2D view leaves the 3D image unchanged");
+            vkDestroyDescriptorPool(c.device, dp, nullptr);
+            vkDestroyPipeline(c.device, pipe, nullptr);
+            vkDestroyPipelineLayout(c.device, pl, nullptr);
+            vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+            vkDestroyImageView(c.device, dst_view, nullptr);
+            vkDestroyImageView(c.device, slice_view, nullptr);
+            c.destroy_image(dst);
+            c.destroy_image(vol);
+        }
+    }
+
+    // Dynamic rendering into a 2D slice view of a 3D colour image: clear and
+    // draw affect only the selected slice.
+    {
+        Image target = c.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_R8G8B8A8_UNORM, {8, 8, 3}, 1, 1,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
+        std::vector<uint8_t> zero(8 * 8 * 3 * 4, 0);
+        c.fill_image(target, zero);
+        VkResult r = VK_SUCCESS;
+        VkImageView view = c.make_view(
+            target.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 2, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "2D depth-slice colour view created");
+
+        VkShaderModule vs = make_module(c.device, "provoking.vert.spv");
+        VkShaderModule fs = make_module(c.device, "provoking.frag.spv");
+        VkPipelineShaderStageCreateInfo st[2]{};
+        st[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        st[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        st[0].module = vs;
+        st[0].pName = "main";
+        st[1] = st[0];
+        st[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        st[1].module = fs;
+        VkVertexInputBindingDescription bd{0, sizeof(Vertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+        VkVertexInputAttributeDescription at[2] = {
+            {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+            {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}};
+        VkPipelineVertexInputStateCreateInfo vi{};
+        vi.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        vi.vertexBindingDescriptionCount = 1;
+        vi.pVertexBindingDescriptions = &bd;
+        vi.vertexAttributeDescriptionCount = 2;
+        vi.pVertexAttributeDescriptions = at;
+        VkPipelineInputAssemblyStateCreateInfo ia{};
+        ia.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkViewport vp{0, 0, 8, 8, 0, 1};
+        VkRect2D sc{{0, 0}, {8, 8}};
+        VkPipelineViewportStateCreateInfo vps{};
+        vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        vps.viewportCount = 1;
+        vps.pViewports = &vp;
+        vps.scissorCount = 1;
+        vps.pScissors = &sc;
+        VkPipelineRasterizationStateCreateInfo rs{};
+        rs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{};
+        ms.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs{};
+        cbs.sType =
+            VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+        cbs.attachmentCount = 1;
+        cbs.pAttachments = &cba;
+        VkPipelineRenderingCreateInfo rci{};
+        rci.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        rci.colorAttachmentCount = 1;
+        rci.pColorAttachmentFormats = &target.format;
+        VkPipelineLayout pl = c.make_layout();
+        VkGraphicsPipelineCreateInfo gp{};
+        gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        gp.pNext = &rci;
+        gp.stageCount = 2;
+        gp.pStages = st;
+        gp.pVertexInputState = &vi;
+        gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vps;
+        gp.pRasterizationState = &rs;
+        gp.pMultisampleState = &ms;
+        gp.pColorBlendState = &cbs;
+        gp.layout = pl;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateGraphicsPipelines(c.device, VK_NULL_HANDLE, 1, &gp,
+                                           nullptr, &pipe));
+        // Full-screen quad giving a red fragment colour (provoking vertex 0
+        // carries opaque red; the fragment shader uses flat interpolation).
+        Vertex verts[6] = {
+            {{-1, -1, 0, 1}, {1, 0, 0, 1}}, {{1, -1, 0, 1}, {1, 0, 0, 1}},
+            {{-1, 1, 0, 1}, {1, 0, 0, 1}},  {{-1, 1, 0, 1}, {1, 0, 0, 1}},
+            {{1, -1, 0, 1}, {1, 0, 0, 1}},  {{1, 1, 0, 1}, {1, 0, 0, 1}},
+        };
+        Buffer vb = c.make_buffer(sizeof verts, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        c.write_buffer(vb, verts, sizeof verts);
+        VkClearValue clear{};
+        clear.color.float32[2] = 1.0f;
+        clear.color.float32[3] = 1.0f;
+        VkRenderingAttachmentInfo ca{};
+        ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca.imageView = view;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        ca.clearValue = clear;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {8, 8}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        c.begin();
+        vkCmdBeginRendering(c.cb, &ri);
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+        vkCmdDraw(c.cb, 6, 1, 0, 0);
+        vkCmdEndRendering(c.cb);
+        c.submit();
+        std::vector<uint8_t> got = c.map_image(target, zero.size());
+        write_dump("maint3d_dynamic_slice.bin", got);
+        bool other_zero = true;
+        for (size_t z = 0; z < 3; ++z) {
+            if (z == 2) continue;
+            for (size_t i = (z * 64) * 4; i < ((z + 1) * 64) * 4; ++i)
+                if (got[i] != 0) other_zero = false;
+        }
+        bool slice_red = true;
+        for (size_t i = 0; i < 64; ++i) {
+            const uint8_t* p = got.data() + (2 * 64 + i) * 4;
+            if (p[0] != 255 || p[1] != 0 || p[2] != 0 || p[3] != 255)
+                slice_red = false;
+        }
+        EXPECT(other_zero,
+               "dynamic rendering 2D slice view leaves other z slices intact");
+        EXPECT(slice_red,
+               "dynamic rendering 2D slice view clears/draws only slice 2");
+        c.destroy_buffer(vb);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+        vkDestroyPipelineLayout(c.device, pl, nullptr);
+        vkDestroyShaderModule(c.device, vs, nullptr);
+        vkDestroyShaderModule(c.device, fs, nullptr);
+        vkDestroyImageView(c.device, view, nullptr);
+        c.destroy_image(target);
+    }
+
+    // Dynamic-rendering depth clear on a 2D slice view of a 3D depth image.
+    {
+        Image depth = c.make_image(
+            VK_IMAGE_TYPE_3D, VK_FORMAT_D32_SFLOAT, {8, 8, 3}, 1, 1,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT);
+        std::vector<uint8_t> zero(8 * 8 * 3 * 4, 0);
+        c.fill_image(depth, zero);
+        VkResult r = VK_SUCCESS;
+        VkImageView view = c.make_view(
+            depth.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_D32_SFLOAT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 1, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "2D slice view of 3D D32 image created");
+        VkClearValue clear{};
+        clear.depthStencil.depth = 0.625f;
+        clear.depthStencil.stencil = 0;
+        VkRenderingAttachmentInfo da{};
+        da.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        da.imageView = view;
+        da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+        da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        da.clearValue = clear;
+        VkRenderingInfo ri{};
+        ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+        ri.renderArea = {{0, 0}, {8, 8}};
+        ri.layerCount = 1;
+        ri.pDepthAttachment = &da;
+        c.begin();
+        vkCmdBeginRendering(c.cb, &ri);
+        vkCmdEndRendering(c.cb);
+        c.submit();
+        std::vector<uint8_t> got = c.map_image(depth, zero.size());
+        write_dump("maint3d_depth_dynamic_slice.bin", got);
+        bool ok = true;
+        for (size_t z = 0; z < 3; ++z)
+            for (size_t i = 0; i < 64; ++i) {
+                float v = 0.0f;
+                std::memcpy(&v, got.data() + (z * 64 + i) * 4, 4);
+                const float want = z == 1 ? 0.625f : 0.0f;
+                if (v != want) ok = false;
+            }
+        EXPECT(ok, "dynamic rendering depth clear targets only slice 1");
+        vkDestroyImageView(c.device, view, nullptr);
+        c.destroy_image(depth);
+    }
     std::printf("maintenance2 3d-view contract PASS\n");
     c.destroy_image(img);
 }
@@ -1454,6 +1835,259 @@ void test_maintenance2_block_texel(Ctx& c) {
         vkDestroyFramebuffer(c.device, fb, nullptr);
         vkDestroyRenderPass(c.device, rp, nullptr);
         vkDestroyImageView(c.device, view, nullptr);
+    }
+    // Additional compressed/uncompressed size-compatible view formats and
+    // validation (32-bit two/four-component integer and float formats).
+    {
+        Image bc1 = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {8, 8, 1}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        VkResult r = VK_SUCCESS;
+        VkImageView v = c.make_view(
+            bc1.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R32G32_UINT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "R32G32_UINT block-texel view of 8-byte BC1 accepted");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        r = VK_SUCCESS;
+        v = c.make_view(bc1.image, VK_IMAGE_VIEW_TYPE_2D,
+                        VK_FORMAT_R32G32B32A32_UINT,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "16-byte block-texel view format rejected for 8-byte BC1");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+
+        Image bc2 = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_BC2_UNORM_BLOCK, {8, 8, 1}, 1, 1,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        r = VK_SUCCESS;
+        v = c.make_view(bc2.image, VK_IMAGE_VIEW_TYPE_2D,
+                        VK_FORMAT_R32G32B32A32_UINT,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS,
+               "R32G32B32A32_UINT block-texel view of 16-byte BC2 accepted");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+        r = VK_SUCCESS;
+        v = c.make_view(bc2.image, VK_IMAGE_VIEW_TYPE_2D,
+                        VK_FORMAT_R32G32_UINT, VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                        1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "8-byte block-texel view format rejected for 16-byte BC2");
+        if (v) vkDestroyImageView(c.device, v, nullptr);
+
+        // Compressed <-> uncompressed size-compatible image copy in both
+        // directions raw-copies one compressed block per uncompressed texel.
+        Image u8 = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_UINT, {2, 2, 1}, 1, 1,
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            0);
+        std::vector<uint8_t> blocks(32);
+        for (size_t i = 0; i < blocks.size(); ++i)
+            blocks[i] = static_cast<uint8_t>(0x11 * (i + 1));
+        std::vector<uint8_t> uzero(32, 0);
+        c.fill_image(bc1, blocks);
+        c.fill_image(u8, uzero);
+        c.begin();
+        VkImageCopy cp{};
+        cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.srcOffset = {0, 0, 0};
+        cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        cp.dstOffset = {0, 0, 0};
+        cp.extent = {8, 8, 1};
+        vkCmdCopyImage(c.cb, bc1.image, VK_IMAGE_LAYOUT_GENERAL, u8.image,
+                       VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        c.submit();
+        EXPECT(c.map_image(u8, 32) == blocks,
+               "BC1 -> size-compatible uncompressed copy maps blocks to texels");
+        std::vector<uint8_t> bczero(32, 0);
+        c.fill_image(bc1, bczero);
+        c.begin();
+        cp.extent = {2, 2, 1};
+        vkCmdCopyImage(c.cb, u8.image, VK_IMAGE_LAYOUT_GENERAL, bc1.image,
+                       VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+        c.submit();
+        EXPECT(c.map_image(bc1, 32) == blocks,
+               "uncompressed -> BC1 size-compatible copy maps texels to blocks");
+
+        // Compressed/compressed raw copy requires equal texel block extents.
+        {
+            Image astc = c.make_image(
+                VK_IMAGE_TYPE_2D, VK_FORMAT_ASTC_5x4_UNORM_BLOCK, {5, 4, 1},
+                1, 1,
+                VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                0);
+            std::vector<uint8_t> before(16, 0x5A);
+            c.fill_image(astc, before);
+            c.begin();
+            cp.extent = {5, 4, 1};
+            vkCmdCopyImage(c.cb, bc2.image, VK_IMAGE_LAYOUT_GENERAL,
+                           astc.image, VK_IMAGE_LAYOUT_GENERAL, 1, &cp);
+            c.submit();
+            EXPECT(c.map_image(astc, 16) == before,
+                   "compressed/compressed copy rejects different block extents");
+            c.destroy_image(astc);
+        }
+        c.destroy_image(u8);
+        c.destroy_image(bc2);
+        c.destroy_image(bc1);
+    }
+
+    // Sampling and texelFetch through uncompressed block-texel views of BC1:
+    // the view grid is 8x8 compressed blocks of a 32x32 image, and each block
+    // is read with the uncompressed view format encoding.  The RTL SimBackend
+    // TMU has no raw-block uncompressed format encoding, so this RefBackend
+    // sampling contract is skipped on the simulator (the ICD rejects it
+    // loudly there).
+    const bool sim_backend =
+        std::getenv("AURORA_VK_BACKEND") != nullptr &&
+        std::strcmp(std::getenv("AURORA_VK_BACKEND"), "sim") == 0;
+    if (!sim_backend) {
+        Image big = c.make_image(
+            VK_IMAGE_TYPE_2D, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, {32, 32, 1}, 1,
+            1,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT |
+                VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT);
+        std::vector<uint8_t> raw(64 * 8);
+        for (size_t b = 0; b < 64; ++b)
+            for (size_t k = 0; k < 8; ++k)
+                raw[b * 8 + k] = static_cast<uint8_t>((b * 7 + k * 13) & 0xFF);
+        c.fill_image(big, raw);
+        c.transition(big.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED,
+                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+        VkResult r = VK_SUCCESS;
+        VkImageView uview = c.make_view(
+            big.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_UINT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "RGBA16_UINT block-texel texelFetch view");
+
+        VkDescriptorSetLayout dsl =
+            make_dsl(c, {binding(0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                  1, VK_SHADER_STAGE_COMPUTE_BIT),
+                         binding(1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                                  VK_SHADER_STAGE_COMPUTE_BIT)});
+        VkPipelineLayout pl = c.make_layout({dsl});
+        VkPipeline pipe = make_compute(c, pl, "integer_fetch_u.spv");
+        VkDescriptorPoolSize ps[2] = {
+            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+            {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
+        VkDescriptorPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pci.maxSets = 1;
+        pci.poolSizeCount = 2;
+        pci.pPoolSizes = ps;
+        VkDescriptorPool dp = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(c.device, &pci, nullptr, &dp));
+        VkDescriptorSetAllocateInfo dsai{};
+        dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        dsai.descriptorPool = dp;
+        dsai.descriptorSetCount = 1;
+        dsai.pSetLayouts = &dsl;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set));
+        VkSampler isamp = make_sampler(c, true);
+        Buffer out = c.make_buffer(64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorImageInfo ii{};
+        ii.sampler = isamp;
+        ii.imageView = uview;
+        ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        VkDescriptorBufferInfo bi{out.buffer, 0, out.size};
+        VkWriteDescriptorSet writes[2]{};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 1;
+        writes[0].descriptorType =
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        writes[0].pImageInfo = &ii;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = &bi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> got = c.read_buffer(out, 64 * 16);
+        write_dump("maint_block_fetch.bin", got);
+        const uint32_t* w = reinterpret_cast<const uint32_t*>(got.data());
+        bool ok = true;
+        for (size_t b = 0; b < 64; ++b) {
+            const uint8_t* blk = raw.data() + b * 8;
+            uint16_t exp[4];
+            for (int k = 0; k < 4; ++k)
+                std::memcpy(&exp[k], blk + k * 2, 2);
+            for (int k = 0; k < 4; ++k)
+                if (w[b * 4 + k] != exp[k]) ok = false;
+        }
+        EXPECT(ok, "RGBA16_UINT block-texel texelFetch reads raw blocks");
+        c.destroy_buffer(out);
+        vkDestroyPipeline(c.device, pipe, nullptr);
+        vkDestroyImageView(c.device, uview, nullptr);
+
+        // Float sampling through RGBA16_SFLOAT block view.
+        std::vector<uint8_t> fraw(64 * 8, 0);
+        for (size_t b = 0; b < 64; ++b) {
+            uint16_t vals[4] = {0x3C00u, 0x4000u, 0x3800u,
+                                static_cast<uint16_t>(0x3C00u + (b & 3))};
+            std::memcpy(fraw.data() + b * 8, vals, 8);
+        }
+        c.fill_image(big, fraw);
+        VkImageView fview = c.make_view(
+            big.image, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT,
+            VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1, nullptr, &r);
+        EXPECT(r == VK_SUCCESS, "RGBA16_SFLOAT block-texel sampled view");
+        VkPipeline fpipe = make_compute(c, pl, "format_list_sample.spv");
+        VkDescriptorImageInfo fi{};
+        fi.sampler = isamp;
+        fi.imageView = fview;
+        fi.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        Buffer fout = c.make_buffer(64 * 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        VkDescriptorBufferInfo fbi{fout.buffer, 0, fout.size};
+        writes[0].pImageInfo = &fi;
+        writes[1].pBufferInfo = &fbi;
+        vkUpdateDescriptorSets(c.device, 2, writes, 0, nullptr);
+        c.begin();
+        vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, fpipe);
+        vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0,
+                                1, &set, 0, nullptr);
+        vkCmdDispatch(c.cb, 1, 1, 1);
+        c.submit();
+        std::vector<uint8_t> fgot = c.read_buffer(fout, 64 * 16);
+        write_dump("maint_block_sample.bin", fgot);
+        const float* fw = reinterpret_cast<const float*>(fgot.data());
+        bool fok = true;
+        for (size_t b = 0; b < 64; ++b) {
+            if (std::fabs(fw[b * 4 + 0] - 1.0f) > 1e-4f ||
+                std::fabs(fw[b * 4 + 1] - 2.0f) > 1e-4f ||
+                std::fabs(fw[b * 4 + 2] - 0.5f) > 1e-4f ||
+                fw[b * 4 + 3] < 1.0f || fw[b * 4 + 3] > 5.0f)
+                fok = false;
+        }
+        EXPECT(fok, "RGBA16_SFLOAT block-texel sampling decodes block words");
+        c.destroy_buffer(fout);
+        vkDestroyPipeline(c.device, fpipe, nullptr);
+        vkDestroyImageView(c.device, fview, nullptr);
+        vkDestroySampler(c.device, isamp, nullptr);
+        vkDestroyDescriptorPool(c.device, dp, nullptr);
+        vkDestroyPipelineLayout(c.device, pl, nullptr);
+        vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
+        c.destroy_image(big);
     }
     std::printf("maintenance2 block-texel contract PASS\n");
     c.destroy_image(comp);

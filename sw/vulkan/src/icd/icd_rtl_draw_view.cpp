@@ -190,44 +190,101 @@ VkResult execute_copy_image_region2(VkDevice_T* device, VkImage_T* src,
         });
         return VK_SUCCESS;
     }
-    if (compressed) {
-        uint32_t block_w = 4, block_h = 4;
-        compressed_block_dims(fmt, &block_w, &block_h);
-        const uint32_t block_bytes = compressed_block_bytes(fmt);
+    if (compressed || is_compressed_image_format(dst->info.format)) {
+        uint32_t sbw = 1, sbh = 1, sbz = 1;
+        uint32_t dbw = 1, dbh = 1, dbz = 1;
+        format_texel_block_extent(src->info.format, &sbw, &sbh, &sbz);
+        format_texel_block_extent(dst->info.format, &dbw, &dbh, &dbz);
+        int64_t adj_dx = r.dst_offset.x;
+        int64_t adj_dy = r.dst_offset.y;
+        int64_t adj_dz = r.dst_offset.z;
+        int64_t adj_ew = 0, adj_eh = 0, adj_ed = 0;
+        if (!aurora::vk11::maint::copy_adjust_dst_extent(
+                r.extent.width, sbw, dbw, &adj_ew) ||
+            !aurora::vk11::maint::copy_adjust_dst_extent(
+                r.extent.height, sbh, dbh, &adj_eh) ||
+            !aurora::vk11::maint::copy_adjust_dst_extent(
+                r.extent.depth, sbz, dbz, &adj_ed)) {
+            *error = "image copy: destination extent is not size-compatible "
+                     "with the format block extents";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        (void)adj_dz;
+        const uint32_t elem_bytes = format_texel_block_bytes(fmt);
+        if (elem_bytes == 0 ||
+            elem_bytes != format_texel_block_bytes(dst->info.format)) {
+            *error = "image copy: compressed/uncompressed copy requires equal "
+                     "texel block byte sizes";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
         const uint64_t src_pitch = image_mip_pitch(src, src_mip);
         const uint64_t dst_pitch = image_mip_pitch(dst, dst_mip);
         const uint64_t src_slice = image_mip_slice_size(src, src_mip);
         const uint64_t dst_slice = image_mip_slice_size(dst, dst_mip);
-        const uint32_t row_blocks =
-            (r.extent.width + block_w - 1) / block_w;
-        const uint32_t rows = (r.extent.height + block_h - 1) / block_h;
+        if (r.src_offset.x % static_cast<int>(sbw) != 0 ||
+            r.src_offset.y % static_cast<int>(sbh) != 0 ||
+            adj_dx < 0 || adj_dy < 0 || adj_dz < 0 ||
+            adj_dx % static_cast<int>(dbw) != 0 ||
+            adj_dy % static_cast<int>(dbh) != 0 ||
+            adj_ew <= 0 || adj_eh <= 0 || adj_ed <= 0) {
+            *error = "image copy: block copy offset/extent is not block-aligned";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const uint32_t elems_x =
+            (r.extent.width + sbw - 1) / sbw;
+        const uint32_t elems_y =
+            (r.extent.height + sbh - 1) / sbh;
         const uint64_t row_bytes =
-            static_cast<uint64_t>(row_blocks) * block_bytes;
-        const uint32_t sx = r.src_offset.x / block_w;
-        const uint32_t sy = r.src_offset.y / block_h;
-        const uint32_t dx = r.dst_offset.x / block_w;
-        const uint32_t dy = r.dst_offset.y / block_h;
-        for_each_slice([&](uint32_t sl, uint32_t sz, uint32_t dl,
-                           uint32_t dz) {
+            static_cast<uint64_t>(elems_x) * elem_bytes;
+        const uint32_t sx = r.src_offset.x / static_cast<int>(sbw);
+        const uint32_t sy = r.src_offset.y / static_cast<int>(sbh);
+        const uint32_t dx = static_cast<uint32_t>(adj_dx) / dbw;
+        const uint32_t dy = static_cast<uint32_t>(adj_dy) / dbh;
+        const uint32_t dst_ext_z = static_cast<uint32_t>(adj_ed);
+        // Both compressed sides use the source block extent; compressed to
+        // uncompressed (and vice versa) maps each compressed block to exactly
+        // one uncompressed texel, so the source block count drives both loops.
+        const uint32_t depth_slices = r.extent.depth;
+        (void)dst_ext_z;
+        auto copy_slice = [&](uint32_t sl, uint32_t sz, uint32_t dl,
+                              uint32_t dz) {
             const uint64_t src_slice_base =
                 image_subresource_offset(src, sl, src_mip) +
                 static_cast<uint64_t>(sz) * src_slice;
             const uint64_t dst_slice_base =
                 image_subresource_offset(dst, dl, dst_mip) +
                 static_cast<uint64_t>(dz) * dst_slice;
-            for (uint32_t by = 0; by < rows; ++by) {
+            for (uint32_t by = 0; by < elems_y; ++by) {
                 const uint64_t src_off =
                     src_slice_base +
                     static_cast<uint64_t>(sy + by) * src_pitch +
-                    static_cast<uint64_t>(sx) * block_bytes;
+                    static_cast<uint64_t>(sx) * elem_bytes;
                 const uint64_t dst_off =
                     dst_slice_base +
                     static_cast<uint64_t>(dy + by) * dst_pitch +
-                    static_cast<uint64_t>(dx) * block_bytes;
+                    static_cast<uint64_t>(dx) * elem_bytes;
                 std::memmove(dp + dst_off, sp + src_off,
                              static_cast<size_t>(row_bytes));
             }
-        });
+        };
+        if (copy_3d_to_2d) {
+            for (uint32_t z = 0; z < depth_slices; ++z)
+                copy_slice(r.src_subresource.baseArrayLayer,
+                           r.src_offset.z + z,
+                           r.dst_subresource.baseArrayLayer + z, 0u);
+        } else if (copy_2d_to_3d) {
+            for (uint32_t l = 0; l < layers; ++l)
+                copy_slice(r.src_subresource.baseArrayLayer + l, 0u,
+                           r.dst_subresource.baseArrayLayer,
+                           r.dst_offset.z + l);
+        } else {
+            for (uint32_t layer = 0; layer < layers; ++layer)
+                for (uint32_t z = 0; z < depth_slices; ++z)
+                    copy_slice(r.src_subresource.baseArrayLayer + layer,
+                               r.src_offset.z + z,
+                               r.dst_subresource.baseArrayLayer + layer,
+                               r.dst_offset.z + z);
+        }
         return VK_SUCCESS;
     }
     const uint32_t src_pitch = image_mip_pitch(src, src_mip);
@@ -713,6 +770,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         return t < target.color_locations.size() ? target.color_locations[t]
                                                  : t;
     };
+    std::vector<uint32_t> color_row_pitches(color_count, 0);
+    uint32_t depth_row_pitch = 0;
     if (color_count > 4) {
         *error = "vkCmdDraw: 0..4 colour attachments are supported";
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -728,12 +787,22 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
     std::vector<uint32_t> color_formats(color_count, 0);
     for (uint32_t i = 0; i < color_count; ++i) {
         VkImage_T* ci = target.colors[i];
-        if (ci->info.extent.width < target.width ||
-            ci->info.extent.height < target.height) {
+        VkImageView_T* cv = i < target.color_views.size()
+                                ? target.color_views[i]
+                                : nullptr;
+        const ViewGeometry cg =
+            cv ? image_view_geometry(cv)
+               : ViewGeometry{};
+        if ((cv && (!cg.ok || cg.width < target.width ||
+                    cg.height < target.height)) ||
+            (!cv && (ci->info.extent.width < target.width ||
+                     ci->info.extent.height < target.height))) {
             *error = "vkCmdDraw: colour attachment " + std::to_string(i) +
-                     " extent is smaller than the framebuffer";
+                     " view extent is smaller than the framebuffer";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+        color_row_pitches[i] = cv ? static_cast<uint32_t>(cg.row_pitch)
+                                  : ci->row_pitch;
         if (image_sample_count(ci) != target.samples) {
             *error = "vkCmdDraw: colour attachment " + std::to_string(i) +
                      " sample count differs from attachment 0";
@@ -760,6 +829,22 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                      "unsupported)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
+    }
+    if (depth_image) {
+        const ViewGeometry dg =
+            target.depth_view ? image_view_geometry(target.depth_view)
+                              : ViewGeometry{};
+        if (target.depth_view &&
+            (!dg.ok || dg.width < target.width ||
+             dg.height < target.height)) {
+            *error = "vkCmdDraw: depth attachment view extent is smaller "
+                     "than the framebuffer";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        depth_row_pitch =
+            target.depth_view
+                ? static_cast<uint32_t>(dg.row_pitch)
+                : static_cast<uint32_t>(depth_image->row_pitch);
     }
     uint32_t depth_format = 0;
     if (depth_image &&
@@ -1388,7 +1473,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                 static_cast<uint32_t>(early_st.depthFailOp),
                 static_cast<uint32_t>(early_st.passOp), x, y, depth,
                 reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
-                0, 0, sample_index, sample_count, &target.color_formats);
+                0, 0, sample_index, sample_count, &target.color_formats,
+                &color_row_pitches, depth_row_pitch);
         };
         std::vector<uint8_t> kept_fragments;
         std::vector<aurora::RasterSampleInfo> kept_samples;
@@ -1612,7 +1698,8 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
                     reinterpret_cast<uint8_t*>(depth_pixels), &host_gfx,
-                    src1_word0, src1_word1, 0, 1, &target.color_formats);
+                    src1_word0, src1_word1, 0, 1, &target.color_formats,
+                    &color_row_pitches, depth_row_pitch);
                 if (passed && !fi.early_fragment_tests) ++query_count;
             } else {
                 if (i >= sample_info.size()) {
@@ -1719,7 +1806,7 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         const size_t sample_bpp =
                             depth_format == 2 ? 8 : 4;
                         sample_byte =
-                            static_cast<size_t>(y) * depth_image->row_pitch +
+                            static_cast<size_t>(y) * depth_row_pitch +
                             (static_cast<size_t>(x) * samples + s) *
                                 sample_bpp;
                         if (depth_format == 0) {
@@ -1824,10 +1911,12 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                         VkImage_T* ci = target.colors[t];
                         const uint64_t bpp =
                             format_bytes_per_pixel(color_fmt(t));
-                        uint8_t* cp = sample_color_ptrs[t] +
-                                      static_cast<uint64_t>(y) * ci->row_pitch +
-                                      (static_cast<uint64_t>(x) * samples + s) *
-                                          bpp;
+                        uint8_t* cp =
+                            sample_color_ptrs[t] +
+                            static_cast<uint64_t>(y) *
+                                (color_row_pitches[t] ? color_row_pitches[t]
+                                                      : ci->row_pitch) +
+                            (static_cast<uint64_t>(x) * samples + s) * bpp;
                         if (!masks[t]) continue;
                         if (is_narrow_color_attachment_format(
                                 color_fmt(t))) {

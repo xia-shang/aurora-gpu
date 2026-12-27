@@ -454,7 +454,8 @@ static VkResult query_image_format_properties_impl(
         if (query_array_compatible)
             volume_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+                            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT;
         if (!is_volume_image_format(format) || cube_flags ||
             (usage & ~volume_usage) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: 3D query "
@@ -466,6 +467,7 @@ static VkResult query_image_format_properties_impl(
         out.maxExtent = {
             4096, 4096, static_cast<uint32_t>(aurora::abi::TEXTURE_MAX_DEPTH)};
         out.maxMipLevels = volume_mip_levels();
+        if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) out.maxMipLevels = 1u;
         out.maxArrayLayers = 1;
         out.sampleCounts = VK_SAMPLE_COUNT_1_BIT;
         out.maxResourceSize = kMaxImageResourceSize;

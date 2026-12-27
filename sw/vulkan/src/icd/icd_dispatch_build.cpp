@@ -939,7 +939,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (integer_image && !view_ms) {
-                if (image->info.mipLevels != 1 ||
+                const bool single_view_mip =
+                    img.view->block_texel_view &&
+                    (img.view->mip_levels ? img.view->mip_levels : 1u) == 1u;
+                if ((image->info.mipLevels != 1 && !single_view_mip) ||
                     (img.view->mip_levels && img.view->mip_levels != 1)) {
                     *error = "integer sampled images support exactly one mip "
                              "level (no mip/LOD sampling)";
@@ -1016,12 +1019,22 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 *error = "TEX descriptor offset is outside the constant bank";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (img.view->block_texel_view) {
-                *error = "uncompressed block-texel image views are not "
-                         "supported by the sampled-image TEX path (use "
-                         "storage/attachment usage or a compressed view for "
-                         "sampling)";
-                return VK_ERROR_INITIALIZATION_FAILED;
+            // An uncompressed block-texel view of a compressed image is
+            // sampled as a grid of uncompressed texels whose texel size equals
+            // one compressed block.  The TEX descriptor below carries the
+            // view's block-grid dimensions, compressed row pitch and the
+            // view format encoding, so nearest/linear sampling and integer
+            // texelFetch read the raw block bytes exactly like imageLoad.
+            // The RTL TMU has no raw-block uncompressed format encoding
+            // (generic table formats are RefBackend-only); reject the
+            // sampled path loudly instead of dispatching an illegal format.
+            if (img.view->block_texel_view &&
+                device->backend->rtl_graphics()) {
+                *error = "uncompressed block-texel image views cannot be "
+                         "sampled on the RTL SimBackend (the TMU has no "
+                         "raw-block descriptor format); use storage/attachment "
+                         "usage or the RefBackend";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             const bool plane_view = img.view->ycbcr_plane_view;
             const uint32_t plane = img.view->ycbcr_plane;

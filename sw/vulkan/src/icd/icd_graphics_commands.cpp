@@ -1198,12 +1198,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           static_cast<int>(color_formats[i]));
                 return;
             }
-            if (rimg->info.extent.width !=
-                    color_images[i]->info.extent.width ||
-                rimg->info.extent.height !=
-                    color_images[i]->info.extent.height) {
+            if (image_view_effective_width(rv) !=
+                    image_view_effective_width(color_views[i]) ||
+                image_view_effective_height(rv) !=
+                    image_view_effective_height(color_views[i])) {
                 ICD_ERROR("vkCmdBeginRendering: colour attachment %u resolve "
-                          "extent does not match the colour attachment", i);
+                          "view extent does not match the colour attachment", i);
                 return;
             }
             for (uint32_t s = 0; s < color_count; ++s) {
@@ -1374,11 +1374,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "attachment must be 1x");
                 return;
             }
-            if (rimg->info.format != depth_image->info.format) {
-                ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve format "
-                          "%d must match the depth attachment format %d",
-                          static_cast<int>(rimg->info.format),
-                          static_cast<int>(depth_image->info.format));
+            if (drv->format != depth_view->format) {
+                ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve view "
+                          "format %d must match the depth attachment view "
+                          "format %d",
+                          static_cast<int>(drv->format),
+                          static_cast<int>(depth_view->format));
                 return;
             }
             if (image_view_effective_width(drv) !=
@@ -1644,11 +1645,12 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
                           "attachment must be 1x");
                 return;
             }
-            if (rimg->info.format != depth_image->info.format) {
-                ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve format "
-                          "%d must match the depth attachment format %d",
-                          static_cast<int>(rimg->info.format),
-                          static_cast<int>(depth_image->info.format));
+            if (srv->format != depth_view->format) {
+                ICD_ERROR("vkCmdBeginRendering: dynamic stencil resolve view "
+                          "format %d must match the depth attachment view "
+                          "format %d",
+                          static_cast<int>(srv->format),
+                          static_cast<int>(depth_view->format));
                 return;
             }
             if (image_view_effective_width(srv) !=
