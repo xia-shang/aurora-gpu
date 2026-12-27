@@ -1711,22 +1711,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 break;
             }
             if (bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) {
-                // Vulkan's divisor default is 1 for an instance-rate binding;
-                // an explicit divisor 0 has DIFFERENT semantics that this
-                // backend does not implement, so it is rejected loudly.
-                if (explicit_divisors.count(bd.binding) == 0)
-                    binding_divisors[bd.binding] = 1;
-                else if (binding_divisors[bd.binding] == 0) {
-                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
-                              "instance-rate with divisor 0; use divisor >= 1",
+                // Vulkan's divisor default is 1 for an instance-rate binding.
+                const bool explicit_div =
+                    explicit_divisors.count(bd.binding) != 0;
+                if (!explicit_div) binding_divisors[bd.binding] = 1;
+                const uint32_t divisor = binding_divisors[bd.binding];
+                if (explicit_div && divisor != 1 &&
+                    !d->vertex_attribute_divisor) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u divisor "
+                              "%u requires the vertexAttributeInstanceRate"
+                              "Divisor feature",
+                              bd.binding, divisor);
+                    vertex_state_ok = false;
+                    break;
+                }
+                if (explicit_div && divisor == 0 &&
+                    !d->vertex_attribute_zero_divisor) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u divisor "
+                              "0 requires the vertexAttributeInstanceRate"
+                              "ZeroDivisor feature",
                               bd.binding);
                     vertex_state_ok = false;
                     break;
                 }
-            } else if (binding_divisors[bd.binding] != 0) {
+            } else if (binding_divisors[bd.binding] != 0 ||
+                       explicit_divisors.count(bd.binding) != 0) {
                 ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
-                          "vertex-rate but declares divisor %u",
-                          bd.binding, binding_divisors[bd.binding]);
+                          "vertex-rate but declares a divisor description",
+                          bd.binding);
                 vertex_state_ok = false;
                 break;
             }

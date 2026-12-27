@@ -2086,6 +2086,11 @@ struct VkDevice_T {
     bool multi_draw_indirect = false;
     bool draw_indirect_first_instance = false;
     bool multi_draw = false;
+    // VK_EXT/KHR_vertex_attribute_divisor features.  The divisor > 1 path and
+    // the zero-divisor repeat-all-instances path are implemented by the input
+    // assembler and gated on these enabled bits.
+    bool vertex_attribute_divisor = false;
+    bool vertex_attribute_zero_divisor = false;
     // Enabled core features used by pipeline/rasterizer valid usage.
     bool depth_clamp = false;
     bool depth_bias_clamp = false;

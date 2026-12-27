@@ -136,6 +136,12 @@ struct GfxContext {
         VkPhysicalDeviceMultiDrawFeaturesEXT mdf{};
         mdf.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MULTI_DRAW_FEATURES_EXT;
         mdf.multiDraw = VK_TRUE;
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdf{};
+        vdf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+        vdf.vertexAttributeInstanceRateDivisor = VK_TRUE;
+        vdf.vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
+        mdf.pNext = &vdf;
         hqr.pNext = &mdf;
         VkPhysicalDeviceFeatures feat{};
         feat.depthClamp = VK_TRUE;
@@ -153,12 +159,13 @@ struct GfxContext {
         features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         features2.features = feat;
         features2.pNext = &hqr;
-        const char* gfx_exts[] = {"VK_EXT_multi_draw"};
+        const char* gfx_exts[] = {"VK_EXT_multi_draw",
+                                  "VK_EXT_vertex_attribute_divisor"};
         VkDeviceCreateInfo dci{};
         dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
         dci.queueCreateInfoCount = 1;
         dci.pQueueCreateInfos = &qci;
-        dci.enabledExtensionCount = 1;
+        dci.enabledExtensionCount = 2;
         dci.ppEnabledExtensionNames = gfx_exts;
         dci.pNext = &features2;
         VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
@@ -8943,6 +8950,337 @@ bool test_instancing(GfxContext& ctx, const char* out_path) {
     return ok;
 }
 
+// VK_EXT/VK_KHR_vertex_attribute_divisor semantics:
+//  * EXT spec 3 and KHR spec 1 advertised; both feature bits and the KHR
+//    supportsNonZeroFirstInstance property are truthful;
+//  * divisor N fetches firstInstance + floor((instanceIndex-firstInstance)/N)
+//    (firstInstance is NOT divided by N);
+//  * divisor 0 repeats the firstInstance record for every instance;
+//  * divisor 2 instancing works through vkCmdDrawIndirect identically to
+//    vkCmdDraw;
+//  * pipelines using divisor > 1 or 0 are rejected loudly unless the
+//    corresponding feature bits were enabled with the extension.
+bool test_vertex_divisor(GfxContext& ctx, VkRenderPass rp) {
+    bool ok = true;
+    {
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(ctx.phys, nullptr, &n,
+                                                      exts.data()));
+        uint32_t ext_ver = 0, khr_ver = 0;
+        for (const auto& e : exts) {
+            if (std::strcmp(e.extensionName,
+                            "VK_EXT_vertex_attribute_divisor") == 0)
+                ext_ver = e.specVersion;
+            if (std::strcmp(e.extensionName,
+                            "VK_KHR_vertex_attribute_divisor") == 0)
+                khr_ver = e.specVersion;
+        }
+        EXPECT(ext_ver == 3, "VK_EXT_vertex_attribute_divisor spec version 3");
+        EXPECT(khr_ver == 1, "VK_KHR_vertex_attribute_divisor spec version 1");
+    }
+    {
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(f.vertexAttributeInstanceRateDivisor == VK_TRUE &&
+                   f.vertexAttributeInstanceRateZeroDivisor == VK_TRUE,
+               "both vertex attribute divisor feature bits advertised true");
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT pe{};
+        pe.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT;
+        VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR pk{};
+        pk.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
+        pe.pNext = &pk;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &pe;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
+        EXPECT(pe.maxVertexAttribDivisor >= 65535 &&
+                   pk.maxVertexAttribDivisor == pe.maxVertexAttribDivisor,
+               "EXT and KHR maxVertexAttribDivisor cover 65535");
+        EXPECT(pk.supportsNonZeroFirstInstance == VK_TRUE,
+               "KHR supportsNonZeroFirstInstance advertised true");
+    }
+
+    Image img{};
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_image(ctx, &img, kW, kH);
+    ok = ok && create_framebuffer(ctx, rp, img, &fb);
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, inst_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    constexpr uint32_t kRecords = 24;
+    VkBuffer inst_buf = make_buffer(
+        ctx, kRecords * 4 * sizeof(float), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+        &inst_mem);
+    void* vb_map = nullptr;
+    void* inst_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    VK_CHECK(vkMapMemory(ctx.device, inst_mem, 0, VK_WHOLE_SIZE, 0,
+                         &inst_map));
+    std::memcpy(vb_map, kVertices, sizeof(kVertices));
+
+    auto clear_records = [&]() {
+        std::memset(inst_map, 0, kRecords * 4 * sizeof(float));
+    };
+    auto set_record = [&](uint32_t i, float x, float y, float z) {
+        float* rec = static_cast<float*>(inst_map) + i * 4;
+        rec[0] = x;
+        rec[1] = y;
+        rec[2] = z;
+        rec[3] = 0.0f;
+    };
+
+    VkPipeline pipe0 = VK_NULL_HANDLE, pipe2 = VK_NULL_HANDLE,
+               pipe4 = VK_NULL_HANDLE, pipe16 = VK_NULL_HANDLE;
+    ok = ok && create_instancing_pipeline(ctx, rp, &pipe0, 0);
+    ok = ok && create_instancing_pipeline(ctx, rp, &pipe2, 2);
+    ok = ok && create_instancing_pipeline(ctx, rp, &pipe4, 4);
+    ok = ok && create_instancing_pipeline(ctx, rp, &pipe16, 16);
+
+    auto render = [&](VkPipeline pipe, uint32_t instances,
+                      uint32_t first_instance, VkBuffer indirect,
+                      std::vector<uint8_t>* out) -> bool {
+        if (!run_commands(ctx)) return false;
+        VkClearValue clear{};
+        clear.color.float32[0] = 0.0f;
+        clear.color.float32[1] = 0.0f;
+        clear.color.float32[2] = 0.0f;
+        clear.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize offsets[2] = {0, 0};
+        VkBuffer bufs[2] = {vb, inst_buf};
+        vkCmdBindVertexBuffers(ctx.cb, 0, 2, bufs, offsets);
+        if (indirect)
+            vkCmdDrawIndirect(ctx.cb, indirect, 0, 1, 0);
+        else
+            vkCmdDraw(ctx.cb, 3, instances, 0, first_instance);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit(ctx)) return false;
+        *out = read_image_pixels(ctx, img);
+        return true;
+    };
+    auto expect_pixel = [&](const std::vector<uint8_t>& px, uint32_t x,
+                            uint32_t y, int exp_r, int exp_g,
+                            const char* what) {
+        if (px.size() != static_cast<size_t>(kW) * kH * 4) {
+            EXPECT(false, what);
+            return;
+        }
+        const uint8_t* p =
+            px.data() + (static_cast<size_t>(y) * kW + x) * 4;
+        const int dr = std::abs(static_cast<int>(p[0]) - exp_r);
+        const int dg = std::abs(static_cast<int>(p[1]) - exp_g);
+        EXPECT(dr <= 1 && dg <= 1 && p[3] == 255,
+               what);
+    };
+    auto unorm = [](uint32_t v) {
+        return static_cast<int>(std::lround((v / 16.0) * 255.0));
+    };
+
+    // A: divisor 16 with firstInstance 10 fetches record 10 (not record 0).
+    clear_records();
+    set_record(10, 0.0f, 0.0f, 1.0f);
+    {
+        std::vector<uint8_t> px;
+        ok = ok && render(pipe16, 1, 10, VK_NULL_HANDLE, &px);
+        expect_pixel(px, kW / 2, kH / 2, 255, unorm(10),
+                     "divisor 16 firstInstance 10 fetches record 10");
+    }
+    // B: divisor 0 repeats the firstInstance record for every instance.
+    clear_records();
+    set_record(10, 0.0f, 0.0f, 1.0f);
+    {
+        std::vector<uint8_t> px;
+        ok = ok && render(pipe0, 1, 10, VK_NULL_HANDLE, &px);
+        expect_pixel(px, kW / 2, kH / 2, 255, unorm(10),
+                     "divisor 0 fetches firstInstance record 10");
+    }
+    // C: divisor 4 with firstInstance 3 fetches record 3 (not record 0).
+    clear_records();
+    set_record(3, 0.0f, 0.0f, 1.0f);
+    {
+        std::vector<uint8_t> px;
+        ok = ok && render(pipe4, 1, 3, VK_NULL_HANDLE, &px);
+        expect_pixel(px, kW / 2, kH / 2, 255, unorm(3),
+                     "divisor 4 firstInstance 3 fetches record 3");
+    }
+    // D: divisor 2, firstInstance 4, 4 instances: instances 0/1 fetch record
+    // 4 (left), instances 2/3 fetch record 5 (right).  Both direct and
+    // indirect draws must produce the identical image.
+    clear_records();
+    set_record(4, -0.5f, 0.0f, 1.0f);
+    set_record(5, 0.5f, 0.0f, 1.0f);
+    {
+        std::vector<uint8_t> direct;
+        ok = ok && render(pipe2, 4, 4, VK_NULL_HANDLE, &direct);
+        expect_pixel(direct, kW / 4, kH / 2, 255, unorm(5),
+                     "divisor 2 firstInstance 4 draws left record 4 for "
+                     "instances 0/1");
+        expect_pixel(direct, (kW * 3) / 4, kH / 2, 255, unorm(7),
+                     "divisor 2 firstInstance 4 draws right record 5 for "
+                     "instances 2/3");
+        VkDeviceMemory ind_mem = VK_NULL_HANDLE;
+        VkBuffer ind_buf = make_buffer(ctx, sizeof(VkDrawIndirectCommand),
+                                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                       &ind_mem);
+        void* ind_map = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, ind_mem, 0, VK_WHOLE_SIZE, 0,
+                             &ind_map));
+        VkDrawIndirectCommand cmd{};
+        cmd.vertexCount = 3;
+        cmd.instanceCount = 4;
+        cmd.firstVertex = 0;
+        cmd.firstInstance = 4;
+        std::memcpy(ind_map, &cmd, sizeof cmd);
+        std::vector<uint8_t> indirect;
+        ok = ok && render(pipe2, 0, 0, ind_buf, &indirect);
+        EXPECT(direct == indirect,
+               "divisor 2 direct and indirect draws are byte-identical");
+        vkUnmapMemory(ctx.device, ind_mem);
+        vkDestroyBuffer(ctx.device, ind_buf, nullptr);
+        vkFreeMemory(ctx.device, ind_mem, nullptr);
+    }
+
+    // Feature gating: divisor > 1 needs the rate-divisor feature and
+    // divisor 0 needs the zero-divisor feature; both require the extension.
+    auto create_probe_device = [&](const char* ext_name, bool rate,
+                                   bool zero, bool bad_bool,
+                                   VkDevice* out) -> VkResult {
+        *out = VK_NULL_HANDLE;
+        VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT f{};
+        f.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+        f.vertexAttributeInstanceRateDivisor =
+            bad_bool ? static_cast<VkBool32>(2)
+                     : (rate ? VK_TRUE : VK_FALSE);
+        f.vertexAttributeInstanceRateZeroDivisor =
+            zero ? VK_TRUE : VK_FALSE;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &f2;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount = ext_name ? 1u : 0u;
+        dci.ppEnabledExtensionNames = ext_name ? &ext_name : nullptr;
+        return vkCreateDevice(ctx.phys, &dci, nullptr, out);
+    };
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_probe_device("VK_EXT_vertex_attribute_divisor", true,
+                                   false, false, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "EXT divisor device creates with rate feature only");
+        if (d) {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = d;
+            VkPipeline p2 = VK_NULL_HANDLE, p0 = VK_NULL_HANDLE;
+            EXPECT(create_instancing_pipeline(tc, rp, &p2, 2, 16, false),
+                   "divisor 2 pipeline accepted with rate feature");
+            EXPECT(!create_instancing_pipeline(tc, rp, &p0, 0, 16, true) &&
+                       p0 == VK_NULL_HANDLE,
+                   "divisor 0 pipeline rejected without zero-divisor feature");
+            if (p2) vkDestroyPipeline(d, p2, nullptr);
+            if (p0) vkDestroyPipeline(d, p0, nullptr);
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_probe_device("VK_KHR_vertex_attribute_divisor", true,
+                                   true, false, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "KHR divisor device creates with both features");
+        if (d) {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = d;
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(create_instancing_pipeline(tc, rp, &p, 0, 16, false),
+                   "KHR divisor 0 pipeline accepted with zero feature");
+            if (p) vkDestroyPipeline(d, p, nullptr);
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_probe_device(nullptr, true, true, false, &d) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   d == VK_NULL_HANDLE,
+               "divisor features require the extension to be enabled");
+    }
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_probe_device(nullptr, false, false, false, &d) ==
+                       VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "device without divisor extension/features creates");
+        if (d) {
+            GfxContext tc;
+            tc.phys = ctx.phys;
+            tc.device = d;
+            VkPipeline p = VK_NULL_HANDLE;
+            EXPECT(!create_instancing_pipeline(tc, rp, &p, 2, 16, true) &&
+                       p == VK_NULL_HANDLE,
+                   "divisor 2 pipeline rejected without rate feature");
+            if (p) vkDestroyPipeline(d, p, nullptr);
+            vkDestroyDevice(d, nullptr);
+        }
+    }
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_probe_device("VK_EXT_vertex_attribute_divisor", true,
+                                   true, true, &d) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT &&
+                   d == VK_NULL_HANDLE,
+               "non-boolean divisor feature value rejected");
+    }
+
+    if (pipe0) vkDestroyPipeline(ctx.device, pipe0, nullptr);
+    if (pipe2) vkDestroyPipeline(ctx.device, pipe2, nullptr);
+    if (pipe4) vkDestroyPipeline(ctx.device, pipe4, nullptr);
+    if (pipe16) vkDestroyPipeline(ctx.device, pipe16, nullptr);
+    vkUnmapMemory(ctx.device, inst_mem);
+    vkUnmapMemory(ctx.device, vb_mem);
+    vkDestroyBuffer(ctx.device, inst_buf, nullptr);
+    vkFreeMemory(ctx.device, inst_mem, nullptr);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (img.view) vkDestroyImageView(ctx.device, img.view, nullptr);
+    if (img.image) vkDestroyImage(ctx.device, img.image, nullptr);
+    if (img.memory) vkFreeMemory(ctx.device, img.memory, nullptr);
+    std::printf("test_graphics vertex_divisor: %s\n",
+                (ok && g_failures == 0) ? "PASS" : "FAIL");
+    return ok;
+}
+
 
 // S6.5 bounded shader/format/state breadth: dynamic viewport/scissor/line/
 // cull/front-face/depth commands, multi-draw indirect host arrays, format/
@@ -9782,6 +10120,7 @@ int main() {
         ok = ok && test_dynamic_rendering(ctx, rp);
         ok = ok && test_queries(ctx);
         ok = ok && test_rgba32f_attachment(ctx);
+        ok = ok && test_vertex_divisor(ctx, rp);
         ok = ok && test_unsupported(ctx, rp);
     }
 

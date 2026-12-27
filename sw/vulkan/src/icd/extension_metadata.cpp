@@ -39,6 +39,7 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_subgroup_extended_types", 1},
     {"VK_KHR_draw_indirect_count", 1},
     {"VK_EXT_vertex_attribute_divisor", 3},
+    {"VK_KHR_vertex_attribute_divisor", 1},
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_KHR_descriptor_update_template", 1},
     {"VK_EXT_conditional_rendering", 2},
@@ -367,6 +368,7 @@ const DepExtension kDepExtensions[] = {
     {"VK_EXT_shader_demote_to_helper_invocation", 32, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_texture_compression_astc_hdr", 34, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_EXT_vertex_attribute_divisor", 36, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_vertex_attribute_divisor", 36, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_16bit_storage", 38, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_storage_buffer_storage_class) OR (VK_VERSION_1_1)
     {"VK_KHR_8bit_storage", 40, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_storage_buffer_storage_class) OR (VK_VERSION_1_1)
     {"VK_KHR_buffer_device_address", 42, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_device_group) OR (VK_VERSION_1_1)

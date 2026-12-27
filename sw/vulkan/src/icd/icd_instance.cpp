@@ -918,7 +918,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
                 f->vertexAttributeInstanceRateDivisor = VK_TRUE;
-                f->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+                f->vertexAttributeInstanceRateZeroDivisor = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {

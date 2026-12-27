@@ -701,18 +701,29 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
             uint32_t divisor = 0;
             auto dit = p->graphics.divisors.find(ad.binding);
             if (dit != p->graphics.divisors.end()) divisor = dit->second;
-            // G6.10: divisor 0 fetches one element per vertex; divisor >= 1
-            // advances once every `divisor` instances, as
-            // floor(instanceIndex / divisor) * stride.
-            const uint64_t element_index =
-                divisor == 0
-                    ? vertex_index
-                    : static_cast<uint64_t>(instance_index) / divisor;
+            // Vertex-input address calculation (Vulkan spec "Vertex Input
+            // Address Calculation"): a vertex-rate binding advances per
+            // vertex. An instance-rate binding with divisor N advances every
+            // N instances from firstInstance:
+            //   offset = (firstInstance + (instanceIndex - firstInstance) / N)
+            // Divisor 0 repeats the firstInstance record for every instance.
+            const bool instance_rate =
+                bd->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
+            uint64_t element_index = vertex_index;
+            if (instance_rate) {
+                const uint64_t inst =
+                    static_cast<uint64_t>(instance_index) - cmd.first_instance;
+                element_index =
+                    divisor == 0
+                        ? static_cast<uint64_t>(cmd.first_instance)
+                        : static_cast<uint64_t>(cmd.first_instance) +
+                              inst / divisor;
+            }
             const uint64_t element_offset =
                 element_index * bd->stride + ad.offset;
             if (element_offset + attr_bytes > buf->size) {
                 *error = std::string("vkCmdDraw: ") +
-                         (divisor == 0
+                         (!instance_rate
                               ? "vertex " + std::to_string(vertex_index)
                               : "instance " +
                                     std::to_string(instance_index) +

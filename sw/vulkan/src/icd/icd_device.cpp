@@ -257,6 +257,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool multi_draw_indirect_enabled = false;
     bool draw_indirect_first_instance_enabled = false;
     bool multi_draw_requested = false;
+    bool vertex_attribute_divisor_requested = false;
+    bool vertex_attribute_zero_divisor_requested = false;
     bool storage_input_output_16_requested = false;
     bool shader_float16_requested = false;
     bool shader_int16_requested = false;
@@ -1015,13 +1017,20 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
-                if (f->vertexAttributeInstanceRateZeroDivisor) {
-                    ICD_ERROR("vkCreateDevice: "
-                              "vertexAttributeInstanceRateZeroDivisor is not "
-                              "supported (divisor 0 is rejected loudly)");
+                if (f->vertexAttributeInstanceRateDivisor != VK_FALSE &&
+                    f->vertexAttributeInstanceRateDivisor != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: vertexAttributeInstanceRate"
+                              "Divisor must be a boolean value");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
-                if (f->vertexAttributeInstanceRateDivisor) {
+                if (f->vertexAttributeInstanceRateZeroDivisor != VK_FALSE &&
+                    f->vertexAttributeInstanceRateZeroDivisor != VK_TRUE) {
+                    ICD_ERROR("vkCreateDevice: vertexAttributeInstanceRate"
+                              "ZeroDivisor must be a boolean value");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->vertexAttributeInstanceRateDivisor ||
+                    f->vertexAttributeInstanceRateZeroDivisor) {
                     bool ext_enabled = false;
                     for (uint32_t i = 0;
                          i < pCreateInfo->enabledExtensionCount; ++i)
@@ -1031,12 +1040,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                                         "VK_KHR_vertex_attribute_divisor") == 0)
                             ext_enabled = true;
                     if (!ext_enabled) {
-                        ICD_ERROR("vkCreateDevice: "
-                                  "vertexAttributeInstanceRateDivisor requires "
-                                  "the VK_EXT_vertex_attribute_divisor "
-                                  "extension to be enabled");
+                        ICD_ERROR("vkCreateDevice: vertex attribute divisor "
+                                  "features require VK_EXT_vertex_attribute_"
+                                  "divisor or VK_KHR_vertex_attribute_divisor "
+                                  "to be enabled");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
+                    if (f->vertexAttributeInstanceRateDivisor)
+                        vertex_attribute_divisor_requested = true;
+                    if (f->vertexAttributeInstanceRateZeroDivisor)
+                        vertex_attribute_zero_divisor_requested = true;
                 }
                 break;
             }
@@ -1757,6 +1770,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->draw_indirect_first_instance =
         draw_indirect_first_instance_enabled;
     dev->multi_draw = multi_draw_requested;
+    dev->vertex_attribute_divisor = vertex_attribute_divisor_requested;
+    dev->vertex_attribute_zero_divisor =
+        vertex_attribute_zero_divisor_requested;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();

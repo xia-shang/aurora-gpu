@@ -597,7 +597,7 @@ foreach(pair "vert:vertex" "frag:fragment")
   list(GET parts 1 stage)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/provoking.${ext}.spv"
-    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.0
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
             -o "${DEMO_SPV_DIR}/provoking.${ext}.spv"
     DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
