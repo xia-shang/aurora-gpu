@@ -335,6 +335,22 @@ namespace spirv_detail {
                     depth_relation_ = a[1];
                     return true;
                 }
+                if (a[1] == 4461) {  // SignedZeroInfNanPreserve
+                    if (!env_.has_capability(4466))
+                        return fail(error,
+                                    "SignedZeroInfNanPreserve execution mode "
+                                    "requires the SignedZeroInfNanPreserve "
+                                    "capability");
+                    if (a.size() != 3)
+                        return fail(error,
+                                    "malformed SignedZeroInfNanPreserve "
+                                    "execution mode");
+                    if (a[2] != 16 && a[2] != 32)
+                        return fail(error,
+                                    "SignedZeroInfNanPreserve width must be "
+                                    "16 or 32 (Float64 is not supported)");
+                    return true;
+                }
                 return fail(error, "unsupported execution mode " +
                                        std::to_string(a[1]));
             }
@@ -493,6 +509,21 @@ namespace spirv_detail {
             case OpSpecConstantComposite:
             case OpSpecConstantOp:
                 return handle_constant(op, a, error);
+            case OpUndef: {
+                if (a.size() != 2)
+                    return fail(error, "malformed OpUndef");
+                if (in_function_) return append(op, a);
+                // A module-scope OpUndef is a legal constant-shaped value; its
+                // contents are undefined, so materialize it as zero.  This is
+                // valid for any use that does not observe the undefined value
+                // (e.g. OpVectorShuffle padding operands).
+                Constant c;
+                c.type = a[0];
+                c.words = {0u};
+                c.null_constant = true;
+                constants_[a[1]] = c;
+                return true;
+            }
             case OpDecorate:
             case OpMemberDecorate:
                 return handle_decoration(op, a, error);
@@ -2260,22 +2291,72 @@ namespace spirv_detail {
                     return false;
             return true;
         }
-        if (t->kind == Type::Array) {
-            if (!v.array_value || v.array_count != t->count) return false;
+        if (t->kind == Type::Array || t->kind == Type::Struct) {
+            if (t->kind == Type::Array &&
+                (!v.array_value || v.array_count != t->count))
+                return false;
+            if (t->kind == Type::Struct && !v.struct_value) return false;
             const uint32_t expected = value_scalars(t);
-            if (expected == 0 || v.comps.size() != expected) return false;
-            const Type* st = scalar_of(t);
-            if (!st) return false;
-            const std::string sty = promoted_ty(*st);
-            if (sty.empty()) return false;
-            for (const Emitted& c : v.comps)
-                if (c.is_vector() || c.is_matrix() || c.ty != sty)
+            if (v.comps.size() != expected) return false;
+            std::vector<const Type*> leaves;
+            std::function<bool(const Type*)> collect =
+                [&](const Type* ct) -> bool {
+                if (!ct) return false;
+                if (ct->kind == Type::Vector) {
+                    const Type* et = type_of(ct->elem);
+                    if (!et || et->kind == Type::Vector ||
+                        et->kind == Type::Matrix ||
+                        et->kind == Type::Pointer)
+                        return false;
+                    for (uint32_t k = 0; k < ct->count; ++k)
+                        leaves.push_back(et);
+                    return true;
+                }
+                if (ct->kind == Type::Matrix) {
+                    const Type* col = type_of(ct->elem);
+                    if (!col || col->kind != Type::Vector) return false;
+                    const Type* et = type_of(col->elem);
+                    if (!et) return false;
+                    for (uint32_t c = 0; c < ct->count; ++c)
+                        for (uint32_t r = 0; r < col->count; ++r)
+                            leaves.push_back(et);
+                    return true;
+                }
+                if (ct->kind == Type::Array || ct->kind == Type::Struct) {
+                    if (ct->kind == Type::Array) {
+                        if (ct->count == 0) return false;
+                        const Type* elem = type_of(ct->elem);
+                        if (!elem) return false;
+                        for (uint32_t k = 0; k < ct->count; ++k)
+                            if (!collect(elem)) return false;
+                        return true;
+                    }
+                    for (uint32_t member : ct->members)
+                        if (!collect(type_of(member))) return false;
+                    return true;
+                }
+                if (ct->kind != Type::Bool && ct->kind != Type::Int &&
+                    ct->kind != Type::Float)
                     return false;
+                leaves.push_back(ct);
+                return true;
+            };
+            if (!collect(t) || leaves.size() != v.comps.size())
+                return false;
+            for (size_t k = 0; k < leaves.size(); ++k) {
+                const std::string sty = promoted_ty(*leaves[k]);
+                const Emitted& c = v.comps[k];
+                if (sty.empty() || c.is_vector() || c.is_matrix() ||
+                    c.is_array() || c.is_struct() || c.ty != sty)
+                    return false;
+            }
             return true;
         }
         if (t->kind == Type::Bool || t->kind == Type::Int ||
             t->kind == Type::Float) {
-            if (v.is_vector() || v.is_matrix()) return false;
+            if (v.is_vector() || v.is_matrix() || v.is_array() ||
+                v.is_struct() || v.tuple)
+                return false;
             const std::string sty = promoted_ty(*t);
             return !sty.empty() && v.ty == sty;
         }

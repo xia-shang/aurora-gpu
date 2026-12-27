@@ -884,7 +884,7 @@ namespace spirv_detail {
                                            "operand width mismatch");
                     const Type* et = type_of(rt->elem);
                     Emitted out;
-                    out.ty = llvm_scalar(*et);
+                    out.ty = promoted_ty(*et);
                     out.uniform = false;
                     for (uint32_t c = 0; c < rt->count; ++c) {
                         Emitted ce;
@@ -952,7 +952,7 @@ namespace spirv_detail {
                                            "width mismatch");
                     const Type* et = type_of(rt->elem);
                     Emitted out;
-                    out.ty = llvm_scalar(*et);
+                    out.ty = promoted_ty(*et);
                     out.uniform = false;
                     for (uint32_t c = 0; c < rt->count; ++c) {
                         Emitted ce;

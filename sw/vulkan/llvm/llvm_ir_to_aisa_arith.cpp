@@ -412,23 +412,76 @@ bool Backend::lower_fcmp(const std::string& lhs, const std::string& rest) {
     parse_typed(parts[1], &bty, &bv);
     Val a, b;
     if (!resolve(av, ty, &a) || !resolve(bv, ty, &b)) return false;
-    uint8_t aop = aisa::fp::FSETP_EQ;
-    if (pred == "oeq" || pred == "ueq") aop = aisa::fp::FSETP_EQ;
-    else if (pred == "one" || pred == "une") aop = aisa::fp::FSETP_NE;
-    else if (pred == "olt" || pred == "ult") aop = aisa::fp::FSETP_LT;
-    else if (pred == "ole" || pred == "ule") aop = aisa::fp::FSETP_LE;
-    else if (pred == "ogt" || pred == "ugt") aop = aisa::fp::FSETP_GT;
-    else if (pred == "oge" || pred == "uge") aop = aisa::fp::FSETP_GE;
+    uint8_t direct = 0;
+    bool has_direct = false;
+    bool invert = false;
+    bool or_lt_gt = false;
+    if (pred == "false" || pred == "true") {
+        vals_[lhs] = Val{Val::ImmInt, "i1", 0, 1,
+                         pred == "true" ? 1 : 0, 0, 0};
+        return true;
+    }
+    if (pred == "oeq") { direct = aisa::fp::FSETP_EQ; has_direct = true; }
+    else if (pred == "olt") { direct = aisa::fp::FSETP_LT; has_direct = true; }
+    else if (pred == "ole") { direct = aisa::fp::FSETP_LE; has_direct = true; }
+    else if (pred == "ogt") { direct = aisa::fp::FSETP_GT; has_direct = true; }
+    else if (pred == "oge") { direct = aisa::fp::FSETP_GE; has_direct = true; }
+    else if (pred == "une") { direct = aisa::fp::FSETP_NE; has_direct = true; }
+    else if (pred == "one") { or_lt_gt = true; }
+    else if (pred == "ueq") { or_lt_gt = true; invert = true; }
+    else if (pred == "ult") { direct = aisa::fp::FSETP_GE; has_direct = true; invert = true; }
+    else if (pred == "ule") { direct = aisa::fp::FSETP_GT; has_direct = true; invert = true; }
+    else if (pred == "ugt") { direct = aisa::fp::FSETP_LE; has_direct = true; invert = true; }
+    else if (pred == "uge") { direct = aisa::fp::FSETP_LT; has_direct = true; invert = true; }
+    else if (pred == "ord") { /* handled below */ }
+    else if (pred == "uno") { invert = true; /* handled below */ }
     else return fail("LLVM backend: unsupported fcmp predicate " + pred);
-    int pred_no = alloc_pred();
-    if (pred_no < 0) return false;
     int ra = -1, rb = -1;
     if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
-    b_.emit(aisa::make_fsetp(aop, pred_no, ra, rb));
-    Val bout;
-    if (!pred_to_bool(pred_no, &bout)) return false;
-    vals_[lhs] = bout;
+    auto cmp_reg = [&](uint8_t aop, int lhs_reg, int rhs_reg,
+                       int* out_reg) -> bool {
+        int p = alloc_pred();
+        if (p < 0) return false;
+        b_.emit(aisa::make_fsetp(aop, p, lhs_reg, rhs_reg));
+        int rd = alloc_regs(1);
+        if (rd < 0) {
+            free_pred(p);
+            return false;
+        }
+        b_.emit(aisa::make_p2r(rd, p));
+        free_pred(p);
+        *out_reg = rd;
+        return true;
+    };
+    int result = -1;
+    if (has_direct) {
+        if (!cmp_reg(direct, ra, rb, &result)) return false;
+    } else if (or_lt_gt) {
+        int lt = -1, gt = -1;
+        if (!cmp_reg(aisa::fp::FSETP_LT, ra, rb, &lt)) return false;
+        if (!cmp_reg(aisa::fp::FSETP_GT, ra, rb, &gt)) {
+            free_regs(lt, 1);
+            return false;
+        }
+        b_.emit(aisa::make_alu(aisa::alu::OR, lt, lt, gt, aisa::TYP_U32));
+        free_regs(gt, 1);
+        result = lt;
+    } else {  // ord / uno
+        int ax = -1, bx = -1;
+        if (!cmp_reg(aisa::fp::FSETP_EQ, ra, ra, &ax)) return false;
+        if (!cmp_reg(aisa::fp::FSETP_EQ, rb, rb, &bx)) {
+            free_regs(ax, 1);
+            return false;
+        }
+        b_.emit(aisa::make_alu(aisa::alu::AND, ax, ax, bx, aisa::TYP_U32));
+        free_regs(bx, 1);
+        result = ax;
+    }
+    if (invert)
+        b_.emit(aisa::make_alu_imm(aisa::alu::XOR, result, result, 1,
+                                   aisa::TYP_U32));
+    vals_[lhs] = Val{Val::Reg, "i1", result, 1, 0, 0, 0};
     return true;
 }
 
@@ -653,6 +706,35 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                 b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 16));
             }
             vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
+        if ((from_ty == "i8" || from_ty == "i16") && to_ty == "i64") {
+            // LLVM instcombine can fold a chained narrow->i32->i64 extension
+            // back into one i8/i16 -> i64 cast.  The AISA EXT64 word takes a
+            // full 32-bit source, so widen to i32 with the same signedness
+            // rule and then extend to i64.
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int r32 = alloc_regs(1);
+            if (r32 < 0) return false;
+            if (op == "zext") {
+                materialize_int(kScratchB, from_ty == "i8" ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, r32, ra, kScratchB));
+            } else if (from_ty == "i8") {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, r32, ra, 24));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, r32, r32, 24));
+            } else {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, r32, ra, 16));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, r32, r32, 16));
+            }
+            int rd = alloc_regs(2);
+            if (rd < 0) {
+                free_regs(r32, 1);
+                return false;
+            }
+            b_.emit(aisa::make_sys_ext64(op == "sext", rd, r32));
+            free_regs(r32, 1);
+            vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
             return true;
         }
         return fail("LLVM backend: " + op + " from " + from_ty + " to " +

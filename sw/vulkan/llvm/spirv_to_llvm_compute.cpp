@@ -886,13 +886,20 @@ namespace spirv_detail {
         uint32_t w0 = 0, c0 = 0, w1 = 0, c1 = 0;
         if (!shape(rt->members[0], &w0, &c0) ||
             !shape(rt->members[1], &w1, &c1) || w0 != w1 || c0 != c1 ||
-            (w0 != 32 && w0 != 64))
+            (w0 != 8 && w0 != 16 && w0 != 32 && w0 != 64))
             return fail(error,
                         "extended integer arithmetic requires matching "
-                        "32/64-bit integer struct members");
+                        "8/16/32/64-bit integer struct members");
         const uint32_t width = w0;
         const uint32_t ncomp = c0;
         const std::string ty = width == 64 ? "i64" : "i32";
+        auto member_signed = [&](uint32_t member_type_id) -> bool {
+            const Type* mt = type_of(member_type_id);
+            if (mt && mt->kind == Type::Vector) mt = type_of(mt->elem);
+            return mt && mt->kind == Type::Int && mt->is_signed;
+        };
+        const bool low_signed = member_signed(rt->members[0]);
+        const bool high_signed = member_signed(rt->members[1]);
         Emitted a, b;
         if (!operand(ins.args[2], &a, error) ||
             !operand(ins.args[3], &b, error))
@@ -908,10 +915,49 @@ namespace spirv_detail {
                                    "operands must match the result shape");
         }
 
+        auto narrow_member = [&](const std::string& raw, bool sign,
+                                 Emitted* out) {
+            out->ty = "i32";
+            const std::string narrow = tmp_expr(
+                "trunc i32 " + raw + " to i" + std::to_string(width));
+            out->text = tmp_expr(
+                std::string(sign ? "sext i" : "zext i") +
+                std::to_string(width) + " " + narrow + " to i32");
+        };
+
         auto scalar_op = [&](const Emitted& x, const Emitted& y,
                              Emitted* low_out, Emitted* high_out) -> bool {
             if (ins.op == OpIAddCarry || ins.op == OpISubBorrow) {
                 const bool add = ins.op == OpIAddCarry;
+                if (width < 32) {
+                    const uint32_t mask = (1u << width) - 1u;
+                    const std::string xr = tmp_expr(
+                        "and i32 " + x.text + ", " + std::to_string(mask));
+                    const std::string yr = tmp_expr(
+                        "and i32 " + y.text + ", " + std::to_string(mask));
+                    const std::string sum = tmp_expr(
+                        std::string(add ? "add i32 " : "sub i32 ") + xr +
+                        ", " + yr);
+                    std::string raw_low;
+                    std::string pred;
+                    if (add) {
+                        raw_low = tmp_expr(
+                            "and i32 " + sum + ", " + std::to_string(mask));
+                        pred = tmp_expr("icmp ugt i32 " + sum + ", " +
+                                        std::to_string(mask));
+                    } else {
+                        raw_low = tmp_expr(
+                            "and i32 " + sum + ", " + std::to_string(mask));
+                        pred = tmp_expr("icmp ult i32 " + xr + ", " + yr);
+                    }
+                    const std::string flag = tmp_expr(
+                        "select i1 " + pred + ", i32 1, i32 0");
+                    narrow_member(raw_low, low_signed, low_out);
+                    narrow_member(flag, high_signed, high_out);
+                    low_out->uniform = x.uniform && y.uniform;
+                    high_out->uniform = x.uniform && y.uniform;
+                    return true;
+                }
                 const std::string first = tmp_expr(
                     std::string(add ? "add " : "sub ") + ty + " " +
                     x.text + ", " + y.text);
@@ -931,6 +977,40 @@ namespace spirv_detail {
                 return true;
             }
             const bool is_signed = ins.op == OpSMulExtended;
+            if (width < 32) {
+                const uint32_t mask = (1u << width) - 1u;
+                std::string ax, ay;
+                if (is_signed) {
+                    const std::string nx = tmp_expr(
+                        "trunc i32 " + x.text + " to i" +
+                        std::to_string(width));
+                    const std::string ny = tmp_expr(
+                        "trunc i32 " + y.text + " to i" +
+                        std::to_string(width));
+                    ax = tmp_expr("sext i" + std::to_string(width) + " " +
+                                  nx + " to i32");
+                    ay = tmp_expr("sext i" + std::to_string(width) + " " +
+                                  ny + " to i32");
+                } else {
+                    ax = tmp_expr("and i32 " + x.text + ", " +
+                                  std::to_string(mask));
+                    ay = tmp_expr("and i32 " + y.text + ", " +
+                                  std::to_string(mask));
+                }
+                const std::string prod = tmp_expr("mul i32 " + ax + ", " + ay);
+                const std::string lo = tmp_expr(
+                    "and i32 " + prod + ", " + std::to_string(mask));
+                const std::string hi_sh =
+                    tmp_expr("lshr i32 " + prod + ", " +
+                             std::to_string(width));
+                const std::string hi = tmp_expr(
+                    "and i32 " + hi_sh + ", " + std::to_string(mask));
+                narrow_member(lo, low_signed, low_out);
+                narrow_member(hi, high_signed, high_out);
+                low_out->uniform = x.uniform && y.uniform;
+                high_out->uniform = x.uniform && y.uniform;
+                return true;
+            }
             if (width == 32) {
                 std::string wa, wb;
                 if (is_signed) {
@@ -1087,7 +1167,7 @@ namespace spirv_detail {
             Emitted out;
             out.matrix = true;
             out.rows = col->count;
-            out.ty = llvm_scalar(*type_of(col->elem));
+            out.ty = promoted_ty(*type_of(col->elem));
             out.uniform = a.uniform && b.uniform;
             for (size_t c = 0; c < a.comps.size(); ++c) {
                 Emitted ce;
@@ -1102,7 +1182,7 @@ namespace spirv_detail {
         }
         if (rt->kind == Type::Vector) {
             Emitted out;
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            out.ty = promoted_ty(*type_of(rt->elem));
             out.uniform = a.uniform && b.uniform;
             for (uint32_t c = 0; c < rt->count; ++c) {
                 Emitted ce;
@@ -1837,8 +1917,44 @@ namespace spirv_detail {
         if (!operand(ins.args[3], &a, error) ||
             !operand(ins.args[4], &b, error))
             return false;
+        if (rt->kind == Type::Matrix || rt->kind == Type::Array ||
+            rt->kind == Type::Struct) {
+            if (c.is_vector() || c.ty != "i1")
+                return fail(error, "aggregate OpSelect condition must be a "
+                                   "scalar bool");
+            std::vector<uint32_t> leaves;
+            if (!leaf_scalar_types(result_type, &leaves, error))
+                return false;
+            std::vector<Emitted> fa, fb;
+            if (!flatten_emitted_scalars(a, &fa, error) ||
+                !flatten_emitted_scalars(b, &fb, error))
+                return false;
+            if (fa.size() != leaves.size() || fb.size() != leaves.size())
+                return fail(error, "aggregate OpSelect operand shape "
+                                   "mismatch");
+            std::vector<Emitted> selected;
+            selected.reserve(leaves.size());
+            for (size_t k = 0; k < leaves.size(); ++k) {
+                const Type* lt = type_of(leaves[k]);
+                const std::string want = lt ? promoted_ty(*lt) : "";
+                if (want.empty() || fa[k].ty != want || fb[k].ty != want)
+                    return fail(error, "aggregate OpSelect component type "
+                                       "mismatch");
+                Emitted ce;
+                if (!select_scalar(c, fa[k], fb[k], &ce, error))
+                    return false;
+                selected.push_back(ce);
+            }
+            Emitted out;
+            if (!build_aggregate_view(result_type, selected, 0,
+                                      c.uniform && a.uniform && b.uniform,
+                                      &out, error))
+                return false;
+            values_[result_id] = out;
+            return true;
+        }
         if (rt->kind == Type::Vector) {
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            out.ty = promoted_ty(*type_of(rt->elem));
             for (uint32_t k = 0; k < rt->count; ++k) {
                 Emitted ce;
                 const Emitted& ck = c.is_vector() ? c.comp(k) : c;
@@ -1875,7 +1991,337 @@ namespace spirv_detail {
         return true;
     }
 
+    bool Frontend::bitcast_insn(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpBitcast");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        const Type* st = type_of(value_type_id(ins.args[2]));
+        if (!rt)
+            return fail(error, "OpBitcast has an unknown result type");
+        Emitted a;
+        if (!operand(ins.args[2], &a, error)) return false;
+        if (!st) {
+            if (rt->kind != Type::Vector && !a.is_vector()) {
+                Emitted out;
+                if (!convert_scalar(OpBitcast, result_type, st, a, false,
+                                    &out, error))
+                    return false;
+                values_[result_id] = out;
+                return true;
+            }
+            return fail(error, "OpBitcast has an unknown operand type");
+        }
+        if (rt->kind == Type::Bool || st->kind == Type::Bool ||
+            rt->kind == Type::Pointer || st->kind == Type::Pointer)
+            return fail(error, "OpBitcast requires integer/float scalar or "
+                               "vector types");
+        auto scalar_width = [](const Type* t) -> uint32_t {
+            if (!t) return 0;
+            if (t->kind == Type::Int || t->kind == Type::Float)
+                return t->width;
+            return 0;
+        };
+        auto is_supported_scalar = [](const Type* t) -> bool {
+            if (!t) return false;
+            if (t->kind == Type::Int)
+                return t->width == 8 || t->width == 16 ||
+                       t->width == 32 || t->width == 64;
+            if (t->kind == Type::Float)
+                return t->width == 16 || t->width == 32;
+            return false;
+        };
+        const bool s_vec = st->kind == Type::Vector;
+        const bool r_vec = rt->kind == Type::Vector;
+        const Type* se = s_vec ? type_of(st->elem) : st;
+        const Type* re = r_vec ? type_of(rt->elem) : rt;
+        if (!is_supported_scalar(se) || !is_supported_scalar(re))
+            return fail(error, "OpBitcast supports integer/float scalar and "
+                               "vector of 8/16/32/64-bit integers or 16/32-bit "
+                               "floats");
+        const uint32_t sew = scalar_width(se);
+        const uint32_t rew = scalar_width(re);
+        if (!s_vec && !r_vec) {
+            if (sew != rew)
+                return fail(error, "OpBitcast scalar widths do not match");
+            Emitted out;
+            if (!convert_scalar(OpBitcast, result_type, se, a, false, &out,
+                                error))
+                return false;
+            values_[result_id] = out;
+            return true;
+        }
+        if (s_vec) {
+            if (!a.is_vector() || a.count() != st->count)
+                return fail(error, "OpBitcast vector operand width mismatch");
+        } else if (a.is_vector()) {
+            return fail(error, "OpBitcast scalar operand has vector shape");
+        }
+        const uint64_t s_total = static_cast<uint64_t>(st->count) * sew;
+        const uint64_t r_total = static_cast<uint64_t>(rt->count) * rew;
+        const uint64_t s_total_eff = s_vec ? s_total : sew;
+        const uint64_t r_total_eff = r_vec ? r_total : rew;
+        if (s_total_eff != r_total_eff)
+            return fail(error, "OpBitcast operand and result bit widths do "
+                               "not match");
+        const uint64_t total = s_total_eff;
+        if (total == 0 || total > 128 ||
+            (s_vec && r_vec &&
+             s_total > 64 && !(st->count == rt->count && sew == rew)))
+            return fail(error, "OpBitcast vector repacking above 64 bits "
+                               "requires matching component widths");
+        const std::string wide_ty = total > 32 ? "i64" : "i32";
+
+        // Raw integer bits of one source scalar component, zero-extended to
+        // the packed width when total > component width.
+        auto source_raw = [&](const Type* ct, const Emitted& e,
+                              std::string* text) -> bool {
+            const uint32_t w = scalar_width(ct);
+            if (ct->kind == Type::Int) {
+                if (w == 64) {
+                    if (e.ty != "i64")
+                        return fail(error, "OpBitcast 64-bit integer operand "
+                                           "has a bad IR type");
+                    *text = e.text;
+                    return true;
+                }
+                if (e.ty != "i32" && e.ty != "i16" && e.ty != "i8")
+                    return fail(error, "OpBitcast integer component has a bad "
+                                       "IR type");
+                std::string raw = e.text;
+                if (e.ty == "i16")
+                    raw = tmp_expr("zext i16 " + raw + " to i32");
+                else if (e.ty == "i8")
+                    raw = tmp_expr("zext i8 " + raw + " to i32");
+                if (w < 32) {
+                    const uint32_t mask = (1u << w) - 1u;
+                    raw = tmp_expr("and i32 " + raw + ", " +
+                                   std::to_string(mask));
+                }
+                if (total > 32)
+                    raw = tmp_expr("zext i32 " + raw + " to i64");
+                *text = raw;
+                return true;
+            }
+            if (ct->kind == Type::Float && ct->width == 16) {
+                if (e.ty != "i16")
+                    return fail(error, "OpBitcast float16 component is not "
+                                       "raw i16");
+                std::string raw = tmp_expr("zext i16 " + e.text + " to i32");
+                if (total > 32)
+                    raw = tmp_expr("zext i32 " + raw + " to i64");
+                *text = raw;
+                return true;
+            }
+            if (ct->kind == Type::Float && ct->width == 32) {
+                if (e.ty != "float")
+                    return fail(error, "OpBitcast float32 component has a "
+                                       "bad IR type");
+                std::string raw = tmp_expr("bitcast float " + e.text +
+                                           " to i32");
+                if (total > 32)
+                    raw = tmp_expr("zext i32 " + raw + " to i64");
+                *text = raw;
+                return true;
+            }
+            return fail(error, "OpBitcast operand component type is not "
+                               "supported");
+        };
+
+        // Construct a result scalar component from raw bits already shifted
+        // and masked to its width (an i32 for <=32-bit, i64 for 64-bit).
+        auto build_component = [&](const Type* ct, const std::string& raw) {
+            Emitted ce;
+            const uint32_t w = scalar_width(ct);
+            if (ct->kind == Type::Int) {
+                if (w == 64) {
+                    ce.ty = "i64";
+                    ce.text = raw;
+                } else if (w == 32) {
+                    std::string in = raw;
+                    if (total > 32)
+                        in = tmp_expr("trunc i64 " + in + " to i32");
+                    ce.ty = "i32";
+                    ce.text = in;
+                } else {
+                    std::string in = raw;
+                    if (total > 32)
+                        in = tmp_expr("trunc i64 " + in + " to i32");
+                    if (w < 32) {
+                        const uint32_t mask = (1u << w) - 1u;
+                        in = tmp_expr("and i32 " + in + ", " +
+                                      std::to_string(mask));
+                    }
+                    const std::string narrow = tmp_expr(
+                        "trunc i32 " + in + " to i" + std::to_string(w));
+                    ce.ty = "i32";
+                    ce.text = tmp_expr(
+                        std::string(ct->is_signed ? "sext i" : "zext i") +
+                        std::to_string(w) + " " + narrow + " to i32");
+                }
+            } else if (ct->kind == Type::Float && ct->width == 16) {
+                std::string in = raw;
+                if (total > 32)
+                    in = tmp_expr("trunc i64 " + in + " to i32");
+                in = tmp_expr("and i32 " + in + ", 65535");
+                ce.ty = "i16";
+                ce.text = tmp_expr("trunc i32 " + in + " to i16");
+            } else if (ct->kind == Type::Float && ct->width == 32) {
+                std::string in = raw;
+                if (total > 32)
+                    in = tmp_expr("trunc i64 " + in + " to i32");
+                ce.ty = "float";
+                ce.text = tmp_expr("bitcast i32 " + in + " to float");
+            }
+            return ce;
+        };
+
+        auto pack_vector = [&](const Type* ct, const Emitted& vec,
+                               std::string* acc) -> bool {
+            std::string result;
+            for (uint32_t c = 0; c < ct->count; ++c) {
+                std::string raw;
+                if (!source_raw(type_of(ct->elem), vec.comp(c), &raw))
+                    return false;
+                const uint32_t w = scalar_width(type_of(ct->elem));
+                const uint64_t shift = static_cast<uint64_t>(c) * w;
+                if (shift != 0) {
+                    if (shift >= 64)
+                        return fail(error, "OpBitcast pack shift out of "
+                                           "range");
+                    raw = tmp_expr("shl " + wide_ty + " " + raw + ", " +
+                                   std::to_string(shift));
+                }
+                if (c == 0) result = raw;
+                else result = tmp_expr("or " + wide_ty + " " + result +
+                                       ", " + raw);
+            }
+            if (result.empty())
+                return fail(error, "OpBitcast vector has no components");
+            *acc = result;
+            return true;
+        };
+
+        auto unpack_vector = [&](const Type* ct, const std::string& acc,
+                                 bool uniform, Emitted* out) -> bool {
+            out->ty = promoted_ty(*type_of(ct->elem));
+            out->uniform = uniform;
+            for (uint32_t c = 0; c < ct->count; ++c) {
+                const uint32_t w = scalar_width(type_of(ct->elem));
+                std::string raw = acc;
+                const uint64_t shift = static_cast<uint64_t>(c) * w;
+                if (shift != 0) {
+                    if (shift >= 64)
+                        return fail(error, "OpBitcast unpack shift out of "
+                                           "range");
+                    raw = tmp_expr("lshr " + wide_ty + " " + raw + ", " +
+                                   std::to_string(shift));
+                }
+                if (w <= 32) {
+                    if (total > 32)
+                        raw = tmp_expr("trunc i64 " + raw + " to i32");
+                    if (w < 32) {
+                        const uint32_t mask =
+                            w == 32 ? 0xffffffffu : ((1u << w) - 1u);
+                        raw = tmp_expr("and i32 " + raw + ", " +
+                                       std::to_string(mask));
+                    }
+                } else if (total > 32 && raw.find("lshr") != std::string::npos) {
+                    // raw already i64.
+                }
+                Emitted ce = build_component(type_of(ct->elem), raw);
+                out->comps.push_back(ce);
+                out->uniform = out->uniform && ce.uniform;
+            }
+            return true;
+        };
+
+        // scalar -> vector
+        if (!s_vec && r_vec) {
+            std::string acc;
+            if (!source_raw(st, a, &acc)) return false;
+            Emitted out;
+            if (!unpack_vector(rt, acc, a.uniform, &out)) return false;
+            values_[result_id] = out;
+            return true;
+        }
+        // vector -> scalar
+        if (s_vec && !r_vec) {
+            std::string acc;
+            if (!pack_vector(st, a, &acc)) return false;
+            if (rt->kind == Type::Int && rt->width == 64) {
+                Emitted out;
+                out.ty = "i64";
+                out.uniform = a.uniform;
+                out.text = acc;
+                values_[result_id] = out;
+                return true;
+            }
+            if (rt->kind == Type::Int && rt->width <= 32) {
+                if (rt->width < 32) {
+                    const uint32_t mask = (1u << rt->width) - 1u;
+                    acc = tmp_expr("and i32 " + acc + ", " +
+                                   std::to_string(mask));
+                }
+                Emitted out;
+                out.ty = "i32";
+                out.uniform = a.uniform;
+                if (rt->width == 32) {
+                    out.text = acc;
+                } else {
+                    const std::string narrow = tmp_expr(
+                        "trunc i32 " + acc + " to i" +
+                        std::to_string(rt->width));
+                    out.text = tmp_expr(
+                        std::string(rt->is_signed ? "sext i" : "zext i") +
+                        std::to_string(rt->width) + " " + narrow + " to i32");
+                }
+                values_[result_id] = out;
+                return true;
+            }
+            Emitted comp = build_component(rt, acc);
+            comp.uniform = a.uniform;
+            values_[result_id] = comp;
+            return true;
+        }
+        // vector -> vector
+        if (st->count == rt->count && sew == rew) {
+            Emitted out;
+            out.ty = promoted_ty(*re);
+            out.uniform = a.uniform;
+            for (uint32_t c = 0; c < st->count; ++c) {
+                std::string raw;
+                if (!source_raw(se, a.comp(c), &raw)) return false;
+                if (sew < 32) {
+                    if (total > 32)
+                        raw = tmp_expr("trunc i64 " + raw + " to i32");
+                    const uint32_t mask = (1u << sew) - 1u;
+                    raw = tmp_expr("and i32 " + raw + ", " +
+                                   std::to_string(mask));
+                }
+                Emitted ce = build_component(re, raw);
+                ce.uniform = a.comp(c).uniform;
+                out.comps.push_back(ce);
+                out.uniform = out.uniform && ce.uniform;
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        // Different vector shapes with the same total <= 64 bits.
+        if (total > 64)
+            return fail(error, "OpBitcast vector repacking above 64 bits "
+                               "requires matching component widths");
+        std::string acc;
+        if (!pack_vector(st, a, &acc)) return false;
+        Emitted out;
+        if (!unpack_vector(rt, acc, a.uniform, &out)) return false;
+        values_[result_id] = out;
+        return true;
+    }
+
     bool Frontend::convert(const Insn& ins, std::string* error) {
+        if (ins.op == OpBitcast) return bitcast_insn(ins, error);
         if (ins.args.size() < 3) return fail(error, "malformed conversion");
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
@@ -1883,12 +2329,16 @@ namespace spirv_detail {
         if (!operand(ins.args[2], &a, error)) return false;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "conversion result has an unknown type");
-        const uint32_t src_tid = value_type_id(ins.args[2]);
-        const Type* src_t = src_tid ? type_of(src_tid) : nullptr;
+        const uint32_t source_type_id = value_type_id(ins.args[2]);
+        const Type* src_t = source_type_id ? type_of(source_type_id) : nullptr;
         if (!src_t)
             return fail(error, "conversion source operand %" +
                                    std::to_string(ins.args[2]) +
                                    " has an unknown type");
+        const uint32_t scalar_source_type_id =
+            (src_t->kind == Type::Vector && rt->kind == Type::Vector)
+                ? src_t->elem
+                : source_type_id;
         bool round_to_zero = false;
         auto rdit = decorations_.find(result_id);
         if (rdit != decorations_.end() && rdit->second.has_fp_rounding)
@@ -1904,11 +2354,15 @@ namespace spirv_detail {
                             "vector conversion source type does not match "
                             "operand shape");
             Emitted out;
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            out.ty = promoted_ty(*type_of(rt->elem));
+            if (!a.is_vector() || a.count() != rt->count)
+                return fail(error, "conversion vector operand width "
+                                   "mismatch");
             for (uint32_t k = 0; k < rt->count; ++k) {
                 Emitted ce;
                 if (!convert_scalar(ins.op, rt->elem, src_elem, a.comp(k),
-                                    round_to_zero, &ce, error))
+                                    round_to_zero, &ce, error,
+                                    scalar_source_type_id))
                     return false;
                 out.comps.push_back(ce);
             }
@@ -1922,7 +2376,7 @@ namespace spirv_detail {
                         "vector conversion source for a scalar result");
         Emitted out;
         if (!convert_scalar(ins.op, result_type, src_t, a, round_to_zero,
-                            &out, error))
+                            &out, error, source_type_id))
             return false;
         values_[result_id] = out;
         return true;
@@ -2108,7 +2562,7 @@ namespace spirv_detail {
     bool Frontend::convert_scalar(uint16_t op, uint32_t type_id,
                         const Type* src_t, const Emitted& a,
                         bool round_to_zero, Emitted* out,
-                        std::string* error) {
+                        std::string* error, uint32_t source_type_id) {
         const Type* t = type_of(type_id);
         if (!t) return fail(error, "conversion result has an unknown type");
         if (a.ty == "double" || (t->kind == Type::Float && t->width == 64))
@@ -2319,87 +2773,124 @@ namespace spirv_detail {
                      t->width != 64))
                     return fail(error, "SConvert/UConvert result must be an "
                                        "8/16/32/64-bit integer");
-                if (!src_t || src_t->kind != Type::Int ||
-                    (src_t->width != 8 && src_t->width != 16 &&
-                     src_t->width != 32 && src_t->width != 64))
-                    return fail(error, "SConvert/UConvert source must be an "
-                                       "8/16/32/64-bit integer");
-                const uint32_t sw = src_t->width;
-                const bool sign_ext = op == OpSConvert;
-                const uint32_t dw = t->width;
-                if (dw <= 32 && sw <= 32) {
-                    out->ty = "i32";
-                    std::string base;
-                    if (sw < 32) {
-                        // Narrow the promoted i32 representation back to the
-                        // declared source width before extending.  This is
-                        // what distinguishes e.g. OpUConvert %u32 %i16 from a
-                        // raw sign-extended i32 value.
-                        const std::string mask =
-                            sw == 8 ? "255" : "65535";
-                        const std::string raw = tmp_expr(
-                            "and i32 " + a.text + ", " + mask);
-                        base = tmp_expr(
-                            std::string(sign_ext ? "sext i" : "zext i") +
-                            std::to_string(sw) + " " +
-                            tmp_expr("trunc i32 " + raw + " to i" +
-                                     std::to_string(sw)) +
-                            " to i32");
-                    } else {
-                        base = a.text;
-                    }
-                    if (dw < 32) {
-                        const std::string raw = tmp_expr(
-                            "trunc i32 " + base + " to i" +
-                            std::to_string(dw));
-                        out->text = tmp_expr(
-                            (t->is_signed ? "sext i" : "zext i") +
-                            std::to_string(dw) + " " + raw + " to i32");
-                    } else {
-                        out->text = tmp_expr("add i32 " + base + ", 0");
-                    }
-                    return true;
-                }
-                // At least one side is 64-bit.  Build the 64-bit source from
-                // its declared width, then mask/truncate to the destination.
-                std::string base64;
-                if (sw == 64) {
-                    base64 = a.text;
-                } else {
-                    const std::string ext =
-                        sw == 32
-                            ? a.text
-                            : tmp_expr(
-                                  std::string(sign_ext ? "sext i" : "zext i") +
-                                  std::to_string(sw) + " " +
-                                  tmp_expr("trunc i32 " + a.text + " to i" +
-                                           std::to_string(sw)) +
-                                  " to i32");
-                    if (sign_ext)
-                        base64 = tmp_expr(
-                            "sext i32 " + ext + " to i64");
+                const Type* st =
+                    src_t ? src_t
+                          : (source_type_id ? type_of(source_type_id)
+                                            : nullptr);
+                if (st && (st->kind != Type::Int ||
+                           (st->width != 8 && st->width != 16 &&
+                            st->width != 32 && st->width != 64)))
+                    return fail(error, "SConvert/UConvert operand must be an "
+                                       "integer");
+                // Narrow integers are promoted to i32 preserving the source
+                // type's signedness.  Recover the declared source width so
+                // sign/zero extension follows the SPIR-V opcode semantics:
+                // OpSConvert sign-extends and OpUConvert zero-extends the
+                // source bit pattern before truncation/widening.
+                uint32_t sw = st ? st->width : 0;
+                if (sw == 0) {
+                    if (a.ty == "i64") sw = 64;
+                    else if (a.ty == "i32") sw = 32;
+                    else if (a.ty == "i16") sw = 16;
+                    else if (a.ty == "i8") sw = 8;
                     else
-                        base64 = tmp_expr(
-                            "zext i32 " + ext + " to i64");
+                        return fail(error, "SConvert/UConvert unsupported "
+                                           "source type " + a.ty);
                 }
+                const uint32_t dw = t->width;
+                const bool src_signed = op == OpSConvert;
+                const uint32_t nbits = std::min(sw, dw);
+                // Bit pattern of the low `nbits` source bits.
+                std::string raw32;
+                if (sw == 64) {
+                    raw32 = tmp_expr("trunc i64 " + a.text + " to i32");
+                } else {
+                    if (a.ty == "i64")
+                        raw32 = tmp_expr("trunc i64 " + a.text + " to i32");
+                    else if (a.ty == "i32")
+                        raw32 = a.text;
+                    else if (a.ty == "i16")
+                        raw32 = tmp_expr("zext i16 " + a.text + " to i32");
+                    else if (a.ty == "i8")
+                        raw32 = tmp_expr("zext i8 " + a.text + " to i32");
+                    else
+                        return fail(error,
+                                    "SConvert/UConvert unsupported source "
+                                    "type " + a.ty);
+                    raw32 = raw32;
+                }
+                if (nbits < 32) {
+                    const uint32_t mask = (1u << nbits) - 1u;
+                    raw32 = tmp_expr("and i32 " + raw32 + ", " +
+                                     std::to_string(mask));
+                }
+                // Helper to extend the nbits source pattern to `to` bits
+                // (to <= 32) using the opcode's extension rule.
+                auto extend_to_i32 = [&](const std::string& raw,
+                                         uint32_t from, uint32_t to) {
+                    if (from == to) return raw;
+                    const std::string narrow = tmp_expr(
+                        "trunc i32 " + raw + " to i" +
+                        std::to_string(from));
+                    return tmp_expr(std::string(src_signed ? "sext i"
+                                                           : "zext i") +
+                                    std::to_string(from) + " " + narrow +
+                                    " to i" + std::to_string(to));
+                };
                 if (dw == 64) {
                     out->ty = "i64";
-                    out->text = tmp_expr("add i64 " + base64 + ", 0");
+                    if (sw == 64) {
+                        out->text = tmp_expr("add i64 " + a.text + ", 0");
+                        return true;
+                    }
+                    if (sw == 32) {
+                        out->text = tmp_expr(
+                            std::string(src_signed ? "sext i32 " : "zext i32 ") +
+                            raw32 + " to i64");
+                        return true;
+                    }
+                    // AISA supports i8/i16 <-> i32 directly, so chain the
+                    // 64-bit extension through i32.
+                    const std::string w32 =
+                        extend_to_i32(raw32, sw, 32);
+                    out->text = tmp_expr(
+                        std::string(src_signed ? "sext i32 " : "zext i32 ") +
+                        w32 + " to i64");
                     return true;
                 }
                 if (dw == 32) {
                     out->ty = "i32";
-                    out->text = tmp_expr(
-                        "trunc i64 " + base64 + " to i32");
+                    if (nbits == 32) {
+                        out->text = raw32;
+                    } else {
+                        out->text = extend_to_i32(raw32, nbits, 32);
+                    }
                     return true;
                 }
+                // Result narrower than 32 bits.  First form the dw-bit value
+                // (extending from the source width when widening), then
+                // promote it to the i32 representation matching the result
+                // type's declared signedness.
                 out->ty = "i32";
-                const std::string raw64 = tmp_expr(
-                    "trunc i64 " + base64 + " to i" +
-                    std::to_string(dw));
+                std::string dw_raw;
+                if (dw > nbits) {
+                    // Source narrower than result: extend nbits -> dw using
+                    // the opcode rule, represented as i{dw}.
+                    const std::string narrow = tmp_expr(
+                        "trunc i32 " + raw32 + " to i" +
+                        std::to_string(nbits));
+                    dw_raw = tmp_expr(
+                        std::string(src_signed ? "sext i" : "zext i") +
+                        std::to_string(nbits) + " " + narrow + " to i" +
+                        std::to_string(dw));
+                } else {
+                    dw_raw = tmp_expr(
+                        "trunc i32 " + raw32 + " to i" +
+                        std::to_string(dw));
+                }
                 out->text = tmp_expr(
-                    (t->is_signed ? "sext i" : "zext i") +
-                    std::to_string(dw) + " " + raw64 + " to i32");
+                    std::string(t->is_signed ? "sext i" : "zext i") +
+                    std::to_string(dw) + " " + dw_raw + " to i32");
                 return true;
             }
             default:
@@ -2410,17 +2901,21 @@ namespace spirv_detail {
 
     // ----- composite / dot / cooperative matrix ---------------------------
     bool Frontend::composite_construct(const Insn& ins, std::string* error) {
-        if (ins.args.size() < 3)
+        if (ins.args.size() < 2)
             return fail(error, "malformed CompositeConstruct");
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
         if (!rt ||
             (rt->kind != Type::Vector && rt->kind != Type::Matrix &&
-             rt->kind != Type::Array))
+             rt->kind != Type::Array && rt->kind != Type::Struct))
             return fail(error,
-                        "OpCompositeConstruct supports vectors, matrices and "
-                        "arrays");
+                        "OpCompositeConstruct supports vectors, matrices, "
+                        "arrays and structs");
+        if (rt->kind != Type::Struct && ins.args.size() < 3)
+            return fail(error, "malformed CompositeConstruct");
+        std::vector<uint32_t> leaves;
+        if (!leaf_scalar_types(result_type, &leaves, error)) return false;
         Emitted out;
         if (rt->kind == Type::Matrix) {
             const Type* col = type_of(rt->elem);
@@ -2428,7 +2923,7 @@ namespace spirv_detail {
                 return fail(error, "matrix constructor has a bad column type");
             out.matrix = true;
             out.rows = col->count;
-            out.ty = llvm_scalar(*type_of(col->elem));
+            out.ty = promoted_ty(*type_of(col->elem));
         } else if (rt->kind == Type::Array) {
             if (rt->count == 0)
                 return fail(error, "array constructor has unknown length");
@@ -2437,28 +2932,136 @@ namespace spirv_detail {
             out.array_value = true;
             out.array_count = rt->count;
             out.ty = promoted_ty(*st);
+        } else if (rt->kind == Type::Struct) {
+            out.struct_value = true;
+            if (!leaves.empty()) {
+                const Type* ft = type_of(leaves.front());
+                if (!ft)
+                    return fail(error,
+                                "struct constructor leaf type is unknown");
+                out.ty = promoted_ty(*ft);
+            }
         } else {
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            const Type* et = type_of(rt->elem);
+            if (!et)
+                return fail(error, "vector constructor element type is "
+                                   "unknown");
+            out.ty = promoted_ty(*et);
         }
         for (size_t k = 2; k < ins.args.size(); ++k) {
             Emitted c;
             if (!operand(ins.args[k], &c, error)) return false;
-            if (c.is_vector() || c.is_matrix() || c.is_array())
-                for (const Emitted& part : c.comps) out.comps.push_back(part);
-            else
-                out.comps.push_back(c);
+            if (!flatten_emitted_scalars(c, &out.comps, error)) return false;
         }
-        const uint32_t expect =
-            rt->kind == Type::Matrix
-                ? rt->count * out.rows
-                : (rt->kind == Type::Array ? value_scalars(rt) : rt->count);
-        if (out.comps.size() != expect)
+        if (out.comps.size() != leaves.size())
             return fail(error, "OpCompositeConstruct component count "
                                "mismatch");
+        for (size_t k = 0; k < leaves.size(); ++k) {
+            const Type* lt = type_of(leaves[k]);
+            const std::string want = lt ? promoted_ty(*lt) : "";
+            if (want.empty() || out.comps[k].ty != want)
+                return fail(error, "OpCompositeConstruct component type "
+                                   "mismatch");
+        }
         out.uniform = true;
         for (const Emitted& c : out.comps)
             out.uniform = out.uniform && c.uniform;
         values_[result_id] = out;
+        return true;
+    }
+
+
+
+    bool Frontend::composite_extract(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4)
+            return fail(error, "malformed OpCompositeExtract");
+        const uint32_t result_id = ins.args[1];
+        const uint32_t source_id = ins.args[2];
+        uint32_t cur_type_id = value_type_id(source_id);
+        Emitted cur;
+        if (!operand(source_id, &cur, error)) return false;
+        for (size_t k = 3; k < ins.args.size(); ++k) {
+            const uint32_t idx = ins.args[k];
+            const Type* ct = type_of(cur_type_id);
+            if (!ct)
+                return fail(error,
+                            "OpCompositeExtract source type is unknown");
+            if (cur.tuple) {
+                if (idx >= 2 || idx >= ct->members.size())
+                    return fail(error, "aggregate extract index out of range");
+                cur = cur.comps[idx];
+                cur_type_id = ct->members[idx];
+                continue;
+            }
+            if (ct->kind == Type::Struct) {
+                if (!cur.struct_value ||
+                    idx >= ct->members.size())
+                    return fail(error,
+                                "OpCompositeExtract struct index out of "
+                                "range");
+                size_t off = 0;
+                for (uint32_t m = 0; m < idx; ++m) {
+                    const Type* mt = type_of(ct->members[m]);
+                    const uint32_t n = value_scalars(mt);
+                    if (n == 0)
+                        return fail(error,
+                                    "OpCompositeExtract has an empty or "
+                                    "unbounded struct member");
+                    off += n;
+                }
+                const uint32_t mt_id = ct->members[idx];
+                Emitted sub;
+                if (!build_aggregate_view(mt_id, cur.comps, off,
+                                          cur.uniform, &sub, error))
+                    return false;
+                cur = sub;
+                cur_type_id = mt_id;
+                continue;
+            }
+            if (ct->kind == Type::Array) {
+                if (!cur.array_value || idx >= ct->count)
+                    return fail(error,
+                                "array extract index out of range");
+                const uint32_t et = ct->elem;
+                const uint32_t part = value_scalars(type_of(et));
+                if (part == 0)
+                    return fail(error, "array extract element has unknown "
+                                       "size");
+                Emitted sub;
+                if (!build_aggregate_view(et, cur.comps,
+                                          static_cast<size_t>(idx) * part,
+                                          cur.uniform, &sub, error))
+                    return false;
+                cur = sub;
+                cur_type_id = et;
+                continue;
+            }
+            if (ct->kind == Type::Matrix) {
+                const uint32_t rows = matrix_rows(cur_type_id);
+                if (!cur.is_matrix() || idx >= ct->count || rows == 0)
+                    return fail(error, "matrix extract column out of range");
+                Emitted col;
+                if (!build_aggregate_view(ct->elem, cur.comps,
+                                          static_cast<size_t>(idx) * rows,
+                                          cur.uniform, &col, error))
+                    return false;
+                cur = col;
+                cur_type_id = ct->elem;
+                continue;
+            }
+            if (ct->kind == Type::Vector) {
+                if (!cur.is_vector() || idx >= ct->count ||
+                    idx >= cur.comps.size())
+                    return fail(error,
+                                "composite extract index out of range");
+                cur = cur.comp(idx);
+                cur_type_id = ct->elem;
+                continue;
+            }
+            return fail(error,
+                        "OpCompositeExtract path is not a composite");
+        }
+        values_[result_id] = cur;
         return true;
     }
 
@@ -2468,166 +3071,120 @@ namespace spirv_detail {
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
-        if (!rt) return fail(error, "OpCompositeInsert has an unknown type");
-        Emitted obj, comp;
-        if (!operand(ins.args[2], &obj, error) ||
-            !operand(ins.args[3], &comp, error))
-            return false;
-        std::vector<Emitted> flat_obj;
-        if (obj.struct_value || obj.array_value || obj.is_vector() ||
-            obj.is_matrix()) {
-            flat_obj = obj.comps;
-        } else {
-            flat_obj.push_back(obj);
-        }
-        if (rt->kind == Type::Vector) {
-            if (ins.args.size() != 5)
-                return fail(error,
-                            "vector OpCompositeInsert requires one index");
-            if (!comp.is_vector() || comp.count() != rt->count)
-                return fail(error,
-                            "OpCompositeInsert vector composite width "
-                            "mismatch");
-            const uint32_t idx = ins.args[4];
-            if (idx >= rt->count)
-                return fail(error,
-                            "OpCompositeInsert vector index out of range");
-            if (flat_obj.size() != 1)
-                return fail(error,
-                            "OpCompositeInsert vector element must be scalar");
-            Emitted out = comp;
-            out.comps[idx] = flat_obj[0];
-            out.uniform = comp.uniform && flat_obj[0].uniform;
-            values_[result_id] = out;
-            return true;
-        }
-        if (rt->kind != Type::Matrix && rt->kind != Type::Array &&
-            rt->kind != Type::Struct)
+        if (!rt ||
+            (rt->kind != Type::Vector && rt->kind != Type::Matrix &&
+             rt->kind != Type::Array && rt->kind != Type::Struct))
             return fail(error,
-                        "OpCompositeInsert supports vectors, matrices, "
-                        "arrays and structs");
-        uint32_t offset = 0;
-        uint32_t cur_type_id = result_type;
+                        "OpCompositeInsert result must be a vector, matrix, "
+                        "array or struct");
+        Emitted object, composite;
+        if (!operand(ins.args[2], &object, error) ||
+            !operand(ins.args[3], &composite, error))
+            return false;
+        // Resolve the literal index path to a target type and flat scalar
+        // offset in the composite's declaration-order scalar sequence.
+        uint32_t cur_type = result_type;
+        size_t flat_offset = 0;
         for (size_t k = 4; k < ins.args.size(); ++k) {
-            const Type* ct = type_of(cur_type_id);
-            if (!ct) return fail(error, "OpCompositeInsert has an unknown "
-                                        "composite path type");
             const uint32_t idx = ins.args[k];
+            const Type* ct = type_of(cur_type);
+            if (!ct)
+                return fail(error,
+                            "OpCompositeInsert path type is unknown");
             if (ct->kind == Type::Struct) {
                 if (idx >= ct->members.size())
                     return fail(error,
                                 "OpCompositeInsert struct index out of "
                                 "range");
-                for (uint32_t m = 0; m < idx; ++m)
-                    offset += value_scalars(type_of(ct->members[m]));
-                cur_type_id = ct->members[idx];
-            } else if (ct->kind == Type::Array) {
-                if (ct->count != 0 && idx >= ct->count)
-                    return fail(error,
-                                "OpCompositeInsert array index out of range");
-                offset += idx * value_scalars(type_of(ct->elem));
-                cur_type_id = ct->elem;
-            } else if (ct->kind == Type::Matrix) {
-                const uint32_t rows = matrix_rows(cur_type_id);
+                for (uint32_t m = 0; m < idx; ++m) {
+                    const uint32_t n =
+                        value_scalars(type_of(ct->members[m]));
+                    if (n == 0)
+                        return fail(error,
+                                    "OpCompositeInsert has an empty or "
+                                    "unbounded struct member");
+                    flat_offset += n;
+                }
+                cur_type = ct->members[idx];
+                continue;
+            }
+            if (ct->kind == Type::Array) {
                 if (idx >= ct->count)
+                    return fail(error,
+                                "OpCompositeInsert array index out of "
+                                "range");
+                const uint32_t part = value_scalars(type_of(ct->elem));
+                if (part == 0)
+                    return fail(error,
+                                "OpCompositeInsert array element has unknown "
+                                "size");
+                flat_offset += static_cast<size_t>(idx) * part;
+                cur_type = ct->elem;
+                continue;
+            }
+            if (ct->kind == Type::Matrix) {
+                const uint32_t rows = matrix_rows(cur_type);
+                if (idx >= ct->count || rows == 0)
                     return fail(error,
                                 "OpCompositeInsert matrix index out of "
                                 "range");
-                offset += idx * rows;
-                cur_type_id = ct->elem;
-            } else if (ct->kind == Type::Vector) {
+                flat_offset += static_cast<size_t>(idx) * rows;
+                cur_type = ct->elem;
+                continue;
+            }
+            if (ct->kind == Type::Vector) {
                 if (idx >= ct->count)
                     return fail(error,
                                 "OpCompositeInsert vector index out of "
                                 "range");
-                offset += idx;
-                cur_type_id = ct->elem;
-            } else {
-                return fail(error,
-                            "OpCompositeInsert descends into a non-composite "
-                            "type");
+                flat_offset += idx;
+                cur_type = ct->elem;
+                continue;
             }
+            return fail(error,
+                        "OpCompositeInsert path descends into a scalar");
         }
-        if (ins.args.size() == 4)
+        const Type* target = type_of(cur_type);
+        if (!target || target->kind == Type::Pointer ||
+            target->kind == Type::Void)
+            return fail(error, "OpCompositeInsert target type is "
+                               "unsupported");
+        std::vector<Emitted> flat;
+        if (!flatten_emitted_scalars(composite, &flat, error)) return false;
+        std::vector<uint32_t> leaves;
+        if (!leaf_scalar_types(result_type, &leaves, error)) return false;
+        if (flat.size() != leaves.size())
             return fail(error,
-                        "OpCompositeInsert requires at least one index");
-        const uint32_t need = value_scalars(type_of(cur_type_id));
-        if (flat_obj.size() != need)
+                        "OpCompositeInsert composite value is malformed");
+        std::vector<uint32_t> target_leaves;
+        if (!leaf_scalar_types(cur_type, &target_leaves, error))
+            return false;
+        std::vector<Emitted> obj_flat;
+        if (!flatten_emitted_scalars(object, &obj_flat, error)) return false;
+        if (obj_flat.size() != target_leaves.size() || obj_flat.empty())
             return fail(error,
-                        "OpCompositeInsert object scalar count does not match "
-                        "the selected composite element");
-        if (offset + flat_obj.size() > comp.comps.size())
-            return fail(error,
-                        "OpCompositeInsert composite value is too small");
-        Emitted out = comp;
-        for (size_t k = 0; k < flat_obj.size(); ++k)
-            out.comps[offset + k] = flat_obj[k];
-        out.uniform = comp.uniform && obj.uniform;
+                        "OpCompositeInsert object does not match the "
+                        "indexed sub-composite");
+        for (size_t k = 0; k < target_leaves.size(); ++k) {
+            const Type* lt = type_of(target_leaves[k]);
+            const std::string want = lt ? promoted_ty(*lt) : "";
+            if (want.empty() || obj_flat[k].ty != want)
+                return fail(error,
+                            "OpCompositeInsert object component type "
+                            "mismatch");
+        }
+        if (flat_offset > flat.size() ||
+            obj_flat.size() > flat.size() - flat_offset)
+            return fail(error, "OpCompositeInsert index path out of range");
+        bool uniform = composite.uniform;
+        for (size_t k = 0; k < obj_flat.size(); ++k) {
+            flat[flat_offset + k] = obj_flat[k];
+            uniform = uniform && obj_flat[k].uniform;
+        }
+        Emitted out;
+        if (!build_aggregate_view(result_type, flat, 0, uniform, &out, error))
+            return false;
         values_[result_id] = out;
-        return true;
-    }
-
-    bool Frontend::composite_extract(const Insn& ins, std::string* error) {
-        if (ins.args.size() < 4)
-            return fail(error, "malformed OpCompositeExtract");
-        const uint32_t result_id = ins.args[1];
-        Emitted cur;
-        if (!operand(ins.args[2], &cur, error)) return false;
-        for (size_t k = 3; k < ins.args.size(); ++k) {
-            const uint32_t idx = ins.args[k];
-            if (cur.tuple) {
-                if (idx >= 2)
-                    return fail(error, "aggregate extract index out of range");
-                cur = cur.comps[idx];
-                continue;
-            }
-            if (cur.is_matrix()) {
-                if (idx >= cur.comps.size() / cur.rows)
-                    return fail(error, "matrix extract column out of range");
-                Emitted col;
-                col.ty = cur.ty;
-                col.uniform = cur.uniform;
-                const uint32_t rows = cur.rows;
-                for (uint32_t r = 0; r < rows; ++r) {
-                    col.comps.push_back(cur.comps[idx * rows + r]);
-                    col.uniform = col.uniform && col.comps.back().uniform;
-                }
-                cur = col;
-                continue;
-            }
-            if (cur.is_array()) {
-                if (idx >= cur.array_count)
-                    return fail(error, "array extract index out of range");
-                const Type* rt = type_of(ins.args[0]);
-                const uint32_t part = rt ? value_scalars(rt) : 0;
-                if (part == 0 ||
-                    (static_cast<size_t>(idx) + 1) * part > cur.comps.size())
-                    return fail(error, "array extract result type mismatch");
-                if (part == 1 && rt->kind != Type::Array) {
-                    cur = cur.comps[idx];
-                } else {
-                    Emitted sub;
-                    sub.ty = cur.ty;
-                    sub.uniform = cur.uniform;
-                    sub.array_value = rt->kind == Type::Array;
-                    sub.array_count = rt->kind == Type::Array ? rt->count : 0;
-                    for (uint32_t j = 0; j < part; ++j) {
-                        const Emitted& c = cur.comps[idx * part + j];
-                        sub.comps.push_back(c);
-                        sub.uniform = sub.uniform && c.uniform;
-                    }
-                    cur = sub;
-                }
-                continue;
-            }
-            if (!cur.is_vector())
-                return fail(error,
-                            "OpCompositeExtract path is not a vector/matrix");
-            if (idx >= cur.comps.size())
-                return fail(error, "composite extract index out of range");
-            cur = cur.comps[idx];
-        }
-        values_[result_id] = cur;
         return true;
     }
 
@@ -2716,7 +3273,7 @@ namespace spirv_detail {
         if (!a.is_vector() || !b.is_vector())
             return fail(error, "OpVectorShuffle operands must be vectors");
         Emitted out;
-        out.ty = llvm_scalar(*type_of(rt->elem));
+        out.ty = promoted_ty(*type_of(rt->elem));
         out.uniform = a.uniform && b.uniform;
         for (size_t k = 4; k < ins.args.size(); ++k) {
             const uint32_t sel = ins.args[k];

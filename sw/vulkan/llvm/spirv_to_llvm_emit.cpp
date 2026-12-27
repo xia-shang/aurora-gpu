@@ -22,8 +22,11 @@ namespace spirv_detail {
         }
         if (t->kind == Type::Struct) {
             uint32_t total = 0;
-            for (uint32_t m : t->members)
-                total += value_scalars(type_of(m));
+            for (uint32_t member : t->members) {
+                const uint32_t n = value_scalars(type_of(member));
+                if (n == 0) return 0;
+                total += n;
+            }
             return total;
         }
         return t->kind == Type::Void ? 0 : 1;
@@ -38,7 +41,172 @@ namespace spirv_detail {
                                                     : nullptr;
         }
         if (t->kind == Type::Array) return scalar_of(type_of(t->elem));
+        if (t->kind == Type::Struct) {
+            const Type* common = nullptr;
+            for (uint32_t member : t->members) {
+                const Type* mt = type_of(member);
+                const Type* st = scalar_of(mt);
+                if (!st) return nullptr;
+                if (!common) common = st;
+                else if (!types_logically_match(common, st)) return nullptr;
+            }
+            return common;
+        }
         return t;
+    }
+
+    bool Frontend::leaf_scalar_types(uint32_t type_id,
+                                     std::vector<uint32_t>* out,
+                                     std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t)
+            return fail(error, "aggregate type " + std::to_string(type_id) +
+                                   " is unknown");
+        switch (t->kind) {
+            case Type::Bool:
+            case Type::Int:
+            case Type::Float:
+                out->push_back(type_id);
+                return true;
+            case Type::Vector: {
+                const uint32_t n = t->count;
+                for (uint32_t k = 0; k < n; ++k) out->push_back(t->elem);
+                return true;
+            }
+            case Type::Matrix: {
+                const Type* col = type_of(t->elem);
+                if (!col || col->kind != Type::Vector)
+                    return fail(error, "matrix type has a malformed column");
+                for (uint32_t c = 0; c < t->count; ++c)
+                    for (uint32_t r = 0; r < col->count; ++r)
+                        out->push_back(col->elem);
+                return true;
+            }
+            case Type::Array: {
+                if (t->count == 0)
+                    return fail(error, "array type has unknown length");
+                std::vector<uint32_t> elem;
+                if (!leaf_scalar_types(t->elem, &elem, error)) return false;
+                for (uint32_t i = 0; i < t->count; ++i)
+                    out->insert(out->end(), elem.begin(), elem.end());
+                return true;
+            }
+            case Type::Struct: {
+                for (uint32_t member : t->members)
+                    if (!leaf_scalar_types(member, out, error)) return false;
+                return true;
+            }
+            case Type::Void:
+                return true;
+            default:
+                return fail(error,
+                            "type is not a composite of scalar leaves");
+        }
+    }
+
+    bool Frontend::flatten_emitted_scalars(const Emitted& v,
+                                           std::vector<Emitted>* out,
+                                           std::string* error) const {
+        if (v.is_vector() || v.is_matrix() || v.is_array() ||
+            v.is_struct()) {
+            for (const Emitted& c : v.comps)
+                if (!flatten_emitted_scalars(c, out, error)) return false;
+            return true;
+        }
+        if (v.tuple)
+            return fail(error,
+                        "extended-arithmetic tuple cannot be nested in a "
+                        "composite");
+        if (!v.coop && !v.sampled_image && !v.image_only && !v.storage_image &&
+            !v.texel_buffer && v.ty != "ptr") {
+            out->push_back(v);
+            return true;
+        }
+        return fail(error, "composite operand is not a scalar aggregate");
+    }
+
+    bool Frontend::build_aggregate_view(uint32_t type_id,
+                                        const std::vector<Emitted>& flat,
+                                        size_t offset, bool uniform,
+                                        Emitted* out,
+                                        std::string* error) const {
+        const Type* t = type_of(type_id);
+        if (!t)
+            return fail(error, "aggregate view type is unknown");
+        const uint32_t n = value_scalars(t);
+        if (offset > flat.size() || n > flat.size() - offset)
+            return fail(error, "aggregate component slice is out of bounds");
+        if (t->kind == Type::Bool || t->kind == Type::Int ||
+            t->kind == Type::Float) {
+            if (n != 1)
+                return fail(error, "scalar aggregate view has bad size");
+            *out = flat[offset];
+            return true;
+        }
+        Emitted e;
+        e.uniform = uniform;
+        if (t->kind == Type::Vector) {
+            const Type* et = type_of(t->elem);
+            if (!et) return fail(error, "vector element type is unknown");
+            e.ty = promoted_ty(*et);
+        } else if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "matrix type has a bad column type");
+            const Type* st = type_of(col->elem);
+            if (!st) return fail(error, "matrix scalar type is unknown");
+            e.matrix = true;
+            e.rows = col->count;
+            e.ty = promoted_ty(*st);
+        } else if (t->kind == Type::Array) {
+            const Type* st = scalar_of(t);
+            if (st) e.ty = promoted_ty(*st);
+            e.array_value = true;
+            e.array_count = t->count;
+        } else if (t->kind == Type::Struct) {
+            e.struct_value = true;
+            if (n != 0) e.ty = flat[offset].ty;
+        } else {
+            return fail(error, "aggregate view type is not composite");
+        }
+        for (uint32_t k = 0; k < n; ++k) {
+            const Emitted& c = flat[offset + k];
+            e.comps.push_back(c);
+            e.uniform = e.uniform && c.uniform;
+        }
+        *out = e;
+        return true;
+    }
+
+    bool Frontend::materialize_zero_value(uint32_t type_id, Emitted* out,
+                                          std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "zero value has an unknown type");
+        if (t->kind == Type::Pointer ||
+            t->kind == Type::Image || t->kind == Type::Sampler ||
+            t->kind == Type::SampledImage || t->kind == Type::Coop)
+            return fail(error, "OpUndef/null of this type is not supported");
+        std::vector<uint32_t> leaves;
+        if (!leaf_scalar_types(type_id, &leaves, error)) return false;
+        std::vector<Emitted> flat;
+        flat.reserve(leaves.size());
+        for (uint32_t leaf : leaves) {
+            const Type* st = type_of(leaf);
+            if (!st) return fail(error, "zero value leaf type is unknown");
+            const std::string sty = promoted_ty(*st);
+            if (sty.empty())
+                return fail(error, "zero value leaf type is unsupported");
+            Emitted ce;
+            ce.ty = sty;
+            ce.text = zero_literal(sty);
+            ce.uniform = true;
+            if (sty == "float") {
+                ce.gx = Emitted::kZeroGrad;
+                ce.gy = Emitted::kZeroGrad;
+            }
+            flat.push_back(ce);
+        }
+        return build_aggregate_view(type_id, flat, 0, true, out, error);
     }
 
     // LLVM type used for a by-value helper-function parameter or return.
@@ -55,22 +223,64 @@ namespace spirv_detail {
             *out = "ptr";
             return true;
         }
-        const Type* st = scalar_of(t);
-        if (!st) return fail(error, "signature has no scalar element type");
-        const std::string sty = promoted_ty(*st);
-        if (sty.empty())
+        std::vector<std::string> tys;
+        std::function<bool(const Type*)> collect =
+            [&](const Type* ct) -> bool {
+            if (!ct) return false;
+            if (ct->kind == Type::Vector) {
+                const Type* et = type_of(ct->elem);
+                if (!et) return false;
+                const std::string sty = promoted_ty(*et);
+                if (sty.empty()) return false;
+                for (uint32_t k = 0; k < ct->count; ++k)
+                    tys.push_back(sty);
+                return true;
+            }
+            if (ct->kind == Type::Matrix) {
+                const Type* col = type_of(ct->elem);
+                if (!col || col->kind != Type::Vector) return false;
+                const Type* et = type_of(col->elem);
+                if (!et) return false;
+                const std::string sty = promoted_ty(*et);
+                if (sty.empty()) return false;
+                for (uint32_t c = 0; c < ct->count; ++c)
+                    for (uint32_t r = 0; r < col->count; ++r)
+                        tys.push_back(sty);
+                return true;
+            }
+            if (ct->kind == Type::Array || ct->kind == Type::Struct) {
+                if (ct->kind == Type::Array) {
+                    if (ct->count == 0) return false;
+                    const Type* elem = type_of(ct->elem);
+                    if (!elem) return false;
+                    for (uint32_t k = 0; k < ct->count; ++k)
+                        if (!collect(elem)) return false;
+                    return true;
+                }
+                for (uint32_t member : ct->members)
+                    if (!collect(type_of(member))) return false;
+                return true;
+            }
+            if (ct->kind != Type::Bool && ct->kind != Type::Int &&
+                ct->kind != Type::Float)
+                return false;
+            const std::string sty = promoted_ty(*ct);
+            if (sty.empty()) return false;
+            tys.push_back(sty);
+            return true;
+        };
+        if (!collect(t))
             return fail(error, "signature scalar type is not supported");
-        const uint32_t n = value_scalars(t);
-        if (n == 0)
+        if (tys.empty())
             return fail(error, "signature type has zero scalar elements");
-        if (n == 1) {
-            *out = sty;
+        if (tys.size() == 1) {
+            *out = tys.front();
             return true;
         }
         *out = "{ ";
-        for (uint32_t i = 0; i < n; ++i) {
+        for (size_t i = 0; i < tys.size(); ++i) {
             if (i) *out += ", ";
-            *out += sty;
+            *out += tys[i];
         }
         *out += " }";
         return true;
@@ -82,6 +292,7 @@ namespace spirv_detail {
         alloca_names_.clear();
         aggregate_slots_.clear();
         call_arg_slots_.clear();
+        call_ret_slots_.clear();
         coop_var_tiles_.clear();
         forward_ids_.clear();
         switch_blocks_.clear();
@@ -92,8 +303,18 @@ namespace spirv_detail {
         emit_fn_ = &f;
 
         const Type* ret = type_of(f.return_type);
+        const bool ret_aggregate =
+            ret && (ret->kind == Type::Vector || ret->kind == Type::Matrix ||
+                    ret->kind == Type::Array || ret->kind == Type::Struct);
         std::string ret_ty;
-        if (ret && ret->kind == Type::Pointer) {
+        if (ret_aggregate) {
+            // Aggregate returns use a hidden caller-provided scalar-slot
+            // buffer instead of a first-class struct return.  After helper
+            // inlining and SROA/SimplifyCFG this scalarises merges into
+            // per-component phis (the AISA backend has no struct SSA/phi
+            // representation) and avoids struct-typed control-flow values.
+            ret_ty = "void";
+        } else if (ret && ret->kind == Type::Pointer) {
             PointerReturnAbi abi;
             if (!pointer_return_abi_for(f.return_type, &abi, error))
                 return false;
@@ -155,6 +376,10 @@ namespace spirv_detail {
             }
             param_sep();
             os_ << param_tys[i] << " %p" << id;
+        }
+        if (!entry && ret_aggregate) {
+            param_sep();
+            os_ << "ptr %ret_out";
         }
         if (!entry && uses_helper_state_) {
             param_sep();
@@ -308,19 +533,41 @@ namespace spirv_detail {
                 ptrs_[id] = p;
                 continue;
             }
-            if (t->kind == Type::Vector || t->kind == Type::Matrix) {
-                const Type* st = scalar_of(t);
-                e.ty = promoted_ty(*st);
-                e.matrix = t->kind == Type::Matrix;
-                if (e.matrix) e.rows = matrix_rows(f.param_types[i]);
-                for (uint32_t k = 0; k < value_scalars(t); ++k) {
+            if (t->kind == Type::Vector || t->kind == Type::Matrix ||
+                t->kind == Type::Array || t->kind == Type::Struct) {
+                std::vector<uint32_t> leaf_ids;
+                if (!leaf_scalar_types(f.param_types[i], &leaf_ids, error))
+                    return false;
+                if (leaf_ids.empty())
+                    return fail(error,
+                                "helper aggregate parameter has no scalar "
+                                "elements");
+                std::vector<Emitted> flat;
+                flat.reserve(leaf_ids.size());
+                for (size_t k = 0; k < leaf_ids.size(); ++k) {
+                    const Type* lt = type_of(leaf_ids[k]);
+                    const std::string sty = lt ? promoted_ty(*lt) : "";
+                    if (sty.empty())
+                        return fail(error,
+                                    "helper aggregate parameter element type "
+                                    "is unsupported");
                     Emitted ce;
-                    ce.ty = e.ty;
-                    ce.text = tmp_expr("extractvalue " + param_tys[i] + " " +
-                                       arg + ", " + std::to_string(k));
-                    e.comps.push_back(ce);
+                    ce.ty = sty;
+                    ce.uniform = false;
+                    if (leaf_ids.size() == 1) {
+                        ce.text = arg;
+                    } else {
+                        ce.text = tmp_expr(
+                            "extractvalue " + param_tys[i] + " " + arg +
+                            ", " + std::to_string(k));
+                    }
+                    flat.push_back(ce);
                 }
+                if (!build_aggregate_view(f.param_types[i], flat, 0, false, &e,
+                                          error))
+                    return false;
                 e.uniform = false;
+                for (Emitted& c : e.comps) c.uniform = false;
             } else {
                 e.ty = promoted_ty(*t);
                 e.text = arg;
@@ -659,17 +906,22 @@ namespace spirv_detail {
         const Constant& c = cit->second;
         const Type* t = type_of(c.type);
         if (!t) return fail(error, "aggregate initializer has unknown type");
-        if (t->kind == Type::Array) {
+        if (t->kind == Type::Array || t->kind == Type::Struct) {
             if (c.composite) {
                 for (uint32_t w : c.words)
                     if (!flatten_constant_scalars(w, out, error)) return false;
                 return true;
             }
+            if (c.null_constant) {
+                Emitted z;
+                if (!materialize_zero_value(c.type, &z, error)) return false;
+                return flatten_emitted_scalars(z, out, error);
+            }
             const uint32_t n = value_scalars(t);
             const Type* st = scalar_of(t);
             const std::string sty = st ? promoted_ty(*st) : "";
             if (sty.empty() || sty == "ptr")
-                return fail(error, "unsupported private array element type");
+                return fail(error, "unsupported aggregate element type");
             for (uint32_t k = 0; k < n; ++k) {
                 Emitted e;
                 e.ty = sty;
@@ -681,29 +933,26 @@ namespace spirv_detail {
         }
         Emitted e;
         if (!operand(id, &e, error)) return false;
-        if (e.matrix || e.is_vector()) {
-            for (uint32_t k = 0; k < e.count(); ++k) out->push_back(e.comp(k));
-        } else {
-            out->push_back(e);
-        }
-        return true;
+        return flatten_emitted_scalars(e, out, error);
     }
 
     bool Frontend::init_scalar_slots(const std::vector<std::string>& slots,
-                           const std::string& sty, uint32_t initializer,
+                           const std::vector<std::string>& slot_tys,
+                           uint32_t initializer,
                            std::string* error) {
         if (!initializer) return true;
         std::vector<Emitted> vals;
         if (!flatten_constant_scalars(initializer, &vals, error)) return false;
-        if (vals.size() != slots.size())
+        if (vals.size() != slots.size() || slot_tys.size() != slots.size())
             return fail(error, "aggregate initializer size does not match "
                                "its scalar slots");
         for (size_t k = 0; k < slots.size(); ++k) {
-            if (vals[k].ty != sty)
+            if (vals[k].ty != slot_tys[k])
                 return fail(error, "aggregate initializer element type "
                                    "mismatch");
-            emit_line("store " + sty + " " + vals[k].text + ", ptr " +
-                      slots[k] + ", align " + std::to_string(align_of(sty)));
+            emit_line("store " + slot_tys[k] + " " + vals[k].text + ", ptr " +
+                      slots[k] + ", align " +
+                      std::to_string(align_of(slot_tys[k])));
         }
         return true;
     }
@@ -762,6 +1011,19 @@ namespace spirv_detail {
                     os_ << "  " << slot << " = alloca [" << words << " x "
                         << elem_ty << "], align 16\n";
                 }
+                const Type* crt = type_of(callee->return_type);
+                if (crt && (crt->kind == Type::Vector ||
+                            crt->kind == Type::Matrix ||
+                            crt->kind == Type::Array ||
+                            crt->kind == Type::Struct)) {
+                    std::string agg_sig;
+                    if (!signature_type(crt, &agg_sig, error)) return false;
+                    const std::string rslot =
+                        "%callret" + std::to_string(ins.args[1]);
+                    call_ret_slots_[ins.args[1]] = rslot;
+                    os_ << "  " << rslot << " = alloca " << agg_sig
+                        << ", align 16\n";
+                }
             }
         }
         for (const auto& kv : f.vars) {
@@ -814,28 +1076,35 @@ namespace spirv_detail {
                 continue;
             }
             if (pt->kind == Type::Vector || pt->kind == Type::Matrix ||
-                pt->kind == Type::Array) {
-                const Type* st = scalar_of(pt);
-                const std::string sty = st ? promoted_ty(*st) : "";
-                if (sty.empty() || sty == "ptr")
-                    return fail(error, "unsupported aggregate variable type");
-                const uint32_t n = value_scalars(pt);
-                if (n == 0 || n > 4096)
+                pt->kind == Type::Array || pt->kind == Type::Struct) {
+                std::vector<uint32_t> leaf_ids;
+                if (!leaf_scalar_types(vt->elem, &leaf_ids, error))
+                    return false;
+                if (leaf_ids.empty() || leaf_ids.size() > 4096)
                     return fail(error, "unsupported aggregate variable size");
                 std::vector<std::string> slots;
-                slots.reserve(n);
-                for (uint32_t k = 0; k < n; ++k) {
+                std::vector<std::string> slot_tys;
+                slots.reserve(leaf_ids.size());
+                slot_tys.reserve(leaf_ids.size());
+                for (size_t k = 0; k < leaf_ids.size(); ++k) {
+                    const Type* lt = type_of(leaf_ids[k]);
+                    const std::string sty = lt ? promoted_ty(*lt) : "";
+                    if (sty.empty() || sty == "ptr")
+                        return fail(error,
+                                    "unsupported aggregate variable element "
+                                    "type");
                     const std::string name =
                         "%var" + std::to_string(kv.first) + "_" +
                         std::to_string(k);
                     slots.push_back(name);
+                    slot_tys.push_back(sty);
                     os_ << "  " << name << " = alloca " << sty << ", align "
                         << align_of(sty) << "\n";
                     os_ << "  store " << sty << " " << zero_literal(sty)
                         << ", ptr " << name << ", align " << align_of(sty)
                         << "\n";
                 }
-                if (!init_scalar_slots(slots, sty, v.initializer, error))
+                if (!init_scalar_slots(slots, slot_tys, v.initializer, error))
                     return false;
                 aggregate_slots_[kv.first] = std::move(slots);
                 continue;
@@ -1041,31 +1310,38 @@ namespace spirv_detail {
                     }
                     if (pt->kind == Type::Array ||
                         pt->kind == Type::Vector ||
-                        pt->kind == Type::Matrix) {
-                        const Type* st = scalar_of(pt);
-                        const std::string sty =
-                            st ? promoted_ty(*st) : "";
-                        if (sty.empty() || sty == "ptr")
+                        pt->kind == Type::Matrix ||
+                        pt->kind == Type::Struct) {
+                        std::vector<uint32_t> leaf_ids;
+                        if (!leaf_scalar_types(vt->elem, &leaf_ids, error))
+                            return false;
+                        if (leaf_ids.empty() || leaf_ids.size() > 4096)
                             return fail(error,
-                                        "unsupported private variable type");
-                        const uint32_t n = value_scalars(pt);
-                        if (pt->kind == Type::Array && (n == 0 || n > 4096))
-                            return fail(error,
-                                        "unsupported private array size");
+                                        "unsupported private aggregate-size");
                         std::vector<std::string> slots;
-                        slots.reserve(n);
-                        for (uint32_t k = 0; k < n; ++k) {
+                        std::vector<std::string> slot_tys;
+                        slots.reserve(leaf_ids.size());
+                        slot_tys.reserve(leaf_ids.size());
+                        for (size_t k = 0; k < leaf_ids.size(); ++k) {
+                            const Type* lt = type_of(leaf_ids[k]);
+                            const std::string sty =
+                                lt ? promoted_ty(*lt) : "";
+                            if (sty.empty() || sty == "ptr")
+                                return fail(error,
+                                            "unsupported private variable "
+                                            "element type");
                             const std::string name =
                                 "%priv" + std::to_string(kv.first) + "_" +
                                 std::to_string(k);
                             slots.push_back(name);
+                            slot_tys.push_back(sty);
                             os_ << "  " << name << " = alloca " << sty
                                 << ", align " << align_of(sty) << "\n";
                             os_ << "  store " << sty << " "
                                 << zero_literal(sty) << ", ptr " << name
                                 << ", align " << align_of(sty) << "\n";
                         }
-                        if (!init_scalar_slots(slots, sty, v.initializer,
+                        if (!init_scalar_slots(slots, slot_tys, v.initializer,
                                                error))
                             return false;
                         aggregate_slots_[kv.first] = std::move(slots);
@@ -1199,7 +1475,8 @@ namespace spirv_detail {
                 p.coop_tile = coop_var_tiles_.at(kv.first);
             } else if (pt->kind == Type::Vector ||
                        pt->kind == Type::Matrix ||
-                       pt->kind == Type::Array) {
+                       pt->kind == Type::Array ||
+                       pt->kind == Type::Struct) {
                 p.space = Ptr::Space::Function;
                 p.scalars = aggregate_slots_.at(kv.first);
             } else {

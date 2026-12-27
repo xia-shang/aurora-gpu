@@ -425,6 +425,9 @@ enum GlslStd450 : uint32_t {
     GlslFindILsb = 73,
     GlslFindSMsb = 74,
     GlslFindUMsb = 75,
+    GlslNMin = 79,
+    GlslNMax = 80,
+    GlslNClamp = 81,
 };
 
 enum SpvStorage : uint32_t {
@@ -1133,6 +1136,22 @@ private:
 
     const Type* scalar_of(const Type* t) const;
 
+    // Flatten a (possibly nested) aggregate SPIR-V type into its leaf scalar
+    // type ids in declaration order, and flatten an aggregate Emitted value
+    // into matching scalar components.  Used by struct/array composite ops
+    // and whole-aggregate Function/Private slot allocation.
+    bool leaf_scalar_types(uint32_t type_id, std::vector<uint32_t>* out,
+                           std::string* error) const;
+    bool flatten_emitted_scalars(const Emitted& v,
+                                 std::vector<Emitted>* out,
+                                 std::string* error) const;
+    bool build_aggregate_view(uint32_t type_id,
+                              const std::vector<Emitted>& flat, size_t offset,
+                              bool uniform, Emitted* out,
+                              std::string* error) const;
+    bool materialize_zero_value(uint32_t type_id, Emitted* out,
+                                std::string* error);
+
     // LLVM type used for a by-value helper-function parameter or return.
     // Scalars keep their promoted type; vectors and matrices become a literal
     // struct of scalars.  AlwaysInliner + instcombine remove the packaging.
@@ -1163,8 +1182,8 @@ private:
                                   std::string* error);
 
     bool init_scalar_slots(const std::vector<std::string>& slots,
-                           const std::string& sty, uint32_t initializer,
-                           std::string* error);
+                           const std::vector<std::string>& slot_tys,
+                           uint32_t initializer, std::string* error);
 
     // Function-storage prologue.  Scalars use a single alloca; vectors and
     // matrices become one alloca per scalar element so mem2reg can promote
@@ -1429,6 +1448,15 @@ private:
     bool store_scalar(const Ptr& p, uint32_t type_id, const Emitted& v,
                       std::string* error);
 
+    bool store_aggregate_flat(const Ptr& p, uint32_t type_id,
+                              const std::vector<Emitted>& flat, size_t* pos,
+                              uint32_t matrix_stride, bool matrix_row_major,
+                              std::string* error);
+
+    bool load_aggregate_flat(const Ptr& p, uint32_t type_id,
+                             uint32_t matrix_stride, bool matrix_row_major,
+                             std::vector<Emitted>* out, std::string* error);
+
     // ----- memory barriers / ordering -------------------------------------
     // SPIR-V memory-barrier scopes map onto the AISA MEMBAR scope bits and the
     // acquire/release/acquire-release/SC order bits.  The default RTL profile
@@ -1490,6 +1518,8 @@ private:
 
     bool convert(const Insn& ins, std::string* error);
 
+    bool bitcast_insn(const Insn& ins, std::string* error);
+
     // Exact 64-bit integer <-> binary32 conversions emitted as integer
     // bit-manipulation sequences.  This keeps the operation portable across
     // the RefBackend and the RTL SimBackend without relying on the unimplemented
@@ -1504,7 +1534,7 @@ private:
 
     bool convert_scalar(uint16_t op, uint32_t type_id, const Type* src_t,
                         const Emitted& a, bool round_to_zero, Emitted* out,
-                        std::string* error);
+                        std::string* error, uint32_t source_type_id = 0);
 
     // ----- composite / dot / cooperative matrix ---------------------------
     bool composite_construct(const Insn& ins, std::string* error);
@@ -1688,7 +1718,7 @@ private:
 
     bool glsl_scalar(uint32_t op, uint32_t type_id,
                      const std::vector<Emitted>& a, Emitted* out,
-                     std::string* error);
+                     std::string* error, const Type* type_override = nullptr);
 
     bool glsl_ext_inst(const Insn& ins, std::string* error);
 
@@ -1811,6 +1841,8 @@ private:
     // Entry-block allocas for scalarized vector/matrix helper-call pointer
     // arguments, keyed by (OpFunctionCall result id, argument index).
     std::map<std::pair<uint32_t, uint32_t>, std::string> call_arg_slots_;
+    // Hidden return-buffer alloca per aggregate-returning OpFunctionCall.
+    std::map<uint32_t, std::string> call_ret_slots_;
     bool has_derivatives_ = false;
     bool has_sample_builtins_ = false;
     bool uses_sample_id_ = false;

@@ -101,6 +101,7 @@ const CapabilityName kCapabilityNames[] = {
     {4448, "StorageBuffer8BitAccess"},
     {4449, "UniformAndStorageBuffer8BitAccess"},
     {4450, "StoragePushConstant8"},
+    {4466, "SignedZeroInfNanPreserve"},
     {5254, "ShaderViewportIndexLayerEXT"},
     {5301, "ShaderNonUniform"},
     {5302, "RuntimeDescriptorArray"},
@@ -178,6 +179,7 @@ bool capability_supported(uint32_t cap) {
         case 4448:  // StorageBuffer8BitAccess
         case 4449:  // UniformAndStorageBuffer8BitAccess
         case 4450:  // StoragePushConstant8
+        case 4466:  // SignedZeroInfNanPreserve
         case 5254:  // ShaderViewportIndexLayerEXT
         case 5301:  // ShaderNonUniform
         case 5302:  // RuntimeDescriptorArray
@@ -208,6 +210,7 @@ const char* const kSupportedExtensions[] = {
     "SPV_KHR_device_group",
     "SPV_KHR_integer_dot_product",
     "SPV_KHR_cooperative_matrix",
+    "SPV_KHR_float_controls",
     "SPV_KHR_terminate_invocation",
     "SPV_KHR_vulkan_memory_model",
     "SPV_KHR_physical_storage_buffer",

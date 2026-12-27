@@ -47,14 +47,21 @@ namespace spirv_detail {
             *out = e;
             return true;
         }
-        // OpConstantNull for an aggregate is stored as a single zero word;
-        // materialise it as a zero scalarised vector/matrix.
+        // OpConstantNull/OpUndef for an aggregate is stored as a single zero
+        // word; materialize it as a zero scalarised vector/matrix/array/struct.
+        if (c.null_constant && !c.composite && t->kind != Type::Pointer &&
+            t->kind != Type::Coop &&
+            (t->kind == Type::Array || t->kind == Type::Struct)) {
+            if (!materialize_zero_value(c.type, &e, error)) return false;
+            *out = e;
+            return true;
+        }
         if (!c.composite && t->kind == Type::Vector &&
             c.words.size() == 1 && c.words[0] == 0) {
             const Type* et = type_of(t->elem);
             if (!et) return fail(error, "vector null constant has an unknown "
                                          "element type");
-            e.ty = llvm_scalar(*et);
+            e.ty = promoted_ty(*et);
             for (uint32_t k = 0; k < t->count; ++k) {
                 Emitted ce;
                 ce.ty = e.ty;
@@ -101,7 +108,7 @@ namespace spirv_detail {
                 return true;
             }
             if (t->kind == Type::Vector) {
-                e.ty = llvm_scalar(*type_of(t->elem));
+                e.ty = promoted_ty(*type_of(t->elem));
                 for (uint32_t word : c.words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
@@ -120,7 +127,7 @@ namespace spirv_detail {
                     return fail(error, "matrix constant has a bad column type");
                 e.matrix = true;
                 e.rows = col->count;
-                e.ty = llvm_scalar(*type_of(col->elem));
+                e.ty = promoted_ty(*type_of(col->elem));
                 for (uint32_t word : c.words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
@@ -152,39 +159,40 @@ namespace spirv_detail {
                 e.array_count = t->count;
                 e.ty = sty;
                 e.uniform = true;
-                std::function<bool(const Emitted&)> flatten =
-                    [&](const Emitted& part) -> bool {
-                    if (part.array_value) {
-                        for (const Emitted& c2 : part.comps)
-                            if (!flatten(c2)) return false;
-                        return true;
-                    }
-                    if (part.is_vector() || part.is_matrix()) {
-                        for (const Emitted& c2 : part.comps)
-                            if (!flatten(c2)) return false;
-                        return true;
-                    }
-                    if (part.ty != sty || part.is_vector() ||
-                        part.is_matrix())
-                        return fail(error, "array constant element type "
-                                           "mismatch");
-                    e.comps.push_back(part);
-                    e.uniform = e.uniform && part.uniform;
-                    return true;
-                };
                 for (uint32_t word : c.words) {
                     Emitted ce;
                     if (!operand(word, &ce, error)) return false;
-                    if (!flatten(ce)) return false;
+                    if (!flatten_emitted_scalars(ce, &e.comps, error))
+                        return false;
                 }
                 if (e.comps.size() != value_scalars(t))
                     return fail(error, "array constant flattened size "
                                        "mismatch");
+                for (const Emitted& part : e.comps)
+                    e.uniform = e.uniform && part.uniform;
                 *out = e;
                 return true;
             }
-            return fail(error, "composite constant is not a vector, matrix "
-                               "or array");
+            if (t->kind == Type::Struct) {
+                e.struct_value = true;
+                e.uniform = true;
+                for (uint32_t word : c.words) {
+                    Emitted ce;
+                    if (!operand(word, &ce, error)) return false;
+                    if (!flatten_emitted_scalars(ce, &e.comps, error))
+                        return false;
+                }
+                if (e.comps.size() != value_scalars(t))
+                    return fail(error, "struct constant flattened size "
+                                       "mismatch");
+                if (!e.comps.empty()) e.ty = e.comps.front().ty;
+                for (const Emitted& part : e.comps)
+                    e.uniform = e.uniform && part.uniform;
+                *out = e;
+                return true;
+            }
+            return fail(error, "composite constant is not a vector, matrix, "
+                               "array or struct");
         }
         if (t->kind == Type::Matrix) {
             // OpConstantNull on a matrix.
@@ -193,7 +201,7 @@ namespace spirv_detail {
                 return fail(error, "matrix constant has a bad column type");
             e.matrix = true;
             e.rows = col->count;
-            e.ty = llvm_scalar(*type_of(col->elem));
+            e.ty = promoted_ty(*type_of(col->elem));
             for (uint32_t k = 0; k < t->count * e.rows; ++k) {
                 Emitted ce;
                 ce.ty = e.ty;
@@ -214,7 +222,7 @@ namespace spirv_detail {
                 e.integer_constant = true;
                 e.integer = c.words[0] & 0xFFFFu;
             } else {
-                e.ty = llvm_scalar(*t);
+                e.ty = promoted_ty(*t);
                 e.text = float_literal_bits(c.words[0]);
                 std::memcpy(&e.float_value, &c.words[0], 4);
                 e.float_constant = true;
@@ -1569,9 +1577,21 @@ namespace spirv_detail {
             }
             if (cur->kind == Type::Struct) {
                 uint32_t member = 0;
-                if (!constant_u32(idx_id, &member))
+                if (!constant_u32(idx_id, &member) || member >= cur->members.size())
                     return fail(error,
                                 "struct access-chain index must be constant");
+                if (!p.scalars.empty()) {
+                    uint32_t scalar_off = 0;
+                    for (uint32_t m = 0; m < member; ++m) {
+                        scalar_off += value_scalars(type_of(cur->members[m]));
+                    }
+                    p.scalar_element += scalar_off;
+                    p.cur_type = cur->members.at(member);
+                    p.matrix_stride = 0;
+                    p.matrix_row_major = false;
+                    p.pending_matrix_layout = false;
+                    continue;
+                }
                 uint32_t off = 0;
                 auto dit = decorations_.find(p.cur_type);
                 if (dit != decorations_.end() &&
@@ -2198,7 +2218,7 @@ namespace spirv_detail {
         Emitted e;
         e.matrix = true;
         e.rows = rows;
-        e.ty = llvm_scalar(*st);
+        e.ty = promoted_ty(*st);
         e.uniform = p.space == Ptr::Space::Push ||
                     p.space == Ptr::Space::InlineUniform;
         const uint32_t stride =

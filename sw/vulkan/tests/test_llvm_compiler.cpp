@@ -9690,6 +9690,571 @@ void test_variable_pointers_llvm() {
                 "phi/select/copy/params and guarded LDG/STG/LDS/STS/ATOM ok\n");
 }
 
+// ---------------------------------------------------------------------------
+// SPIR-V op breadth: vector bitcasts/conversions, composite insert/extract/
+// select/undef, narrow extended arithmetic, GLSL.std.450 half rounds and
+// NMin/NMax/NClamp.  Raw modules avoid requiring new glslang shader files.
+// ---------------------------------------------------------------------------
+std::vector<uint8_t> conversion_bitcast_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 256u, 0u};
+    emit(17, {1});   // Shader
+    emit(17, {9});   // Float16
+    emit(17, {39});  // Int8
+    emit(14, {0, 1});
+    emit(15, {5, 33, 0x6e69616du});  // main id 33
+    emit(16, {33, 17, 32, 1, 1});
+    emit(71, {14, 6, 4});            // runtime array stride 4
+    emit(72, {15, 0, 35, 0});        // block member 0 offset 0
+    emit(71, {32, 34, 0});           // DescriptorSet 0
+    emit(71, {32, 33, 0});           // Binding 0
+    emit(19, {1});                   // void
+    emit(33, {2, 1});                // fn void
+    emit(21, {3, 32, 0});            // uint
+    emit(21, {4, 32, 1});            // int
+    emit(21, {5, 8, 0});             // ubyte
+    emit(21, {6, 8, 1});             // sbyte
+    emit(23, {7, 5, 4});             // v4ubyte
+    emit(23, {8, 6, 4});             // v4sbyte
+    emit(22, {9, 16});               // half
+    emit(23, {10, 9, 2});            // v2half
+    emit(22, {11, 32});              // float
+    emit(23, {12, 11, 2});           // v2float
+    emit(23, {13, 4, 2});            // v2int
+    emit(29, {14, 3});               // runtime array uint
+    emit(30, {15, 14});              // block
+    emit(32, {16, 12, 15});          // ptr StorageBuffer block
+    emit(32, {17, 12, 3});           // ptr StorageBuffer uint
+    for (uint32_t k = 0; k <= 13; ++k) emit(43, {3, 18 + k, k});
+    emit(59, {16, 32, 12});          // OpVariable %buf StorageBuffer
+    uint32_t nid = 40;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    emit(54, {1, 33, 0, 2});
+    emit(248, {34});
+    const uint32_t p0 = res(65, 17, {32, 18, 18});
+    const uint32_t word = res(61, 3, {p0});
+    const uint32_t vu = res(124, 7, {word});
+    const uint32_t vs = res(124, 8, {word});
+    std::vector<uint32_t> sconv, uconv;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t eu = res(81, 5, {vu, c});
+        const uint32_t es = res(81, 6, {vs, c});
+        const uint32_t si = res(114, 4, {eu});  // OpSConvert -> int
+        const uint32_t ui = res(114, 4, {es});  // OpSConvert to sign-extend
+        const uint32_t uzero = res(113, 4, {es});  // OpUConvert zero-extends
+        (void)ui;
+        sconv.push_back(si);
+        uconv.push_back(uzero);
+    }
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t ps = res(65, 17, {32, 18, 19 + c});
+        emit(62, {ps, sconv[c]});
+        const uint32_t pu = res(65, 17, {32, 18, 23 + c});
+        emit(62, {pu, uconv[c]});
+    }
+    // OpConvertSToF vector i32 -> v2half then OpBitcast pack to uint.
+    const uint32_t p9 = res(65, 17, {32, 18, 27});
+    const uint32_t p10 = res(65, 17, {32, 18, 28});
+    const uint32_t w9 = res(61, 3, {p9});
+    const uint32_t w10 = res(61, 3, {p10});
+    const uint32_t i9 = res(124, 4, {w9});
+    const uint32_t i10 = res(124, 4, {w10});
+    const uint32_t v2i = res(80, 13, {i9, i10});
+    const uint32_t v2h = res(111, 10, {v2i});
+    const uint32_t packed = res(124, 3, {v2h});
+    const uint32_t p11 = res(65, 17, {32, 18, 29});
+    emit(62, {p11, packed});
+    // Unpack v2half -> v2float -> two float bit patterns at [12],[13].
+    const uint32_t v2h2 = res(124, 10, {packed});
+    const uint32_t v2f = res(115, 12, {v2h2});
+    const uint32_t f0 = res(81, 11, {v2f, 0});
+    const uint32_t f1 = res(81, 11, {v2f, 1});
+    const uint32_t uf0 = res(124, 3, {f0});
+    const uint32_t uf1 = res(124, 3, {f1});
+    const uint32_t p12 = res(65, 17, {32, 18, 30});
+    emit(62, {p12, uf0});
+    const uint32_t p13 = res(65, 17, {32, 18, 31});
+    emit(62, {p13, uf1});
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> composite_ops_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 128u, 0u};
+    emit(17, {1});
+    emit(14, {0, 1});
+    emit(15, {5, 19, 0x6e69616du});
+    emit(16, {19, 17, 32, 1, 1});
+    emit(71, {7, 6, 4});
+    emit(72, {8, 0, 35, 0});
+    emit(71, {18, 34, 0});
+    emit(71, {18, 33, 0});
+    emit(19, {1});
+    emit(33, {2, 1});
+    emit(21, {3, 32, 1});   // int
+    emit(23, {4, 3, 2});    // v2int
+    emit(20, {5});          // bool
+    emit(30, {6, 3, 3});    // struct S {int,int}
+    emit(29, {7, 3});       // runtime array int
+    emit(30, {8, 7});       // block
+    emit(32, {9, 12, 8});
+    emit(32, {10, 12, 3});
+    emit(43, {3, 11, 0});   // int 0
+    emit(43, {3, 12, 1});   // int 1
+    emit(43, {3, 13, 2});   // int 2
+    emit(43, {3, 14, 3});   // int 3
+    emit(44, {6, 15, 12, 12});  // one={1,1}
+    emit(44, {6, 16, 13, 13});  // two={2,2}
+    emit(1, {4, 17});           // module-scope OpUndef v2int
+    emit(59, {9, 18, 12});      // buffer
+    emit(54, {1, 19, 0, 2});
+    emit(248, {20});
+    uint32_t nid = 21;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    const uint32_t p0 = res(65, 10, {18, 11, 11});
+    const uint32_t in0 = res(61, 3, {p0});
+    const uint32_t ins = res(82, 6, {in0, 15, 1});
+    const uint32_t e1 = res(81, 3, {ins, 1});
+    const uint32_t p1 = res(65, 10, {18, 11, 12});
+    emit(62, {p1, e1});
+    const uint32_t isz = res(170, 5, {in0, 11});
+    const uint32_t sel = res(169, 6, {isz, 15, 16});
+    const uint32_t e0 = res(81, 3, {sel, 0});
+    const uint32_t p2 = res(65, 10, {18, 11, 13});
+    emit(62, {p2, e0});
+    const uint32_t ue = res(81, 3, {17, 0});
+    const uint32_t p3 = res(65, 10, {18, 11, 14});
+    emit(62, {p3, ue});
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> narrow_extended_arith_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 128u, 0u};
+    emit(17, {1});   // Shader
+    emit(17, {39});  // Int8
+    emit(17, {22});  // Int16
+    emit(14, {0, 1});
+    emit(15, {5, 21, 0x6e69616du});
+    emit(16, {21, 17, 32, 1, 1});
+    emit(71, {8, 6, 4});
+    emit(72, {9, 0, 35, 0});
+    emit(71, {20, 34, 0});
+    emit(71, {20, 33, 0});
+    emit(19, {1});
+    emit(33, {2, 1});
+    emit(21, {3, 32, 1});  // int
+    emit(21, {4, 8, 1});   // int8
+    emit(21, {5, 16, 0});  // uint16
+    emit(30, {6, 4, 4});   // struct {i8,i8}
+    emit(30, {7, 5, 5});   // struct {u16,u16}
+    emit(29, {8, 3});      // runtime array int
+    emit(30, {9, 8});      // block
+    emit(32, {10, 12, 9});
+    emit(32, {11, 12, 3});
+    for (uint32_t k = 0; k < 8; ++k) emit(43, {3, 12 + k, k});
+    emit(59, {10, 20, 12});
+    emit(54, {1, 21, 0, 2});
+    emit(248, {22});
+    uint32_t nid = 23;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    auto load_at = [&](uint32_t index_const) {
+        const uint32_t p = res(65, 11, {20, 12, index_const});
+        return res(61, 3, {p});
+    };
+    auto store_at = [&](uint32_t index_const, uint32_t value) {
+        const uint32_t p = res(65, 11, {20, 12, index_const});
+        emit(62, {p, value});
+    };
+    const uint32_t a32 = load_at(12);
+    const uint32_t b32 = load_at(13);
+    const uint32_t a8 = res(114, 4, {a32});
+    const uint32_t b8 = res(114, 4, {b32});
+    const uint32_t ps = res(152, 6, {a8, b8});
+    const uint32_t slo8 = res(81, 4, {ps, 0});
+    const uint32_t shi8 = res(81, 4, {ps, 1});
+    const uint32_t slo32 = res(114, 3, {slo8});
+    const uint32_t shi32 = res(114, 3, {shi8});
+    store_at(14, slo32);
+    store_at(15, shi32);
+    const uint32_t a16s = load_at(16);
+    const uint32_t b16s = load_at(17);
+    const uint32_t a16 = res(113, 5, {a16s});
+    const uint32_t b16 = res(113, 5, {b16s});
+    const uint32_t pu = res(151, 7, {a16, b16});
+    const uint32_t ulo16 = res(81, 5, {pu, 0});
+    const uint32_t uhi16 = res(81, 5, {pu, 1});
+    const uint32_t ulo32 = res(113, 3, {ulo16});
+    const uint32_t uhi32 = res(113, 3, {uhi16});
+    store_at(18, ulo32);
+    store_at(19, uhi32);
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> glsl_n_clamp_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 128u, 0u};
+    emit(17, {1});
+    emit(11, {1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u});
+    emit(14, {0, 1});
+    emit(15, {5, 17, 0x6e69616du});
+    emit(16, {17, 17, 32, 1, 1});
+    emit(71, {6, 6, 4});
+    emit(72, {7, 0, 35, 0});
+    emit(71, {16, 34, 0});
+    emit(71, {16, 33, 0});
+    emit(19, {2});
+    emit(33, {3, 2});
+    emit(22, {4, 32});      // float
+    emit(21, {5, 32, 0});   // uint
+    emit(29, {6, 4});       // runtime array float
+    emit(30, {7, 6});       // block
+    emit(32, {8, 12, 7});
+    emit(32, {9, 12, 4});
+    for (uint32_t k = 0; k < 6; ++k) emit(43, {5, 10 + k, k});
+    emit(59, {8, 16, 12});
+    emit(54, {2, 17, 0, 3});
+    emit(248, {18});
+    uint32_t nid = 19;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    auto load_at = [&](uint32_t idx) {
+        const uint32_t p = res(65, 9, {16, 10, idx});
+        return res(61, 4, {p});
+    };
+    auto store_at = [&](uint32_t idx, uint32_t val) {
+        const uint32_t p = res(65, 9, {16, 10, idx});
+        emit(62, {p, val});
+    };
+    const uint32_t x = load_at(10);
+    const uint32_t lo = load_at(11);
+    const uint32_t hi = load_at(12);
+    const uint32_t nmin = res(12, 4, {1, 79, x, lo});
+    const uint32_t nmax = res(12, 4, {1, 80, x, lo});
+    const uint32_t nclamp = res(12, 4, {1, 81, x, lo, hi});
+    store_at(13, nmin);
+    store_at(14, nmax);
+    store_at(15, nclamp);
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> half_glsl_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 128u, 0u};
+    emit(17, {1});
+    emit(17, {9});  // Float16
+    emit(11, {1, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0u});
+    emit(14, {0, 1});
+    emit(15, {5, 14, 0x6e69616du});
+    emit(16, {14, 17, 32, 1, 1});
+    emit(71, {7, 6, 4});
+    emit(72, {8, 0, 35, 0});
+    emit(71, {13, 34, 0});
+    emit(71, {13, 33, 0});
+    emit(19, {2});
+    emit(33, {3, 2});
+    emit(21, {4, 32, 0});   // uint
+    emit(22, {5, 16});      // half
+    emit(23, {6, 5, 2});    // v2half
+    emit(29, {7, 4});       // runtime array uint
+    emit(30, {8, 7});       // block
+    emit(32, {9, 12, 8});
+    emit(32, {10, 12, 4});
+    emit(43, {4, 11, 0});
+    emit(43, {4, 12, 1});
+    emit(59, {9, 13, 12});
+    emit(54, {2, 14, 0, 3});
+    emit(248, {15});
+    uint32_t nid = 16;
+    auto res = [&](uint16_t op, uint32_t type,
+                   const std::vector<uint32_t>& rest) -> uint32_t {
+        const uint32_t id = nid++;
+        std::vector<uint32_t> a;
+        a.push_back(type);
+        a.push_back(id);
+        a.insert(a.end(), rest.begin(), rest.end());
+        emit(op, a);
+        return id;
+    };
+    const uint32_t p0 = res(65, 10, {13, 11, 11});
+    const uint32_t word = res(61, 4, {p0});
+    const uint32_t vh = res(124, 6, {word});
+    const uint32_t h0 = res(81, 5, {vh, 0});
+    const uint32_t h1 = res(81, 5, {vh, 1});
+    const uint32_t rnd = res(12, 5, {1, 1, h0});
+    const uint32_t stp = res(12, 5, {1, 48, h0, h1});
+    const uint32_t outv = res(80, 6, {rnd, stp});
+    const uint32_t packed = res(124, 4, {outv});
+    const uint32_t p1 = res(65, 10, {13, 11, 12});
+    emit(62, {p1, packed});
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+std::vector<uint8_t> bad_bitcast_spirv() {
+    std::vector<uint32_t> w;
+    auto emit = [&](uint16_t op, const std::vector<uint32_t>& args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 32u, 0u};
+    emit(17, {1});
+    emit(14, {0, 1});
+    emit(15, {5, 6, 0x6e69616du});
+    emit(16, {6, 17, 1, 1, 1});
+    emit(19, {1});
+    emit(33, {2, 1});
+    emit(21, {3, 32, 0});
+    emit(23, {4, 3, 2});
+    emit(1, {4, 5});  // OpUndef v2uint
+    emit(54, {1, 6, 0, 2});
+    emit(248, {7});
+    emit(124, {3, 8, 5});  // OpBitcast %uint %v2uint (64 -> 32 bits)
+    emit(253, {});
+    emit(56, {});
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_spirv_ops_breadth() {
+    // Vector bitcast pack/unpack, narrow SConvert/UConvert signedness, and
+    // f16 vector conversions.
+    {
+        const std::vector<uint8_t> blob = conversion_bitcast_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("bitcast_conv: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in(14 * 4, 0), out;
+            put_u32(in, 0, 0x807f01ffu);
+            put_u32(in, 9 * 4, 1u);
+            put_u32(in, 10 * 4, 0xfffffffeu);
+            CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                  "bitcast_conv dispatch");
+            const int32_t want_s[4] = {-1, 1, 127, -128};
+            const uint32_t want_u[4] = {255, 1, 127, 128};
+            for (uint32_t c = 0; c < 4; ++c) {
+                int32_t got = 0;
+                uint32_t gotu = 0;
+                if (out.size() >= 14 * 4) {
+                    std::memcpy(&got, out.data() + (1 + c) * 4, 4);
+                    std::memcpy(&gotu, out.data() + (5 + c) * 4, 4);
+                }
+                CHECK(got == want_s[c], "SConvert narrow sign extension");
+                CHECK(gotu == want_u[c], "UConvert narrow zero extension");
+            }
+            uint32_t packed = 0, f0 = 0, f1 = 0;
+            if (out.size() >= 14 * 4) {
+                std::memcpy(&packed, out.data() + 11 * 4, 4);
+                std::memcpy(&f0, out.data() + 12 * 4, 4);
+                std::memcpy(&f1, out.data() + 13 * 4, 4);
+            }
+            CHECK(packed == 0xc0003c00u,
+                  "OpConvertSToF v2int->v2half + OpBitcast pack");
+            CHECK(f0 == 0x3f800000u && f1 == 0xc0000000u,
+                  "OpBitcast unpack v2half + OpFConvert v2float");
+        }
+    }
+    // CompositeInsert struct member, aggregate OpSelect, module-scope OpUndef.
+    {
+        const std::vector<uint8_t> blob = composite_ops_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("composite_ops: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            for (int x : {7, 0}) {
+                std::vector<uint8_t> in(4 * 4, 0), out;
+                put_u32(in, 0, static_cast<uint32_t>(x));
+                CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                      "composite_ops dispatch");
+                int32_t o1 = -1, o2 = -1, o3 = -1;
+                if (out.size() >= 16) {
+                    std::memcpy(&o1, out.data() + 4, 4);
+                    std::memcpy(&o2, out.data() + 8, 4);
+                    std::memcpy(&o3, out.data() + 12, 4);
+                }
+                CHECK(o1 == x, "OpCompositeInsert struct field");
+                CHECK(o2 == (x == 0 ? 1 : 2), "aggregate OpSelect");
+                CHECK(o3 == 0, "module-scope OpUndef vector component");
+            }
+        }
+    }
+    // 8-bit signed and 16-bit unsigned extended multiplies without requiring
+    // 16-bit storage classes.
+    {
+        const std::vector<uint8_t> blob = narrow_extended_arith_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("narrow_ext: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in(8 * 4, 0), out;
+            put_u32(in, 0, static_cast<uint32_t>(-3));
+            put_u32(in, 4, 100u);
+            put_u32(in, 16, 500u);
+            put_u32(in, 20, 200u);
+            CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                  "narrow_ext dispatch");
+            int32_t lo8 = 0, hi8 = 0, lo16 = 0, hi16 = 0;
+            if (out.size() >= 32) {
+                std::memcpy(&lo8, out.data() + 2 * 4, 4);
+                std::memcpy(&hi8, out.data() + 3 * 4, 4);
+                std::memcpy(&lo16, out.data() + 6 * 4, 4);
+                std::memcpy(&hi16, out.data() + 7 * 4, 4);
+            }
+            CHECK(lo8 == -44 && hi8 == -2,
+                  "OpSMulExtended 8-bit low/high");
+            CHECK(lo16 == 34464 && hi16 == 1,
+                  "OpUMulExtended 16-bit low/high");
+        }
+    }
+    // GLSL.std.450 NMin/NMax/NClamp including NaN behavior.
+    {
+        const std::vector<uint8_t> blob = glsl_n_clamp_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("n_ops: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            auto run_case = [&](uint32_t xbits, uint32_t lobits,
+                                uint32_t hibits, bool want_nan,
+                                float want_clamp) {
+                std::vector<uint8_t> in(6 * 4, 0), out;
+                put_u32(in, 0, xbits);
+                put_u32(in, 4, lobits);
+                put_u32(in, 8, hibits);
+                CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                      "n_ops dispatch");
+                float mn = 0, mx = 0, cl = 0;
+                if (out.size() >= 24) {
+                    std::memcpy(&mn, out.data() + 12, 4);
+                    std::memcpy(&mx, out.data() + 16, 4);
+                    std::memcpy(&cl, out.data() + 20, 4);
+                }
+                if (want_nan) {
+                    CHECK(std::isnan(mn) && std::isnan(mx),
+                          "NMin/NMax propagate NaN");
+                } else {
+                    CHECK(!std::isnan(mn) && !std::isnan(mx),
+                          "NMin/NMax finite");
+                }
+                CHECK(cl == want_clamp, "NClamp value");
+            };
+            auto fbits = [](float f) {
+                uint32_t b = 0;
+                std::memcpy(&b, &f, 4);
+                return b;
+            };
+            run_case(fbits(0.5f), fbits(0.0f), fbits(1.0f), false, 0.5f);
+            run_case(fbits(2.0f), fbits(0.0f), fbits(1.0f), false, 1.0f);
+            run_case(0x7fc00000u, fbits(0.0f), fbits(1.0f), true, 0.0f);
+            run_case(fbits(0.5f), fbits(0.0f), 0x7fc00000u, false, 0.5f);
+        }
+    }
+    // Half-precision GLSL.std.450 rounding and step through the f16 wrapper.
+    {
+        const std::vector<uint8_t> blob = half_glsl_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(lr.result.ok, ("half_glsl: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            std::vector<uint8_t> in(2 * 4, 0), out;
+            put_u32(in, 0, 0x42403e00u);  // half 2.25 (high), 1.5 (low)
+            CHECK(run_buffer_kernel(lr.result, in, &out, nullptr),
+                  "half_glsl dispatch");
+            uint32_t got = 0;
+            if (out.size() >= 8)
+                std::memcpy(&got, out.data() + 4, 4);
+            CHECK(got == 0x3c004000u,
+                  "half Round + Step packed result");
+        }
+    }
+    // Invalid vector->scalar bitcast with mismatched total width rejects.
+    {
+        const std::vector<uint8_t> blob = bad_bitcast_spirv();
+        aurora::LlvmCompileResult lr =
+            aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+        CHECK(!lr.result.ok &&
+                  lr.result.error.find("OpBitcast") != std::string::npos,
+              "width-mismatched OpBitcast rejected loudly");
+    }
+    std::printf("  spirv_ops/LLVM: bitcast/convert, composite/select/undef, "
+                "narrow extended arith, GLSL half/NMin ok\n");
+}
+
 int main() {
     const std::string opt = [] {
         std::string p;
@@ -9762,6 +10327,7 @@ int main() {
     test_glsl_ops();
     test_glsl_vector_ops();
     test_glsl_vec_index();
+    test_spirv_ops_breadth();
     test_primitive_id();
     test_draw_parameters();
     test_image_queries_and_log2();

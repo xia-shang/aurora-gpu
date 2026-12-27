@@ -20,37 +20,59 @@ namespace spirv_detail {
         if (!operand(ins.args[2], &v, error) ||
             !operand(ins.args[3], &s, error))
             return false;
+        const Type* et = type_of(rt->elem);
+        if (!et) return fail(error, "OpVectorTimesScalar has no element type");
+        const bool half = et->kind == Type::Float && et->width == 16;
+        if (!half && (et->kind != Type::Float || et->width != 32))
+            return fail(error, "OpVectorTimesScalar requires 16/32-bit float "
+                               "components");
         if (!v.is_vector() || v.count() != rt->count)
             return fail(error,
                         "OpVectorTimesScalar vector width mismatch");
-        if (s.is_vector() || s.ty != "float")
+        if (s.is_vector() || s.ty != (half ? "i16" : "float"))
             return fail(error,
-                        "OpVectorTimesScalar scalar must be a 32-bit float");
+                        "OpVectorTimesScalar scalar does not match the "
+                        "vector component type");
+        for (const Emitted& c : v.comps) {
+            if (c.is_vector() || c.ty != (half ? "i16" : "float"))
+                return fail(error,
+                            "OpVectorTimesScalar vector operand type "
+                            "mismatch");
+        }
         Emitted out;
-        out.ty = "float";
+        out.ty = half ? "i16" : "float";
         out.uniform = v.uniform && s.uniform;
         for (uint32_t c = 0; c < rt->count; ++c) {
             Emitted ce;
-            ce.ty = "float";
+            ce.ty = half ? "i16" : "float";
             ce.uniform = out.uniform;
-            ce.text = tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
-            ce.deriv_uses_flat =
-                v.comp(c).deriv_uses_flat || s.deriv_uses_flat;
-            std::string vx, vy, sx, sy;
-            if (value_derivative(v.comp(c), false, &vx, error) &&
-                value_derivative(v.comp(c), true, &vy, error) &&
-                value_derivative(s, false, &sx, error) &&
-                value_derivative(s, true, &sy, error)) {
-                const std::string gx0 =
-                    tmp_expr("fmul float " + vx + ", " + s.text);
-                const std::string gx1 =
-                    tmp_expr("fmul float " + v.comp(c).text + ", " + sx);
-                const std::string gy0 =
-                    tmp_expr("fmul float " + vy + ", " + s.text);
-                const std::string gy1 =
-                    tmp_expr("fmul float " + v.comp(c).text + ", " + sy);
-                ce.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
-                ce.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+            if (half) {
+                const std::string a = f16_to_f32_value(v.comp(c).text);
+                const std::string b = f16_to_f32_value(s.text);
+                const std::string r =
+                    tmp_expr("fmul float " + a + ", " + b);
+                ce.text = f32_to_f16_value(r);
+            } else {
+                ce.text =
+                    tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
+                ce.deriv_uses_flat =
+                    v.comp(c).deriv_uses_flat || s.deriv_uses_flat;
+                std::string vx, vy, sx, sy;
+                if (value_derivative(v.comp(c), false, &vx, error) &&
+                    value_derivative(v.comp(c), true, &vy, error) &&
+                    value_derivative(s, false, &sx, error) &&
+                    value_derivative(s, true, &sy, error)) {
+                    const std::string gx0 =
+                        tmp_expr("fmul float " + vx + ", " + s.text);
+                    const std::string gx1 =
+                        tmp_expr("fmul float " + v.comp(c).text + ", " + sx);
+                    const std::string gy0 =
+                        tmp_expr("fmul float " + vy + ", " + s.text);
+                    const std::string gy1 =
+                        tmp_expr("fmul float " + v.comp(c).text + ", " + sy);
+                    ce.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
+                    ce.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+                }
             }
             out.comps.push_back(ce);
         }
@@ -105,6 +127,50 @@ namespace spirv_detail {
             return true;
         }
 
+        const Type* scalar_t = nullptr;
+        if (rt->kind == Type::Matrix) {
+            const Type* col = type_of(rt->elem);
+            if (col && col->kind == Type::Vector)
+                scalar_t = type_of(col->elem);
+        } else if (rt->kind == Type::Vector) {
+            scalar_t = type_of(rt->elem);
+        } else if (rt->kind == Type::Float) {
+            scalar_t = rt;
+        }
+        const bool half_result = scalar_t && scalar_t->kind == Type::Float &&
+                                 scalar_t->width == 16;
+        auto to_f32_value = [&](Emitted& v) -> bool {
+            if (v.is_matrix() || v.is_vector()) {
+                v.ty = "float";
+                for (Emitted& c : v.comps) {
+                    if (c.ty == "i16") {
+                        c.text = f16_to_f32_value(c.text);
+                        c.ty = "float";
+                    } else if (c.ty != "float") {
+                        return false;
+                    }
+                }
+            } else if (v.ty == "i16") {
+                v.text = f16_to_f32_value(v.text);
+                v.ty = "float";
+            } else if (v.ty != "float") {
+                return false;
+            }
+            return true;
+        };
+        auto wrap_result = [&](Emitted* o) {
+            if (!half_result) return;
+            o->ty = "i16";
+            for (Emitted& c : o->comps) {
+                c.ty = "i16";
+                c.text = f32_to_f16_value(c.text);
+            }
+        };
+        if (half_result) {
+            if (!to_f32_value(a) || !to_f32_value(b))
+                return fail(error, "matrix op half operand type mismatch");
+        }
+
         if (ins.op == OpOuterProduct) {
             if (rt->kind != Type::Matrix || !a.is_vector() ||
                 !b.is_vector())
@@ -133,6 +199,7 @@ namespace spirv_detail {
                     out.comps.push_back(ce);
                 }
             }
+            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -156,6 +223,7 @@ namespace spirv_detail {
                 ce.text = fmul(c, b);
                 out.comps.push_back(ce);
             }
+            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -204,6 +272,7 @@ namespace spirv_detail {
                     out.comps.push_back(ce);
                 }
             }
+            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -241,6 +310,7 @@ namespace spirv_detail {
                     out.comps.push_back(ce);
                 }
             }
+            wrap_result(&out);
             values_[result_id] = out;
             return true;
         }
@@ -250,7 +320,13 @@ namespace spirv_detail {
     // OpDot: GLSL `dot()` inside helper functions and shader bodies.
     bool Frontend::dot_product(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4) return fail(error, "malformed OpDot");
+        const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || (rt->kind != Type::Float ||
+                    (rt->width != 32 && rt->width != 16)))
+            return fail(error, "OpDot result must be a 16/32-bit float");
+        const bool half = rt->width == 16;
         Emitted a, b;
         if (!operand(ins.args[2], &a, error) ||
             !operand(ins.args[3], &b, error))
@@ -259,17 +335,26 @@ namespace spirv_detail {
             a.comps.size() != b.comps.size())
             return fail(error, "OpDot operand shape mismatch");
         if (a.comps.empty()) return fail(error, "OpDot of a zero-width vector");
-        std::string acc = tmp_expr("fmul float " + a.comps[0].text + ", " +
-                                   b.comps[0].text);
+        const std::string comp_ty = half ? "i16" : "float";
+        for (size_t i = 0; i < a.comps.size(); ++i) {
+            if (a.comps[i].ty != comp_ty || b.comps[i].ty != comp_ty)
+                return fail(error, "OpDot operand element type mismatch");
+        }
+        auto to_f32 = [&](const Emitted& c) {
+            return half ? f16_to_f32_value(c.text) : c.text;
+        };
+        std::string acc = tmp_expr("fmul float " + to_f32(a.comps[0]) +
+                                   ", " + to_f32(b.comps[0]));
         for (size_t i = 1; i < a.comps.size(); ++i) {
             const std::string term = tmp_expr(
-                "fmul float " + a.comps[i].text + ", " + b.comps[i].text);
+                "fmul float " + to_f32(a.comps[i]) + ", " +
+                to_f32(b.comps[i]));
             acc = tmp_expr("fadd float " + acc + ", " + term);
         }
         Emitted e;
-        e.ty = "float";
+        e.ty = half ? "i16" : "float";
         e.uniform = a.uniform && b.uniform;
-        e.text = acc;
+        e.text = half ? f32_to_f16_value(acc) : acc;
         values_[result_id] = e;
         return true;
     }
@@ -353,6 +438,9 @@ namespace spirv_detail {
             return fail(error, "OpFunctionCall argument count mismatch");
 
         const Type* ret = type_of(callee->return_type);
+        const bool ret_aggregate =
+            ret && (ret->kind == Type::Vector || ret->kind == Type::Matrix ||
+                    ret->kind == Type::Array || ret->kind == Type::Struct);
         std::string ret_sig;
         PointerReturnAbi ret_abi;
         const bool ret_is_pointer = ret && ret->kind == Type::Pointer;
@@ -364,8 +452,17 @@ namespace spirv_detail {
             return false;
         }
 
-        std::string call = "call " + ret_sig + " @fn" +
-                           std::to_string(callee->id) + "(";
+        std::string ret_slot;
+        if (ret_aggregate) {
+            auto rit = call_ret_slots_.find(ins.args[1]);
+            if (rit == call_ret_slots_.end())
+                return fail(error, "aggregate helper call is missing its "
+                                   "hoisted return buffer");
+            ret_slot = rit->second;
+        }
+        std::string call =
+            std::string("call ") + (ret_aggregate ? "void" : ret_sig) +
+            " @fn" + std::to_string(callee->id) + "(";
         bool need_arg_comma = false;
         auto append_arg = [&](const std::string& typed_text) {
             if (need_arg_comma) call += ", ";
@@ -417,6 +514,7 @@ namespace spirv_detail {
             }
             append_arg(sig + " " + text);
         }
+        if (ret_aggregate) append_arg("ptr " + ret_slot);
         if (uses_helper_state_)
             append_arg("ptr " + helper_state_ptr_);
         for (uint32_t id : shared_priv_ids_) {
@@ -429,6 +527,47 @@ namespace spirv_detail {
             append_arg("ptr " + pit->second.llvm);
         }
         call += ")";
+        if (ret_aggregate) {
+            emit_line(call);
+            std::vector<uint32_t> leaf_ids;
+            if (!leaf_scalar_types(callee->return_type, &leaf_ids, error))
+                return false;
+            if (leaf_ids.empty())
+                return fail(error,
+                            "aggregate helper return has no scalar elements");
+            std::vector<Emitted> flat;
+            flat.reserve(leaf_ids.size());
+            for (size_t k = 0; k < leaf_ids.size(); ++k) {
+                const Type* lt = type_of(leaf_ids[k]);
+                const std::string sty = lt ? promoted_ty(*lt) : "";
+                if (sty.empty())
+                    return fail(error,
+                                "aggregate helper return element type is "
+                                "unsupported");
+                std::string ptr;
+                if (leaf_ids.size() == 1) {
+                    ptr = ret_slot;
+                } else {
+                    ptr = tmp_expr(
+                        "getelementptr inbounds " + ret_sig + ", ptr " +
+                        ret_slot + ", i32 0, i32 " + std::to_string(k));
+                }
+                Emitted ce;
+                ce.ty = sty;
+                ce.uniform = false;
+                ce.text = tmp_expr("load " + sty + ", ptr " + ptr +
+                                   ", align " + std::to_string(align_of(sty)));
+                flat.push_back(ce);
+            }
+            Emitted out;
+            if (!build_aggregate_view(callee->return_type, flat, 0, false,
+                                      &out, error))
+                return false;
+            out.uniform = false;
+            for (Emitted& c : out.comps) c.uniform = false;
+            values_[result_id] = out;
+            return true;
+        }
         if (ret->kind == Type::Void) {
             emit_line(call);
             return true;
@@ -438,24 +577,9 @@ namespace spirv_detail {
             return bind_pointer_return_value(result_type, result_id, res,
                                              error);
         Emitted out;
-        if (ret->kind == Type::Vector || ret->kind == Type::Matrix) {
-            const Type* st = scalar_of(ret);
-            out.ty = promoted_ty(*st);
-            out.matrix = ret->kind == Type::Matrix;
-            if (out.matrix) out.rows = matrix_rows(callee->return_type);
-            out.uniform = false;
-            for (uint32_t k = 0; k < value_scalars(ret); ++k) {
-                Emitted ce;
-                ce.ty = out.ty;
-                ce.text = tmp_expr("extractvalue " + ret_sig + " " + res +
-                                   ", " + std::to_string(k));
-                out.comps.push_back(ce);
-            }
-        } else {
-            out.ty = promoted_ty(*ret);
-            out.text = res;
-            out.uniform = false;
-        }
+        out.ty = promoted_ty(*ret);
+        out.text = res;
+        out.uniform = false;
         values_[result_id] = out;
         return true;
     }
@@ -547,17 +671,24 @@ namespace spirv_detail {
                     std::string* error) {
         std::string sig;
         if (!signature_type(t, &sig, error)) return false;
-        if (t->kind != Type::Vector && t->kind != Type::Matrix) {
+        if (t->kind != Type::Vector && t->kind != Type::Matrix &&
+            t->kind != Type::Array && t->kind != Type::Struct) {
             *text = v.text;
             return true;
         }
+        std::vector<Emitted> flat;
+        if (!flatten_emitted_scalars(v, &flat, error)) return false;
         const uint32_t n = value_scalars(t);
-        if (v.comps.size() != n)
+        if (flat.size() != n || n == 0)
             return fail(error, "helper call argument shape mismatch");
+        if (n == 1) {
+            *text = flat.front().text;
+            return true;
+        }
         std::string cur = "undef";
         for (uint32_t k = 0; k < n; ++k)
             cur = tmp_expr("insertvalue " + sig + " " + cur + ", " +
-                           v.comps[k].ty + " " + v.comps[k].text + ", " +
+                           flat[k].ty + " " + flat[k].text + ", " +
                            std::to_string(k));
         *text = cur;
         return true;
@@ -572,6 +703,82 @@ namespace spirv_detail {
                         std::string* error) {
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "GLSL.std.450 op has an unknown type");
+        const Type* scalar_rt = nullptr;
+        if (rt->kind == Type::Float) scalar_rt = rt;
+        else if (rt->kind == Type::Vector) scalar_rt = type_of(rt->elem);
+        else if (rt->kind == Type::Matrix) {
+            const Type* col = type_of(rt->elem);
+            if (col && col->kind == Type::Vector)
+                scalar_rt = type_of(col->elem);
+        }
+        if (!scalar_rt || scalar_rt->kind != Type::Float ||
+            (scalar_rt->width != 16 && scalar_rt->width != 32))
+            return fail(error, "GLSL.std.450 vector/matrix op requires "
+                               "16/32-bit float components");
+        const bool half_result = scalar_rt->width == 16;
+        std::vector<Emitted> converted;
+        if (half_result) {
+            converted.reserve(args.size());
+            for (const Emitted& e : args) {
+                Emitted f;
+                f.uniform = e.uniform;
+                f.ty = "float";
+                if (e.is_matrix()) {
+                    f.matrix = true;
+                    f.rows = e.rows;
+                    for (const Emitted& c : e.comps) {
+                        if (c.ty != "i16")
+                            return fail(error, "GLSL.std.450 half matrix "
+                                               "operand type mismatch");
+                        Emitted fc;
+                        fc.ty = "float";
+                        fc.uniform = c.uniform;
+                        fc.text = f16_to_f32_value(c.text);
+                        f.comps.push_back(fc);
+                    }
+                } else if (e.is_vector()) {
+                    for (const Emitted& c : e.comps) {
+                        if (c.ty != "i16")
+                            return fail(error, "GLSL.std.450 half vector "
+                                               "operand type mismatch");
+                        Emitted fc;
+                        fc.ty = "float";
+                        fc.uniform = c.uniform;
+                        fc.text = f16_to_f32_value(c.text);
+                        f.comps.push_back(fc);
+                    }
+                } else {
+                    if (e.ty == "i16")
+                        f.text = f16_to_f32_value(e.text);
+                    else if (e.ty == "float")
+                        f.text = e.text;
+                    else
+                        return fail(error, "GLSL.std.450 half scalar operand "
+                                           "type mismatch");
+                }
+                converted.push_back(f);
+            }
+        }
+        const std::vector<Emitted>& A = half_result ? converted : args;
+        auto wrap_scalar = [&](Emitted* o) {
+            if (half_result) {
+                o->ty = "i16";
+                o->text = f32_to_f16_value(o->text);
+            } else {
+                o->ty = "float";
+            }
+        };
+        auto wrap_composite = [&](Emitted* o) {
+            if (half_result) {
+                o->ty = "i16";
+                for (Emitted& c : o->comps) {
+                    c.ty = "i16";
+                    c.text = f32_to_f16_value(c.text);
+                }
+            } else {
+                o->ty = "float";
+            }
+        };
         auto flit = [](float v) {
             uint32_t b = 0;
             std::memcpy(&b, &v, 4);
@@ -611,10 +818,10 @@ namespace spirv_detail {
         };
 
         if (op == GlslDeterminant || op == GlslMatrixInverse) {
-            if (args.size() != 1)
+            if (A.size() != 1)
                 return fail(error, "GLSL.std.450 matrix op expects one "
                                    "operand");
-            const Emitted& m = args[0];
+            const Emitted& m = A[0];
             if (!m.is_matrix())
                 return fail(error, "GLSL.std.450 determinant/inverse needs a "
                                    "matrix operand");
@@ -648,13 +855,14 @@ namespace spirv_detail {
                 };
             const std::string d = det(static_cast<int>(rows), ent);
             if (op == GlslDeterminant) {
-                if (rt->kind != Type::Float || rt->width != 32)
+                if (rt->kind != Type::Float ||
+                    (rt->width != 32 && rt->width != 16))
                     return fail(error, "GLSL.std.450 Determinant result must "
-                                       "be a 32-bit float");
+                                       "be a 16/32-bit float");
                 Emitted out;
-                out.ty = "float";
                 out.uniform = m.uniform;
                 out.text = d;
+                wrap_scalar(&out);
                 values_[result_id] = out;
                 return true;
             }
@@ -693,77 +901,82 @@ namespace spirv_detail {
                     out.comps.push_back(ce);
                 }
             }
+            wrap_composite(&out);
             values_[result_id] = out;
             return true;
         }
 
         if (op == GlslLength) {
-            if (args.size() != 1)
+            if (A.size() != 1)
                 return fail(error, "GLSL.std.450 Length expects one operand");
-            if (rt->kind != Type::Float || rt->width != 32)
-                return fail(error, "GLSL.std.450 Length result must be float");
+            if (rt->kind != Type::Float ||
+                (rt->width != 32 && rt->width != 16))
+                return fail(error, "GLSL.std.450 Length result must be a "
+                                   "16/32-bit float");
             Emitted out;
-            out.ty = "float";
-            out.uniform = args[0].uniform;
-            if (args[0].is_vector()) {
-                if (!require_vec(args[0], args[0].count())) return false;
+            out.uniform = A[0].uniform;
+            if (A[0].is_vector()) {
+                if (!require_vec(A[0], A[0].count())) return false;
                 std::string dot;
-                if (!dot_of(args[0], args[0], &dot)) return false;
+                if (!dot_of(A[0], A[0], &dot)) return false;
                 out.text =
                     tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
             } else {
-                if (args[0].ty != "float")
+                if (A[0].ty != "float")
                     return fail(error, "GLSL.std.450 Length needs a float "
                                        "operand");
                 out.text =
                     tmp_expr("call float @aurora.fabs(float " +
-                             args[0].text + ")");
+                             A[0].text + ")");
             }
+            wrap_scalar(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslDistance) {
-            if (args.size() != 2)
+            if (A.size() != 2)
                 return fail(error, "GLSL.std.450 Distance expects two "
                                    "operands");
-            if (rt->kind != Type::Float || rt->width != 32)
-                return fail(error, "GLSL.std.450 Distance result must be "
-                                   "float");
-            const bool vec = args[0].is_vector() || args[1].is_vector();
+            if (rt->kind != Type::Float ||
+                (rt->width != 32 && rt->width != 16))
+                return fail(error, "GLSL.std.450 Distance result must be a "
+                                   "16/32-bit float");
+            const bool vec = A[0].is_vector() || A[1].is_vector();
             std::string sum;
-            const uint32_t count = vec ? args[0].count() : 1u;
-            if (vec && (!require_vec(args[0], count) ||
-                        !require_vec(args[1], count)))
+            const uint32_t count = vec ? A[0].count() : 1u;
+            if (vec && (!require_vec(A[0], count) ||
+                        !require_vec(A[1], count)))
                 return false;
-            if (!vec && (args[0].ty != "float" || args[1].ty != "float"))
+            if (!vec && (A[0].ty != "float" || A[1].ty != "float"))
                 return fail(error, "GLSL.std.450 Distance needs float "
                                    "operands");
             for (uint32_t i = 0; i < count; ++i) {
                 const std::string a0 =
-                    vec ? args[0].comp(i).text : args[0].text;
+                    vec ? A[0].comp(i).text : A[0].text;
                 const std::string b0 =
-                    vec ? args[1].comp(i).text : args[1].text;
+                    vec ? A[1].comp(i).text : A[1].text;
                 const std::string d = fbin("fsub", a0, b0);
                 const std::string sq = fbin("fmul", d, d);
                 sum = i == 0 ? sq : fbin("fadd", sum, sq);
             }
             Emitted out;
             out.ty = "float";
-            out.uniform = args[0].uniform && args[1].uniform;
+            out.uniform = A[0].uniform && A[1].uniform;
             out.text =
                 tmp_expr("call float @aurora.fsqrt(float " + sum + ")");
+            wrap_scalar(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslCross) {
-            if (args.size() != 2)
+            if (A.size() != 2)
                 return fail(error, "GLSL.std.450 Cross expects two operands");
             if (rt->kind != Type::Vector || rt->count != 3)
                 return fail(error, "GLSL.std.450 Cross result must be vec3");
-            if (!require_vec(args[0], 3) || !require_vec(args[1], 3))
+            if (!require_vec(A[0], 3) || !require_vec(A[1], 3))
                 return false;
-            const Emitted& a = args[0];
-            const Emitted& b = args[1];
+            const Emitted& a = A[0];
+            const Emitted& b = A[1];
             Emitted out;
             out.ty = "float";
             out.uniform = a.uniform && b.uniform;
@@ -782,55 +995,89 @@ namespace spirv_detail {
                 ce.text = fbin("fsub", p0, p1);
                 out.comps.push_back(ce);
             }
+            wrap_composite(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslNormalize) {
-            if (args.size() != 1)
+            if (A.size() != 1)
                 return fail(error, "GLSL.std.450 Normalize expects one "
                                    "operand");
+            if (rt->kind == Type::Float) {
+                if (A[0].ty != "float" || A[0].is_vector())
+                    return fail(error, "GLSL.std.450 scalar Normalize needs "
+                                       "a float operand");
+                const std::string len =
+                    tmp_expr("call float @aurora.fabs(float " + A[0].text +
+                             ")");
+                Emitted out;
+                out.uniform = A[0].uniform;
+                out.text = fbin("fdiv", A[0].text, len);
+                wrap_scalar(&out);
+                values_[result_id] = out;
+                return true;
+            }
             if (rt->kind != Type::Vector)
                 return fail(error, "GLSL.std.450 Normalize result must be a "
-                                   "vector");
-            if (!require_vec(args[0], rt->count)) return false;
+                                   "vector or scalar");
+            if (!require_vec(A[0], rt->count)) return false;
             std::string dot;
-            if (!dot_of(args[0], args[0], &dot)) return false;
+            if (!dot_of(A[0], A[0], &dot)) return false;
             const std::string len =
                 tmp_expr("call float @aurora.fsqrt(float " + dot + ")");
             Emitted out;
             out.ty = "float";
-            out.uniform = args[0].uniform;
+            out.uniform = A[0].uniform;
             for (uint32_t i = 0; i < rt->count; ++i) {
                 Emitted ce;
                 ce.ty = "float";
                 ce.uniform = out.uniform;
-                ce.text = fbin("fdiv", args[0].comp(i).text, len);
+                ce.text = fbin("fdiv", A[0].comp(i).text, len);
                 out.comps.push_back(ce);
             }
+            wrap_composite(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslFaceForward) {
-            if (args.size() != 3)
+            if (A.size() != 3)
                 return fail(error, "GLSL.std.450 FaceForward expects three "
                                    "operands");
+            if (rt->kind == Type::Float) {
+                for (const Emitted& e : A)
+                    if (e.ty != "float" || e.is_vector())
+                        return fail(error, "GLSL.std.450 scalar FaceForward "
+                                           "needs float operands");
+                const std::string dot = fbin("fmul", A[2].text, A[1].text);
+                const std::string neg = tmp_expr(
+                    "fcmp olt float " + dot + ", " + flit(0.0f));
+                const std::string nn = fbin("fsub", flit(0.0f), A[0].text);
+                Emitted out;
+                out.uniform =
+                    A[0].uniform && A[1].uniform && A[2].uniform;
+                out.text = tmp_expr("select i1 " + neg + ", float " +
+                                    A[0].text + ", float " + nn);
+                wrap_scalar(&out);
+                values_[result_id] = out;
+                return true;
+            }
             if (rt->kind != Type::Vector)
                 return fail(error, "GLSL.std.450 FaceForward result must be "
-                                   "a vector");
-            if (!require_vec(args[0], rt->count) ||
-                !require_vec(args[1], rt->count) ||
-                !require_vec(args[2], rt->count))
+                                   "a vector or scalar");
+            if (!require_vec(A[0], rt->count) ||
+                !require_vec(A[1], rt->count) ||
+                !require_vec(A[2], rt->count))
                 return false;
             std::string dot;
-            if (!dot_of(args[2], args[1], &dot)) return false;
+            if (!dot_of(A[2], A[1], &dot)) return false;
             const std::string neg = tmp_expr(
                 "fcmp olt float " + dot + ", " + flit(0.0f));
             Emitted out;
             out.ty = "float";
             out.uniform =
-                args[0].uniform && args[1].uniform && args[2].uniform;
+                A[0].uniform && A[1].uniform && A[2].uniform;
             for (uint32_t i = 0; i < rt->count; ++i) {
-                const std::string n = args[0].comp(i).text;
+                const std::string n = A[0].comp(i).text;
                 const std::string nn = fbin("fsub", flit(0.0f), n);
                 Emitted ce;
                 ce.ty = "float";
@@ -839,52 +1086,80 @@ namespace spirv_detail {
                                    ", float " + nn);
                 out.comps.push_back(ce);
             }
+            wrap_composite(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslReflect) {
-            if (args.size() != 2)
+            if (A.size() != 2)
                 return fail(error, "GLSL.std.450 Reflect expects two "
                                    "operands");
+            if (rt->kind == Type::Float) {
+                if (A[0].ty != "float" || A[1].ty != "float" ||
+                    A[0].is_vector() || A[1].is_vector())
+                    return fail(error, "GLSL.std.450 scalar Reflect needs "
+                                       "float operands");
+                const std::string dot = fbin("fmul", A[1].text, A[0].text);
+                const std::string two = fbin("fmul", flit(2.0f), dot);
+                const std::string p = fbin("fmul", two, A[1].text);
+                Emitted out;
+                out.uniform = A[0].uniform && A[1].uniform;
+                out.text = fbin("fsub", A[0].text, p);
+                wrap_scalar(&out);
+                values_[result_id] = out;
+                return true;
+            }
             if (rt->kind != Type::Vector)
                 return fail(error, "GLSL.std.450 Reflect result must be a "
-                                   "vector");
-            if (!require_vec(args[0], rt->count) ||
-                !require_vec(args[1], rt->count))
+                                   "vector or scalar");
+            if (!require_vec(A[0], rt->count) ||
+                !require_vec(A[1], rt->count))
                 return false;
             std::string dot;
-            if (!dot_of(args[1], args[0], &dot)) return false;
+            if (!dot_of(A[1], A[0], &dot)) return false;
             const std::string two = fbin("fmul", flit(2.0f), dot);
             Emitted out;
             out.ty = "float";
-            out.uniform = args[0].uniform && args[1].uniform;
+            out.uniform = A[0].uniform && A[1].uniform;
             for (uint32_t i = 0; i < rt->count; ++i) {
                 const std::string p =
-                    fbin("fmul", two, args[1].comp(i).text);
+                    fbin("fmul", two, A[1].comp(i).text);
                 Emitted ce;
                 ce.ty = "float";
                 ce.uniform = out.uniform;
-                ce.text = fbin("fsub", args[0].comp(i).text, p);
+                ce.text = fbin("fsub", A[0].comp(i).text, p);
                 out.comps.push_back(ce);
             }
+            wrap_composite(&out);
             values_[result_id] = out;
             return true;
         }
         if (op == GlslRefract) {
-            if (args.size() != 3)
+            if (A.size() != 3)
                 return fail(error, "GLSL.std.450 Refract expects three "
                                    "operands");
-            if (rt->kind != Type::Vector)
+            const bool scalar = rt->kind == Type::Float;
+            if (!scalar && rt->kind != Type::Vector)
                 return fail(error, "GLSL.std.450 Refract result must be a "
-                                   "vector");
-            if (!require_vec(args[0], rt->count) ||
-                !require_vec(args[1], rt->count))
+                                   "vector or scalar");
+            if (scalar) {
+                if (A[0].ty != "float" || A[1].ty != "float" ||
+                    A[2].ty != "float" || A[0].is_vector() ||
+                    A[1].is_vector() || A[2].is_vector())
+                    return fail(error, "GLSL.std.450 scalar Refract needs "
+                                       "float operands");
+            } else if (!require_vec(A[0], rt->count) ||
+                       !require_vec(A[1], rt->count)) {
                 return false;
-            if (args[2].ty != "float" || args[2].is_vector())
+            }
+            if (A[2].ty != "float" || A[2].is_vector())
                 return fail(error, "GLSL.std.450 Refract eta must be a float");
-            const std::string eta = args[2].text;
+            const std::string eta = A[2].text;
             std::string dot;
-            if (!dot_of(args[1], args[0], &dot)) return false;
+            if (scalar)
+                dot = fbin("fmul", A[1].text, A[0].text);
+            else if (!dot_of(A[1], A[0], &dot))
+                return false;
             const std::string eta2 = fbin("fmul", eta, eta);
             const std::string dot2 = fbin("fmul", dot, dot);
             const std::string omd = fbin("fsub", flit(1.0f), dot2);
@@ -898,20 +1173,30 @@ namespace spirv_detail {
                 fbin("fadd", fbin("fmul", eta, dot), sk);
             Emitted out;
             out.ty = "float";
-            out.uniform = args[0].uniform && args[1].uniform &&
-                          args[2].uniform;
-            for (uint32_t i = 0; i < rt->count; ++i) {
-                const std::string ei =
-                    fbin("fmul", eta, args[0].comp(i).text);
-                const std::string cn =
-                    fbin("fmul", coef, args[1].comp(i).text);
+            out.uniform = A[0].uniform && A[1].uniform &&
+                          A[2].uniform;
+            if (scalar) {
+                const std::string ei = fbin("fmul", eta, A[0].text);
+                const std::string cn = fbin("fmul", coef, A[1].text);
                 const std::string val = fbin("fsub", ei, cn);
-                Emitted ce;
-                ce.ty = "float";
-                ce.uniform = out.uniform;
-                ce.text = tmp_expr("select i1 " + under + ", float " +
-                                   flit(0.0f) + ", float " + val);
-                out.comps.push_back(ce);
+                out.text = tmp_expr("select i1 " + under + ", float " +
+                                    flit(0.0f) + ", float " + val);
+                wrap_scalar(&out);
+            } else {
+                for (uint32_t i = 0; i < rt->count; ++i) {
+                    const std::string ei =
+                        fbin("fmul", eta, A[0].comp(i).text);
+                    const std::string cn =
+                        fbin("fmul", coef, A[1].comp(i).text);
+                    const std::string val = fbin("fsub", ei, cn);
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = tmp_expr("select i1 " + under + ", float " +
+                                       flit(0.0f) + ", float " + val);
+                    out.comps.push_back(ce);
+                }
+                wrap_composite(&out);
             }
             values_[result_id] = out;
             return true;
@@ -1184,8 +1469,8 @@ namespace spirv_detail {
 
     bool Frontend::glsl_scalar(uint32_t op, uint32_t type_id,
                      const std::vector<Emitted>& a, Emitted* out,
-                     std::string* error) {
-        const Type* t = type_of(type_id);
+                     std::string* error, const Type* type_override) {
+        const Type* t = type_override ? type_override : type_of(type_id);
         if (!t) return fail(error, "GLSL ext result has an unknown type");
         auto need = [&](size_t n) -> bool {
             if (a.size() != n)
@@ -1201,6 +1486,38 @@ namespace spirv_detail {
         };
         const bool half_result =
             t->kind == Type::Float && t->width == 16;
+        // Half-precision scalar GLSL.std.450 operations are evaluated by
+        // widening the raw binary16 operands to binary32, running the
+        // existing exact 32-bit lowering, and converting the result back to
+        // binary16.  f16<->f32 conversion is exact for finite/Inf/NaN inputs
+        // in the widening direction, so all rounding happens once at the
+        // result conversion (or per operation, matching half arithmetic).
+        if (half_result && !a.empty()) {
+            bool all_half = true;
+            for (const Emitted& e : a)
+                if (e.is_vector() || e.is_matrix() || e.ty != "i16")
+                    all_half = false;
+            if (all_half) {
+                Type f32;
+                f32.kind = Type::Float;
+                f32.width = 32;
+                std::vector<Emitted> fa;
+                fa.reserve(a.size());
+                for (const Emitted& e : a) {
+                    Emitted f;
+                    f.ty = "float";
+                    f.uniform = e.uniform;
+                    f.text = f16_to_f32_value(e.text);
+                    fa.push_back(f);
+                }
+                Emitted r;
+                if (!glsl_scalar(op, 0, fa, &r, error, &f32)) return false;
+                out->ty = "i16";
+                out->uniform = r.uniform;
+                out->text = f32_to_f16_value(r.text);
+                return true;
+            }
+        }
         // GLSL.std.450 integer operations on 8/16-bit declared types run on
         // the promoted i32 representation; normalize the low bits back into
         // that representation according to the declared result signedness.
@@ -1777,6 +2094,51 @@ namespace spirv_detail {
             case GlslFindSMsb:
             case GlslFindUMsb:
                 return find_bit(op);
+            case GlslNMin:
+            case GlslNMax: {
+                if (!need(2)) return false;
+                if (a[0].ty != "float" || a[1].ty != "float")
+                    return fail(error, "GLSL.std.450 NMin/NMax needs 32-bit "
+                                       "float operands");
+                const char* fn = op == GlslNMin ? "fmin" : "fmax";
+                const std::string xnan =
+                    tmp_expr("fcmp uno float " + a[0].text + ", " +
+                             a[0].text);
+                const std::string ynan =
+                    tmp_expr("fcmp uno float " + a[1].text + ", " +
+                             a[1].text);
+                const std::string anynan =
+                    tmp_expr("or i1 " + xnan + ", " + ynan);
+                const std::string nmin = tmp_expr(
+                    std::string("call float @aurora.") + fn + "(float " +
+                    a[0].text + ", float " + a[1].text + ")");
+                const std::string nanval = tmp_expr(
+                    "select i1 " + xnan + ", float " + a[0].text +
+                    ", float " + a[1].text);
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform;
+                out->text = tmp_expr(
+                    "select i1 " + anynan + ", float " + nanval +
+                    ", float " + nmin);
+                return true;
+            }
+            case GlslNClamp: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 NClamp needs 32-bit "
+                                           "float operands");
+                const std::string inner = tmp_expr(
+                    "call float @aurora.fmax(float " + a[0].text +
+                    ", float " + a[1].text + ")");
+                out->ty = "float";
+                out->uniform =
+                    a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    "call float @aurora.fmin(float " + inner + ", float " +
+                    a[2].text + ")");
+                return true;
+            }
             default:
                 return fail(error, "GLSL.std.450 instruction " +
                                        std::to_string(op) +
@@ -1817,7 +2179,7 @@ namespace spirv_detail {
             return glsl_pack_unpack(op, result_type, args, result_id, error);
         if (rt->kind == Type::Vector) {
             Emitted out;
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            out.ty = promoted_ty(*type_of(rt->elem));
             for (uint32_t c = 0; c < rt->count; ++c) {
                 std::vector<Emitted> comps;
                 for (const Emitted& e : args) {
@@ -1984,7 +2346,7 @@ namespace spirv_detail {
             if (!a.is_vector() || a.count() != rt->count)
                 return fail(error, "derivative vector width mismatch");
             Emitted out;
-            out.ty = llvm_scalar(*type_of(rt->elem));
+            out.ty = promoted_ty(*type_of(rt->elem));
             for (uint32_t c = 0; c < rt->count; ++c) {
                 Emitted ce;
                 if (!scalar(a.comp(c), &ce)) return false;
@@ -2930,6 +3292,49 @@ namespace spirv_detail {
                     emit_line("ret " + abi.llvm_type + " " + packed);
                     return true;
                 }
+                if (rt->kind == Type::Vector || rt->kind == Type::Matrix ||
+                    rt->kind == Type::Array || rt->kind == Type::Struct) {
+                    if (cur->id == entry_id_)
+                        return fail(error,
+                                    "entry point cannot return an aggregate");
+                    Emitted v;
+                    if (!operand(ins.args[0], &v, error)) return false;
+                    std::vector<Emitted> flat;
+                    if (!flatten_emitted_scalars(v, &flat, error))
+                        return false;
+                    std::vector<uint32_t> leaf_ids;
+                    if (!leaf_scalar_types(cur->return_type, &leaf_ids,
+                                           error))
+                        return false;
+                    if (flat.size() != leaf_ids.size() || leaf_ids.empty())
+                        return fail(error,
+                                    "helper aggregate return shape mismatch");
+                    std::string sig;
+                    if (!signature_type(rt, &sig, error)) return false;
+                    for (size_t k = 0; k < leaf_ids.size(); ++k) {
+                        const Type* lt = type_of(leaf_ids[k]);
+                        const std::string sty = lt ? promoted_ty(*lt) : "";
+                        if (sty.empty() || flat[k].ty != sty)
+                            return fail(error,
+                                        "helper aggregate return element "
+                                        "type mismatch");
+                        if (leaf_ids.size() == 1) {
+                            emit_line("store " + sty + " " + flat[k].text +
+                                      ", ptr %ret_out, align " +
+                                      std::to_string(align_of(sty)));
+                        } else {
+                            const std::string ptr = tmp_expr(
+                                "getelementptr inbounds " + sig +
+                                ", ptr %ret_out, i32 0, i32 " +
+                                std::to_string(k));
+                            emit_line("store " + sty + " " + flat[k].text +
+                                      ", ptr " + ptr + ", align " +
+                                      std::to_string(align_of(sty)));
+                        }
+                    }
+                    emit_line("ret void");
+                    return true;
+                }
                 Emitted v;
                 if (!operand(ins.args[0], &v, error)) return false;
                 std::string text;
@@ -3002,10 +3407,18 @@ namespace spirv_detail {
                 return true;
             }
             case OpNop:
-            case OpUndef:
             case OpLine:
             case OpNoLine:
                 return true;
+            case OpUndef: {
+                if (ins.args.size() != 2)
+                    return fail(error, "malformed OpUndef");
+                Emitted e;
+                if (!materialize_zero_value(ins.args[0], &e, error))
+                    return false;
+                values_[ins.args[1]] = e;
+                return true;
+            }
             default:
                 return fail(error, "SPIR-V opcode " + std::to_string(ins.op) +
                                        " is not supported by the Aurora "
