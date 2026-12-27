@@ -1096,6 +1096,92 @@ namespace spirv_detail {
         return true;
     }
 
+    std::string Frontend::emit_float_log2(const std::string& x) {
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        // Handle zero/subnormal normalisation: a subnormal has a zero biased
+        // exponent; multiply by 2^24 and subtract 24 from the exponent.
+        const std::string bits0 = tmp_expr("bitcast float " + x + " to i32");
+        const std::string exp0 = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + bits0 + ", 23") + ", 255");
+        const std::string is_sub = tmp_expr("icmp eq i32 " + exp0 + ", 0");
+        const std::string scaled = tmp_expr(
+            "fmul float " + x + ", " + flit(16777216.0f));
+        const std::string xadj = tmp_expr(
+            "select i1 " + is_sub + ", float " + scaled + ", float " + x);
+        const std::string bits = tmp_expr("bitcast float " + xadj + " to i32");
+        const std::string exp_raw = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + bits + ", 23") + ", 255");
+        const std::string e0 = tmp_expr("sub i32 " + exp_raw + ", 127");
+        const std::string esub = tmp_expr("sub i32 " + e0 + ", 24");
+        const std::string ei = tmp_expr(
+            "select i1 " + is_sub + ", i32 " + esub + ", i32 " + e0);
+        const std::string mant = tmp_expr(
+            "or i32 " +
+            tmp_expr("and i32 " + bits + ", 8388607") + ", 1065353216");
+        const std::string m0 = tmp_expr("bitcast i32 " + mant + " to float");
+        // Range reduce the mantissa to [sqrt(1/2), sqrt(2)] so |t| <= 0.4143,
+        // keeping the log(1+t) series well conditioned.
+        const std::string half = flit(0.5f);
+        const std::string above = tmp_expr(
+            "fcmp ogt float " + m0 + ", " + flit(1.41421356237f));
+        const std::string mhalf = tmp_expr("fmul float " + m0 + ", " + half);
+        const std::string m = tmp_expr(
+            "select i1 " + above + ", float " + mhalf + ", float " + m0);
+        const std::string eplus = tmp_expr("add i32 " + ei + ", 1");
+        const std::string ef = tmp_expr(
+            "select i1 " + above + ", i32 " + eplus + ", i32 " + ei);
+        const std::string t = tmp_expr("fsub float " + m + ", " + flit(1.0f));
+        // log(1+t) = sum_{k=1..10} (-1)^(k+1) t^k / k; Horner form.
+        std::string poly = flit(-0.1f);
+        const float coeffs[9] = {1.0f / 9.0f, -1.0f / 8.0f, 1.0f / 7.0f,
+                                 -1.0f / 6.0f, 1.0f / 5.0f, -1.0f / 4.0f,
+                                 1.0f / 3.0f, -1.0f / 2.0f, 1.0f};
+        for (float c : coeffs) {
+            const std::string prod = tmp_expr("fmul float " + t + ", " + poly);
+            poly = tmp_expr("fadd float " + flit(c) + ", " + prod);
+        }
+        const std::string ln = tmp_expr("fmul float " + t + ", " + poly);
+        const std::string log2_m = tmp_expr(
+            "fmul float " + ln + ", " + flit(1.4426950408889634f));
+        const std::string eff = tmp_expr("sitofp i32 " + ef + " to float");
+        const std::string finite = tmp_expr("fadd float " + eff + ", " + log2_m);
+        // IEEE special cases without host intrinsics.
+        const std::string pos_inf = tmp_expr(
+            "bitcast i32 2139095040 to float");
+        const std::string neg_inf = tmp_expr(
+            "bitcast i32 4286578688 to float");
+        const std::string nanv = tmp_expr("bitcast i32 2143289344 to float");
+        const std::string is_neg = tmp_expr(
+            "fcmp olt float " + x + ", " + flit(0.0f));
+        const std::string is_zero = tmp_expr(
+            "fcmp oeq float " + x + ", " + flit(0.0f));
+        const std::string is_inf = tmp_expr(
+            "fcmp oeq float " + x + ", " + pos_inf);
+        // NaN: exponent all ones and nonzero mantissa.  LLVM opt would
+        // canonicalize an fcmp-based NaN test to fcmp uno, which the bounded
+        // AISA FPU does not implement, so test the IEEE bits directly.
+        const std::string exp_all = tmp_expr(
+            "icmp eq i32 " + exp0 + ", 255");
+        const std::string mant_nz = tmp_expr(
+            "icmp ne i32 " +
+            tmp_expr("and i32 " + bits0 + ", 8388607") + ", 0");
+        const std::string is_nan = tmp_expr(
+            "and i1 " + exp_all + ", " + mant_nz);
+        std::string res = tmp_expr(
+            "select i1 " + is_inf + ", float " + pos_inf + ", float " + finite);
+        res = tmp_expr(
+            "select i1 " + is_neg + ", float " + nanv + ", float " + res);
+        res = tmp_expr(
+            "select i1 " + is_zero + ", float " + neg_inf + ", float " + res);
+        res = tmp_expr(
+            "select i1 " + is_nan + ", float " + nanv + ", float " + res);
+        return res;
+    }
+
     bool Frontend::glsl_scalar(uint32_t op, uint32_t type_id,
                      const std::vector<Emitted>& a, Emitted* out,
                      std::string* error) {
@@ -1511,6 +1597,30 @@ namespace spirv_detail {
                 out->ty = "float";
                 out->uniform = a[0].uniform;
                 out->text = tmp_expr("fmul float " + poly + ", " + pow2n);
+                return true;
+            }
+            case GlslLog2: {
+                if (!need(1)) return false;
+                if (a[0].is_vector())
+                    return fail(error, "GLSL.std.450 Log2 scalar result "
+                                       "requires a scalar operand");
+                if (a[0].ty == "i16" && half_result) {
+                    const std::string f = f16_to_f32_value(a[0].text);
+                    const std::string r = emit_float_log2(f);
+                    out->ty = "i16";
+                    out->uniform = a[0].uniform;
+                    out->text = f32_to_f16_value(r);
+                    return true;
+                }
+                if (a[0].ty != "float")
+                    return fail(error, "GLSL.std.450 Log2 needs a 32-bit "
+                                       "float operand");
+                if (t->kind != Type::Float || t->width != 32)
+                    return fail(error, "GLSL.std.450 Log2 result must be a "
+                                       "32-bit float");
+                out->ty = "float";
+                out->uniform = a[0].uniform;
+                out->text = emit_float_log2(a[0].text);
                 return true;
             }
             case GlslSqrt:
@@ -2378,12 +2488,12 @@ namespace spirv_detail {
                 return image_texel_pointer(ins, error);
             case OpImageQuerySizeLod:
                 return image_query_sampled(ins, false, error);
+            case OpImageQueryLod:
+                return image_query_lod(ins, error);
             case OpImageQueryLevels:
                 return image_query_sampled(ins, true, error);
             case OpImageQuerySamples:
-                return fail(error,
-                            "OpImageQuerySamples is not supported (all "
-                            "bounded sampled images are single-sampled)");
+                return image_query_samples(ins, error);
             case OpVectorTimesScalar:
                 return vector_times_scalar(ins, error);
             case OpExtInst:

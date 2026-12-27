@@ -670,6 +670,7 @@ namespace spirv_detail {
                         uses_dot_product = true;
                     if (ins.op == OpImageQuerySize ||
                         ins.op == OpImageQuerySizeLod ||
+                        ins.op == OpImageQueryLod ||
                         ins.op == OpImageQueryLevels ||
                         ins.op == OpImageQuerySamples)
                         uses_image_query = true;

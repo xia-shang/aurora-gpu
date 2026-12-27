@@ -93,6 +93,7 @@ enum SpvOp : uint16_t {
     OpImageTexelPointer = 60,
     OpImageQuerySize = 104,
     OpImageQuerySizeLod = 103,
+    OpImageQueryLod = 105,
     OpImageQueryLevels = 106,
     OpImageQuerySamples = 107,
     OpDecorate = 71,
@@ -384,6 +385,7 @@ enum GlslStd450 : uint32_t {
     GlslRadians = 11,
     GlslDegrees = 12,
     GlslExp2 = 29,
+    GlslLog2 = 30,
     GlslSqrt = 31,
     GlslInverseSqrt = 32,
     GlslDeterminant = 33,
@@ -1022,6 +1024,10 @@ private:
     std::string new_tmp();
     void emit_line(const std::string& text);
     std::string tmp_expr(const std::string& expr);
+    // Portable binary32 log2 in pure LLVM IR float/integer ops (bit
+    // exponent extraction + minimax/Taylor polynomial on the mantissa).
+    // Used by GLSL.std.450 Log2 and OpImageQueryLod.
+    std::string emit_float_log2(const std::string& x);
     // Emit a helper-invocation state query at the current insertion point.
     // `helper_state_ptr_` is the per-invocation alloca in the entry function,
     // or the hidden pointer argument of an inlined helper function.
@@ -1576,6 +1582,14 @@ private:
     // LDC reads from the bound descriptor slot (static binding indices only).
     bool image_query_sampled(const Insn& ins, bool levels,
                              std::string* error);
+
+    // OpImageQueryLod: fragment-only (supported subset) implicit LOD query.
+    // Returns vec2(clamped accessed mip level, unclamped LOD) using the
+    // fragment-input derivatives and the descriptor's sampler clamp/bias.
+    bool image_query_lod(const Insn& ins, std::string* error);
+
+    // OpImageQuerySamples: 1x sampled/storage image descriptor contract.
+    bool image_query_samples(const Insn& ins, std::string* error);
 
     bool image_query_size_storage(const Insn& ins, std::string* error);
 

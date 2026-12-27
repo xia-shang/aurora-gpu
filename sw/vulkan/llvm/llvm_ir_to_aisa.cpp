@@ -2981,7 +2981,10 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     }
     if (name == "@aurora.texture_width" ||
         name == "@aurora.texture_height" ||
-        name == "@aurora.texture_mip_count") {
+        name == "@aurora.texture_mip_count" ||
+        name == "@aurora.texture_layers" ||
+        name == "@aurora.texture_depth" ||
+        name == "@aurora.texture_flags") {
         int64_t desc = 0;
         if (!int_arg(0, &desc)) return false;
         if (desc < 0 ||
@@ -2992,9 +2995,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         const uint32_t field =
             name == "@aurora.texture_width"
                 ? abi::TEXTURE_WIDTH
-                : (name == "@aurora.texture_height"
-                       ? abi::TEXTURE_HEIGHT
-                       : abi::TEXTURE_MIP_COUNT);
+                : name == "@aurora.texture_height"
+                      ? abi::TEXTURE_HEIGHT
+                      : name == "@aurora.texture_flags"
+                            ? abi::TEXTURE_FLAGS
+                            : abi::TEXTURE_MIP_COUNT;
         const int rd = alloc_regs(1);
         if (rd < 0) return false;
         b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(desc + field),
@@ -3006,7 +3011,32 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             materialize_int(kScratchC, 1);
             b_.emit(aisa::make_alu(aisa::alu::MAX, rd, rd, kScratchC,
                                    aisa::TYP_U32));
+        } else if (name == "@aurora.texture_layers" ||
+                   name == "@aurora.texture_depth") {
+            // High 16 bits of TEXTURE_MIP_COUNT carry layer count (2D/cube
+            // arrays) or base depth (3D volumes).
+            materialize_int(kScratchC, 16);
+            b_.emit(aisa::make_alu(aisa::alu::SHR, rd, rd, kScratchC,
+                                   aisa::TYP_U32));
         }
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_count") {
+        // The bounded sampled-image descriptor contract is 1x (no sample
+        // count field in the 48-byte TEX descriptor).  A future MSAA
+        // descriptor field would lower here via LDC; return the true 1x
+        // sample count without any host intrinsic.
+        int64_t desc = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (desc < 0 ||
+            desc + static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_BYTES) >
+                0x10000)
+            return fail("LLVM backend: texture query descriptor offset out of "
+                        "range");
+        const int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        materialize_int(rd, 1);
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }

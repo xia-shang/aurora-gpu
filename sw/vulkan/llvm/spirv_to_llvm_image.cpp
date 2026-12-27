@@ -2233,21 +2233,27 @@ namespace spirv_detail {
 
     // OpImageQuerySizeLod / OpImageQueryLevels on a combined sampled image.
     // The descriptor carries the runtime dimensions in the constant bank; the
-    // backend lowers the width/height/mip-count intrinsics to immediate-offset
-    // LDC reads from the bound descriptor slot (static binding indices only).
+    // backend lowers the width/height/mip-count/layer/depth intrinsics to
+    // immediate-offset LDC reads from the bound descriptor slot (static
+    // binding indices only).
     bool Frontend::image_query_sampled(const Insn& ins, bool levels,
                              std::string* error) {
         const char* what = levels ? "OpImageQueryLevels" : "OpImageQuerySizeLod";
-        if (ins.args.size() < 3)
-            return fail(error, std::string("malformed ") + what);
+        if (levels) {
+            if (ins.args.size() != 3)
+                return fail(error, "malformed OpImageQueryLevels");
+        } else if (ins.args.size() != 4) {
+            return fail(error, "malformed OpImageQuerySizeLod");
+        }
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         Emitted image;
         if (!operand(ins.args[2], &image, error)) return false;
-        if (!image.sampled_image)
+        if (!image.sampled_image || !image.image_only || image.texel_buffer ||
+            image.storage_image || image.sampled_subpass)
             return fail(error, std::string(what) +
-                                   " requires a loaded combined image sampler "
-                                   "(sampler2D and friends)");
+                                   " requires an Image operand extracted from "
+                                   "a combined sampled image (OpImage)");
         if (image.tex_desc.empty())
             return fail(error, std::string(what) +
                                    " sampled image has no descriptor slot");
@@ -2264,28 +2270,348 @@ namespace spirv_detail {
             values_[result_id] = out;
             return true;
         }
-        if (!rt || rt->kind != Type::Vector || rt->count != 2)
+        if (!rt)
+            return fail(error, "OpImageQuerySizeLod result has an unknown "
+                               "type");
+        const bool one_d = image.sampled_1d;
+        const bool volume = image.sampled_volume;
+        const bool arrayed = image.sampled_arrayed;
+        uint32_t expected = 2;
+        if (one_d)
+            expected = arrayed ? 2u : 1u;
+        else if (volume)
+            expected = 3u;
+        else
+            expected = arrayed ? 3u : 2u;  // 2D or cube
+        if (expected == 1) {
+            if (rt->kind != Type::Int || rt->width != 32)
+                return fail(error,
+                            "OpImageQuerySizeLod for a 1D image must produce "
+                            "a 32-bit integer scalar");
+        } else {
+            if (rt->kind != Type::Vector || rt->count != expected)
+                return fail(error,
+                            "OpImageQuerySizeLod result must have " +
+                                std::to_string(expected) +
+                                " integer components for this image shape");
+            const Type* re = type_of(rt->elem);
+            if (!re || re->kind != Type::Int || re->width != 32)
+                return fail(error,
+                            "OpImageQuerySizeLod result components must be "
+                            "32-bit integers");
+        }
+        Emitted lod;
+        if (!operand(ins.args[3], &lod, error)) return false;
+        if (lod.is_vector() || lod.ty != "i32")
             return fail(error,
-                        "OpImageQuerySizeLod result must be an ivec2/uvec2");
-        const Type* re = type_of(rt->elem);
-        if (!re || re->kind != Type::Int || re->width != 32)
+                        "OpImageQuerySizeLod Level of Detail must be a "
+                        "32-bit integer scalar");
+        // Clamp the shift count to [0, 31] so negative/huge LOD values are
+        // deterministic and never produce an LLVM out-of-range shift.
+        const std::string lodv = lod.text;
+        const std::string nonneg = tmp_expr(
+            "select i1 " +
+            tmp_expr("icmp slt i32 " + lodv + ", 0") +
+            ", i32 0, i32 " + lodv);
+        const std::string shift = tmp_expr(
+            "select i1 " +
+            tmp_expr("icmp sgt i32 " + nonneg + ", 31") +
+            ", i32 31, i32 " + nonneg);
+        auto shift_max1 = [&](const std::string& dim) {
+            const std::string shifted =
+                tmp_expr("lshr i32 " + dim + ", " + shift);
+            const std::string gt1 =
+                tmp_expr("icmp ugt i32 " + shifted + ", 1");
+            return tmp_expr("select i1 " + gt1 + ", i32 " + shifted +
+                            ", i32 1");
+        };
+        const std::string w = shift_max1(tmp_expr(
+            "call i32 @aurora.texture_width(i32 " + image.tex_desc + ")"));
+        std::vector<std::string> comps;
+        comps.push_back(w);
+        if (!one_d) {
+            comps.push_back(shift_max1(tmp_expr(
+                "call i32 @aurora.texture_height(i32 " + image.tex_desc +
+                ")")));
+            if (volume)
+                comps.push_back(shift_max1(tmp_expr(
+                    "call i32 @aurora.texture_depth(i32 " + image.tex_desc +
+                    ")")));
+            else if (arrayed) {
+                std::string layers = tmp_expr(
+                    "call i32 @aurora.texture_layers(i32 " + image.tex_desc +
+                    ")");
+                if (image.sampled_cube)
+                    layers = tmp_expr("udiv i32 " + layers + ", 6");
+                comps.push_back(layers);
+            }
+        } else if (arrayed) {
+            comps.push_back(tmp_expr(
+                "call i32 @aurora.texture_layers(i32 " + image.tex_desc +
+                ")"));
+        }
+        if (comps.size() != expected)
             return fail(error,
-                        "OpImageQuerySizeLod result components must be 32-bit "
-                        "integers");
+                        "OpImageQuerySizeLod image shape/component mismatch");
         Emitted out;
         out.ty = "i32";
         out.uniform = false;
-        const char* fields[2] = {"@aurora.texture_width",
-                                 "@aurora.texture_height"};
-        for (uint32_t c = 0; c < 2; ++c) {
-            Emitted ce;
-            ce.ty = "i32";
-            ce.uniform = false;
-            ce.text = tmp_expr(std::string("call i32 ") + fields[c] +
-                               "(i32 " + image.tex_desc + ")");
-            out.comps.push_back(ce);
+        if (expected == 1) {
+            out.text = comps[0];
+        } else {
+            for (const std::string& c : comps) {
+                Emitted ce;
+                ce.ty = "i32";
+                ce.uniform = false;
+                ce.text = c;
+                out.comps.push_back(ce);
+            }
         }
         values_[result_id] = out;
+        return true;
+    }
+
+    // OpImageQueryLod: vec2(accessed mip level, unclamped LOD).  The level
+    // computation follows the Vulkan/GLSL textureQueryLod contract:
+    //   lambda' = log2(rho) + mipLodBias
+    //   x = ComputeAccessedLod(lambda') clamped to [minLod, maxLod], [0,
+    //       maxAccessibleLevel], and rounded per the sampler mipmap mode
+    //   y = lambda' (after bias, before clamps)
+    // rho is the isotropic texel-space derivative magnitude max of the
+    // fragment-input screen-space gradients.  Cube face projection is not
+    // part of this bounded subset and is rejected loudly.
+    bool Frontend::image_query_lod(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 4)
+            return fail(error, "malformed OpImageQueryLod");
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt || rt->kind != Type::Vector || rt->count != 2)
+            return fail(error, "OpImageQueryLod result must be a 2-component "
+                               "float vector");
+        const Type* re = type_of(rt->elem);
+        if (!re || re->kind != Type::Float || re->width != 32)
+            return fail(error, "OpImageQueryLod result must have 32-bit "
+                               "float components");
+        if (!graphics_ || exec_model_ != ExecutionModelFragment)
+            return fail(error, "OpImageQueryLod is only supported in fragment "
+                               "shaders (compute derivative-group modes are "
+                               "not supported)");
+        Emitted image, coord;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error))
+            return false;
+        if (!image.sampled_image || image.image_only || image.texel_buffer ||
+            image.storage_image || image.sampled_subpass)
+            return fail(error,
+                        "OpImageQueryLod requires a Sampled Image operand "
+                        "(loaded combined sampler2D and friends)");
+        if (image.tex_desc.empty())
+            return fail(error,
+                        "OpImageQueryLod sampled image has no descriptor "
+                        "slot");
+        if (image.sampled_cube)
+            return fail(error,
+                        "OpImageQueryLod for cube/cube-array sampled images "
+                        "is not supported by the bounded subset");
+        const bool one_d = image.sampled_1d;
+        const bool volume = image.sampled_volume;
+        const bool arrayed = image.sampled_arrayed;
+        const uint32_t coord_min =
+            one_d ? (arrayed ? 2u : 1u)
+                  : (volume ? (arrayed ? 4u : 3u) : (arrayed ? 3u : 2u));
+        if (coord.is_vector()) {
+            if (coord.count() < coord_min)
+                return fail(error,
+                            "OpImageQueryLod coordinate has too few "
+                            "components for the sampled image shape");
+            for (uint32_t c = 0; c < coord_min; ++c)
+                if (coord.comp(c).ty != "float")
+                    return fail(error,
+                                "OpImageQueryLod coordinate components must "
+                                "be 32-bit floats");
+        } else {
+            if (coord_min != 1 || coord.ty != "float")
+                return fail(error,
+                            "OpImageQueryLod coordinate must be a 32-bit "
+                            "float vector for this image shape");
+        }
+        bool coord_flat = coord.is_vector() ? coord.comp(0).deriv_uses_flat
+                                            : coord.deriv_uses_flat;
+        if (coord.is_vector() && coord_min > 1)
+            coord_flat = coord_flat || coord.comp(1).deriv_uses_flat;
+        if (coord_flat)
+            return fail(error,
+                        "OpImageQueryLod of a flat-qualified fragment input "
+                        "is not supported (flat inputs have no interpolated "
+                        "derivative gradient)");
+        std::string dux, duy, dvx = "0.000000e+00", dvy = "0.000000e+00";
+        std::string dwx = "0.000000e+00", dwy = "0.000000e+00";
+        bool grad_ok = value_derivative(coord.comp(0), false, &dux, error) &&
+                       value_derivative(coord.comp(0), true, &duy, error);
+        if (grad_ok && !one_d) {
+            grad_ok = value_derivative(coord.comp(1), false, &dvx, error) &&
+                      value_derivative(coord.comp(1), true, &dvy, error);
+        }
+        if (grad_ok && volume) {
+            grad_ok = value_derivative(coord.comp(2), false, &dwx, error) &&
+                      value_derivative(coord.comp(2), true, &dwy, error);
+        }
+        if (!grad_ok) {
+            if (error->empty())
+                return fail(error,
+                            "OpImageQueryLod needs the fragment coordinate "
+                            "derivatives, but the coordinate is not a direct "
+                            "smooth/noperspective fragment input (or a linear "
+                            "expression of one)");
+            return false;
+        }
+        auto flit = [](float v) {
+            uint32_t b = 0;
+            std::memcpy(&b, &v, 4);
+            return float_literal_bits(b);
+        };
+        auto fmul = [&](const std::string& a, const std::string& b) {
+            return tmp_expr("fmul float " + a + ", " + b);
+        };
+        auto fadd = [&](const std::string& a, const std::string& b) {
+            return tmp_expr("fadd float " + a + ", " + b);
+        };
+        const std::string desc = image.tex_desc;
+        const std::string width_i = tmp_expr(
+            "call i32 @aurora.texture_width(i32 " + desc + ")");
+        const std::string height_i = tmp_expr(
+            "call i32 @aurora.texture_height(i32 " + desc + ")");
+        const std::string width_f = tmp_expr(
+            "sitofp i32 " + width_i + " to float");
+        const std::string height_f = tmp_expr(
+            "sitofp i32 " + height_i + " to float");
+        const std::string sux = fmul(dux, width_f);
+        const std::string svx = fmul(dvx, height_f);
+        std::string sumx = fadd(fmul(sux, sux), fmul(svx, svx));
+        const std::string suy = fmul(duy, width_f);
+        const std::string svy = fmul(dvy, height_f);
+        std::string sumy = fadd(fmul(suy, suy), fmul(svy, svy));
+        if (volume) {
+            const std::string depth_i = tmp_expr(
+                "call i32 @aurora.texture_depth(i32 " + desc + ")");
+            const std::string depth_f = tmp_expr(
+                "sitofp i32 " + depth_i + " to float");
+            const std::string szx = fmul(dwx, depth_f);
+            const std::string szy = fmul(dwy, depth_f);
+            sumx = fadd(sumx, fmul(szx, szx));
+            sumy = fadd(sumy, fmul(szy, szy));
+        }
+        const std::string rho_x = tmp_expr(
+            "call float @aurora.fsqrt(float " + sumx + ")");
+        const std::string rho_y = tmp_expr(
+            "call float @aurora.fsqrt(float " + sumy + ")");
+        const std::string rho = tmp_expr(
+            "call float @aurora.fmax(float " + rho_x + ", float " + rho_y +
+            ")");
+        const std::string lod_raw = emit_float_log2(rho);
+        const std::string flags = tmp_expr(
+            "call i32 @aurora.texture_flags(i32 " + desc + ")");
+        // Signed Q4.4 mipLodBias in bits 8..15.
+        const std::string bias_s = tmp_expr(
+            "ashr i32 " + tmp_expr("shl i32 " + flags + ", 16") + ", 24");
+        const std::string bias_f = tmp_expr(
+            "fmul float " + tmp_expr("sitofp i32 " + bias_s + " to float") +
+            ", " + flit(0.0625f));
+        const std::string lod = tmp_expr(
+            "fadd float " + lod_raw + ", " + bias_f);
+        const std::string min_bits = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + flags + ", 19") + ", 15");
+        const std::string max_bits = tmp_expr(
+            "and i32 " + tmp_expr("lshr i32 " + flags + ", 23") + ", 15");
+        const std::string min_f = tmp_expr(
+            "sitofp i32 " + min_bits + " to float");
+        const std::string max_f = tmp_expr(
+            "sitofp i32 " + max_bits + " to float");
+        const std::string mip_count = tmp_expr(
+            "call i32 @aurora.texture_mip_count(i32 " + desc + ")");
+        const std::string max_level_i =
+            tmp_expr("sub i32 " + mip_count + ", 1");
+        const std::string max_level_f = tmp_expr(
+            "sitofp i32 " + max_level_i + " to float");
+        std::string clamped = tmp_expr(
+            "call float @aurora.fmax(float " + lod + ", float " + min_f +
+            ")");
+        clamped = tmp_expr(
+            "call float @aurora.fmin(float " + clamped + ", float " + max_f +
+            ")");
+        clamped = tmp_expr(
+            "call float @aurora.fmax(float " + clamped + ", float " +
+            flit(0.0f) + ")");
+        clamped = tmp_expr(
+            "call float @aurora.fmin(float " + clamped + ", float " +
+            max_level_f + ")");
+        const std::string tri_bit = tmp_expr(
+            "and i32 " + flags + ", 2");
+        const std::string tri = tmp_expr(
+            "icmp ne i32 " + tri_bit + ", 0");
+        const std::string nearest = tmp_expr(
+            "fsub float " +
+            tmp_expr("call float @aurora.fceil(float " +
+                     tmp_expr("fadd float " + clamped + ", " + flit(0.5f)) +
+                     ")") +
+            ", " + flit(1.0f));
+        const std::string accessed = tmp_expr(
+            "select i1 " + tri + ", float " + clamped + ", float " + nearest);
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        Emitted cx;
+        cx.ty = "float";
+        cx.uniform = false;
+        cx.text = accessed;
+        Emitted cy;
+        cy.ty = "float";
+        cy.uniform = false;
+        cy.text = lod;
+        out.comps.push_back(cx);
+        out.comps.push_back(cy);
+        values_[ins.args[1]] = out;
+        return true;
+    }
+
+    bool Frontend::image_query_samples(const Insn& ins, std::string* error) {
+        if (ins.args.size() != 3)
+            return fail(error, "malformed OpImageQuerySamples");
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt || rt->kind != Type::Int || rt->width != 32)
+            return fail(error, "OpImageQuerySamples result must be a 32-bit "
+                               "integer scalar");
+        Emitted image;
+        if (!operand(ins.args[2], &image, error)) return false;
+        if (image.storage_image && !image.sampled_image) {
+            if (image.storage_1d || image.texel_buffer)
+                return fail(error,
+                            "OpImageQuerySamples requires a 2D image");
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            out.text = tmp_expr(
+                "call i32 @aurora.texture_sample_count(i32 " +
+                std::to_string(image.storage_desc) + ")");
+            values_[ins.args[1]] = out;
+            return true;
+        }
+        if (!image.sampled_image || !image.image_only || image.texel_buffer ||
+            image.sampled_subpass)
+            return fail(error,
+                        "OpImageQuerySamples requires an Image operand "
+                        "extracted from a 2D sampled image");
+        if (image.sampled_1d || image.sampled_cube || image.sampled_volume)
+            return fail(error, "OpImageQuerySamples requires a 2D image");
+        if (image.tex_desc.empty())
+            return fail(error,
+                        "OpImageQuerySamples sampled image has no descriptor "
+                        "slot");
+        Emitted out;
+        out.ty = "i32";
+        out.uniform = false;
+        out.text = tmp_expr("call i32 @aurora.texture_sample_count(i32 " +
+                            image.tex_desc + ")");
+        values_[ins.args[1]] = out;
         return true;
     }
 
@@ -2297,6 +2623,97 @@ namespace spirv_detail {
         const Type* rt = type_of(result_type);
         Emitted image;
         if (!operand(ins.args[2], &image, error)) return false;
+        if (image.sampled_image && !image.storage_image &&
+            !image.texel_buffer) {
+            if (!image.image_only)
+                return fail(error,
+                            "OpImageQuerySize requires an Image operand "
+                            "(use OpImage to extract the image)");
+            if (image.sampled_subpass)
+                return fail(error,
+                            "OpImageQuerySize is not valid for SubpassData "
+                            "images");
+            if (image.tex_desc.empty())
+                return fail(error,
+                            "OpImageQuerySize sampled image has no "
+                            "descriptor slot");
+            const bool one_d = image.sampled_1d;
+            const bool volume = image.sampled_volume;
+            const bool arrayed = image.sampled_arrayed;
+            uint32_t expected = 2;
+            if (one_d)
+                expected = arrayed ? 2u : 1u;
+            else if (volume)
+                expected = 3u;
+            else
+                expected = arrayed ? 3u : 2u;
+            if (!rt)
+                return fail(error,
+                            "OpImageQuerySize result has an unknown type");
+            if (expected == 1) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error,
+                                "OpImageQuerySize for a 1D sampled image "
+                                "must produce a 32-bit integer scalar");
+            } else {
+                if (rt->kind != Type::Vector || rt->count != expected)
+                    return fail(error,
+                                "OpImageQuerySize result must have " +
+                                    std::to_string(expected) +
+                                    " integer components for this image "
+                                    "shape");
+                const Type* re = type_of(rt->elem);
+                if (!re || re->kind != Type::Int || re->width != 32)
+                    return fail(error,
+                                "OpImageQuerySize result components must be "
+                                "32-bit integers");
+            }
+            std::vector<std::string> comps;
+            comps.push_back(tmp_expr(
+                "call i32 @aurora.texture_width(i32 " + image.tex_desc +
+                ")"));
+            if (!one_d) {
+                comps.push_back(tmp_expr(
+                    "call i32 @aurora.texture_height(i32 " + image.tex_desc +
+                    ")"));
+                if (volume)
+                    comps.push_back(tmp_expr(
+                        "call i32 @aurora.texture_depth(i32 " +
+                        image.tex_desc + ")"));
+                else if (arrayed) {
+                    std::string layers = tmp_expr(
+                        "call i32 @aurora.texture_layers(i32 " +
+                        image.tex_desc + ")");
+                    if (image.sampled_cube)
+                        layers = tmp_expr("udiv i32 " + layers + ", 6");
+                    comps.push_back(layers);
+                }
+            } else if (arrayed) {
+                comps.push_back(tmp_expr(
+                    "call i32 @aurora.texture_layers(i32 " +
+                    image.tex_desc + ")"));
+            }
+            if (comps.size() != expected)
+                return fail(error,
+                            "OpImageQuerySize image shape/component "
+                            "mismatch");
+            Emitted out;
+            out.ty = "i32";
+            out.uniform = false;
+            if (expected == 1) {
+                out.text = comps[0];
+            } else {
+                for (const std::string& c : comps) {
+                    Emitted ce;
+                    ce.ty = "i32";
+                    ce.uniform = false;
+                    ce.text = c;
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
         if (image.texel_buffer) {
             if (!rt || rt->kind != Type::Int || rt->width != 32)
                 return fail(error,

@@ -24,6 +24,7 @@
 #include "../llvm/llvm_backend.hpp"
 #include "int64_reference.hpp"
 #include "spirv_patch.hpp"
+#include "spirv13_modules.hpp"
 
 namespace {
 
@@ -7575,6 +7576,519 @@ void test_compute_pipeline_breadth() {
     }
 }
 
+
+// ---- image query / GLSL Log2 SPIR-V fixtures --------------------------------
+std::vector<uint8_t> make_log2_module() {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t rtarr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_float_t = nid();
+    const uint32_t c0 = nid();
+    const uint32_t c1 = nid();
+    const uint32_t glsl = nid();
+    const uint32_t v3u_t = nid();
+    const uint32_t ptr_gid_t = nid();
+    const uint32_t gid_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t gid_v = nid();
+    const uint32_t idx = nid();
+    const uint32_t p = nid();
+    const uint32_t x = nid();
+    const uint32_t r = nid();
+    const uint32_t bound = nid();
+
+    m.ins(17, {1});   // Shader
+    std::vector<uint32_t> ext = {glsl};
+    auto sw = Module::str_words("GLSL.std.450");
+    ext.insert(ext.end(), sw.begin(), sw.end());
+    m.ins(11, ext);
+    m.ins(14, {0, 1});
+    m.entry_point(5, mainf, "main", {out_var, gid_var});
+    m.ins(16, {mainf, 17, 32, 1, 1});
+    m.ins(71, {rtarr_t, 6, 4});       // ArrayStride 4
+    m.ins(71, {block_t, 2});          // Block
+    m.ins(72, {block_t, 0, 35, 0});   // Offset 0
+    m.ins(71, {out_var, 34, 0});
+    m.ins(71, {out_var, 33, 0});
+    m.ins(71, {gid_var, 11, 28});     // BuiltIn GlobalInvocationId
+
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(29, {rtarr_t, float_t});
+    m.ins(30, {block_t, rtarr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_float_t, 12, float_t});
+    m.ins(43, {uint_t, c0, 0});
+    m.ins(43, {uint_t, c1, 1});
+    m.ins(23, {v3u_t, uint_t, 3});
+    m.ins(32, {ptr_gid_t, 1, v3u_t});
+    m.ins(59, {ptr_gid_t, gid_var, 1});
+    m.ins(59, {ptr_block_t, out_var, 12});
+
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {v3u_t, gid_v, gid_var});
+    m.ins(81, {uint_t, idx, gid_v, 0});
+    m.ins(65, {ptr_float_t, p, out_var, c0, idx});
+    m.ins(61, {float_t, x, p});
+    m.ins(12, {float_t, r, glsl, 30, x});
+    m.ins(62, {p, r});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(bound);
+    return m.bytes();
+}
+
+std::vector<uint8_t> make_image_query_module() {
+    using aurora_spirv13_test::Module;
+    Module m(aurora_spirv13_test::kVersion13);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t uint_t = nid();
+    const uint32_t rtarr_t = nid();
+    const uint32_t block_t = nid();
+    const uint32_t ptr_block_t = nid();
+    const uint32_t ptr_int_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t v2i_t = nid();
+    const uint32_t ci0 = nid();
+    const uint32_t ci1 = nid();
+    const uint32_t ci8 = nid();
+    uint32_t cu[8];
+    for (uint32_t i = 0; i < 8; ++i) cu[i] = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t out_var = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+
+    m.ins(17, {1});
+    m.ins(17, {50});  // ImageQuery
+    m.ins(14, {0, 1});
+    m.entry_point(5, mainf, "main", {out_var, tex_var});
+    m.ins(16, {mainf, 17, 1, 1, 1});
+    m.ins(71, {rtarr_t, 6, 4});       // ArrayStride 4
+    m.ins(71, {block_t, 2});          // Block
+    m.ins(72, {block_t, 0, 35, 0});   // Offset 0
+    m.ins(71, {out_var, 34, 0});
+    m.ins(71, {out_var, 33, 0});
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 1});
+
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(21, {uint_t, 32, 0});
+    m.ins(22, {float_t, 32});
+    m.ins(23, {v2i_t, int_t, 2});
+    m.ins(25, {img_t, float_t, 1, 0, 0, 0, 1, 0});  // 2D sampled float
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(29, {rtarr_t, int_t});
+    m.ins(30, {block_t, rtarr_t});
+    m.ins(32, {ptr_block_t, 12, block_t});
+    m.ins(32, {ptr_int_t, 12, int_t});
+    m.ins(43, {int_t, ci0, 0});
+    m.ins(43, {int_t, ci1, 1});
+    m.ins(43, {int_t, ci8, 8});
+    for (uint32_t i = 0; i < 8; ++i) m.ins(43, {uint_t, cu[i], i});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(59, {ptr_block_t, out_var, 12});
+
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(100, {img_t, imgv, sampv});        // OpImage
+    auto store_scalar = [&](uint32_t value, uint32_t index) {
+        const uint32_t p = nid();
+        m.ins(65, {ptr_int_t, p, out_var, cu[0], cu[index]});
+        m.ins(62, {p, value});
+    };
+    auto store_vec2 = [&](uint32_t vec, uint32_t base) {
+        const uint32_t x = nid();
+        const uint32_t y = nid();
+        m.ins(81, {int_t, x, vec, 0});
+        store_scalar(x, base);
+        m.ins(81, {int_t, y, vec, 1});
+        store_scalar(y, base + 1);
+    };
+    {
+        const uint32_t sz1 = nid();
+        m.ins(103, {v2i_t, sz1, imgv, ci1});  // QuerySizeLod lod=1
+        store_vec2(sz1, 0);
+        const uint32_t sz8 = nid();
+        m.ins(103, {v2i_t, sz8, imgv, ci8});  // QuerySizeLod lod=8
+        store_vec2(sz8, 2);
+        const uint32_t lev = nid();
+        m.ins(106, {int_t, lev, imgv});        // QueryLevels
+        store_scalar(lev, 4);
+        const uint32_t smp = nid();
+        m.ins(107, {int_t, smp, imgv});        // QuerySamples
+        store_scalar(smp, 5);
+        const uint32_t siz = nid();
+        m.ins(104, {v2i_t, siz, imgv});        // QuerySize
+        store_vec2(siz, 6);
+    }
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(nid());
+    return m.bytes();
+}
+struct QueryLodVariant {
+    uint32_t result_vector = 2;
+    bool result_int = false;
+    bool image_extract = false;
+    bool coord_int = false;
+    bool cube = false;
+    bool unknown_grad_coord = false;
+    bool flat_input = false;
+    bool image_query_cap = true;
+};
+
+std::vector<uint8_t> make_query_lod_module(const QueryLodVariant& v = {}) {
+    using aurora_spirv13_test::Module;
+    Module m(0x00010300u);
+    uint32_t id = 1;
+    auto nid = [&]() { return id++; };
+    const uint32_t void_t = nid();
+    const uint32_t fn_t = nid();
+    const uint32_t float_t = nid();
+    const uint32_t int_t = nid();
+    const uint32_t v2f_t = nid();
+    const uint32_t v2i_t = nid();
+    const uint32_t result_t = nid();
+    const uint32_t ptr_out_t = nid();
+    const uint32_t ptr_in_t = nid();
+    const uint32_t img_t = nid();
+    const uint32_t samp_t = nid();
+    const uint32_t ptr_samp_t = nid();
+    const uint32_t out_var = nid();
+    const uint32_t in_var = nid();
+    const uint32_t tex_var = nid();
+    const uint32_t c0 = nid();
+    const uint32_t c1 = nid();
+    const uint32_t const_vec = nid();
+    const uint32_t glsl = nid();
+    const uint32_t mainf = nid();
+    const uint32_t label = nid();
+    const uint32_t sampv = nid();
+    const uint32_t imgv = nid();
+    const uint32_t coord = nid();
+    const uint32_t lod = nid();
+    const uint32_t bound = nid();
+
+    m.ins(17, {1});
+    if (v.image_query_cap) m.ins(17, {50});
+    {
+        std::vector<uint32_t> ext = {glsl};
+        auto sw = Module::str_words("GLSL.std.450");
+        ext.insert(ext.end(), sw.begin(), sw.end());
+        m.ins(11, ext);
+    }
+    m.ins(14, {0, 1});
+    m.entry_point(4, mainf, "main", {out_var, in_var});
+    m.ins(16, {mainf, 7});  // OriginUpperLeft
+    m.ins(71, {out_var, 30, 0});
+    m.ins(71, {in_var, 30, 0});
+    if (v.flat_input || v.coord_int) m.ins(71, {in_var, 14});  // Flat
+    m.ins(71, {tex_var, 34, 0});
+    m.ins(71, {tex_var, 33, 0});
+
+    m.ins(19, {void_t});
+    m.ins(33, {fn_t, void_t});
+    m.ins(22, {float_t, 32});
+    m.ins(21, {int_t, 32, 1});
+    m.ins(23, {v2f_t, float_t, 2});
+    m.ins(23, {v2i_t, int_t, 2});
+    const uint32_t scalar_t = v.result_int ? int_t : float_t;
+    if (v.result_vector == 1) {
+        if (v.result_int)
+            m.ins(21, {result_t, 32, 1});
+        else
+            m.ins(22, {result_t, 32});
+    } else {
+        m.ins(23, {result_t, scalar_t, v.result_vector});
+    }
+    const uint32_t coord_t = v.coord_int ? v2i_t : v2f_t;
+    m.ins(32, {ptr_out_t, 3, result_t});
+    m.ins(32, {ptr_in_t, 1, coord_t});
+    m.ins(25, {img_t, float_t, v.cube ? 3u : 1u, 0, 0, 0, 1, 0});
+    m.ins(27, {samp_t, img_t});
+    m.ins(32, {ptr_samp_t, 0, samp_t});
+    m.ins(59, {ptr_out_t, out_var, 3});
+    m.ins(59, {ptr_in_t, in_var, 1});
+    m.ins(59, {ptr_samp_t, tex_var, 0});
+    m.ins(43, {float_t, c0, 0x3f800000u});
+    m.ins(43, {float_t, c1, 0x3f800000u});
+    m.ins(44, {v2f_t, const_vec, c0, c1});
+
+    m.ins(54, {void_t, mainf, 0, fn_t});
+    m.ins(248, {label});
+    m.ins(61, {samp_t, sampv, tex_var});
+    m.ins(61, {coord_t, coord, in_var});
+    uint32_t qcoord = coord;
+    if (v.unknown_grad_coord) {
+        const uint32_t absv = nid();
+        m.ins(12, {coord_t, absv, glsl, 4, coord});  // GLSL FAbs
+        qcoord = absv;
+    }
+    if (v.image_extract) m.ins(100, {img_t, imgv, sampv});
+    m.ins(105, {result_t, lod, v.image_extract ? imgv : sampv, qcoord});
+    m.ins(62, {out_var, lod});
+    m.ins(253, {});
+    m.ins(56, {});
+    m.set_bound(bound);
+    return m.bytes();
+}
+aurora::LlvmCompileResult llvm_compile_blob(const std::vector<uint8_t>& blob) {
+    return aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+}
+
+// Run the compute image-query fixture against a TEX descriptor with the given
+// dimensions/mip count and check every queried value.
+bool run_image_query_fixture(const aurora::CompileResult& cr,
+                             uint32_t width, uint32_t height,
+                             uint32_t mips, uint32_t lod1_w, uint32_t lod1_h,
+                             uint32_t lod8_w, uint32_t lod8_h) {
+    if (!cr.ok || cr.bindings.size() != 2) return false;
+    uint32_t out_off = 0, tex_off = 0;
+    bool saw_out = false, saw_tex = false;
+    for (const auto& b : cr.bindings) {
+        if (b.kind == aurora::BindingSlot::Kind::SampledImage) {
+            tex_off = b.const_bank_offset;
+            saw_tex = true;
+        } else {
+            out_off = b.const_bank_offset;
+            saw_out = true;
+        }
+    }
+    if (!saw_out || !saw_tex) return false;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t out = mem.allocate(64, 16, &err);
+    if (!out) return false;
+    std::vector<uint8_t> zero(64, 0);
+    if (!mem.write(out, zero.data(), zero.size(), &err)) return false;
+    aurora::Kernel k;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = 1;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    put_u64(k.constants, out_off, out);
+    put_u64(k.constants, out_off + 8, 64);
+    const uint32_t tex = aurora::abi::texture_descriptor_offset(tex_off);
+    put_u32(k.constants, tex + aurora::abi::TEXTURE_WIDTH, width);
+    put_u32(k.constants, tex + aurora::abi::TEXTURE_HEIGHT, height);
+    const uint32_t mip_word = mips & 0xffffu;
+    put_u32(k.constants, tex + aurora::abi::TEXTURE_MIP_COUNT, mip_word);
+    put_u32(k.constants, tex + aurora::abi::TEXTURE_FORMAT,
+            aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "image query dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    std::vector<uint8_t> result(64, 0);
+    if (!mem.read(out, result.data(), result.size(), &err)) return false;
+    const int32_t want[8] = {static_cast<int32_t>(lod1_w),
+                             static_cast<int32_t>(lod1_h),
+                             static_cast<int32_t>(lod8_w),
+                             static_cast<int32_t>(lod8_h),
+                             static_cast<int32_t>(mips), 1,
+                             static_cast<int32_t>(width),
+                             static_cast<int32_t>(height)};
+    int bad = 0;
+    for (int i = 0; i < 8; ++i) {
+        int32_t got = 0;
+        std::memcpy(&got, result.data() + 4 * i, 4);
+        if (got != want[i]) {
+            std::fprintf(stderr, "image query[%d]: got %d want %d\n", i, got,
+                         want[i]);
+            ++bad;
+        }
+    }
+    return bad == 0;
+}
+
+void test_image_queries_and_log2() {
+    // GLSL.std.450 Log2 numeric sweep on RefBackend.
+    {
+        const std::vector<uint8_t> blob = make_log2_module();
+        aurora::LlvmCompileResult lr = llvm_compile_blob(blob);
+        CHECK(lr.result.ok, ("log2 module: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            const float values[32] = {
+                0.5f,     1.0f,      2.0f,      3.0f,      10.0f,
+                0.001f,   1000.0f,   0.1f,      0.3f,      0.70710678f,
+                1.41421356f, 12345.0f, 1.0f / 1024.0f, 4096.0f, 1.0001f,
+                0.9999f,  7.25f,     0.015625f, 64.0f,     2.5f,
+                5.0f,     0.25f,     8.0f,      1024.0f,   0.03125f,
+                16.0f,    33.3333f,  0.3333333f, 512.0f,   0.75f,
+                1.5f,     100000.0f};
+            std::vector<uint8_t> in(32 * 4), out;
+            for (uint32_t i = 0; i < 32; ++i)
+                std::memcpy(in.data() + 4 * i, &values[i], 4);
+            uint64_t insns = 0;
+            const bool ran = run_buffer_kernel(lr.result, in, &out, &insns);
+            CHECK(ran, "log2 dispatch");
+            if (ran) {
+                int bad = 0;
+                float maxerr = 0.0f;
+                for (uint32_t i = 0; i < 32; ++i) {
+                    float got = 0.0f;
+                    std::memcpy(&got, out.data() + 4 * i, 4);
+                    const float want = std::log2(values[i]);
+                    const float err =
+                        std::fabs(got - want) /
+                        std::fmax(1.0f, std::fabs(want));
+                    if (err > maxerr) maxerr = err;
+                    if (!(err <= 1e-4f)) ++bad;
+                }
+                CHECK(bad == 0,
+                      ("log2 mismatches: " + std::to_string(bad)).c_str());
+                if (bad == 0)
+                    std::printf("  log2/LLVM: 32/32 ok (max rel err %.2e)\n",
+                                static_cast<double>(maxerr));
+            }
+        }
+    }
+
+    // OpImageQuerySizeLod / QuerySize / QueryLevels / QuerySamples execute on
+    // RefBackend against a synthetic TEX descriptor (256x128, 4 mips).
+    {
+        const std::vector<uint8_t> blob = make_image_query_module();
+        aurora::LlvmCompileResult lr = llvm_compile_blob(blob);
+        CHECK(lr.result.ok,
+              ("image query module: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.spirv_ir.find("@aurora.texture_width") !=
+                      std::string::npos &&
+                      lr.spirv_ir.find("@aurora.texture_sample_count") !=
+                          std::string::npos,
+                  "image query intrinsics emitted");
+            const bool ok = run_image_query_fixture(
+                lr.result, 256, 128, 4, 128, 64, 1, 1);
+            CHECK(ok, "image query fixture values (256x128, mips=4)");
+            if (ok)
+                std::printf("  image queries/LLVM: SizeLod/Size/Levels/"
+                            "Samples exact\n");
+        }
+    }
+
+    // OpImageQueryLod fragment front-end: derivative metadata and lowering.
+    {
+        const std::vector<uint8_t> blob = make_query_lod_module();
+        aurora::LlvmCompileResult lr = llvm_compile_blob(blob);
+        CHECK(lr.result.ok, ("queryLod module: " + lr.result.error).c_str());
+        if (lr.result.ok) {
+            CHECK(lr.result.graphics.stage == aurora::GraphicsInfo::Fragment,
+                  "queryLod fragment stage metadata");
+            CHECK(lr.result.graphics.has_derivatives,
+                  "queryLod reserves the derivative staging area");
+            CHECK(lr.result.graphics.derivative_input_locations.size() == 1 &&
+                      lr.result.graphics.derivative_input_locations[0] == 0,
+                  "queryLod records the coordinate input location");
+            CHECK(lr.result.graphics.input_stride == 80,
+                  "queryLod extends the fragment input record by 32 bytes");
+            CHECK(lr.spirv_ir.find("@aurora.texture_width") !=
+                      std::string::npos &&
+                      lr.spirv_ir.find("@aurora.texture_flags") !=
+                          std::string::npos,
+                  "queryLod emits descriptor metadata reads");
+        }
+    }
+
+    // Negative validation matrix for OpImageQueryLod.
+    {
+        QueryLodVariant cap = {};
+        cap.image_query_cap = false;
+        aurora::LlvmCompileResult r =
+            llvm_compile_blob(make_query_lod_module(cap));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("ImageQuery") != std::string::npos,
+              "queryLod requires ImageQuery capability");
+
+        QueryLodVariant vec3 = {};
+        vec3.result_vector = 3;
+        r = llvm_compile_blob(make_query_lod_module(vec3));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("2-component") != std::string::npos,
+              "queryLod rejects non-vec2 result type");
+
+        QueryLodVariant ivec = {};
+        ivec.result_int = true;
+        r = llvm_compile_blob(make_query_lod_module(ivec));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("32-bit float") != std::string::npos,
+              "queryLod rejects integer result components");
+
+        QueryLodVariant extracted = {};
+        extracted.image_extract = true;
+        r = llvm_compile_blob(make_query_lod_module(extracted));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("Sampled Image") != std::string::npos,
+              "queryLod rejects an extracted OpImage operand");
+
+        QueryLodVariant intcoord = {};
+        intcoord.coord_int = true;
+        r = llvm_compile_blob(make_query_lod_module(intcoord));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("32-bit float") != std::string::npos,
+              ("queryLod rejects integer coordinates: " + r.result.error)
+                  .c_str());
+
+        QueryLodVariant cube = {};
+        cube.cube = true;
+        r = llvm_compile_blob(make_query_lod_module(cube));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("cube") != std::string::npos,
+              "queryLod rejects unsupported cube shapes");
+
+        QueryLodVariant nograd = {};
+        nograd.unknown_grad_coord = true;
+        r = llvm_compile_blob(make_query_lod_module(nograd));
+        CHECK(!r.result.ok &&
+                  r.result.error.find("derivatives") != std::string::npos,
+              ("queryLod rejects coordinates without fragment derivatives: " +
+               r.result.error).c_str());
+
+        QueryLodVariant flat = {};
+        flat.flat_input = true;
+        r = llvm_compile_blob(make_query_lod_module(flat));
+        CHECK(!r.result.ok && r.result.error.find("flat") != std::string::npos,
+              ("queryLod rejects flat-qualified coordinates: " +
+               r.result.error).c_str());
+    }
+}
+
 // Raw SPIR-V module for 32-bit OpFRem: v[2] = OpFRem(v[0], v[1]).
 std::vector<uint8_t> frem_spirv() {
     std::vector<uint32_t> w;
@@ -8679,6 +9193,7 @@ int main() {
     test_glsl_vec_index();
     test_primitive_id();
     test_draw_parameters();
+    test_image_queries_and_log2();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;
