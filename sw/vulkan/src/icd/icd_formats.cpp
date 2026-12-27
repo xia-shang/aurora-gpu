@@ -1403,9 +1403,16 @@ uint32_t vertex_format_components(VkFormat format) {
     }
 }
 
-void compute_format_properties(VkFormat format, VkFormatProperties* out) {
+void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
+                                       VkFormatProperties* out) {
     if (!out) return;
     std::memset(out, 0, sizeof *out);
+    // VK_FORMAT_G8_B8R8_2PLANE_444_UNORM is promoted to Vulkan 1.3 from
+    // VK_EXT_ycbcr_2plane_444_formats (formats only; the extension is not
+    // advertised).  A Vulkan 1.1 profile must report no format properties.
+    if (format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
+        api_version < VK_API_VERSION_1_3)
+        return;
     // Mandatory Vulkan 1.1 colour/vertex format table: exact per-format
     // linear/optimal feature words and buffer features (vertex, uniform/
     // storage texel buffer and atomics).  Vertex-only formats return zero
@@ -1566,6 +1573,10 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
     }
     out->optimalTilingFeatures =
         out->linearTilingFeatures;
+}
+
+void compute_format_properties(VkFormat format, VkFormatProperties* out) {
+    compute_format_properties_for_api(format, kApiVersion, out);
 }
 
 

@@ -759,7 +759,8 @@ bool test_rendering(const std::string& outdir) {
     }
 
     // 3: provoking-vertex selection. Two triangles with differing per-vertex
-    // ViewportIndex values; only the last (provoking) vertex's slot is used.
+    // ViewportIndex values; Vulkan's default provoking vertex is the FIRST
+    // vertex, so only that vertex's slot is used.
     {
         PipeDesc d;
         d.vps = quad_viewports(false);
@@ -768,18 +769,18 @@ bool test_rendering(const std::string& outdir) {
         VK_CHECK(make_pipeline(c, t.rp, d, &p));
         std::vector<Vtx> v;
         const float pts[3][2] = {{-1, -1}, {1, -1}, {-1, 1}};
-        const int32_t green_idx[3] = {0, 1, 2};  // provoking last -> slot 2
+        const int32_t green_idx[3] = {0, 1, 2};  // provoking first -> slot 0
         for (int i = 0; i < 3; ++i)
             v.push_back(vertex(pts[i][0], pts[i][1], 0, 1, 0,
                                green_idx[i]));
-        const int32_t red_idx[3] = {2, 1, 0};  // provoking last -> slot 0
+        const int32_t red_idx[3] = {2, 1, 0};  // provoking first -> slot 2
         for (int i = 0; i < 3; ++i)
             v.push_back(vertex(pts[i][0], pts[i][1], 1, 0, 0,
                                red_idx[i]));
         std::vector<uint8_t> px =
             draw_quad_prims(c, t, p, v, {}, nullptr, 0, nullptr, 0);
-        bool green_in2 = false, green_elsewhere = false;
-        bool red_in0 = false, red_elsewhere = false;
+        bool green_in0 = false, green_elsewhere = false;
+        bool red_in2 = false, red_elsewhere = false;
         bool other_nonzero = false;
         for (uint32_t y = 0; y < kH; ++y) {
             for (uint32_t x = 0; x < kW; ++x) {
@@ -792,19 +793,19 @@ bool test_rendering(const std::string& outdir) {
                 const bool is_zero =
                     q[0] == 0 && q[1] == 0 && q[2] == 0 && q[3] == 0;
                 if (is_green) {
-                    if (x < 8 && y >= 8) green_in2 = true;
+                    if (x < 8 && y < 8) green_in0 = true;
                     else green_elsewhere = true;
                 } else if (is_red) {
-                    if (x < 8 && y < 8) red_in0 = true;
+                    if (x < 8 && y >= 8) red_in2 = true;
                     else red_elsewhere = true;
                 } else if (!is_zero) {
                     other_nonzero = true;
                 }
             }
         }
-        EXPECT(red_in0 && green_in2 && !red_elsewhere && !green_elsewhere &&
+        EXPECT(green_in0 && red_in2 && !green_elsewhere && !red_elsewhere &&
                    !other_nonzero,
-               "provoking last vertex selects the viewport/scissor slot");
+               "default first provoking vertex selects the viewport/scissor slot");
         write_dump(outdir, "provoking.bin", px);
         vkDestroyPipeline(c.device, p, nullptr);
     }

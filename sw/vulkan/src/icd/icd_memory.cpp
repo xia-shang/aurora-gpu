@@ -780,6 +780,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
+        dev->instance_api_version < VK_API_VERSION_1_3) {
+        ICD_ERROR("vkCreateImage: G8_B8R8_2PLANE_444_UNORM requires Vulkan "
+                  "1.3 or VK_EXT_ycbcr_2plane_444_formats (not advertised)");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if ((pCreateInfo->flags & VK_IMAGE_CREATE_PROTECTED_BIT) != 0 &&
         !dev->protected_memory) {
         ICD_ERROR("vkCreateImage: VK_IMAGE_CREATE_PROTECTED_BIT requires "
@@ -1379,8 +1385,6 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0 ||
                    (pCreateInfo->usage & ~msaa_depth_allowed) != 0)
                 : (pCreateInfo->usage == 0 ||
-                   (pCreateInfo->usage &
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == 0 ||
                    (pCreateInfo->usage & ~msaa_color_allowed) != 0);
         if (msaa_bad) {
             ICD_ERROR("vkCreateImage: 4x/8x colour images support only "

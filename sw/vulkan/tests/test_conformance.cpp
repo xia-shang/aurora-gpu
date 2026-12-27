@@ -2146,9 +2146,28 @@ bool test_create_negative_matrix(Ctx& ctx) {
         if (img) vkDestroyImage(ctx.device, img, nullptr);
         EXPECT(r != VK_SUCCESS, "4x storage usage rejected");
     }
-    fail("4x transfer-only colour image rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
-         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    {
+        // Colour multisampled images do not require COLOR_ATTACHMENT usage:
+        // transfer-only images are valid (resolve/copy setup paths).
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS,
+               "4x transfer-only colour image accepted");
+    }
     fail("RGBA32F 2D array without colour usage rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R32G32B32A32_SFLOAT, 8, 8, 1, 1, 2, one, 0,
          VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);

@@ -2304,8 +2304,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     }
                     if (!type_ok) {
                         *error = "uniform texel buffer descriptor format "
-                                 "mismatch: shader sampled type is not "
-                                 "compatible with bound view format " +
+                                 "mismatch at set " +
+                                 std::to_string(b.set) + " binding " +
+                                 std::to_string(b.binding) +
+                                 ": shader sampled type " +
+                                 std::to_string(static_cast<int>(b.sampled)) +
+                                 " is not compatible with bound view format " +
                                  std::to_string(
                                      static_cast<int>(view->format));
                         return VK_ERROR_INITIALIZATION_FAILED;

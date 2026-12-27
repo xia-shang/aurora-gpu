@@ -1426,6 +1426,18 @@ bool test_validation(GfxContext& ctx) {
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == VK_SUCCESS,
            "4x transfer source usage accepted for resolve");
+    // Colour multisampled images do not require COLOR_ATTACHMENT usage:
+    // transfer+input-attachment copies before resolving are valid.
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) == VK_SUCCESS,
+           "4x input/transfer MSAA image without colour attachment accepted");
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
+                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                          VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) == VK_SUCCESS,
+           "8x input/transfer MSAA image without colour attachment accepted");
     EXPECT(make_image(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ==
                VK_SUCCESS,

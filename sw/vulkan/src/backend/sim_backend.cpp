@@ -87,7 +87,9 @@ constexpr uint64_t kTimestampRing = 0x00080000ull;  // 512 KiB
 constexpr uint64_t kViewportTable = 0x00040000ull;  // 256 KiB (16 slots)
 // 64-byte placement: the RTL rasterizer/ROP address 64-byte lines, so their
 // staging buffers must stay 64-byte aligned after relocation.
-constexpr uint64_t kAllocAlign = 64;
+// Place every non-direct allocation at 128-byte alignment so 8x RGBA32F
+// (128 bytes/pixel) ROP attachment bases remain aligned after relocation.
+constexpr uint64_t kAllocAlign = 128;
 constexpr uint32_t kMaxThreads = 128;   // warpsPerCU * lanes in the RTL config
 constexpr uint32_t kMaxGrid = 65535;    // GRID register low 16 bits
 constexpr uint64_t kMaxSmemBytes = 32ull * 1024ull;

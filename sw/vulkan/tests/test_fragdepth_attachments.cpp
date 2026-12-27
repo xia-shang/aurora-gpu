@@ -1591,7 +1591,9 @@ bool case_negatives(Ctx& ctx) {
                                   "depth_tri.vert.spv", "depth_tri.frag.spv",
                                   false, false, false, VK_COMPARE_OP_ALWAYS,
                                   true, keep, &p);
-        EXPECT(!made, "render-pass stencil test on depth-only D32 rejected");
+        // Depth-only D32 has no stencil aspect; stencil test state is
+        // accepted and ignored when there is no stencil attachment.
+        EXPECT(made, "render-pass stencil test on depth-only D32 accepted");
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
         vkDestroyRenderPass(ctx.device, rp, nullptr);
     }

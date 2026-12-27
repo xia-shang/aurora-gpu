@@ -6795,16 +6795,19 @@ bool test_extended_rop_formats(GfxContext& ctx, const char* outdir) {
                                   pipe);
                 vkCmdDraw(ctx.cb, 3, 1, 0, 0);
                 vkCmdEndRenderPass(ctx.cb);
-                if (!submit(ctx)) return false;
-                void* mapped = nullptr;
-                if (vkMapMemory(ctx.device, msaa.memory, 0, VK_WHOLE_SIZE, 0,
-                                &mapped) != VK_SUCCESS) {
-                    ++g_failures;
+                if (!submit(ctx)) {
                     ok = false;
                 } else {
-                    write_dump("ext_rgba32f_8x.bin", mapped,
-                               static_cast<size_t>(W) * H * 8 * 16);
-                    vkUnmapMemory(ctx.device, msaa.memory);
+                    void* mapped = nullptr;
+                    if (vkMapMemory(ctx.device, msaa.memory, 0, VK_WHOLE_SIZE,
+                                    0, &mapped) != VK_SUCCESS) {
+                        ++g_failures;
+                        ok = false;
+                    } else {
+                        write_dump("ext_rgba32f_8x.bin", mapped,
+                                   static_cast<size_t>(W) * H * 8 * 16);
+                        vkUnmapMemory(ctx.device, msaa.memory);
+                    }
                 }
             }
             if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
@@ -9032,11 +9035,13 @@ bool test_rop_v2(GfxContext& ctx, const char* outdir) {
         ok = create_rp(VK_FORMAT_R8G8B8A8_UNORM, true,
                        VK_FORMAT_D24_UNORM_S8_UINT, &d24rp) && ok;
         VkPipeline bad = VK_NULL_HANDLE;
-        EXPECT(!make_pipeline(d32rp, false, 0xF, false, false, true, 0,
-                              VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
-                              VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO,
-                              false, &bad),
-               "stencil state with D32_SFLOAT is rejected");
+        // A depth-only D32 render pass has no stencil attachment; stencil
+        // test enable/op state is ignored by the pipeline and remains valid.
+        EXPECT(make_pipeline(d32rp, false, 0xF, false, false, true, 0,
+                             VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,
+                             VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO,
+                             false, &bad),
+               "stencil state with D32_SFLOAT is accepted");
         if (bad) { vkDestroyPipeline(ctx.device, bad, nullptr); bad = VK_NULL_HANDLE; }
         EXPECT(!make_pipeline(d24rp, true, 0xF, false, false, false, 0,
                               VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP,

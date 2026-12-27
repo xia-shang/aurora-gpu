@@ -775,7 +775,7 @@ void shade_record(const TriModel& t, ShaderKind kind, uint32_t samples,
         const float b =
             band25(static_cast<float>(tri_eval(t, 0, 2, px, py)));
         const float flat =
-            static_cast<float>(t.attr[2][0][3]) > 0.5f ? 0.25f : 0.0f;
+            static_cast<float>(t.attr[0][0][3]) > 0.5f ? 0.25f : 0.0f;
         const float host =
             static_cast<float>(tri_eval(t, 0, 3, cx, cy)) > 0.5f ? 0.5f : 0.0f;
         out[0] = unorm8f(r);

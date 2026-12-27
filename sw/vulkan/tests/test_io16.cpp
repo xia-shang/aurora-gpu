@@ -661,7 +661,7 @@ std::vector<uint8_t> expected_smooth(const TriModel& t, uint32_t mode) {
                     break;
                 case 5:
                     a = linear[2];
-                    b = f16_from_double(t.attr[2][3]);  // provoking vertex 2
+                    b = f16_from_double(t.attr[0][3]);  // provoking vertex 0
                     break;
                 default: break;
             }

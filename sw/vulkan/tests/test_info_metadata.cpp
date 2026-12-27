@@ -1109,6 +1109,77 @@ void test_profile11() {
                                &good));
         if (good) vkDestroyDevice(good, nullptr);
     }
+    // Promoted 2-plane 4:4:4 format requires Vulkan 1.3 (the extension is
+    // not advertised); 3-plane 4:4:4 remains core Vulkan 1.1.
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(
+            phys, VK_FORMAT_G8_B8R8_2PLANE_444_UNORM, &fp);
+        EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
+                   fp.bufferFeatures == 0,
+               "1.1 profile reports no 2-plane 444 format features");
+        VkImageFormatProperties ifp{};
+        EXPECT(vkGetPhysicalDeviceImageFormatProperties(
+                   phys, VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
+                   VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                   VK_IMAGE_USAGE_SAMPLED_BIT, 0, &ifp) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "1.1 profile rejects 2-plane 444 image format query");
+        VkFormatProperties fp3{};
+        vkGetPhysicalDeviceFormatProperties(
+            phys, VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM, &fp3);
+        EXPECT((fp3.optimalTilingFeatures &
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+               "1.1 profile keeps 3-plane 444 sample support");
+        VkPhysicalDeviceSamplerYcbcrConversionFeatures ycf{};
+        ycf.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES;
+        ycf.samplerYcbcrConversion = VK_TRUE;
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT(create_device(phys, {}, &ycf, &d) == VK_SUCCESS &&
+                   d != VK_NULL_HANDLE,
+               "1.1 ycbcr device created for 2-plane 444 rejection");
+        if (d) {
+            VkImageCreateInfo ci{};
+            ci.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_G8_B8R8_2PLANE_444_UNORM;
+            ci.extent = {8, 8, 1};
+            ci.mipLevels = 1;
+            ci.arrayLayers = 1;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            ci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(d, &ci, nullptr, &img) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                       img == VK_NULL_HANDLE,
+                   "1.1 profile rejects 2-plane 444 image creation");
+            VkSamplerYcbcrConversionCreateInfo kci{};
+            kci.sType =
+                VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO;
+            kci.format = VK_FORMAT_G8_B8R8_2PLANE_444_UNORM;
+            kci.ycbcrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;
+            kci.ycbcrRange = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+            kci.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+            kci.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+            kci.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+            kci.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+            kci.xChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+            kci.yChromaOffset = VK_CHROMA_LOCATION_COSITED_EVEN;
+            kci.chromaFilter = VK_FILTER_NEAREST;
+            VkSamplerYcbcrConversion conv = VK_NULL_HANDLE;
+            EXPECT(vkCreateSamplerYcbcrConversion(d, &kci, nullptr, &conv) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED &&
+                       conv == VK_NULL_HANDLE,
+                   "1.1 profile rejects 2-plane 444 ycbcr conversion");
+            vkDestroyDevice(d, nullptr);
+        }
+    }
     // Hidden extension features are not advertised under the active 1.1
     // profile, so feature queries agree with extension availability.
     {

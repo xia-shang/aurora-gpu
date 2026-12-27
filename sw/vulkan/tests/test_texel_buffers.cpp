@@ -783,8 +783,9 @@ bool test_uniform_texel(Ctx& ctx) {
         copy_descriptor(ctx, p.set, 1, 0, p.set2, 1, 0, 1);
         copy_descriptor(ctx, p.set, 2, 0, p.set2, 2, 0, 1);
         copy_descriptor(ctx, p.set, 3, 0, p.set2, 3, 0, 1);
-        // Invalid copy range must be rejected without disturbing the data.
-        copy_descriptor(ctx, p.set, 0, 0, p.set2, 0, 2, 1);
+        // Invalid copy range crossing into the differently typed storage
+        // buffer binding must be rejected without disturbing the data.
+        copy_descriptor(ctx, p.set, 2, 0, p.set2, 2, 1, 1);
     }
     bool dispatched = ok && dispatch_only(ctx, p, p.set2);
     EXPECT(dispatched, "uniform texel buffer dispatch succeeded");

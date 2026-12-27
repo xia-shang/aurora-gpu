@@ -65,6 +65,7 @@ struct Context {
     VkQueue queue = VK_NULL_HANDLE;
     uint32_t queue_family = 0;
     VkPhysicalDeviceMemoryProperties mem_props{};
+    bool vulkan_memory_model = false;
 };
 
 std::vector<uint8_t> read_file(const std::string& path) {
@@ -231,6 +232,13 @@ void init_context(Context& c) {
     p2.pNext = &coop_props;
     vkGetPhysicalDeviceFeatures2(c.phys, &f2);
     vkGetPhysicalDeviceProperties2(c.phys, &p2);
+    VkPhysicalDeviceVulkanMemoryModelFeatures vmm{};
+    vmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+    VkPhysicalDeviceFeatures2 fmm{};
+    fmm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    fmm.pNext = &vmm;
+    vkGetPhysicalDeviceFeatures2(c.phys, &fmm);
+    c.vulkan_memory_model = vmm.vulkanMemoryModel == VK_TRUE;
     EXPECT(coop_features.cooperativeMatrix == VK_TRUE,
            "cooperativeMatrix feature advertised");
     EXPECT(coop_props.cooperativeMatrixSupportedStages &
@@ -382,6 +390,15 @@ int main(int argc, char** argv) {
     }
     Context c;
     init_context(c);
+    // Cooperative-matrix SPIR-V requires SPV_KHR_vulkan_memory_model; this
+    // legacy out-of-product path is skipped when the driver does not advertise
+    // that feature instead of silently accepting invalid memory-model shaders.
+    if (!c.vulkan_memory_model) {
+        std::printf("gemm-demo: SKIP: legacy cooperative-matrix shaders require "
+                    "the vulkanMemoryModel feature (not advertised; "
+                    "VK_KHR_cooperative_matrix is outside the product scope)\n");
+        return 77;
+    }
 
     // ---- buffers ---------------------------------------------------------
     Buffer a8 = create_buffer(c, kM * kK, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);

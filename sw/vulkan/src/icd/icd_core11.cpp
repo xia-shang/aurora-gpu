@@ -584,6 +584,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
                   "VK_KHR_sampler_ycbcr_conversion) to be enabled");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (pCreateInfo->format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
+        dev->instance_api_version < VK_API_VERSION_1_3) {
+        ICD_ERROR("vkCreateSamplerYcbcrConversion: "
+                  "G8_B8R8_2PLANE_444_UNORM requires Vulkan 1.3 or "
+                  "VK_EXT_ycbcr_2plane_444_formats (not advertised)");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (pCreateInfo->pNext != nullptr) {
         ICD_ERROR("vkCreateSamplerYcbcrConversion: pNext chains are not "
                   "supported (external formats/degamma are outside the "

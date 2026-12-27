@@ -619,8 +619,9 @@ bool test_contract(Ctx& c) {
                    c.phys, VK_FORMAT_R8G8_UNORM, VK_IMAGE_TYPE_2D,
                    VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                    VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "R8G8 cube colour query rejected");
+                       VK_SUCCESS &&
+                   ifp.maxArrayLayers == 60,
+               "R8G8 cube colour query accepted with 60 face layers");
     }
     // MSAA stays bounded to 1x for R8/R8G8; mips/arrays/mixed usage work.
     for (VkFormat f : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM}) {

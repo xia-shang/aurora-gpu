@@ -1370,6 +1370,8 @@ bool validate_subpass_dependency(const VkSubpassDependency& d,
 uint32_t vertex_format_components(VkFormat format);
 
 void compute_format_properties(VkFormat format, VkFormatProperties* out);
+void compute_format_properties_for_api(VkFormat format, uint32_t api_version,
+                                       VkFormatProperties* out);
 
 bool format_is_depth_stencil_compat(VkFormat format);
 

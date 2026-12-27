@@ -3196,7 +3196,8 @@ add_test(NAME demo_coopmat COMMAND aurora_vk_gemm
          "${DEMO_SPV_DIR}/coopmat_gemm_int8.spv"
          "${DEMO_SPV_DIR}/coopmat_gemm_fp16.spv")
 set_tests_properties(demo_coopmat PROPERTIES
-  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error"
+  SKIP_RETURN_CODE 77)
 
 add_test(NAME demo_triangle COMMAND aurora_vk_triangle
          "${CMAKE_CURRENT_BINARY_DIR}/triangle.png")

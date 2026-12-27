@@ -286,18 +286,30 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     VkPhysicalDevice physicalDevice, VkFormat format,
     VkFormatProperties* pFormatProperties) {
-    (void)physicalDevice;
     if (!pFormatProperties) return;
-    compute_format_properties(format, pFormatProperties);
+    uint32_t api = kApiVersion;
+    const auto* pd =
+        reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+    if (pd && is_obj(&pd->h, ObjType::PhysicalDevice))
+        api = pd->instance_api_version;
+    compute_format_properties_for_api(format, api, pFormatProperties);
 }
 
 static VkResult query_image_format_properties_impl(
     VkFormat format, VkImageType type, VkImageTiling tiling,
     VkImageUsageFlags usage, VkImageCreateFlags flags,
-    const std::vector<VkFormat>* format_list,
+    const std::vector<VkFormat>* format_list, uint32_t api_version,
     VkImageFormatProperties* pImageFormatProperties) {
     if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
+    // Promoted from VK_EXT_ycbcr_2plane_444_formats (not advertised) to
+    // Vulkan 1.3; reject on a 1.1/1.2 instance profile.
+    if (format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM &&
+        api_version < VK_API_VERSION_1_3) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: "
+                 "G8_B8R8_2PLANE_444_UNORM requires Vulkan 1.3");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     VkImageFormatProperties out{};
     const VkImageCreateFlags allowed_flags =
         VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT |
@@ -580,9 +592,14 @@ vkGetPhysicalDeviceImageFormatProperties(
     VkPhysicalDevice physicalDevice, VkFormat format, VkImageType type,
     VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
     VkImageFormatProperties* pImageFormatProperties) {
-    (void)physicalDevice;
+    uint32_t api = kApiVersion;
+    const auto* pd =
+        reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+    if (pd && is_obj(&pd->h, ObjType::PhysicalDevice))
+        api = pd->instance_api_version;
     return query_image_format_properties_impl(
-        format, type, tiling, usage, flags, nullptr, pImageFormatProperties);
+        format, type, tiling, usage, flags, nullptr, api,
+        pImageFormatProperties);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
@@ -1846,11 +1863,16 @@ vkGetPhysicalDeviceImageFormatProperties2(
     }
     if (ycbcr_out)
         ycbcr_out->combinedImageSamplerDescriptorCount = 1;
+    uint32_t api = kApiVersion;
+    const auto* pd =
+        reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+    if (pd && is_obj(&pd->h, ObjType::PhysicalDevice))
+        api = pd->instance_api_version;
     const VkResult base_result = query_image_format_properties_impl(
         pImageFormatInfo->format, pImageFormatInfo->type,
         pImageFormatInfo->tiling, pImageFormatInfo->usage,
         pImageFormatInfo->flags,
-        seen_format_list ? &format_list : nullptr,
+        seen_format_list ? &format_list : nullptr, api,
         &pImageFormatProperties->imageFormatProperties);
     if (external_out) {
         std::memset(&external_out->externalMemoryProperties, 0,
