@@ -1364,6 +1364,51 @@ bool test_integer_msaa_fetch(GfxContext& ctx) {
     return ok;
 }
 
+
+// Host-filled colour MSAA images exercise the sampler2DMS compute fetch path
+// without relying on a rendered attachment (fast host + RTL fetch coverage).
+bool test_float_msaa_fetch(GfxContext& ctx) {
+    bool ok = true;
+    Image f4{}, f8{};
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!create_image(ctx, &f4, VK_FORMAT_R8G8B8A8_UNORM, 4, usage,
+                      VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !create_image(ctx, &f8, VK_FORMAT_R8G8B8A8_UNORM, 8, usage,
+                      VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+    auto fill = [&](Image& img) -> bool {
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                             &mapped));
+        uint8_t* p = static_cast<uint8_t*>(mapped);
+        for (uint32_t y = 0; y < img.height; ++y)
+            for (uint32_t x = 0; x < img.width; ++x)
+                for (uint32_t s = 0; s < img.samples; ++s)
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const size_t off =
+                            ((static_cast<size_t>(y) * img.width + x) * 4 *
+                             img.samples) +
+                            s * 4 + c;
+                        p[off] = static_cast<uint8_t>(
+                            (x * 37u + y * 53u + s * 97u + c * 11u + 3u) &
+                            0xFFu);
+                    }
+        vkUnmapMemory(ctx.device, img.memory);
+        return true;
+    };
+    if (!fill(f4) || !fill(f8)) return false;
+    ok = ok && run_msaa_fetch_probe(ctx, f4, "msaa_fetch.spv",
+                                    VK_IMAGE_LAYOUT_UNDEFINED, false, false,
+                                    "4x sampler2DMS host-filled MSAA");
+    ok = ok && run_msaa_fetch_probe(ctx, f8, "msaa_fetch.spv",
+                                    VK_IMAGE_LAYOUT_UNDEFINED, false, false,
+                                    "8x sampler2DMS host-filled MSAA");
+    destroy_image(ctx, &f4);
+    destroy_image(ctx, &f8);
+    return ok;
+}
+
 // Negative paths must fail loudly at creation time.
 bool test_validation(GfxContext& ctx) {
     auto make_image = [&](VkFormat format, VkSampleCountFlagBits samples,
@@ -1612,15 +1657,23 @@ int main() {
     // the per-sample depth split. Unset runs the complete host suite.
     const char* only = std::getenv("AURORA_VK_MSAA_ONLY");
     const bool edge_only = only && std::strcmp(only, "edge") == 0;
+    const bool fetch_only = only && std::strcmp(only, "fetch") == 0;
     bool ok = test_capabilities(ctx);
-    ok = ok && test_edge_and_average(ctx);
-    ok = ok && test_edge_8x(ctx);
-    if (!edge_only) {
-        ok = ok && test_depth_resolve(ctx);
-        ok = ok && test_explicit_resolve(ctx);
+    if (fetch_only) {
+        ok = ok && test_float_msaa_fetch(ctx);
+        ok = ok && test_integer_msaa_fetch(ctx);
+        ok = ok && test_validation(ctx);
+    } else {
+        ok = ok && test_edge_and_average(ctx);
+        ok = ok && test_edge_8x(ctx);
+        if (!edge_only) {
+            ok = ok && test_depth_resolve(ctx);
+            ok = ok && test_explicit_resolve(ctx);
+        }
+        ok = ok && test_float_msaa_fetch(ctx);
+        ok = ok && test_integer_msaa_fetch(ctx);
+        ok = ok && test_validation(ctx);
     }
-    ok = ok && test_integer_msaa_fetch(ctx);
-    ok = ok && test_validation(ctx);
 
     vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
     vkDestroyDevice(ctx.device, nullptr);

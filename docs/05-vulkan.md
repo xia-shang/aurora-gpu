@@ -1941,6 +1941,58 @@ update-after-bind descriptor limits/remaining descriptor-indexing feature
 bits, layered framebuffer `maxFramebufferLayers=256`, and several optional
 features (`bufferDeviceAddressCaptureReplay`, `shaderOutputLayer`, and the remaining descriptor-indexing/Vulkan memory-model 1.2 feature bits).
 
+
+## 8.102 Vulkan 1.1 feature-completion swarm
+
+A 20-worktree completion wave closed the remaining Vulkan 1.1 gaps across
+the ICD, LLVM SPIR-V compiler, RefBackend, RTL SimBackend and RTL ROP/TMU:
+
+- **API and objects:** promoted-extension entry-point aliases, allocation
+  callback routing and balanced OOM cleanup, per-instance physical-device
+  state, render-pass-destroyed pipeline/framebuffer lifetime safety, correct
+  instance API-version negotiation, descriptor-array spillover and partial
+  descriptor-set binding, and loud single-device-group VUID enforcement.
+- **Images and formats:** cube-compatible colour/depth/input attachments,
+  4x/8x sampled colour images with `sampler2DMS` sample-index fetch,
+  mandatory-format/usage/query consistency, ASTC LDR feature reporting,
+  compressed-source blit decode, maintenance 1/2/3 3D/2D-array/block-texel
+  views and size-compatible copies, multi-mip/3D/layered clears and blits,
+  and expanded YCbCr 8-bit planar formats, plane views and identity mappings.
+- **Graphics pipeline and shader:** scalar/vec2/vec3 and `Component`-packed
+  fragment outputs, interface blocks/matrices/location arrays, `gl_PointCoord`
+  and interpolation builtins, 16-bit vertex inputs and fragment outputs,
+  image-query/LOD/Log2 and broader SPIR-V conversion/composite/composite
+  instruction lowering, graphics-stage variable pointers, corrected default
+  FIRST_VERTEX provoking vertex, non-zero `vkCmdDispatchBase` base groups,
+  render-pass depth/stencil input reads on RefBackend (RTL rejects the
+  descriptor path), layered clears/resolves in secondary command buffers and
+  thread-safe device-memory bookkeeping.
+- **Sampler/texture and synchronization:** independent min/mag filter,
+  fractional min/max LOD, per-tap wrap/border, dynamic shader LOD bias,
+  component swizzles, view subresource `REMAINING_*` ranges, mip-range clears,
+  exact shared LOD approximation and RTL/emulator/model synchronization;
+  query range, pending-fence reset, line-width clamping, no-attachment MSAA
+  occlusion counts and external/protected-access semantics.
+- **RTL/AISA/hardware:** widened ROP colour-format encoding to 6 bits within
+  the unchanged 134-port ROP ABI, ROP v2 extended format paths (packed UNORM,
+  R8/R8G8 blend/logic, integer, SFLOAT replace and 16-byte RGBA32F/UINT/SINT),
+  8x RGBA32F ROP/resolve support, interleaved MSAA sample addressing in
+  RefBackend/AISA emulator/RTL `TextureUnit`, and synchronized TMU descriptor
+  fields for split filters, fractional LOD and bias. Final review alignment
+also gated the Vulkan 1.3-promoted 2-plane 444 format to API 1.3+ profiles,
+allowed colour MSAA transfer/input images without `COLOR_ATTACHMENT`,
+aligned simulator relocation placement for 8x RGBA32F ROP attachments, and
+kept the legacy `demo_coopmat` entry skipped when `vulkanMemoryModel` is
+unavailable.
+
+Measured verification, slice-level probes and the remaining honest gaps are
+recorded in `docs/06-verification.md` §77. In particular this remains a
+bounded Vulkan 1.1 completion claim backed by host/RTL tests and targeted CTS
+probes, not a full conformance claim: geometry/tessellation, sparse bindings,
+multi-device groups, protected swapchain/WSI, full YCbCr format coverage,
+descriptor-indexing/variable-pointer subsets, 23-GPR SSA pressure limits and
+some RTL-format/role restrictions remain documented gaps.
+
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.
 1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
