@@ -9,7 +9,6 @@
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
     VkDevice device, const VkCommandPoolCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkCommandPool* pCommandPool) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pCommandPool)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO) {
@@ -36,7 +35,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(
         ICD_ERROR("vkCreateCommandPool: only queue family 0 exists");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkCommandPool_T* p = new_obj<VkCommandPool_T>();
+    VkCommandPool_T* p = new_obj_alloc<VkCommandPool_T>(pAllocator);
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
     p->h.type = ObjType::CommandPool;
     p->device = reinterpret_cast<VkDevice_T*>(device);
     p->family = pCreateInfo->queueFamilyIndex;
@@ -189,8 +189,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(
     // G6.9g: secondary command buffers are allocated for the bounded
     // render-pass inheritance/execution subset; see vkBeginCommandBuffer and
     // vkCmdExecuteCommands for validation.
+    for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i)
+        pCommandBuffers[i] = VK_NULL_HANDLE;
     for (uint32_t i = 0; i < pAllocateInfo->commandBufferCount; ++i) {
-        VkCommandBuffer_T* cb = new_obj<VkCommandBuffer_T>();
+        VkCommandBuffer_T* cb = new_obj_alloc<VkCommandBuffer_T>(
+            obj_callbacks(pool->h));
+        if (!cb) {
+            for (uint32_t j = 0; j < i; ++j) {
+                VkCommandBuffer_T* prev =
+                    reinterpret_cast<VkCommandBuffer_T*>(
+                        pCommandBuffers[j]);
+                if (prev) {
+                    auto it = std::find(pool->buffers.begin(),
+                                        pool->buffers.end(), prev);
+                    if (it != pool->buffers.end()) pool->buffers.erase(it);
+                    free_obj(prev);
+                }
+                pCommandBuffers[j] = VK_NULL_HANDLE;
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         cb->h.type = ObjType::CommandBuffer;
         cb->device = reinterpret_cast<VkDevice_T*>(device);
         cb->pool = pool;
@@ -213,7 +231,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(
     for (uint32_t i = 0; i < commandBufferCount; ++i) {
         VkCommandBuffer_T* cb =
             reinterpret_cast<VkCommandBuffer_T*>(pCommandBuffers[i]);
-        if (!is_obj(&cb->h, ObjType::CommandBuffer)) continue;
+        if (!cb || !is_obj(&cb->h, ObjType::CommandBuffer)) continue;
         auto it = std::find(pool->buffers.begin(), pool->buffers.end(), cb);
         if (it != pool->buffers.end()) pool->buffers.erase(it);
         free_obj(cb);
@@ -409,10 +427,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
             if (inherited_fb &&
                 (!is_obj(&inherited_fb->h, ObjType::Framebuffer) ||
                  inherited_fb->device != cb->device ||
-                 inherited_fb->render_pass != inherited_rp)) {
+                 !render_passes_compatible(
+                     inherited_fb->render_pass_compat,
+                     snapshot_render_pass_compat(inherited_rp)))) {
                 ICD_ERROR("vkBeginCommandBuffer: secondary command buffer "
-                          "inherited framebuffer is invalid or was not "
-                          "created for the inherited render pass");
+                          "inherited framebuffer is invalid or not compatible "
+                          "with the inherited render pass");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         } else {

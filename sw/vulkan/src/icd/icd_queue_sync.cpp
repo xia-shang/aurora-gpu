@@ -42,7 +42,7 @@ vkDestroyDevice(VkDevice device, const VkAllocationCallbacks* pAllocator) {
         for (VkDescriptorSetLayout_T* sl : l->set_layouts)
             release_descriptor_set_layout_ref(sl);
         l->set_layouts.clear();
-        delete l;
+        free_obj_force(l);
     }
     d->retired_pipeline_layouts.clear();
     free_obj(d);
@@ -1258,7 +1258,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo,
               const VkAllocationCallbacks* pAllocator, VkFence* pFence) {
-    (void)pAllocator;
     if (!valid_device(device) || !pFence || !pCreateInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
@@ -1313,7 +1312,8 @@ vkCreateFence(VkDevice device, const VkFenceCreateInfo* pCreateInfo,
             (export_info->handleTypes &
              VK_EXTERNAL_FENCE_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
     }
-    VkFence_T* f = new_obj<VkFence_T>();
+    VkFence_T* f = new_obj_alloc<VkFence_T>(pAllocator);
+    if (!f) return VK_ERROR_OUT_OF_HOST_MEMORY;
     f->h.type = ObjType::Fence;
     f->device = d;
     f->signaled = (pCreateInfo->flags & VK_FENCE_CREATE_SIGNALED_BIT) != 0;
@@ -1509,7 +1509,6 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
     VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkSemaphore* pSemaphore) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pSemaphore)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
@@ -1602,7 +1601,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
             (export_info->handleTypes &
              VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT) != 0;
     }
-    VkSemaphore_T* s = new_obj<VkSemaphore_T>();
+    VkSemaphore_T* s = new_obj_alloc<VkSemaphore_T>(pAllocator);
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->h.type = ObjType::Semaphore;
     s->device = d;
     s->type = type;
@@ -2130,7 +2130,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreFdKHR(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateEvent(VkDevice device, const VkEventCreateInfo* pCreateInfo,
               const VkAllocationCallbacks* pAllocator, VkEvent* pEvent) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pEvent)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_EVENT_CREATE_INFO ||
@@ -2140,7 +2139,8 @@ vkCreateEvent(VkDevice device, const VkEventCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateEvent: bad sType/flags/pNext");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkEvent_T* e = new_obj<VkEvent_T>();
+    VkEvent_T* e = new_obj_alloc<VkEvent_T>(pAllocator);
+    if (!e) return VK_ERROR_OUT_OF_HOST_MEMORY;
     e->h.type = ObjType::Event;
     e->device = reinterpret_cast<VkDevice_T*>(device);
     e->device_only =

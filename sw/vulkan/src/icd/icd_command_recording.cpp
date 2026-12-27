@@ -254,32 +254,31 @@ bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
 // layouts and dependencies are irrelevant to pipeline compatibility).  This is
 // required by pipeline-cache tests that create two equivalent render passes
 // and bind a pipeline built with the first against the second.
-bool render_passes_compatible(const VkRenderPass_T* a,
-                              const VkRenderPass_T* b) {
-    if (a == b) return true;
-    if (!a || !b) return false;
-    if (a->attachments.size() != b->attachments.size()) return false;
-    for (size_t i = 0; i < a->attachments.size(); ++i) {
-        const VkAttachmentDescription& da = a->attachments[i].desc;
-        const VkAttachmentDescription& db = b->attachments[i].desc;
+bool render_passes_compatible(const RenderPassCompatData& a,
+                              const RenderPassCompatData& b) {
+    if (&a == &b) return true;
+    if (a.attachments.size() != b.attachments.size()) return false;
+    for (size_t i = 0; i < a.attachments.size(); ++i) {
+        const VkAttachmentDescription& da = a.attachments[i].desc;
+        const VkAttachmentDescription& db = b.attachments[i].desc;
         if (da.format != db.format || da.samples != db.samples)
             return false;
     }
-    if (a->subpasses.size() != b->subpasses.size()) return false;
-    const bool single_subpass = a->subpasses.size() == 1;
-    auto ref_fmt_samples = [](const VkRenderPass_T* rp,
+    if (a.subpasses.size() != b.subpasses.size()) return false;
+    const bool single_subpass = a.subpasses.size() == 1;
+    auto ref_fmt_samples = [](const RenderPassCompatData& rp,
                               const VkAttachmentReference& ref,
                               VkFormat* fmt, VkSampleCountFlagBits* samples) {
         if (ref.attachment == VK_ATTACHMENT_UNUSED ||
-            ref.attachment >= rp->attachments.size())
+            ref.attachment >= rp.attachments.size())
             return false;
-        *fmt = rp->attachments[ref.attachment].desc.format;
-        *samples = rp->attachments[ref.attachment].desc.samples;
+        *fmt = rp.attachments[ref.attachment].desc.format;
+        *samples = rp.attachments[ref.attachment].desc.samples;
         return true;
     };
-    auto arrays_compatible = [&](const VkRenderPass_T* ra,
+    auto arrays_compatible = [&](const RenderPassCompatData& ra,
                                  const std::vector<VkAttachmentReference>& xa,
-                                 const VkRenderPass_T* rb,
+                                 const RenderPassCompatData& rb,
                                  const std::vector<VkAttachmentReference>& xb) {
         const size_t n = std::max(xa.size(), xb.size());
         for (size_t i = 0; i < n; ++i) {
@@ -301,9 +300,9 @@ bool render_passes_compatible(const VkRenderPass_T* a,
         }
         return true;
     };
-    auto depth_compatible = [&](const VkRenderPass_T* ra,
+    auto depth_compatible = [&](const RenderPassCompatData& ra,
                                 const VkRenderSubpassDesc& xa,
-                                const VkRenderPass_T* rb,
+                                const RenderPassCompatData& rb,
                                 const VkRenderSubpassDesc& xb) {
         if (!xa.has_depth || !xb.has_depth) return !xa.has_depth && !xb.has_depth;
         VkFormat fa = VK_FORMAT_UNDEFINED, fb = VK_FORMAT_UNDEFINED;
@@ -315,9 +314,9 @@ bool render_passes_compatible(const VkRenderPass_T* a,
         return fa == fb && sa == sb;
     };
     (void)ref_fmt_samples;
-    for (size_t i = 0; i < a->subpasses.size(); ++i) {
-        const VkRenderSubpassDesc& sa = a->subpasses[i];
-        const VkRenderSubpassDesc& sb = b->subpasses[i];
+    for (size_t i = 0; i < a.subpasses.size(); ++i) {
+        const VkRenderSubpassDesc& sa = a.subpasses[i];
+        const VkRenderSubpassDesc& sb = b.subpasses[i];
         if (sa.view_mask != sb.view_mask) return false;
         if (sa.preserves != sb.preserves) return false;
         if (!arrays_compatible(a, sa.colors, b, sb.colors)) return false;
@@ -344,6 +343,17 @@ bool render_passes_compatible(const VkRenderPass_T* a,
         }
     }
     return true;
+}
+
+bool render_passes_compatible(const VkRenderPass_T* a,
+                              const VkRenderPass_T* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    if (!is_obj(&a->h, ObjType::RenderPass) ||
+        !is_obj(&b->h, ObjType::RenderPass))
+        return false;
+    return render_passes_compatible(snapshot_render_pass_compat(a),
+                                    snapshot_render_pass_compat(b));
 }
 
 // Both render-pass and dynamic-rendering draws require the pipeline to be
@@ -514,8 +524,9 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
         return true;
     }
     VkRenderPass_T* rp = recording_render_pass(cb);
-    if (p->dynamic_rendering ||
-        !render_passes_compatible(p->render_pass, rp)) {
+    if (p->dynamic_rendering || !rp ||
+        !render_passes_compatible(p->render_pass_compat,
+                                  snapshot_render_pass_compat(rp))) {
         ICD_ERROR("%s: the bound pipeline was not created for the active "
                   "render pass",
                   what);
@@ -1251,13 +1262,15 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
                        ? p->dynamic_color_formats[i]
                        : VK_FORMAT_UNDEFINED;
         }
-        if (p->render_pass && p->subpass < p->render_pass->subpasses.size()) {
+        if (p->subpass < p->render_pass_compat.subpasses.size()) {
             const VkRenderSubpassDesc& sub =
-                p->render_pass->subpasses[p->subpass];
+                p->render_pass_compat.subpasses[p->subpass];
             if (i < sub.colors.size() &&
-                sub.colors[i].attachment != VK_ATTACHMENT_UNUSED)
-                return p->render_pass
-                    ->attachments[sub.colors[i].attachment]
+                sub.colors[i].attachment != VK_ATTACHMENT_UNUSED &&
+                sub.colors[i].attachment <
+                    p->render_pass_compat.attachments.size())
+                return p->render_pass_compat
+                    .attachments[sub.colors[i].attachment]
                     .desc.format;
         }
         return VK_FORMAT_UNDEFINED;

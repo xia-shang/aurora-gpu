@@ -9,7 +9,6 @@
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
     VkDevice device, const VkPipelineLayoutCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkPipelineLayout* pPipelineLayout) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pPipelineLayout)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType !=
@@ -40,7 +39,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
     VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
     std::lock_guard<std::recursive_mutex> descriptor_lock(
         dev->descriptor_mutex);
-    VkPipelineLayout_T* l = new_obj<VkPipelineLayout_T>();
+    VkPipelineLayout_T* l =
+        new_obj_alloc<VkPipelineLayout_T>(pAllocator);
+    if (!l) return VK_ERROR_OUT_OF_HOST_MEMORY;
     l->h.type = ObjType::PipelineLayout;
     l->device = dev;
     uint32_t push_layout_count = 0;
@@ -129,6 +130,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineLayout(
     return VK_SUCCESS;
 }
 
+static void dispose_pipeline_layout_storage(VkPipelineLayout_T* l) {
+    if (!l) return;
+    const bool was_live =
+        l->h.magic == kMagic && !l->destroyed;
+    for (VkDescriptorSetLayout_T* sl : l->set_layouts)
+        release_descriptor_set_layout_ref(sl);
+    l->set_layouts.clear();
+    if (was_live)
+        free_obj(l);
+    else
+        free_obj_force(l);
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
     VkDevice device, VkPipelineLayout pipelineLayout,
     const VkAllocationCallbacks* pAllocator) {
@@ -142,9 +156,14 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyPipelineLayout(
                   "device");
         return;
     }
+    if (l->pipeline_refs == 0) {
+        dispose_pipeline_layout_storage(l);
+        return;
+    }
     // Pipelines keep raw pipeline-layout pointers for runtime descriptor and
-    // protected-memory validation; retire the object until device teardown
-    // while preserving its descriptor-set-layout keep-alive references.
+    // protected-memory validation; clear the handle and retire storage until
+    // the last referencing pipeline is destroyed.
+    l->destroyed = true;
     l->h.magic = 0;
     --g_live_objects;
     dev->retired_pipeline_layouts.push_back(l);
@@ -339,7 +358,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     aurora::trace::Span trace_span(
         "vkCreateComputePipelines",
         aurora::trace::Args().num("createInfoCount", createInfoCount));
-    (void)pAllocator;
     if (!valid_device(device) ||
         (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -597,7 +615,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         for (const auto& w : cr.warnings)
             ICD_WARN("pipeline '%s': %s", stage.pName, w.c_str());
-        VkPipeline_T* p = new_obj<VkPipeline_T>();
+        VkPipeline_T* p = new_obj_alloc<VkPipeline_T>(pAllocator);
+        if (!p) {
+            overall = VK_ERROR_OUT_OF_HOST_MEMORY;
+            continue;
+        }
         p->h.type = ObjType::Pipeline;
         p->device = d;
         p->layout = layout;
@@ -633,7 +655,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo* pCreateInfos,
     const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
-    (void)pAllocator;
     if (!valid_device(device) ||
         (createInfoCount > 0 && (!pCreateInfos || !pPipelines)))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1405,11 +1426,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             static_rasterizer_discard && !dyn_rasterizer_discard;
         const bool discard_omits_multisample_state =
             discard_omits_viewport_state && !has_fragment;
+        // VUID-VkGraphicsPipelineCreateInfo-rasterizerDiscardEnable-09024
+        // family: when rasterization is statically discarded the fixed-
+        // function viewport/multisample/depth-stencil/colour-blend structs
+        // are ignored, so do not dereference them even if non-NULL.
+        const VkPipelineViewportStateCreateInfo* viewport_state_ci =
+            discard_omits_viewport_state ? nullptr : ci.pViewportState;
+        const VkPipelineMultisampleStateCreateInfo* multisample_state_ci =
+            discard_omits_multisample_state ? nullptr : ci.pMultisampleState;
+        const VkPipelineDepthStencilStateCreateInfo* depth_stencil_state_ci =
+            static_rasterizer_discard ? nullptr : ci.pDepthStencilState;
+        const VkPipelineColorBlendStateCreateInfo* color_blend_state_ci =
+            (static_rasterizer_discard && subpass_omits_blend_state)
+                ? nullptr
+                : ci.pColorBlendState;
         if (!ci.pVertexInputState || !ci.pInputAssemblyState ||
             !ci.pRasterizationState ||
-            (!ci.pViewportState && !discard_omits_viewport_state) ||
-            (!ci.pMultisampleState && !discard_omits_multisample_state) ||
-            (!ci.pColorBlendState && !subpass_omits_blend_state)) {
+            (!viewport_state_ci && !discard_omits_viewport_state) ||
+            (!multisample_state_ci && !discard_omits_multisample_state) ||
+            (!color_blend_state_ci && !subpass_omits_blend_state)) {
             ICD_ERROR("vkCreateGraphicsPipelines: vertex input, input "
                       "assembly, rasterization state are required, as are "
                       "viewport/multisample/colour blend state unless "
@@ -1596,22 +1631,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                            "input assembly", false) ||
             ci.pRasterizationState->sType !=
                 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
-            (ci.pMultisampleState &&
-             (ci.pMultisampleState->sType !=
+            (multisample_state_ci &&
+             (multisample_state_ci->sType !=
                   VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO ||
-              !state_type_ok(ci.pMultisampleState->pNext,
+              !state_type_ok(multisample_state_ci->pNext,
                              VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
                              "multisample", false))) ||
-            (ci.pDepthStencilState &&
-             (ci.pDepthStencilState->sType !=
+            (depth_stencil_state_ci &&
+             (depth_stencil_state_ci->sType !=
                   VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO ||
-              !state_type_ok(ci.pDepthStencilState->pNext,
+              !state_type_ok(depth_stencil_state_ci->pNext,
                              VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
                              "depth/stencil", false))) ||
-            (ci.pColorBlendState &&
-             (ci.pColorBlendState->sType !=
+            (color_blend_state_ci &&
+             (color_blend_state_ci->sType !=
                   VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO ||
-              !state_type_ok(ci.pColorBlendState->pNext,
+              !state_type_ok(color_blend_state_ci->pNext,
                              VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
                              "colour blend", false, false, true)))) {
             if (ci.pVertexInputState->sType !=
@@ -1620,14 +1655,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO ||
                 ci.pRasterizationState->sType !=
                     VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO ||
-                (ci.pMultisampleState &&
-                 ci.pMultisampleState->sType !=
+                (multisample_state_ci &&
+                 multisample_state_ci->sType !=
                      VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO) ||
-                (ci.pDepthStencilState &&
-                 ci.pDepthStencilState->sType !=
+                (depth_stencil_state_ci &&
+                 depth_stencil_state_ci->sType !=
                      VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO) ||
-                (ci.pColorBlendState &&
-                 ci.pColorBlendState->sType !=
+                (color_blend_state_ci &&
+                 color_blend_state_ci->sType !=
                      VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO))
                 ICD_ERROR("vkCreateGraphicsPipelines: invalid fixed-function "
                           "state sType");
@@ -1849,8 +1884,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineViewportStateCreateInfo vps_default{};
         const VkPipelineViewportStateCreateInfo& vps =
-            ci.pViewportState ? *ci.pViewportState : vps_default;
-        if (ci.pViewportState &&
+            viewport_state_ci ? *viewport_state_ci : vps_default;
+        if (viewport_state_ci &&
             (vps.sType !=
                  VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO ||
              vps.pNext)) {
@@ -1860,9 +1895,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         const uint32_t pipeline_viewport_count =
-            ci.pViewportState ? vps.viewportCount : 0u;
+            viewport_state_ci ? vps.viewportCount : 0u;
         const uint32_t pipeline_scissor_count =
-            ci.pViewportState ? vps.scissorCount : 0u;
+            viewport_state_ci ? vps.scissorCount : 0u;
         // Per VUID-VkPipelineViewportStateCreateInfo-viewport/scissorCount-
         // 04135/04136, a dynamic count form requires the static count to be 0.
         // Keep accepting matching nonzero counts for compatibility with the
@@ -1870,22 +1905,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // zero count.  The two counts only need to match when neither count is
         // dynamic (VUID 04134).
         const bool viewport_count_ok =
-            !ci.pViewportState ||
+            !viewport_state_ci ||
             (dyn_viewport_count ? pipeline_viewport_count <= 16
                                 : (pipeline_viewport_count >= 1 &&
                                    pipeline_viewport_count <= 16));
         const bool scissor_count_ok =
-            !ci.pViewportState ||
+            !viewport_state_ci ||
             (dyn_scissor_count ? pipeline_scissor_count <= 16
                                : (pipeline_scissor_count >= 1 &&
                                   pipeline_scissor_count <= 16));
         const bool counts_match_ok =
-            !ci.pViewportState || dyn_viewport_count || dyn_scissor_count ||
+            !viewport_state_ci || dyn_viewport_count || dyn_scissor_count ||
             pipeline_viewport_count == pipeline_scissor_count;
         if (!viewport_count_ok || !scissor_count_ok || !counts_match_ok ||
-            (ci.pViewportState && !dyn_viewport && !dyn_viewport_count &&
+            (viewport_state_ci && !dyn_viewport && !dyn_viewport_count &&
              !vps.pViewports) ||
-            (ci.pViewportState && !dyn_scissor && !dyn_scissor_count &&
+            (viewport_state_ci && !dyn_scissor && !dyn_scissor_count &&
              !vps.pScissors)) {
             ICD_ERROR("vkCreateGraphicsPipelines: 1..16 viewports/scissors "
                       "are required (got %u/%u, dynamic count viewport=%d "
@@ -1914,7 +1949,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         std::vector<VkRect2D> static_scissors(scissor_slots,
                                               VkRect2D{{0, 0}, {1, 1}});
         bool viewport_ok = true;
-        if (ci.pViewportState && !dyn_viewport && !dyn_viewport_count) {
+        if (viewport_state_ci && !dyn_viewport && !dyn_viewport_count) {
             for (uint32_t i = 0; i < pipeline_viewport_count; ++i) {
                 const VkViewport& v = vps.pViewports[i];
                 if (!validate_viewport_values(
@@ -1925,7 +1960,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 static_viewports[i] = v;
             }
         }
-        if (viewport_ok && ci.pViewportState && !dyn_scissor &&
+        if (viewport_ok && viewport_state_ci && !dyn_scissor &&
             !dyn_scissor_count) {
             for (uint32_t i = 0; i < pipeline_scissor_count; ++i) {
                 const VkRect2D& r = vps.pScissors[i];
@@ -2030,7 +2065,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkPipelineMultisampleStateCreateInfo ms_default{};
         ms_default.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         const VkPipelineMultisampleStateCreateInfo& ms =
-            ci.pMultisampleState ? *ci.pMultisampleState : ms_default;
+            multisample_state_ci ? *multisample_state_ci : ms_default;
         const VkSampleCountFlagBits pipeline_samples = ms.rasterizationSamples;
         const bool non_triangle_topology =
             ias.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
@@ -2165,9 +2200,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 // keep the feature path but no per-sample launch is needed.
             }
         }
-        if (ci.pDepthStencilState) {
+        if (depth_stencil_state_ci) {
             const VkPipelineDepthStencilStateCreateInfo& ds =
-                *ci.pDepthStencilState;
+                *depth_stencil_state_ci;
             if (ds.depthBoundsTestEnable != VK_FALSE &&
                 !dyn_depth_bounds_test) {
                 if (!pipeline_has_depth ||
@@ -2304,13 +2339,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         std::vector<bool> blend_generic;
         std::vector<bool> color_write_enables;
         if (uses_color_attachments) {
-            if (!ci.pColorBlendState) {
+            if (!color_blend_state_ci) {
                 ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState is "
                           "required when the subpass uses colour attachments");
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            cbs = *ci.pColorBlendState;
+            cbs = *color_blend_state_ci;
             if (cbs.attachmentCount < 1 || cbs.attachmentCount > 4 ||
                 !cbs.pAttachments) {
                 ICD_ERROR("vkCreateGraphicsPipelines: 1..4 colour blend "
@@ -2491,13 +2526,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             }
             (void)uses_src1;
             cba = cbs.pAttachments[0];
-        } else if (ci.pColorBlendState && subpass_declared_colors > 0) {
+        } else if (color_blend_state_ci && subpass_declared_colors > 0) {
             // A subpass with zero declared colour attachments ignores colour
             // blend state (spec: colour blend state applies only when the
             // pipeline has colour attachments); a declared-but-UNUSED slot
             // keeps the attachmentCount/logicOp validation.
             const VkPipelineColorBlendStateCreateInfo* ps =
-                ci.pColorBlendState;
+                color_blend_state_ci;
             if (ps->logicOpEnable != VK_FALSE ||
                 ps->attachmentCount != subpass_declared_colors) {
                 ICD_ERROR("vkCreateGraphicsPipelines: pColorBlendState for a "
@@ -2924,7 +2959,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
 
-        VkPipeline_T* p = new_obj<VkPipeline_T>();
+        VkPipeline_T* p = new_obj_alloc<VkPipeline_T>(pAllocator);
+        if (!p) {
+            overall = VK_ERROR_OUT_OF_HOST_MEMORY;
+            continue;
+        }
         p->h.type = ObjType::Pipeline;
         p->kind = PipelineKind::Graphics;
         p->device = d;
@@ -2934,6 +2973,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->protected_access_only =
             (ci.flags & VK_PIPELINE_CREATE_PROTECTED_ACCESS_ONLY_BIT_EXT) != 0;
         p->render_pass = dynamic_pipeline ? nullptr : rp;
+        p->render_pass_compat =
+            dynamic_pipeline ? RenderPassCompatData{}
+                             : snapshot_render_pass_compat(rp);
         p->subpass = pipeline_subpass;
         p->dynamic_rendering = dynamic_pipeline;
         p->dynamic_color_formats = pipeline_color_formats;
@@ -3087,25 +3129,25 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             (dyn_depth_bias_enable || rs.depthBiasEnable != VK_FALSE)
                 ? rs.depthBiasSlopeFactor
                 : 0.0f;
-        if (ci.pDepthStencilState) {
+        if (depth_stencil_state_ci) {
             p->graphics.depth_test_enable =
                 !dyn_depth_test &&
-                ci.pDepthStencilState->depthTestEnable != VK_FALSE;
+                depth_stencil_state_ci->depthTestEnable != VK_FALSE;
             p->graphics.depth_write_enable =
                 !dyn_depth_write &&
-                ci.pDepthStencilState->depthWriteEnable != VK_FALSE;
+                depth_stencil_state_ci->depthWriteEnable != VK_FALSE;
             p->graphics.depth_compare_op =
                 dyn_depth_compare ? VK_COMPARE_OP_ALWAYS
-                                  : ci.pDepthStencilState->depthCompareOp;
+                                  : depth_stencil_state_ci->depthCompareOp;
             p->graphics.depth_bounds_enable =
                 !dyn_depth_bounds_test &&
-                ci.pDepthStencilState->depthBoundsTestEnable != VK_FALSE;
-            p->graphics.depth_bounds_min = ci.pDepthStencilState->minDepthBounds;
-            p->graphics.depth_bounds_max = ci.pDepthStencilState->maxDepthBounds;
+                depth_stencil_state_ci->depthBoundsTestEnable != VK_FALSE;
+            p->graphics.depth_bounds_min = depth_stencil_state_ci->minDepthBounds;
+            p->graphics.depth_bounds_max = depth_stencil_state_ci->maxDepthBounds;
             p->graphics.stencil_test_enable =
                 !dyn_stencil_test &&
-                ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
-            p->graphics.stencil = ci.pDepthStencilState->front;
+                depth_stencil_state_ci->stencilTestEnable != VK_FALSE;
+            p->graphics.stencil = depth_stencil_state_ci->front;
         }
         auto fill_kernel = [](aurora::Kernel* k,
                               const aurora::CompileResult& cr) {
@@ -3195,9 +3237,15 @@ vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
             VkPipelineLayout_T* l = p->layout;
             p->layout = nullptr;
             if (l->pipeline_refs > 0) --l->pipeline_refs;
-            if (l->destroyed && l->pipeline_refs == 0 &&
-                is_obj(&l->h, ObjType::PipelineLayout))
-                free_obj(l);
+            if (l->destroyed && l->pipeline_refs == 0) {
+                if (p->device) {
+                    auto& retired = p->device->retired_pipeline_layouts;
+                    retired.erase(
+                        std::remove(retired.begin(), retired.end(), l),
+                        retired.end());
+                }
+                dispose_pipeline_layout_storage(l);
+            }
         }
         free_obj(p);
     }
@@ -3206,7 +3254,6 @@ vkDestroyPipeline(VkDevice device, VkPipeline pipeline,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(
     VkDevice device, const VkPipelineCacheCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkPipelineCache* pPipelineCache) {
-    (void)pAllocator;
     if (!valid_device(device) || !pPipelineCache)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfo ||
@@ -3221,7 +3268,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePipelineCache(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
-    VkPipelineCache_T* c = new_obj<VkPipelineCache_T>();
+    VkPipelineCache_T* c =
+        new_obj_alloc<VkPipelineCache_T>(pAllocator);
+    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     c->h.type = ObjType::PipelineCache;
     c->device = d;
     // Fixed 32-byte Vulkan cache header: length(4), version(4), vendorID(4),

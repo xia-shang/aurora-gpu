@@ -17,7 +17,6 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                  pCreateInfo ? pCreateInfo->enabledExtensionCount : 0)
             .num("queueCreateInfoCount",
                  pCreateInfo ? pCreateInfo->queueCreateInfoCount : 0));
-    (void)pAllocator;
     if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
                 ObjType::PhysicalDevice))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1630,11 +1629,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                   "samplerYcbcrConversion = VK_TRUE");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkDevice_T* dev = new_obj<VkDevice_T>();
+    VkDevice_T* dev = new_obj_alloc<VkDevice_T>(pAllocator);
+    if (!dev) return VK_ERROR_OUT_OF_HOST_MEMORY;
     dev->h.type = ObjType::Device;
     dev->instance = nullptr;
-    dev->phys = physical_device();
-    dev->props = g_physical.props;
+    dev->phys = phys_dev;
+    dev->props = phys_dev->props;
     // Advertised VK_KHR_timeline_semaphore devices implement the extension's
     // only feature.  A device that enables the extension without chaining an
     // explicit VkPhysicalDeviceTimelineSemaphoreFeatures/12Features struct

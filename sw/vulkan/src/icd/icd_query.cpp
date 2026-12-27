@@ -9,7 +9,6 @@
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
     VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pQueryPool)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO ||
@@ -79,7 +78,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
         ICD_ERROR("vkCreateQueryPool: %s", err.c_str());
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    VkQueryPool_T* q = new_obj<VkQueryPool_T>();
+    VkQueryPool_T* q = new_obj_alloc<VkQueryPool_T>(pAllocator);
+    if (!q) {
+        std::string release_err;
+        d->memory.release(base, &release_err);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     q->h.type = ObjType::QueryPool;
     q->device = d;
     q->type = pCreateInfo->queryType;

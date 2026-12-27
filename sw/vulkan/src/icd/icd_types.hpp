@@ -21,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
@@ -281,6 +282,13 @@ struct ObjHeader {
     // Monotonic identity for private-data association.  Reusing a heap
     // address for a newly created object must never expose stale private data.
     uint64_t object_id = 0;
+    // Host allocation-callback bookkeeping.  Objects created with a non-NULL
+    // VkAllocationCallbacks allocate their storage through pfnAllocation and
+    // release it through the stored copy of pfnFree/pUserData on destroy.
+    bool custom_alloc = false;
+    VkAllocationCallbacks allocator{};
+    void* alloc_base = nullptr;
+    size_t alloc_size = 0;
 };
 
 inline std::atomic<int> g_live_objects{0};
@@ -322,6 +330,54 @@ T* new_obj(Args&&... args) {
     return p;
 }
 
+// Allocate an object through application-supplied Vulkan allocation
+// callbacks.  The callbacks are copied into the object header so a matching
+// destroy frees the exact storage even if the caller's callback struct has
+// gone out of scope.  Returns nullptr on allocation failure (callers map
+// this to VK_ERROR_OUT_OF_HOST_MEMORY).
+template <typename T, typename... Args>
+T* new_obj_alloc(const VkAllocationCallbacks* allocator, Args&&... args) {
+    if (!allocator) return new_obj<T>(std::forward<Args>(args)...);
+    if (!allocator->pfnAllocation || !allocator->pfnFree) return nullptr;
+    const size_t size = sizeof(T);
+    const size_t alignment = alignof(T) < sizeof(void*) ? sizeof(void*)
+                                                       : alignof(T);
+    void* mem = allocator->pfnAllocation(
+        allocator->pUserData, size, alignment,
+        VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (!mem) return nullptr;
+    T* p = new (mem) T(std::forward<Args>(args)...);
+    set_loader_magic_value(p);
+    p->h.magic = kMagic;
+    p->h.object_id = g_next_object_id.fetch_add(1, std::memory_order_relaxed);
+    p->h.custom_alloc = true;
+    p->h.allocator = *allocator;
+    p->h.alloc_base = mem;
+    p->h.alloc_size = size;
+    ++g_live_objects;
+    return p;
+}
+
+inline const VkAllocationCallbacks* obj_callbacks(const ObjHeader& h) {
+    return h.custom_alloc ? &h.allocator : nullptr;
+}
+
+// Release storage for an object whose live-object accounting/handle magic
+// were already retired (used for deferred pipeline-layout storage).
+template <typename T>
+void free_obj_force(T* p) {
+    if (!p) return;
+    const bool custom = p->h.custom_alloc;
+    const VkAllocationCallbacks cb = p->h.allocator;
+    void* base = p->h.alloc_base;
+    if (custom) {
+        p->~T();
+        if (cb.pfnFree) cb.pfnFree(cb.pUserData, base);
+    } else {
+        delete p;
+    }
+}
+
 template <typename T>
 void free_obj(T* p) {
     if (!p) return;
@@ -329,10 +385,18 @@ void free_obj(T* p) {
         ICD_ERROR("destroy of an invalid handle (bad magic)");
         return;
     }
+    const bool custom = p->h.custom_alloc;
+    const VkAllocationCallbacks cb = p->h.allocator;
+    void* base = p->h.alloc_base;
     p->h.magic = 0;
     unregister_live_object_id(p->h.object_id);
     --g_live_objects;
-    delete p;
+    if (custom) {
+        p->~T();
+        if (cb.pfnFree) cb.pfnFree(cb.pUserData, base);
+    } else {
+        delete p;
+    }
 }
 
 inline bool is_obj(const ObjHeader* h, ObjType t) {
@@ -371,6 +435,12 @@ struct VkInstance_T {
     uint32_t api_version = kApiVersion;
     std::set<std::string> enabled_extensions;
     bool device_group_creation_enabled = false;
+    // Per-instance physical-device handle carrying the instance API version
+    // and enabled instance extensions.  Multiple instances can be alive at
+    // once, each with different API/extensions, so physical-device queries
+    // must resolve the handle returned by that instance rather than a single
+    // process-global snapshot.
+    VkPhysicalDevice_T* physical_device = nullptr;
 };
 
 struct AuroraBufferDesc {
@@ -595,6 +665,24 @@ struct VkRenderPass_T {
     bool has_ds_resolve = false;
 };
 
+// Render-pass compatibility state captured by framebuffers and pipelines.
+// A VkPipeline or VkFramebuffer may outlive the VkRenderPass handle used to
+// create it, so these objects snapshot the compatibility-relevant fields
+// instead of retaining a pointer that would dangle after vkDestroyRenderPass.
+struct RenderPassCompatData {
+    std::vector<VkRenderPassAttachment> attachments;
+    std::vector<VkRenderSubpassDesc> subpasses;
+};
+
+inline RenderPassCompatData snapshot_render_pass_compat(
+    const VkRenderPass_T* rp) {
+    RenderPassCompatData out;
+    if (!rp) return out;
+    out.attachments = rp->attachments;
+    out.subpasses = rp->subpasses;
+    return out;
+}
+
 // Per-attachment requirement for framebuffer/imageless-framebuffer
 // validation, parallel to VkRenderPass_T::attachments.
 struct ExpectedAttachmentInfo {
@@ -673,6 +761,7 @@ struct VkFramebuffer_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     VkRenderPass_T* render_pass = nullptr;
+    RenderPassCompatData render_pass_compat;
     std::vector<VkImageView_T*> attachments;  // render-pass attachment order
     std::vector<VkImageView_T*> color_views;
     VkImageView_T* color_view = nullptr;  // alias of color_views[0]
@@ -1115,6 +1204,7 @@ struct VkPipeline_T {
     // vkCreateGraphicsPipelines time; vkCmdDraw runs them through RefBackend
     // with the software rasterizer between them).
     VkRenderPass_T* render_pass = nullptr;
+    RenderPassCompatData render_pass_compat;
     uint32_t subpass = 0;
     // Dynamic-rendering pipelines carry no render pass; the attachment formats
     // from VkPipelineRenderingCreateInfo are checked against the active

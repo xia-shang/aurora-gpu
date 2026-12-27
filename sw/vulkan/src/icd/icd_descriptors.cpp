@@ -10,7 +10,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
                      const VkAllocationCallbacks* pAllocator,
                      VkShaderModule* pShaderModule) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pShaderModule)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType !=
@@ -60,7 +59,8 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInf
                   (max_spirv >> 8) & 0xFFu);
         return VK_ERROR_INVALID_SHADER_NV;
     }
-    VkShaderModule_T* m = new_obj<VkShaderModule_T>();
+    VkShaderModule_T* m = new_obj_alloc<VkShaderModule_T>(pAllocator);
+    if (!m) return VK_ERROR_OUT_OF_HOST_MEMORY;
     m->h.type = ObjType::ShaderModule;
     m->device = reinterpret_cast<VkDevice_T*>(device);
     m->code.resize(pCreateInfo->codeSize / 4);
@@ -122,7 +122,6 @@ void release_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout) {
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     VkDevice device, const VkDescriptorSetLayoutCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkDescriptorSetLayout* pSetLayout) {
-    (void)pAllocator;
     if (pSetLayout) *pSetLayout = VK_NULL_HANDLE;
     if (!valid_device(device) || !pCreateInfo || !pSetLayout)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -191,7 +190,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
                   "bindingCount %u", flags_info->bindingCount);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkDescriptorSetLayout_T* l = new_obj<VkDescriptorSetLayout_T>();
+    VkDescriptorSetLayout_T* l =
+        new_obj_alloc<VkDescriptorSetLayout_T>(pAllocator);
+    if (!l) return VK_ERROR_OUT_OF_HOST_MEMORY;
     l->h.type = ObjType::DescriptorSetLayout;
     l->device = dev;
     l->flags = pCreateInfo->flags;
@@ -641,7 +642,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyDescriptorSetLayout(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
     VkDevice device, const VkDescriptorPoolCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkDescriptorPool* pDescriptorPool) {
-    (void)pAllocator;
     if (pDescriptorPool) *pDescriptorPool = VK_NULL_HANDLE;
     if (!valid_device(device) || !pCreateInfo || !pDescriptorPool)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -744,7 +744,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
                   "non-zero maxInlineUniformBlockBindings");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkDescriptorPool_T* p = new_obj<VkDescriptorPool_T>();
+    VkDescriptorPool_T* p =
+        new_obj_alloc<VkDescriptorPool_T>(pAllocator);
+    if (!p) return VK_ERROR_OUT_OF_HOST_MEMORY;
     p->h.type = ObjType::DescriptorPool;
     p->device = dev;
     p->max_sets = pCreateInfo->maxSets;
@@ -1045,7 +1047,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
         VkDescriptorSetLayout_T* layout =
             reinterpret_cast<VkDescriptorSetLayout_T*>(
                 pAllocateInfo->pSetLayouts[i]);
-        VkDescriptorSet_T* s = new_obj<VkDescriptorSet_T>();
+        VkDescriptorSet_T* s = new_obj_alloc<VkDescriptorSet_T>(
+            obj_callbacks(pool->h));
+        if (!s) {
+            for (uint32_t j = 0; j < i; ++j) {
+                VkDescriptorSet_T* prev = reinterpret_cast<VkDescriptorSet_T*>(
+                    pDescriptorSets[j]);
+                if (prev) release_descriptor_set_object(pool, prev);
+                pDescriptorSets[j] = VK_NULL_HANDLE;
+            }
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
+        }
         s->h.type = ObjType::DescriptorSet;
         s->device = dev;
         s->pool = pool;

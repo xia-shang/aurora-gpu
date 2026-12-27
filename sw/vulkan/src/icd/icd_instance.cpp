@@ -97,14 +97,19 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     if (pCreateInfo->pApplicationInfo &&
         pCreateInfo->pApplicationInfo->apiVersion != 0)
         requested = pCreateInfo->pApplicationInfo->apiVersion;
-    if (VK_VERSION_MAJOR(requested) > 1 ||
-        (VK_VERSION_MAJOR(requested) == 1 && VK_VERSION_MINOR(requested) > 3)) {
+    const uint32_t effective_api = effective_api_version();
+    if (!effective_api) return VK_ERROR_INITIALIZATION_FAILED;
+    // Vulkan 1.1 and later never report VK_ERROR_INCOMPATIBLE_DRIVER for an
+    // unsupported/invalid requested apiVersion: the version is negotiated
+    // down to the supported version.  A 1.0 profile retains the 1.0 error.
+    if ((VK_VERSION_MAJOR(requested) > 1 ||
+         (VK_VERSION_MAJOR(requested) == 1 &&
+          VK_VERSION_MINOR(requested) > 3)) &&
+        effective_api < VK_API_VERSION_1_1) {
         ICD_ERROR("vkCreateInstance: apiVersion %u.%u is newer than 1.3",
                   VK_VERSION_MAJOR(requested), VK_VERSION_MINOR(requested));
         return VK_ERROR_INCOMPATIBLE_DRIVER;
     }
-    const uint32_t effective_api = effective_api_version();
-    if (!effective_api) return VK_ERROR_INITIALIZATION_FAILED;
     // The override caps the negotiated instance API version.  dEQP's
     // framework probes an instance at its compiled-in maximum (1.3 here)
     // before inspecting VkPhysicalDeviceProperties::apiVersion, so a newer
@@ -131,18 +136,28 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
     }
-    VkInstance_T* inst = new_obj<VkInstance_T>();
+    VkInstance_T* inst = new_obj_alloc<VkInstance_T>(pAllocator);
+    if (!inst) return VK_ERROR_OUT_OF_HOST_MEMORY;
     inst->h.type = ObjType::Instance;
     inst->api_version = negotiated;
     inst->enabled_extensions = std::move(instance_extensions);
     inst->device_group_creation_enabled = device_group_creation;
-    physical_device()->instance_api_version = negotiated;
-    physical_device()->instance_extensions = inst->enabled_extensions;
-    physical_device()->external_memory_capabilities =
+    VkPhysicalDevice_T* base_pd = physical_device();
+    VkPhysicalDevice_T* pd =
+        new_obj_alloc<VkPhysicalDevice_T>(pAllocator, *base_pd);
+    if (!pd) {
+        free_obj(inst);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+    pd->h.type = ObjType::PhysicalDevice;
+    pd->instance_api_version = negotiated;
+    pd->instance_extensions = inst->enabled_extensions;
+    pd->external_memory_capabilities =
         core_1_1 ||
         inst->enabled_extensions.count(
             "VK_KHR_external_memory_capabilities") != 0;
-    physical_device()->device_group_creation_enabled = device_group_creation;
+    pd->device_group_creation_enabled = device_group_creation;
+    inst->physical_device = pd;
     *pInstance = reinterpret_cast<VkInstance>(inst);
     trace_span.arg(aurora::trace::Args()
                        .u64("instance", reinterpret_cast<uintptr_t>(inst))
@@ -154,7 +169,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyInstance(VkInstance instance, const VkAllocationCallbacks* pAllocator) {
     (void)pAllocator;
     if (!valid_instance(instance)) return;
-    free_obj(reinterpret_cast<VkInstance_T*>(instance));
+    VkInstance_T* inst = reinterpret_cast<VkInstance_T*>(instance);
+    if (inst->physical_device) {
+        free_obj(inst->physical_device);
+        inst->physical_device = nullptr;
+    }
+    free_obj(inst);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -170,8 +190,9 @@ vkEnumeratePhysicalDevices(VkInstance instance, uint32_t* pPhysicalDeviceCount,
         *pPhysicalDeviceCount = 0;
         return VK_INCOMPLETE;
     }
-    pPhysicalDevices[0] =
-        reinterpret_cast<VkPhysicalDevice>(physical_device());
+    VkInstance_T* inst = reinterpret_cast<VkInstance_T*>(instance);
+    pPhysicalDevices[0] = reinterpret_cast<VkPhysicalDevice>(
+        inst->physical_device ? inst->physical_device : physical_device());
     *pPhysicalDeviceCount = 1;
     return VK_SUCCESS;
 }
@@ -205,8 +226,8 @@ vkEnumeratePhysicalDeviceGroups(VkInstance instance,
     std::memset(&out, 0, sizeof out);
     out.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GROUP_PROPERTIES;
     out.physicalDeviceCount = 1;
-    out.physicalDevices[0] =
-        reinterpret_cast<VkPhysicalDevice>(physical_device());
+    out.physicalDevices[0] = reinterpret_cast<VkPhysicalDevice>(
+        inst->physical_device ? inst->physical_device : physical_device());
     out.subsetAllocation = VK_FALSE;
     *pPhysicalDeviceGroupCount = 1;
     return VK_SUCCESS;
@@ -1236,7 +1257,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 // would violate the advertised minimum limits.
                 const VkPhysicalDeviceLimits& dl =
                     g_physical.props.limits;
-                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->maxUpdateAfterBindDescriptorsInAllPools = 500000;
                 p->shaderUniformBufferArrayNonUniformIndexingNative =
                     VK_FALSE;
                 p->shaderSampledImageArrayNonUniformIndexingNative =
@@ -1248,34 +1269,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_FALSE;
                 p->robustBufferAccessUpdateAfterBind = VK_TRUE;
                 p->quadDivergentImplicitLod = VK_FALSE;
-                p->maxPerStageDescriptorUpdateAfterBindSamplers =
-                    dl.maxPerStageDescriptorSamplers;
+                p->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
                 p->maxPerStageDescriptorUpdateAfterBindUniformBuffers =
                     dl.maxPerStageDescriptorUniformBuffers;
-                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
-                    dl.maxPerStageDescriptorStorageBuffers;
-                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
-                    dl.maxPerStageDescriptorSampledImages;
-                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
-                    dl.maxPerStageDescriptorStorageImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages = 500000;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages = 500000;
                 p->maxPerStageDescriptorUpdateAfterBindInputAttachments =
                     dl.maxPerStageDescriptorInputAttachments;
-                p->maxPerStageUpdateAfterBindResources =
-                    dl.maxPerStageResources;
-                p->maxDescriptorSetUpdateAfterBindSamplers =
-                    dl.maxDescriptorSetSamplers;
+                p->maxPerStageUpdateAfterBindResources = 500000;
+                p->maxDescriptorSetUpdateAfterBindSamplers = 500000;
                 p->maxDescriptorSetUpdateAfterBindUniformBuffers =
                     dl.maxDescriptorSetUniformBuffers;
                 p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
                     dl.maxDescriptorSetUniformBuffersDynamic;
-                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
-                    dl.maxDescriptorSetStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers = 500000;
                 p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
                     dl.maxDescriptorSetStorageBuffersDynamic;
-                p->maxDescriptorSetUpdateAfterBindSampledImages =
-                    dl.maxDescriptorSetSampledImages;
-                p->maxDescriptorSetUpdateAfterBindStorageImages =
-                    dl.maxDescriptorSetStorageImages;
+                p->maxDescriptorSetUpdateAfterBindSampledImages = 500000;
+                p->maxDescriptorSetUpdateAfterBindStorageImages = 500000;
                 p->maxDescriptorSetUpdateAfterBindInputAttachments =
                     dl.maxDescriptorSetInputAttachments;
                 p->maxTimelineSemaphoreValueDifference =
@@ -1409,7 +1421,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
                 const VkPhysicalDeviceLimits& dl =
                     g_physical.props.limits;
-                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->maxUpdateAfterBindDescriptorsInAllPools = 500000;
                 p->shaderUniformBufferArrayNonUniformIndexingNative =
                     VK_FALSE;
                 p->shaderSampledImageArrayNonUniformIndexingNative =
@@ -1421,34 +1433,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_FALSE;
                 p->robustBufferAccessUpdateAfterBind = VK_TRUE;
                 p->quadDivergentImplicitLod = VK_FALSE;
-                p->maxPerStageDescriptorUpdateAfterBindSamplers =
-                    dl.maxPerStageDescriptorSamplers;
+                p->maxPerStageDescriptorUpdateAfterBindSamplers = 500000;
                 p->maxPerStageDescriptorUpdateAfterBindUniformBuffers =
                     dl.maxPerStageDescriptorUniformBuffers;
-                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
-                    dl.maxPerStageDescriptorStorageBuffers;
-                p->maxPerStageDescriptorUpdateAfterBindSampledImages =
-                    dl.maxPerStageDescriptorSampledImages;
-                p->maxPerStageDescriptorUpdateAfterBindStorageImages =
-                    dl.maxPerStageDescriptorStorageImages;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers = 500000;
+                p->maxPerStageDescriptorUpdateAfterBindSampledImages = 500000;
+                p->maxPerStageDescriptorUpdateAfterBindStorageImages = 500000;
                 p->maxPerStageDescriptorUpdateAfterBindInputAttachments =
                     dl.maxPerStageDescriptorInputAttachments;
-                p->maxPerStageUpdateAfterBindResources =
-                    dl.maxPerStageResources;
-                p->maxDescriptorSetUpdateAfterBindSamplers =
-                    dl.maxDescriptorSetSamplers;
+                p->maxPerStageUpdateAfterBindResources = 500000;
+                p->maxDescriptorSetUpdateAfterBindSamplers = 500000;
                 p->maxDescriptorSetUpdateAfterBindUniformBuffers =
                     dl.maxDescriptorSetUniformBuffers;
                 p->maxDescriptorSetUpdateAfterBindUniformBuffersDynamic =
                     dl.maxDescriptorSetUniformBuffersDynamic;
-                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
-                    dl.maxDescriptorSetStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers = 500000;
                 p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic =
                     dl.maxDescriptorSetStorageBuffersDynamic;
-                p->maxDescriptorSetUpdateAfterBindSampledImages =
-                    dl.maxDescriptorSetSampledImages;
-                p->maxDescriptorSetUpdateAfterBindStorageImages =
-                    dl.maxDescriptorSetStorageImages;
+                p->maxDescriptorSetUpdateAfterBindSampledImages = 500000;
+                p->maxDescriptorSetUpdateAfterBindStorageImages = 500000;
                 p->maxDescriptorSetUpdateAfterBindInputAttachments =
                     dl.maxDescriptorSetInputAttachments;
                 break;
@@ -1820,7 +1823,10 @@ vkGetPhysicalDeviceImageFormatProperties2(
         has_external_info &&
         external_handle_type != static_cast<VkExternalMemoryHandleTypeFlagBits>(0);
     if (external_query) {
-        if (!g_physical.external_memory_capabilities) {
+        const VkPhysicalDevice_T* pd =
+            reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+        if (!pd || !is_obj(&pd->h, ObjType::PhysicalDevice) ||
+            !pd->external_memory_capabilities) {
             ICD_ERROR("vkGetPhysicalDeviceImageFormatProperties2: external "
                       "memory capabilities are not enabled for this instance");
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -1934,7 +1940,9 @@ vkGetPhysicalDeviceExternalBufferProperties(
                   "physical device");
         return;
     }
-    if (!g_physical.external_memory_capabilities) {
+    const VkPhysicalDevice_T* pd =
+        reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice);
+    if (!pd->external_memory_capabilities) {
         ICD_ERROR("vkGetPhysicalDeviceExternalBufferProperties: external "
                   "memory capabilities are not enabled for this instance");
         return;
@@ -2057,7 +2065,8 @@ vkGetPhysicalDeviceExternalFenceProperties(
         return;
     }
     zero_fence_props(pExternalFenceProperties);
-    if (!ext_instance_supports_fence_capabilities(physical_device())) {
+    if (!ext_instance_supports_fence_capabilities(
+            reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice))) {
         ICD_ERROR("vkGetPhysicalDeviceExternalFenceProperties: requires "
                   "Vulkan 1.1 or VK_KHR_external_fence_capabilities");
         return;
@@ -2113,7 +2122,8 @@ vkGetPhysicalDeviceExternalSemaphoreProperties(
         return;
     }
     zero_semaphore_props(pExternalSemaphoreProperties);
-    if (!ext_instance_supports_sem_capabilities(physical_device())) {
+    if (!ext_instance_supports_sem_capabilities(
+            reinterpret_cast<const VkPhysicalDevice_T*>(physicalDevice))) {
         ICD_ERROR("vkGetPhysicalDeviceExternalSemaphoreProperties: requires "
                   "Vulkan 1.1 or VK_KHR_external_semaphore_capabilities");
         return;

@@ -569,7 +569,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
     VkDevice device, const VkSamplerYcbcrConversionCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkSamplerYcbcrConversion* pYcbcrConversion) {
-    (void)pAllocator;
     if (pYcbcrConversion) *pYcbcrConversion = VK_NULL_HANDLE;
     if (!valid_device(device) || !pCreateInfo || !pYcbcrConversion)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -598,7 +597,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSamplerYcbcrConversion(
                   ycbcr_error.c_str());
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkSamplerYcbcrConversion_T* c = new_obj<VkSamplerYcbcrConversion_T>();
+    VkSamplerYcbcrConversion_T* c =
+        new_obj_alloc<VkSamplerYcbcrConversion_T>(pAllocator);
+    if (!c) return VK_ERROR_OUT_OF_HOST_MEMORY;
     c->h.type = ObjType::SamplerYcbcrConversion;
     c->device = dev;
     c->config = cfg;
@@ -639,7 +640,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
     VkDevice device, const VkDescriptorUpdateTemplateCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkDescriptorUpdateTemplate* pDescriptorUpdateTemplate) {
-    (void)pAllocator;
     if (pDescriptorUpdateTemplate) *pDescriptorUpdateTemplate = VK_NULL_HANDLE;
     if (!valid_device(device) || !pCreateInfo || !pDescriptorUpdateTemplate)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -756,7 +756,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorUpdateTemplate(
                 snapshot_descriptor_set_layout(sl));
     }
     VkDescriptorUpdateTemplate_T* tmpl =
-        new_obj<VkDescriptorUpdateTemplate_T>();
+        new_obj_alloc<VkDescriptorUpdateTemplate_T>(pAllocator);
+    if (!tmpl) return VK_ERROR_OUT_OF_HOST_MEMORY;
     tmpl->h.type = ObjType::DescriptorUpdateTemplate;
     tmpl->device = dev;
     tmpl->template_type = pCreateInfo->templateType;
@@ -1336,9 +1337,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearAttachments(
         c.has_stencil = commandBuffer->active_has_stencil;
         c.has_render_area = commandBuffer->active_render_area_valid;
         c.render_area = commandBuffer->active_render_area;
-    } else {
+    } else if (commandBuffer->active_render_pass) {
         c.fb_views = commandBuffer->active_fb_views;
         c.has_fb_views = commandBuffer->active_fb_views_valid;
+    } else if (fb) {
+        c.fb_views = framebuffer_view_set(fb);
+        c.has_fb_views = true;
     }
     if (!validate_protected_record(commandBuffer, c,
                                    "vkCmdClearAttachments"))
@@ -1718,7 +1722,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
     VkDevice device, const VkPrivateDataSlotCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator,
     VkPrivateDataSlot* pPrivateDataSlot) {
-    (void)pAllocator;
     if (pPrivateDataSlot) *pPrivateDataSlot = VK_NULL_HANDLE;
     if (!valid_device(device) || !pCreateInfo || !pPrivateDataSlot)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1742,7 +1745,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreatePrivateDataSlot(
                   kMaxPrivateDataSlots);
         return VK_ERROR_OUT_OF_HOST_MEMORY;
     }
-    VkPrivateDataSlot_T* s = new_obj<VkPrivateDataSlot_T>();
+    VkPrivateDataSlot_T* s =
+        new_obj_alloc<VkPrivateDataSlot_T>(pAllocator);
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->h.type = ObjType::PrivateDataSlot;
     s->device = d;
     {

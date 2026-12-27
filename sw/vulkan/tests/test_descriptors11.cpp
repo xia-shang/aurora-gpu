@@ -579,20 +579,27 @@ bool test_queries_and_features() {
                dip.robustBufferAccessUpdateAfterBind ==
                    v12p.robustBufferAccessUpdateAfterBind,
            "promoted and standalone descriptor-indexing properties agree");
-    EXPECT(dip.maxPerStageDescriptorUpdateAfterBindSamplers == 16 &&
-               dip.maxPerStageDescriptorUpdateAfterBindUniformBuffers == 16 &&
-               dip.maxPerStageDescriptorUpdateAfterBindStorageBuffers == 16 &&
-               dip.maxPerStageDescriptorUpdateAfterBindSampledImages == 16 &&
-               dip.maxPerStageDescriptorUpdateAfterBindStorageImages == 8 &&
-               dip.maxPerStageDescriptorUpdateAfterBindInputAttachments == 4 &&
-               dip.maxDescriptorSetUpdateAfterBindSamplers == 64 &&
-               dip.maxDescriptorSetUpdateAfterBindUniformBuffers == 64 &&
-               dip.maxDescriptorSetUpdateAfterBindStorageBuffers == 64 &&
-               dip.maxDescriptorSetUpdateAfterBindSampledImages == 64 &&
-               dip.maxDescriptorSetUpdateAfterBindStorageImages == 32 &&
-               dip.maxDescriptorSetUpdateAfterBindInputAttachments == 4 &&
+    EXPECT(dip.maxUpdateAfterBindDescriptorsInAllPools >= 500000 &&
+               dip.maxPerStageDescriptorUpdateAfterBindSamplers >= 500000 &&
+               dip.maxPerStageDescriptorUpdateAfterBindUniformBuffers >= 12 &&
+               dip.maxPerStageDescriptorUpdateAfterBindStorageBuffers >=
+                   500000 &&
+               dip.maxPerStageDescriptorUpdateAfterBindSampledImages >=
+                   500000 &&
+               dip.maxPerStageDescriptorUpdateAfterBindStorageImages >=
+                   500000 &&
+               dip.maxPerStageDescriptorUpdateAfterBindInputAttachments >= 4 &&
+               dip.maxPerStageUpdateAfterBindResources >= 500000 &&
+               dip.maxDescriptorSetUpdateAfterBindSamplers >= 500000 &&
+               dip.maxDescriptorSetUpdateAfterBindUniformBuffers >= 36 &&
+               dip.maxDescriptorSetUpdateAfterBindUniformBuffersDynamic >= 8 &&
+               dip.maxDescriptorSetUpdateAfterBindStorageBuffers >= 500000 &&
+               dip.maxDescriptorSetUpdateAfterBindStorageBuffersDynamic >= 4 &&
+               dip.maxDescriptorSetUpdateAfterBindSampledImages >= 500000 &&
+               dip.maxDescriptorSetUpdateAfterBindStorageImages >= 500000 &&
+               dip.maxDescriptorSetUpdateAfterBindInputAttachments >= 4 &&
                dip.robustBufferAccessUpdateAfterBind == VK_TRUE,
-           "descriptor-indexing update-after-bind limits are populated");
+           "descriptor-indexing update-after-bind limits meet spec minima");
     probe.destroy_instance();
 
     // Feature gating: descriptor indexing features require API 1.2+ or the

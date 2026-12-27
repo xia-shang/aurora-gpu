@@ -8,6 +8,7 @@
 
 static VkResult create_render_pass_impl(
     VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator,
     const std::vector<const VkSubpassDescriptionDepthStencilResolve*>&
         subpass_ds_resolves,
     const std::vector<uint32_t>& subpass_view_masks,
@@ -903,7 +904,8 @@ static VkResult create_render_pass_impl(
         }
     }
 
-    VkRenderPass_T* rp = new_obj<VkRenderPass_T>();
+    VkRenderPass_T* rp = new_obj_alloc<VkRenderPass_T>(pAllocator);
+    if (!rp) return VK_ERROR_OUT_OF_HOST_MEMORY;
     rp->h.type = ObjType::RenderPass;
     rp->device = dev;
     rp->attachments = std::move(attachments);
@@ -926,7 +928,6 @@ static VkResult create_render_pass_impl(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
-    (void)pAllocator;
     if (!pCreateInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO) {
@@ -1110,15 +1111,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     // (the synchronous backend trivially satisfies one-view ordering).  When
     // a multiview create-info is present with all-zero masks, 02514 rejects it
     // through any_view_mask == false and view_local_without_multiview == false.
-    return create_render_pass_impl(device, pCreateInfo, no_ds_resolve,
-                                   view_masks, view_offsets, mv == nullptr,
-                                   pRenderPass, ia_aspects);
+    return create_render_pass_impl(device, pCreateInfo, pAllocator,
+                                   no_ds_resolve, view_masks, view_offsets,
+                                   mv == nullptr, pRenderPass, ia_aspects);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     VkDevice device, const VkRenderPassCreateInfo2* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pRenderPass)
         return VK_ERROR_INITIALIZATION_FAILED;
     const bool separate_ds =
@@ -1503,8 +1503,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass2(
     rpi.pDependencies = deps.empty() ? nullptr : deps.data();
     // VUID-VkRenderPassCreateInfo2-viewMask-03059: all-zero view masks may
     // not carry VK_DEPENDENCY_VIEW_LOCAL_BIT on render pass 2.
-    return create_render_pass_impl(device, &rpi, ds_resolves, view_masks,
-                                   view_offsets, false, pRenderPass,
+    return create_render_pass_impl(device, &rpi, pAllocator, ds_resolves,
+                                   view_masks, view_offsets, false, pRenderPass,
                                    rp2_ia_aspects);
 }
 
@@ -1724,10 +1724,10 @@ static VkResult validate_imageless_attachment_infos(
 // framebuffer at vkCmdBeginRenderPass(2).  All validation happens before the
 // caller mutates command-buffer state.
 VkResult resolve_imageless_framebuffer_views(
-    VkFramebuffer_T* fb, const std::vector<VkImageView_T*>& raw_views,
-    FramebufferViewSet* out, const char* what) {
+    VkFramebuffer_T* fb, const VkRenderPass_T* rp,
+    const std::vector<VkImageView_T*>& raw_views, FramebufferViewSet* out,
+    const char* what) {
     *out = FramebufferViewSet{};
-    VkRenderPass_T* rp = fb->render_pass;
     const std::vector<ExpectedAttachmentInfo> expected =
         expected_render_pass_attachments(rp);
     if (raw_views.size() != expected.size() ||
@@ -1911,7 +1911,6 @@ VkResult resolve_imageless_framebuffer_views(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pFramebuffer)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO) {
@@ -2058,10 +2057,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
             rp, pCreateInfo->width, pCreateInfo->height, pCreateInfo->layers,
             infos, "vkCreateFramebuffer");
         if (vr != VK_SUCCESS) return vr;
-        VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
+        VkFramebuffer_T* fb = new_obj_alloc<VkFramebuffer_T>(pAllocator);
+        if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
         fb->h.type = ObjType::Framebuffer;
         fb->device = dev;
         fb->render_pass = rp;
+        fb->render_pass_compat = snapshot_render_pass_compat(rp);
         fb->imageless = true;
         fb->attachment_infos = std::move(infos);
         fb->width = pCreateInfo->width;
@@ -2199,10 +2200,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
             }
         }
     }
-    VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
+    VkFramebuffer_T* fb = new_obj_alloc<VkFramebuffer_T>(pAllocator);
+    if (!fb) return VK_ERROR_OUT_OF_HOST_MEMORY;
     fb->h.type = ObjType::Framebuffer;
     fb->device = dev;
     fb->render_pass = rp;
+    fb->render_pass_compat = snapshot_render_pass_compat(rp);
     fb->attachments = views;
     fb->all_views = views;
     FramebufferViewSet legacy;
@@ -2232,7 +2235,6 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                 const VkAllocationCallbacks* pAllocator, VkSampler* pSampler) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pSampler)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO) {
@@ -2453,7 +2455,8 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                   static_cast<double>(pCreateInfo->mipLodBias));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkSampler_T* s = new_obj<VkSampler_T>();
+    VkSampler_T* s = new_obj_alloc<VkSampler_T>(pAllocator);
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->h.type = ObjType::Sampler;
     s->device = reinterpret_cast<VkDevice_T*>(device);
     s->filter = mag;
@@ -2487,7 +2490,6 @@ vkDestroySampler(VkDevice device, VkSampler sampler,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
     VkDevice device, const VkBufferViewCreateInfo* pCreateInfo,
     const VkAllocationCallbacks* pAllocator, VkBufferView* pView) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pView)
         return VK_ERROR_INITIALIZATION_FAILED;
     *pView = VK_NULL_HANDLE;
@@ -2566,7 +2568,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
                   static_cast<unsigned long long>(range));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkBufferView_T* v = new_obj<VkBufferView_T>();
+    VkBufferView_T* v = new_obj_alloc<VkBufferView_T>(pAllocator);
+    if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
     v->h.type = ObjType::BufferView;
     v->device = reinterpret_cast<VkDevice_T*>(device);
     v->buffer = b;

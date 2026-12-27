@@ -780,8 +780,9 @@ bool apply_descriptor_write(
 void add_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout);
 void release_descriptor_set_layout_ref(VkDescriptorSetLayout_T* layout);
 VkResult resolve_imageless_framebuffer_views(
-    VkFramebuffer_T* fb, const std::vector<VkImageView_T*>& raw_views,
-    FramebufferViewSet* out, const char* what);
+    VkFramebuffer_T* fb, const VkRenderPass_T* rp,
+    const std::vector<VkImageView_T*>& raw_views, FramebufferViewSet* out,
+    const char* what);
 
 namespace aurora_icd {
 
@@ -2166,6 +2167,8 @@ bool reject_sync_secondary_command(VkCommandBuffer cb, const char* what);
 bool reject_inline_in_secondary_contents(const VkCommandBuffer_T* cb,
                                           const char* what);
 
+bool render_passes_compatible(const RenderPassCompatData& a,
+                              const RenderPassCompatData& b);
 bool render_passes_compatible(const VkRenderPass_T* a,
                               const VkRenderPass_T* b);
 

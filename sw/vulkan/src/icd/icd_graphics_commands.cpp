@@ -25,7 +25,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         ICD_ERROR("vkCmdBeginRenderPass: invalid render pass or framebuffer");
         return;
     }
-    if (!render_passes_compatible(fb->render_pass, rp)) {
+    if (fb->render_pass_compat.attachments.empty() &&
+        !fb->render_pass_compat.subpasses.empty()) {
+        fb->render_pass_compat = snapshot_render_pass_compat(fb->render_pass);
+    }
+    if (fb->render_pass_compat.subpasses.empty() ||
+        !render_passes_compatible(fb->render_pass_compat,
+                                  snapshot_render_pass_compat(rp))) {
         ICD_ERROR("vkCmdBeginRenderPass: the framebuffer render pass is not "
                   "compatible with this render pass");
         return;
@@ -121,7 +127,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
             views.push_back(reinterpret_cast<VkImageView_T*>(
                 begin_attachments->pAttachments[i]));
         VkResult vrv = resolve_imageless_framebuffer_views(
-            fb, views, &resolved_views, "vkCmdBeginRenderPass");
+            fb, rp, views, &resolved_views, "vkCmdBeginRenderPass");
         if (vrv != VK_SUCCESS) return;
     } else {
         if (begin_attachments && begin_attachments->attachmentCount != 0) {
@@ -760,7 +766,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                     sc.kind != Cmd::Kind::ClearAttachments) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
                               "%u contains a command outside the bounded "
-                              "draw/query/conditional subset", i);
+                              "draw/clear/query/conditional subset", i);
                     return;
                 }
                 if (sc.render_pass != cb->active_render_pass ||
@@ -768,8 +774,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdExecuteCommands(
                      sc.framebuffer != cb->active_framebuffer) ||
                     sc.subpass != cb->active_subpass) {
                     ICD_ERROR("vkCmdExecuteCommands: secondary command buffer "
-                              "%u has a draw recorded for another render-pass "
-                              "subpass/framebuffer", i);
+                              "%u has a command recorded for another "
+                              "render-pass subpass/framebuffer", i);
                     return;
                 }
             }

@@ -716,7 +716,8 @@ bool test_api_contract() {
 
 VkResult create_probe_device(const VkDeviceGroupDeviceCreateInfo* group,
                              const char* const* exts, uint32_t ext_count,
-                             VkDevice* out, bool with_features = false) {
+                             VkDevice* out, bool with_features = false,
+                             VkPhysicalDevice phys = VK_NULL_HANDLE) {
     *out = VK_NULL_HANDLE;
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{};
@@ -734,7 +735,7 @@ VkResult create_probe_device(const VkDeviceGroupDeviceCreateInfo* group,
     dci.ppEnabledExtensionNames = ext_count ? exts : nullptr;
     if (with_features) dci.pEnabledFeatures = &f;
     dci.pNext = group;
-    return vkCreateDevice(g_phys, &dci, nullptr, out);
+    return vkCreateDevice(phys ? phys : g_phys, &dci, nullptr, out);
 }
 
 bool test_device_group_contract(Ctx& c) {
@@ -2352,6 +2353,13 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
     ici.pApplicationInfo = &app;
     VkInstance inst = VK_NULL_HANDLE;
     VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
+    VkPhysicalDevice phys10 = VK_NULL_HANDLE;
+    {
+        uint32_t count = 1;
+        VK_CHECK(vkEnumeratePhysicalDevices(inst, &count, &phys10));
+        EXPECT(count == 1 && phys10 != VK_NULL_HANDLE,
+               "1.0 instance enumerates its physical device");
+    }
 
     const char* ext_name = "VK_KHR_maintenance1";
     {
@@ -2367,7 +2375,8 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
                       "extension");
     }
     VkDevice d_plain = VK_NULL_HANDLE;
-    EXPECT_RESULT(create_probe_device(nullptr, nullptr, 0, &d_plain),
+    EXPECT_RESULT(create_probe_device(nullptr, nullptr, 0, &d_plain, false,
+                                      phys10),
                   VK_SUCCESS, "1.0 plain device created");
     // Promoted 1.1 maintenance structures are unavailable on a Vulkan 1.0
     // device that does not enable their extension.
@@ -2477,19 +2486,20 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
     // Group device create info is unavailable without 1.1 or the instance
     // extension.
     {
-        VkPhysicalDevice list[1] = {g_phys};
+        VkPhysicalDevice list[1] = {phys10};
         VkDeviceGroupDeviceCreateInfo g{};
         g.sType = VK_STRUCTURE_TYPE_DEVICE_GROUP_DEVICE_CREATE_INFO;
         g.physicalDeviceCount = 1;
         g.pPhysicalDevices = list;
         VkDevice d_group = VK_NULL_HANDLE;
-        EXPECT_RESULT(create_probe_device(&g, nullptr, 0, &d_group),
+        EXPECT_RESULT(create_probe_device(&g, nullptr, 0, &d_group, false,
+                                          phys10),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "1.0 device group create rejected without extension");
         VkDevice d_dg_ext = VK_NULL_HANDLE;
         const char* dg_ext_name = "VK_KHR_device_group";
         EXPECT_RESULT(create_probe_device(nullptr, &dg_ext_name, 1,
-                                          &d_dg_ext),
+                                          &d_dg_ext, false, phys10),
                       VK_ERROR_EXTENSION_NOT_PRESENT,
                       "1.0 VK_KHR_device_group requires "
                       "VK_KHR_device_group_creation on the instance");
@@ -2497,7 +2507,8 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
                "rejected device group extension leaves no device");
     }
     VkDevice d_ext = VK_NULL_HANDLE;
-    EXPECT_RESULT(create_probe_device(nullptr, &ext_name, 1, &d_ext),
+    EXPECT_RESULT(create_probe_device(nullptr, &ext_name, 1, &d_ext, false,
+                                      phys10),
                   VK_SUCCESS, "1.0 device with maintenance1 created");
 
     auto probe_negative = [&](VkDevice dev) {
@@ -2538,6 +2549,10 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
                       VK_SUCCESS,
                       "1.0 instance with device_group_creation created");
         if (group_inst) {
+            VkPhysicalDevice gphys = VK_NULL_HANDLE;
+            uint32_t pd_count = 1;
+            VK_CHECK(vkEnumeratePhysicalDevices(group_inst, &pd_count,
+                                                &gphys));
             uint32_t groups = 0;
             EXPECT_RESULT(vkEnumeratePhysicalDeviceGroups(
                               group_inst, &groups, nullptr),
@@ -2555,7 +2570,7 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
             const char* dev_dg_ext = "VK_KHR_device_group";
             VkDevice d_group = VK_NULL_HANDLE;
             EXPECT_RESULT(create_probe_device(nullptr, &dev_dg_ext, 1,
-                                              &d_group),
+                                              &d_group, false, gphys),
                           VK_SUCCESS,
                           "1.0 device enables VK_KHR_device_group with "
                           "VK_KHR_device_group_creation present");
@@ -2568,6 +2583,439 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
     if (d_ext) vkDestroyDevice(d_ext, nullptr);
     vkDestroyInstance(inst, nullptr);
     std::printf("core11 maintenance1 legacy gating PASS\n");
+    return true;
+}
+
+
+// ---------------------------------------------------------------------------
+// Vulkan 1.1 API validation edge cases: per-instance physical-device state,
+// invalid-version instance creation, allocation callbacks, descriptor-indexing
+// limit minima, pipeline/render-pass lifetime and ignored fixed-function
+// pointers under static rasterizer discard.
+// ---------------------------------------------------------------------------
+
+struct TrackingAllocator {
+    int alloc_calls = 0;
+    int free_calls = 0;
+    int live = 0;
+    int fail_at = -1;  // >= 0: allocation attempt index that returns NULL
+
+    VkAllocationCallbacks callbacks() {
+        VkAllocationCallbacks cb{};
+        cb.pUserData = this;
+        cb.pfnAllocation = [](void* ud, size_t size, size_t alignment,
+                              VkSystemAllocationScope) -> void* {
+            auto* self = static_cast<TrackingAllocator*>(ud);
+            const int n = self->alloc_calls++;
+            if (self->fail_at >= 0 && n >= self->fail_at) return nullptr;
+            void* p = nullptr;
+            if (posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*)
+                                                              : alignment,
+                               size ? size : 1) != 0)
+                return nullptr;
+            ++self->live;
+            return p;
+        };
+        cb.pfnReallocation = [](void* ud, void* original, size_t size,
+                                size_t alignment,
+                                VkSystemAllocationScope) -> void* {
+            auto* self = static_cast<TrackingAllocator*>(ud);
+            free(original);
+            --self->live;
+            void* p = nullptr;
+            if (posix_memalign(&p, alignment < sizeof(void*) ? sizeof(void*)
+                                                              : alignment,
+                               size ? size : 1) != 0)
+                return nullptr;
+            ++self->live;
+            return p;
+        };
+        cb.pfnFree = [](void* ud, void* mem) {
+            if (!mem) return;
+            auto* self = static_cast<TrackingAllocator*>(ud);
+            ++self->free_calls;
+            --self->live;
+            free(mem);
+        };
+        return cb;
+    }
+};
+
+VkInstance make_instance_with_version(uint32_t api_version,
+                                      VkResult* out_result = nullptr) {
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.pApplicationName = "aurora-core11-test";
+    app.apiVersion = api_version;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    VkResult r = vkCreateInstance(&ici, nullptr, &inst);
+    if (out_result) *out_result = r;
+    return inst;
+}
+
+bool test_instance_scoping_and_limits() {
+    // Vulkan 1.1+ must not return VK_ERROR_INCOMPATIBLE_DRIVER for an
+    // unsupported/malformed requested apiVersion.
+    {
+        VkResult r = VK_ERROR_UNKNOWN;
+        VkInstance bogus = make_instance_with_version(
+            VK_MAKE_VERSION(127, 4, 0), &r);
+        EXPECT(r == VK_SUCCESS && bogus != VK_NULL_HANDLE,
+               "invalid/unsupported apiVersion accepted on Vulkan 1.1+");
+        if (bogus) vkDestroyInstance(bogus, nullptr);
+    }
+
+    // Two live instances with different API versions must each expose
+    // instance-scoped features through their own physical-device handle.
+    VkInstance inst11 = make_instance_with_version(VK_API_VERSION_1_1);
+    VkInstance inst10 = make_instance_with_version(VK_API_VERSION_1_0);
+    EXPECT(inst11 != VK_NULL_HANDLE && inst10 != VK_NULL_HANDLE,
+           "1.1 and 1.0 instances created");
+    if (inst11 && inst10) {
+        VkPhysicalDevice pd11 = VK_NULL_HANDLE;
+        VkPhysicalDevice pd10 = VK_NULL_HANDLE;
+        uint32_t n = 1;
+        EXPECT(vkEnumeratePhysicalDevices(inst11, &n, &pd11) == VK_SUCCESS &&
+                   pd11 != VK_NULL_HANDLE,
+               "enumerate physical device for 1.1 instance");
+        n = 1;
+        EXPECT(vkEnumeratePhysicalDevices(inst10, &n, &pd10) == VK_SUCCESS &&
+                   pd10 != VK_NULL_HANDLE,
+               "enumerate physical device for 1.0 instance");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkPhysicalDeviceProtectedMemoryFeatures pm{};
+        pm.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROTECTED_MEMORY_FEATURES;
+        pm.protectedMemory = VK_TRUE;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.pNext = &pm;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VkDevice dev11 = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(pd11, &dci, nullptr, &dev11), VK_SUCCESS,
+                      "1.1 physical device exposes protectedMemory");
+        if (dev11) vkDestroyDevice(dev11, nullptr);
+        VkDevice dev10 = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateDevice(pd10, &dci, nullptr, &dev10),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "1.0 physical device rejects protectedMemory");
+        if (dev10) vkDestroyDevice(dev10, nullptr);
+    }
+    if (inst11) vkDestroyInstance(inst11, nullptr);
+    if (inst10) vkDestroyInstance(inst10, nullptr);
+
+    // Descriptor-indexing properties must satisfy the Vulkan 1.2 spec
+    // minimums and agree between the promoted and standalone queries.
+    {
+        VkPhysicalDeviceDescriptorIndexingProperties di{};
+        di.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+        VkPhysicalDeviceVulkan12Properties v12{};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        v12.pNext = &di;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &v12;
+        vkGetPhysicalDeviceProperties2(g_phys, &p2);
+        EXPECT(di.maxUpdateAfterBindDescriptorsInAllPools >= 500000 &&
+                   di.maxPerStageDescriptorUpdateAfterBindStorageBuffers >=
+                       500000 &&
+                   di.maxPerStageDescriptorUpdateAfterBindSampledImages >=
+                       500000 &&
+                   di.maxPerStageUpdateAfterBindResources >= 500000 &&
+                   di.maxDescriptorSetUpdateAfterBindSamplers >= 500000 &&
+                   di.maxDescriptorSetUpdateAfterBindStorageBuffers >=
+                       500000 &&
+                   di.maxDescriptorSetUpdateAfterBindSampledImages >= 500000 &&
+                   di.maxDescriptorSetUpdateAfterBindStorageImages >=
+                       500000,
+               "descriptor indexing update-after-bind minima satisfied");
+        EXPECT(v12.maxUpdateAfterBindDescriptorsInAllPools ==
+                   di.maxUpdateAfterBindDescriptorsInAllPools &&
+                   v12.maxPerStageDescriptorUpdateAfterBindStorageBuffers ==
+                       di.maxPerStageDescriptorUpdateAfterBindStorageBuffers &&
+                   v12.maxDescriptorSetUpdateAfterBindSampledImages ==
+                       di.maxDescriptorSetUpdateAfterBindSampledImages,
+               "Vulkan12 properties mirror descriptor indexing properties");
+    }
+    return true;
+}
+
+bool test_allocation_callbacks(VkDevice device) {
+    TrackingAllocator ta;
+    VkAllocationCallbacks cb = ta.callbacks();
+
+    // Out-of-host-memory must reject create and leave no callback allocation
+    // live (buffer and pipeline-layout objects).
+    VkBufferCreateInfo bci{};
+    bci.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci.size = 64;
+    bci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ta.fail_at = 0;
+    VkBuffer buf = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateBuffer(device, &bci, &cb, &buf),
+                  VK_ERROR_OUT_OF_HOST_MEMORY,
+                  "buffer create returns OOM on callback failure");
+    EXPECT(buf == VK_NULL_HANDLE && ta.live == 0,
+           "failed buffer create leaks no callback allocation");
+    ta.fail_at = ta.alloc_calls + 1;
+    VK_CHECK(vkCreateBuffer(device, &bci, &cb, &buf));
+    EXPECT(ta.live == 1 && ta.alloc_calls == 2,
+           "buffer create routes object allocation through callbacks");
+    vkDestroyBuffer(device, buf, &cb);
+    EXPECT(ta.live == 0 && ta.free_calls == 1,
+           "buffer destroy releases callback allocation");
+
+    TrackingAllocator tl;
+    VkAllocationCallbacks lcb = tl.callbacks();
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    tl.fail_at = 0;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreatePipelineLayout(device, &pli, &lcb, &pl),
+                  VK_ERROR_OUT_OF_HOST_MEMORY,
+                  "pipeline layout create returns OOM on callback failure");
+    EXPECT(pl == VK_NULL_HANDLE && tl.live == 0,
+           "failed pipeline layout leaks nothing");
+
+    // Pipeline layout and descriptor set layout both use callbacks; the
+    // layout's internal keep-alive reference must be released and the
+    // pipeline layout storage freed immediately on destroy.
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 1;
+    sli.pBindings = &binding;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    tl.fail_at = -1;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &sli, &lcb, &dsl));
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VK_CHECK(vkCreatePipelineLayout(device, &pli, &lcb, &pl));
+    EXPECT(tl.live == 2, "descriptor layout and pipeline layout allocated");
+    vkDestroyPipelineLayout(device, pl, &lcb);
+    EXPECT(tl.live == 1,
+           "pipeline layout freed immediately while descriptor layout live");
+    vkDestroyDescriptorSetLayout(device, dsl, &lcb);
+    EXPECT(tl.live == 0 && tl.free_calls == 2,
+           "all callback allocations released after layout destroys");
+
+    // Descriptor sets inherit the descriptor pool's allocation callbacks.
+    TrackingAllocator tp;
+    VkAllocationCallbacks pcb = tp.callbacks();
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(device, &dpi, &pcb, &pool));
+    VkDescriptorSetLayout dsl2 = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &sli, nullptr, &dsl2));
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &dsl2;
+    tp.fail_at = tp.alloc_calls;  // next allocation (descriptor set) fails
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkAllocateDescriptorSets(device, &dsai, &ds),
+                  VK_ERROR_OUT_OF_HOST_MEMORY,
+                  "descriptor set allocation returns OOM on pool callbacks");
+    EXPECT(ds == VK_NULL_HANDLE && tp.live == 1,
+           "failed descriptor set allocation balances callback state");
+    tp.fail_at = -1;
+    VK_CHECK(vkAllocateDescriptorSets(device, &dsai, &ds));
+    EXPECT(ds != VK_NULL_HANDLE && tp.live == 2,
+           "descriptor set allocated through pool callbacks");
+    vkDestroyDescriptorPool(device, pool, &pcb);
+    vkDestroyDescriptorSetLayout(device, dsl2, nullptr);
+    EXPECT(tp.live == 0, "descriptor pool destroy frees pool and set storage");
+    return true;
+}
+
+bool test_secondary_clear_attachments(Ctx& c) {
+    Target t = c.make_target();
+    const uint8_t colors[2][4] = {
+        {2, 47, 131, 211}, {17, 59, 163, 251}};
+    VkCommandBuffer secondaries[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkCommandBufferAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    ai.commandPool = c.pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_SECONDARY;
+    ai.commandBufferCount = 2;
+    VK_CHECK(vkAllocateCommandBuffers(c.device, &ai, secondaries));
+    for (int run = 0; run < 2; ++run) {
+        VkCommandBufferInheritanceInfo ih{};
+        ih.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_INHERITANCE_INFO;
+        ih.renderPass = t.rp;
+        ih.subpass = 0;
+        ih.framebuffer = run == 0 ? t.fb : VK_NULL_HANDLE;
+        VkCommandBufferBeginInfo sbi{};
+        sbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        sbi.flags = VK_COMMAND_BUFFER_USAGE_RENDER_PASS_CONTINUE_BIT |
+                    VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        sbi.pInheritanceInfo = &ih;
+        VK_CHECK(vkBeginCommandBuffer(secondaries[run], &sbi));
+        VkClearAttachment att{};
+        att.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        att.colorAttachment = 0;
+        att.clearValue.color.float32[0] = colors[run][0] / 255.0f;
+        att.clearValue.color.float32[1] = colors[run][1] / 255.0f;
+        att.clearValue.color.float32[2] = colors[run][2] / 255.0f;
+        att.clearValue.color.float32[3] = colors[run][3] / 255.0f;
+        VkClearRect rect{};
+        rect.rect = {{0, 0}, {kW, kH}};
+        rect.layerCount = 1;
+        vkCmdClearAttachments(secondaries[run], 1, &att, 1, &rect);
+        VK_CHECK(vkEndCommandBuffer(secondaries[run]));
+
+        c.begin();
+        VkClearValue cv{};
+        cv.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        bi.renderPass = t.rp;
+        bi.framebuffer = t.fb;
+        bi.renderArea = {{0, 0}, {kW, kH}};
+        bi.clearValueCount = 1;
+        bi.pClearValues = &cv;
+        vkCmdBeginRenderPass(c.cb, &bi,
+                             VK_SUBPASS_CONTENTS_SECONDARY_COMMAND_BUFFERS);
+        vkCmdExecuteCommands(c.cb, 1, &secondaries[run]);
+        vkCmdEndRenderPass(c.cb);
+        c.readback(t);
+        std::vector<uint8_t> px = c.run_and_read(t);
+        const uint8_t* p = px.data() + (static_cast<size_t>(2) * kW + 3) * 4;
+        EXPECT(p[0] == colors[run][0] && p[1] == colors[run][1] &&
+                   p[2] == colors[run][2] && p[3] == colors[run][3],
+               run == 0 ? "secondary command buffer clear attachments "
+                          "with inherited framebuffer"
+                        : "secondary command buffer clear attachments "
+                          "without inherited framebuffer");
+    }
+    vkFreeCommandBuffers(c.device, c.pool, 2, secondaries);
+    c.destroy_target(t);
+    return true;
+}
+
+bool test_pipeline_lifetime_and_unused_pointers(Ctx& c, VkDevice device) {
+    // Render pass used to build a pipeline may be destroyed; a compatible
+    // render pass and the pipeline remain usable.
+    Target t = c.make_target();
+    VkRenderPass rp_compat = make_render_pass(device, true);
+    PipeSpec spec;
+    VkPipeline pipe = make_pipeline(device, c.layout, t.rp, spec);
+    vkDestroyRenderPass(device, t.rp, nullptr);
+    t.rp = VK_NULL_HANDLE;
+    std::vector<Vertex> tri = {V(0.0f, 0.0f, 1, 0, 0),
+                               V(0.0f, 0.5f, 1, 0, 0),
+                               V(0.5f, 0.0f, 1, 0, 0)};
+    Buffer vb = c.upload_buffer(VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                tri.data(), tri.size() * sizeof(Vertex));
+    c.begin();
+    VkClearValue cv{};
+    cv.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    bi.renderPass = rp_compat;
+    bi.framebuffer = t.fb;
+    bi.renderArea = {{0, 0}, {kW, kH}};
+    bi.clearValueCount = 1;
+    bi.pClearValues = &cv;
+    vkCmdBeginRenderPass(c.cb, &bi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(c.cb, 0, 1, &vb.buffer, &off);
+    vkCmdDraw(c.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(c.cb);
+    VK_CHECK(vkEndCommandBuffer(c.cb));
+    vkDestroyPipeline(device, pipe, nullptr);
+    vkDestroyRenderPass(device, rp_compat, nullptr);
+    c.destroy_buffer(vb);
+    c.destroy_target(t);
+
+    // Static rasterizer discard ignores viewport/multisample/depth-stencil/
+    // colour-blend state even when those pointers are invalid.
+    VkRenderPass zero_rp = VK_NULL_HANDLE;
+    {
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VK_CHECK(vkCreateRenderPass(device, &rpi, nullptr, &zero_rp));
+    }
+    VkShaderModule vs = make_module(device, "provoking.vert.spv");
+    VkPipelineShaderStageCreateInfo stage{};
+    stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stage.stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stage.module = vs;
+    stage.pName = "main";
+    void* invalid = reinterpret_cast<void*>(~uintptr_t(0));
+    VkVertexInputBindingDescription vbind{0, sizeof(Vertex),
+                                          VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattrs[2] = {
+        {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
+        {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 16}};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &vbind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = vattrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.rasterizerDiscardEnable = VK_TRUE;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 1;
+    gp.pStages = &stage;
+    gp.pVertexInputState = &vis;
+    gp.pInputAssemblyState = &ias;
+    gp.pViewportState =
+        reinterpret_cast<const VkPipelineViewportStateCreateInfo*>(invalid);
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState =
+        reinterpret_cast<const VkPipelineMultisampleStateCreateInfo*>(invalid);
+    gp.pDepthStencilState =
+        reinterpret_cast<const VkPipelineDepthStencilStateCreateInfo*>(invalid);
+    gp.pColorBlendState =
+        reinterpret_cast<const VkPipelineColorBlendStateCreateInfo*>(invalid);
+    gp.layout = c.layout;
+    gp.renderPass = zero_rp;
+    VkPipeline recycled = VK_NULL_HANDLE;
+    EXPECT_RESULT(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gp,
+                                            nullptr, &recycled),
+                  VK_SUCCESS,
+                  "static rasterizer discard ignores invalid fixed-function "
+                  "state pointers");
+    if (recycled) vkDestroyPipeline(device, recycled, nullptr);
+    vkDestroyShaderModule(device, vs, nullptr);
+    vkDestroyRenderPass(device, zero_rp, nullptr);
     return true;
 }
 
@@ -2646,6 +3094,10 @@ int main() {
     ok = test_descriptor_support_contract(c) && ok;
     ok = test_viewport_and_render(c) && ok;
     ok = test_maintenance2_contract(c) && ok;
+    ok = test_instance_scoping_and_limits() && ok;
+    ok = test_allocation_callbacks(device) && ok;
+    ok = test_pipeline_lifetime_and_unused_pointers(c, device) && ok;
+    ok = test_secondary_clear_attachments(c) && ok;
     c.destroy_objects();
     vkDestroyDevice(device, nullptr);
 

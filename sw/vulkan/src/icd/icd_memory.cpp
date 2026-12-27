@@ -10,7 +10,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
                  const VkAllocationCallbacks* pAllocator,
                  VkDeviceMemory* pMemory) {
-    (void)pAllocator;
     if (!valid_device(device) || !pAllocateInfo || !pMemory)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pAllocateInfo->sType != VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO) {
@@ -300,7 +299,12 @@ vkAllocateMemory(VkDevice device, const VkMemoryAllocateInfo* pAllocateInfo,
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
     }
-    VkDeviceMemory_T* m = new_obj<VkDeviceMemory_T>();
+    VkDeviceMemory_T* m = new_obj_alloc<VkDeviceMemory_T>(pAllocator);
+    if (!m) {
+        std::string release_err;
+        d->memory.release(base, &release_err);
+        return VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
     m->h.type = ObjType::DeviceMemory;
     m->device = d;
     m->base = base;
@@ -531,7 +535,6 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
         aurora::trace::Args()
             .u64("requestedSize", pCreateInfo ? pCreateInfo->size : 0)
             .u64("usage", pCreateInfo ? pCreateInfo->usage : 0));
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pBuffer)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO) {
@@ -618,7 +621,8 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                   static_cast<unsigned long long>(kMaxBufferSize));
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    VkBuffer_T* b = new_obj<VkBuffer_T>();
+    VkBuffer_T* b = new_obj_alloc<VkBuffer_T>(pAllocator);
+    if (!b) return VK_ERROR_OUT_OF_HOST_MEMORY;
     b->h.type = ObjType::Buffer;
     b->device = dev;
     b->size = pCreateInfo->size;
@@ -1484,7 +1488,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: only VK_SHARING_MODE_EXCLUSIVE is supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkImage_T* img = new_obj<VkImage_T>();
+    VkImage_T* img = new_obj_alloc<VkImage_T>(pAllocator);
+    if (!img) return VK_ERROR_OUT_OF_HOST_MEMORY;
     img->h.type = ObjType::Image;
     img->device = reinterpret_cast<VkDevice_T*>(device);
     img->info = *pCreateInfo;
@@ -1647,7 +1652,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   const VkAllocationCallbacks* pAllocator,
                   VkImageView* pView) {
-    (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pView)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO) {
@@ -2099,7 +2103,8 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   "valid on multi-planar image views");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkImageView_T* v = new_obj<VkImageView_T>();
+    VkImageView_T* v = new_obj_alloc<VkImageView_T>(pAllocator);
+    if (!v) return VK_ERROR_OUT_OF_HOST_MEMORY;
     v->h.type = ObjType::ImageView;
     v->device = view_dev;
     v->image = img;

@@ -794,6 +794,127 @@ bool test_update_after_bind_and_lifetime(Ctx& ctx, std::vector<uint32_t>* dump) 
     return true;
 }
 
+bool test_descriptor_write_spillover(Ctx& ctx) {
+    const std::vector<uint8_t> spv =
+        read_file(std::string(AURORA_SPV_DIR) + "/conformance_update.spv");
+    EXPECT(!spv.empty(), "conformance_update.spv present for spill test");
+    if (spv.empty()) return false;
+    VkDescriptorSetLayoutBinding b[2]{};
+    b[0].binding = 0;
+    b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[0].descriptorCount = 2;
+    b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    b[1].binding = 1;
+    b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    b[1].descriptorCount = 1;
+    b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = b;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &set_layout;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4};
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo dsai{};
+    dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    dsai.descriptorPool = pool;
+    dsai.descriptorSetCount = 1;
+    dsai.pSetLayouts = &set_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &dsai, &set));
+    Buffer in0{}, in1{}, out0{};
+    if (!make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &in0) ||
+        !make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &in1) ||
+        !make_buffer(ctx, 16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, &out0)) {
+        ++g_failures;
+        return false;
+    }
+    *static_cast<uint32_t*>(in0.mapped) = 500;
+    *static_cast<uint32_t*>(in1.mapped) = 600;
+    *static_cast<uint32_t*>(out0.mapped) = 0;
+    VkDescriptorBufferInfo base_info{in0.buffer, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet base_write{};
+    base_write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    base_write.dstSet = set;
+    base_write.dstBinding = 0;
+    base_write.dstArrayElement = 0;
+    base_write.descriptorCount = 1;
+    base_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    base_write.pBufferInfo = &base_info;
+    vkUpdateDescriptorSets(ctx.device, 1, &base_write, 0, nullptr);
+    // binding 0 has one element left (index 1); descriptor 2 spills to
+    // binding 1 element 0.
+    VkDescriptorBufferInfo spill_info[2] = {
+        {in1.buffer, 0, VK_WHOLE_SIZE}, {out0.buffer, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet spill_write = base_write;
+    spill_write.dstArrayElement = 1;
+    spill_write.descriptorCount = 2;
+    spill_write.pBufferInfo = spill_info;
+    vkUpdateDescriptorSets(ctx.device, 1, &spill_write, 0, nullptr);
+
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(spv.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateShaderModule(ctx.device, &smi, nullptr, &module));
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = layout;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1, &cpi,
+                                      nullptr, &pipeline));
+    vkResetCommandBuffer(ctx.cb, 0);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout,
+                            0, 1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    uint32_t out_val = 0;
+    std::memcpy(&out_val, out0.mapped, 4);
+    EXPECT(out_val == 501u, "descriptor write spills into subsequent binding");
+    if (out_val == 501u)
+        std::printf("conformance: descriptor write spill into subsequent "
+                    "binding\n");
+    destroy_buffer(ctx, &in0);
+    destroy_buffer(ctx, &in1);
+    destroy_buffer(ctx, &out0);
+    if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    if (module) vkDestroyShaderModule(ctx.device, module, nullptr);
+    if (layout) vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (set_layout)
+        vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    if (pool) vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    return true;
+}
+
 const VkFormatFeatureFlags kTransfer =
     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 const VkFormatFeatureFlags kSampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -2459,6 +2580,7 @@ int main() {
         ++g_failures;
     }
     if (!test_entry_points_and_opaque_addresses(ctx)) ++g_failures;
+    if (!test_descriptor_write_spillover(ctx)) ++g_failures;
     ctx.destroy();
     EXPECT(aurora_icd_live_objects() == 0, "ICD leaves no live objects");
     if (const char* path = std::getenv("AURORA_CONFORMANCE_DUMP")) {
