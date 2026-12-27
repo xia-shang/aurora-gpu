@@ -620,6 +620,8 @@ const char* const kOwners_311[] = {"VK_KHR_descriptor_update_template"};
 const bool kOwnerIsInstance_311[] = {false};
 const char* const kOwners_315[] = {"VK_KHR_timeline_semaphore"};
 const bool kOwnerIsInstance_315[] = {false};
+const char* const kOwners_316[] = {"VK_KHR_create_renderpass2"};
+const bool kOwnerIsInstance_316[] = {false};
 
 const CommandEntry kCommands[] = {
     {"vkAllocateCommandBuffers", 0x00400000u, nullptr, nullptr, 0},
@@ -636,6 +638,7 @@ const CommandEntry kCommands[] = {
     {"vkCmdBeginQuery", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBeginRenderPass", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBeginRenderPass2", 0x00402000u, nullptr, nullptr, 0},
+    {"vkCmdBeginRenderPass2KHR", 0u, kOwners_316, kOwnerIsInstance_316, 1},
     {"vkCmdBeginRendering", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdBindDescriptorSets", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdBindIndexBuffer", 0x00400000u, nullptr, nullptr, 0},
@@ -680,11 +683,13 @@ const CommandEntry kCommands[] = {
     {"vkCmdEndQuery", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdEndRenderPass", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdEndRenderPass2", 0x00402000u, nullptr, nullptr, 0},
+    {"vkCmdEndRenderPass2KHR", 0u, kOwners_316, kOwnerIsInstance_316, 1},
     {"vkCmdEndRendering", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdExecuteCommands", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdFillBuffer", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdNextSubpass", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdNextSubpass2", 0x00402000u, nullptr, nullptr, 0},
+    {"vkCmdNextSubpass2KHR", 0u, kOwners_316, kOwnerIsInstance_316, 1},
     {"vkCmdPipelineBarrier", 0x00400000u, nullptr, nullptr, 0},
     {"vkCmdPipelineBarrier2", 0x00403000u, nullptr, nullptr, 0},
     {"vkCmdPipelineBarrier2KHR", 0u, kOwners_65, kOwnerIsInstance_65, 1},
@@ -793,6 +798,7 @@ const CommandEntry kCommands[] = {
     {"vkCreateQueryPool", 0x00400000u, nullptr, nullptr, 0},
     {"vkCreateRenderPass", 0x00400000u, nullptr, nullptr, 0},
     {"vkCreateRenderPass2", 0x00402000u, nullptr, nullptr, 0},
+    {"vkCreateRenderPass2KHR", 0u, kOwners_316, kOwnerIsInstance_316, 1},
     {"vkCreateSampler", 0x00400000u, nullptr, nullptr, 0},
     {"vkCreateSamplerYcbcrConversion", 0x00401000u, nullptr, nullptr, 0},
     {"vkCreateSamplerYcbcrConversionKHR", 0u, kOwners_173, kOwnerIsInstance_173, 1},

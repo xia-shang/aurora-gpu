@@ -598,7 +598,9 @@ void test_default_api13() {
                      "vkTrimCommandPoolKHR", "vkDestroyPrivateDataSlotEXT",
                      "vkSetPrivateDataEXT", "vkGetPrivateDataEXT",
                      "vkGetDeviceImageMemoryRequirementsKHR",
-                     "vkGetDeviceImageSparseMemoryRequirementsKHR"})
+                     "vkGetDeviceImageSparseMemoryRequirementsKHR",
+                     "vkCreateRenderPass2KHR", "vkCmdBeginRenderPass2KHR",
+                     "vkCmdNextSubpass2KHR", "vkCmdEndRenderPass2KHR"})
                 EXPECT(vkGetDeviceProcAddr(all_dev, name) != nullptr, name);
             vkDestroyDevice(all_dev, nullptr);
         }

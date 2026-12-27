@@ -1460,11 +1460,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
         const VkImageUsageFlags cube_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if ((pCreateInfo->usage & ~cube_usage) != 0) {
             ICD_ERROR("vkCreateImage: cube-compatible images support only "
-                      "SAMPLED/TRANSFER_SRC/TRANSFER_DST usage (no colour/"
-                      "depth attachment or storage usage)");
+                      "SAMPLED/TRANSFER/colour/depth-stencil/input-attachment "
+                      "usage (no storage usage)");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }

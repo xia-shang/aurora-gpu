@@ -2268,10 +2268,9 @@ namespace spirv_detail {
                 "subset",
                 &out_scalar, &out_components, error))
             return false;
-        if (exec_model_ == ExecutionModelFragment &&
-            (dec->location > 3 || out_components != 4))
+        if (exec_model_ == ExecutionModelFragment && dec->location > 3)
             return fail(error, "fragment outputs support only locations 0..3 "
-                               "as vec4 colours");
+                               "(maxFragmentOutputAttachments=4)");
         const bool dual_index = dec->has_index && dec->index != 0;
         if (dec->has_index) {
             if (exec_model_ != ExecutionModelFragment || dec->index > 1)

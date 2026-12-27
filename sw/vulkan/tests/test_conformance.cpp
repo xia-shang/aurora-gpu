@@ -1649,6 +1649,13 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) == VK_SUCCESS &&
                ifp.maxArrayLayers == 60,
            "cube query maxArrayLayers=60");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_LINEAR,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                 VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp) == VK_SUCCESS &&
+               ifp.maxArrayLayers == 60,
+           "cube colour-attachment query accepted");
     {
         // A rejected query must leave the whole output structure zeroed, not
         // partially written by validation paths that fail after extent setup.
@@ -1656,7 +1663,7 @@ bool test_image_query_matrix(Ctx& ctx) {
         std::memset(&rejected, 0xcd, sizeof rejected);
         EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                      VK_IMAGE_TILING_LINEAR,
-                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                     VK_IMAGE_USAGE_STORAGE_BIT,
                      VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &rejected) !=
                        VK_SUCCESS &&
                    rejected.maxExtent.width == 0 &&
@@ -1666,7 +1673,7 @@ bool test_image_query_matrix(Ctx& ctx) {
                    rejected.maxArrayLayers == 0 &&
                    rejected.sampleCounts == 0 &&
                    rejected.maxResourceSize == 0,
-               "rejected cube colour-attachment query zeroes output");
+               "rejected cube storage query zeroes output");
     }
     EXPECT(query(VK_FORMAT_R8G8B8A8_UINT, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR, sampled, 0, &ifp) == VK_SUCCESS &&
@@ -1883,6 +1890,28 @@ bool test_create_negative_matrix(Ctx& ctx) {
     fail("non-square cube rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 4, 1, 1, 6, one,
          VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, sampled);
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 6;
+        ii.samples = one;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                   VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS,
+               "cube-compatible colour attachment image accepted");
+    }
     fail("mipLevels 0 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 0, 1, one, 0, sampled);
     fail("mipLevels over max rejected", VK_IMAGE_TYPE_2D,

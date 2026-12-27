@@ -494,10 +494,14 @@ static VkResult query_image_format_properties_impl(
     if (cube_flags) {
         const VkImageUsageFlags cube_usage =
             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         if (!array_capable || (usage & ~cube_usage) != 0) {
             ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: cube query "
-                     "for format %d / usage 0x%x is not sampled/transfer-only",
+                     "for format %d / usage 0x%x is outside the sampled/"
+                     "transfer/attachment subset",
                      static_cast<int>(format), static_cast<unsigned>(usage));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }

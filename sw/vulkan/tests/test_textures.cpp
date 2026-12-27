@@ -8820,8 +8820,9 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
             VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, &ifp);
-    EXPECT(cube_attach_query != VK_SUCCESS,
-           "cube format properties reject colour-attachment usage");
+    EXPECT(cube_attach_query == VK_SUCCESS &&
+               ifp.maxArrayLayers == 60,
+           "cube format properties accept colour-attachment usage");
 
     auto cube_pixel = [](uint32_t layer, uint32_t mip, uint32_t x, uint32_t y,
                          uint32_t c) -> uint8_t {
@@ -9529,11 +9530,30 @@ bool test_cube(Ctx& ctx, const char* out_path) {
             "cube flag with 4x MSAA", k2D, 6, VK_SAMPLE_COUNT_4_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT, base_usage,
             VK_FORMAT_R8G8B8A8_UNORM);
-        ok = ok && expect_image_fail(
-            "cube colour attachment usage", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
-            VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
-            VK_FORMAT_R8G8B8A8_UNORM);
+        {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = k2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {8, 8, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 6;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                       VK_IMAGE_USAGE_SAMPLED_BIT;
+            ii.flags = VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            EXPECT(r == VK_SUCCESS,
+                   "cube colour attachment image accepted");
+            if (r == VK_SUCCESS)
+                std::printf("ok   cube colour attachment image accepted\n");
+            ok = ok && r == VK_SUCCESS;
+        }
         ok = ok && expect_image_fail(
             "cube storage usage", k2D, 6, VK_SAMPLE_COUNT_1_BIT,
             VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT,
