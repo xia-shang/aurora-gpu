@@ -34,6 +34,7 @@ CASES = (
     "group_area_ignore_outer.bin",
     "dispatch_base.bin",
     "dispatch_base_offset.bin",
+    "dispatch_base_builtins.bin",
     "device_index.bin",
 )
 MARKERS = (
@@ -116,13 +117,18 @@ def main() -> int:
 
     total_bytes = 0
     total_diff = 0
+    expected_sizes = {name: 256 for name in CASES}
+    expected_sizes["dispatch_base_builtins.bin"] = 25600
     for name in CASES:
         ref_path = os.path.join(ref_dir, name)
         rtl_path = os.path.join(rtl_dir, name)
         ref = open(ref_path, "rb").read() if os.path.exists(ref_path) else b""
         rtl = open(rtl_path, "rb").read() if os.path.exists(rtl_path) else b""
-        if len(ref) != 256 or len(rtl) != len(ref):
-            failures.append(f"{name}: bad dump sizes {len(ref)}/{len(rtl)}")
+        want = expected_sizes[name]
+        if len(ref) != want or len(rtl) != len(ref):
+            failures.append(
+                f"{name}: bad dump sizes {len(ref)}/{len(rtl)} "
+                f"(expected {want})")
             continue
         diff = sum(1 for a, b in zip(ref, rtl) if a != b)
         total_bytes += len(ref)

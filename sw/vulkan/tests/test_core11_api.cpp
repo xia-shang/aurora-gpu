@@ -955,8 +955,10 @@ bool test_device_group_contract(Ctx& c) {
         dg.pNext = nullptr;
     }
     // Core Vulkan 1.1 VK_IMAGE_CREATE_ALIAS_BIT is accepted for aliased
-    // image bindings (the flat UMA address space aliases naturally), while
-    // split-instance bind regions remain rejected.
+    // image bindings (the flat UMA address space aliases naturally).
+    // VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT is accepted for the
+    // bounded 2D optimal, single-mip, single-layer subset and reflected by the
+    // format-property query; invalid shapes reject loudly.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -975,13 +977,52 @@ bool test_device_group_contract(Ctx& c) {
         EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
                       VK_SUCCESS, "ALIAS_BIT image accepted");
         if (img) vkDestroyImage(c.device, img, nullptr);
+
         ii.flags = VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+        VkImageFormatProperties ifp{};
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                g_phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_OPTIMAL,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ii.flags, &ifp),
+            VK_SUCCESS,
+            "SPLIT_INSTANCE_BIND_REGIONS format property query accepted");
+        EXPECT(ifp.maxMipLevels == 1 && ifp.maxArrayLayers == 1,
+               "split-region format query clamps mips/layers to 1");
+        EXPECT_RESULT(
+            vkGetPhysicalDeviceImageFormatProperties(
+                g_phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                VK_IMAGE_TILING_LINEAR,
+                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, ii.flags, &ifp),
+            VK_ERROR_FORMAT_NOT_SUPPORTED,
+            "split-region linear-tiling format query rejected");
+        img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
+                      VK_SUCCESS,
+                      "SPLIT_INSTANCE_BIND_REGIONS_BIT 2D optimal image "
+                      "accepted for the single-device group");
+        if (img) vkDestroyImage(c.device, img, nullptr);
+
+        // VUID-VkImageCreateInfo-flags-02259 rejects linear/mip/layer shapes.
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
         img = VK_NULL_HANDLE;
         EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
                       VK_ERROR_FEATURE_NOT_PRESENT,
-                      "SPLIT_INSTANCE_BIND_REGIONS_BIT image rejected");
+                      "split-region linear image rejected");
         EXPECT(img == VK_NULL_HANDLE,
                "rejected split-region image leaves null");
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.mipLevels = 2;
+        img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "split-region mipmapped image rejected");
+        ii.mipLevels = 1;
+        ii.arrayLayers = 2;
+        img = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &ii, nullptr, &img),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "split-region layered image rejected");
     }
     std::printf("core11 device group contract/negative PASS\n");
     return true;
@@ -1259,6 +1300,12 @@ bool test_submit_and_bind_contract(Ctx& c) {
                       "null bind buffer device indices rejected");
         bg.deviceIndexCount = 0;
         bg.pDeviceIndices = nullptr;
+        VkBuffer b4 = VK_NULL_HANDLE;
+        fresh_buffer(&b4);
+        bi.buffer = b4;
+        EXPECT_RESULT(vkBindBufferMemory2(c.device, 1, &bi), VK_SUCCESS,
+                      "bind buffer deviceIndexCount 0 defaults to device 0");
+        vkDestroyBuffer(c.device, b4, nullptr);
         VkMemoryAllocateFlagsInfo wrong_pnext{};
         wrong_pnext.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
         bi.pNext = &wrong_pnext;
@@ -1388,13 +1435,15 @@ bool test_submit_and_bind_contract(Ctx& c) {
         EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi2),
                       VK_ERROR_FEATURE_NOT_PRESENT,
                       "multi-device bind image index count rejected");
+
         VkRect2D region{{0, 0}, {4, 4}};
         ig.deviceIndexCount = 0;
         ig.splitInstanceBindRegionCount = 1;
         ig.pSplitInstanceBindRegions = &region;
         EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi2),
-                      VK_ERROR_FEATURE_NOT_PRESENT,
-                      "split instance bind regions rejected loudly");
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "split region on image without SPLIT_INSTANCE flag "
+                      "rejected");
         ig.splitInstanceBindRegionCount = 0;
         ig.pSplitInstanceBindRegions = nullptr;
         VkBindImageMemoryInfo dup[2] = {bi2, bi2};
@@ -1402,6 +1451,102 @@ bool test_submit_and_bind_contract(Ctx& c) {
                       VK_ERROR_INITIALIZATION_FAILED,
                       "duplicate image in bind image 2 rejected");
 
+        // Single-device-group split-instance bind region: N^2 == 1 region
+        // covering the whole image at offset 0.  Out-of-range counts, combined
+        // device indices, malformed/partial regions, and images without the
+        // SPLIT_INSTANCE flag reject loudly.
+        VkImageCreateInfo split_ii = ii;
+        split_ii.flags =
+            VK_IMAGE_CREATE_SPLIT_INSTANCE_BIND_REGIONS_BIT;
+        VkImage img_split = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(c.device, &split_ii, nullptr, &img_split));
+        VkMemoryAllocateInfo split_ai = ai;
+        VkDeviceMemory mem_split = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(c.device, &split_ai, nullptr, &mem_split));
+        VkBindImageMemoryInfo bi_split{};
+        bi_split.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+        bi_split.image = img_split;
+        bi_split.memory = mem_split;
+        bi_split.memoryOffset = 0;
+        bi_split.pNext = &ig;
+
+        ig.deviceIndexCount = 0;
+        ig.splitInstanceBindRegionCount = 1;
+        ig.pSplitInstanceBindRegions = nullptr;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "null split-region pointer rejected");
+
+        VkRect2D wrong_offset{{1, 0}, {4, 4}};
+        ig.pSplitInstanceBindRegions = &wrong_offset;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "non-zero split-region offset rejected");
+
+        VkRect2D wrong_extent{{0, 0}, {3, 4}};
+        ig.pSplitInstanceBindRegions = &wrong_extent;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "partial split-region extent rejected");
+
+        ig.pSplitInstanceBindRegions = &region;
+        ig.deviceIndexCount = 1;
+        ig.pDeviceIndices = &idx;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
+                      VK_ERROR_INITIALIZATION_FAILED,
+                      "deviceIndexCount and split region both set rejected");
+
+        VkRect2D regions[2] = {region, region};
+        ig.deviceIndexCount = 0;
+        ig.splitInstanceBindRegionCount = 2;
+        ig.pSplitInstanceBindRegions = regions;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "multi-device split region count rejected");
+
+        ig.splitInstanceBindRegionCount = 1;
+        ig.pSplitInstanceBindRegions = &region;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_split), VK_SUCCESS,
+                      "single split-instance bind region covering image "
+                      "accepted");
+
+        // Before distribution: VkBindImageMemorySwapchainInfoKHR and
+        // VkImageSwapchainCreateInfoKHR reject loudly without WSI.
+        VkImage img_unbound = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateImage(c.device, &ii, nullptr, &img_unbound));
+        VkBindImageMemorySwapchainInfoKHR sw_bind{};
+        sw_bind.sType =
+            VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_SWAPCHAIN_INFO_KHR;
+        sw_bind.swapchain = VK_NULL_HANDLE;
+        sw_bind.imageIndex = 0;
+        VkBindImageMemoryInfo bi_sw{};
+        bi_sw.sType = VK_STRUCTURE_TYPE_BIND_IMAGE_MEMORY_INFO;
+        bi_sw.pNext = &sw_bind;
+        bi_sw.image = img_unbound;
+        bi_sw.memory = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkBindImageMemory2(c.device, 1, &bi_sw),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "VkBindImageMemorySwapchainInfoKHR rejected loudly "
+                      "without WSI");
+        VkImageSwapchainCreateInfoKHR sw_create{};
+        sw_create.sType = VK_STRUCTURE_TYPE_IMAGE_SWAPCHAIN_CREATE_INFO_KHR;
+        sw_create.swapchain = VK_NULL_HANDLE;
+        VkImageCreateInfo sw_ii = ii;
+        sw_ii.pNext = &sw_create;
+        VkImage img_sw = VK_NULL_HANDLE;
+        EXPECT_RESULT(vkCreateImage(c.device, &sw_ii, nullptr, &img_sw),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "VkImageSwapchainCreateInfoKHR rejected loudly without "
+                      "WSI");
+        EXPECT(img_sw == VK_NULL_HANDLE,
+               "rejected swapchain image leaves null");
+
+        vkDestroyImage(c.device, img_unbound, nullptr);
+        vkDestroyImage(c.device, img_split, nullptr);
+        vkFreeMemory(c.device, mem_split, nullptr);
+        ig.splitInstanceBindRegionCount = 0;
+        ig.pSplitInstanceBindRegions = nullptr;
+        ig.deviceIndexCount = 0;
         vkDestroyImage(c.device, img3, nullptr);
         vkFreeMemory(c.device, m3, nullptr);
         vkDestroyImage(c.device, img2, nullptr);
@@ -1776,8 +1921,12 @@ bool test_viewport_and_render(Ctx& c) {
     // and RTL paths; non-zero base requires VK_PIPELINE_CREATE_DISPATCH_BASE.
     {
         const uint32_t words = 64;
+        const uint32_t builtin_words = 6400;
         Buffer out = c.make_buffer(words * sizeof(uint32_t),
                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Buffer out_builtins =
+            c.make_buffer(builtin_words * sizeof(uint32_t),
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         VkDescriptorSetLayoutBinding b{};
         b.binding = 0;
         b.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -1795,10 +1944,10 @@ bool test_viewport_and_render(Ctx& c) {
         pli.pSetLayouts = &dsl;
         VkPipelineLayout pl = VK_NULL_HANDLE;
         VK_CHECK(vkCreatePipelineLayout(c.device, &pli, nullptr, &pl));
-        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+        VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2};
         VkDescriptorPoolCreateInfo dpi{};
         dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        dpi.maxSets = 1;
+        dpi.maxSets = 2;
         dpi.poolSizeCount = 1;
         dpi.pPoolSizes = &ps;
         VkDescriptorPool dp = VK_NULL_HANDLE;
@@ -1819,6 +1968,14 @@ bool test_viewport_and_render(Ctx& c) {
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &dbi;
         vkUpdateDescriptorSets(c.device, 1, &w, 0, nullptr);
+        VkDescriptorSet set_builtins = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(c.device, &dsai, &set_builtins));
+        VkDescriptorBufferInfo dbi_builtins{out_builtins.buffer, 0,
+                                            VK_WHOLE_SIZE};
+        VkWriteDescriptorSet w_builtins = w;
+        w_builtins.dstSet = set_builtins;
+        w_builtins.pBufferInfo = &dbi_builtins;
+        vkUpdateDescriptorSets(c.device, 1, &w_builtins, 0, nullptr);
 
         auto make_compute_pipeline = [&](const char* shader,
                                          VkPipelineCreateFlags flags,
@@ -1861,6 +2018,12 @@ bool test_viewport_and_render(Ctx& c) {
                                             &cp_devidx),
                       VK_SUCCESS,
                       "gl_DeviceIndex compute pipeline created");
+        VkPipeline cp_builtins = VK_NULL_HANDLE;
+        EXPECT_RESULT(make_compute_pipeline(
+                          "core_dispatch_base_builtins.spv",
+                          VK_PIPELINE_CREATE_DISPATCH_BASE_BIT, &cp_builtins),
+                      VK_SUCCESS,
+                      "dispatch-base multi-builtin compute pipeline created");
 
         auto fill = [&](uint32_t v) {
             for (uint32_t i = 0; i < words; ++i)
@@ -1997,14 +2160,94 @@ bool test_viewport_and_render(Ctx& c) {
                    static_cast<const int32_t*>(out.mapped)[1] == 17,
                "gl_DeviceIndex is 0 for the single-device group");
 
+        // Full workgroup/local/subgroup builtin matrix under non-zero
+        // vkCmdDispatchBase: local 4x2x1, grid 2x2x1, base (1,2,1).
+        // gl_NumWorkGroups must stay the dispatch groupCount (not base+count),
+        // gl_WorkGroupID includes the base, gl_GlobalInvocationID includes
+        // base*localSize, and local/subgroup ids are unaffected by the base.
+        {
+            uint32_t sentinel32 = 0x5A5A5A5Au;
+            std::vector<uint32_t> init(builtin_words, sentinel32);
+            std::memcpy(out_builtins.mapped, init.data(),
+                        init.size() * sizeof(uint32_t));
+            const struct {
+                uint32_t x, y, z;
+            } base = {1, 2, 1}, grid = {2, 2, 1}, lsize = {4, 2, 1};
+            c.begin();
+            vkCmdBindPipeline(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE,
+                              cp_builtins);
+            vkCmdBindDescriptorSets(c.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl,
+                                    0, 1, &set_builtins, 0, nullptr);
+            vkCmdDispatchBase(c.cb, base.x, base.y, base.z, grid.x, grid.y,
+                              grid.z);
+            c.submit_and_wait();
+            const uint32_t* got =
+                static_cast<const uint32_t*>(out_builtins.mapped);
+            bool builtin_ok = true;
+            uint32_t seen = 0;
+            for (uint32_t gy = 0; gy < grid.y; ++gy) {
+                for (uint32_t gx = 0; gx < grid.x; ++gx) {
+                    const uint32_t wx = base.x + gx;
+                    const uint32_t wy = base.y + gy;
+                    const uint32_t wz = base.z;
+                    for (uint32_t ly = 0; ly < lsize.y; ++ly) {
+                        for (uint32_t lx = 0; lx < lsize.x; ++lx) {
+                            const uint32_t li = ly * lsize.x + lx;
+                            const uint32_t slot =
+                                ((wy * 32u + wx) * 8u + li) * 8u;
+                            const uint32_t gidx = wx * lsize.x + lx;
+                            const uint32_t gidy = wy * lsize.y + ly;
+                            const uint32_t gidz = wz * lsize.z;
+                            const uint32_t expect[8] = {
+                                wx | (wy << 8) | (wz << 16) |
+                                    (grid.x << 24),
+                                grid.y | (grid.z << 8) | (gidx << 16) |
+                                    (gidy << 24),
+                                gidz | (lx << 8) | (ly << 16) | (0u << 24),
+                                li | (lsize.x << 8) | (lsize.y << 16) |
+                                    (lsize.z << 24),
+                                (0u << 0) | (1u << 8) | (32u << 16) |
+                                    (li << 24),
+                                li,
+                                lsize.x * 100u + lsize.y * 10u + lsize.z,
+                                lsize.x,
+                            };
+                            for (uint32_t k = 0; k < 8; ++k) {
+                                if (got[slot + k] != expect[k]) {
+                                    std::fprintf(stderr,
+                                                 "FAIL: dispatch base builtin "
+                                                 "wg(%u,%u,%u) li=%u word %u: "
+                                                 "%u != %u\n",
+                                                 wx, wy, wz, li, k,
+                                                 got[slot + k], expect[k]);
+                                    builtin_ok = false;
+                                }
+                            }
+                            ++seen;
+                        }
+                    }
+                }
+            }
+            EXPECT(builtin_ok && seen == 4 * 8,
+                   "vkCmdDispatchBase non-zero base workgroup/local/subgroup "
+                   "builtins and NumWorkgroups=groupCount");
+            std::vector<uint8_t> builtin_dump(builtin_words *
+                                              sizeof(uint32_t));
+            std::memcpy(builtin_dump.data(), out_builtins.mapped,
+                        builtin_dump.size());
+            write_dump("dispatch_base_builtins.bin", builtin_dump);
+        }
+
         vkDestroyPipeline(c.device, cp, nullptr);
         vkDestroyPipeline(c.device, cp_base, nullptr);
         vkDestroyPipeline(c.device, cp_plain, nullptr);
         vkDestroyPipeline(c.device, cp_devidx, nullptr);
+        vkDestroyPipeline(c.device, cp_builtins, nullptr);
         vkDestroyDescriptorPool(c.device, dp, nullptr);
         vkDestroyPipelineLayout(c.device, pl, nullptr);
         vkDestroyDescriptorSetLayout(c.device, dsl, nullptr);
         c.destroy_buffer(out);
+        c.destroy_buffer(out_builtins);
     }
 
     vkDestroyPipeline(c.device, p_dyn, nullptr);
@@ -2342,6 +2585,9 @@ bool test_legacy_maintenance1_gating(Ctx& c) {
         VkPipelineLayout layout = VK_NULL_HANDLE;
         VK_CHECK(vkCreatePipelineLayout(dev, &pli, nullptr, &layout));
         PipeSpec spec;
+        // Vulkan 1.0 devices only accept SPIR-V <= 1.0 shader modules.
+        spec.vs = "legacy10.vert.spv";
+        spec.fs = "legacy10.frag.spv";
         spec.dynamic_viewport = false;
         spec.vp = {0.0f, static_cast<float>(kH),
                    static_cast<float>(kW), -static_cast<float>(kH), 0.0f,

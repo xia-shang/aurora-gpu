@@ -605,6 +605,17 @@ foreach(pair "vert:vertex" "frag:fragment")
     VERBATIM)
   add_custom_target(shader_provoking_${ext} ALL
     DEPENDS "${DEMO_SPV_DIR}/provoking.${ext}.spv")
+  # SPIR-V 1.0 twin used by the Vulkan 1.0 legacy-gating pipeline probe.
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/legacy10.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.0
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
+            -o "${DEMO_SPV_DIR}/legacy10.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/provoking.${ext}"
+    COMMENT "glslangValidator legacy10.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_legacy10_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/legacy10.${ext}.spv")
 endforeach()
 
 # Core fragment BuiltIn PrimitiveId shaders: layout/metadata, instanced vertex
@@ -1160,7 +1171,7 @@ foreach(shader dispatch3d_1d dispatch3d dispatch3d_2x2x2 dispatch3d_bad)
 endforeach()
 # Vulkan 1.1 device-group compute shaders: gl_DeviceIndex (single-device
 # group returns 0) and vkCmdDispatchBase base-group offsets.
-foreach(shader core_device_index core_dispatch_base)
+foreach(shader core_device_index core_dispatch_base core_dispatch_base_builtins)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -2516,9 +2527,10 @@ target_link_libraries(test_core11_api PRIVATE vulkan_aurora)
 target_compile_definitions(test_core11_api PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_core11_api shader_provoking_vert
-  shader_provoking_frag shader_core_pointsize_vert shader_core_rast_frag
+  shader_provoking_frag shader_legacy10_vert shader_legacy10_frag
+  shader_core_pointsize_vert shader_core_rast_frag
   shader_frontfacing_frag shader_dispatch3d shader_core_device_index
-  shader_core_dispatch_base)
+  shader_core_dispatch_base shader_core_dispatch_base_builtins)
 add_test(NAME core11_api_host COMMAND test_core11_api)
 
 add_executable(test_validation_matrix tests/test_validation_matrix.cpp)

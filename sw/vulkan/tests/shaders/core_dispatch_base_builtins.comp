@@ -1,0 +1,29 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+layout(local_size_x = 4, local_size_y = 2, local_size_z = 1) in;
+layout(std430, set = 0, binding = 0) buffer OutBuf {
+    uint words[];
+};
+
+void main() {
+    uvec3 wg = gl_WorkGroupID;
+    uvec3 gid = gl_GlobalInvocationID;
+    uvec3 nwg = gl_NumWorkGroups;
+    uvec3 lid = gl_LocalInvocationID;
+    uvec3 lsize = gl_WorkGroupSize;
+    uint li = gl_LocalInvocationIndex;
+    // The test dispatches base (1,2,1) with grid (2,2,1); this absolute
+    // workgroup-id slot formula keeps each invocation's record distinct.
+    uint slot = ((wg.y * 32u + wg.x) * 8u + li) * 8u;
+    words[slot + 0u] = wg.x | (wg.y << 8) | (wg.z << 16) | (nwg.x << 24);
+    words[slot + 1u] = nwg.y | (nwg.z << 8) | (gid.x << 16) | (gid.y << 24);
+    words[slot + 2u] = gid.z | (lid.x << 8) | (lid.y << 16) | (lid.z << 24);
+    words[slot + 3u] = li | (lsize.x << 8) | (lsize.y << 16) |
+                       (lsize.z << 24);
+    words[slot + 4u] = gl_SubgroupID | (gl_NumSubgroups << 8) |
+                       (gl_SubgroupSize << 16) |
+                       (gl_SubgroupInvocationID << 24);
+    words[slot + 5u] = gl_SubgroupInvocationID;
+    words[slot + 6u] = lsize.x * 100u + lsize.y * 10u + lsize.z;
+    words[slot + 7u] = gl_WorkGroupSize.x;
+}
