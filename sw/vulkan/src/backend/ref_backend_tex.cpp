@@ -114,6 +114,26 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX generic format descriptor is invalid");
         }
+        // Multisampled 2D layout: layer_count_raw carries the 4x/8x sample
+        // count (non-arrayed descriptor), rowPitch is width*bpp*samples and
+        // only single-mip unfiltered TLD fetches are legal.  Sample index is
+        // passed in the TLD ra+7 operand slot.
+        const bool g_ms_candidate = !g_arrayed && !g_cube && !g_volume &&
+                                    (g_layer_raw == 4u || g_layer_raw == 8u);
+        const bool g_ms = g_ms_candidate && g_mips == 1 && filter == 0 &&
+                          row_pitch == width * g_bpp * g_layer_raw &&
+                          (flags & abi::TEXTURE_FLAG_TRILINEAR) == 0;
+        if (g_ms_candidate && !g_ms) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX multisampled descriptor requires one mip, "
+                         "nearest filtering and rowPitch == width * bpp * "
+                         "samples");
+        }
+        if (g_ms && op != aisa::tex::TLD) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX multisampled descriptors support TLD fetches "
+                         "only");
+        }
         if (g_volume) {
             if (g_arrayed || g_cube || g_layer_raw < 1 ||
                 g_layer_raw > abi::TEXTURE_MAX_DEPTH)
@@ -143,7 +163,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (g_layer_raw < 1 || g_layer_raw > abi::TEXTURE_MAX_LAYERS)
                 return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                              "TEX array layer count outside 1..64");
-        } else if (!g_volume && g_layer_raw != 0) {
+        } else if (!g_volume && !g_ms && g_layer_raw != 0) {
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "TEX layer count must be 0 for non-arrayed");
         }
@@ -195,13 +215,18 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return off;
         };
         const uint64_t g_layer_stride = g_mip_off(g_mips);
+        const uint32_t g_ms_samples = g_ms ? g_layer_raw : 1u;
+        uint32_t g_cur_sample = 0;
         auto g_addr = [&](uint32_t l, uint32_t x, uint32_t y, uint32_t z,
                           uint32_t layer) -> uint64_t {
+            const uint64_t xoff =
+                g_ms ? (static_cast<uint64_t>(x) * g_ms_samples +
+                        g_cur_sample) * g_bpp
+                     : static_cast<uint64_t>(x) * g_bpp;
             return base + static_cast<uint64_t>(layer) * g_layer_stride +
                    g_mip_off(l) +
                    static_cast<uint64_t>(z) * g_pitch(l) * g_lh(l) +
-                   static_cast<uint64_t>(y) * g_pitch(l) +
-                   static_cast<uint64_t>(x) * g_bpp;
+                   static_cast<uint64_t>(y) * g_pitch(l) + xoff;
         };
         auto floor_div64 = [](int64_t a, int64_t b) -> int64_t {
             int64_t q = a / b;
@@ -470,6 +495,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             if (!(mask & (1ull << lane))) continue;
             uint32_t layer = 0;
             uint32_t out_words[4] = {0, 0, 0, 0};
+            g_cur_sample = 0;
             if (op == aisa::tex::TLD) {
                 const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
                 const int32_t y =
@@ -492,6 +518,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                      "TLD layer outside array");
                     }
                     layer = static_cast<uint32_t>(ll);
+                } else if (g_ms) {
+                    const int32_t ms =
+                        static_cast<int32_t>(w.r[(i.ra + 7) & 31][lane]);
+                    if (ms < 0 ||
+                        static_cast<uint32_t>(ms) >= g_ms_samples) {
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "TLD sample index outside multisampled "
+                                     "image");
+                    }
+                    g_cur_sample = static_cast<uint32_t>(ms);
                 }
                 if (x < 0 || y < 0 ||
                     static_cast<uint32_t>(x) >= width ||
@@ -1125,10 +1161,40 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                              std::to_string(abi::TEXTURE_MAX_LAYERS));
         }
     } else if (!volume && layer_count_raw != 0) {
-        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX layer count must be 0 for a non-arrayed "
-                     "descriptor");
+        // Non-arrayed 4x/8x layer counts encode the multisampled layout:
+        // one mip, nearest filtering, rowPitch == width * bpp * samples and
+        // TLD-only sample-index fetches via ra+7.
+        const bool ms_candidate =
+            !arrayed && !cube && !volume &&
+            (layer_count_raw == 4u || layer_count_raw == 8u);
+        const bool ms =
+            ms_candidate && mip_count_raw <= 1 && !compressed && !depth_fmt &&
+            filter == 0 &&
+            row_pitch == width * bpp * layer_count_raw &&
+            (flags & abi::TEXTURE_FLAG_TRILINEAR) == 0;
+        if (!ms) {
+            if (ms_candidate)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "TEX multisampled descriptor requires one mip, "
+                             "nearest filtering and rowPitch == width * bpp "
+                             "* samples");
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX layer count must be 0 for a non-arrayed "
+                         "descriptor");
+        }
+        if (op != aisa::tex::TLD) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "TEX multisampled descriptors support TLD fetches "
+                         "only");
+        }
     }
+    const bool ms =
+        !arrayed && !cube && !volume && !compressed && !depth_fmt &&
+        (layer_count_raw == 4u || layer_count_raw == 8u) &&
+        mip_count_raw <= 1 && filter == 0 &&
+        row_pitch == width * bpp * layer_count_raw &&
+        (flags & abi::TEXTURE_FLAG_TRILINEAR) == 0;
+    const uint32_t ms_samples = ms ? layer_count_raw : 1u;
     const uint32_t layer_count = volume
                                      ? 1u
                                      : ((cube || arrayed) ? layer_count_raw
@@ -1284,18 +1350,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     auto outside01 = [](float x) {
         return std::isnan(x) || std::isinf(x) || x < 0.0f || x > 1.0f;
     };
+    uint32_t cur_ms_sample = 0;
     auto load_texel = [&](uint32_t level, uint32_t x, uint32_t y,
                           uint32_t lane, uint32_t layer, uint8_t* out,
                           uint32_t z = 0) {
         const uint64_t zoff =
             volume ? static_cast<uint64_t>(z) * level_slice_bytes(level) : 0;
+        const uint64_t xoff =
+            ms ? (static_cast<uint64_t>(x) * ms_samples + cur_ms_sample) * bpp
+               : static_cast<uint64_t>(x) * bpp;
         const uint64_t addr =
             level_base(level, layer) + zoff +
             (compressed
                  ? static_cast<uint64_t>(y / block_h) * level_pitch(level) +
                        static_cast<uint64_t>(x / block_w) * block_bytes
-                 : static_cast<uint64_t>(y) * level_pitch(level) +
-                       static_cast<uint64_t>(x) * bpp);
+                 : static_cast<uint64_t>(y) * level_pitch(level) + xoff);
         std::string err;
         if (compressed) {
             uint8_t block[16] = {0};
@@ -1870,6 +1939,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (!(mask & (1ull << lane))) continue;
         uint32_t r[4] = {0, 0, 0, 0};
         uint32_t layer = 0;
+        cur_ms_sample = 0;
         if (op == aisa::tex::TLD) {
             const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
             const int32_t y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
@@ -1894,6 +1964,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                      std::to_string(layer_count - 1));
                 }
                 layer = static_cast<uint32_t>(l);
+            } else if (ms) {
+                const int32_t s = static_cast<int32_t>(
+                    w.r[(i.ra + 7) & 31][lane]);
+                if (s < 0 || static_cast<uint32_t>(s) >= ms_samples) {
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "TLD sample index " + std::to_string(s) +
+                                     " outside 0.." +
+                                     std::to_string(ms_samples - 1));
+                }
+                cur_ms_sample = static_cast<uint32_t>(s);
             }
             if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= width ||
                 static_cast<uint32_t>(y) >= height) {

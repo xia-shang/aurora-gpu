@@ -2199,10 +2199,33 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              "TEX array layer count "
                              f"{layer_count_raw} is outside 1..256")
-        elif not volume and layer_count_raw != 0:
+        elif not volume:
+            ms_candidate = (not arrayed and not cube and not volume and
+                            layer_count_raw in (4, 8))
+            ms = (ms_candidate and mip_count <= 1 and not compressed and
+                  not depth_fmt and filt == 0 and
+                  pitch == width * bpp * layer_count_raw and
+                  not (flags & (1 << 1)))
+            if ms_candidate and not ms:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX multisampled descriptor requires one mip, "
+                             "nearest filtering and rowPitch == width * bpp "
+                             "* samples")
+            if not ms and layer_count_raw != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "TEX layer count must be 0 for a non-arrayed "
+                             "descriptor")
+        ms = (not arrayed and not cube and not volume and not compressed and
+              not depth_fmt and layer_count_raw in (4, 8) and
+              mip_count <= 1 and filt == 0 and
+              pitch == width * bpp * layer_count_raw and
+              not (flags & (1 << 1)))
+        if ms and not tld:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX layer count must be 0 for a non-arrayed "
-                         "descriptor")
+                         "TEX multisampled descriptors support TLD fetches "
+                         "only")
+        ms_samples = layer_count_raw if ms else 1
+        cur_ms_sample = 0
         if volume:
             depth = layer_count_raw
             layer_count = 1
@@ -2313,8 +2336,10 @@ class _Sim:
                 return (level_base(i, layer) + zoff +
                         (y // bh) * level_pitch(i) +
                         (x // bw) * block_bytes)
+            xoff = (bpp * (x * ms_samples + cur_ms_sample) if ms
+                    else bpp * x)
             return (level_base(i, layer) + zoff + y * level_pitch(i) +
-                    bpp * x)
+                    xoff)
 
         def texel_raw(i: int, x: int, y: int, lane: int,
                       layer: int = 0, z: int = 0) -> int:
@@ -2932,6 +2957,7 @@ class _Sim:
 
         for lane in _lanes(mask):
             layer = 0
+            cur_ms_sample = 0
             if tld:
                 x = isa.sign_extend(
                     self._read_reg(warp, lane, inst.ra, inst.ra_uni), 32)
@@ -2954,6 +2980,14 @@ class _Sim:
                         raise _Fault(FaultCode.PAGE_FAULT,
                                      f"TLD layer {layer} outside 0.."
                                      f"{layer_count - 1}", lane)
+                elif ms:
+                    cur_ms_sample = isa.sign_extend(
+                        self._read_reg(warp, lane, inst.ra + 7,
+                                       inst.ra_uni), 32)
+                    if cur_ms_sample < 0 or cur_ms_sample >= ms_samples:
+                        raise _Fault(FaultCode.PAGE_FAULT,
+                                     f"TLD sample index {cur_ms_sample} "
+                                     f"outside 0..{ms_samples - 1}", lane)
                 if x < 0 or y < 0 or x >= width or y >= height:
                     raise _Fault(FaultCode.PAGE_FAULT,
                                  f"TLD texel ({x},{y}) outside "

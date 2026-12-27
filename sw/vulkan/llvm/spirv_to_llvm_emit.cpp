@@ -447,6 +447,8 @@ namespace spirv_detail {
                  "(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_fetch_3d"
                  "(i32, i32, i32, i32, i32)",
+                 "declare float @aurora.texture_fetch_ms"
+                 "(i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.texture_sample_i32"
                  "(i32, float, float, i32)",
                  "declare i32 @aurora.texture_sample_i32_array"
@@ -461,6 +463,8 @@ namespace spirv_detail {
                  "declare i32 @aurora.texture_fetch_i32_array"
                  "(i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.texture_fetch_i32_3d"
+                 "(i32, i32, i32, i32, i32)",
+                 "declare i32 @aurora.texture_fetch_i32_ms"
                  "(i32, i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",

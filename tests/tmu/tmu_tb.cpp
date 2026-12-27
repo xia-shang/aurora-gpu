@@ -1240,6 +1240,170 @@ int main(int argc, char **argv) {
   Sample oobRes = runTmu(true, 0x900, 0x1, u, v);
   check(oobRes.fault && oobRes.code == 3, "TLD out-of-range faults code 3");
 
+  // Multisampled 2D TLD fetch: sample count in MIP_COUNT high 16 bits,
+  // rowPitch = width * bpp * samples, per-lane sample index in ra+7.  The
+  // image layout stores N samples contiguously per pixel.
+  {
+    Desc dm;
+    dm.base = 0x10000; dm.width = 8; dm.height = 8;
+    dm.pitch = dm.width * 4 * 4; dm.mipCount = 1; dm.layerCount = 4;
+    dm.filter = 0; dm.format = 0; dm.flags = 0;
+    for (uint32_t y = 0; y < dm.height; y++)
+      for (uint32_t x = 0; x < dm.width; x++)
+        for (uint32_t sm = 0; sm < 4; sm++)
+          putTexel(dm.base, dm.pitch, x * 4 + sm, y,
+                   static_cast<uint8_t>(x * 40 + y * 7 + sm * 90),
+                   static_cast<uint8_t>(x * 90 + y * 11 + sm * 30 + 5),
+                   static_cast<uint8_t>(x * 13 + y * 60 + sm * 70 + 9),
+                   255);
+    writeDesc(0x900, dm);
+    pulseInvalidate();
+    uint32_t mu[32]{}, mv[32]{}, ml[32]{};
+    for (int l = 0; l < 4; l++) {
+      int x = l + 1, y = 3 - l, sm = (l * 3) & 3;
+      std::memcpy(&mu[l], &x, 4);
+      std::memcpy(&mv[l], &y, 4);
+      std::memcpy(&ml[l], &sm, 4);
+    }
+    Sample ms = runTmu(true, 0x900, 0xf, mu, mv, 200000, false, nullptr,
+                       nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                       ml);
+    check(!ms.fault, "4x multisampled TLD fetch accepted");
+    bool ms_ok = true;
+    for (int l = 0; l < 4; l++) {
+      int x = l + 1, y = 3 - l, sm = (l * 3) & 3;
+      uint8_t r = static_cast<uint8_t>(x * 40 + y * 7 + sm * 90);
+      uint8_t g = static_cast<uint8_t>(x * 90 + y * 11 + sm * 30 + 5);
+      uint8_t b = static_cast<uint8_t>(x * 13 + y * 60 + sm * 70 + 9);
+      if (ms.r[l] != f2b(r / 255.0f) || ms.g[l] != f2b(g / 255.0f) ||
+          ms.b[l] != f2b(b / 255.0f) || ms.a[l] != f2b(1.0f))
+        ms_ok = false;
+    }
+    check(ms_ok, "4x multisampled TLD fetch selects each sample exactly");
+
+    Desc dm8 = dm; dm8.layerCount = 8; dm8.pitch = dm8.width * 4 * 8;
+    for (uint32_t y = 0; y < dm8.height; y++)
+      for (uint32_t x = 0; x < dm8.width; x++)
+        for (uint32_t sm = 0; sm < 8; sm++)
+          putTexel(dm8.base, dm8.pitch, x * 8 + sm, y,
+                   static_cast<uint8_t>(x * 31 + y * 5 + sm * 23 + 1),
+                   static_cast<uint8_t>(x * 17 + y * 43 + sm * 11 + 2),
+                   static_cast<uint8_t>(x * 7 + y * 29 + sm * 37 + 3),
+                   255);
+    writeDesc(0x900, dm8);
+    pulseInvalidate();
+    for (int l = 0; l < 4; l++) {
+      int x = 6 - l, y = l, sm = (l * 5 + 3) & 7;
+      std::memcpy(&mu[l], &x, 4);
+      std::memcpy(&mv[l], &y, 4);
+      std::memcpy(&ml[l], &sm, 4);
+    }
+    Sample ms8 = runTmu(true, 0x900, 0xf, mu, mv, 200000, false, nullptr,
+                        nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                        ml);
+    check(!ms8.fault, "8x multisampled TLD fetch accepted");
+    bool ms8_ok = true;
+    for (int l = 0; l < 4; l++) {
+      int x = 6 - l, y = l, sm = (l * 5 + 3) & 7;
+      uint8_t r = static_cast<uint8_t>(x * 31 + y * 5 + sm * 23 + 1);
+      uint8_t g = static_cast<uint8_t>(x * 17 + y * 43 + sm * 11 + 2);
+      uint8_t b = static_cast<uint8_t>(x * 7 + y * 29 + sm * 37 + 3);
+      if (ms8.r[l] != f2b(r / 255.0f) ||
+          ms8.g[l] != f2b(g / 255.0f) ||
+          ms8.b[l] != f2b(b / 255.0f) ||
+          ms8.a[l] != f2b(1.0f))
+        ms8_ok = false;
+    }
+    check(ms8_ok, "8x multisampled TLD fetch selects samples 0..7 exactly");
+
+    // Integer multisampled formats (RGBA8_UINT / RGBA8_SINT).
+    for (uint32_t fmt = 2; fmt <= 3; fmt++) {
+      Desc dmi = dm; dmi.format = fmt;
+      for (uint32_t y = 0; y < dmi.height; y++)
+        for (uint32_t x = 0; x < dmi.width; x++)
+          for (uint32_t sm = 0; sm < 4; sm++)
+            putTexel(dmi.base, dmi.pitch, x * 4 + sm, y,
+                     static_cast<uint8_t>(x * 19 + y * 23 + sm * 71 + 7),
+                     static_cast<uint8_t>(x * 53 + y * 3 + sm * 37 + 11),
+                     static_cast<uint8_t>(x * 29 + y * 41 + sm * 13 + 17),
+                     200);
+      writeDesc(0x900, dmi);
+      pulseInvalidate();
+      for (int l = 0; l < 4; l++) {
+        int x = (l * 2) & 7, y = l + 2, sm = l & 3;
+        std::memcpy(&mu[l], &x, 4);
+        std::memcpy(&mv[l], &y, 4);
+        std::memcpy(&ml[l], &sm, 4);
+      }
+      Sample msi = runTmu(true, 0x900, 0xf, mu, mv, 200000, false, nullptr,
+                          nullptr, false, nullptr, nullptr, nullptr, nullptr,
+                          ml);
+      check(!msi.fault, fmt == 2 ? "4x usampler2DMS integer TLD fetch accepted"
+                                 : "4x isampler2DMS integer TLD fetch accepted");
+      bool mi_ok = true;
+      for (int l = 0; l < 4; l++) {
+        int x = (l * 2) & 7, y = l + 2, sm = l & 3;
+        const uint8_t bytes[4] = {
+            static_cast<uint8_t>(x * 19 + y * 23 + sm * 71 + 7),
+            static_cast<uint8_t>(x * 53 + y * 3 + sm * 37 + 11),
+            static_cast<uint8_t>(x * 29 + y * 41 + sm * 13 + 17), 200};
+        for (int c = 0; c < 4; c++) {
+          const uint32_t want =
+              fmt == 2
+                  ? static_cast<uint32_t>(bytes[c])
+                  : static_cast<uint32_t>(
+                        static_cast<int32_t>(static_cast<int8_t>(bytes[c])));
+          const uint32_t got = c == 0 ? msi.r[l] : c == 1 ? msi.g[l]
+                               : c == 2 ? msi.b[l] : msi.a[l];
+          if (got != want) mi_ok = false;
+        }
+      }
+      check(mi_ok, fmt == 2 ? "RGBA8_UINT MSAA fetch zero-extends channels"
+                            : "RGBA8_SINT MSAA fetch sign-extends channels");
+    }
+
+    // Deterministic multisampled descriptor faults.
+    writeDesc(0x900, dm);
+    pulseInvalidate();
+    for (int l = 0; l < 4; l++) {
+      int x = 0, y = 0;
+      std::memcpy(&mu[l], &x, 4);
+      std::memcpy(&mv[l], &y, 4);
+    }
+    Sample ms_tex = runTmu(false, 0x900, 0x1, mu, mv);
+    check(ms_tex.fault && ms_tex.code == 1,
+          "multisampled descriptor rejects TEX (TLD fetch only)");
+    int bad_samples[2] = {4, -1};
+    for (int bs : bad_samples) {
+      uint32_t bad_l[32]{};
+      bad_l[0] = static_cast<uint32_t>(bs);
+      Sample ms_bad = runTmu(true, 0x900, 0x1, mu, mv, 200000, false, nullptr,
+                             nullptr, false, nullptr, nullptr, nullptr,
+                             nullptr, bad_l);
+      check(ms_bad.fault && ms_bad.code == 3,
+            bs == 4 ? "sample index 4 of 4 faults code 3"
+                    : "negative sample index faults code 3");
+    }
+    Desc dmp = dm; dmp.pitch = 32;
+    writeDesc(0x900, dmp);
+    pulseInvalidate();
+    Sample ms_badpitch = runTmu(true, 0x900, 0x1, mu, mv);
+    check(ms_badpitch.fault && ms_badpitch.code == 1,
+          "multisampled descriptor with wrong rowPitch faults code 1");
+    Desc dmf = dm; dmf.filter = 1;
+    writeDesc(0x900, dmf);
+    pulseInvalidate();
+    Sample ms_badf = runTmu(true, 0x900, 0x1, mu, mv);
+    check(ms_badf.fault && ms_badf.code == 1,
+          "multisampled descriptor with linear filter faults code 1");
+    Desc dmm = dm; dmm.mipCount = 2;
+    writeDesc(0x900, dmm);
+    pulseInvalidate();
+    Sample ms_badm = runTmu(true, 0x900, 0x1, mu, mv);
+    check(ms_badm.fault && ms_badm.code == 1,
+          "multisampled descriptor with two mips faults code 1");
+  }
+
   // Bilinear at clamp edges and interior.
   float bu[5] = {0.0f, 0.1f, 0.5f, 0.9f, 1.0f};
   float bv[5] = {0.0f, 0.9f, 0.5f, 0.1f, 1.0f};

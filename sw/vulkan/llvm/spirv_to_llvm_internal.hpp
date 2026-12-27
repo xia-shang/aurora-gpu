@@ -601,6 +601,10 @@ struct Emitted {
     bool sampled_cube = false;
     bool sampled_volume = false;
     bool sampled_1d = false;
+    // Multisampled 2D sampled image (sampler2DMS/isampler2DMS/usampler2DMS;
+    // OpTypeImage MS=1, non-arrayed 2D).  OpImageFetch carries an explicit
+    // Sample operand lowered to the TLD ra+7 sample-index slot.
+    bool sampled_ms = false;
     // G6.9g.2: fragment subpass input attachment (Dim=SubpassData).
     bool sampled_subpass = false;
     uint32_t input_attachment_index = 0;
@@ -1588,7 +1592,9 @@ private:
     // fragment-input derivatives and the descriptor's sampler clamp/bias.
     bool image_query_lod(const Insn& ins, std::string* error);
 
-    // OpImageQuerySamples: 1x sampled/storage image descriptor contract.
+    // OpImageQuerySamples: storage images are 1x; sampled 1x images are
+    // statically 1 and sampler2DMS loads the sample count from the high 16
+    // bits of the TEX descriptor MIP_COUNT word.
     bool image_query_samples(const Insn& ins, std::string* error);
 
     bool image_query_size_storage(const Insn& ins, std::string* error);

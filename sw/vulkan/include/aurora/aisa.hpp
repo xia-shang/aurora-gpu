@@ -282,8 +282,10 @@ enum : uint8_t {
 // and TLD (unfiltered 2D texel fetch) are executable by the RefBackend; the
 // remaining encodings decode and disassemble but fault.  Register convention:
 //   ra/ra+1 = (u,v) as F32 bits (TEX) or integer x/y (TLD)
+//   ra+7    = additive coordinate operand (array layer, volume W/z or
+//             signed multisampled sample index for sampler2DMS TLD)
 //   rb      = 32-bit descriptor offset in the constant bank
-//   rd..rd+3 = RGBA as F32 bits
+//   rd..rd+3 = RGBA as F32 bits (or raw integer words for integer formats)
 namespace tex {
 enum : uint8_t {
     TEX = 0,       // filtered 2D sample (nearest/linear per descriptor)

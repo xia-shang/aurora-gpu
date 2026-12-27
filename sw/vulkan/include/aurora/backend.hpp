@@ -290,6 +290,10 @@ constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
 // u32: low 16 bits = mip count (0/1 = one level, <=13); high 16 bits =
 // array layer count (1..256 when TEXTURE_FLAG_ARRAYED is set, else 0).  Older
 // 2D descriptors write 0 here and keep the unchanged non-arrayed contract.
+// Multisampled 2D descriptors (sampler2DMS/isampler2DMS/usampler2DMS) reuse
+// the high 16 bits for the 4x/8x sample count with mip count 1, non-arrayed
+// 2D flags and rowPitch == width * bytes-per-texel * samples; the per-lane
+// sample index is supplied in the TLD ra+7 operand slot.
 constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;
 constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
 constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*

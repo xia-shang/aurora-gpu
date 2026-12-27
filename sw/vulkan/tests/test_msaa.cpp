@@ -548,7 +548,11 @@ struct ObjectSet {
 bool setup_msaa_pass(GfxContext& ctx, const RenderPassOptions& rpo,
                      const PipelineOptions& po, ObjectSet* o) {
     if (!create_image(ctx, &o->color, VK_FORMAT_R8G8B8A8_UNORM, rpo.samples,
-                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          (rpo.samples > 1
+                               ? static_cast<VkImageUsageFlags>(
+                                     VK_IMAGE_USAGE_SAMPLED_BIT)
+                               : 0u),
                       VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
     std::vector<const Image*> views{&o->color};
@@ -665,11 +669,246 @@ bool test_capabilities(GfxContext& ctx) {
         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 0,
         &ifp);
     EXPECT(r == VK_SUCCESS &&
-               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0,
-           "sampled image format properties advertise 1x only");
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "colour+sampled image format properties advertise 4x/8x for "
+           "sampler2DMS");
     std::printf("msaa: caps: colour/depth 4x+8x advertised, sampleRateShading "
                 "true (minSampleShading in (0,1])\n");
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// sampler2DMS fetch/query probe: dispatches msaa_fetch*.comp (local_size_x=1)
+// over 17 invocations that each fetch every sample of one probe pixel with
+// OpImageFetch(..., Sample s) and also query OpImageQuerySamples.  The image
+// bytes are read from the UMA allocation (rendered MSAA colour for the float
+// probes, or host-filled MSAA colour for the integer probes) and compared
+// bit-for-bit against the shader output.
+// ---------------------------------------------------------------------------
+bool run_msaa_fetch_probe(GfxContext& ctx, const Image& img,
+                          const char* spv, VkImageLayout old_layout,
+                          bool integer, bool is_signed, const char* label,
+                          bool expect_reject = false) {
+    std::vector<uint8_t> src;
+    if (!read_image(ctx, img, &src)) return false;
+    const uint32_t samples = img.samples;
+    const uint32_t invocations = 17;
+    const size_t out_bytes = static_cast<size_t>(invocations) * 9 * 4 * 4;
+
+    VkShaderModule mod = make_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/" + spv);
+    if (!mod) return false;
+    VkDescriptorSetLayoutBinding binds[2]{};
+    binds[0].binding = 0;
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binds[0].descriptorCount = 1;
+    binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[1].binding = 1;
+    binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[1].descriptorCount = 1;
+    binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = binds;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &set_layout;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sizes[0].descriptorCount = 1;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[1].descriptorCount = 1;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 1;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &set_layout;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &set));
+    VkComputePipelineCreateInfo cci{};
+    cci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cci.stage.module = mod;
+    cci.stage.pName = "main";
+    cci.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult cr = vkCreateComputePipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                            &cci, nullptr, &pipe);
+    vkDestroyShaderModule(ctx.device, mod, nullptr);
+    EXPECT(cr == VK_SUCCESS, (std::string("compute pipeline: ") + spv).c_str());
+    if (cr != VK_SUCCESS) {
+        vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+        return false;
+    }
+    VkSamplerCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = si.addressModeV = si.addressModeW =
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler sampler = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSampler(ctx.device, &si, nullptr, &sampler));
+    VkDeviceMemory out_mem = VK_NULL_HANDLE;
+    VkBuffer out_buf = create_buffer(ctx, out_bytes,
+                                     VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                     &out_mem);
+    if (!out_buf) return false;
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+    std::memset(mapped, 0, out_bytes);
+    vkUnmapMemory(ctx.device, out_mem);
+    VkDescriptorImageInfo ii{};
+    ii.sampler = sampler;
+    ii.imageView = img.view;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = out_buf;
+    bi.offset = 0;
+    bi.range = out_bytes;
+    VkWriteDescriptorSet w[2]{};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &ii;
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = set;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[1].pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+
+    if (!begin(ctx)) return false;
+    VkImageMemoryBarrier bar{};
+    bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    bar.srcAccessMask = 0;
+    bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    bar.oldLayout = old_layout;
+    bar.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bar.image = img.image;
+    bar.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &bar);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0,
+                            1, &set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, invocations, 1, 1);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo sub_info{};
+    sub_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    sub_info.commandBufferCount = 1;
+    sub_info.pCommandBuffers = &ctx.cb;
+    const VkResult sr =
+        vkQueueSubmit(ctx.queue, 1, &sub_info, VK_NULL_HANDLE);
+    if (expect_reject) {
+        if (sr == VK_SUCCESS) vkQueueWaitIdle(ctx.queue);
+        EXPECT(sr != VK_SUCCESS, label);
+        if (sr != VK_SUCCESS)
+            std::printf("ok   %s: rejected loudly (%d)\n", label,
+                        static_cast<int>(sr));
+        vkDestroyBuffer(ctx.device, out_buf, nullptr);
+        vkFreeMemory(ctx.device, out_mem, nullptr);
+        vkDestroySampler(ctx.device, sampler, nullptr);
+        vkDestroyPipeline(ctx.device, pipe, nullptr);
+        vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+        vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+        return sr != VK_SUCCESS;
+    }
+    VK_CHECK(sr);
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+
+    VK_CHECK(vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0, &mapped));
+    const uint32_t* words = static_cast<const uint32_t*>(mapped);
+    uint32_t mismatches = 0;
+    bool count_ok = true;
+    for (uint32_t i = 0; i < invocations; ++i) {
+        uint32_t px = (i & 3u) * 21u;
+        uint32_t py = (i >> 2u) * 21u;
+        if (i == 16u) {
+            px = 32;
+            py = 32;
+        }
+        for (uint32_t s = 0; s < 8; ++s) {
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t got = words[(i * 9 + s) * 4 + c];
+                uint32_t want = 0;
+                if (s < samples) {
+                    const uint8_t b =
+                        src[((static_cast<size_t>(py) * img.width + px) * 4 *
+                             samples) +
+                            s * 4 + c];
+                    if (!integer) {
+                        const float f = static_cast<float>(b) / 255.0f;
+                        std::memcpy(&want, &f, 4);
+                    } else if (is_signed) {
+                        want = static_cast<uint32_t>(
+                            static_cast<int32_t>(static_cast<int8_t>(b)));
+                    } else {
+                        want = b;
+                    }
+                }
+                if (got != want) {
+                    if (mismatches < 6)
+                        std::fprintf(stderr,
+                                     "FAIL: %s pixel(%u,%u) sample %u c%u "
+                                     "got %08x want %08x\n",
+                                     label, px, py, s, c, got, want);
+                    ++mismatches;
+                }
+            }
+        }
+        const uint32_t got_n = words[(i * 9 + 8) * 4];
+        const uint32_t want_n = integer
+                                    ? samples
+                                    : [&]() {
+                                          const float f =
+                                              static_cast<float>(samples);
+                                          uint32_t b = 0;
+                                          std::memcpy(&b, &f, 4);
+                                          return b;
+                                      }();
+        if (got_n != want_n) count_ok = false;
+    }
+    vkUnmapMemory(ctx.device, out_mem);
+    EXPECT(mismatches == 0,
+           (std::string(label) + ": sampler2DMS sample fetch exact").c_str());
+    EXPECT(count_ok,
+           (std::string(label) + ": OpImageQuerySamples count exact").c_str());
+    if (mismatches == 0 && count_ok)
+        std::printf("ok   %s: %ux sampler2DMS texelFetch + textureSamples "
+                    "exact\n", label, samples);
+    vkDestroyBuffer(ctx.device, out_buf, nullptr);
+    vkFreeMemory(ctx.device, out_mem, nullptr);
+    vkDestroySampler(ctx.device, sampler, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyDescriptorPool(ctx.device, pool, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyDescriptorSetLayout(ctx.device, set_layout, nullptr);
+    return mismatches == 0 && count_ok;
 }
 
 // Verifies the fixed sample pattern, interior/exterior coverage and the
@@ -800,6 +1039,10 @@ bool test_edge_and_average(GfxContext& ctx) {
     std::printf("msaa: 1x comparison: green=%u intermediate=%u\n", green1,
                 intermediate);
 
+    EXPECT(run_msaa_fetch_probe(ctx, msaa.color, "msaa_fetch.spv",
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false,
+                                false, "4x float MSAA"),
+           "4x sampler2DMS fetch/query probe");
     one.destroy(ctx);
     msaa.destroy(ctx);
     return true;
@@ -996,6 +1239,10 @@ bool test_edge_8x(GfxContext& ctx) {
                 resolved[(32 * kW + 32) * 4 + 1],
                 resolved[(32 * kW + 32) * 4 + 2],
                 resolved[(32 * kW + 32) * 4 + 3]);
+    EXPECT(run_msaa_fetch_probe(ctx, o.color, "msaa_fetch.spv",
+                                VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, false,
+                                false, "8x float MSAA"),
+           "8x sampler2DMS fetch/query probe");
     o.destroy(ctx);
     return true;
 }
@@ -1073,6 +1320,50 @@ bool test_explicit_resolve(GfxContext& ctx) {
     return true;
 }
 
+// Integer sampler2DMS/isampler2DMS probes over host-filled 4x RGBA8_UINT/SINT
+// images (linear UMA layout: pixel-interleaved samples, rowPitch = w*4*4).
+bool test_integer_msaa_fetch(GfxContext& ctx) {
+    bool ok = true;
+    Image u{}, i{};
+    const VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (!create_image(ctx, &u, VK_FORMAT_R8G8B8A8_UINT, 4, usage,
+                      VK_IMAGE_ASPECT_COLOR_BIT) ||
+        !create_image(ctx, &i, VK_FORMAT_R8G8B8A8_SINT, 4, usage,
+                      VK_IMAGE_ASPECT_COLOR_BIT))
+        return false;
+    auto fill = [&](Image& img) -> bool {
+        void* mapped = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                             &mapped));
+        uint8_t* p = static_cast<uint8_t*>(mapped);
+        for (uint32_t y = 0; y < img.height; ++y)
+            for (uint32_t x = 0; x < img.width; ++x)
+                for (uint32_t s = 0; s < img.samples; ++s)
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const size_t off =
+                            ((static_cast<size_t>(y) * img.width + x) * 4 *
+                             img.samples) +
+                            s * 4 + c;
+                        p[off] = static_cast<uint8_t>(
+                            (x * 37u + y * 53u + s * 97u + c * 11u + 3u) &
+                            0xFFu);
+                    }
+        vkUnmapMemory(ctx.device, img.memory);
+        return true;
+    };
+    if (!fill(u) || !fill(i)) return false;
+    ok = ok && run_msaa_fetch_probe(ctx, u, "msaa_fetch_u.spv",
+                                    VK_IMAGE_LAYOUT_UNDEFINED, true, false,
+                                    "4x usampler2DMS MSAA");
+    ok = ok && run_msaa_fetch_probe(ctx, i, "msaa_fetch_i.spv",
+                                    VK_IMAGE_LAYOUT_UNDEFINED, true, true,
+                                    "4x isampler2DMS MSAA");
+    destroy_image(ctx, &u);
+    destroy_image(ctx, &i);
+    return ok;
+}
+
 // Negative paths must fail loudly at creation time.
 bool test_validation(GfxContext& ctx) {
     auto make_image = [&](VkFormat format, VkSampleCountFlagBits samples,
@@ -1097,6 +1388,21 @@ bool test_validation(GfxContext& ctx) {
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
            "2x image rejected");
+    {
+        // A sampler2DMS binding must reject a single-sampled image louder
+        // than a silent zero/undefined fetch.
+        Image one{};
+        if (!create_image(ctx, &one, VK_FORMAT_R8G8B8A8_UNORM, 1,
+                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                              VK_IMAGE_USAGE_SAMPLED_BIT,
+                          VK_IMAGE_ASPECT_COLOR_BIT))
+            return false;
+        EXPECT(run_msaa_fetch_probe(ctx, one, "msaa_fetch.spv",
+                                    VK_IMAGE_LAYOUT_UNDEFINED, false, false,
+                                    "1x image bound to sampler2DMS", true),
+               "sampler2DMS rejects a 1x image view");
+        destroy_image(ctx, &one);
+    }
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_16_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
@@ -1106,14 +1412,16 @@ bool test_validation(GfxContext& ctx) {
            "8x RGBA8 colour attachment accepted");
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                          VK_IMAGE_USAGE_SAMPLED_BIT) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "8x sampled image rejected (no multisampled sampling)");
+                          VK_IMAGE_USAGE_SAMPLED_BIT) == VK_SUCCESS,
+           "8x sampled image accepted for sampler2DMS texelFetch");
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                          VK_IMAGE_USAGE_SAMPLED_BIT) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "4x sampled image rejected (no multisampled sampling)");
+                          VK_IMAGE_USAGE_SAMPLED_BIT) == VK_SUCCESS,
+           "4x sampled image accepted for sampler2DMS texelFetch");
+    EXPECT(make_image(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT) != VK_SUCCESS,
+           "4x sampled depth image rejected loudly");
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                           VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == VK_SUCCESS,
@@ -1272,9 +1580,9 @@ bool test_validation(GfxContext& ctx) {
         destroy_image(ctx, &one);
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
-    std::printf("msaa: validation: 2x/16x, 4x/8x sampled/usage, sample "
-                "mismatch and out-of-range minSampleShading rejected; "
-                "fractional minSampleShading accepted\n");
+    std::printf("msaa: validation: 2x/16x, 4x/8x sampled accepted, sampled "
+                "MSAA depth/sample mismatch/out-of-range minSampleShading "
+                "rejected; fractional minSampleShading accepted\n");
     return true;
 }
 
@@ -1299,6 +1607,7 @@ int main() {
         ok = ok && test_depth_resolve(ctx);
         ok = ok && test_explicit_resolve(ctx);
     }
+    ok = ok && test_integer_msaa_fetch(ctx);
     ok = ok && test_validation(ctx);
 
     vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);

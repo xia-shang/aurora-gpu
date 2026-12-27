@@ -235,7 +235,9 @@ class TexReq(c: AuroraConfig) extends Bundle {
   val drefRc = Vec(c.lanes, UInt(32.W))
   /** Array-layer / volume-W coordinate: F32 bits for TEX/TXL/TEX.GRAD or
     * signed i32 for TLD, supplied per lane in AISA operand ra+7 when the
-    * descriptor's arrayed or volume flag is set.  Ignored otherwise. */
+    * descriptor's arrayed or volume flag is set.  For a multisampled 2D
+    * descriptor (MIP_COUNT high 16 bits = 4/8) the same slot carries the
+    * signed sample index for TLD fetches.  Ignored otherwise. */
   val layer = Vec(c.lanes, UInt(32.W))
   /** S5.3 in-instruction cache-policy sideband (validated by SIMT). */
   val cachePolicy = UInt(3.W)
@@ -784,6 +786,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texVolume = RegInit(false.B)
   val texDepth = RegInit(1.U(16.W))
   val texWrapW = RegInit(0.U(3.W))
+  /** Multisampled 2D descriptor (sampler2DMS): sample count 4/8 from the
+    * MIP_COUNT high 16 bits and rowPitch == width * bpp * samples.  Only
+    * TLD fetches are legal; the signed per-lane sample index is carried in
+    * the ra+7 operand slot (role of `layer` for non-arrayed descriptors). */
+  val texMs = RegInit(false.B)
+  val texSamples = RegInit(1.U(16.W))
+  val laneMsSample = RegInit(0.U(4.W))
   val descBad = RegInit(false.B)
 
   // YCbCr multi-planar descriptor state (format IDs 96..100; conversion
@@ -2144,6 +2153,9 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tldOob = tldX < 0.S || tldY < 0.S ||
     tldX >= texWidth.pad(33).asSInt || tldY >= texHeight.pad(33).asSInt ||
     (texVolume && (tldZ < 0.S || tldZ >= texDepth.pad(33).asSInt))
+  val msSampleS = layerBits.asSInt
+  val msSampleValid = msSampleS >= 0.S &&
+    msSampleS < texSamples.pad(33).asSInt
 
   val nearest = !texFilter
   val bilinear = texFilter && !reqReg.tld
@@ -2189,13 +2201,20 @@ class TextureUnit(c: AuroraConfig) extends Module {
       Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth), texWidth),
     curPitch)
 
+  def msCol(x: UInt): UInt = {
+    // Multisampled pixels store N samples contiguously per pixel:
+    // byte offset = (x * samples + sample) * bpp within the row.
+    val idx = ((x.pad(32) * texSamples.pad(32))(31, 0) +
+      laneMsSample.pad(32))(31, 0)
+    (idx * curTapBpp.pad(32))(31, 0)
+  }
   def texelAddress(x: UInt, y: UInt, z: UInt): UInt = {
     val (bx, lx) = blockCoord(x, isY = false)
     val (by, ly) = blockCoord(y, isY = true)
     val row = Mux(texCompressed, by, y)
     val col = Mux(texCompressed,
       (bx.pad(32) * texBlockBytes.pad(32))(31, 0),
-      (x.pad(32) * curTapBpp.pad(32))(31, 0))
+      Mux(texMs, msCol(x), (x.pad(32) * curTapBpp.pad(32))(31, 0)))
     val zOff = Mux(texVolume, z.pad(64) * curSlice, 0.U(64.W))
     val wide = curTapBase.pad(64) + zOff +
       row.pad(64) * curTapPitch.pad(64) + col.pad(64)
@@ -2209,7 +2228,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val row = Mux(texCompressed, by, y)
     val col = Mux(texCompressed,
       (bx.pad(32) * texBlockBytes.pad(32))(31, 0),
-      (x.pad(32) * curTapBpp.pad(32))(31, 0))
+      Mux(texMs, msCol(x), (x.pad(32) * curTapBpp.pad(32))(31, 0)))
     val zOff = Mux(texVolume, z.pad(64) * curSlice, 0.U(64.W))
     val wide = curTapBase64.get + zOff +
       row.pad(64) * curTapPitch.pad(64) + col.pad(64)
@@ -2400,13 +2419,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val cubeArrayOk = layerCountRaw >= 6.U && layerCountRaw <= 60.U &&
         (layerCountRaw % 6.U) === 0.U
       val volumeDepthOk = layerCountRaw >= 1.U && layerCountRaw <= 256.U
+      // Non-arrayed 4x/8x layer counts are the multisampled descriptor
+      // encoding (validated below against rowPitch == width * bpp * samples).
+      val msCandidate = !volume && !cube && !arrayed &&
+        (layerCountRaw === 4.U || layerCountRaw === 8.U)
       val layerCountOk = Mux(volume,
         Mux(arrayed || cube, false.B, volumeDepthOk),
         Mux(cube,
           Mux(arrayed, cubeArrayOk, layerCountRaw === 6.U),
           Mux(arrayed,
             layerCountRaw >= 1.U && layerCountRaw <= 256.U,
-            layerCountRaw === 0.U)))
+            layerCountRaw === 0.U || msCandidate)))
       val integer = format === 2.U || format === 3.U
       val astcFmt = format >= 16.U && format <= 59.U
       val astcHdrF16 = format >= 64.U && format <= 91.U
@@ -2529,6 +2552,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         12.U -> ((width + 11.U) / 12.U)))
       val rowBytes = Mux(compressed,
         ((rowBlocks.pad(32) * blockBytes.pad(32))(31, 0)), width * bpp)
+      val msRowBytes =
+        (width.pad(32) * bpp.pad(32) * layerCountRaw.pad(32))(31, 0)
+      val msOk = msCandidate && mipCountRaw <= 1.U && !compressed &&
+        !depth && filter === 0.U && !ycbcrFormat &&
+        flags(1) === 0.U && rowPitch === msRowBytes
       val blockAlign = (rowPitch(7, 0) & (blockBytes - 1.U)) =/= 0.U ||
         (base & (blockBytes - 1.U).pad(64)) =/= 0.U ||
         (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
@@ -2596,6 +2624,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         reduction === 3.U || reductionReserved ||
         (cube && width =/= height) ||
         (cube && reqReg.tld) ||
+        (msCandidate && !msOk) ||
+        (msOk && !reqReg.tld) ||
         extBad || texMmuFmtBad
       texBase := base
       texWidth := width
@@ -2638,6 +2668,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texVolume := volume
       texDepth := Mux(volume, layerCountRaw, 1.U)
       texWrapW := Mux(volume, wrapW, 0.U(3.W))
+      texMs := msOk
+      texSamples := Mux(msOk, layerCountRaw, 1.U)
       texYcbcr := ycbcrFormat
       texYcbcrXSub := ycbcrXSub
       texYcbcrYSub := ycbcrYSub
@@ -2713,6 +2745,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
+      }.elsewhen(reqReg.tld && texMs && !msSampleValid) {
+        respFault := true.B
+        respFaultCode := 3.U
+        respFaultLane := nextLane
+        state := sResp
       }.elsewhen(!reqReg.tld && !texCube &&
           ((texWrapU === 3.U && outside01(uBitsLane)) ||
            (texWrapV === 3.U && outside01(vBitsLane)) ||
@@ -2752,6 +2789,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         laneCos := effCos
         laneSin := effSin
         laneLayer := rawLayerSel
+        laneMsSample := Mux(texMs, layerBits(3, 0), 0.U(4.W))
         laneCubeFace := cubeFace
         laneCubeBase := Mux(texCube,
           rawLayerSel - cubeFace.pad(16), rawLayerSel)

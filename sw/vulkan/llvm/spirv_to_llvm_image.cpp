@@ -60,6 +60,12 @@ namespace spirv_detail {
             return fail(error,
                         "OpImageSampleExplicitLod/ImplicitLod requires a "
                         "loaded combined `sampler2D`/`usampler2D`/`isampler2D`");
+        if (image.sampled_ms)
+            return fail(error,
+                        std::string(what) +
+                            " is not supported for multisampled sampled "
+                            "images (sampler2DMS supports only OpImageFetch "
+                            "with an explicit Sample operand)");
         if (!sampled_result_type(ins.args[0], image.sampled_int,
                                  image.sampled_signed, what, error))
             return false;
@@ -392,6 +398,11 @@ namespace spirv_detail {
             return fail(error, std::string(what) +
                                    " requires a loaded combined "
                                    "`sampler2DShadow`");
+        if (image.sampled_ms)
+            return fail(error, std::string(what) +
+                                   " is not supported for multisampled "
+                                   "sampled images (multisampled depth "
+                                   "sampling is not implemented)");
         if (image.sampled_int)
             return fail(error, std::string(what) +
                                    " requires a float sampled image "
@@ -729,13 +740,36 @@ namespace spirv_detail {
             return fail(error,
                         "3D array images are not supported (sampler3D is "
                         "non-arrayed)");
+        if (image.sampled_ms &&
+            (image.sampled_arrayed || image.sampled_cube ||
+             image.sampled_volume || image.sampled_1d))
+            return fail(error,
+                        "multisampled sampled images are bounded to a "
+                        "non-arrayed 2D sampler2DMS/sampler2DMS integer "
+                        "image");
         if (!sampled_result_type(ins.args[0], image.sampled_int,
                                  image.sampled_signed, "OpImageFetch", error))
             return false;
-        // glslang emits `Lod 0` for texelFetch(..., 0) even though the fetch
-        // is unfiltered; accept that exact form and reject anything that
-        // would need mip levels, offsets or a sample index.
-        if (ins.args.size() > 4) {
+        std::string ms_sample;
+        if (image.sampled_ms) {
+            // OpImageFetch on a multisampled image must supply an explicit
+            // Sample image operand and no Lod/offset operands.
+            if (ins.args.size() != 6 || ins.args[4] != 0x40u)
+                return fail(error,
+                            "multisampled OpImageFetch requires exactly one "
+                            "Sample image operand (texelFetch(sampler2DMS, "
+                            "coord, sample))");
+            Emitted sample;
+            if (!operand(ins.args[5], &sample, error)) return false;
+            if (sample.is_vector() || sample.ty != "i32")
+                return fail(error,
+                            "OpImageFetch Sample operand must be a 32-bit "
+                            "integer scalar");
+            ms_sample = sample.text;
+        } else if (ins.args.size() > 4) {
+            // glslang emits `Lod 0` for texelFetch(..., 0) even though the
+            // fetch is unfiltered; accept that exact form and reject anything
+            // that would need mip levels, offsets or a sample index.
             const uint32_t mask = ins.args[4];
             if (mask == 2 && ins.args.size() > 5) {
                 uint32_t lod = 0;
@@ -745,7 +779,7 @@ namespace spirv_detail {
             } else if (mask != 0) {
                 return fail(error,
                             "OpImageFetch image operands (lod, offsets) are "
-                            "not supported");
+                            "not supported (Sample requires sampler2DMS)");
             }
         }
         const bool arrayed = image.sampled_arrayed;
@@ -784,7 +818,18 @@ namespace spirv_detail {
             Emitted ce;
             ce.ty = out.ty;
             ce.uniform = false;
-            if (int_result) {
+            if (image.sampled_ms) {
+                ce.text = tmp_expr(
+                    int_result
+                        ? "call i32 @aurora.texture_fetch_i32_ms(i32 " +
+                              image.tex_desc + ", i32 " + cx + ", i32 " +
+                              cy + ", i32 " + ms_sample + ", i32 " +
+                              std::to_string(c) + ")"
+                        : "call float @aurora.texture_fetch_ms(i32 " +
+                              image.tex_desc + ", i32 " + cx + ", i32 " +
+                              cy + ", i32 " + ms_sample + ", i32 " +
+                              std::to_string(c) + ")");
+            } else if (int_result) {
                 ce.text = tmp_expr(
                     volume
                         ? "call i32 @aurora.texture_fetch_i32_3d(i32 " +
@@ -2589,9 +2634,7 @@ namespace spirv_detail {
             Emitted out;
             out.ty = "i32";
             out.uniform = false;
-            out.text = tmp_expr(
-                "call i32 @aurora.texture_sample_count(i32 " +
-                std::to_string(image.storage_desc) + ")");
+            out.text = "1";
             values_[ins.args[1]] = out;
             return true;
         }
@@ -2600,7 +2643,8 @@ namespace spirv_detail {
             return fail(error,
                         "OpImageQuerySamples requires an Image operand "
                         "extracted from a 2D sampled image");
-        if (image.sampled_1d || image.sampled_cube || image.sampled_volume)
+        if (image.sampled_1d || image.sampled_cube || image.sampled_volume ||
+            image.sampled_arrayed)
             return fail(error, "OpImageQuerySamples requires a 2D image");
         if (image.tex_desc.empty())
             return fail(error,
@@ -2609,8 +2653,10 @@ namespace spirv_detail {
         Emitted out;
         out.ty = "i32";
         out.uniform = false;
-        out.text = tmp_expr("call i32 @aurora.texture_sample_count(i32 " +
-                            image.tex_desc + ")");
+        out.text = image.sampled_ms
+                       ? tmp_expr("call i32 @aurora.texture_sample_count(i32 " +
+                                  image.tex_desc + ")")
+                       : "1";
         values_[ins.args[1]] = out;
         return true;
     }

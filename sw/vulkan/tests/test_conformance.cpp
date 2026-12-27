@@ -1626,6 +1626,15 @@ bool test_image_query_matrix(Ctx& ctx) {
                                     VK_SAMPLE_COUNT_8_BIT),
            "2D optimal colour attachment query advertises 4x/8x");
     EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
+                 VK_IMAGE_TILING_OPTIMAL,
+                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                     VK_IMAGE_USAGE_SAMPLED_BIT,
+                 0, &ifp) == VK_SUCCESS &&
+               ifp.sampleCounts == (VK_SAMPLE_COUNT_1_BIT |
+                                    VK_SAMPLE_COUNT_4_BIT |
+                                    VK_SAMPLE_COUNT_8_BIT),
+           "2D optimal colour+sampled query advertises 4x/8x");
+    EXPECT(query(VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_LINEAR,
                  VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, 0,
                  &ifp) == VK_SUCCESS &&
@@ -1919,9 +1928,32 @@ bool test_create_negative_matrix(Ctx& ctx) {
     fail("2x MSAA rejected", VK_IMAGE_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
          8, 8, 1, 1, 1, static_cast<VkSampleCountFlagBits>(2), 0,
          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
-    fail("4x sampled usage rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_R8G8B8A8_UNORM, 8, 8, 1, 1, 1, VK_SAMPLE_COUNT_4_BIT, 0,
-         sampled);
+    {
+        // Multisampled colour images now legally carry SAMPLED usage for
+        // sampler2DMS texelFetch sampling (and must still reject STORAGE).
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = sampled;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS, "4x sampled usage accepted");
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_STORAGE_BIT;
+        img = VK_NULL_HANDLE;
+        r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r != VK_SUCCESS, "4x storage usage rejected");
+    }
     fail("depth with sampled usage rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_D24_UNORM_S8_UINT, 8, 8, 1, 1, 1, one, 0, sampled);
     fail("D16 depth+sampled usage rejected", VK_IMAGE_TYPE_2D,

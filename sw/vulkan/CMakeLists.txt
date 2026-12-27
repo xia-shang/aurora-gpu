@@ -1119,6 +1119,20 @@ foreach(shader coopmat_bad_shape coopmat_bad_local coopmat_bad_type
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- multisampled 2D sampler2DMS fetch shaders ----------------------------
+foreach(shader msaa_fetch msaa_fetch_u msaa_fetch_i)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (sampler2DMS)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- integer sampled-image shaders (G6.6g) --------------------------------
 foreach(shader integer_fetch_u integer_fetch_i integer_sample_u
                integer_sample_i)
@@ -2247,7 +2261,8 @@ target_link_libraries(test_msaa PRIVATE vulkan_aurora)
 target_compile_definitions(test_msaa PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_msaa shader_triangle_vert shader_triangle_frag
-  shader_depth_tri_vert shader_depth_tri_frag)
+  shader_depth_tri_vert shader_depth_tri_frag
+  shader_msaa_fetch shader_msaa_fetch_u shader_msaa_fetch_i)
 add_test(NAME msaa_pipeline COMMAND test_msaa)
 
 # G6.5b: 4x/8x MSAA per-sample stencil (D24S8/D32S8) and fast clears

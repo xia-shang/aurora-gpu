@@ -2827,6 +2827,29 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_fetch_ms" ||
+        name == "@aurora.texture_fetch_i32_ms") {
+        // Multisampled 2D texel fetch: arguments (desc, x, y, sample,
+        // component).  ra+0=x, ra+1=y, ra+7=sample (the existing signed
+        // integer layer operand slot, unused by non-arrayed descriptors) and
+        // rb=ra+2 holds the TEX descriptor offset.  The descriptor MIP_COUNT
+        // high 16 bits carry the sample count (4/8).
+        int64_t comp = 0;
+        if (!int_arg(4, &comp)) return false;
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: MS TEX component out of range");
+        if (!put_arg(kArrBlock + 0, 1) || !put_arg(kArrBlock + 1, 2) ||
+            !put_arg(kArrBlock + 7, 3))
+            return false;
+        if (!put_desc(kArrBlock + 2, 0)) return false;
+        b_.emit(aisa::make_tld(kArrRd, kArrBlock, kArrBlock + 2));
+        const int out = alloc_regs(1);
+        if (out < 0) return false;
+        b_.emit(aisa::make_mov(out, kArrRd + static_cast<int>(comp)));
+        if (!emit_tex_alias_swap(out, kArrRd, comp, args[0])) return false;
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_sample_grad_array" ||
         name == "@aurora.texture_sample_dref_grad_array") {
         // ra+0=u, +1=v, +2..+5=gradients, +6=reference (dref), +7=layer.
@@ -2979,6 +3002,26 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_sample_count") {
+        int64_t desc = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (desc < 0 ||
+            desc + static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_BYTES) >
+                0x10000)
+            return fail("LLVM backend: texture sample-count descriptor offset "
+                        "out of range");
+        const int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(
+            rd,
+            static_cast<int32_t>(desc + abi::TEXTURE_MIP_COUNT),
+            aisa::TYP_U32));
+        materialize_int(kScratchC, 16);
+        b_.emit(aisa::make_alu(aisa::alu::SHR, rd, rd, kScratchC,
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.texture_width" ||
         name == "@aurora.texture_height" ||
         name == "@aurora.texture_mip_count" ||
@@ -3019,24 +3062,6 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
             b_.emit(aisa::make_alu(aisa::alu::SHR, rd, rd, kScratchC,
                                    aisa::TYP_U32));
         }
-        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
-        return true;
-    }
-    if (name == "@aurora.texture_sample_count") {
-        // The bounded sampled-image descriptor contract is 1x (no sample
-        // count field in the 48-byte TEX descriptor).  A future MSAA
-        // descriptor field would lower here via LDC; return the true 1x
-        // sample count without any host intrinsic.
-        int64_t desc = 0;
-        if (!int_arg(0, &desc)) return false;
-        if (desc < 0 ||
-            desc + static_cast<int64_t>(abi::TEXTURE_DESCRIPTOR_BYTES) >
-                0x10000)
-            return fail("LLVM backend: texture query descriptor offset out of "
-                        "range");
-        const int rd = alloc_regs(1);
-        if (rd < 0) return false;
-        materialize_int(rd, 1);
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }

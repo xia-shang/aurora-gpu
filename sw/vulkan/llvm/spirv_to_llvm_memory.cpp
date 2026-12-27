@@ -181,6 +181,7 @@ namespace spirv_detail {
             e.sampled_cube = img && img->image_dim == 3;
             e.sampled_volume = img && img->image_dim == 2;
             e.sampled_1d = img && img->image_dim == 0;
+            e.sampled_ms = img && img->image_ms != 0;
             e.sampled_subpass = img && img->image_dim == 6;
             e.tex_desc = p.tex_desc;
             e.uniform = true;

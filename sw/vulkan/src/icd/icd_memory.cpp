@@ -1386,15 +1386,18 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         const bool depth_msaa = is_depth_image_format(pCreateInfo->format);
-        // Colour MSAA images support COLOR_ATTACHMENT plus TRANSFER_SRC/DST
-        // and INPUT_ATTACHMENT (resolve/copy/input setup usage).
+        // Colour MSAA images support COLOR_ATTACHMENT plus TRANSFER_SRC/DST,
+        // INPUT_ATTACHMENT and SAMPLED (resolve/copy/input setup plus
+        // sampler2DMS texelFetch sampling; depth/stencil MSAA sampling is not
+        // implemented and rejects loudly below).
         // Depth/stencil MSAA accepts DEPTH_STENCIL_ATTACHMENT plus
         // TRANSFER_SRC/DST setup usage used by VK_KHR_depth_stencil_resolve.
         const VkImageUsageFlags msaa_color_allowed =
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+            VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_SAMPLED_BIT;
         const VkImageUsageFlags msaa_depth_allowed =
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -1410,7 +1413,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         if (msaa_bad) {
             ICD_ERROR("vkCreateImage: 4x/8x colour images support only "
                       "COLOR_ATTACHMENT/TRANSFER_SRC/TRANSFER_DST/"
-                      "INPUT_ATTACHMENT usage; got usage 0x%x",
+                      "INPUT_ATTACHMENT/SAMPLED usage; depth/stencil MSAA "
+                      "sampling is not implemented; got usage 0x%x",
                       static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }

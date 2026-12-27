@@ -547,13 +547,17 @@ namespace spirv_detail {
                         return im->image_dim == 0 || im->image_dim == 1 ||
                                im->image_dim == 3;  // 1D (incl. 1D array)
                     };
+                    const bool sampled_ms_ok =
+                        image->image_ms == 1 && image->image_dim == 1 &&
+                        image->image_arrayed == 0 && image->image_depth == 0;
                     if (!sampled_dim_ok(image) || image->image_depth > 1 ||
-                        image->image_arrayed > 1 || image->image_ms != 0 ||
+                        image->image_arrayed > 1 || image->image_ms > 1 ||
+                        (image->image_ms == 1 && !sampled_ms_ok) ||
                         image->image_sampled != 1)
                         return fail(error,
                                     "sampled image '" + label +
                                         "' is outside the sampled "
-                                        "2D/array/cube/3D subset");
+                                        "2D/array/cube/3D/sampler2DMS subset");
                     if (is_array && array_count < 2)
                         return fail(error,
                                     "image descriptor array '" + label +
@@ -879,6 +883,7 @@ namespace spirv_detail {
             bool sampled_volume = false;
             bool sampled_1d = false;
             bool sampled_depth = false;
+            bool sampled_ms = false;
             bool storage_1d = false;
             bool storage_arrayed = false;
             bool image_array = false;
@@ -905,6 +910,7 @@ namespace spirv_detail {
             bool sampled_volume = false;
             bool sampled_1d = false;
             bool sampled_depth = false;
+            bool sampled_ms = false;
             bool storage_1d = false;
             bool storage_arrayed = false;
             bool image_array = false;
@@ -1345,6 +1351,7 @@ namespace spirv_detail {
                     sampled_volume = image->image_dim == 2;
                     sampled_1d = image->image_dim == 0;
                     sampled_depth = image->image_depth != 0;
+                    sampled_ms = image->image_ms != 0;
                     sampled =
                         !is_int
                             ? aurora::BindingSlot::SampledType::Float
@@ -1421,9 +1428,9 @@ namespace spirv_detail {
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
                              kind, sampled, storage_format, sampled_arrayed,
                              sampled_cube, sampled_volume, sampled_1d,
-                             sampled_depth, storage_1d, storage_arrayed,
-                             image_array, runtime_array, count,
-                             input_attachment_index});
+                             sampled_depth, sampled_ms, storage_1d,
+                             storage_arrayed, image_array, runtime_array,
+                             count, input_attachment_index});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1441,6 +1448,7 @@ namespace spirv_detail {
             slot.sampled_volume = descs[i].sampled_volume;
             slot.sampled_1d = descs[i].sampled_1d;
             slot.sampled_depth = descs[i].sampled_depth;
+            slot.sampled_ms = descs[i].sampled_ms;
             slot.storage_1d = descs[i].storage_1d;
             slot.storage_arrayed = descs[i].storage_arrayed;
             slot.input_attachment_index =

@@ -143,6 +143,13 @@ struct BindingSlot {
     // sampled-image descriptors use a conservative R8_UNORM compare
     // descriptor whose compare op is NEVER and whose reads are zero.
     bool sampled_depth = false;
+    // Bounded multisampled 2D combined sampled image (sampler2DMS /
+    // isampler2DMS / usampler2DMS): OpImageFetch with an explicit Sample
+    // operand and OpImageQuerySamples.  The TEX descriptor carries the
+    // sample count 4/8 in the high 16 bits of TEXTURE_MIP_COUNT (non-arrayed
+    // 2D descriptor; rowPitch = width * bpp * samples) and the per-lane
+    // sample index in the TLD ra+7 operand slot.
+    bool sampled_ms = false;
     // Bounded 1D storage images (image1D / image1DArray).  The ICD requires
     // the bound VkImageView type to match (1D vs 1D_ARRAY) and a
     // VK_IMAGE_TYPE_1D image; non-1D storage images stay 2D.

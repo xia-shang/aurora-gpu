@@ -1,0 +1,25 @@
+#version 450
+// Multisampled signed-integer texel fetch (isampler2DMS ->
+// OpImageFetch i32 path with an explicit Sample operand).
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform isampler2DMS uTex;
+layout(std430, set = 0, binding = 1) buffer Out { ivec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    ivec2 p = ivec2(int((i & 3u) * 21u), int((i >> 2u) * 21u));
+    if (i == 16u) { p = ivec2(32, 32); }
+    int n = textureSamples(uTex);
+    int b = int(i) * 9;
+    data[b + 0] = texelFetch(uTex, p, 0);
+    data[b + 1] = texelFetch(uTex, p, 1);
+    data[b + 2] = texelFetch(uTex, p, 2);
+    data[b + 3] = texelFetch(uTex, p, 3);
+    if (n > 4) {
+        data[b + 4] = texelFetch(uTex, p, 4);
+        data[b + 5] = texelFetch(uTex, p, 5);
+        data[b + 6] = texelFetch(uTex, p, 6);
+        data[b + 7] = texelFetch(uTex, p, 7);
+    }
+    data[b + 8] = ivec4(n, 0, 0, 0);
+}

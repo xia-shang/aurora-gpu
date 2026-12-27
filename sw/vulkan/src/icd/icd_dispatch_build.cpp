@@ -516,7 +516,12 @@ bool fill_null_sampled_descriptor(VkDevice_T* device,
     std::memset(d, 0, aurora::abi::TEXTURE_DESCRIPTOR_BYTES);
     const uint32_t one = 1;
     const uint32_t height = 1;
-    const uint32_t row_pitch = 4;
+    // A null sampler2DMS descriptor advertises the minimum 4x MSAA layout
+    // over the zero page (rowPitch = width * 4 * samples, sample count in
+    // the MIP_COUNT high 16 bits) so texelFetch returns zero for all in-range
+    // samples and OpImageQuerySamples reports 4.
+    const uint32_t ms_samples = b.sampled_ms ? 4u : 1u;
+    const uint32_t row_pitch = 4u * ms_samples;
     uint32_t format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
     if (b.sampled_depth)
         format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
@@ -526,7 +531,9 @@ bool fill_null_sampled_descriptor(VkDevice_T* device,
         format = aurora::abi::TEXTURE_FORMAT_RGBA8_SINT;
     uint32_t high_word = 0;
     uint32_t flags = 0;
-    if (b.sampled_volume) {
+    if (b.sampled_ms) {
+        high_word = ms_samples;
+    } else if (b.sampled_volume) {
         high_word = aurora::abi::TEXTURE_MAX_DEPTH;
         flags |= aurora::abi::TEXTURE_FLAG_VOLUME;
     } else if (b.sampled_cube) {
@@ -629,6 +636,39 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const bool view_1d =
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_1D ||
                 img.view->view_type == VK_IMAGE_VIEW_TYPE_1D_ARRAY;
+            const bool view_ms =
+                image->info.samples != VK_SAMPLE_COUNT_1_BIT;
+            if (b.sampled_ms != view_ms) {
+                *error = b.sampled_ms
+                             ? "descriptor set " + std::to_string(b.set) +
+                                   " binding " + std::to_string(b.binding) +
+                                   " is a multisampled sampler2DMS and "
+                                   "requires a multisampled (4x/8x) 2D image "
+                                   "view"
+                             : "descriptor set " + std::to_string(b.set) +
+                                   " binding " + std::to_string(b.binding) +
+                                   " is a single-sampled sampler and cannot "
+                                   "sample a multisampled image (use "
+                                   "sampler2DMS with texelFetch)";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (view_ms) {
+                if (b.sampled_1d || b.sampled_cube || b.sampled_volume ||
+                    b.sampled_arrayed || view_arrayed || view_cube ||
+                    view_volume ||
+                    img.view->view_type != VK_IMAGE_VIEW_TYPE_2D ||
+                    image->info.mipLevels != 1 ||
+                    (img.view->mip_levels && img.view->mip_levels != 1)) {
+                    *error = "multisampled sampled images are bounded to "
+                             "single-mip, non-arrayed 2D sampler2DMS views "
+                             "of 4x/8x images";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                // The combined sampler state is ignored by sampler2DMS
+                // texelFetch (the descriptor is emitted with nearest
+                // filtering, CLAMP_TO_EDGE and no mip/LOD/border flags);
+                // only the 2D multisampled view shape is constrained above.
+            }
             if (b.sampled_1d != view_1d) {
                 *error = "descriptor set " + std::to_string(b.set) +
                          " binding " + std::to_string(b.binding) +
@@ -831,8 +871,9 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             const bool hdr_float_image =
                 is_astc_hdr_image_format(view_format);
             const VkSamplerReductionMode reduction_mode =
-                img.sampler ? img.sampler->reduction_mode
-                            : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
+                (img.sampler && !view_ms)
+                    ? img.sampler->reduction_mode
+                    : VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE;
             if (compare_on && !shadow_image) {
                 *error = "sampler compareEnable requires an R8/R16/D16/D32 "
                          "sampled image";
@@ -897,7 +938,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "format image (use usampler2D/isampler2D)";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (integer_image) {
+            if (integer_image && !view_ms) {
                 if (image->info.mipLevels != 1 ||
                     (img.view->mip_levels && img.view->mip_levels != 1)) {
                     *error = "integer sampled images support exactly one mip "
@@ -1011,7 +1052,7 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 depth = vg.depth;
                 row_pitch = static_cast<uint32_t>(vg.row_pitch);
             }
-            const uint32_t filter = img.sampler &&
+            const uint32_t filter = !view_ms && img.sampler &&
                                             img.sampler->filter ==
                                                 VK_FILTER_LINEAR
                                         ? 1u
@@ -1032,17 +1073,19 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
             };
             const uint32_t wrap_u =
-                img.sampler ? wrap_mode(img.sampler->address_u)
-                            : aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                (!view_ms && img.sampler)
+                    ? wrap_mode(img.sampler->address_u)
+                    : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             // 1D samples map to a height-1 2D descriptor with V fixed to 0;
             // addressModeV/W are ignored by 1D samplers, so keep them at
-            // clamp-to-edge in the descriptor.
+            // clamp-to-edge in the descriptor.  Multisampled texelFetch also
+            // ignores sampler address modes.
             const uint32_t wrap_v =
-                (!view_1d && img.sampler)
+                (!view_1d && !view_ms && img.sampler)
                     ? wrap_mode(img.sampler->address_v)
                     : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             const uint32_t wrap_w =
-                (view_volume && img.sampler)
+                (view_volume && !view_ms && img.sampler)
                     ? wrap_mode(img.sampler->address_w)
                     : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             uint8_t* d = constants->data() + tex;
@@ -1259,7 +1302,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                            : 1u;
             const uint32_t layer_count =
                 (view_cube || view_arrayed) ? img.view->layer_count : 0u;
-            const uint32_t high_word = view_volume ? depth : layer_count;
+            // Multisampled 2D descriptors encode the 4x/8x sample count in
+            // the MIP_COUNT high 16 bits (replacing the zero layer count);
+            // rowPitch is width * bpp * samples in the MSAA image layout.
+            const uint32_t ms_samples =
+                view_ms ? static_cast<uint32_t>(image->info.samples) : 0u;
+            const uint32_t high_word =
+                view_volume ? depth : (view_ms ? ms_samples : layer_count);
             const uint32_t mip_word =
                 (mip_count & 0xFFFFu) | (high_word << 16);
             const uint32_t mip_stride = 0;  // packed ladder (ICD layout)
@@ -1279,10 +1328,10 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                              << aurora::abi::TEXTURE_ADDRESS_W_SHIFT;
             }
             if (srgb) flags |= aurora::abi::TEXTURE_FLAG_SRGB;
-            if (img.sampler &&
+            if (!view_ms && img.sampler &&
                 img.sampler->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
                 flags |= aurora::abi::TEXTURE_FLAG_TRILINEAR;
-            if (img.sampler && img.sampler->max_anisotropy > 1) {
+            if (!view_ms && img.sampler && img.sampler->max_anisotropy > 1) {
                 const uint32_t code =
                     img.sampler->max_anisotropy >= 8 ? 3u
                     : img.sampler->max_anisotropy >= 4 ? 2u

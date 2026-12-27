@@ -1013,8 +1013,8 @@ bool test_validation(GfxContext& ctx) {
                "1x alpha-to-one rejected loudly");
         vkDestroyRenderPass(ctx.device, rp1, nullptr);
     }
-    // G6.5c: non-RGBA8 4x MSAA colour targets are supported; multisampled
-    // sampled usage stays rejected loudly.
+    // G6.5c: non-RGBA8 4x MSAA colour targets are supported, including
+    // SAMPLED usage for sampler2DMS texelFetch sampling.
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -1032,14 +1032,13 @@ bool test_validation(GfxContext& ctx) {
     ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                VK_IMAGE_USAGE_SAMPLED_BIT;
     img = VK_NULL_HANDLE;
-    EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "sampled 4x MSAA colour target rejected");
+    EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) == VK_SUCCESS,
+           "sampled 4x MSAA colour target accepted");
     if (img) vkDestroyImage(ctx.device, img, nullptr);
     vkDestroyRenderPass(ctx.device, rp, nullptr);
     std::printf("sample_shading: validation: fractional minSampleShading "
-                "accepted; <=0/>1, 1x alpha flags and sampled MSAA target "
-                "rejected\n");
+                "and sampled MSAA colour target accepted; <=0/>1 and 1x "
+                "alpha flags rejected\n");
     return true;
 }
 
