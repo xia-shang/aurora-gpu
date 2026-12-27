@@ -1766,8 +1766,12 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         ycbcr_plane_aspect
             ? ycbcr_plane_compatible_format(img->info.format, ycbcr_plane_idx)
             : VK_FORMAT_UNDEFINED;
+    // A multi-planar plane view may use any supported format compatible with
+    // the plane's format compatibility class (for the 8-bit planar formats:
+    // 8-bit views of R8_UNORM planes and 16-bit views of R8G8_UNORM planes).
     const bool ycbcr_plane_candidate =
-        ycbcr_plane_aspect && view_format == ycbcr_plane_format &&
+        ycbcr_plane_aspect && is_supported_image_format(view_format) &&
+        formats_compatible(ycbcr_plane_format, view_format) &&
         pCreateInfo->viewType == VK_IMAGE_VIEW_TYPE_2D;
     if (!img->view_formats.empty() &&
         std::find(img->view_formats.begin(), img->view_formats.end(),
@@ -2055,10 +2059,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                           "VkSamplerYcbcrConversionInfo");
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (cm.r != VK_COMPONENT_SWIZZLE_IDENTITY ||
-                cm.g != VK_COMPONENT_SWIZZLE_IDENTITY ||
-                cm.b != VK_COMPONENT_SWIZZLE_IDENTITY ||
-                cm.a != VK_COMPONENT_SWIZZLE_IDENTITY) {
+            if (!ycbcr_component_mapping_identity(cm)) {
                 ICD_ERROR("vkCreateImageView: YCbCr COLOR aspect image views "
                           "require the identity component mapping");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -2066,7 +2067,7 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         } else if (ycbcr_plane_aspect) {
             if (!ycbcr_plane_candidate) {
                 ICD_ERROR("vkCreateImageView: YCbCr plane %u view format %d "
-                          "must be the compatible format %d",
+                          "must be compatible with the plane format %d",
                           ycbcr_plane_idx, static_cast<int>(view_format),
                           static_cast<int>(ycbcr_plane_format));
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;

@@ -77,17 +77,26 @@ bool build_ycbcr_config(const VkSamplerYcbcrConversionCreateInfo* ci,
                      "chroma reconstruction feature bit (not advertised)";
         return false;
     }
-    const VkComponentMapping& cm = ci->components;
-    if (!valid_swizzle(cm.r) || !valid_swizzle(cm.g) ||
-        !valid_swizzle(cm.b) || !valid_swizzle(cm.a)) {
+    const VkComponentMapping raw_cm = ci->components;
+    if (!valid_swizzle(raw_cm.r) || !valid_swizzle(raw_cm.g) ||
+        !valid_swizzle(raw_cm.b) || !valid_swizzle(raw_cm.a)) {
         if (error)
             *error = "invalid component swizzle (r=" +
-                     std::to_string(static_cast<int>(cm.r)) +
-                     ", g=" + std::to_string(static_cast<int>(cm.g)) +
-                     ", b=" + std::to_string(static_cast<int>(cm.b)) +
-                     ", a=" + std::to_string(static_cast<int>(cm.a)) + ")";
+                     std::to_string(static_cast<int>(raw_cm.r)) +
+                     ", g=" + std::to_string(static_cast<int>(raw_cm.g)) +
+                     ", b=" + std::to_string(static_cast<int>(raw_cm.b)) +
+                     ", a=" + std::to_string(static_cast<int>(raw_cm.a)) + ")";
         return false;
     }
+    // Explicit R/G/B/A mappings that select each component's own format
+    // channel are semantically identical to VK_COMPONENT_SWIZZLE_IDENTITY.
+    // Normalize them so downstream validation, config encoding and
+    // conversion-equality checks treat both spellings identically.
+    VkComponentMapping cm = raw_cm;
+    if (cm.r == VK_COMPONENT_SWIZZLE_R) cm.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+    if (cm.g == VK_COMPONENT_SWIZZLE_G) cm.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+    if (cm.b == VK_COMPONENT_SWIZZLE_B) cm.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+    if (cm.a == VK_COMPONENT_SWIZZLE_A) cm.a = VK_COMPONENT_SWIZZLE_IDENTITY;
     const bool x_sub = ycbcr_x_subsampled(ci->format);
     const bool y_sub = ycbcr_y_subsampled(ci->format);
     if (x_sub || y_sub) {

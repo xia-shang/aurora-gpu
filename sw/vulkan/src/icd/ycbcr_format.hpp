@@ -41,7 +41,8 @@ inline bool ycbcr_config_equal(const YcbcrConfig& a, const YcbcrConfig& b) {
 }
 
 // Bounded core Vulkan 1.1 multi-planar UNORM formats:
-//   2-plane: G8_B8R8_2PLANE_420_UNORM, G8_B8R8_2PLANE_422_UNORM
+//   2-plane: G8_B8R8_2PLANE_420_UNORM, G8_B8R8_2PLANE_422_UNORM,
+//            G8_B8R8_2PLANE_444_UNORM
 //   3-plane: G8_B8_R8_3PLANE_420_UNORM, G8_B8_R8_3PLANE_422_UNORM,
 //            G8_B8_R8_3PLANE_444_UNORM
 // 10/12/16-bit and single-plane 422 packed formats are not advertised; their
@@ -50,6 +51,7 @@ inline bool ycbcr_config_equal(const YcbcrConfig& a, const YcbcrConfig& b) {
 inline bool is_ycbcr_planar_format(VkFormat format) {
     return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
            format == VK_FORMAT_G8_B8R8_2PLANE_422_UNORM ||
+           format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM ||
            format == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
            format == VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM ||
            format == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
@@ -68,7 +70,8 @@ inline bool is_ycbcr_422_format(VkFormat format) {
            format == VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM;
 }
 inline bool is_ycbcr_444_format(VkFormat format) {
-    return format == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
+    return format == VK_FORMAT_G8_B8R8_2PLANE_444_UNORM ||
+           format == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
 }
 inline bool ycbcr_x_subsampled(VkFormat format) {
     return format == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
@@ -104,6 +107,8 @@ inline uint32_t ycbcr_internal_format(VkFormat format) {
             return aurora::ycbcr::TEXTURE_FORMAT_G8_B8R8_2PLANE_420;
         case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
             return aurora::ycbcr::TEXTURE_FORMAT_G8_B8R8_2PLANE_422;
+        case VK_FORMAT_G8_B8R8_2PLANE_444_UNORM:
+            return aurora::ycbcr::TEXTURE_FORMAT_G8_B8R8_2PLANE_444;
         case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
             return aurora::ycbcr::TEXTURE_FORMAT_G8_B8_R8_3PLANE_420;
         case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
@@ -122,7 +127,9 @@ inline uint32_t ycbcr_plane_row_pitch(VkFormat format, uint32_t plane,
     if (plane == 0 || !is_ycbcr_planar_format(format)) return width;
     if (is_ycbcr_3plane_format(format))
         return ycbcr_plane_width(format, plane, width);
-    return width;  // 2-plane interleaved chroma has one byte pair per width
+    // 2-plane interleaved Cb,Cr chroma: width bytes for x-subsampled formats,
+    // 2*width bytes for 4:4:4.
+    return ycbcr_x_subsampled(format) ? width : width * 2u;
 }
 inline uint64_t ycbcr_plane_internal_offset(VkFormat format, uint32_t width,
                                             uint32_t height, uint32_t plane) {
@@ -153,11 +160,27 @@ inline VkFormat ycbcr_plane_compatible_format(VkFormat format,
     return (plane <= 2) ? VK_FORMAT_R8_UNORM : VK_FORMAT_UNDEFINED;
 }
 
+// A component mapping is identity-equivalent when each component either uses
+// the identity swizzle or explicitly selects its own format component
+// (R/G/B/A).  Vulkan CTS exercises both spellings interchangeably for Y'CbCr
+// conversion objects and COLOR-aspect image views.
+inline bool ycbcr_component_is_identity(VkComponentSwizzle s,
+                                        VkComponentSwizzle own) {
+    return s == VK_COMPONENT_SWIZZLE_IDENTITY || s == own;
+}
+inline bool ycbcr_component_mapping_identity(const VkComponentMapping& cm) {
+    return ycbcr_component_is_identity(cm.r, VK_COMPONENT_SWIZZLE_R) &&
+           ycbcr_component_is_identity(cm.g, VK_COMPONENT_SWIZZLE_G) &&
+           ycbcr_component_is_identity(cm.b, VK_COMPONENT_SWIZZLE_B) &&
+           ycbcr_component_is_identity(cm.a, VK_COMPONENT_SWIZZLE_A);
+}
+
 // Convert/validate VkSamplerYcbcrConversionCreateInfo against the Vulkan 1.1
 // valid usage rules for the supported format/feature subset.  On failure fills
 // error and returns false; on success populates config (including the
-// descriptor configuration word).  forceExplicitReconstruction is rejected
-// loudly because the explicit reconstruction feature bit is not advertised.
+// descriptor configuration word).  Explicit chroma reconstruction is not
+// advertised (the fixed host/RTL TMU contract implements implicit chroma
+// reconstruction), so forceExplicitReconstruction is rejected loudly.
 bool build_ycbcr_config(const VkSamplerYcbcrConversionCreateInfo* create_info,
                         YcbcrConfig* config, std::string* error);
 

@@ -853,6 +853,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                     return false;
                 y8 = bilin8(c00, c10, c01, c11, tx, ty);
             }
+            // Implicit chroma reconstruction coordinate: cosited-even
+            // applies the half-luma-texel alignment (0.25 chroma texels) and
+            // midpoint samples the chroma grid directly, before either
+            // nearest selection or bilinear chroma filtering.
             const uint64_t chroma_u =
                 ycbcr_xsub
                     ? ((luma_u + (x_cosited ? 32768ull : 0ull)) >> 1)
@@ -1018,7 +1022,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          " (RGBA8_UNORM/SRGB/UINT/SINT, BC1..BC5, "
                          "R8/R16/D16/D32, ASTC LDR 16..59, ASTC HDR RGBA16F "
                          "2D 64..77, ASTC HDR RGBA16F 2D-slice volumes "
-                         "78..91, YCbCr 96..100; 60..63 and 92..95 "
+                         "78..91, YCbCr 96..101; 60..63 and 92..95 "
                          "reserved)");
     }
     if (astc_hdr_profile && (!astc_fmt || (format & 1u) != 0)) {

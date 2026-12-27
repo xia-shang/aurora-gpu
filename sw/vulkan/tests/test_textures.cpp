@@ -1999,7 +1999,7 @@ bool test_integer(Ctx& ctx, const char* out_path) {
                             VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
     }
 
-    // ---- negative: implicit-LOD integer shader fails pipeline creation --
+    // ---- positive: implicit-LOD integer sampling lowers to Lod-0 TEX --
     {
         VkRenderPass imp_rp = VK_NULL_HANDLE;
         bool rp_ok = create_render_pass(ctx, &imp_rp);
@@ -2008,10 +2008,10 @@ bool test_integer(Ctx& ctx, const char* out_path) {
         const bool made =
             rp_ok && create_texture_pipeline(ctx, imp_rp, "integer_implicit",
                                              &imp, kW, 1, &pipe_result);
-        EXPECT(!made && pipe_result != VK_SUCCESS,
-               "integer implicit-LOD shader rejected at pipeline creation");
-        if (!made && pipe_result != VK_SUCCESS)
-            std::printf("ok   integer implicit-LOD shader rejected loudly\n");
+        EXPECT(made && pipe_result == VK_SUCCESS,
+               "integer implicit-LOD shader accepted at pipeline creation");
+        if (made && pipe_result == VK_SUCCESS)
+            std::printf("ok   integer implicit-LOD shader accepted (Lod-0)\n");
         destroy_pipeline(ctx, &imp);
         if (imp_rp) vkDestroyRenderPass(ctx.device, imp_rp, nullptr);
     }

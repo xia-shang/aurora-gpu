@@ -43,13 +43,17 @@ YcbcrCopySide ycbcr_copy_side(const VkImage_T* img,
         return s;
     }
     if (sub.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT) return s;
-    if (img->info.format == VK_FORMAT_R8_UNORM) {
+    if (is_depth_image_format(img->info.format) ||
+        is_compressed_image_format(img->info.format))
+        return s;
+    // Any supported single-plane format in the same 1-byte/2-byte plane
+    // compatibility class as a Y'CbCr plane is a valid raw-block copy
+    // endpoint (R8_UNORM/R8_UINT/R8_SINT/..., R8G8_*/R16_*/...).
+    const uint32_t bpp = format_bytes_per_pixel(img->info.format);
+    if (bpp == 1) {
         s.bpp = 1;
         s.plane = 0;
-    } else if (img->info.format == VK_FORMAT_R8G8_UNORM ||
-               img->info.format == VK_FORMAT_R16_UNORM) {
-        // R16_UNORM is in the same 16-bit copy-compatibility class as the
-        // interleaved Cb,Cr pair plane (R8G8_UNORM) for raw byte copies.
+    } else if (bpp == 2) {
         s.bpp = 2;
         s.plane = 1;
     } else {

@@ -2201,12 +2201,12 @@ void test_integer_textures() {
                     lr.result.code.size(),
                     c.use_fetch ? "TLD" : "TEX");
     }
-    aurora::LlvmCompileResult bad = llvm_compile(shader("integer_implicit.frag.spv"));
-    CHECK(!bad.result.ok, "integer implicit-LOD sampling rejected");
-    CHECK(bad.result.error.find("integer") != std::string::npos &&
-              bad.result.error.find("implicit-LOD") != std::string::npos,
-          "integer implicit-LOD diagnostic names integer sampling");
-    std::printf("  integer textures/LLVM: uvec4/ivec4 fetch + Lod-0 sample\n");
+    aurora::LlvmCompileResult imp = llvm_compile(shader("integer_implicit.frag.spv"));
+    CHECK(imp.result.ok, "integer implicit-LOD sampling lowers to Lod-0 TEX");
+    CHECK(imp.spirv_ir.find("@aurora.texture_sample_i32") != std::string::npos,
+          "integer implicit-LOD uses the i32 TEX intrinsic");
+    std::printf("  integer textures/LLVM: uvec4/ivec4 fetch + Lod-0/implicit "
+                "sample\n");
 }
 
 void test_coopmat() {

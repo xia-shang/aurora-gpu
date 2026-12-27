@@ -618,6 +618,7 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
             return 4;
         case VK_FORMAT_G8_B8R8_2PLANE_420_UNORM:
         case VK_FORMAT_G8_B8R8_2PLANE_422_UNORM:
+        case VK_FORMAT_G8_B8R8_2PLANE_444_UNORM:
         case VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM:
         case VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM:
         case VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM:
@@ -1282,7 +1283,9 @@ void compute_format_properties(VkFormat format, VkFormatProperties* out) {
     if (is_ycbcr_planar_format(format)) {
         // Bounded multi-planar support: sampled/transfer plus cosited/midpoint
         // chroma location and linear reconstruction/filter features implemented
-        // on both host and RTL TMU.  No DISJOINT, storage or attachment role.
+        // on both host and RTL TMU.  Explicit reconstruction is not advertised
+        // (the fixed TMU tap budget implements the implicit chroma contract),
+        // and there is no DISJOINT, storage or attachment role.
         const VkFormatFeatureFlags ycbcr_features =
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |

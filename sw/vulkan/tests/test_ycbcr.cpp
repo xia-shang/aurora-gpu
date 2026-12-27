@@ -62,7 +62,10 @@ bool fmt_is_3plane(VkFormat f) {
            f == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
 }
 bool fmt_xsub(VkFormat f) {
-    return f != VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM;
+    return f == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
+           f == VK_FORMAT_G8_B8R8_2PLANE_422_UNORM ||
+           f == VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM ||
+           f == VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM;
 }
 bool fmt_ysub(VkFormat f) {
     return f == VK_FORMAT_G8_B8R8_2PLANE_420_UNORM ||
@@ -886,6 +889,7 @@ bool test_features_and_conversion(Ctx& ctx) {
     const std::vector<VkFormat> kSupported = {
         VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
         VK_FORMAT_G8_B8R8_2PLANE_422_UNORM,
+        VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
         VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM,
         VK_FORMAT_G8_B8_R8_3PLANE_422_UNORM,
         VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM,
@@ -950,10 +954,10 @@ bool test_features_and_conversion(Ctx& ctx) {
                    VK_ERROR_FORMAT_NOT_SUPPORTED,
                "YCbCr storage usage format rejected");
     }
-    for (VkFormat unsupported : {VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
-                                 VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
-                                 VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM,
-                                 VK_FORMAT_G8B8G8R8_422_UNORM}) {
+    for (VkFormat unsupported : {
+             VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+             VK_FORMAT_G16_B16_R16_3PLANE_420_UNORM,
+             VK_FORMAT_G8B8G8R8_422_UNORM}) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(ctx.phys, unsupported, &fp);
         EXPECT(fp.linearTilingFeatures == 0 && fp.optimalTilingFeatures == 0 &&
@@ -1019,6 +1023,9 @@ bool test_features_and_conversion(Ctx& ctx) {
     a_one.a = VK_COMPONENT_SWIZZLE_ONE;
     VkComponentMapping a_zero = ident;
     a_zero.a = VK_COMPONENT_SWIZZLE_ZERO;
+    VkComponentMapping implicit_ident = {
+        VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+        VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     for (VkFormat fmt : kSupported) {
         for (auto model : {VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY,
                            VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_IDENTITY,
@@ -1028,30 +1035,27 @@ bool test_features_and_conversion(Ctx& ctx) {
             for (auto range : {VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
                                VK_SAMPLER_YCBCR_RANGE_ITU_NARROW}) {
                 for (const VkComponentMapping& cm :
-                     {ident, a_one, a_zero}) {
+                     {ident, implicit_ident, a_one, a_zero}) {
                     VkSamplerYcbcrConversion c = create_conversion(
                         ctx, fmt, model, range,
                         VK_CHROMA_LOCATION_COSITED_EVEN,
                         VK_CHROMA_LOCATION_MIDPOINT, VK_FILTER_LINEAR, cm);
                     EXPECT(c != VK_NULL_HANDLE,
-                           "conversion create model/range/offset/filter "
-                           "positive");
+                           "conversion create model/range/offset/filter/"
+                           "swizzle positive");
                     if (c) vkDestroySamplerYcbcrConversion(ctx.device, c,
                                                            nullptr);
                 }
             }
         }
-        if (fmt_xsub(fmt) || fmt_ysub(fmt) ||
-            fmt == VK_FORMAT_G8_B8_R8_3PLANE_444_UNORM) {
-            VkSamplerYcbcrConversion c = create_conversion(
-                ctx, fmt, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
-                VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
-                VK_CHROMA_LOCATION_COSITED_EVEN,
-                VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, swap);
-            EXPECT(c != VK_NULL_HANDLE,
-                   "conversion R/B chroma swap swizzle positive");
-            if (c) vkDestroySamplerYcbcrConversion(ctx.device, c, nullptr);
-        }
+        VkSamplerYcbcrConversion c = create_conversion(
+            ctx, fmt, VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+            VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+            VK_CHROMA_LOCATION_COSITED_EVEN,
+            VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, swap);
+        EXPECT(c != VK_NULL_HANDLE,
+               "conversion R/B chroma swap swizzle positive");
+        if (c) vkDestroySamplerYcbcrConversion(ctx.device, c, nullptr);
     }
     auto bad_conversion = [&](const char* msg, VkFormat fmt,
                               VkSamplerYcbcrModelConversion model,
@@ -1252,6 +1256,18 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
     EXPECT(!create_ycbcr_view(ctx, vimg, kFmt, conv, VK_IMAGE_VIEW_TYPE_2D,
                               VK_IMAGE_ASPECT_COLOR_BIT, view_swz),
            "YCbCr view non-identity components rejected");
+    {
+        const VkComponentMapping rgb_identity_alias = {
+            VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G,
+            VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+        Image av = img;
+        av.view = VK_NULL_HANDLE;
+        EXPECT(create_ycbcr_view(ctx, av, kFmt, conv, VK_IMAGE_VIEW_TYPE_2D,
+                                 VK_IMAGE_ASPECT_COLOR_BIT,
+                                 rgb_identity_alias),
+               "YCbCr view explicit R/G/B/A identity mapping positive");
+        if (av.view) vkDestroyImageView(ctx.device, av.view, nullptr);
+    }
     EXPECT(!create_ycbcr_view(ctx, vimg, kFmt, conv,
                               VK_IMAGE_VIEW_TYPE_2D_ARRAY,
                               VK_IMAGE_ASPECT_COLOR_BIT),
@@ -1274,6 +1290,33 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
                                   VK_IMAGE_VIEW_TYPE_2D,
                                   VK_IMAGE_ASPECT_PLANE_0_BIT, ident, true),
                "YCbCr plane view with conversion info rejected");
+        if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
+        // Compatible format-class plane views (8-bit R8_UINT/R8_SINT on
+        // plane 0; 16-bit R8G8_UINT/R16_UNORM/R16_UINT/R16_SINT on plane 1).
+        for (VkFormat pf : {VK_FORMAT_R8_UINT, VK_FORMAT_R8_SINT}) {
+            pv.view = VK_NULL_HANDLE;
+            EXPECT(create_ycbcr_view(ctx, pv, pf, VK_NULL_HANDLE,
+                                     VK_IMAGE_VIEW_TYPE_2D,
+                                     VK_IMAGE_ASPECT_PLANE_0_BIT, ident,
+                                     false),
+                   "YCbCr plane 0 compatible format-class view positive");
+            if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
+        }
+        for (VkFormat pf : {VK_FORMAT_R8G8_UINT, VK_FORMAT_R16_UNORM,
+                            VK_FORMAT_R16_UINT, VK_FORMAT_R16_SINT}) {
+            pv.view = VK_NULL_HANDLE;
+            EXPECT(create_ycbcr_view(ctx, pv, pf, VK_NULL_HANDLE,
+                                     VK_IMAGE_VIEW_TYPE_2D,
+                                     VK_IMAGE_ASPECT_PLANE_1_BIT, ident,
+                                     false),
+                   "YCbCr plane 1 compatible format-class view positive");
+            if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
+        }
+        pv.view = VK_NULL_HANDLE;
+        EXPECT(!create_ycbcr_view(ctx, pv, VK_FORMAT_R8_UNORM, VK_NULL_HANDLE,
+                                  VK_IMAGE_VIEW_TYPE_2D,
+                                  VK_IMAGE_ASPECT_PLANE_1_BIT, ident, false),
+               "YCbCr plane 1 format-incompatible view rejected");
         if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
     }
 
@@ -1539,6 +1582,71 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
         destroy_image(ctx, &img3);
     }
 
+    // 2-plane 4:4:4 layout/memory/copy/plane-view validation: luma 64 bytes,
+    // full-size interleaved Cb,Cr plane 128 bytes (row pitch 2*width).
+    {
+        const VkFormat k2444 = VK_FORMAT_G8_B8R8_2PLANE_444_UNORM;
+        Image img444;
+        bool c4 = create_ycbcr_image(
+            ctx, k2444, 8, 8,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            &img444);
+        VkMemoryRequirements req{};
+        if (c4)
+            vkGetImageMemoryRequirements(ctx.device, img444.image, &req);
+        EXPECT(c4 && req.size == 192 && req.alignment == 64,
+               "2-plane 444 memory size/alignment");
+        if (c4) {
+            VkSubresourceLayout l0{}, l1{};
+            VkImageSubresource sr{};
+            sr.aspectMask = VK_IMAGE_ASPECT_PLANE_0_BIT;
+            vkGetImageSubresourceLayout(ctx.device, img444.image, &sr, &l0);
+            sr.aspectMask = VK_IMAGE_ASPECT_PLANE_1_BIT;
+            vkGetImageSubresourceLayout(ctx.device, img444.image, &sr, &l1);
+            EXPECT(l0.offset == 0 && l0.rowPitch == 8 && l0.size == 64 &&
+                       l1.offset == 64 && l1.rowPitch == 16 &&
+                       l1.size == 128,
+                   "2-plane 444 subresource layouts");
+            std::vector<uint8_t> y(64), c(128);
+            for (size_t i = 0; i < y.size(); ++i) y[i] = uint8_t(9 + i * 3);
+            for (size_t i = 0; i < c.size(); ++i)
+                c[i] = uint8_t((i * 29 + 5) & 0xFF);
+            bool cok = upload_plane(ctx, img444, k2444, 0, 8, 8, y) &&
+                       upload_plane(ctx, img444, k2444, 1, 8, 8, c);
+            std::vector<uint8_t> gy, gc;
+            cok = cok && download_plane(ctx, img444, k2444, 0, 8, 8, &gy) &&
+                  download_plane(ctx, img444, k2444, 1, 8, 8, &gc);
+            EXPECT(cok && gy == y && gc == c,
+                   "2-plane 444 plane upload/download byte-exact");
+            cok = upload_plane(ctx, img444, k2444, 0, 8, 8, y, true) &&
+                  upload_plane(ctx, img444, k2444, 1, 8, 8, c, true);
+            gy.clear();
+            gc.clear();
+            cok = cok &&
+                  download_plane(ctx, img444, k2444, 0, 8, 8, &gy, true) &&
+                  download_plane(ctx, img444, k2444, 1, 8, 8, &gc, true);
+            EXPECT(cok && gy == y && gc == c,
+                   "2-plane 444 copy2 plane upload/download byte-exact");
+            Image pv{};
+            pv.image = img444.image;
+            EXPECT(create_ycbcr_view(ctx, pv, VK_FORMAT_R8G8_UNORM,
+                                     VK_NULL_HANDLE, VK_IMAGE_VIEW_TYPE_2D,
+                                     VK_IMAGE_ASPECT_PLANE_1_BIT, ident,
+                                     false),
+                   "2-plane 444 R8G8_UNORM plane 1 view positive");
+            if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
+            pv.view = VK_NULL_HANDLE;
+            EXPECT(create_ycbcr_view(ctx, pv, VK_FORMAT_R16_UNORM,
+                                     VK_NULL_HANDLE, VK_IMAGE_VIEW_TYPE_2D,
+                                     VK_IMAGE_ASPECT_PLANE_1_BIT, ident,
+                                     false),
+                   "2-plane 444 R16_UNORM compatible plane 1 view positive");
+            if (pv.view) vkDestroyImageView(ctx.device, pv.view, nullptr);
+        }
+        destroy_image(ctx, &img444);
+    }
+
     // Image-to-image copy between 2-plane YCbCr chroma plane 1 and
     // compatible single-plane formats R8G8_UNORM / R16_UNORM.
     for (VkFormat compat : {VK_FORMAT_R8G8_UNORM, VK_FORMAT_R16_UNORM}) {
@@ -1672,7 +1780,7 @@ bool test_image_view_sampler_copies(Ctx& ctx) {
 // RefBackend sampling against CPU reference + differential dump.
 // ---------------------------------------------------------------------------
 bool test_sampling(Ctx& ctx, const char* out_path) {
-    constexpr uint32_t kCases = 16;
+    constexpr uint32_t kCases = 17;
     constexpr uint32_t kPlaneViewCases = 3;
     constexpr uint32_t kLanes = 64;
     constexpr uint32_t kOutBytes = kLanes * 16;
@@ -1777,6 +1885,12 @@ bool test_sampling(Ctx& ctx, const char* out_path) {
          VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
          VK_CHROMA_LOCATION_COSITED_EVEN,
          VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_NEAREST, ident},
+        {"2plane_444_601_full_cosited_linear",
+         VK_FORMAT_G8_B8R8_2PLANE_444_UNORM,
+         VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601,
+         VK_SAMPLER_YCBCR_RANGE_ITU_FULL,
+         VK_CHROMA_LOCATION_COSITED_EVEN,
+         VK_CHROMA_LOCATION_COSITED_EVEN, VK_FILTER_LINEAR, ident},
     };
     Pipeline pipe{};
     if (!create_pipeline(ctx, &pipe)) {

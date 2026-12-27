@@ -4,7 +4,7 @@ The model mirrors the shared descriptor/config, plane geometry and pixel-math
 contract used by the Vulkan ICD, RefBackend and RTL TMU for the bounded core
 Vulkan 1.1 multi-planar UNORM subset:
 
-* internal descriptor IDs 96..100: 2-plane 4:2:0/4:2:2 and 3-plane
+* internal descriptor IDs 96..101: 2-plane 4:2:0/4:2:2/4:4:4 and 3-plane
   4:2:0/4:2:2/4:4:4;
 * plane 0 is width*height bytes; plane 1 starts at align64(rowPitch*height)
   and plane 2 (3-plane) at align64(plane1 + chroma plane bytes);
@@ -23,6 +23,7 @@ TEXTURE_FORMATS = {
     98: ("3plane", "420"),
     99: ("3plane", "422"),
     100: ("3plane", "444"),
+    101: ("2plane", "444"),
 }
 MODEL_RGB_IDENTITY = 0
 MODEL_YCBCR_IDENTITY = 1
@@ -171,8 +172,9 @@ def plane_layout(fmt: int, width: int, height: int) -> list[tuple[int, int, int]
     luma = width * height
     p1 = align64(luma)
     if kind == "2plane":
-        p1_bytes = width * ch  # interleaved Cb,Cr pairs: 2 bytes * cw
-        return [(0, width, luma), (p1, width, p1_bytes)]
+        p1_bytes = cw * 2 * ch  # interleaved Cb,Cr pairs: 2 bytes * cw
+        p1_pitch = (width if xsub else width * 2)
+        return [(0, width, luma), (p1, p1_pitch, p1_bytes)]
     cbytes = cw * ch
     p2 = align64(p1 + cbytes)
     return [(0, width, luma), (p1, cw, cbytes), (p2, cw, cbytes)]
@@ -227,6 +229,8 @@ def sample_bits(fmt: int, luma: list[int], chroma: list[tuple[int, int]],
                     luma[iy1 * width + ix0], luma[iy1 * width + ix1], tx, ty)
     xcos = bool(config & FLAG_X_COSITED)
     ycos = bool(config & FLAG_Y_COSITED)
+    # Implicit chroma reconstruction coordinate: cosited-even applies the
+    # half-luma-texel alignment before nearest selection or chroma filtering.
     cu = ((luma_u + (32768 if xcos else 0)) >> 1) if xsub else luma_u
     cv = ((luma_v + (32768 if ycos else 0)) >> 1) if ysub else luma_v
     if not linear:
@@ -260,7 +264,7 @@ def f32_to_q16_clamp(bits_or_float) -> int:
 
 class YcbcrModelTests(unittest.TestCase):
     def test_formats_and_plane_layout(self):
-        self.assertEqual(set(TEXTURE_FORMATS), {96, 97, 98, 99, 100})
+        self.assertEqual(set(TEXTURE_FORMATS), {96, 97, 98, 99, 100, 101})
         self.assertEqual(plane_layout(96, 8, 8),
                          [(0, 8, 64), (64, 8, 32)])
         self.assertEqual(plane_layout(97, 8, 8),
@@ -271,6 +275,10 @@ class YcbcrModelTests(unittest.TestCase):
                          [(0, 8, 64), (64, 4, 32), (128, 4, 32)])
         self.assertEqual(plane_layout(100, 8, 4),
                          [(0, 8, 32), (64, 8, 32), (128, 8, 32)])
+        self.assertEqual(plane_layout(101, 8, 8),
+                         [(0, 8, 64), (64, 16, 128)])
+        self.assertEqual(plane_layout(101, 7, 13),
+                         [(0, 7, 91), (128, 14, 182)])
         self.assertEqual(plane1_offset(10, 8), (80 + 63) & ~63)
         self.assertEqual(plane1_offset(8, 8), 64)
 
@@ -401,6 +409,11 @@ class YcbcrModelTests(unittest.TestCase):
             sample_bits(100, luma2, chroma2, w2, h2, cfg444, u2, v2),
             convert_bits(cfg444, luma2[1 * w2 + 2], chroma2[1 * w2 + 2][0],
                          chroma2[1 * w2 + 2][1]))
+        # 2-plane 4:4:4 has a full-resolution interleaved chroma plane and
+        # identical nearest sampling to the 3-plane 4:4:4 layout.
+        self.assertEqual(
+            sample_bits(101, luma2, chroma2, w2, h2, cfg444, u2, v2),
+            sample_bits(100, luma2, chroma2, w2, h2, cfg444, u2, v2))
 
     def test_clamp_and_extreme_coordinates(self):
         luma = [x * 20 for x in range(8)] * 8

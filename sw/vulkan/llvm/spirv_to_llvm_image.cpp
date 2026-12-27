@@ -171,17 +171,14 @@ namespace spirv_detail {
                                            "float");
             }
         }
-        // Integer formats have no filtering or mip LODs: implicit-LOD
-        // sampling (TEX.GRAD) and nonzero/dynamic explicit LOD are rejected
-        // loudly instead of silently returning floats or picking a mip level.
-        if (image.sampled_int && !explicit_lod)
-            return fail(error,
-                        "implicit-LOD sampling of integer sampled images is "
-                        "not supported (use texelFetch or explicit Lod 0 with "
-                        "nearest filtering)");
+        // Integer formats have no filtering or mip LODs: implicit-LOD and
+        // explicit Lod 0 both lower to the single-level integer TEX opcode
+        // (the descriptor layer enforces nearest filtering and mipLevels=1);
+        // Grad and nonzero/dynamic explicit Lod are still rejected loudly
+        // instead of silently returning floats or picking a mip level.
         if (image.sampled_int && (use_explicit_grad || use_txl))
             return fail(error,
-                        "integer sampled images support only explicit Lod 0 "
+                        "integer sampled images support only Lod 0 "
                         "with nearest filtering (no Grad/nonzero TXL)");
         // G6.6f: implicit LOD is computed on the TMU from the UV gradients.
         // They come from the fragment derivative staging area, so the sampled
@@ -206,7 +203,7 @@ namespace spirv_detail {
                 gxw = gradx.comp(2).text;
                 gyw = grady.comp(2).text;
             }
-        } else if (!explicit_lod) {
+        } else if (!explicit_lod && !image.sampled_int) {
             const bool ok_grad =
                 one_d
                     ? (value_derivative(coord.comp(0), false, &gxu, error) &&

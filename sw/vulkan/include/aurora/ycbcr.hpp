@@ -20,17 +20,19 @@ namespace ycbcr {
 //   98  G8_B8_R8_3PLANE_420_UNORM (separate Y / Cb / Cr planes)
 //   99  G8_B8_R8_3PLANE_422_UNORM
 //   100 G8_B8_R8_3PLANE_444_UNORM
+//   101 G8_B8R8_2PLANE_444_UNORM  (luma + full-size interleaved Cb,Cr)
 // IDs 92..95 remain loud-rejected BC6H/BC7 holes.
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_420 = 96;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_422 = 97;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_420 = 98;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_422 = 99;
 constexpr uint32_t TEXTURE_FORMAT_G8_B8_R8_3PLANE_444 = 100;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 100;
+constexpr uint32_t TEXTURE_FORMAT_G8_B8R8_2PLANE_444 = 101;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 101;
 
 inline bool texture_is_ycbcr_format(uint32_t format) {
     return format >= TEXTURE_FORMAT_G8_B8R8_2PLANE_420 &&
-           format <= TEXTURE_FORMAT_G8_B8_R8_3PLANE_444;
+           format <= TEXTURE_FORMAT_G8_B8R8_2PLANE_444;
 }
 inline bool texture_ycbcr_is_3plane(uint32_t format) {
     return format >= TEXTURE_FORMAT_G8_B8_R8_3PLANE_420 &&
@@ -117,9 +119,12 @@ inline uint64_t texture_ycbcr_plane2_offset(uint32_t format, uint32_t width,
 }
 inline uint32_t texture_ycbcr_chroma_row_pitch(uint32_t format,
                                                 uint32_t width) {
-    return texture_ycbcr_is_3plane(format)
-               ? texture_ycbcr_chroma_width(format, width)
-               : width;
+    if (texture_ycbcr_is_3plane(format))
+        return texture_ycbcr_chroma_width(format, width);
+    // 2-plane chroma is interleaved Cb,Cr (2 bytes per chroma texel):
+    // subsampled x has width/2 texels -> width bytes; 4:4:4 has width texels
+    // -> 2*width bytes.
+    return texture_ycbcr_x_subsampled(format) ? width : width * 2u;
 }
 inline uint64_t texture_ycbcr_plane_bytes(uint32_t format, uint32_t width,
                                           uint32_t height, uint32_t plane) {
@@ -129,7 +134,7 @@ inline uint64_t texture_ycbcr_plane_bytes(uint32_t format, uint32_t width,
     if (texture_ycbcr_is_3plane(format))
         return static_cast<uint64_t>(cw) * ch;
     // 2-plane chroma: interleaved Cb,Cr pair (2 bytes per chroma texel).
-    return static_cast<uint64_t>(width) * ch;
+    return static_cast<uint64_t>(cw) * 2ull * ch;
 }
 inline uint64_t texture_ycbcr_plane_offset(uint32_t format, uint32_t width,
                                            uint32_t height, uint32_t row_pitch,

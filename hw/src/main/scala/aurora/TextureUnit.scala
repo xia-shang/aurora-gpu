@@ -795,7 +795,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val laneMsSample = RegInit(0.U(4.W))
   val descBad = RegInit(false.B)
 
-  // YCbCr multi-planar descriptor state (format IDs 96..100; conversion
+  // YCbCr multi-planar descriptor state (format IDs 96..101; conversion
   // config in MIP_STRIDE, plane 1/2 bases derived from rowPitch*height and
   // chroma plane bytes aligned to 64).
   val texYcbcr = RegInit(false.B)
@@ -1794,6 +1794,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val lumaV = (qv.pad(40) * h.pad(40))(39, 0)
     val cw = Mux(texYcbcrXSub, (w >> 1).pad(32), w)
     val ch = Mux(texYcbcrYSub, (h >> 1).pad(32), h)
+    // Implicit chroma reconstruction coordinate: cosited-even applies the
+    // half-luma-texel alignment before nearest selection or chroma filtering.
     val addX = Mux(texYcbcrXMid, 0.U(40.W), 32768.U(40.W))
     val addY = Mux(texYcbcrYMid, 0.U(40.W), 32768.U(40.W))
     val chromaU = Mux(texYcbcrXSub,
@@ -2198,7 +2200,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       Mux(texYcbcr3Plane, 1.U(3.W), 2.U(3.W)), 1.U(3.W)), texBpp)
   val curTapPitch = Mux(texYcbcr && curTapIsChroma,
     Mux(texYcbcr3Plane,
-      Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth), texWidth),
+      Mux(texYcbcrXSub, (texWidth >> 1).pad(32), texWidth),
+      Mux(texYcbcrXSub, texWidth, (texWidth << 1).pad(32))),
     curPitch)
 
   def msCol(x: UInt): UInt = {
@@ -2514,7 +2517,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         85.U -> 6.U(4.W), 86.U -> 5.U(4.W), 87.U -> 6.U(4.W),
         88.U -> 8.U(4.W), 89.U -> 10.U(4.W), 90.U -> 10.U(4.W),
         91.U -> 12.U(4.W)))
-      val ycbcrFormat = format >= 96.U && format <= 100.U
+      val ycbcrFormat = (format >= 96.U && format <= 101.U)
       val ycbcr3Plane = format >= 98.U && format <= 100.U
       val ycbcrXSub = format >= 96.U && format <= 99.U
       val ycbcrYSub = format === 96.U || format === 98.U
@@ -2539,7 +2542,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val bpp = MuxLookup(format, 4.U(3.W))(Seq(
         12.U -> 1.U(3.W), 13.U -> 2.U(3.W), 14.U -> 2.U(3.W),
         15.U -> 4.U(3.W), 96.U -> 1.U(3.W), 97.U -> 1.U(3.W),
-        98.U -> 1.U(3.W), 99.U -> 1.U(3.W), 100.U -> 1.U(3.W)))
+        98.U -> 1.U(3.W), 99.U -> 1.U(3.W), 100.U -> 1.U(3.W),
+        101.U -> 1.U(3.W)))
       val rowBlocks = MuxLookup(blkW, (width + 3.U) >> 2)(Seq(
         4.U -> ((width + 3.U) >> 2),
         5.U -> ((width + 4.U) / 5.U),

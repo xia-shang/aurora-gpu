@@ -70,8 +70,9 @@ def main() -> int:
                        "RGBA8_SINT nearest Lod-0 sample"):
             if marker not in log:
                 failures.append(f"{backend} run did not execute {marker}")
-        if "integer implicit-LOD shader rejected" not in log:
-            failures.append(f"{backend} run did not execute the negative matrix")
+        if "integer implicit-LOD shader accepted" not in log:
+            failures.append(f"{backend} run did not execute the implicit-LOD "
+                            "pipeline case")
     if "Verilator RTL simulator backend" not in rtl_log:
         failures.append("RTL run did not use the SimBackend")
     if "aurora-sim: kernel" not in rtl_log:
