@@ -1840,6 +1840,7 @@ target_compile_definitions(test_llvm_compiler PRIVATE
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_storage16_type_ext.comp shader_storage16_switch.comp
   shader_storage16_u16_scmp.comp
+  shader_io16_bad_vertex_in.vert shader_io16_bad_frag_out.frag
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
   shader_glsl_ops shader_glsl_vector_ops shader_glsl_vec_index
   shader_glsl_rtl_ops shader_uniform_switch

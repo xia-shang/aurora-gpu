@@ -2770,7 +2770,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     frag_outputs_ok = false;
                     break;
                 }
-                if (out.scalar != want) {
+                const bool same_numeric_class =
+                    out.scalar == want ||
+                    (out.scalar == aurora::StageScalar::Float16 &&
+                     want == aurora::StageScalar::Float32) ||
+                    (out.scalar == aurora::StageScalar::SInt16 &&
+                     want == aurora::StageScalar::SInt32) ||
+                    (out.scalar == aurora::StageScalar::UInt16 &&
+                     want == aurora::StageScalar::UInt32);
+                if (!same_numeric_class) {
                     ICD_ERROR("vkCreateGraphicsPipelines: fragment output at "
                               "Location %u Component %u has scalar type %s "
                               "but colour attachment format %d requires %s "

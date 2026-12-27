@@ -1802,40 +1802,41 @@ bool test_image_query_matrix(Ctx& ctx) {
                  VK_IMAGE_TILING_LINEAR, sampled,
                  VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT, &ifp) != VK_SUCCESS,
            "2D_ARRAY_COMPATIBLE query rejected");
-    // Mandatory numeric/RGBA32F formats are single-mip in the 1D and 3D
-    // image paths; queries must not over-report the 2D full mip pyramid.
+    // Numeric colour formats allow transfer-only mip ladders on 1D/3D,
+    // while the bounded RGBA32F render-target contract stays single-mip.
     for (VkFormat f : {VK_FORMAT_A2B10G10R10_UNORM_PACK32,
                        VK_FORMAT_R16G16B16A16_UNORM,
                        VK_FORMAT_R32G32B32A32_SFLOAT}) {
+        const bool rgba32f = f == VK_FORMAT_R32G32B32A32_SFLOAT;
         EXPECT(query(f, VK_IMAGE_TYPE_1D, VK_IMAGE_TILING_LINEAR,
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 0, &ifp) ==
                        VK_SUCCESS &&
-                   ifp.maxMipLevels == 1,
-               "1D numeric/RGBA32F query reports single mip");
+                   ifp.maxMipLevels == (rgba32f ? 1u : 13u),
+               "1D numeric transfer-only mip ladder; RGBA32F single mip");
         EXPECT(query(f, VK_IMAGE_TYPE_3D, VK_IMAGE_TILING_LINEAR,
                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                          VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                      0, &ifp) == VK_SUCCESS &&
-                   ifp.maxMipLevels == 1,
-               "3D numeric/RGBA32F query reports single mip");
+                   ifp.maxMipLevels == (rgba32f ? 1u : 13u),
+               "3D numeric transfer-only mip ladder; RGBA32F single mip");
     }
-    // RGBA32F MSAA (4x only) requires the optimal-tiling attachment usage
-    // subset: colour+sampled or transfer-only queries stay 1x.
+    // RGBA32F MSAA supports 4x/8x on the optimal-tiling colour-attachment
+    // usage subset, including sampled fetches.
     EXPECT(query(VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_OPTIMAL,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                      VK_IMAGE_USAGE_SAMPLED_BIT,
                  0, &ifp) == VK_SUCCESS &&
-               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0 &&
-               ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-           "RGBA32F colour+sampled query advertises 1x only");
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "RGBA32F colour+sampled query advertises 4x/8x");
     EXPECT(query(VK_FORMAT_R32G32B32A32_SFLOAT, VK_IMAGE_TYPE_2D,
                  VK_IMAGE_TILING_OPTIMAL,
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp) ==
                    VK_SUCCESS &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
-               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) == 0,
-           "RGBA32F colour-only optimal query advertises 4x");
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "RGBA32F colour-only optimal query advertises 4x/8x");
     // ASTC HDR SFLOAT has no block-texel view path and must reject the flag
     // in the query exactly as vkCreateImage does.
     EXPECT(query(VK_FORMAT_ASTC_4x4_SFLOAT_BLOCK, VK_IMAGE_TYPE_2D,
@@ -2036,10 +2037,26 @@ bool test_create_negative_matrix(Ctx& ctx) {
          VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     fail("depth with sampled usage rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_D24_UNORM_S8_UINT, 8, 8, 1, 1, 1, one, 0, sampled);
-    fail("D16 depth+sampled usage rejected", VK_IMAGE_TYPE_2D,
-         VK_FORMAT_D16_UNORM, 8, 8, 1, 1, 1, one, 0,
-         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-             VK_IMAGE_USAGE_SAMPLED_BIT);
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_D16_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = one;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                   VK_IMAGE_USAGE_SAMPLED_BIT;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage img = VK_NULL_HANDLE;
+        const VkResult r = vkCreateImage(ctx.device, &ii, nullptr, &img);
+        if (img) vkDestroyImage(ctx.device, img, nullptr);
+        EXPECT(r == VK_SUCCESS,
+               "D16 depth+sampled usage accepted (dual depth/sampled role)");
+    }
     fail("D16 depth attachment mip2 rejected", VK_IMAGE_TYPE_2D,
          VK_FORMAT_D16_UNORM, 8, 8, 1, 2, 1, one, 0,
          VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
