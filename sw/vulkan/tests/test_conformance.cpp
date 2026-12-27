@@ -214,6 +214,9 @@ bool query_matrix(Ctx& ctx, std::vector<uint32_t>* dump) {
         "VK_KHR_buffer_device_address",
         "VK_KHR_cooperative_matrix",
         "VK_KHR_shader_subgroup_extended_types",
+        "VK_KHR_driver_properties",
+        "VK_KHR_shader_atomic_int64",
+        "VK_KHR_spirv_1_4",
     };
     for (const char* name : required) {
         const bool found = has_extension(exts, name);
@@ -844,7 +847,7 @@ bool test_limits_and_features(Ctx& ctx) {
                p.limits.maxPerStageDescriptorSamplers == 16 &&
                p.limits.maxDescriptorSetSamplers == 64 &&
                p.limits.maxColorAttachments == 4 &&
-               p.limits.maxDrawIndirectCount == 64 &&
+               p.limits.maxDrawIndirectCount == 0xFFFFu &&
                p.limits.maxComputeWorkGroupInvocations == 128 &&
                p.limits.lineWidthRange[0] == 1.0f &&
                p.limits.lineWidthRange[1] == 8.0f &&
@@ -965,8 +968,58 @@ bool test_limits_and_features(Ctx& ctx) {
         props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         props2.pNext = &div;
         vkGetPhysicalDeviceProperties2(ctx.phys, &props2);
-        EXPECT(div.maxVertexAttribDivisor == 32,
-               "divisor properties2 reports maxVertexAttribDivisor=32");
+        EXPECT(div.maxVertexAttribDivisor == 0xFFFFu,
+               "divisor properties2 reports Vulkan 1.2 minimum "
+               "maxVertexAttribDivisor=65535");
+    }
+    {
+        VkPhysicalDeviceShaderAtomicInt64Features a64{};
+        a64.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+        VkPhysicalDeviceVulkan12Features v12{};
+        v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceVulkanMemoryModelFeatures mm{};
+        mm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+        a64.pNext = &v12;
+        v12.pNext = &mm;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &a64;
+        vkGetPhysicalDeviceFeatures2(ctx.phys, &f2);
+        EXPECT(a64.shaderBufferInt64Atomics == VK_TRUE &&
+                   a64.shaderSharedInt64Atomics == VK_TRUE &&
+                   v12.shaderBufferInt64Atomics == VK_TRUE &&
+                   v12.shaderSharedInt64Atomics == VK_TRUE,
+               "Vulkan 1.2 / VK_KHR_shader_atomic_int64 features advertised");
+        EXPECT(mm.vulkanMemoryModel == VK_FALSE &&
+                   mm.vulkanMemoryModelDeviceScope == VK_FALSE &&
+                   mm.vulkanMemoryModelAvailabilityVisibilityChains == VK_FALSE,
+               "Vulkan memory model stays unadvertised");
+        VkPhysicalDeviceFloatControlsProperties fc{};
+        fc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        VkPhysicalDeviceVulkan12Properties p12{};
+        p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+        fc.pNext = &p12;
+        VkPhysicalDeviceDriverProperties drv{};
+        drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+        p12.pNext = &drv;
+        VkPhysicalDeviceProperties2 pp2{};
+        pp2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        pp2.pNext = &fc;
+        vkGetPhysicalDeviceProperties2(ctx.phys, &pp2);
+        EXPECT(fc.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE &&
+                   fc.shaderSignedZeroInfNanPreserveFloat32 == VK_TRUE &&
+                   p12.shaderSignedZeroInfNanPreserveFloat16 ==
+                       fc.shaderSignedZeroInfNanPreserveFloat16 &&
+                   p12.shaderSignedZeroInfNanPreserveFloat32 ==
+                       fc.shaderSignedZeroInfNanPreserveFloat32 &&
+                   p12.framebufferIntegerColorSampleCounts ==
+                       VK_SAMPLE_COUNT_1_BIT &&
+                   drv.conformanceVersion.major == 0 &&
+                   drv.conformanceVersion.minor == 0 &&
+                   drv.conformanceVersion.subminor == 0 &&
+                   drv.conformanceVersion.patch == 0,
+               "Vulkan 1.2 float-controls/driver properties consistent and "
+               "no conformance claim");
     }
     return true;
 }

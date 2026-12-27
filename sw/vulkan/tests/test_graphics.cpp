@@ -8712,6 +8712,12 @@ bool test_instancing(GfxContext& ctx, const char* out_path) {
                                        div_props.maxVertexAttribDivisor + 1,
                                        16, true),
            "divisor above maxVertexAttribDivisor is rejected");
+    VkPipeline big_div = VK_NULL_HANDLE;
+    EXPECT(create_instancing_pipeline(ctx, rp, &big_div,
+                                      div_props.maxVertexAttribDivisor, 16,
+                                      false),
+           "Vulkan 1.2 maximum divisor 65535 accepted");
+    if (big_div) vkDestroyPipeline(ctx.device, big_div, nullptr);
     VkPipeline small_stride = VK_NULL_HANDLE;
     EXPECT(create_instancing_pipeline(ctx, rp, &small_stride, 1, 8, true),
            "static vertex attribute extent beyond binding stride is allowed");
@@ -8960,8 +8966,10 @@ bool test_state_breadth(GfxContext& ctx) {
         p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
         p2.pNext = &mp;
         vkGetPhysicalDeviceProperties2(ctx.phys, &p2);
-        EXPECT(mp.maxMultiDrawCount == 64 && p2.properties.limits.maxDrawIndirectCount == 64,
-               "multi-draw/indirect count limits reported as 64");
+        EXPECT(mp.maxMultiDrawCount == 64 &&
+                   p2.properties.limits.maxDrawIndirectCount == 0xFFFFu,
+               "multi-draw limit 64 and Vulkan 1.2 indirect count minimum "
+               "65535 reported");
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &mf;

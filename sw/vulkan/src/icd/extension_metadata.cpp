@@ -73,6 +73,9 @@ const ExtensionEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_terminate_invocation", 1},
     {"VK_KHR_zero_initialize_workgroup_memory", 1},
     {"VK_KHR_shader_draw_parameters", 1},
+    {"VK_KHR_driver_properties", 1},
+    {"VK_KHR_shader_atomic_int64", 1},
+    {"VK_KHR_spirv_1_4", 1},
 };
 const ExtensionEntry kInstanceExtensions[] = {
     {"VK_KHR_get_physical_device_properties2", 2},
@@ -226,6 +229,10 @@ const DepAtom kDepAtoms[] = {
     {"VK_VERSION_1_1", 0x00401000u, false},
     {"VK_KHR_get_physical_device_properties2", 0u, true},
     {"VK_VERSION_1_1", 0x00401000u, false},
+    // VK_KHR_spirv_1_4: (VK_VERSION_1_1 AND VK_KHR_shader_float_controls) OR (VK_VERSION_1_2)
+    {"VK_VERSION_1_1", 0x00401000u, false},
+    {"VK_KHR_shader_float_controls", 0u, false},
+    {"VK_VERSION_1_2", 0x00402000u, false},
 };
 const DepTerm kDepTerms[] = {
     {0, 1},  // VK_KHR_get_physical_device_properties2
@@ -331,6 +338,8 @@ const DepTerm kDepTerms[] = {
     {114, 1},  // VK_VERSION_1_1
     {115, 1},  // VK_KHR_get_physical_device_properties2
     {116, 1},  // VK_VERSION_1_1
+    {117, 2},  // VK_VERSION_1_1 AND VK_KHR_shader_float_controls
+    {119, 1},  // VK_VERSION_1_2
 };
 const DepExtension kDepExtensions[] = {
     {"VK_EXT_color_write_enable", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
@@ -386,6 +395,9 @@ const DepExtension kDepExtensions[] = {
     {"VK_KHR_uniform_buffer_standard_layout", 97, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
     {"VK_KHR_variable_pointers", 99, 2},  // (VK_KHR_get_physical_device_properties2 & VK_KHR_storage_buffer_storage_class) OR (VK_VERSION_1_1)
     {"VK_KHR_zero_initialize_workgroup_memory", 101, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_driver_properties", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_shader_atomic_int64", 0, 2},  // (VK_KHR_get_physical_device_properties2) OR (VK_VERSION_1_1)
+    {"VK_KHR_spirv_1_4", 103, 2},  // (VK_VERSION_1_1 AND VK_KHR_shader_float_controls) OR (VK_VERSION_1_2)
 };
 
 struct CommandEntry {

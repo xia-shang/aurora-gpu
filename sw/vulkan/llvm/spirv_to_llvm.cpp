@@ -38,6 +38,9 @@ namespace spirv_detail {
         r.uses_storage_input_output_16 = storage16_.uses_input_output;
         r.uses_int16_capability = storage16_.int16_cap;
         r.uses_float16_capability = storage16_.float16_cap;
+        r.uses_int64_buffer_atomics = uses_int64_buffer_atomics_;
+        r.uses_int64_shared_atomics = uses_int64_shared_atomics_;
+        r.uses_vulkan_memory_model = uses_vulkan_memory_model_;
 
         r.requires_shader_draw_parameters =
             requires_shader_draw_parameters_;
@@ -208,12 +211,14 @@ namespace spirv_detail {
                     uses_logical_pointer_values_ = true;
                     return true;
                 }
+                if (a[0] == 5345) uses_vulkan_memory_model_ = true;
                 storage16_.handle_capability(a[0]);
                 return true;
             }
             case OpMemoryModel:
                 if (a.size() != 2)
                     return fail(error, "malformed OpMemoryModel");
+                if (a[1] == 3) uses_vulkan_memory_model_ = true;
                 return env_.add_memory_model(a[0], a[1], error);
             case OpEntryPoint: {
                 if (a.size() < 3) return fail(error, "malformed OpEntryPoint");
@@ -384,6 +389,8 @@ namespace spirv_detail {
                     has_16bit_storage_extension_ = true;
                 if (ext == "SPV_KHR_shader_draw_parameters")
                     requires_shader_draw_parameters_ = true;
+                if (ext == "SPV_KHR_vulkan_memory_model")
+                    uses_vulkan_memory_model_ = true;
                 return env_.add_extension(ext, error);
             }
             case OpMemberName:

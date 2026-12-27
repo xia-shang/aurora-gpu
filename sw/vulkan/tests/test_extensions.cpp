@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <string>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
@@ -49,6 +51,71 @@ bool has_extension(const std::vector<VkExtensionProperties>& exts,
     return false;
 }
 
+std::vector<uint32_t> read_spv(const char* name) {
+    const std::string path = std::string(AURORA_SPV_DIR) + "/" + name;
+    std::ifstream f(path, std::ios::binary);
+    std::vector<uint32_t> words;
+    uint32_t w = 0;
+    while (f.read(reinterpret_cast<char*>(&w), sizeof w))
+        words.push_back(w);
+    return words;
+}
+
+// Creates a two-storage-buffer compute pipeline from a shader module.
+VkResult create_atomic_compute_pipeline(VkDevice dev,
+                                        const std::vector<uint32_t>& spv,
+                                        VkPipeline* out) {
+    *out = VK_NULL_HANDLE;
+    if (spv.empty()) return VK_ERROR_INITIALIZATION_FAILED;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = spv.size() * sizeof(uint32_t);
+    smi.pCode = spv.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(dev, &smi, nullptr, &mod);
+    if (r != VK_SUCCESS) return r;
+    VkDescriptorSetLayoutBinding bindings[2]{};
+    for (uint32_t i = 0; i < 2; ++i) {
+        bindings[i].binding = i;
+        bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        bindings[i].descriptorCount = 1;
+        bindings[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    }
+    VkDescriptorSetLayoutCreateInfo dli{};
+    dli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dli.bindingCount = 2;
+    dli.pBindings = bindings;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    r = vkCreateDescriptorSetLayout(dev, &dli, nullptr, &dsl);
+    if (r != VK_SUCCESS) {
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    }
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &dsl;
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    r = vkCreatePipelineLayout(dev, &pli, nullptr, &pl);
+    if (r != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+        vkDestroyShaderModule(dev, mod, nullptr);
+        return r;
+    }
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = mod;
+    cpi.stage.pName = "main";
+    cpi.layout = pl;
+    r = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, nullptr, out);
+    vkDestroyPipelineLayout(dev, pl, nullptr);
+    vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
+    vkDestroyShaderModule(dev, mod, nullptr);
+    return r;
+}
+
 const char* kEnabledExtensions[] = {
     "VK_KHR_shader_float16_int8",
     "VK_KHR_16bit_storage",
@@ -70,6 +137,9 @@ const char* kEnabledExtensions[] = {
     "VK_EXT_shader_demote_to_helper_invocation",
     "VK_KHR_shader_terminate_invocation",
     "VK_KHR_zero_initialize_workgroup_memory",
+    "VK_KHR_driver_properties",
+    "VK_KHR_shader_atomic_int64",
+    "VK_KHR_spirv_1_4",
 };
 
 }  // namespace
@@ -348,12 +418,21 @@ int main(int argc, char** argv) {
     {
         VkPhysicalDeviceVulkan12Features f12{};
         f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceShaderAtomicInt64Features a64{};
+        a64.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f12.pNext = &a64;
         f2.pNext = &f12;
         vkGetPhysicalDeviceFeatures2(phys, &f2);
         EXPECT(f12.shaderSubgroupExtendedTypes == VK_TRUE,
                "Vulkan 1.2 shaderSubgroupExtendedTypes advertised");
+        EXPECT(f12.shaderBufferInt64Atomics == VK_TRUE &&
+                   f12.shaderSharedInt64Atomics == VK_TRUE &&
+                   a64.shaderBufferInt64Atomics == VK_TRUE &&
+                   a64.shaderSharedInt64Atomics == VK_TRUE,
+               "Vulkan 1.2/KHR 64-bit atomic features advertised");
     }
     // Aggregate feature structs must be filled without truncating the chain.
     {
@@ -587,6 +666,11 @@ int main(int argc, char** argv) {
     zinit.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ZERO_INITIALIZE_WORKGROUP_MEMORY_FEATURES;
     zinit.shaderZeroInitializeWorkgroupMemory = VK_TRUE;
+    VkPhysicalDeviceShaderAtomicInt64Features a64{};
+    a64.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+    a64.shaderBufferInt64Atomics = VK_TRUE;
+    a64.shaderSharedInt64Atomics = VK_TRUE;
     base.features.vertexPipelineStoresAndAtomics = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
@@ -604,6 +688,7 @@ int main(int argc, char** argv) {
     ubsl.pNext = &demote;
     demote.pNext = &term;
     term.pNext = &zinit;
+    zinit.pNext = &a64;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -618,6 +703,36 @@ int main(int argc, char** argv) {
 
     VkQueue queue = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, 0, 0, &queue);
+
+    // VK_KHR_shader_atomic_int64 / core 1.2 64-bit atomic feature gating:
+    // the enabled device accepts the real atomic64 shader pipeline, while a
+    // device without the feature rejects it before pipeline creation.
+    {
+        const std::vector<uint32_t> spv = read_spv("atomic64.spv");
+        EXPECT(!spv.empty(), "atomic64.spv available for ICD gating test");
+        VkPipeline p_ok = VK_NULL_HANDLE;
+        const VkResult okr = create_atomic_compute_pipeline(dev, spv, &p_ok);
+        EXPECT(okr == VK_SUCCESS && p_ok != VK_NULL_HANDLE,
+               "64-bit atomic pipeline accepted when feature enabled");
+        if (p_ok) vkDestroyPipeline(dev, p_ok, nullptr);
+
+        VkDevice no_atomic = VK_NULL_HANDLE;
+        VkDeviceCreateInfo dneg = dci;
+        dneg.pNext = nullptr;
+        dneg.enabledExtensionCount = 0;
+        dneg.ppEnabledExtensionNames = nullptr;
+        EXPECT(vkCreateDevice(phys, &dneg, nullptr, &no_atomic) == VK_SUCCESS,
+               "device without 64-bit atomic feature created");
+        if (no_atomic) {
+            VkPipeline p_bad = VK_NULL_HANDLE;
+            const VkResult badr =
+                create_atomic_compute_pipeline(no_atomic, spv, &p_bad);
+            EXPECT(badr == VK_ERROR_FEATURE_NOT_PRESENT &&
+                       p_bad == VK_NULL_HANDLE,
+                   "64-bit atomic pipeline rejected without enabled feature");
+            vkDestroyDevice(no_atomic, nullptr);
+        }
+    }
 
     // Unsupported extension is refused loudly.
     {

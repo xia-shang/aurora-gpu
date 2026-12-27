@@ -286,6 +286,110 @@ void test_pipeline_entry_point_and_capabilities(Ctx& ctx) {
     }
 }
 
+struct ProfileCtx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+
+    bool init(uint32_t api_version,
+              const std::vector<const char*>& extensions = {}) {
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = api_version;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        if (vkCreateInstance(&ici, nullptr, &instance) != VK_SUCCESS)
+            return false;
+        uint32_t count = 1;
+        if (vkEnumeratePhysicalDevices(instance, &count, &phys) != VK_SUCCESS ||
+            !phys)
+            return false;
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        dci.enabledExtensionCount =
+            static_cast<uint32_t>(extensions.size());
+        dci.ppEnabledExtensionNames =
+            extensions.empty() ? nullptr : extensions.data();
+        if (vkCreateDevice(phys, &dci, nullptr, &device) != VK_SUCCESS)
+            return false;
+        return device != VK_NULL_HANDLE;
+    }
+    void destroy() {
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+};
+
+void test_spirv_version_profiles() {
+    auto check_version = [](VkDevice dev, uint32_t version,
+                            VkResult want, const char* msg) {
+        auto h = create_module_header(version);
+        VkShaderModule mod = VK_NULL_HANDLE;
+        const VkResult got =
+            create_shader_module(dev, h.data(), sizeof h, &mod);
+        EXPECT(got == want, msg);
+        if (mod) vkDestroyShaderModule(dev, mod, nullptr);
+    };
+    {
+        ProfileCtx p;
+        EXPECT(p.init(VK_API_VERSION_1_1), "1.1 profile context");
+        if (p.device) {
+            check_version(p.device, 0x00010300u, VK_SUCCESS,
+                          "1.1 accepts SPIR-V 1.3");
+            check_version(p.device, 0x00010400u, VK_ERROR_INVALID_SHADER_NV,
+                          "1.1 without VK_KHR_spirv_1_4 rejects SPIR-V 1.4");
+            check_version(p.device, 0x00010500u, VK_ERROR_INVALID_SHADER_NV,
+                          "1.1 without VK_KHR_spirv_1_4 rejects SPIR-V 1.5");
+        }
+        p.destroy();
+    }
+    {
+        ProfileCtx p;
+        EXPECT(p.init(VK_API_VERSION_1_1,
+                      {"VK_KHR_shader_float_controls",
+                       "VK_KHR_spirv_1_4"}),
+               "1.1 + VK_KHR_spirv_1_4 profile context");
+        if (p.device) {
+            check_version(p.device, 0x00010400u, VK_SUCCESS,
+                          "1.1 + VK_KHR_spirv_1_4 accepts SPIR-V 1.4");
+            check_version(p.device, 0x00010500u, VK_ERROR_INVALID_SHADER_NV,
+                          "1.1 + VK_KHR_spirv_1_4 rejects SPIR-V 1.5");
+        }
+        p.destroy();
+    }
+    {
+        ProfileCtx p;
+        EXPECT(p.init(VK_API_VERSION_1_2), "1.2 profile context");
+        if (p.device) {
+            check_version(p.device, 0x00010400u, VK_SUCCESS,
+                          "1.2 accepts SPIR-V 1.4");
+            check_version(p.device, 0x00010500u, VK_SUCCESS,
+                          "1.2 accepts SPIR-V 1.5");
+            check_version(p.device, 0x00010600u, VK_ERROR_INVALID_SHADER_NV,
+                          "1.2 rejects SPIR-V 1.6");
+        }
+        p.destroy();
+    }
+    {
+        ProfileCtx p;
+        EXPECT(p.init(VK_API_VERSION_1_3), "1.3 profile context");
+        if (p.device) {
+            check_version(p.device, 0x00010600u, VK_SUCCESS,
+                          "1.3 accepts SPIR-V 1.6");
+        }
+        p.destroy();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -297,6 +401,7 @@ int main() {
     test_shader_module_header(ctx);
     test_pipeline_entry_point_and_capabilities(ctx);
     ctx.destroy();
+    test_spirv_version_profiles();
     if (g_failures) {
         std::fprintf(stderr, "test_spirv13_icd: FAIL (%d failures)\n",
                      g_failures);

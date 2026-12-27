@@ -127,6 +127,13 @@ namespace spirv_detail {
             if (p.const_offset % static_cast<int64_t>(rt->width / 8) != 0)
                 return fail(error,
                             "OpAtomicLoad address is not naturally aligned");
+            if (rt->width == 64) {
+                if (p.space == Ptr::Space::Shared)
+                    uses_int64_shared_atomics_ = true;
+                else if (p.space == Ptr::Space::Storage ||
+                         p.space == Ptr::Space::Physical)
+                    uses_int64_buffer_atomics_ = true;
+            }
             Insn ld;
             ld.op = OpLoad;
             ld.args = {result_type, result_id, ptr_id};
@@ -205,6 +212,13 @@ namespace spirv_detail {
                     static_cast<int64_t>(value.ty == "i64" ? 8 : 4) != 0)
                 return fail(error,
                             "OpAtomicStore address is not naturally aligned");
+            if (value.ty == "i64") {
+                if (p.space == Ptr::Space::Shared)
+                    uses_int64_shared_atomics_ = true;
+                else if (p.space == Ptr::Space::Storage ||
+                         p.space == Ptr::Space::Physical)
+                    uses_int64_buffer_atomics_ = true;
+            }
             Insn st;
             st.op = OpStore;
             st.args = {ptr_id, value_id};
@@ -429,6 +443,13 @@ namespace spirv_detail {
                         "atomic address is not " + std::to_string(width / 8) +
                             "-byte aligned (constant offset " +
                             std::to_string(p.const_offset) + ")");
+        if (width == 64) {
+            if (p.space == Ptr::Space::Shared)
+                uses_int64_shared_atomics_ = true;
+            else if (p.space == Ptr::Space::Storage ||
+                     p.space == Ptr::Space::Physical)
+                uses_int64_buffer_atomics_ = true;
+        }
         uint32_t scope = 0;
         if (!constant_u32(ins.args[3], &scope))
             return fail(error, "atomic memory scope must be a constant");

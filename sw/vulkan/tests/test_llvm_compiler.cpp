@@ -2710,6 +2710,9 @@ void test_atomics() {
             aurora::compile_spirv_llvm(blob64.data(), blob64.size(), {});
         CHECK(lr64.result.ok, ("atomic64 compile: " + lr64.result.error).c_str());
         if (lr64.result.ok) {
+            CHECK(lr64.result.uses_int64_buffer_atomics &&
+                      !lr64.result.uses_int64_shared_atomics,
+                  "atomic64 reports buffer atomics only");
             CHECK(lr64.result.bindings.size() == 2,
                   "atomic64 binding count");
             uint32_t a64 = 0;
@@ -2786,6 +2789,9 @@ void test_atomic64_breadth() {
     CHECK(lr.result.ok,
           ("atomic64_breadth compile: " + lr.result.error).c_str());
     if (!lr.result.ok) return;
+    CHECK(lr.result.uses_int64_buffer_atomics &&
+              lr.result.uses_int64_shared_atomics,
+          "atomic64_breadth reports buffer and shared 64-bit atomics");
     CHECK(lr.result.bindings.size() == 4, "atomic64_breadth binding count");
     uint32_t atom_words = 0, atoms_words = 0, signed_words = 0;
     for (uint64_t w : lr.result.code) {

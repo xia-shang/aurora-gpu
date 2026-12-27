@@ -620,6 +620,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->storageBuffer8BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
                 f->storagePushConstant8 = VK_TRUE;
+                // VK_KHR_shader_atomic_int64 promoted bits: the bounded
+                // 64-bit buffer and shared integer atomic lowering executes
+                // on both RefBackend and RTL SimBackend.
+                f->shaderBufferInt64Atomics = VK_TRUE;
+                f->shaderSharedInt64Atomics = VK_TRUE;
                 // Descriptor arrays are implemented for storage buffers;
                 // sampled/storage image arrays and runtime arrays are not.
                 f->descriptorIndexing = VK_TRUE;
@@ -1025,6 +1030,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceShaderAtomicInt64Features*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+                f->shaderBufferInt64Atomics = VK_TRUE;
+                f->shaderSharedInt64Atomics = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
@@ -1038,6 +1045,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 auto* f = reinterpret_cast<VkPhysicalDeviceVulkanMemoryModelFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
+                // The SPIR-V Vulkan memory-model feature is not advertised
+                // until availability/visibility semantics are implemented;
+                // shaders requesting it are rejected at pipeline creation.
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGELESS_FRAMEBUFFER_FEATURES: {
@@ -1196,17 +1206,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                               "aurora AISA RefBackend");
                 std::snprintf(p->driverInfo, sizeof p->driverInfo,
                               "Aurora Vulkan compute subset");
-                p->conformanceVersion = {1, 3, 0, 0};
+                // No Vulkan conformance claim is made for this subset.
+                p->conformanceVersion = {0, 0, 0, 0};
                 // Mirror VkPhysicalDeviceFloatControlsProperties exactly so
                 // the promoted 1.2 struct and the standalone query agree.
                 p->denormBehaviorIndependence =
                     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
                 p->roundingModeIndependence =
                     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
-                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderSignedZeroInfNanPreserveFloat16 = VK_TRUE;
+                p->shaderSignedZeroInfNanPreserveFloat32 = VK_TRUE;
                 p->shaderDenormPreserveFloat32 = VK_TRUE;
                 p->shaderDenormPreserveFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->framebufferIntegerColorSampleCounts =
+                    VK_SAMPLE_COUNT_1_BIT;
                 // Mirror VkPhysicalDeviceDescriptorIndexingProperties
                 // exactly.  Populate every per-stage/per-set update-after-bind
                 // limit from the corresponding base limit; leaving any zero
@@ -1484,10 +1499,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
                 p->roundingModeIndependence =
                     VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
-                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
-                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderSignedZeroInfNanPreserveFloat16 = VK_TRUE;
+                p->shaderSignedZeroInfNanPreserveFloat32 = VK_TRUE;
                 p->shaderDenormPreserveFloat32 = VK_TRUE;
                 p->shaderDenormPreserveFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES: {
@@ -1614,7 +1631,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                               "aurora AISA RefBackend");
                 std::snprintf(p->driverInfo, sizeof p->driverInfo,
                               "Aurora Vulkan compute subset");
-                p->conformanceVersion = {1, 3, 0, 0};
+                p->conformanceVersion = {0, 0, 0, 0};
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {

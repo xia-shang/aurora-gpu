@@ -168,6 +168,12 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     v12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     VkPhysicalDeviceShaderFloat16Int8Features f16{};
     f16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    VkPhysicalDeviceShaderAtomicInt64Features a64{};
+    a64.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+    VkPhysicalDeviceVulkanMemoryModelFeatures vmm{};
+    vmm.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_MEMORY_MODEL_FEATURES;
     VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures sgext{};
     sgext.sType =
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_SUBGROUP_EXTENDED_TYPES_FEATURES;
@@ -228,8 +234,10 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
     ycbcr.pNext = &sdp;
     if (check_12_13) {
         sdp.pNext = &v12;
-        v12.pNext = &f16;
-        f16.pNext = &sgext;
+        v12.pNext = &a64;
+        a64.pNext = &f16;
+        f16.pNext = &vmm;
+        vmm.pNext = &sgext;
         sgext.pNext = &s8;
         s8.pNext = &tl;
         tl.pNext = &di;
@@ -295,8 +303,21 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                        ubsl.uniformBufferStandardLayout &&
                    v12.separateDepthStencilLayouts ==
                        sd.separateDepthStencilLayouts &&
-                   v12.imagelessFramebuffer == ifb.imagelessFramebuffer,
+                   v12.imagelessFramebuffer == ifb.imagelessFramebuffer &&
+                   v12.shaderBufferInt64Atomics ==
+                       a64.shaderBufferInt64Atomics &&
+                   v12.shaderSharedInt64Atomics ==
+                       a64.shaderSharedInt64Atomics &&
+                   v12.vulkanMemoryModel == vmm.vulkanMemoryModel &&
+                   v12.vulkanMemoryModelDeviceScope ==
+                       vmm.vulkanMemoryModelDeviceScope &&
+                   v12.vulkanMemoryModelAvailabilityVisibilityChains ==
+                       vmm.vulkanMemoryModelAvailabilityVisibilityChains,
                "Vulkan12 feature fields agree with standalone structures");
+        EXPECT(a64.shaderBufferInt64Atomics == VK_TRUE &&
+                   a64.shaderSharedInt64Atomics == VK_TRUE &&
+                   vmm.vulkanMemoryModel == VK_FALSE,
+               "Vulkan 1.2 atomic int64 advertised and memory model false");
         EXPECT(v12.shaderStorageBufferArrayNonUniformIndexing ==
                    di.shaderStorageBufferArrayNonUniformIndexing &&
                    v12.shaderStorageImageArrayNonUniformIndexing ==
@@ -378,6 +399,55 @@ void test_features_properties2_consistency(VkPhysicalDevice phys,
                p11.maxMemoryAllocationSize == m3.maxMemoryAllocationSize,
            "Vulkan11 clip/multiview/protected/maintenance3 properties agree");
 
+    VkPhysicalDeviceVulkan12Properties p12{};
+    p12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES;
+    VkPhysicalDeviceFloatControlsProperties fc{};
+    fc.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+    VkPhysicalDeviceDriverProperties drv{};
+    drv.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES;
+    p12.pNext = &fc;
+    fc.pNext = &drv;
+    VkPhysicalDeviceProperties2 props12{};
+    props12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props12.pNext = &p12;
+    vkGetPhysicalDeviceProperties2(phys, &props12);
+    EXPECT(p12.denormBehaviorIndependence == fc.denormBehaviorIndependence &&
+               p12.roundingModeIndependence == fc.roundingModeIndependence &&
+               p12.shaderSignedZeroInfNanPreserveFloat16 ==
+                   fc.shaderSignedZeroInfNanPreserveFloat16 &&
+               p12.shaderSignedZeroInfNanPreserveFloat32 ==
+                   fc.shaderSignedZeroInfNanPreserveFloat32 &&
+               p12.shaderRoundingModeRTEFloat16 ==
+                   fc.shaderRoundingModeRTEFloat16 &&
+               p12.shaderRoundingModeRTEFloat32 ==
+                   fc.shaderRoundingModeRTEFloat32 &&
+               p12.shaderDenormPreserveFloat16 ==
+                   fc.shaderDenormPreserveFloat16 &&
+               p12.shaderDenormPreserveFloat32 ==
+                   fc.shaderDenormPreserveFloat32 &&
+               p12.shaderDenormFlushToZeroFloat16 ==
+                   fc.shaderDenormFlushToZeroFloat16 &&
+               p12.shaderDenormFlushToZeroFloat32 ==
+                   fc.shaderDenormFlushToZeroFloat32 &&
+               p12.shaderRoundingModeRTZFloat16 ==
+                   fc.shaderRoundingModeRTZFloat16 &&
+               p12.shaderRoundingModeRTZFloat32 ==
+                   fc.shaderRoundingModeRTZFloat32,
+           "Vulkan12 float-controls properties match standalone");
+    EXPECT(p12.driverID == drv.driverID &&
+               std::strcmp(p12.driverName, drv.driverName) == 0 &&
+               std::strcmp(p12.driverInfo, drv.driverInfo) == 0 &&
+               p12.conformanceVersion.major == drv.conformanceVersion.major &&
+               p12.conformanceVersion.minor == drv.conformanceVersion.minor &&
+               p12.conformanceVersion.subminor ==
+                   drv.conformanceVersion.subminor &&
+               p12.conformanceVersion.patch == drv.conformanceVersion.patch &&
+               p12.framebufferIntegerColorSampleCounts ==
+                   VK_SAMPLE_COUNT_1_BIT &&
+               p12.conformanceVersion.major == 0,
+           "Vulkan12 driver/integer-sample properties consistent and no "
+           "conformance claim");
+
     // Sparse image properties core and 2 queries agree (count 0: no sparse).
     VkPhysicalDeviceSparseImageFormatInfo2 sfi{};
     sfi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SPARSE_IMAGE_FORMAT_INFO_2;
@@ -429,7 +499,8 @@ void test_default_api13() {
              "VK_KHR_maintenance4", "VK_KHR_separate_depth_stencil_layouts",
              "VK_EXT_inline_uniform_block", "VK_EXT_private_data",
              "VK_KHR_buffer_device_address",
-             "VK_KHR_cooperative_matrix"})
+             "VK_KHR_cooperative_matrix", "VK_KHR_driver_properties",
+             "VK_KHR_shader_atomic_int64", "VK_KHR_spirv_1_4"})
         EXPECT(has_ext(dexts, name), name);
 
     // Proc-addr global table cases for a non-NULL instance.
@@ -872,8 +943,23 @@ void test_profile11() {
     EXPECT(has_ext(dexts, "VK_EXT_index_type_uint8") &&
                has_ext(dexts, "VK_EXT_host_query_reset") &&
                has_ext(dexts, "VK_EXT_inline_uniform_block") &&
-               has_ext(dexts, "VK_EXT_descriptor_indexing"),
-           "1.1 profile advertises pre-1.2 EXT extensions");
+               has_ext(dexts, "VK_EXT_descriptor_indexing") &&
+               has_ext(dexts, "VK_KHR_driver_properties") &&
+               has_ext(dexts, "VK_KHR_shader_atomic_int64") &&
+               has_ext(dexts, "VK_KHR_spirv_1_4"),
+           "1.1 profile advertises pre-1.2 EXT extensions and promoted KHR "
+           "extensions");
+    {
+        VkDevice d = VK_NULL_HANDLE;
+        EXPECT_RESULT(create_device(phys, {"VK_KHR_spirv_1_4"}, nullptr, &d),
+                      VK_ERROR_FEATURE_NOT_PRESENT,
+                      "VK_KHR_spirv_1_4 requires shader_float_controls at 1.1");
+        VkDevice ok = VK_NULL_HANDLE;
+        VK_CHECK(create_device(
+            phys, {"VK_KHR_shader_float_controls", "VK_KHR_spirv_1_4"},
+            nullptr, &ok));
+        if (ok) vkDestroyDevice(ok, nullptr);
+    }
 
     // Hidden post-1.1 KHR extension cannot be enabled at 1.1.
     {

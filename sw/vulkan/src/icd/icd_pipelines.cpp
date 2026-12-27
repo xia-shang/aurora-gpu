@@ -159,6 +159,36 @@ constexpr VkPipelineCreateFlags kPipelineCacheControlFlags =
     VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT |
     VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT;
 
+// Vulkan 1.2 shader feature gating shared by compute and graphics stages.
+bool validate_vulkan12_shader_features(VkDevice_T* d,
+                                       const aurora::CompileResult& cr,
+                                       const char* api, const char* stage,
+                                       const char* entry_point,
+                                       VkResult* error) {
+    if (cr.uses_int64_buffer_atomics && !d->shader_buffer_int64_atomics) {
+        ICD_ERROR("%s: %s stage '%s' uses 64-bit buffer atomics but the "
+                  "shaderBufferInt64Atomics feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_int64_shared_atomics && !d->shader_shared_int64_atomics) {
+        ICD_ERROR("%s: %s stage '%s' uses 64-bit shared atomics but the "
+                  "shaderSharedInt64Atomics feature is not enabled", api,
+                  stage, entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    if (cr.uses_vulkan_memory_model && !d->vulkan_memory_model) {
+        ICD_ERROR("%s: %s stage '%s' uses the Vulkan memory model but the "
+                  "vulkanMemoryModel feature is not enabled", api, stage,
+                  entry_point);
+        *error = VK_ERROR_FEATURE_NOT_PRESENT;
+        return false;
+    }
+    return true;
+}
+
 // Validates the common pipeline-create flags and derivative/base pair.  The
 // implementation compiles every cache miss from scratch, so derivative flags
 // are accepted as legal specialization hints (the base pipeline may be
@@ -458,6 +488,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
                       stage.pName, cr.error.c_str());
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
+        }
+        {
+            VkResult feature_error = VK_SUCCESS;
+            if (!validate_vulkan12_shader_features(
+                    d, cr, "vkCreateComputePipelines", "compute",
+                    stage.pName ? stage.pName : "", &feature_error)) {
+                overall = feature_error;
+                continue;
+            }
         }
         {
             std::string storage16_error;
@@ -2496,6 +2535,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (has_fragment && !compile_stage(fs, &fcr, &stage_err)) {
             overall = stage_err;
             continue;
+        }
+        {
+            VkResult feature_error = VK_SUCCESS;
+            if (!validate_vulkan12_shader_features(
+                    d, vcr, "vkCreateGraphicsPipelines", "vertex",
+                    vs->pName ? vs->pName : "", &feature_error) ||
+                (has_fragment &&
+                 !validate_vulkan12_shader_features(
+                     d, fcr, "vkCreateGraphicsPipelines", "fragment",
+                     fs->pName ? fs->pName : "", &feature_error))) {
+                overall = feature_error;
+                continue;
+            }
         }
         if (vcr.uses_bda || (has_fragment && fcr.uses_bda)) {
             if (!d->buffer_device_address) {

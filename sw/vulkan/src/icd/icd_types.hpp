@@ -194,17 +194,20 @@ constexpr uint64_t kMaxBufferSize = 1ull << 30;
 constexpr uint32_t kMaxPrivateDataSlots = 65536;
 constexpr size_t kMaxPrivateDataEntries = 1u << 20;
 
-// Core vkCmdDrawIndirect/vkCmdDrawIndexedIndirect and the bounded
+// Core vkCmdDrawIndirect/vkCmdDrawIndexedIndirect and the
 // VK_KHR_draw_indirect_count entry points execute one draw at a time through
-// the same path as vkCmdDraw.  The limit is reported as
-// VkPhysicalDeviceLimits::maxDrawIndirectCount; a command above it is
-// rejected at record time rather than looping for an unbounded time.
-constexpr uint32_t kMaxDrawIndirectCount = 64;
-// G6.10 instancing bounds. These are real backend limits (the vertex output
-// staging is one contiguous block per instance) and are documented in
-// docs/vulkan-rtl-backend.md before any draw is accepted.
+// the same path as vkCmdDraw.  Vulkan 1.2 specifies a minimum
+// VkPhysicalDeviceLimits::maxDrawIndirectCount of 2^16-1 for implementations
+// that support drawIndirectCount; the host command expansion and RTL loop
+// both handle that bound.  A command above it is rejected at record time.
+constexpr uint32_t kMaxDrawIndirectCount = 0xFFFFu;
+// G6.10 instancing bounds. The vertex output staging is one contiguous block
+// per instance and the backend instance cap is 64; maxVertexAttribDivisor is
+// the Vulkan 1.2 promoted VK_EXT_vertex_attribute_divisor minimum (2^16-1)
+// and is implemented by the input assembler's floor(instanceIndex / divisor)
+// fetch rule.  Both are documented in docs/vulkan-rtl-backend.md.
 constexpr uint32_t kMaxInstanceCount = 64;
-constexpr uint32_t kMaxVertexAttribDivisor = 32;
+constexpr uint32_t kMaxVertexAttribDivisor = 0xFFFFu;
 constexpr uint32_t kMaxImageArrayLayers = 256;
 constexpr uint32_t kMaxVertexInputBindings = 16;
 constexpr uint32_t kMaxInstancedVertexRecords = 1u << 20;
@@ -2050,6 +2053,15 @@ struct VkDevice_T {
     bool storage_input_output_16 = false;
     bool shader_float16 = false;
     bool shader_int16 = false;
+    // VK_KHR_shader_atomic_int64 / Vulkan 1.2 shaderBufferInt64Atomics and
+    // shaderSharedInt64Atomics.  Pipelines using 64-bit atomic operations are
+    // gated on the matching enabled feature.
+    bool shader_buffer_int64_atomics = false;
+    bool shader_shared_int64_atomics = false;
+    // Core Vulkan 1.2 vulkanMemoryModel feature.  Not advertised yet; shaders
+    // declaring OpMemoryModel Vulkan or SPV_KHR_vulkan_memory_model are
+    // rejected loudly until the memory model is claimed.
+    bool vulkan_memory_model = false;
     // Core Vulkan 1.2 shaderOutputViewportIndex feature enabled at device
     // creation.  VK_EXT_shader_viewport_index_layer is not advertised because
     // the extension exposes both ViewportIndex and Layer outputs and Layer is

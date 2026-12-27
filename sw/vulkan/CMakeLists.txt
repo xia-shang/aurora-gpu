@@ -1870,7 +1870,9 @@ add_executable(test_extensions tests/test_extensions.cpp
 target_include_directories(test_extensions PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_extensions PRIVATE vulkan_aurora)
 target_compile_definitions(test_extensions PRIVATE
-  AURORA_INFO_METADATA_NO_MAIN=1)
+  AURORA_INFO_METADATA_NO_MAIN=1
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_extensions shader_atomic64)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
 add_executable(test_timeline tests/test_timeline.cpp)

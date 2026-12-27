@@ -260,6 +260,8 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     bool storage_input_output_16_requested = false;
     bool shader_float16_requested = false;
     bool shader_int16_requested = false;
+    bool shader_buffer_int64_atomics_requested = false;
+    bool shader_shared_int64_atomics_requested = false;
     auto capture_raster_features = [&](VkPhysicalDeviceFeatures& f) {
         if (f.multiDrawIndirect == VK_TRUE) multi_draw_indirect_enabled = true;
         if (f.drawIndirectFirstInstance == VK_TRUE)
@@ -497,6 +499,12 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.storageBuffer8BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
                 allowed.storagePushConstant8 = VK_TRUE;
+                allowed.shaderBufferInt64Atomics = VK_TRUE;
+                allowed.shaderSharedInt64Atomics = VK_TRUE;
+                if (f->shaderBufferInt64Atomics)
+                    shader_buffer_int64_atomics_requested = true;
+                if (f->shaderSharedInt64Atomics)
+                    shader_shared_int64_atomics_requested = true;
                 allowed.descriptorIndexing = VK_TRUE;
                 allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
                 allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
@@ -1015,11 +1023,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES: {
                 const auto* f = reinterpret_cast<const VkPhysicalDeviceShaderAtomicInt64Features*>(s);
-                if (nonzero(&f->shaderBufferInt64Atomics,
-                            sizeof(*f) - offsetof(VkPhysicalDeviceShaderAtomicInt64Features, shaderBufferInt64Atomics))) {
-                    ICD_ERROR("vkCreateDevice: shader atomic int64 is not supported");
+                const bool any = f->shaderBufferInt64Atomics ||
+                                 f->shaderSharedInt64Atomics;
+                if (!feature_gating_ok(
+                        any, "VK_KHR_shader_atomic_int64", VK_API_VERSION_1_2,
+                        "shaderBufferInt64Atomics/shaderSharedInt64Atomics"))
                     return VK_ERROR_FEATURE_NOT_PRESENT;
-                }
+                if (f->shaderBufferInt64Atomics)
+                    shader_buffer_int64_atomics_requested = true;
+                if (f->shaderSharedInt64Atomics)
+                    shader_shared_int64_atomics_requested = true;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES: {
@@ -1708,6 +1721,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->storage_input_output_16 = storage_input_output_16_requested;
     dev->shader_float16 = shader_float16_requested;
     dev->shader_int16 = shader_int16_requested;
+    dev->shader_buffer_int64_atomics =
+        shader_buffer_int64_atomics_requested;
+    dev->shader_shared_int64_atomics =
+        shader_shared_int64_atomics_requested;
     dev->shader_output_viewport_index =
         shader_output_viewport_index_requested;
     dev->external_memory =

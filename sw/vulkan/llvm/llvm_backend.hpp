@@ -42,6 +42,9 @@ struct FrontendResult {
     bool uses_storage_input_output_16 = false;
     bool uses_int16_capability = false;
     bool uses_float16_capability = false;
+    bool uses_int64_buffer_atomics = false;
+    bool uses_int64_shared_atomics = false;
+    bool uses_vulkan_memory_model = false;
 
     // Shader declares DrawParameters capability or the
     // SPV_KHR_shader_draw_parameters SPIR-V extension.

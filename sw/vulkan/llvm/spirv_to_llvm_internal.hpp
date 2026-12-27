@@ -1678,6 +1678,9 @@ private:
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
     bool uses_bda_ = false;
+    bool uses_int64_buffer_atomics_ = false;
+    bool uses_int64_shared_atomics_ = false;
+    bool uses_vulkan_memory_model_ = false;
     bool has_vp_sb_cap_ = false;
     bool has_vp_cap_ = false;
     bool uses_vp_sb_ = false;

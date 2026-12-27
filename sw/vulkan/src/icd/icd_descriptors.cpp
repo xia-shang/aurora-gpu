@@ -37,6 +37,29 @@ vkCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInf
                   header_error.c_str());
         return VK_ERROR_INVALID_SHADER_NV;
     }
+    // SPIR-V environment version rules (Vulkan specification appendix
+    // "Vulkan Environment for SPIR-V"): 1.0 supports SPIR-V 1.0, 1.1 supports
+    // through 1.3, 1.2 through 1.5 and 1.3 through 1.6.  On 1.1 the
+    // VK_KHR_spirv_1_4 extension enables SPIR-V 1.4.
+    const VkDevice_T* dev = reinterpret_cast<const VkDevice_T*>(device);
+    const uint32_t spirv_version = pCreateInfo->pCode[1];
+    uint32_t max_spirv = 0x00010000u;
+    if (dev->instance_api_version >= VK_API_VERSION_1_3)
+        max_spirv = 0x00010600u;
+    else if (dev->instance_api_version >= VK_API_VERSION_1_2)
+        max_spirv = 0x00010500u;
+    else if (dev->instance_api_version >= VK_API_VERSION_1_1)
+        max_spirv = dev->enabled_extensions.count("VK_KHR_spirv_1_4")
+                        ? 0x00010400u
+                        : 0x00010300u;
+    if (spirv_version > max_spirv) {
+        ICD_ERROR("vkCreateShaderModule: SPIR-V %u.%u requires a newer Vulkan "
+                  "API version or extension (active maximum is %u.%u)",
+                  (spirv_version >> 16) & 0xFFu,
+                  (spirv_version >> 8) & 0xFFu, (max_spirv >> 16) & 0xFFu,
+                  (max_spirv >> 8) & 0xFFu);
+        return VK_ERROR_INVALID_SHADER_NV;
+    }
     VkShaderModule_T* m = new_obj<VkShaderModule_T>();
     m->h.type = ObjType::ShaderModule;
     m->device = reinterpret_cast<VkDevice_T*>(device);

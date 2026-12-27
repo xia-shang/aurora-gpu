@@ -825,13 +825,13 @@ bool record_rejected_graphics(Ctx& ctx, VkRenderPass rp, VkFramebuffer fb,
     vkCmdDrawIndirect(ctx.cb, indirect.buffer, 0, 2, 12);
     // Bad range: two structs do not fit in the 8-byte buffer.
     vkCmdDrawIndirect(ctx.cb, short_buf.buffer, 0, 2, 16);
-    // drawCount above the advertised limit.
-    vkCmdDrawIndirect(ctx.cb, indirect.buffer, 0, 65, 16);
+    // drawCount above the advertised maxDrawIndirectCount (65535).
+    vkCmdDrawIndirect(ctx.cb, indirect.buffer, 0, 65536, 16);
     // Indexed indirect without an index buffer.
     vkCmdDrawIndexedIndirect(ctx.cb, indirect.buffer, 0, 1, 0);
     // Count-buffer forms: bad count-buffer usage and maxDrawCount.
     vkCmdDrawIndirectCount(ctx.cb, indirect.buffer, 0, no_usage.buffer, 0, 1, 0);
-    vkCmdDrawIndirectCount(ctx.cb, indirect.buffer, 0, count_buffer, 0, 65, 0);
+    vkCmdDrawIndirectCount(ctx.cb, indirect.buffer, 0, count_buffer, 0, 65536, 0);
     vkCmdEndRenderPass(ctx.cb);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};

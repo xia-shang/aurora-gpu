@@ -309,6 +309,14 @@ void test_environment() {
         s.caps = {1, 5345};
         aurora::CompileResult r = compile_words(minimal_module(s));
         CHECK(r.ok, ("Vulkan memory model accepted: " + r.error).c_str());
+        CHECK(r.uses_vulkan_memory_model,
+              "Vulkan memory model reported for feature gating");
+    }
+    {
+        MinimalSpec s;
+        aurora::CompileResult r = compile_words(minimal_module(s));
+        CHECK(r.ok && !r.uses_vulkan_memory_model,
+              "GLSL450 module does not report Vulkan memory model");
     }
 }
 

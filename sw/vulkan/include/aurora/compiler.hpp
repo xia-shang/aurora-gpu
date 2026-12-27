@@ -459,6 +459,14 @@ struct CompileResult {
     bool uses_storage_input_output_16 = false;
     bool uses_int16_capability = false;
     bool uses_float16_capability = false;
+    // Vulkan 1.2 / VK_KHR_shader_atomic_int64 feature gating: 64-bit atomic
+    // operations on storage/physical buffers versus Workgroup memory.
+    bool uses_int64_buffer_atomics = false;
+    bool uses_int64_shared_atomics = false;
+    // Vulkan 1.2 / VK_KHR_vulkan_memory_model: shader declares the Vulkan
+    // memory model (OpMemoryModel Vulkan, VulkanMemoryModel capability or
+    // SPV_KHR_vulkan_memory_model extension).
+    bool uses_vulkan_memory_model = false;
 
     // The shader declares the SPIR-V DrawParameters capability or the
     // SPV_KHR_shader_draw_parameters extension (including draw-parameter
