@@ -745,6 +745,86 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {
         case VK_FORMAT_R8G8_UNORM:
             *out = 6;
             return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16:
+            *out = 8;
+            return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16:
+            *out = 9;
+            return true;
+        case VK_FORMAT_R8_UINT:
+            *out = 10;
+            return true;
+        case VK_FORMAT_R8_SINT:
+            *out = 11;
+            return true;
+        case VK_FORMAT_R8G8_UINT:
+            *out = 12;
+            return true;
+        case VK_FORMAT_R8G8_SINT:
+            *out = 13;
+            return true;
+        case VK_FORMAT_R8G8B8A8_UINT:
+        case VK_FORMAT_A8B8G8R8_UINT_PACK32:
+            *out = 14;
+            return true;
+        case VK_FORMAT_R8G8B8A8_SINT:
+        case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+            *out = 15;
+            return true;
+        case VK_FORMAT_A2B10G10R10_UINT_PACK32:
+            *out = 16;
+            return true;
+        case VK_FORMAT_R16_UINT:
+            *out = 17;
+            return true;
+        case VK_FORMAT_R16_SINT:
+            *out = 18;
+            return true;
+        case VK_FORMAT_R16_SFLOAT:
+            *out = 19;
+            return true;
+        case VK_FORMAT_R16G16_UINT:
+            *out = 20;
+            return true;
+        case VK_FORMAT_R16G16_SINT:
+            *out = 21;
+            return true;
+        case VK_FORMAT_R16G16_SFLOAT:
+            *out = 22;
+            return true;
+        case VK_FORMAT_R16G16B16A16_UINT:
+            *out = 23;
+            return true;
+        case VK_FORMAT_R16G16B16A16_SINT:
+            *out = 24;
+            return true;
+        case VK_FORMAT_R16G16B16A16_SFLOAT:
+            *out = 25;
+            return true;
+        case VK_FORMAT_R32_UINT:
+            *out = 26;
+            return true;
+        case VK_FORMAT_R32_SINT:
+            *out = 27;
+            return true;
+        case VK_FORMAT_R32_SFLOAT:
+            *out = 28;
+            return true;
+        case VK_FORMAT_R32G32_UINT:
+            *out = 29;
+            return true;
+        case VK_FORMAT_R32G32_SINT:
+            *out = 30;
+            return true;
+        case VK_FORMAT_R32G32_SFLOAT:
+            *out = 31;
+            return true;
+        case VK_FORMAT_R32G32B32A32_UINT:
+            *out = 32;
+            return true;
+        case VK_FORMAT_R32G32B32A32_SINT:
+            *out = 33;
+            return true;
         default:
             return false;
     }
@@ -753,15 +833,20 @@ bool rtl_color_format(VkFormat format, uint32_t* out) {
 // Host reference colour-format encoding: identical to the RTL ROP codes,
 // including code 4 for the 128-bit RGBA32F attachment.
 bool host_color_format(VkFormat format, uint32_t* out) {
-    // R8/R8G8 and the newer mandatory colour formats use the generic table
-    // ROP path (code 100) so blend/write-mask semantics work on host; the
-    // legacy four-byte/sRGB/RGBA16/RGBA32F codes keep their byte-exact host
-    // ROP implementations.  RGBA32F (code 4) uses the generic blend branch.
-    if (format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R8G8_UNORM) {
-        *out = 100;
+    // Every mandatory ROP v2 colour format shares the exact extended format
+    // code table with the RTL ROP (codes 0..6 legacy, 4 RGBA32F, 8..33 new).
+    // The legacy table formats keep their byte-exact host implementations;
+    // extended codes use the shared integer/raw contract.
+    if (rtl_color_format(format, out)) {
+        // The newer SFLOAT colour formats keep the host generic blend path
+        // (float factor/op math); the RTL ROP uses their extended raw codes
+        // for replace/write-mask and rejects float blending loudly.
+        if (*out == 19 || *out == 22 || *out == 25 || *out == 28 ||
+            *out == 31) {
+            *out = 100;
+        }
         return true;
     }
-    if (rtl_color_format(format, out)) return true;
     if (aurora::fmt::has_color_attachment_feature(format)) {
         *out = 100;
         return true;

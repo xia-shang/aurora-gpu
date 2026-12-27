@@ -5619,7 +5619,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_DEPTH_FUNC, (uint32_t)num(8, 0) & 7u);
       host_write(REG_ROP_BLEND_MODE, (uint32_t)num(9, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK, (uint32_t)num(10, 0) & 0xFu);
-      host_write(REG_ROP_COLOR_FORMAT, (uint32_t)num(11, 0) & 7u);
+      host_write(REG_ROP_COLOR_FORMAT, (uint32_t)num(11, 0) & 63u);
       host_write(REG_ROP_DEPTH_FORMAT, (uint32_t)num(12, 0) & 7u);
       host_write(REG_ROP_STENCIL_ENABLE, (uint32_t)num(13, 0) & 1u);
       host_write(REG_ROP_STENCIL_FUNC,
@@ -5653,15 +5653,15 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // G6.9 MRT tokens: <count> <c1> <fmt1> <blend1> <mask1> <c2> ...
       host_write(REG_ROP_COLOR_COUNT, (uint32_t)num(38, 1) & 7u);
       host_write(REG_ROP_COLOR_BASE1, (uint32_t)num(39, 0));
-      host_write(REG_ROP_COLOR_FORMAT1, (uint32_t)num(40, 0) & 7u);
+      host_write(REG_ROP_COLOR_FORMAT1, (uint32_t)num(40, 0) & 63u);
       host_write(REG_ROP_BLEND_MODE1, (uint32_t)num(41, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK1, (uint32_t)num(42, 0xF) & 0xFu);
       host_write(REG_ROP_COLOR_BASE2, (uint32_t)num(43, 0));
-      host_write(REG_ROP_COLOR_FORMAT2, (uint32_t)num(44, 0) & 7u);
+      host_write(REG_ROP_COLOR_FORMAT2, (uint32_t)num(44, 0) & 63u);
       host_write(REG_ROP_BLEND_MODE2, (uint32_t)num(45, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK2, (uint32_t)num(46, 0xF) & 0xFu);
       host_write(REG_ROP_COLOR_BASE3, (uint32_t)num(47, 0));
-      host_write(REG_ROP_COLOR_FORMAT3, (uint32_t)num(48, 0) & 7u);
+      host_write(REG_ROP_COLOR_FORMAT3, (uint32_t)num(48, 0) & 63u);
       host_write(REG_ROP_BLEND_MODE3, (uint32_t)num(49, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK3, (uint32_t)num(50, 0xF) & 0xFu);
       // G6.12 per-target resolve bases and MRT clear words.

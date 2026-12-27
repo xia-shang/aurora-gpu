@@ -772,16 +772,15 @@ VkResult execute_resolve_color_regions(
                 dst_view_format == VK_FORMAT_UNDEFINED
             ? src->info.format == dst->info.format
             : dst_fmt == fmt;
-    if (!is_color_attachment_format(fmt) ||
-        is_narrow_color_attachment_format(fmt) || !formats_match) {
+    uint32_t resolve_code = 100;
+    const bool resolve_fmt_ok =
+        rtl_color_format(fmt, &resolve_code) && resolve_code <= 4;
+    if (!is_color_attachment_format(fmt) || !resolve_fmt_ok ||
+        !formats_match) {
         *error = "resolve: only matching ROP colour-attachment formats "
                  "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16/RGBA32F) are supported; "
-                 "narrow R8/R8G8 targets do not support resolve";
+                 "narrow/extended 1.1 formats do not support resolve";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    }
-    if (is_rgba32f_image_format(fmt) && src_samples != 4) {
-        *error = "resolve: RGBA32F MSAA resolve is bounded to 4x";
-        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const bool swap_src =
         format_view_rb_alias_swap(fmt, src->info.format);
@@ -1281,11 +1280,10 @@ VkResult execute_rtl_resolve_color_job(
     for (size_t i = 0; i < colors.size(); ++i) {
         const VkFormat fmt = resolve_view_fmt(i);
         const VkFormat dst_fmt = resolve_dst_fmt(i);
-        if (is_narrow_color_attachment_format(fmt) ||
-            (is_rgba32f_image_format(fmt) && samples != 4)) {
-            *error = "RTL colour resolve: narrow R8/R8G8 targets do not "
-                     "support MSAA resolve and RGBA32F resolve is bounded to "
-                     "4x";
+        uint32_t rc = 100;
+        if (!(rtl_color_format(fmt, &rc) && rc <= 4)) {
+            *error = "RTL colour resolve: narrow/extended 1.1 formats do "
+                     "not support MSAA resolve";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         const bool swap_src = format_view_rb_alias_swap(fmt, colors[i]->info.format);
@@ -1392,11 +1390,11 @@ VkResult execute_rtl_resolve_color_regions(
     const uint32_t dw = dst->info.extent.width;
     const uint32_t dh = dst->info.extent.height;
     const uint32_t samples = image_sample_count(src);
+    uint32_t src_code = 100;
     if ((samples != 4 && samples != 8) || image_sample_count(dst) != 1 ||
         !is_color_attachment_format(src->info.format) ||
-        is_narrow_color_attachment_format(src->info.format) ||
-        src->info.format != dst->info.format ||
-        (is_rgba32f_image_format(src->info.format) && samples != 4)) {
+        !(rtl_color_format(src->info.format, &src_code) && src_code <= 4) ||
+        src->info.format != dst->info.format) {
         *error = "RTL colour resolve: unsupported sample/format combination";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -2240,6 +2238,357 @@ void host_store_narrow_color(VkFormat format, uint8_t* dst, uint32_t src,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Shared extended ROP v2 colour contract (codes 5/6/8..33).
+//
+// The RTL ROP and the host RefBackend both use these exact integer/raw rules:
+// packed UNORM codes decode to an RGBA8 working domain, blend with the legacy
+// integer formulas or the default-profile extended factor matrix, and encode
+// back to their native fields; integer/float/128-bit raw formats use
+// component-wise replace / logic-op / write-mask over their stored bits.
+// ---------------------------------------------------------------------------
+uint32_t host_ext_rd_bits(const uint8_t* p, uint32_t bit_off, uint32_t bits) {
+    const uint32_t start = bit_off >> 3;
+    const uint32_t sh = bit_off & 7u;
+    const uint32_t need = (sh + bits + 7u) >> 3;
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < need; ++i)
+        v |= static_cast<uint64_t>(p[start + i]) << (8u * i);
+    v >>= sh;
+    if (bits < 64) v &= (1ull << bits) - 1ull;
+    return static_cast<uint32_t>(v);
+}
+
+void host_ext_wr_bits(uint8_t* p, uint32_t bit_off, uint32_t bits,
+                      uint32_t value) {
+    const uint32_t start = bit_off >> 3;
+    const uint32_t sh = bit_off & 7u;
+    const uint32_t need = (sh + bits + 7u) >> 3;
+    uint64_t cur = 0;
+    for (uint32_t i = 0; i < need; ++i)
+        cur |= static_cast<uint64_t>(p[start + i]) << (8u * i);
+    const uint64_t mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1ull);
+    cur &= ~(mask << sh);
+    cur |= (static_cast<uint64_t>(value) & mask) << sh;
+    for (uint32_t i = 0; i < need; ++i)
+        p[start + i] = static_cast<uint8_t>((cur >> (8u * i)) & 0xFFu);
+}
+
+bool host_ext_is_unorm(uint32_t code) {
+    return code == 5 || code == 6 || code == 8 || code == 9;
+}
+
+uint32_t host_ext_present_mask(uint32_t code) {
+    switch (code) {
+        case 5: case 10: case 11: case 17: case 18: case 19:
+        case 26: case 27: case 28:
+            return 0x1;
+        case 6: case 12: case 13: case 20: case 21: case 22:
+        case 29: case 30: case 31:
+            return 0x3;
+        case 8:
+            return 0x7;
+        default:
+            return 0xF;
+    }
+}
+
+uint8_t host_ext_field_to8(uint32_t v, int bits) {
+    const uint32_t maxv = (1u << bits) - 1u;
+    if (maxv == 255u) return static_cast<uint8_t>(v);
+    return static_cast<uint8_t>((v * 255u + maxv / 2u) / maxv);
+}
+
+uint8_t host_ext_field_from8(uint8_t v, int bits) {
+    const uint32_t maxv = (1u << bits) - 1u;
+    if (maxv == 255u) return v;
+    return static_cast<uint8_t>((static_cast<uint32_t>(v) * maxv + 127u) /
+                                255u);
+}
+
+uint32_t host_ext_unorm_to8(uint32_t code, const uint8_t* pix,
+                            uint8_t alpha_byte, bool is_dst) {
+    uint32_t r = 0, g = 0, b = 0, a = 0;
+    if (code == 5) {
+        r = pix[0];
+        g = 0;
+        b = 0;
+        a = is_dst ? 255u : alpha_byte;
+    } else if (code == 6) {
+        r = pix[0];
+        g = pix[1];
+        b = 0;
+        a = is_dst ? 255u : alpha_byte;
+    } else {
+        const uint32_t raw16 = static_cast<uint32_t>(pix[0]) |
+                               (static_cast<uint32_t>(pix[1]) << 8);
+        if (code == 8) {
+            r = host_ext_field_to8((raw16 >> 11) & 0x1Fu, 5);
+            g = host_ext_field_to8((raw16 >> 5) & 0x3Fu, 6);
+            b = host_ext_field_to8(raw16 & 0x1Fu, 5);
+            a = is_dst ? 255u : alpha_byte;
+        } else {
+            r = host_ext_field_to8((raw16 >> 10) & 0x1Fu, 5);
+            g = host_ext_field_to8((raw16 >> 5) & 0x1Fu, 5);
+            b = host_ext_field_to8(raw16 & 0x1Fu, 5);
+            a = is_dst ? (((raw16 >> 15) & 1u) ? 255u : 0u) : alpha_byte;
+        }
+    }
+    return r | (g << 8) | (b << 16) | (a << 24);
+}
+
+void host_ext_from8(uint32_t code, uint8_t* cp, uint32_t out8,
+                    uint32_t mask) {
+    if (code == 5) {
+        if (mask & 1u) cp[0] = static_cast<uint8_t>(out8 & 0xFFu);
+        return;
+    }
+    if (code == 6) {
+        if (mask & 1u) cp[0] = static_cast<uint8_t>(out8 & 0xFFu);
+        if (mask & 2u) cp[1] = static_cast<uint8_t>((out8 >> 8) & 0xFFu);
+        return;
+    }
+    uint32_t raw16 = static_cast<uint32_t>(cp[0]) |
+                     (static_cast<uint32_t>(cp[1]) << 8);
+    const uint8_t r5 = host_ext_field_from8(out8 & 0xFFu, 5);
+    const uint8_t g6 = host_ext_field_from8((out8 >> 8) & 0xFFu, 6);
+    const uint8_t g5 = host_ext_field_from8((out8 >> 8) & 0xFFu, 5);
+    const uint8_t b5 = host_ext_field_from8((out8 >> 16) & 0xFFu, 5);
+    const uint8_t a1 = host_ext_field_from8((out8 >> 24) & 0xFFu, 1);
+    if (code == 8) {
+        if (mask & 1u) raw16 = (raw16 & ~(0x1Fu << 11)) | (uint32_t(r5) << 11);
+        if (mask & 2u) raw16 = (raw16 & ~(0x3Fu << 5)) | (uint32_t(g6) << 5);
+        if (mask & 4u) raw16 = (raw16 & ~0x1Fu) | uint32_t(b5);
+    } else {
+        if (mask & 1u) raw16 = (raw16 & ~(0x1Fu << 10)) | (uint32_t(r5) << 10);
+        if (mask & 2u) raw16 = (raw16 & ~(0x1Fu << 5)) | (uint32_t(g5) << 5);
+        if (mask & 4u) raw16 = (raw16 & ~0x1Fu) | uint32_t(b5);
+        if (mask & 8u) raw16 = (raw16 & ~(1u << 15)) | (uint32_t(a1) << 15);
+    }
+    cp[0] = static_cast<uint8_t>(raw16 & 0xFFu);
+    cp[1] = static_cast<uint8_t>((raw16 >> 8) & 0xFFu);
+}
+
+uint32_t host_ext_scale_const(uint32_t c16, uint32_t M) {
+    return (c16 * M + 32767u) / 65535u;
+}
+
+uint32_t host_ext2_factor(uint32_t f, uint32_t s, uint32_t d, uint32_t a,
+                          uint32_t da, uint32_t s1, uint32_t a1, uint32_t c,
+                          uint32_t ca, uint32_t M, bool alpha_ch) {
+    switch (f) {
+        case 0: return 0;
+        case 1: return M;
+        case 2: return s;
+        case 3: return M - s;
+        case 4: return d;
+        case 5: return M - d;
+        case 6: return a;
+        case 7: return M - a;
+        case 8: return da;
+        case 9: return M - da;
+        case 10: return c;
+        case 11: return M - c;
+        case 12: return ca;
+        case 13: return M - ca;
+        case 14: return alpha_ch ? M : std::min(a, M - da);
+        case 15: return s1;
+        case 16: return M - s1;
+        case 17: return a1;
+        case 18: return M - a1;
+        default: return 0;
+    }
+}
+
+uint32_t host_ext2_channel(uint32_t sf, uint32_t df, uint32_t op, uint32_t s,
+                           uint32_t d, uint32_t a, uint32_t da, uint32_t s1,
+                           uint32_t a1, uint32_t c, uint32_t ca, uint32_t M,
+                           bool alpha_ch) {
+    const uint64_t fs =
+        host_ext2_factor(sf, s, d, a, da, s1, a1, c, ca, M, alpha_ch);
+    const uint64_t fd =
+        host_ext2_factor(df, s, d, a, da, s1, a1, c, ca, M, alpha_ch);
+    const uint64_t sp = uint64_t(s) * fs;
+    const uint64_t dp = uint64_t(d) * fd;
+    auto rd = [&](uint64_t num) -> uint32_t {
+        const uint64_t q = (num + M / 2u) / M;
+        return static_cast<uint32_t>(std::min<uint64_t>(q, M));
+    };
+    switch (op) {
+        case 1: return sp < dp ? 0u : rd(sp - dp);
+        case 2: return dp < sp ? 0u : rd(dp - sp);
+        case 3: return rd(std::min(sp, dp));
+        case 4: return rd(std::max(sp, dp));
+        default: return rd(sp + dp);
+    }
+}
+
+uint32_t host_ext2_blend_word8(uint32_t src, uint32_t src1, uint32_t dst,
+                               uint32_t cfg, uint32_t const0,
+                               uint32_t const1, uint32_t mask) {
+    const uint32_t sf = cfg & 0x1Fu;
+    const uint32_t df = (cfg >> 5) & 0x1Fu;
+    const uint32_t saf = (cfg >> 10) & 0x1Fu;
+    const uint32_t daf = (cfg >> 15) & 0x1Fu;
+    const uint32_t cop = (cfg >> 20) & 0x7u;
+    const uint32_t aop = (cfg >> 23) & 0x7u;
+    const uint32_t cr = host_ext_scale_const(const0 & 0xFFFFu, 255);
+    const uint32_t cg = host_ext_scale_const((const0 >> 16) & 0xFFFFu, 255);
+    const uint32_t cb = host_ext_scale_const(const1 & 0xFFFFu, 255);
+    const uint32_t ca = host_ext_scale_const((const1 >> 16) & 0xFFFFu, 255);
+    auto ch = [](uint32_t w, int i) { return (w >> (8 * i)) & 0xFFu; };
+    const uint32_t sa = ch(src, 3), da = ch(dst, 3), s1a = ch(src1, 3);
+    const uint32_t cc[3] = {cr, cg, cb};
+    uint32_t out = 0;
+    for (int c = 0; c < 3; ++c) {
+        const uint32_t s = ch(src, c), d = ch(dst, c), s1 = ch(src1, c);
+        const uint32_t b = host_ext2_channel(sf, df, cop, s, d, sa, da, s1,
+                                             s1a, cc[c], ca, 255, false);
+        out |= (((mask >> c) & 1u) ? b : d) << (8 * c);
+    }
+    const uint32_t ab = host_ext2_channel(saf, daf, aop, sa, da, sa, da, s1a,
+                                          s1a, ca, ca, 255, true);
+    out |= (((mask >> 3) & 1u) ? ab : da) << 24;
+    return out;
+}
+
+void host_apply_ext_color(uint32_t code, uint8_t* cp, uint32_t color0,
+                          uint32_t color1, const float* src_f32,
+                          uint32_t blend_mode, uint32_t write_mask,
+                          const GraphicsPipelineState* gfx, uint32_t t,
+                          uint32_t src1_word0) {
+    const uint32_t present = host_ext_present_mask(code);
+    const uint32_t mask = write_mask & present;
+    if (mask == 0) return;
+    uint8_t srcb[16] = {0};
+    const uint32_t bpp = (code == 4 || code == 32 || code == 33) ? 16u
+                        : (code == 3 || code == 23 || code == 24 ||
+                           code == 25 || code == 29 || code == 30 ||
+                           code == 31)
+                            ? 8u
+                        : (code == 5 || code == 10 || code == 11) ? 1u
+                        : (code == 6 || code == 8 || code == 9 ||
+                           code == 12 || code == 13 || code == 17 ||
+                           code == 18 || code == 19)
+                            ? 2u
+                            : 4u;
+    if (bpp == 16) {
+        if (src_f32) std::memcpy(srcb, src_f32, 16);
+    } else {
+        std::memcpy(srcb, &color0, 4);
+        if (bpp > 4) std::memcpy(srcb + 4, &color1, 4);
+    }
+    const bool logic_en = gfx && gfx->logic_op_enable;
+    const bool generic_blend =
+        gfx && t < gfx->blend_generic.size() && gfx->blend_generic[t] &&
+        t < gfx->blend_attachments.size();
+    const bool blend_on = blend_mode != 0 || generic_blend;
+    const bool unorm = host_ext_is_unorm(code);
+    const bool blend_active = unorm && !logic_en && blend_on;
+    if (blend_active) {
+        const uint32_t src8 = host_ext_unorm_to8(code, srcb, srcb[3], false);
+        const uint32_t src8a =
+            (gfx && gfx->alpha_to_one) ? (src8 | 0xFF000000u) : src8;
+        const uint32_t dst8 = host_ext_unorm_to8(code, cp, 0, true);
+        uint8_t s1b[4] = {0};
+        std::memcpy(s1b, &src1_word0, 4);
+        const uint32_t s1_8 = host_ext_unorm_to8(code, s1b, s1b[3], false);
+        uint32_t out8 = 0;
+        if (blend_mode != 0 && !generic_blend) {
+            out8 = host_blend_word8(src8a, dst8, blend_mode, mask, false);
+        } else {
+            const VkPipelineColorBlendAttachmentState& ba =
+                gfx->blend_attachments[t];
+            uint32_t cfg = 0x80000000u;
+            cfg |= static_cast<uint32_t>(ba.srcColorBlendFactor) & 0x1Fu;
+            cfg |= (static_cast<uint32_t>(ba.dstColorBlendFactor) & 0x1Fu)
+                   << 5;
+            cfg |= (static_cast<uint32_t>(ba.srcAlphaBlendFactor) & 0x1Fu)
+                   << 10;
+            cfg |= (static_cast<uint32_t>(ba.dstAlphaBlendFactor) & 0x1Fu)
+                   << 15;
+            cfg |= (static_cast<uint32_t>(ba.colorBlendOp) & 0x7u) << 20;
+            cfg |= (static_cast<uint32_t>(ba.alphaBlendOp) & 0x7u) << 23;
+            auto u16 = [](float v) -> uint32_t {
+                if (!(v > 0.0f)) return 0u;
+                if (v >= 1.0f) return 65535u;
+                return static_cast<uint32_t>(
+                    std::llround(static_cast<double>(v) * 65535.0));
+            };
+            const uint32_t c0 = u16(gfx->blend_constants[0]) |
+                                (u16(gfx->blend_constants[1]) << 16);
+            const uint32_t c1 = u16(gfx->blend_constants[2]) |
+                                (u16(gfx->blend_constants[3]) << 16);
+            out8 = host_ext2_blend_word8(src8a, s1_8, dst8, cfg, c0, c1,
+                                         mask);
+        }
+        host_ext_from8(code, cp, out8, mask);
+        return;
+    }
+    // Replace / logic-op / write-mask over the stored fields.
+    const aurora::fmt::FormatDesc* d =
+        code == 16 ? aurora::fmt::find_format(
+                         VK_FORMAT_A2B10G10R10_UINT_PACK32)
+                   : nullptr;
+    uint32_t widths[4] = {0, 0, 0, 0};
+    uint32_t offs[4] = {0, 0, 0, 0};
+    switch (code) {
+        case 5: case 10: case 11: widths[0] = 8; offs[0] = 0; break;
+        case 6: case 12: case 13:
+            widths[0] = 8; offs[0] = 0;
+            widths[1] = 8; offs[1] = 8; break;
+        case 8:
+            widths[0] = 5; offs[0] = 11;
+            widths[1] = 6; offs[1] = 5;
+            widths[2] = 5; offs[2] = 0; break;
+        case 9:
+            widths[0] = 5; offs[0] = 10;
+            widths[1] = 5; offs[1] = 5;
+            widths[2] = 5; offs[2] = 0;
+            widths[3] = 1; offs[3] = 15; break;
+        case 14: case 15:
+            for (int c = 0; c < 4; ++c) { widths[c] = 8; offs[c] = 8 * c; }
+            break;
+        case 16:
+            widths[0] = 10; offs[0] = 0;
+            widths[1] = 10; offs[1] = 10;
+            widths[2] = 10; offs[2] = 20;
+            widths[3] = 2; offs[3] = 30; break;
+        case 17: case 18: case 19: widths[0] = 16; offs[0] = 0; break;
+        case 20: case 21: case 22:
+            widths[0] = 16; offs[0] = 0;
+            widths[1] = 16; offs[1] = 16; break;
+        case 23: case 24: case 25:
+            for (int c = 0; c < 4; ++c) { widths[c] = 16; offs[c] = 16 * c; }
+            break;
+        case 26: case 27: case 28: widths[0] = 32; offs[0] = 0; break;
+        case 29: case 30: case 31:
+            widths[0] = 32; offs[0] = 0;
+            widths[1] = 32; offs[1] = 32; break;
+        case 32: case 33:
+            for (int c = 0; c < 4; ++c) { widths[c] = 32; offs[c] = 32 * c; }
+            break;
+        default: break;
+    }
+    (void)d;
+    const uint32_t logic_op = gfx ? static_cast<uint32_t>(gfx->logic_op) : 0u;
+    for (int c = 0; c < 4; ++c) {
+        if (widths[c] == 0 || !((mask >> c) & 1u)) continue;
+        const uint32_t fm = widths[c] >= 32 ? 0xFFFFFFFFu
+                                            : ((1u << widths[c]) - 1u);
+        uint32_t sv = host_ext_rd_bits(srcb, offs[c], widths[c]);
+        if (gfx && gfx->alpha_to_one && code == 9 && c == 3) sv = 1u;
+        if (logic_en) {
+            const uint32_t dv = host_ext_rd_bits(cp, offs[c], widths[c]);
+            const uint32_t r = host_logic_op_bits(gfx->logic_op, sv, dv) & fm;
+            host_ext_wr_bits(cp, offs[c], widths[c], r);
+        } else {
+            host_ext_wr_bits(cp, offs[c], widths[c], sv);
+        }
+    }
+    (void)logic_op;
+}
+
 // One 1x fragment through the reference ROP, writing every colour target from
 // the same depth/stencil decision. `depth_ptr` is the depth attachment base;
 // the format selects the storage (D32 float, packed D24S8, D32 float +
@@ -2412,6 +2761,16 @@ bool host_rop_1x(const std::vector<VkImage_T*>& colors,
             host_apply_table_color(
                 vfmt, cp, sf ? sf : zero_src, sbits, gfx,
                 static_cast<uint32_t>(t), blend_mode, write_mask, nullptr);
+            continue;
+        }
+        if (color_format == 5 || color_format == 6 ||
+            (color_format >= 8 && color_format <= 33)) {
+            const float* sf = t < color_f32.size() / 4
+                                  ? color_f32.data() + 4 * t
+                                  : nullptr;
+            host_apply_ext_color(
+                color_format, cp, color0[t], color1[t], sf, blend_mode,
+                write_mask, gfx, static_cast<uint32_t>(t), src1_word0);
             continue;
         }
         if (is_narrow_color_attachment_format(vfmt)) {

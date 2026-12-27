@@ -1576,17 +1576,17 @@ bool test_negative(Ctx& ctx, Ctx& no_mv, const Image& color,
         destroy_image(ctx, &small_color);
         if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
     }
-    // 4x RGBA32F MSAA array images are supported; 8x RGBA32F stays rejected.
+    // 4x and 8x RGBA32F MSAA array images are supported.
     {
         Image msaa{};
-        EXPECT(!make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT, 4,
-                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                     VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                     VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                                 VK_IMAGE_ASPECT_COLOR_BIT, 0,
-                                 VK_SAMPLE_COUNT_8_BIT),
-               "8x RGBA32F multisampled array image rejected");
+        EXPECT(make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT, 4,
+                                VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                VK_SAMPLE_COUNT_8_BIT),
+               "8x RGBA32F multisampled array image accepted");
         destroy_image(ctx, &msaa);
         EXPECT(make_array_image(ctx, &msaa, VK_FORMAT_R32G32B32A32_SFLOAT, 4,
                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |

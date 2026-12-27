@@ -1962,11 +1962,15 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     // attachment is mapped; the ROP script receives each base address and
     // format.
     auto color_bpp_of = [&](uint32_t fmt) -> uint64_t {
-        if (fmt == 4u) return 16u;
-        if (fmt == 3u) return 8u;
-        if (fmt == 5u) return 1u;
-        if (fmt == 6u) return 2u;
-        return 4u;
+        switch (fmt) {
+            case 4u: case 32u: case 33u: return 16u;
+            case 3u: case 23u: case 24u: case 25u:
+            case 29u: case 30u: case 31u: return 8u;
+            case 5u: case 10u: case 11u: return 1u;
+            case 6u: case 8u: case 9u: case 12u: case 13u:
+            case 17u: case 18u: case 19u: return 2u;
+            default: return 4u;
+        }
     };
     const uint64_t color_bpp = color_bpp_of(job.color_format);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
@@ -2085,7 +2089,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         " " + std::to_string(job.depth_func & 7u) + " " +
         std::to_string(job.blend_mode & 0xFu) + " " +
         std::to_string(job.write_mask & 0xFu) + " " +
-        std::to_string(job.color_format & 7u) + " " +
+        std::to_string(job.color_format & 0x3Fu) + " " +
         std::to_string(job.depth_format & 7u) + " " +
         (job.stencil_enable ? "1" : "0") + " " +
         std::to_string(job.stencil_func & 7u) + " " +
@@ -2114,15 +2118,15 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         (job.hiz_enable ? "1" : "0") + " " +
         std::to_string(job.color_count) + " " +
         hex64(job.color_count > 1 ? color_img1 : 0) + " " +
-        std::to_string(job.color_format1 & 7u) + " " +
+        std::to_string(job.color_format1 & 0x3Fu) + " " +
         std::to_string(job.blend_mode1 & 0xFu) + " " +
         std::to_string(job.write_mask1 & 0xFu) + " " +
         hex64(job.color_count > 2 ? color_img2 : 0) + " " +
-        std::to_string(job.color_format2 & 7u) + " " +
+        std::to_string(job.color_format2 & 0x3Fu) + " " +
         std::to_string(job.blend_mode2 & 0xFu) + " " +
         std::to_string(job.write_mask2 & 0xFu) + " " +
         hex64(job.color_count > 3 ? color_img3 : 0) + " " +
-        std::to_string(job.color_format3 & 7u) + " " +
+        std::to_string(job.color_format3 & 0x3Fu) + " " +
         std::to_string(job.blend_mode3 & 0xFu) + " " +
         std::to_string(job.write_mask3 & 0xFu) + " " +
         hex64(job.resolve_enable && job.color_count > 1 ? resolve_img1 : 0) +

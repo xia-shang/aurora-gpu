@@ -114,6 +114,19 @@ def main() -> int:
     if rgba.returncode != 0:
         failures.append(f"RGBA32F differential failed (exit {rgba.returncode})")
 
+    # Extended Vulkan 1.1 mandatory colour formats (packed UNORM, UINT/SINT,
+    # SFLOAT/raw replace/logic/masks) on both backends.
+    fmt_out = os.path.join(outdir, "rop_formats")
+    fmt_script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "run_rop_formats_rtl.py")
+    fmt = subprocess.run([sys.executable, fmt_script, test, icd, fmt_out],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, timeout=TIMEOUT)
+    if fmt.stdout:
+        sys.stdout.write(fmt.stdout)
+    if fmt.returncode != 0:
+        failures.append(f"extended format differential failed (exit {fmt.returncode})")
+
     if failures:
         for message in failures:
             print(f"FAIL: {message}", file=sys.stderr)

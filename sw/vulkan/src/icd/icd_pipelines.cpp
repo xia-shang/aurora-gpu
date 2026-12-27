@@ -2079,13 +2079,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     is_narrow_color_attachment_format(
                         pipeline_color_formats[c]) ||
                     (is_rgba32f_image_format(pipeline_color_formats[c]) &&
-                     pipeline_samples != VK_SAMPLE_COUNT_4_BIT) ||
-                    (c > 0 && pipeline_color_formats[c] ==
-                                  VK_FORMAT_R16G16B16A16_UNORM)) {
+                     pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
+                     pipeline_samples != VK_SAMPLE_COUNT_8_BIT) ||
+                    (c > 0 &&
+                     (pipeline_color_formats[c] ==
+                          VK_FORMAT_R16G16B16A16_UNORM ||
+                      format_bytes_per_pixel(pipeline_color_formats[c]) > 4))) {
                     ICD_ERROR("vkCreateGraphicsPipelines: MSAA colour "
                               "attachment %u format %d is not supported "
-                              "(RGBA8/RGB10A2/sRGB8_ALPHA8/RGBA16@0 plus 4x "
-                              "RGBA32F; narrow R8/R8G8 are 1x only)", c,
+                              "(1.1 mandatory formats with 8/16-byte "
+                              "targets at attachment 0; narrow R8/R8G8 are "
+                              "1x only)", c,
                               static_cast<int>(pipeline_color_formats[c]));
                     overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
                     msaa_formats_ok = false;
@@ -2703,13 +2707,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         if (fcr.graphics.has_dual_source) {
-            bool dual_fmt4 = false;
-            for (VkFormat f : pipeline_color_formats)
-                if (is_rgba32f_image_format(f)) dual_fmt4 = true;
-            if (dual_fmt4) {
+            bool dual_wide = false;
+            for (VkFormat f : pipeline_color_formats) {
+                if (f == VK_FORMAT_UNDEFINED) continue;
+                if (is_rgba32f_image_format(f) ||
+                    (format_bytes_per_pixel(f) >= 8 &&
+                     f != VK_FORMAT_R16G16B16A16_UNORM))
+                    dual_wide = true;
+            }
+            if (dual_wide) {
                 ICD_ERROR("vkCreateGraphicsPipelines: dual-source fragment "
                           "output (Location 0, Index 1) cannot share the ROP "
-                          "fragment record with an RGBA32F colour attachment");
+                          "fragment record with an 8/16-byte colour "
+                          "attachment source");
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }

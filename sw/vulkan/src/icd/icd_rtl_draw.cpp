@@ -198,21 +198,51 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
     }
     uint32_t rgba32f_attachments = 0;
+    uint32_t wide_source_attachments = 0;
+    auto is_ext_float_format = [](VkFormat f) {
+        switch (f) {
+            case VK_FORMAT_R16_SFLOAT:
+            case VK_FORMAT_R16G16_SFLOAT:
+            case VK_FORMAT_R16G16B16A16_SFLOAT:
+            case VK_FORMAT_R32_SFLOAT:
+            case VK_FORMAT_R32G32_SFLOAT:
+                return true;
+            default:
+                return false;
+        }
+    };
     for (uint32_t i = 0; i < color_count; ++i) {
         VkImage_T* ci = target.colors[i];
-        if (color_fmt(i) != VK_FORMAT_R32G32B32A32_SFLOAT) continue;
-        ++rgba32f_attachments;
-        if (image_sample_count(ci) == 8) {
-            *error = "vkCmdDraw: 8x RGBA32F colour attachment " +
-                     std::to_string(i) + " is not supported (4x maximum)";
+        const VkFormat cf = color_fmt(i);
+        const uint32_t bpp = format_bytes_per_pixel(cf);
+        if (bpp >= 8 && cf != VK_FORMAT_R16G16B16A16_UNORM)
+            ++wide_source_attachments;
+        if (i > 0 && bpp > 4) {
+            *error = "vkCmdDraw: 8/16-byte colour attachment " +
+                     std::to_string(i) +
+                     " is target-0 only on the RTL ROP (one source record)";
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
         const uint32_t slot = color_slot(i);
-        if (slot < p->graphics.blend_enables.size() &&
-            p->graphics.blend_enables[slot]) {
-            *error = "vkCmdDraw: RGBA32F colour attachment " +
+        const bool blend_on =
+            slot < p->graphics.blend_enables.size() &&
+            p->graphics.blend_enables[slot];
+        const bool generic_blend =
+            slot < p->graphics.blend_generic.size() &&
+            p->graphics.blend_generic[slot];
+        if (cf == VK_FORMAT_R32G32B32A32_SFLOAT) {
+            ++rgba32f_attachments;
+            if (blend_on || generic_blend) {
+                *error = "vkCmdDraw: RGBA32F colour attachment " +
+                         std::to_string(i) +
+                         " supports replace-only blending (blendEnable false)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        } else if (is_ext_float_format(cf) && (blend_on || generic_blend)) {
+            *error = "vkCmdDraw: floating-point colour attachment " +
                      std::to_string(i) +
-                     " supports replace-only blending (blendEnable false)";
+                     " supports replace/write-mask only on the RTL ROP "
+                     "(blendEnable must be VK_FALSE)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
@@ -222,10 +252,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "is supported";
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
-    if (p->fragment_info.has_dual_source && rgba32f_attachments > 0) {
+    if (p->fragment_info.has_dual_source &&
+        (rgba32f_attachments > 0 || wide_source_attachments > 0)) {
         *error = "vkCmdDraw: dual-source fragment output (Location 0, "
                  "Index 1) cannot share the RTL fragment record with an "
-                 "RGBA32F colour attachment";
+                 "8/16-byte colour attachment source";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t color_format = color_count > 0 ? color_formats[0] : 0;
@@ -280,13 +311,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             const VkFormat cf = color_fmt(i);
             if (!is_color_attachment_format(cf) ||
                 is_narrow_color_attachment_format(cf) ||
-                (is_rgba32f_image_format(cf) && samples != 4) ||
-                (i > 0 && cf == VK_FORMAT_R16G16B16A16_UNORM)) {
+                (i > 0 && format_bytes_per_pixel(cf) > 4)) {
                 *error = "vkCmdDraw: RTL MSAA colour attachment " +
                          std::to_string(i) + " format " +
                          std::to_string(static_cast<int>(cf)) +
-                         " is unsupported (R8/R8G8 are 1x; RGBA32F is "
-                         "bounded 4x)";
+                         " is unsupported (R8/R8G8 are 1x; 8/16-byte formats "
+                         "are target-0 only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
@@ -1866,10 +1896,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // keeps words 7/8 (bytes 28/32).
         for (uint32_t t = 0; t < color_count; ++t) {
             const uint32_t loc = color_slot(t);
-            if (color_fmt(t) ==
-                VK_FORMAT_R32G32B32A32_SFLOAT) {
-                // 128-bit raw float bits occupy fragment record words 12..15
-                // (bytes 48..63); the ROP stores them without any conversion.
+            const uint32_t cf_bpp =
+                format_bytes_per_pixel(color_fmt(t));
+            if (cf_bpp == 16) {
+                // 128-bit raw words (RGBA32F/UINT/SINT) occupy fragment
+                // record words 12..15 (bytes 48..63) verbatim.
                 std::memcpy(dst_rec + 48, crec + 16ull * loc, 16);
                 continue;
             }
@@ -1880,7 +1911,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                               &word1);
             if (color_bgra_swap(t))
                 word0 = aurora_icd_alias::swap_rb_word(word0);
-            if (t == 0 && color_formats[0] == 3) {
+            if (cf_bpp == 8 && color_formats[t] != 3) {
+                // New 8-byte generic formats: words 12/13 carry the raw
+                // 64-bit source (target 0 only, enforced above).
+                std::memcpy(dst_rec + 48, &word0, 4);
+                std::memcpy(dst_rec + 52, &word1, 4);
+            } else if (t == 0 && color_formats[0] == 3) {
                 std::memcpy(dst_rec + 28, &word0, 4);
                 std::memcpy(dst_rec + 32, &word1, 4);
             } else {

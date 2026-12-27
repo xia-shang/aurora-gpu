@@ -1784,6 +1784,12 @@ void host_apply_table_color(VkFormat vfmt, uint8_t* cp, const float src_f[4],
 void host_store_narrow_color(VkFormat format, uint8_t* dst, uint32_t src,
                              uint32_t mask);
 
+void host_apply_ext_color(uint32_t code, uint8_t* cp, uint32_t color0,
+                          uint32_t color1, const float* src_f32,
+                          uint32_t blend_mode, uint32_t write_mask,
+                          const GraphicsPipelineState* gfx, uint32_t t,
+                          uint32_t src1_word0);
+
 bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  const std::vector<uint8_t*>& color_pixels,
                  const std::vector<uint32_t>& color_formats,

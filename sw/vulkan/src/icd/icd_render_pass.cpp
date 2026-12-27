@@ -411,7 +411,8 @@ static VkResult create_render_pass_impl(
                 return samples == VK_SAMPLE_COUNT_1_BIT;
             if (is_rgba32f_image_format(format))
                 return samples == VK_SAMPLE_COUNT_1_BIT ||
-                       samples == VK_SAMPLE_COUNT_4_BIT;
+                       samples == VK_SAMPLE_COUNT_4_BIT ||
+                       samples == VK_SAMPLE_COUNT_8_BIT;
             return true;
         }
         if (is_depth_image_format(format)) {

@@ -466,19 +466,51 @@ void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
                   (static_cast<uint32_t>(unorm16(rgba[3])) << 16);
             break;
         case VK_FORMAT_R32G32B32A32_SFLOAT:
-            // 128-bit float targets carry four raw 32-bit float words in the
-            // clearColor0/1 registers and the shader-record extension words;
-            // the 32/64-bit word-pair helpers do not apply.
+        case VK_FORMAT_R32G32B32A32_UINT:
+        case VK_FORMAT_R32G32B32A32_SINT:
+            // 128-bit targets carry four raw 32-bit words in the clear
+            // registers and shader-record extension words; the 32/64-bit
+            // word-pair helpers do not apply.
             *w0 = 0;
             *w1 = 0;
             break;
-        default:  // RGBA8 UNORM
+        default: {  // RGBA8 UNORM or an extended generic ROP format
+            uint32_t code = 0;
+            const aurora::fmt::FormatDesc* d = aurora::fmt::find_format(format);
+            if (d && rtl_color_format(format, &code) && code >= 8 &&
+                code <= 33) {
+                uint8_t tmp[16] = {0};
+                if (d->type == aurora::fmt::NumericType::UINT) {
+                    uint32_t in[4];
+                    std::memcpy(in, rgba, sizeof in);
+                    aurora::fmt::encode_u32(format, in, tmp);
+                } else if (d->type == aurora::fmt::NumericType::SINT) {
+                    int32_t in[4];
+                    std::memcpy(in, rgba, sizeof in);
+                    aurora::fmt::encode_s32(format, in, tmp);
+                } else {
+                    float in[4];
+                    std::memcpy(in, rgba, sizeof in);
+                    aurora::fmt::encode_f32(format, in, tmp);
+                }
+                *w0 = 0;
+                *w1 = 0;
+                const uint32_t lo = std::min<uint32_t>(4, d->bytes);
+                std::memcpy(w0, tmp, lo);
+                if (d->bytes > 4) {
+                    const uint32_t hi =
+                        std::min<uint32_t>(4, d->bytes - 4);
+                    std::memcpy(w1, tmp + 4, hi);
+                }
+                break;
+            }
             *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
                   (static_cast<uint32_t>(unorm8(rgba[1])) << 8) |
                   (static_cast<uint32_t>(unorm8(rgba[2])) << 16) |
                   (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
             *w1 = 0;
             break;
+        }
     }
 }
 
@@ -502,17 +534,61 @@ void pack_color_source(VkFormat format, const float rgba[4], uint32_t* w0,
         return;
     }
     if (format == VK_FORMAT_R8_UNORM) {
-        // The ROP consumes byte 0 of the shaded colour word as R.
-        *w0 = static_cast<uint32_t>(unorm8(rgba[0]));
+        // The ROP consumes byte 0 of the shaded colour word as R and byte 3
+        // as the shader alpha used by generic sourcing/blending.
+        *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
+              (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
         *w1 = 0;
         return;
     }
     if (format == VK_FORMAT_R8G8_UNORM) {
-        // Bytes 0/1 of the shaded colour word are R/G; B/A are ignored.
+        // Bytes 0/1 of the shaded colour word are R/G, byte 3 is alpha.
         *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
-              (static_cast<uint32_t>(unorm8(rgba[1])) << 8);
+              (static_cast<uint32_t>(unorm8(rgba[1])) << 8) |
+              (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
         *w1 = 0;
         return;
+    }
+    {
+        uint32_t code = 0;
+        const aurora::fmt::FormatDesc* d = aurora::fmt::find_format(format);
+        if (d && rtl_color_format(format, &code) && code >= 8 && code <= 33) {
+            if (d->bytes <= 8) {
+                uint8_t tmp[16] = {0};
+                if (d->type == aurora::fmt::NumericType::UINT) {
+                    uint32_t in[4];
+                    std::memcpy(in, rgba, sizeof in);
+                    aurora::fmt::encode_u32(format, in, tmp);
+                } else if (d->type == aurora::fmt::NumericType::SINT) {
+                    int32_t in[4];
+                    std::memcpy(in, rgba, sizeof in);
+                    aurora::fmt::encode_s32(format, in, tmp);
+                } else {
+                    aurora::fmt::encode_f32(format, rgba, tmp);
+                }
+                *w0 = 0;
+                *w1 = 0;
+                const uint32_t lo = std::min<uint32_t>(4, d->bytes);
+                std::memcpy(w0, tmp, lo);
+                if (d->bytes > 4) {
+                    const uint32_t hi =
+                        std::min<uint32_t>(4, d->bytes - 4);
+                    std::memcpy(w1, tmp + 4, hi);
+                }
+                if (format == VK_FORMAT_R5G6B5_UNORM_PACK16 ||
+                    format == VK_FORMAT_A1R5G5B5_UNORM_PACK16) {
+                    // Byte 3 carries the shader alpha8 used as the source
+                    // alpha factor (the packed low 16 bits stay target bits).
+                    *w0 |= static_cast<uint32_t>(unorm8(rgba[3])) << 24;
+                }
+                return;
+            }
+            // 16-byte raw formats (RGBA32 UINT/SINT) are copied verbatim by
+            // the draw staging / host ROP from the shader output record.
+            *w0 = 0;
+            *w1 = 0;
+            return;
+        }
     }
     pack_color_storage(format, rgba, w0, w1);
 }

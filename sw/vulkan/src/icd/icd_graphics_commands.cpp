@@ -1044,19 +1044,17 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
             return;
         }
         if (i > 0 &&
-            color_view->format == VK_FORMAT_R16G16B16A16_UNORM) {
-            ICD_ERROR("vkCmdBeginRendering: RGBA16 colour attachment %u is not "
-                      "supported (the batched ROP keeps RGBA16 at attachment 0 "
-                      "only)", i);
+            (color_view->format == VK_FORMAT_R16G16B16A16_UNORM ||
+             format_bytes_per_pixel(color_view->format) > 4)) {
+            ICD_ERROR("vkCmdBeginRendering: 8/16-byte colour attachment %u "
+                      "is not supported (the batched ROP keeps 8/16-byte "
+                      "formats at attachment 0 only)", i);
             return;
         }
-        if ((is_narrow_color_attachment_format(color_view->format) &&
-             color_image->info.samples != VK_SAMPLE_COUNT_1_BIT) ||
-            (is_rgba32f_image_format(color_view->format) &&
-             color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
-             color_image->info.samples != VK_SAMPLE_COUNT_4_BIT)) {
+        if (is_narrow_color_attachment_format(color_view->format) &&
+            color_image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
             ICD_ERROR("vkCmdBeginRendering: colour attachment %u format %d "
-                      "supports 1x (RGBA32F also 4x)", i,
+                      "supports 1x only (narrow R8/R8G8)", i,
                       static_cast<int>(color_view->format));
             return;
         }
@@ -1128,10 +1126,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     std::vector<VkImageLayout> color_resolve_layouts;
     if (any_color_resolve) {
         for (uint32_t i = 0; i < color_count; ++i) {
-            if (is_rgba32f_image_format(color_formats[i]) &&
-                color_images[i]->info.samples != VK_SAMPLE_COUNT_4_BIT) {
-                ICD_ERROR("vkCmdBeginRendering: RGBA32F colour attachment %u "
-                          "MSAA resolve is bounded to 4x", i);
+            uint32_t rcode = 100;
+            if (!(rtl_color_format(color_formats[i], &rcode) && rcode <= 4)) {
+                ICD_ERROR("vkCmdBeginRendering: colour attachment %u format "
+                          "%d does not support MSAA resolve", i,
+                          static_cast<int>(color_formats[i]));
                 return;
             }
         }

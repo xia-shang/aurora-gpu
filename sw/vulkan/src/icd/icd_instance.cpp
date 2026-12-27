@@ -539,7 +539,8 @@ static VkResult query_image_format_properties_impl(
             (usage & ~msaa_color_allowed) == 0;
         out.sampleCounts =
             rgba32f_msaa_usage
-                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+                ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                   VK_SAMPLE_COUNT_8_BIT)
                 : VK_SAMPLE_COUNT_1_BIT;
     } else {
         out.sampleCounts = color_msaa_usage

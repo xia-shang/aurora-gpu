@@ -787,7 +787,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropBlendMode = RegInit(0.U(4.W))
   val ropWriteMask = RegInit(0xF.U(4.W))
   // G6.4 ROP v2 configuration (host MMIO only).
-  val ropColorFormat = RegInit(0.U(3.W))
+  val ropColorFormat = RegInit(0.U(6.W))
   val ropDepthFormat = RegInit(0.U(3.W))
   val ropStencilEnable = RegInit(false.B)
   val ropStencilFunc = RegInit(0.U(3.W))
@@ -841,9 +841,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropColorBase1 = RegInit(0.U(32.W))
   val ropColorBase2 = RegInit(0.U(32.W))
   val ropColorBase3 = RegInit(0.U(32.W))
-  val ropColorFormat1 = RegInit(0.U(3.W))
-  val ropColorFormat2 = RegInit(0.U(3.W))
-  val ropColorFormat3 = RegInit(0.U(3.W))
+  val ropColorFormat1 = RegInit(0.U(6.W))
+  val ropColorFormat2 = RegInit(0.U(6.W))
+  val ropColorFormat3 = RegInit(0.U(6.W))
   val ropBlendMode1 = RegInit(0.U(4.W))
   val ropBlendMode2 = RegInit(0.U(4.W))
   val ropBlendMode3 = RegInit(0.U(4.W))
@@ -2268,7 +2268,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
       HostRegs.ROP_PASSED.U(16.W) -> ropPassed,
       HostRegs.ROP_FAULT.U(16.W) -> Cat(0.U(24.W), ropFault),
-      HostRegs.ROP_COLOR_FORMAT.U(16.W) -> Cat(0.U(29.W), ropColorFormat),
+      HostRegs.ROP_COLOR_FORMAT.U(16.W) -> Cat(0.U(26.W), ropColorFormat),
       HostRegs.ROP_DEPTH_FORMAT.U(16.W) -> Cat(0.U(29.W), ropDepthFormat),
       HostRegs.ROP_STENCIL_ENABLE.U(16.W) -> Cat(0.U(31.W), ropStencilEnable),
       HostRegs.ROP_STENCIL_FUNC.U(16.W) ->
@@ -2313,9 +2313,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_COLOR_BASE1.U(16.W) -> ropColorBase1,
       HostRegs.ROP_COLOR_BASE2.U(16.W) -> ropColorBase2,
       HostRegs.ROP_COLOR_BASE3.U(16.W) -> ropColorBase3,
-      HostRegs.ROP_COLOR_FORMAT1.U(16.W) -> Cat(0.U(29.W), ropColorFormat1),
-      HostRegs.ROP_COLOR_FORMAT2.U(16.W) -> Cat(0.U(29.W), ropColorFormat2),
-      HostRegs.ROP_COLOR_FORMAT3.U(16.W) -> Cat(0.U(29.W), ropColorFormat3),
+      HostRegs.ROP_COLOR_FORMAT1.U(16.W) -> Cat(0.U(26.W), ropColorFormat1),
+      HostRegs.ROP_COLOR_FORMAT2.U(16.W) -> Cat(0.U(26.W), ropColorFormat2),
+      HostRegs.ROP_COLOR_FORMAT3.U(16.W) -> Cat(0.U(26.W), ropColorFormat3),
       HostRegs.ROP_BLEND_MODE1.U(16.W) -> Cat(0.U(28.W), ropBlendMode1),
       HostRegs.ROP_BLEND_MODE2.U(16.W) -> Cat(0.U(28.W), ropBlendMode2),
       HostRegs.ROP_BLEND_MODE3.U(16.W) -> Cat(0.U(28.W), ropBlendMode3),
@@ -3091,7 +3091,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_DEPTH_FUNC.U(16.W)) { ropDepthFunc := io.host.wdata(2, 0) }
       is(HostRegs.ROP_BLEND_MODE.U(16.W)) { ropBlendMode := io.host.wdata(3, 0) }
       is(HostRegs.ROP_WRITE_MASK.U(16.W)) { ropWriteMask := io.host.wdata(3, 0) }
-      is(HostRegs.ROP_COLOR_FORMAT.U(16.W)) { ropColorFormat := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT.U(16.W)) { ropColorFormat := io.host.wdata(5, 0) }
       is(HostRegs.ROP_DEPTH_FORMAT.U(16.W)) { ropDepthFormat := io.host.wdata(2, 0) }
       is(HostRegs.ROP_STENCIL_ENABLE.U(16.W)) { ropStencilEnable := io.host.wdata(0) }
       is(HostRegs.ROP_STENCIL_FUNC.U(16.W)) {
@@ -3190,9 +3190,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_COLOR_BASE1.U(16.W)) { ropColorBase1 := io.host.wdata }
       is(HostRegs.ROP_COLOR_BASE2.U(16.W)) { ropColorBase2 := io.host.wdata }
       is(HostRegs.ROP_COLOR_BASE3.U(16.W)) { ropColorBase3 := io.host.wdata }
-      is(HostRegs.ROP_COLOR_FORMAT1.U(16.W)) { ropColorFormat1 := io.host.wdata(2, 0) }
-      is(HostRegs.ROP_COLOR_FORMAT2.U(16.W)) { ropColorFormat2 := io.host.wdata(2, 0) }
-      is(HostRegs.ROP_COLOR_FORMAT3.U(16.W)) { ropColorFormat3 := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT1.U(16.W)) { ropColorFormat1 := io.host.wdata(5, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT2.U(16.W)) { ropColorFormat2 := io.host.wdata(5, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT3.U(16.W)) { ropColorFormat3 := io.host.wdata(5, 0) }
       is(HostRegs.ROP_BLEND_MODE1.U(16.W)) { ropBlendMode1 := io.host.wdata(3, 0) }
       is(HostRegs.ROP_BLEND_MODE2.U(16.W)) { ropBlendMode2 := io.host.wdata(3, 0) }
       is(HostRegs.ROP_BLEND_MODE3.U(16.W)) { ropBlendMode3 := io.host.wdata(3, 0) }
@@ -3963,7 +3963,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.writeMask := Mux(cpEnableSrc, cp.io.rop.writeMask, ropWriteMask)
   // G6.4 formats/stencil/clear are host-MMIO only; the CP DRAW descriptor
   // still carries the legacy RGBA8/D24/blend subset.
-  rop.io.cfg.colorFormat := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat)
+  rop.io.cfg.colorFormat := Mux(cpEnableSrc, 0.U(6.W), ropColorFormat)
   rop.io.cfg.depthFormat := Mux(cpEnableSrc, 0.U, ropDepthFormat)
   rop.io.cfg.stencilEnable := Mux(cpEnableSrc, false.B, ropStencilEnable)
   rop.io.cfg.stencilFunc := Mux(cpEnableSrc, 0.U, ropStencilFunc)
@@ -4045,9 +4045,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropColorBase2))
   rop.io.cfg.colorBase3 :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropColorBase3))
-  rop.io.cfg.colorFormat1 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat1)
-  rop.io.cfg.colorFormat2 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat2)
-  rop.io.cfg.colorFormat3 := Mux(cpEnableSrc, 0.U(3.W), ropColorFormat3)
+  rop.io.cfg.colorFormat1 := Mux(cpEnableSrc, 0.U(6.W), ropColorFormat1)
+  rop.io.cfg.colorFormat2 := Mux(cpEnableSrc, 0.U(6.W), ropColorFormat2)
+  rop.io.cfg.colorFormat3 := Mux(cpEnableSrc, 0.U(6.W), ropColorFormat3)
   rop.io.cfg.writeMask1 := Mux(cpEnableSrc, 0xF.U, ropWriteMask1)
   rop.io.cfg.writeMask2 := Mux(cpEnableSrc, 0xF.U, ropWriteMask2)
   rop.io.cfg.writeMask3 := Mux(cpEnableSrc, 0xF.U, ropWriteMask3)

@@ -1278,12 +1278,16 @@ bool apply_dynamic_state(VkCommandBuffer_T* cb, const VkPipeline_T* p,
             return reject("RGBA32F colour attachment " + std::to_string(i) +
                           " supports replace-only blending on the RTL path "
                           "(blendEnable must be VK_FALSE)");
-        if (rtl_graphics_path && (blend || gs->logic_op_enable) &&
-            is_narrow_color_attachment_format(fmt))
-            return reject("narrow R8/R8G8 colour attachment " +
+        if (rtl_graphics_path && blend &&
+            (fmt == VK_FORMAT_R16_SFLOAT ||
+             fmt == VK_FORMAT_R16G16_SFLOAT ||
+             fmt == VK_FORMAT_R16G16B16A16_SFLOAT ||
+             fmt == VK_FORMAT_R32_SFLOAT ||
+             fmt == VK_FORMAT_R32G32_SFLOAT))
+            return reject("floating-point colour attachment " +
                           std::to_string(i) +
                           " supports replace/write-mask only on the RTL path "
-                          "(blend/logicOp are unsupported)");
+                          "(blendEnable must be VK_FALSE)");
     }
     if (gs->polygon_mode != VK_POLYGON_MODE_FILL) {
         if (gs->rasterization_samples != VK_SAMPLE_COUNT_1_BIT)
@@ -2820,9 +2824,11 @@ bool record_resolve_image(VkCommandBuffer_T* cb, VkImage_T* src,
                   "rendering resolve attachment with VkResolveMode", what);
         return false;
     }
-    if (is_rgba32f_image_format(src->info.format) &&
-        resolve_samples != 4) {
-        ICD_ERROR("%s: RGBA32F MSAA resolve is bounded to 4x", what);
+    uint32_t resolve_code = 100;
+    if (!(rtl_color_format(src->info.format, &resolve_code) &&
+          resolve_code <= 4)) {
+        ICD_ERROR("%s: narrow/extended 1.1 colour formats do not support "
+                  "resolve", what);
         return false;
     }
     const bool src_usage_ok =

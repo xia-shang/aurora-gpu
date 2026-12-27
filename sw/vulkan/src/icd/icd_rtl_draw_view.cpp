@@ -963,16 +963,14 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
         for (uint32_t i = 0; i < color_count; ++i) {
             if (!is_color_attachment_format(color_fmt(i)) ||
                 is_narrow_color_attachment_format(color_fmt(i)) ||
-                (is_rgba32f_image_format(color_fmt(i)) &&
-                 samples_early != 4) ||
-                (i > 0 && color_fmt(i) ==
-                              VK_FORMAT_R16G16B16A16_UNORM)) {
+                (i > 0 &&
+                 format_bytes_per_pixel(color_fmt(i)) > 4)) {
                 *error = "vkCmdDraw: MSAA colour attachment " +
                          std::to_string(i) + " format " +
                          std::to_string(static_cast<int>(
                              color_fmt(i))) +
-                         " is unsupported (R8/R8G8 are 1x; RGBA32F is "
-                         "bounded 4x)";
+                         " is unsupported (R8/R8G8 are 1x; 8/16-byte formats "
+                         "are target-0 only)";
                 return VK_ERROR_FORMAT_NOT_SUPPORTED;
             }
         }
@@ -1977,6 +1975,19 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                                                       : ci->row_pitch) +
                             (static_cast<uint64_t>(x) * samples + s) * bpp;
                         if (!masks[t]) continue;
+                        if (color_formats[t] == 5 ||
+                            color_formats[t] == 6 ||
+                            (color_formats[t] >= 8 &&
+                             color_formats[t] <= 33)) {
+                            host_apply_ext_color(
+                                color_formats[t], cp, src_words[t],
+                                src_word1s[t],
+                                reinterpret_cast<const float*>(
+                                    out_rec + 16ull * slot),
+                                bmodes[t], masks[t], &p->graphics, slot,
+                                src1_words[t]);
+                            continue;
+                        }
                         if (is_narrow_color_attachment_format(
                                 color_fmt(t))) {
                             host_store_narrow_color(color_fmt(t), cp,
@@ -1988,6 +1999,17 @@ VkResult execute_draw_view(VkDevice_T* device, const Cmd& cmd,
                             slot < p->graphics.blend_generic.size() &&
                             p->graphics.blend_generic[slot] &&
                             slot < p->graphics.blend_attachments.size();
+                        if (color_formats[t] == 100) {
+                            float srcf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            std::memcpy(srcf, out_rec + 16ull * slot, 16);
+                            uint32_t sbits[4] = {0, 0, 0, 0};
+                            std::memcpy(sbits, srcf, 16);
+                            host_apply_table_color(
+                                color_fmt(t), cp, srcf, sbits,
+                                &p->graphics, slot, bmodes[t], masks[t],
+                                nullptr);
+                            continue;
+                        }
                         if (color_formats[t] == 4) {
                             float srcf[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                             std::memcpy(srcf, out_rec + 16ull * t, 16);

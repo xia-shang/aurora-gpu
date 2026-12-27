@@ -1311,10 +1311,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
             is_storage_r8r16_format(storage_view_format);
     }
     if (multisampled && is_rgba32f_image_format(pCreateInfo->format)) {
-        if (pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT ||
+        if ((pCreateInfo->samples != VK_SAMPLE_COUNT_4_BIT &&
+             pCreateInfo->samples != VK_SAMPLE_COUNT_8_BIT) ||
             pCreateInfo->tiling != VK_IMAGE_TILING_OPTIMAL) {
             ICD_ERROR("vkCreateImage: multisampled RGBA32F colour attachments "
-                      "are bounded to 4x optimal-tiling images (got %d "
+                      "are bounded to 4x/8x optimal-tiling images (got %d "
                       "samples, tiling %d)",
                       static_cast<int>(pCreateInfo->samples),
                       static_cast<int>(pCreateInfo->tiling));

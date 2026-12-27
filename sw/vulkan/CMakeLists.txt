@@ -2067,7 +2067,9 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
   shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
   shader_deriv_vert shader_deriv_frag shader_rop_style_frag
-  shader_mrt_frag shader_mrt_depth_frag)
+  shader_mrt_frag shader_mrt_depth_frag
+  shader_vk11_fmt_cover_vert shader_vk11_fmt_blend_frag
+  shader_vk11_fmt_int_u_frag shader_vk11_fmt_int_i_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 # Dynamic rendering: a triangle and a clear through VkRenderingInfo must match

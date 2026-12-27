@@ -408,10 +408,10 @@ VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
         job.sample_mask = samples == 8 ? 0xFFu
                          : (samples == 4 ? 0xFu : 0x1u);
         job.clear_mask = 1;
-        if (is_rgba32f_image_format(fmt)) {
-            // Four raw IEEE-754 words: R/B in the existing clear words and
-            // G/A in the high halves of the widened ROP clear-colour
-            // registers.
+        if (format_bytes_per_pixel(fmt) == 16) {
+            // 16-byte raw targets (RGBA32F/UINT/SINT) carry four raw words:
+            // two in the existing clear words and two in the high halves of
+            // the widened ROP clear-colour registers.
             uint32_t fw[4] = {0, 0, 0, 0};
             std::memcpy(fw, color.float32, sizeof fw);
             job.clear_color0 = fw[0];

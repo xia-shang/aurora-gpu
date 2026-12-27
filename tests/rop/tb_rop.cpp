@@ -255,7 +255,7 @@ struct Job {
   uint32_t depth_enable = 0;
   uint32_t depth_write = 0;
   uint32_t depth_func = 0;
-  uint32_t blend_mode = 0;
+  uint64_t blend_mode = 0;
   uint32_t write_mask = 0;
   uint32_t color_format = 0;
   uint32_t depth_format = 0;
@@ -317,7 +317,7 @@ struct Job {
   uint32_t color_format1 = 0;
   uint32_t color_format2 = 0;
   uint32_t color_format3 = 0;
-  uint32_t blend_mode1 = 0;
+  uint64_t blend_mode1 = 0;
   uint32_t blend_mode2 = 0;
   uint32_t blend_mode3 = 0;
   uint32_t write_mask2 = 0xF;
@@ -663,7 +663,7 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.color_format1; opt_u64(ss, v); job.color_format1 = (uint32_t)v;
   v = job.color_format2; opt_u64(ss, v); job.color_format2 = (uint32_t)v;
   v = job.color_format3; opt_u64(ss, v); job.color_format3 = (uint32_t)v;
-  v = job.blend_mode1; opt_u64(ss, v); job.blend_mode1 = (uint32_t)v;
+  opt_u64(ss, job.blend_mode1);
   v = job.blend_mode2; opt_u64(ss, v); job.blend_mode2 = (uint32_t)v;
   v = job.blend_mode3; opt_u64(ss, v); job.blend_mode3 = (uint32_t)v;
   v = job.write_mask2; opt_u64(ss, v); job.write_mask2 = (uint32_t)v;

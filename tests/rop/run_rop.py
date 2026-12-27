@@ -43,7 +43,22 @@ from test_rop_model import (  # noqa: E402
     COLOR_RGB10A2,
     COLOR_RGBA8,
     COLOR_RGBA16,
+    COLOR_RGBA32F,
     COLOR_SRGB8A8,
+    COLOR_R8_UNORM,
+    COLOR_R8G8_UNORM,
+    COLOR_R5G6B5_UNORM,
+    COLOR_A1R5G5B5_UNORM,
+    COLOR_R8G8_UINT,
+    COLOR_RGBA8_UINT,
+    COLOR_A2B10G10R10_UINT,
+    COLOR_R16_SFLOAT,
+    COLOR_R16G16_SINT,
+    COLOR_RGBA16_SFLOAT,
+    COLOR_RGBA16_UINT,
+    COLOR_R32G32_UINT,
+    COLOR_RGBA32_UINT,
+    pack_blend_ext,
     DEPTH_ALWAYS,
     DEPTH_D16,
     DEPTH_D24,
@@ -130,6 +145,8 @@ class Job:
     clear_mask: int = 0
     clear_color0: int = 0
     clear_color1: int = 0
+    clear_color0_hi: int = 0
+    clear_color1_hi: int = 0
     clear_depth: int = 0
     clear_stencil: int = 0
     early_z: bool = False
@@ -151,6 +168,9 @@ class Job:
     alpha_to_coverage: bool = False
     alpha_to_one: bool = False
     wide_mode: int = 0
+    blend_ext: tuple = (0, 0, 0, 0)
+    blend_const0: int = 0
+    blend_const1: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -180,6 +200,8 @@ class Job:
             clear_mask=self.clear_mask,
             clear_color0=self.clear_color0,
             clear_color1=self.clear_color1,
+            clear_color0_hi=getattr(self, "clear_color0_hi", 0),
+            clear_color1_hi=getattr(self, "clear_color1_hi", 0),
             clear_depth=self.clear_depth,
             clear_stencil=self.clear_stencil,
             early_z=self.early_z,
@@ -201,6 +223,9 @@ class Job:
             alpha_to_coverage=self.alpha_to_coverage,
             alpha_to_one=self.alpha_to_one,
             wide_mode=self.wide_mode,
+            blend_ext=self.blend_ext,
+            blend_const0=self.blend_const0,
+            blend_const1=self.blend_const1,
         )
 
 
@@ -1683,6 +1708,194 @@ def build_jobs(mem: bytearray) -> list[Job]:
         stencil_zpass=STENCIL_KEEP, write_mask=0,
     ))
 
+    # ---- Extended Vulkan 1.1 mandatory colour formats (codes 5/6/8..33) ----
+    def pack_unorm_src(code, r8, g8, b8, a8):
+        from test_rop_model import _ext_field_from8
+        if code == COLOR_R8_UNORM:
+            packed = r8 & 0xFF
+        elif code == COLOR_R8G8_UNORM:
+            packed = (r8 & 0xFF) | ((g8 & 0xFF) << 8)
+        elif code == COLOR_R5G6B5_UNORM:
+            packed = (_ext_field_from8(r8, 5) << 11) | \
+                     (_ext_field_from8(g8, 6) << 5) | \
+                     _ext_field_from8(b8, 5)
+        else:
+            packed = (_ext_field_from8(r8, 5) << 10) | \
+                     (_ext_field_from8(g8, 5) << 5) | \
+                     _ext_field_from8(b8, 5) | \
+                     (_ext_field_from8(a8, 1) << 15)
+        return packed | ((a8 & 0xFF) << 24)
+
+    ext_base = 0x4000
+    jobs.append(Job(
+        label="R8_UNORM src-alpha blend",
+        frag_base=alloc_frags(3),
+        fragments=[Fragment(0, 0, color=rgba(128, 0, 0, 128)),
+                   Fragment(1, 0, color=rgba(255, 200, 0, 64)),
+                   Fragment(2, 1, color=rgba(17, 34, 0, 200))],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R8_UNORM, blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0x1,
+    ))
+    jobs.append(Job(
+        label="R8G8_UNORM extended blend + mask",
+        frag_base=alloc_frags(3),
+        fragments=[Fragment(0, 0, color=rgba(128, 64, 0, 128)),
+                   Fragment(1, 0, color=rgba(40, 220, 0, 200)),
+                   Fragment(3, 1, color=rgba(255, 255, 0, 255))],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R8G8_UNORM,
+        blend_ext=(pack_blend_ext(sf=6, df=7, saf=6, daf=7), 0, 0, 0),
+        write_mask=0x3,
+    ))
+    jobs.append(Job(
+        label="R8_UNORM extended constant factors",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color=rgba(200, 0, 0, 255)),
+                   Fragment(1, 1, color=rgba(20, 0, 0, 128))],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R8_UNORM, write_mask=0x1,
+        blend_ext=(pack_blend_ext(sf=10, df=11, saf=12, daf=13),
+                   0, 0, 0),
+        blend_const0=0x80004000, blend_const1=0xC0002000,
+    ))
+    jobs.append(Job(
+        label="R5G6B5_UNORM blend + packed mask",
+        frag_base=alloc_frags(3),
+        fragments=[Fragment(0, 0,
+                            color=pack_unorm_src(COLOR_R5G6B5_UNORM,
+                                                 255, 0, 0, 128)),
+                   Fragment(1, 0,
+                            color=pack_unorm_src(COLOR_R5G6B5_UNORM,
+                                                 0, 255, 0, 192)),
+                   Fragment(2, 1,
+                            color=pack_unorm_src(COLOR_R5G6B5_UNORM,
+                                                 64, 128, 255, 64))],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R5G6B5_UNORM, blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF,
+    ))
+    jobs.append(Job(
+        label="A1R5G5B5_UNORM logic XOR",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0,
+                            color=pack_unorm_src(COLOR_A1R5G5B5_UNORM,
+                                                 255, 0, 0, 255)),
+                   Fragment(2, 1,
+                            color=pack_unorm_src(COLOR_A1R5G5B5_UNORM,
+                                                 31, 31, 31, 0))],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_A1R5G5B5_UNORM, write_mask=0xF,
+        blend_ext=(pack_blend_ext(logic=6, logic_en=True), 0, 0, 0),
+    ))
+    jobs.append(Job(
+        label="RGBA8_UINT logic XOR + mask",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color=0xF000FFFF),
+                   Fragment(1, 0, color=0x12345678)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_RGBA8_UINT, write_mask=0x5,
+        blend_ext=(pack_blend_ext(logic=6, logic_en=True), 0, 0, 0),
+    ))
+    jobs.append(Job(
+        label="A2B10G10R10_UINT logic AND",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color=0x55555555),
+                   Fragment(1, 0, color=0xAA00FF0F)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_A2B10G10R10_UINT, write_mask=0xF,
+        blend_ext=(pack_blend_ext(logic=1, logic_en=True), 0, 0, 0),
+    ))
+    jobs.append(Job(
+        label="R16G16_SINT replace mask",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color=0xABCD1234),
+                   Fragment(1, 1, color=0x8000FFFF)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R16G16_SINT, write_mask=0x1,
+    ))
+    jobs.append(Job(
+        label="RGBA16_SFLOAT raw replace",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color_ext=0x3C00BC00C0004000),
+                   Fragment(1, 0, color_ext=0x7BFF80000000FC00)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_RGBA16_SFLOAT, write_mask=0xF,
+    ))
+    jobs.append(Job(
+        label="R32G32_UINT raw replace mask",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color_ext=0x000000AA000000BB),
+                   Fragment(1, 0, color_ext=0x123456789ABCDEF0)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_R32G32_UINT, write_mask=0x2,
+    ))
+    jobs.append(Job(
+        label="RGBA32_UINT raw replace mask",
+        frag_base=alloc_frags(2),
+        fragments=[Fragment(0, 0, color_ext=0xEEEE4444BBBB2222AAAAAAAA99991111),
+                   Fragment(1, 0, color_ext=0x0102030405060708090A0B0C0D0E0F10)],
+        width=4, height=2, color_base=ext_base,
+        color_format=COLOR_RGBA32_UINT, write_mask=0x5,
+    ))
+    jobs.append(Job(
+        label="R16_SFLOAT blend rejected",
+        frag_base=alloc_frags(1), fragments=[], frag_count=0,
+        width=2, height=1, color_base=ext_base,
+        color_format=COLOR_R16_SFLOAT, blend_mode=BLEND_SRC_ALPHA,
+    ))
+    jobs.append(Job(
+        label="RGBA16_SFLOAT 8-byte fast clear",
+        frag_base=0, fragments=[], frag_count=0, width=4, height=2,
+        color_base=ext_base, color_format=COLOR_RGBA16_SFLOAT,
+        clear_mask=0x1, clear_color0=0x11111111,
+        clear_color1=0x22222222,
+    ))
+    jobs.append(Job(
+        label="RGBA32_UINT 16-byte fast clear",
+        frag_base=0, fragments=[], frag_count=0, width=4, height=2,
+        color_base=ext_base, color_format=COLOR_RGBA32_UINT,
+        clear_mask=0x1, clear_color0=0xAAAA0001,
+        clear_color1=0xCCCC0003, clear_color0_hi=0xBBBB0002,
+        clear_color1_hi=0xDDDD0004,
+    ))
+    # Generic UNORM MSAA alpha-to-coverage / alpha-to-one.
+    jobs.append(Job(
+        label="R5G6B5_UNORM 4x alpha-to-coverage",
+        frag_base=alloc_frags(1, samples=4),
+        fragments=[Fragment(0, 0,
+                            color=pack_unorm_src(COLOR_R5G6B5_UNORM,
+                                                 255, 0, 0, 128),
+                            coverage=0xF)],
+        width=2, height=1, color_base=ext_base,
+        color_format=COLOR_R5G6B5_UNORM, samples=4, sample_mask=0xF,
+        alpha_to_coverage=True, write_mask=0x7,
+    ))
+    jobs.append(Job(
+        label="A1R5G5B5_UNORM 4x alpha-to-one",
+        frag_base=alloc_frags(1, samples=4),
+        fragments=[Fragment(0, 0,
+                            color=pack_unorm_src(COLOR_A1R5G5B5_UNORM,
+                                                 31, 0, 0, 0),
+                            coverage=0x1)],
+        width=2, height=1, color_base=ext_base,
+        color_format=COLOR_A1R5G5B5_UNORM, samples=4, sample_mask=0xF,
+        alpha_to_one=True, write_mask=0xF,
+    ))
+    # 8x RGBA32F: pixel spans two 64-byte lines; 4 covered samples written,
+    # then exact 8x resolve average (1.0 x4 + 3.0 x4)/8 = 2.0.
+    f32_one = 0x3F800000 | (0x3F800000 << 32) | \
+              (0x3F800000 << 64) | (0x3F800000 << 96)
+    jobs.append(Job(
+        label="RGBA32F 8x MSAA replace + resolve",
+        frag_base=alloc_frags(1),
+        fragments=[Fragment(0, 0, color_ext=f32_one, coverage=0x0F)],
+        width=2, height=1, color_base=ext_base,
+        color_format=COLOR_RGBA32F, samples=8, sample_mask=0xFF,
+        write_mask=0xF, resolve_base=0x8000, resolve_enable=True,
+    ))
+
+
     # Negative matrix for the new formats: aspect violations, MSAA, resolve,
     # reserved encodings and D16 base misalignment all fault loudly without
     # touching memory.
@@ -1749,10 +1962,20 @@ def build_sim() -> None:
 
 
 def scenario_line(cfg: RopConfig) -> str:
+    words = tuple(getattr(cfg, "blend_ext", (0, 0, 0, 0)))
+    word0 = (words[0] if len(words) > 0 and words[0] else cfg.blend_mode)
+    word1 = (words[1] if len(words) > 1 and words[1]
+             else getattr(cfg, "blend_mode1", 0))
+    word2 = (words[2] if len(words) > 2 and words[2]
+             else getattr(cfg, "blend_mode2", 0))
+    word3 = (words[3] if len(words) > 3 and words[3]
+             else getattr(cfg, "blend_mode3", 0))
+    bm0 = (int(word0) & 0xFFFFFFFF) | ((int(cfg.blend_const0) & 0xFFFFFFFF) << 32)
+    bm1 = (int(word1) & 0xFFFFFFFF) | ((int(cfg.blend_const1) & 0xFFFFFFFF) << 32)
     fields = [
         cfg.frag_base, cfg.color_base, cfg.depth_base, cfg.frag_count,
         cfg.width, cfg.height, int(cfg.depth_enable), int(cfg.depth_write),
-        cfg.depth_func, cfg.blend_mode, cfg.write_mask,
+        cfg.depth_func, bm0, cfg.write_mask,
         cfg.color_format, cfg.depth_format, int(cfg.stencil_enable),
         cfg.stencil_func, cfg.stencil_ref, cfg.stencil_read_mask,
         cfg.stencil_write_mask, cfg.stencil_sfail, cfg.stencil_zfail,
@@ -1766,8 +1989,6 @@ def scenario_line(cfg: RopConfig) -> str:
         int(cfg.early_z), cfg.count_out,
         int(cfg.depth_bounds_enable), cfg.depth_bounds_min,
         cfg.depth_bounds_max, cfg.depth_bias, int(cfg.hiz_enable),
-        # Remaining tb_rop fields: resolveBase1..3, clearColor0_1..3, then
-        # queryAddr (keep in sync with tb_rop.cpp parse_job).
         0, 0, 0, 0, 0, 0, int(cfg.query_addr),
         cfg.resolve_depth_mode, cfg.resolve_stencil_mode,
         cfg.resolve_depth_base, cfg.resolve_stencil_base,
@@ -1775,6 +1996,25 @@ def scenario_line(cfg: RopConfig) -> str:
         int(getattr(cfg, "alpha_to_one", False)),
         int(getattr(cfg, "wide_mode", 0)),
         int(getattr(cfg, "wide_group", 0)),
+        int(getattr(cfg, "wide3_mode", 0)),
+        int(getattr(cfg, "wide4_mode", 0)),
+        int(getattr(cfg, "color_count", 1)),
+        0, 0, 0, 0,
+        int(getattr(cfg, "color_base1", 0)),
+        int(getattr(cfg, "write_mask1", 0xF)),
+        int(getattr(cfg, "wide4_normal_mode", 0)),
+        int(getattr(cfg, "wide4_reserved_bits", 0)),
+        int(getattr(cfg, "color_base2", 0)),
+        int(getattr(cfg, "color_base3", 0)),
+        int(getattr(cfg, "color_format1", 0)),
+        int(getattr(cfg, "color_format2", 0)),
+        int(getattr(cfg, "color_format3", 0)),
+        bm1, word2, word3,
+        int(getattr(cfg, "write_mask2", 0xF)),
+        int(getattr(cfg, "write_mask3", 0xF)),
+        0, 0, 0, 0, 0, 0, 0, 0,
+        int(getattr(cfg, "clear_color0_hi", 0)),
+        int(getattr(cfg, "clear_color1_hi", 0)),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 
